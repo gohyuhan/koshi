@@ -67,7 +67,6 @@ use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::PaintedInputView;
 use koshi_layout::placement::PlacedTabLayout;
 use koshi_observability::cleanup::TerminalCleanupGuard;
-use koshi_renderer::keybinding_hint_popup::find_keybinding_hint_popup_layout;
 use koshi_renderer::placement::{PlacedPreview, PlacementPreviewError};
 use koshi_renderer::region::solve_core_regions;
 use koshi_renderer::snapshot::{
@@ -682,12 +681,11 @@ impl Client {
     /// Record the outer terminal's new size. The caller also reports the
     /// resize to the session, which owns the reconciled tab sizes. A size
     /// with no room for the keybinding hint popup closes it: a resize to
-    /// `12x30` closes it.
+    /// `12x30` closes it. Any other size that changes the popup's text width
+    /// builds the open popup's rows again for that width.
     pub fn set_viewport_size(&mut self, viewport_size: Size) {
         self.viewport_size = viewport_size;
-        if find_keybinding_hint_popup_layout(viewport_size).is_none() {
-            self.close_keybinding_hint_popup();
-        }
+        self.fit_keybinding_hint_popup_to_viewport();
     }
 
     /// Record the session that supplies the current event stream. Another

@@ -2385,10 +2385,21 @@ impl Client {
 /// Escape and a left press on a painted tray tile at `(8, 3)` in one read,
 /// before a paint, place the press on the pane under that cell.
 pub(crate) fn build_frame_layout_without_overlays(mouse_frame: &MouseFrame) -> FrameLayout<'_> {
-    let mut frame_layout = mouse_frame.build_frame_layout();
+    let mut frame_layout = build_frame_layout_without_keybinding_hint_popup(mouse_frame);
     frame_layout.viewer_chrome.floating_pane_tray = None;
     frame_layout.viewer_chrome.notification_center = None;
     frame_layout.viewer_chrome.notification_toast = None;
+    frame_layout
+}
+
+/// `mouse_frame`'s frame layout with the chrome it was painted with, and no
+/// keybinding hint popup. Escape and a left press on a notification card
+/// under the painted popup in one read, before a paint, place the press on
+/// that card.
+pub(crate) fn build_frame_layout_without_keybinding_hint_popup(
+    mouse_frame: &MouseFrame,
+) -> FrameLayout<'_> {
+    let mut frame_layout = mouse_frame.build_frame_layout();
     frame_layout.viewer_chrome.keybinding_hint_popup = None;
     frame_layout
 }

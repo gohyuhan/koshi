@@ -24,7 +24,10 @@ use koshi_renderer::snapshot::{
 };
 use koshi_renderer::{resolve_hit_region, HitRegion};
 
-use crate::mouse::{build_frame_layout_without_overlays, MouseAction};
+use crate::mouse::{
+    build_frame_layout_without_keybinding_hint_popup, build_frame_layout_without_overlays,
+    MouseAction,
+};
 use crate::{Client, PlacementInputAction};
 
 #[cfg(test)]
@@ -431,17 +434,18 @@ impl FloatingPaneTrayAnchor {
 }
 
 /// `mouse_frame`'s frame layout with `floating_pane_tray` open: the viewer
-/// chrome it was painted with, the tray set to `floating_pane_tray`, and the
-/// input mode set to [`LockMode::FloatingPaneTray`].
+/// chrome it was painted with, the tray set to `floating_pane_tray`, the
+/// input mode set to [`LockMode::FloatingPaneTray`], and no keybinding hint
+/// popup ([`build_frame_layout_without_keybinding_hint_popup`]).
 fn build_tray_frame_layout(
     mouse_frame: &MouseFrame,
     floating_pane_tray: FloatingPaneTray,
 ) -> FrameLayout<'_> {
-    let mut frame_layout = mouse_frame.build_frame_layout();
+    let mut frame_layout = build_frame_layout_without_keybinding_hint_popup(mouse_frame);
     frame_layout.viewer_chrome = ViewerChrome {
         active_input_mode: Some(LockMode::FloatingPaneTray),
         floating_pane_tray: Some(floating_pane_tray),
-        ..mouse_frame.viewer_chrome
+        ..frame_layout.viewer_chrome
     };
     frame_layout
 }

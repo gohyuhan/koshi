@@ -362,6 +362,21 @@ pub enum ClientActionKind {
     ScrollKeybindingHintPopup(KeybindingHintPopupScrollStep),
 }
 
+impl ClientActionKind {
+    /// Whether this action opens, closes or scrolls the keybinding hint popup:
+    /// `ToggleKeybindingHintPopup`, `CloseKeybindingHintPopup` and
+    /// `ScrollKeybindingHintPopup`.
+    #[must_use]
+    pub fn is_keybinding_hint_popup_action(self) -> bool {
+        matches!(
+            self,
+            Self::ToggleKeybindingHintPopup
+                | Self::CloseKeybindingHintPopup
+                | Self::ScrollKeybindingHintPopup(_)
+        )
+    }
+}
+
 /// How far one scroll of the keybinding hint popup moves the rows it shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeybindingHintPopupScrollStep {

@@ -412,7 +412,14 @@ impl Client {
     /// run the action ([`find_requested_client_action_modes`]):
     ///
     /// - an action that runs in listed modes runs when one of them owns the
-    ///   keyboard ([`get_active_input_mode`](Self::get_active_input_mode));
+    ///   keyboard: the mode that owns it with the keybinding hint popup
+    ///   closed for an action that is no popup action
+    ///   ([`get_input_mode_under_keybinding_hint_popup`](Self::get_input_mode_under_keybinding_hint_popup)),
+    ///   and the mode that owns it now for a popup action
+    ///   ([`get_active_input_mode`](Self::get_active_input_mode)). Example:
+    ///   `core:toggle-notification-center` runs over the open popup in normal
+    ///   mode, and closes the popup first
+    ///   ([`apply_client_action`](Self::apply_client_action));
     /// - an action that ends one mode runs while that mode owns the keyboard,
     ///   and has its result already while the mode is off;
     /// - every other case is refused with the modes the action runs in, such
@@ -424,7 +431,11 @@ impl Client {
         client_action_kind: ClientActionKind,
         action_reference: &ActionReference,
     ) -> RequestedClientActionFit {
-        let active_input_mode = self.get_active_input_mode();
+        let action_input_mode = if client_action_kind.is_keybinding_hint_popup_action() {
+            self.get_active_input_mode()
+        } else {
+            self.get_input_mode_under_keybinding_hint_popup()
+        };
         let running_modes: Vec<LockMode> =
             match find_requested_client_action_modes(client_action_kind) {
                 RequestedClientActionModes::RunsIn(lock_modes) => lock_modes.to_vec(),
@@ -435,7 +446,7 @@ impl Client {
                 }
                 RequestedClientActionModes::Ends(lock_mode) => vec![lock_mode],
             };
-        if running_modes.contains(&active_input_mode) {
+        if running_modes.contains(&action_input_mode) {
             return RequestedClientActionFit::Runs;
         }
         let mode_names: Vec<&str> = running_modes
@@ -446,7 +457,7 @@ impl Client {
             refusal_help: format!(
                 "{action_reference} runs only in {} mode; the client is in {} mode",
                 mode_names.join(" or "),
-                active_input_mode.get_keymap_name()
+                action_input_mode.get_keymap_name()
             ),
         }
     }
@@ -628,12 +639,7 @@ impl Client {
                 | ClientActionKind::SelectOlderNotification
                 | ClientActionKind::DismissSelectedNotification
         );
-        let is_keybinding_hint_popup_action = matches!(
-            client_action_kind,
-            ClientActionKind::ToggleKeybindingHintPopup
-                | ClientActionKind::CloseKeybindingHintPopup
-                | ClientActionKind::ScrollKeybindingHintPopup(_)
-        );
+        let is_keybinding_hint_popup_action = client_action_kind.is_keybinding_hint_popup_action();
         let is_floating_pane_tray_open = self.floating_pane_tray.is_some();
         let is_notification_center_open = self.notification_history.is_notification_center_open();
         if (is_notification_center_action && is_floating_pane_tray_open)

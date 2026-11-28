@@ -1,7 +1,8 @@
 //! Tests for the floating pane tray: what opens it and what closes it, the
 //! tile its arrow keys select, the command its keys and clicks send, how a
 //! new frame moves its selection or closes it, the mouse events it takes and
-//! the ones it leaves to the normal path, and the keys its keymap mode binds.
+//! the ones it leaves to the normal path, a press under a painted keybinding
+//! hint popup that closed before it, and the keys its keymap mode binds.
 //!
 //! Every frame here is `80x24`: the tray button ` ⧉ ` takes `(71, 0)` to
 //! `(73, 0)`, and the tray takes `(5, 1)` `69x10`, tile `i` at
@@ -27,7 +28,9 @@ use koshi_core::command::{ClearSelectionArgs, FocusPaneArgs, FocusTarget, Visual
 use koshi_core::ids::SessionId;
 use koshi_core::key::{BindingModifierFlags, Key, KeyChord, KeySequence, NamedKey};
 use koshi_core::mouse::{MouseTracking, ScrollDirection};
-use koshi_renderer::snapshot::{FloatingPane, PlacementHandleHover, Reconnecting};
+use koshi_renderer::snapshot::{
+    FloatingPane, KeybindingHintPopup, PlacementHandleHover, Reconnecting,
+};
 
 use crate::attach::tests::build_plain_chord;
 use crate::input::tests::{build_client_viewing, find_submitted_command};
@@ -714,6 +717,29 @@ fn the_pointer_over_a_tile_hovers_it_and_no_pane() {
     assert_eq!(
         client.floating_pane_tray,
         build_open_floating_pane_tray(0, None)
+    );
+}
+
+#[test]
+fn a_press_on_a_tile_under_a_painted_keybinding_hint_popup_that_closed_reaches_the_tile() {
+    let (mut mouse_frame, floating_slot_pane_ids) = build_tray_mouse_frame(&[true, false]);
+    let mut client = build_client_with_open_tray(&mouse_frame);
+    mouse_frame.viewer_chrome.keybinding_hint_popup = Some(KeybindingHintPopup {
+        first_shown_row_index: 0,
+    });
+
+    assert_eq!(
+        client.handle_floating_pane_tray_mouse(
+            build_left_mouse_press(Point { column: 20, row: 5 }),
+            &mouse_frame
+        ),
+        Some(vec![MouseAction::Command(Box::new(
+            build_toggle_floating_pane_minimized_command(floating_slot_pane_ids[1])
+        ))])
+    );
+    assert_eq!(
+        client.floating_pane_tray,
+        build_open_floating_pane_tray(1, None)
     );
 }
 

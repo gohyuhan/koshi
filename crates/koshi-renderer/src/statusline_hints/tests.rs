@@ -6,8 +6,9 @@
 //! whole-item truncation, the shipped rows of every mode and of the `<C-p>`
 //! continuations at 40, 80 and 120 columns, the blanked row for a mode with
 //! nothing to hint, the cells outside the given area that the bar leaves
-//! untouched, the count of waiting panes at the right end of the row, and a
-//! binding kept off the hint bar that draws nothing and counts in no `+N`.
+//! untouched, the count of waiting panes at the right end of the row, a
+//! binding kept off the hint bar that draws nothing and counts in no `+N`,
+//! and the pieces a folded ribbon's key text wraps after.
 
 use super::*;
 
@@ -1843,4 +1844,20 @@ fn a_binding_kept_off_the_hint_bar_draws_nothing_and_counts_in_no_prefix() {
             "{column_count} columns, Ctrl+p pressed"
         );
     }
+}
+
+#[test]
+fn ribbon_key_text_pieces_end_each_longer_name_but_the_last_in_a_bar() {
+    assert_eq!(
+        list_ribbon_key_text_pieces(&[
+            Key::Named(NamedKey::PageUp),
+            Key::Named(NamedKey::PageDown),
+            Key::Char('f'),
+        ]),
+        vec!["PageUp|", "PageDown|", "f"]
+    );
+    assert_eq!(
+        list_ribbon_key_text_pieces(&[Key::Named(NamedKey::Left), Key::Char('h')]),
+        vec!["←", "h"]
+    );
 }

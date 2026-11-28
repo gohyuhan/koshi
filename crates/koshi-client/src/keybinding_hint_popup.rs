@@ -1,12 +1,15 @@
 //! The viewer's keybinding hint popup: opening and closing it, the rows it
 //! lists, its scroll, and the mouse events it takes.
 //!
-//! The popup is this viewer's alone and sends nothing. It lists the keys of
-//! the mode under it first, then the keys of every other mode
-//! ([`build_keybinding_hint_popup_content`]). It stays open while the lock
-//! mode changes, the link to the session drops, and the outer terminal loses
-//! focus. A key it binds nothing to and a paste close it, and no pane gets
-//! them. A press outside it closes it, and then acts in the mode under it.
+//! The popup is this viewer's alone. While it is open, the session hears only
+//! that this viewer keeps its keys in a local input mode
+//! (`SetViewerLocalInputMode`), so no other client shows this viewer typing
+//! in a pane. It lists the keys of the mode under it first, then the keys of
+//! every other mode ([`build_keybinding_hint_popup_content`]), in rows that
+//! fit its text width. It stays open while the lock mode changes, the link to
+//! the session drops, and the outer terminal loses focus. A key it binds
+//! nothing to and a paste close it, and no pane gets them. A press outside it
+//! closes it, and then acts in the mode under it.
 
 use std::sync::Arc;
 
@@ -17,11 +20,11 @@ use koshi_renderer::keybinding_hint_popup::{
     build_keybinding_hint_popup_content, find_keybinding_hint_popup_layout,
     KeybindingHintPopupContent,
 };
-use koshi_renderer::snapshot::{KeybindingHintPopup, KeymapHints, MouseFrame};
+use koshi_renderer::snapshot::{KeybindingHintPopup, KeymapHints, MouseFrame, RenderSnapshot};
 use koshi_renderer::{resolve_hit_region, HitRegion};
 
 use crate::mouse::MouseAction;
-use crate::Client;
+use crate::{is_focused_pane_floating, Client};
 
 #[cfg(test)]
 mod tests;
@@ -34,8 +37,13 @@ pub(crate) struct KeybindingHintPopupState {
     /// `content` on the last body row
     /// ([`find_shown_keybinding_hint_popup`](Client::find_shown_keybinding_hint_popup)).
     first_shown_row_index: usize,
-    /// The rows the popup lists, built from `source_mode_keymap_hints`.
+    /// The rows the popup lists, built from `source_mode_keymap_hints` in
+    /// rows `text_column_count` cells wide.
     content: Arc<KeybindingHintPopupContent>,
+    /// The text width `content` was built for: the text width of the popup on
+    /// the viewport
+    /// ([`KeybindingHintPopupLayout::get_text_column_count`](koshi_renderer::keybinding_hint_popup::KeybindingHintPopupLayout::get_text_column_count)).
+    text_column_count: u16,
     /// The hint data of every mode in `LockMode::ALL`, the mode under the
     /// popup first, then the others in `LockMode::ALL` order.
     source_mode_keymap_hints: Vec<(LockMode, KeymapHints)>,
@@ -55,33 +63,68 @@ impl Client {
 
     /// Open the popup scrolled to its first row, with the rows of every mode
     /// as the hint bar lists them while the focused pane is floating or not
-    /// (`is_focused_pane_floating`). It drops an open key sequence and every
-    /// gesture a held button drives
+    /// (`is_focused_pane_floating`), in the popup's text width on the
+    /// viewport. It drops an open key sequence and every gesture a held
+    /// button drives
     /// ([`end_held_mouse_gestures`](Self::end_held_mouse_gestures)).
     ///
     /// Opens nothing when the viewport has no room for the popup
     /// ([`find_keybinding_hint_popup_layout`]): a `12x30` viewport opens
     /// nothing.
     pub(crate) fn open_keybinding_hint_popup(&mut self, is_focused_pane_floating: bool) {
-        if find_keybinding_hint_popup_layout(self.viewport_size).is_none() {
+        let Some(popup_layout) = find_keybinding_hint_popup_layout(self.viewport_size) else {
             return;
-        }
+        };
+        let text_column_count = popup_layout.get_text_column_count();
         let source_mode_keymap_hints = self.list_popup_mode_keymap_hints(is_focused_pane_floating);
         self.end_held_mouse_gestures();
         self.pending_key_sequence = None;
         self.keybinding_hint_popup = Some(KeybindingHintPopupState {
             first_shown_row_index: 0,
-            content: Arc::new(build_popup_content(&source_mode_keymap_hints)),
+            content: Arc::new(build_popup_content(
+                &source_mode_keymap_hints,
+                text_column_count,
+            )),
+            text_column_count,
             source_mode_keymap_hints,
         });
     }
 
-    /// Close the popup and drop an open key sequence. Sends nothing. Does
-    /// nothing while the popup is closed.
-    pub(crate) fn close_keybinding_hint_popup(&mut self) {
-        if self.keybinding_hint_popup.take().is_some() {
-            self.pending_key_sequence = None;
+    /// Close the popup and drop an open key sequence, and return `true`.
+    /// Returns `false`, changing nothing, while the popup is closed.
+    pub(crate) fn close_keybinding_hint_popup(&mut self) -> bool {
+        if self.keybinding_hint_popup.take().is_none() {
+            return false;
         }
+        self.pending_key_sequence = None;
+        true
+    }
+
+    /// Fit the open popup to the viewport size `self.viewport_size`: close it
+    /// when the viewport has no room for it
+    /// ([`find_keybinding_hint_popup_layout`]), and build its rows again for
+    /// the popup's text width on the viewport when they were built for
+    /// another width. Does nothing while the popup is closed.
+    ///
+    /// Example: a resize from `80x24` to `20x24` builds the rows again in 12
+    /// cells, and `Ctrl+p` then takes two rows, `Ctrl+` and `p`.
+    pub(crate) fn fit_keybinding_hint_popup_to_viewport(&mut self) {
+        let Some(popup_layout) = find_keybinding_hint_popup_layout(self.viewport_size) else {
+            self.close_keybinding_hint_popup();
+            return;
+        };
+        let text_column_count = popup_layout.get_text_column_count();
+        let Some(keybinding_hint_popup) = self.keybinding_hint_popup.as_mut() else {
+            return;
+        };
+        if keybinding_hint_popup.text_column_count == text_column_count {
+            return;
+        }
+        keybinding_hint_popup.content = Arc::new(build_popup_content(
+            &keybinding_hint_popup.source_mode_keymap_hints,
+            text_column_count,
+        ));
+        keybinding_hint_popup.text_column_count = text_column_count;
     }
 
     /// Move the popup's first shown row by `scroll_step`: `RowUp` and
@@ -89,7 +132,8 @@ impl Client {
     /// Does nothing while the popup is closed.
     ///
     /// In a body of 6 rows over 20 rows, `PageDown` from row `0` shows row
-    /// `6` first, and a second `PageDown` shows row `12`, the last first row.
+    /// `6` first, a second `PageDown` shows row `12`, and a third shows row
+    /// `14`, the last first row.
     pub(crate) fn scroll_keybinding_hint_popup(
         &mut self,
         scroll_step: KeybindingHintPopupScrollStep,
@@ -138,24 +182,35 @@ impl Client {
     }
 
     /// Rebuild the popup's rows when the hint data of any mode differs from
-    /// the data they were built from, for the hint bar's view while the
-    /// focused pane is floating or not (`is_focused_pane_floating`). Keeps the
-    /// rows when nothing differs. Does nothing while the popup is closed.
+    /// the data they were built from, for the hint bar's view of the frame
+    /// `render_snapshot`: whether its focused pane is floating
+    /// ([`is_focused_pane_floating`]). Keeps the rows when nothing differs.
+    /// Does nothing, and reads nothing of `render_snapshot`, while the popup
+    /// is closed.
     ///
     /// Example: a `koshi lock --client` that locks this viewer under the open
     /// popup moves the `Locked` section first, titled `Locked (current)`.
-    pub(crate) fn update_keybinding_hint_popup_content(&mut self, is_focused_pane_floating: bool) {
+    pub(crate) fn update_keybinding_hint_popup_content(
+        &mut self,
+        render_snapshot: &RenderSnapshot,
+    ) {
         if self.keybinding_hint_popup.is_none() {
             return;
         }
-        let source_mode_keymap_hints = self.list_popup_mode_keymap_hints(is_focused_pane_floating);
+        let source_mode_keymap_hints = self.list_popup_mode_keymap_hints(is_focused_pane_floating(
+            &render_snapshot.session_snapshot,
+            &render_snapshot.client_snapshot,
+        ));
         let Some(keybinding_hint_popup) = self.keybinding_hint_popup.as_mut() else {
             return;
         };
         if keybinding_hint_popup.source_mode_keymap_hints == source_mode_keymap_hints {
             return;
         }
-        keybinding_hint_popup.content = Arc::new(build_popup_content(&source_mode_keymap_hints));
+        keybinding_hint_popup.content = Arc::new(build_popup_content(
+            &source_mode_keymap_hints,
+            keybinding_hint_popup.text_column_count,
+        ));
         keybinding_hint_popup.source_mode_keymap_hints = source_mode_keymap_hints;
     }
 
@@ -287,13 +342,15 @@ impl Client {
 }
 
 /// The popup's rows for `mode_keymap_hints`, each mode named by its keymap
-/// name ([`build_keybinding_hint_popup_content`]).
+/// name, in rows `text_column_count` cells wide
+/// ([`build_keybinding_hint_popup_content`]).
 fn build_popup_content(
     mode_keymap_hints: &[(LockMode, KeymapHints)],
+    text_column_count: u16,
 ) -> KeybindingHintPopupContent {
     let named_mode_keymap_hints: Vec<(&str, &KeymapHints)> = mode_keymap_hints
         .iter()
         .map(|(lock_mode, keymap_hints)| (lock_mode.get_keymap_name(), keymap_hints))
         .collect();
-    build_keybinding_hint_popup_content(&named_mode_keymap_hints)
+    build_keybinding_hint_popup_content(&named_mode_keymap_hints, text_column_count)
 }

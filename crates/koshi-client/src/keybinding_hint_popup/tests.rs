@@ -2,8 +2,9 @@
 //! mode it owns the keyboard in and the mode under it, the rows it lists and
 //! when they change, its scroll and the cut of its first shown row, the keys
 //! it binds and the unbound key that only closes it, the modes it stays open
-//! through, and the mouse events it takes and the ones it leaves to the normal
-//! path.
+//! through, the rows built again for a new text width, the actions `koshi
+//! actions run` runs over it, and the mouse events it takes and the ones it
+//! leaves to the normal path.
 //!
 //! Every frame here is `80x24`: the popup takes `(8, 1)` `64x21`, its close
 //! button `(68, 2)`, and its body `(9, 4)` `62x17`.
@@ -15,7 +16,7 @@ use std::time::Instant;
 use koshi_core::action::ActionReference;
 
 use koshi_core::action::ClientActionKind;
-use koshi_core::geometry::{Point, Size};
+use koshi_core::geometry::{Direction, Point, Size};
 use koshi_core::ids::PaneId;
 use koshi_core::key::{BindingModifierFlags, Key, KeyChord, NamedKey};
 use koshi_renderer::keybinding_hint_popup::KeybindingHintPopupRow;
@@ -27,6 +28,7 @@ use crate::input::tests::build_client_viewing;
 use crate::input::{KeyOutcome, RequestedClientActionFit};
 use crate::mouse::tests::{
     build_left_mouse_press, build_mouse_event, build_mouse_frame, build_plain_mouse_pane,
+    build_render_snapshot_from_mouse_frame,
 };
 use crate::tests::{build_core_fired_action, build_input_read_stamp, TEST_VIEWPORT_SIZE};
 
@@ -344,7 +346,9 @@ fn the_popup_stays_open_through_a_lock_a_link_drop_and_a_focus_loss_and_lists_th
         build_section_title_row("Normal (current)"),
         "the rows change at the next paint"
     );
-    client.update_keybinding_hint_popup_content(false);
+    client.update_keybinding_hint_popup_content(&build_render_snapshot_from_mouse_frame(
+        &mouse_frame,
+    ));
     assert_eq!(
         list_first_two_popup_rows(&client),
         vec![
@@ -364,7 +368,9 @@ fn an_unchanged_mode_keeps_the_rows_it_built() {
             .expect("the popup is open"),
     );
 
-    client.update_keybinding_hint_popup_content(false);
+    client.update_keybinding_hint_popup_content(&build_render_snapshot_from_mouse_frame(
+        &mouse_frame,
+    ));
 
     assert!(Arc::ptr_eq(
         &built_content,
@@ -372,6 +378,49 @@ fn an_unchanged_mode_keeps_the_rows_it_built() {
             .get_keybinding_hint_popup_content()
             .expect("the popup is open")
     ));
+}
+
+#[test]
+fn a_resize_builds_the_rows_again_for_the_new_text_width_and_scrolls_over_them() {
+    let mouse_frame = build_one_pane_frame();
+    let mut client = build_client_with_open_popup(&mouse_frame);
+    let wide_row_count = count_popup_rows(&client);
+    let narrow_size = Size {
+        column_count: 20,
+        row_count: 24,
+    };
+
+    client.set_viewport_size(narrow_size);
+
+    assert_eq!(
+        client
+            .get_keybinding_hint_popup_content()
+            .expect("the popup stays open")
+            .rows[..4]
+            .to_vec(),
+        vec![
+            build_section_title_row("Normal"),
+            build_section_title_row("(current)"),
+            build_binding_row("Ctrl+", "Lock"),
+            build_binding_row("l", ""),
+        ]
+    );
+    let narrow_row_count = count_popup_rows(&client);
+    assert!(
+        narrow_row_count > wide_row_count,
+        "the narrow rows wrap: {narrow_row_count} over {wide_row_count}"
+    );
+    for _ in 0..narrow_row_count {
+        client.scroll_keybinding_hint_popup(KeybindingHintPopupScrollStep::PageDown);
+    }
+    assert_eq!(
+        get_shown_first_row_index(&client),
+        narrow_row_count - BODY_ROW_COUNT,
+        "the last narrow row stops on the last body row"
+    );
+
+    client.set_viewport_size(TEST_VIEWPORT_SIZE);
+    assert_eq!(count_popup_rows(&client), wide_row_count);
 }
 
 #[test]
@@ -482,6 +531,37 @@ fn koshi_actions_run_toggles_in_every_mode_scrolls_only_in_the_popup_and_close_h
             "close-keybinding-hint-popup"
         ),
         RequestedClientActionFit::Runs
+    );
+}
+
+#[test]
+fn koshi_actions_run_over_the_popup_checks_any_other_action_against_the_mode_under_it() {
+    let mouse_frame = build_one_pane_frame();
+    let client = build_client_with_open_popup(&mouse_frame);
+    let fit = |client_action_kind, action_name| {
+        client.find_requested_client_action_fit(
+            client_action_kind,
+            &ActionReference::from_core_action_name(action_name).expect("valid core action name"),
+        )
+    };
+
+    assert_eq!(
+        fit(
+            ClientActionKind::ToggleNotificationCenter,
+            "toggle-notification-center"
+        ),
+        RequestedClientActionFit::Runs
+    );
+    assert_eq!(
+        fit(
+            ClientActionKind::SelectPaneTarget(Direction::Left),
+            "select-pane-target-left"
+        ),
+        RequestedClientActionFit::RunsOnlyIn {
+            refusal_help: "core:select-pane-target-left runs only in pane-placement mode; the \
+                client is in normal mode"
+                .to_owned(),
+        }
     );
 }
 

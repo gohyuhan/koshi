@@ -1023,7 +1023,7 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
     .collect();
 
     // The keybinding hint popup holds the keys that scroll and close it. Every
-    // other key closes the popup and acts in the mode under it.
+    // other key only closes the popup, and no pane gets it.
     let keybinding_hint_popup_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
         (
             parse_default_key_sequence("<Up>"),

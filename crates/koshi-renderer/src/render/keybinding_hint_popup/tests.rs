@@ -2,10 +2,12 @@
 //! title, the section title, key and label of each row, the rows from the
 //! scrolled row, the shown rows and row count on the bottom border only while
 //! the rows outgrow the body, a label cut with `…`, the row styles, the popup
-//! over the too-small overlay, the closed popup, and the listed rows.
+//! over the too-small overlay and the display width of its keys there, the
+//! closed popup, and the listed rows.
 
 use super::*;
 
+use ratatui::buffer::CellWidth;
 use ratatui::style::{Color, Modifier};
 
 use koshi_core::geometry::Size;
@@ -290,6 +292,27 @@ fn a_popup_draws_over_the_too_small_overlay() {
         format_body_binding_row("Ctrl+q", "Quit"),
         "the popup's row covers the overlay's middle row"
     );
+}
+
+#[test]
+fn a_key_drawn_over_the_too_small_overlay_takes_its_display_width() {
+    let render_snapshot = build_too_small_render_snapshot(FORTY_BY_TWELVE_SIZE);
+    let popup_content = KeybindingHintPopupContent {
+        rows: vec![build_binding_row("\u{17D8}", "Mark")],
+        key_column_count: 1,
+    };
+    let mut render_buffer = Buffer::empty(build_viewport_area(&render_snapshot));
+
+    render_popup_frame_rows(
+        &render_snapshot,
+        build_open_popup_viewer_chrome(0),
+        Some(&popup_content),
+        DrawnRows::Every,
+        &mut render_buffer,
+    );
+
+    assert_eq!(render_buffer[(6, 4)].symbol(), "\u{17D8}");
+    assert_eq!(render_buffer[(6, 4)].cell_width(), 1);
 }
 
 #[test]

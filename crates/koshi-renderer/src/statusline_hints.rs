@@ -539,16 +539,30 @@ fn build_action_ribbon(
 /// the names join with nothing: `←↓↑→`, `hjkl`. When any name is longer, a
 /// `|` separates every two names: `ENTER` and `f` read `ENTER|f`.
 pub(crate) fn format_ribbon_key_text(keys: &[Key]) -> String {
+    list_ribbon_key_text_pieces(keys).concat()
+}
+
+/// The key names of `keys` as [`format_ribbon_key_text`] joins them, one
+/// piece per key: each name but the last ends in `|`, and no name does when
+/// every name is one character. `PageUp` and `PageDown` give `PageUp|` and
+/// `PageDown`; `←` and `→` give `←` and `→`.
+pub(crate) fn list_ribbon_key_text_pieces(keys: &[Key]) -> Vec<String> {
     let key_names: Vec<String> = keys.iter().map(|key| format_key_name(*key)).collect();
     let is_every_key_name_one_character = key_names
         .iter()
         .all(|key_name| key_name.chars().count() == 1);
-    let key_name_separator = if is_every_key_name_one_character {
-        ""
-    } else {
-        "|"
-    };
-    key_names.join(key_name_separator)
+    let last_key_name_index = key_names.len().saturating_sub(1);
+    key_names
+        .into_iter()
+        .enumerate()
+        .map(|(key_name_index, key_name)| {
+            if is_every_key_name_one_character || key_name_index == last_key_name_index {
+                key_name
+            } else {
+                format!("{key_name}|")
+            }
+        })
+        .collect()
 }
 
 /// The modifier names of `modifier_flags` joined by `+`, in the order

@@ -3,7 +3,8 @@
 //! for it, the sections of the current mode first, the prefix sections in row
 //! order, the nested prefix section, the folded ribbon, the modifier group
 //! order, the skipped mode with no binding, the binding kept off the hint bar
-//! that the popup still lists, the key column, and the mode title.
+//! that the popup still lists, the key column, the rows wrapped to a narrow
+//! text width, and the mode title.
 
 use super::*;
 
@@ -15,6 +16,9 @@ use koshi_core::geometry::Point;
 use koshi_core::key::{BindingModifierFlags, Key, KeySequence, NamedKey};
 
 use crate::snapshot::HintBinding;
+
+/// A text width that fits every row of these tests on one row.
+const WIDE_TEXT_COLUMN_COUNT: u16 = 76;
 
 /// A default binding of `key_chords` in press order, labeled `action_label`,
 /// in the [`HintTier::Other`] hint tier.
@@ -234,11 +238,14 @@ fn content_lists_the_current_mode_first_then_its_prefix_sections_then_every_othe
         &[],
     );
 
-    let popup_content = build_keybinding_hint_popup_content(&[
-        ("normal", &normal_keymap_hints),
-        ("pane-placement", &KeymapHints::default()),
-        ("locked", &locked_keymap_hints),
-    ]);
+    let popup_content = build_keybinding_hint_popup_content(
+        &[
+            ("normal", &normal_keymap_hints),
+            ("pane-placement", &KeymapHints::default()),
+            ("locked", &locked_keymap_hints),
+        ],
+        WIDE_TEXT_COLUMN_COUNT,
+    );
 
     assert_eq!(
         popup_content,
@@ -279,7 +286,8 @@ fn a_key_that_fires_an_action_and_opens_longer_bindings_gets_its_own_section() {
         &[],
     );
 
-    let popup_content = build_keybinding_hint_popup_content(&[("normal", &keymap_hints)]);
+    let popup_content =
+        build_keybinding_hint_popup_content(&[("normal", &keymap_hints)], WIDE_TEXT_COLUMN_COUNT);
 
     assert_eq!(
         popup_content.rows,
@@ -295,10 +303,13 @@ fn a_key_that_fires_an_action_and_opens_longer_bindings_gets_its_own_section() {
 
 #[test]
 fn no_mode_with_a_binding_gives_no_row_and_a_zero_key_column() {
-    let popup_content = build_keybinding_hint_popup_content(&[
-        ("normal", &KeymapHints::default()),
-        ("locked", &KeymapHints::default()),
-    ]);
+    let popup_content = build_keybinding_hint_popup_content(
+        &[
+            ("normal", &KeymapHints::default()),
+            ("locked", &KeymapHints::default()),
+        ],
+        WIDE_TEXT_COLUMN_COUNT,
+    );
 
     assert_eq!(popup_content, KeybindingHintPopupContent::default());
 }
@@ -313,10 +324,13 @@ fn a_current_mode_with_no_binding_leaves_the_current_title_unshown() {
         &[],
     );
 
-    let popup_content = build_keybinding_hint_popup_content(&[
-        ("pane-placement", &KeymapHints::default()),
-        ("locked", &locked_keymap_hints),
-    ]);
+    let popup_content = build_keybinding_hint_popup_content(
+        &[
+            ("pane-placement", &KeymapHints::default()),
+            ("locked", &locked_keymap_hints),
+        ],
+        WIDE_TEXT_COLUMN_COUNT,
+    );
 
     assert_eq!(
         popup_content.rows,
@@ -336,7 +350,8 @@ fn a_binding_kept_off_the_hint_bar_is_listed() {
     toggle_hint_binding.is_shown_in_hint_bar = false;
     let keymap_hints = build_keymap_hints(vec![toggle_hint_binding], &[]);
 
-    let popup_content = build_keybinding_hint_popup_content(&[("locked", &keymap_hints)]);
+    let popup_content =
+        build_keybinding_hint_popup_content(&[("locked", &keymap_hints)], WIDE_TEXT_COLUMN_COUNT);
 
     assert_eq!(
         popup_content.rows,
@@ -344,6 +359,42 @@ fn a_binding_kept_off_the_hint_bar_is_listed() {
             build_section_title_row("Locked (current)"),
             build_binding_row("Alt+/", "Toggle Keybinding Hint Popup"),
         ]
+    );
+}
+
+#[test]
+fn a_narrow_text_width_wraps_keys_after_a_key_name_and_titles_and_labels_at_spaces() {
+    let keymap_hints = build_keymap_hints(
+        vec![
+            build_hint_binding(
+                &[build_named_chord(
+                    BindingModifierFlags::CTRL,
+                    NamedKey::Backspace,
+                )],
+                "Delete Word",
+            ),
+            build_hint_binding(&[build_chord(BindingModifierFlags::ALT, 'h')], "Focus"),
+            build_hint_binding(&[build_chord(BindingModifierFlags::ALT, 'l')], "Focus"),
+        ],
+        &[],
+    );
+
+    let popup_content = build_keybinding_hint_popup_content(&[("normal", &keymap_hints)], 12);
+
+    assert_eq!(
+        popup_content,
+        KeybindingHintPopupContent {
+            rows: vec![
+                build_section_title_row("Normal"),
+                build_section_title_row("(current)"),
+                build_binding_row("Ctrl+", "Delet"),
+                build_binding_row("BACKS", "e"),
+                build_binding_row("PACE", "Word"),
+                build_binding_row("Alt+h", "Focus"),
+                build_binding_row("l", ""),
+            ],
+            key_column_count: 5,
+        }
     );
 }
 

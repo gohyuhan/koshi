@@ -8,7 +8,8 @@
 //! given, the current mode first. Each mode gives one section with the keys
 //! of that mode in the hint bar's order, then one section per prefix key with
 //! the keys that continue it. The popup also lists the keys the hint bar
-//! leaves out, such as `Alt+/`:
+//! leaves out, such as `Alt+/`. Every row fits the popup's text width: a
+//! title, a key or a label too wide for its column wraps onto the next rows.
 //!
 //! ```text
 //! Normal (current)
@@ -29,11 +30,12 @@ use koshi_core::key::KeyChord;
 use crate::floating_chrome::{
     compute_floating_content_rect, compute_floating_titlebar, FLOATING_CHROME_SIZE,
 };
+use crate::notification::{wrap_text_rows, wrap_word_rows_up_to};
 use crate::render::get_text_width;
 use crate::snapshot::KeymapHints;
 use crate::statusline_hints::{
     format_modifier_names, format_ribbon_key_text, group_hint_entries, list_hint_entries,
-    HintListing,
+    list_ribbon_key_text_pieces, HintListing,
 };
 
 /// The title the popup's titlebar shows.
@@ -67,6 +69,15 @@ pub struct KeybindingHintPopupLayout {
     pub close_button_rect: Option<Rect>,
     /// The rows the content shows in, at least one row tall.
     pub body_rect: Rect,
+}
+
+impl KeybindingHintPopupLayout {
+    /// The cells of one body row that text takes: the body's columns less one
+    /// blank column on each side. A `78`-column body gives `76`.
+    #[must_use]
+    pub fn get_text_column_count(&self) -> u16 {
+        self.body_rect.size.column_count.saturating_sub(2)
+    }
 }
 
 /// The popup's layout on a viewer of `viewport_size`: `popup_rect` is 80% of
@@ -105,29 +116,60 @@ fn scale_cell_count(cell_count: u16, percent: u32) -> u16 {
     u16::try_from(scaled_cell_count).expect("a share of a u16 cell count fits in a u16")
 }
 
-/// The rows the popup lists, and the width of its key column.
+/// The rows the popup lists in one text width, and the width of its key
+/// column.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeybindingHintPopupContent {
-    /// Every row, top to bottom.
+    /// Every row, top to bottom. Each row's text fits the text width the
+    /// content was built for.
     pub rows: Vec<KeybindingHintPopupRow>,
-    /// The widest `key_text` of every binding row, in cells. Each label
-    /// starts this many cells plus two after the key column's first cell.
+    /// The cells of the key column: the widest key text of every ribbon, at
+    /// most half of the text width less the two-cell gap, rounded down. Each
+    /// label starts this many cells plus two after the key column's first
+    /// cell.
     pub key_column_count: u16,
 }
 
 /// One row of the popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeybindingHintPopupRow {
-    /// The title of a section: `Normal (current)`, or `Normal · Ctrl+p PANE`.
+    /// One row of the title of a section: `Normal (current)`, or
+    /// `Normal · Ctrl+p PANE`.
+    SectionTitle {
+        /// The title text on this row.
+        title_text: String,
+    },
+    /// One row of a ribbon of the hint bar: a row of its keys, then a row of
+    /// the label they show. A ribbon whose keys or label wrap takes one row
+    /// per wrapped row of the taller of the two. A row past the last row of
+    /// the keys has an empty `key_text`, and a row past the last row of the
+    /// label an empty `action_label`.
+    Binding {
+        /// The keys with their modifiers on this row: `Ctrl+p`, `←↓↑→`,
+        /// `Shift+Tab`.
+        key_text: String,
+        /// The action label, or the prefix label, on this row: `New Pane`,
+        /// `PANE`, `+3`.
+        action_label: String,
+    },
+    /// The blank row between two sections.
+    Blank,
+}
+
+/// One section title, ribbon or blank row of the popup, before it is wrapped
+/// to the text width.
+enum PopupEntry {
+    /// The title of a section.
     SectionTitle {
         /// The title text.
         title_text: String,
     },
-    /// One ribbon of the hint bar: the keys, then the label they show.
+    /// One ribbon of the hint bar.
     Binding {
-        /// The keys with their modifiers: `Ctrl+p`, `←↓↑→`, `Shift+Tab`.
-        key_text: String,
-        /// The action label, or the prefix label: `New Pane`, `PANE`, `+3`.
+        /// The pieces of the key text, in order, each a place where the key
+        /// text may wrap after it: `Ctrl+`, `PageUp|`, `PageDown`.
+        key_text_pieces: Vec<String>,
+        /// The action label, or the prefix label.
         action_label: String,
     },
     /// The blank row between two sections.
@@ -135,7 +177,8 @@ pub enum KeybindingHintPopupRow {
 }
 
 /// The popup's rows for `mode_keymap_hints`, each mode's keymap name with
-/// the hint data of that mode, the current mode first.
+/// the hint data of that mode, the current mode first, in rows
+/// `text_column_count` cells wide.
 ///
 /// Each mode with at least one binding gives, in this order:
 ///
@@ -151,11 +194,20 @@ pub enum KeybindingHintPopupRow {
 /// section. Example: `normal` with `<C-p> n` bound to `core:new-pane` gives
 /// `Normal (current)`, `Ctrl+p PANE`, a blank row, `Normal · Ctrl+p PANE` and
 /// `n New Pane`.
+///
+/// Every row then wraps to fit ([`wrap_text_rows`]): a title at its spaces in
+/// `text_column_count` cells, a label at its spaces in the cells right of the
+/// key column and its gap, and the keys after a modifier prefix or a key name
+/// in the key column ([`KeybindingHintPopupContent::key_column_count`]). A
+/// word or a key name wider than its column is cut between two graphemes.
+/// Example: in 12 cells, the key column is 5 cells, and `PageUp|PageDown`
+/// with `Move` gives the rows `PageU` `Move`, `p|`, `PageD` and `own`.
 #[must_use]
 pub fn build_keybinding_hint_popup_content(
     mode_keymap_hints: &[(&str, &KeymapHints)],
+    text_column_count: u16,
 ) -> KeybindingHintPopupContent {
-    let mut rows = Vec::new();
+    let mut popup_entries = Vec::new();
     for (mode_index, (mode_keymap_name, keymap_hints)) in mode_keymap_hints.iter().enumerate() {
         let mode_title = format_mode_title(mode_keymap_name);
         let mode_section_title = if mode_index == 0 {
@@ -165,7 +217,7 @@ pub fn build_keybinding_hint_popup_content(
         };
         let prefix_key_sequences = list_prefix_key_sequences(keymap_hints);
         append_key_sections(
-            &mut rows,
+            &mut popup_entries,
             keymap_hints,
             &prefix_key_sequences,
             &mode_title,
@@ -173,14 +225,54 @@ pub fn build_keybinding_hint_popup_content(
             &[],
         );
     }
-    let key_column_count = rows
+    let widest_key_column_count = popup_entries
         .iter()
-        .filter_map(|popup_row| match popup_row {
-            KeybindingHintPopupRow::Binding { key_text, .. } => Some(get_text_width(key_text)),
-            KeybindingHintPopupRow::SectionTitle { .. } | KeybindingHintPopupRow::Blank => None,
+        .filter_map(|popup_entry| match popup_entry {
+            PopupEntry::Binding {
+                key_text_pieces, ..
+            } => Some(get_text_width(&key_text_pieces.concat())),
+            PopupEntry::SectionTitle { .. } | PopupEntry::Blank => None,
         })
         .max()
         .unwrap_or(0);
+    let key_column_count = widest_key_column_count
+        .min(text_column_count.saturating_sub(KEY_LABEL_GAP_COLUMN_COUNT) / 2);
+    let label_column_count =
+        text_column_count.saturating_sub(key_column_count + KEY_LABEL_GAP_COLUMN_COUNT);
+    let mut rows = Vec::new();
+    for popup_entry in popup_entries {
+        match popup_entry {
+            PopupEntry::SectionTitle { title_text } => rows.extend(
+                wrap_text_rows(&title_text, text_column_count)
+                    .into_iter()
+                    .map(|title_row_text| KeybindingHintPopupRow::SectionTitle {
+                        title_text: title_row_text,
+                    }),
+            ),
+            PopupEntry::Binding {
+                key_text_pieces,
+                action_label,
+            } => {
+                let key_rows = wrap_word_rows_up_to(
+                    key_text_pieces.iter().map(String::as_str),
+                    "",
+                    key_column_count,
+                    usize::MAX,
+                );
+                let label_rows = wrap_text_rows(&action_label, label_column_count);
+                let ribbon_row_count = key_rows.len().max(label_rows.len());
+                let mut key_rows = key_rows.into_iter();
+                let mut label_rows = label_rows.into_iter();
+                for _ in 0..ribbon_row_count {
+                    rows.push(KeybindingHintPopupRow::Binding {
+                        key_text: key_rows.next().unwrap_or_default(),
+                        action_label: label_rows.next().unwrap_or_default(),
+                    });
+                }
+            }
+            PopupEntry::Blank => rows.push(KeybindingHintPopupRow::Blank),
+        }
+    }
     KeybindingHintPopupContent {
         rows,
         key_column_count,
@@ -192,7 +284,7 @@ pub fn build_keybinding_hint_popup_content(
 /// that `prefix_key_sequences` holds after `pending_chords`, in row order. Appends
 /// nothing when no entry continues `pending_chords`.
 fn append_key_sections(
-    rows: &mut Vec<KeybindingHintPopupRow>,
+    popup_entries: &mut Vec<PopupEntry>,
     keymap_hints: &KeymapHints,
     prefix_key_sequences: &BTreeSet<Vec<KeyChord>>,
     mode_title: &str,
@@ -207,20 +299,23 @@ fn append_key_sections(
     if modifier_groups.is_empty() {
         return;
     }
-    if !rows.is_empty() {
-        rows.push(KeybindingHintPopupRow::Blank);
+    if !popup_entries.is_empty() {
+        popup_entries.push(PopupEntry::Blank);
     }
-    rows.push(KeybindingHintPopupRow::SectionTitle {
+    popup_entries.push(PopupEntry::SectionTitle {
         title_text: section_title,
     });
     let mut opened_prefixes: Vec<(Vec<KeyChord>, String)> = Vec::new();
     for modifier_group in &modifier_groups {
         for action_ribbon in &modifier_group.action_ribbons {
-            rows.push(KeybindingHintPopupRow::Binding {
-                key_text: format_chord_text(
-                    &format_modifier_names(modifier_group.modifier_flags),
-                    &format_ribbon_key_text(&action_ribbon.keys),
-                ),
+            let modifier_names = format_modifier_names(modifier_group.modifier_flags);
+            let modifier_prefix =
+                (!modifier_names.is_empty()).then(|| format!("{modifier_names}+"));
+            popup_entries.push(PopupEntry::Binding {
+                key_text_pieces: modifier_prefix
+                    .into_iter()
+                    .chain(list_ribbon_key_text_pieces(&action_ribbon.keys))
+                    .collect(),
                 action_label: action_ribbon.action_label.clone(),
             });
             for key in &action_ribbon.keys {
@@ -238,7 +333,7 @@ fn append_key_sections(
             format_chord_sequence_text(&prefix_chords)
         );
         append_key_sections(
-            rows,
+            popup_entries,
             keymap_hints,
             prefix_key_sequences,
             mode_title,

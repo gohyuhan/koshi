@@ -578,7 +578,8 @@ fn find_placement_hover_tint(
 ///
 /// It does nothing for a zero-size area. When the active tab has no room for any
 /// pane (`is_every_pane_suppressed`), it blanks `viewport_area`, draws a centered too-small
-/// overlay, and returns, skipping the panes and both chrome rows.
+/// overlay, runs steps 15 and 16 below, and returns, skipping the panes and
+/// both chrome rows.
 ///
 /// Otherwise paints in this order:
 ///
@@ -723,6 +724,7 @@ pub fn render_frame(
             drawn_rows,
             screen_buffer,
         );
+        apply_display_widths(viewport_area, drawn_rows, screen_buffer);
         return;
     }
 
