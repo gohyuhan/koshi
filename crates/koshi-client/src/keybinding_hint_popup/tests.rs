@@ -424,6 +424,29 @@ fn a_resize_builds_the_rows_again_for_the_new_text_width_and_scrolls_over_them()
 }
 
 #[test]
+fn turning_mouse_selection_on_builds_the_rows_again() {
+    let mouse_frame = build_one_pane_frame();
+    let mut client = build_client_with_open_popup(&mouse_frame);
+    let built_content = Arc::clone(
+        client
+            .get_keybinding_hint_popup_content()
+            .expect("the popup is open"),
+    );
+
+    client.is_mouse_selection_enabled = true;
+    client.update_keybinding_hint_popup_content(&build_render_snapshot_from_mouse_frame(
+        &mouse_frame,
+    ));
+
+    assert!(!Arc::ptr_eq(
+        &built_content,
+        client
+            .get_keybinding_hint_popup_content()
+            .expect("the popup is open")
+    ));
+}
+
+#[test]
 fn the_popup_opens_over_the_tray_which_owns_the_keyboard_again_once_it_closes() {
     let (mouse_frame, _) = build_tray_mouse_frame(&[true]);
     let mut client = build_client_with_open_tray(&mouse_frame);

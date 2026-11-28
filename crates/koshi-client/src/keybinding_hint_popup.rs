@@ -29,7 +29,7 @@ use crate::{is_focused_pane_floating, Client};
 #[cfg(test)]
 mod tests;
 
-/// The open popup: its scroll, its rows, and the hint data it built them from.
+/// The open popup: its scroll, its rows, and the inputs it built them from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KeybindingHintPopupState {
     /// The row of `content` that the popup asks to show on its first body
@@ -37,16 +37,30 @@ pub(crate) struct KeybindingHintPopupState {
     /// `content` on the last body row
     /// ([`find_shown_keybinding_hint_popup`](Client::find_shown_keybinding_hint_popup)).
     first_shown_row_index: usize,
-    /// The rows the popup lists, built from `source_mode_keymap_hints` in
-    /// rows `text_column_count` cells wide.
+    /// The rows the popup lists, built for `hint_selection` in rows
+    /// `text_column_count` cells wide.
     content: Arc<KeybindingHintPopupContent>,
     /// The text width `content` was built for: the text width of the popup on
     /// the viewport
     /// ([`KeybindingHintPopupLayout::get_text_column_count`](koshi_renderer::keybinding_hint_popup::KeybindingHintPopupLayout::get_text_column_count)).
     text_column_count: u16,
-    /// The hint data of every mode in `LockMode::ALL`, the mode under the
-    /// popup first, then the others in `LockMode::ALL` order.
-    source_mode_keymap_hints: Vec<(LockMode, KeymapHints)>,
+    /// The inputs that selected the hint data `content` lists.
+    hint_selection: PopupHintSelection,
+}
+
+/// The inputs that select the hint data the popup lists from the viewer's
+/// keymap catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PopupHintSelection {
+    /// The mode under the popup, listed first
+    /// ([`get_input_mode_under_keybinding_hint_popup`](Client::get_input_mode_under_keybinding_hint_popup)).
+    under_popup_lock_mode: LockMode,
+    /// Whether mouse selection is on: `Mouse Select` then reads
+    /// `Mouse Unselect`.
+    is_mouse_selection_enabled: bool,
+    /// Whether the focused pane is floating: `Move Pane` then reads
+    /// `Move Floating Pane`.
+    is_focused_pane_floating: bool,
 }
 
 impl Client {
@@ -76,17 +90,14 @@ impl Client {
             return;
         };
         let text_column_count = popup_layout.get_text_column_count();
-        let source_mode_keymap_hints = self.list_popup_mode_keymap_hints(is_focused_pane_floating);
+        let hint_selection = self.build_popup_hint_selection(is_focused_pane_floating);
         self.end_held_mouse_gestures();
         self.pending_key_sequence = None;
         self.keybinding_hint_popup = Some(KeybindingHintPopupState {
             first_shown_row_index: 0,
-            content: Arc::new(build_popup_content(
-                &source_mode_keymap_hints,
-                text_column_count,
-            )),
+            content: Arc::new(self.build_popup_content(hint_selection, text_column_count)),
             text_column_count,
-            source_mode_keymap_hints,
+            hint_selection,
         });
     }
 
@@ -114,17 +125,21 @@ impl Client {
             return;
         };
         let text_column_count = popup_layout.get_text_column_count();
-        let Some(keybinding_hint_popup) = self.keybinding_hint_popup.as_mut() else {
+        let Some(hint_selection) = self
+            .keybinding_hint_popup
+            .as_ref()
+            .filter(|keybinding_hint_popup| {
+                keybinding_hint_popup.text_column_count != text_column_count
+            })
+            .map(|keybinding_hint_popup| keybinding_hint_popup.hint_selection)
+        else {
             return;
         };
-        if keybinding_hint_popup.text_column_count == text_column_count {
-            return;
+        let content = Arc::new(self.build_popup_content(hint_selection, text_column_count));
+        if let Some(keybinding_hint_popup) = self.keybinding_hint_popup.as_mut() {
+            keybinding_hint_popup.content = content;
+            keybinding_hint_popup.text_column_count = text_column_count;
         }
-        keybinding_hint_popup.content = Arc::new(build_popup_content(
-            &keybinding_hint_popup.source_mode_keymap_hints,
-            text_column_count,
-        ));
-        keybinding_hint_popup.text_column_count = text_column_count;
     }
 
     /// Move the popup's first shown row by `scroll_step`: `RowUp` and
@@ -181,12 +196,13 @@ impl Client {
         };
     }
 
-    /// Rebuild the popup's rows when the hint data of any mode differs from
-    /// the data they were built from, for the hint bar's view of the frame
-    /// `render_snapshot`: whether its focused pane is floating
-    /// ([`is_focused_pane_floating`]). Keeps the rows when nothing differs.
-    /// Does nothing, and reads nothing of `render_snapshot`, while the popup
-    /// is closed.
+    /// Rebuild the popup's rows when an input that selects their hint data
+    /// differs from the inputs they were built from: the mode under the
+    /// popup, whether mouse selection is on, and whether the focused pane of
+    /// the frame `render_snapshot` is floating ([`is_focused_pane_floating`]).
+    /// Keeps the rows, and reads no hint data, when no input differs. Does
+    /// nothing, and reads nothing of `render_snapshot`, while the popup is
+    /// closed.
     ///
     /// Example: a `koshi lock --client` that locks this viewer under the open
     /// popup moves the `Locked` section first, titled `Locked (current)`.
@@ -197,21 +213,23 @@ impl Client {
         if self.keybinding_hint_popup.is_none() {
             return;
         }
-        let source_mode_keymap_hints = self.list_popup_mode_keymap_hints(is_focused_pane_floating(
+        let hint_selection = self.build_popup_hint_selection(is_focused_pane_floating(
             &render_snapshot.session_snapshot,
             &render_snapshot.client_snapshot,
         ));
-        let Some(keybinding_hint_popup) = self.keybinding_hint_popup.as_mut() else {
+        let Some(text_column_count) = self
+            .keybinding_hint_popup
+            .as_ref()
+            .filter(|keybinding_hint_popup| keybinding_hint_popup.hint_selection != hint_selection)
+            .map(|keybinding_hint_popup| keybinding_hint_popup.text_column_count)
+        else {
             return;
         };
-        if keybinding_hint_popup.source_mode_keymap_hints == source_mode_keymap_hints {
-            return;
+        let content = Arc::new(self.build_popup_content(hint_selection, text_column_count));
+        if let Some(keybinding_hint_popup) = self.keybinding_hint_popup.as_mut() {
+            keybinding_hint_popup.content = content;
+            keybinding_hint_popup.hint_selection = hint_selection;
         }
-        keybinding_hint_popup.content = Arc::new(build_popup_content(
-            &source_mode_keymap_hints,
-            keybinding_hint_popup.text_column_count,
-        ));
-        keybinding_hint_popup.source_mode_keymap_hints = source_mode_keymap_hints;
     }
 
     /// The rows of the open popup, or `None` while it is closed.
@@ -256,33 +274,49 @@ impl Client {
         )
     }
 
-    /// The hint data of every mode in `LockMode::ALL` for the hint bar's view
-    /// while the focused pane is floating or not (`is_focused_pane_floating`):
-    /// the mode under the popup
-    /// ([`get_input_mode_under_keybinding_hint_popup`](Self::get_input_mode_under_keybinding_hint_popup))
-    /// first, then the others in `LockMode::ALL` order.
-    fn list_popup_mode_keymap_hints(
+    /// The inputs that select the popup's hint data now, with the focused
+    /// pane floating or not (`is_focused_pane_floating`).
+    fn build_popup_hint_selection(&self, is_focused_pane_floating: bool) -> PopupHintSelection {
+        PopupHintSelection {
+            under_popup_lock_mode: self.get_input_mode_under_keybinding_hint_popup(),
+            is_mouse_selection_enabled: self.is_mouse_selection_enabled,
+            is_focused_pane_floating,
+        }
+    }
+
+    /// The popup's rows for `hint_selection` in rows `text_column_count`
+    /// cells wide ([`build_keybinding_hint_popup_content`]): the hint data of
+    /// every mode in `LockMode::ALL` from the keymap catalog, each mode named
+    /// by its keymap name, the mode under the popup first, then the others in
+    /// `LockMode::ALL` order.
+    fn build_popup_content(
         &self,
-        is_focused_pane_floating: bool,
-    ) -> Vec<(LockMode, KeymapHints)> {
-        let current_lock_mode = self.get_input_mode_under_keybinding_hint_popup();
-        std::iter::once(current_lock_mode)
+        hint_selection: PopupHintSelection,
+        text_column_count: u16,
+    ) -> KeybindingHintPopupContent {
+        let under_popup_lock_mode = hint_selection.under_popup_lock_mode;
+        let mode_keymap_hints: Vec<(&str, KeymapHints)> = std::iter::once(under_popup_lock_mode)
             .chain(
                 LockMode::ALL
                     .into_iter()
-                    .filter(|lock_mode| *lock_mode != current_lock_mode),
+                    .filter(|lock_mode| *lock_mode != under_popup_lock_mode),
             )
             .map(|lock_mode| {
                 (
-                    lock_mode,
+                    lock_mode.get_keymap_name(),
                     self.keymap_catalog.build_frame_hints(
                         lock_mode,
-                        self.is_mouse_selection_enabled,
-                        is_focused_pane_floating,
+                        hint_selection.is_mouse_selection_enabled,
+                        hint_selection.is_focused_pane_floating,
                     ),
                 )
             })
-            .collect()
+            .collect();
+        let named_mode_keymap_hints: Vec<(&str, &KeymapHints)> = mode_keymap_hints
+            .iter()
+            .map(|(mode_keymap_name, keymap_hints)| (*mode_keymap_name, keymap_hints))
+            .collect();
+        build_keybinding_hint_popup_content(&named_mode_keymap_hints, text_column_count)
     }
 
     /// Answer `mouse_input` against `mouse_frame`, the frame this viewer last
@@ -339,18 +373,4 @@ impl Client {
             | MouseKind::Motion => is_on_popup.then(Vec::new),
         }
     }
-}
-
-/// The popup's rows for `mode_keymap_hints`, each mode named by its keymap
-/// name, in rows `text_column_count` cells wide
-/// ([`build_keybinding_hint_popup_content`]).
-fn build_popup_content(
-    mode_keymap_hints: &[(LockMode, KeymapHints)],
-    text_column_count: u16,
-) -> KeybindingHintPopupContent {
-    let named_mode_keymap_hints: Vec<(&str, &KeymapHints)> = mode_keymap_hints
-        .iter()
-        .map(|(lock_mode, keymap_hints)| (lock_mode.get_keymap_name(), keymap_hints))
-        .collect();
-    build_keybinding_hint_popup_content(&named_mode_keymap_hints, text_column_count)
 }
