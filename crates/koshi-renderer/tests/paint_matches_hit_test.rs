@@ -35,16 +35,19 @@ use koshi_layout::mode::LayoutMode;
 use koshi_layout::regions::SolvedRegions;
 use koshi_layout::solver::{solve_layout_with_sizing, PaneSizing, StackHeader};
 use koshi_layout::tree::LayoutNode;
+use koshi_renderer::keybinding_hint_popup::{
+    find_keybinding_hint_popup_layout, KeybindingHintPopupContent, KeybindingHintPopupRow,
+};
 use koshi_renderer::notification::{
     NotificationCenterEntries, NotificationCenterEntry, NotificationToastContent,
     NotificationToastView, NotificationView, ToastTextRowCache,
 };
 use koshi_renderer::snapshot::{
     ClientSnapshot, CommittedRegions, CursorSnapshot, DrawnNotifications, FloatingPane,
-    FloatingPaneMoveDraft, FloatingPaneSlot, FloatingPaneTray, GridView, KeymapHints,
-    LayoutAreaSnapshot, MouseFrame, NotificationButton, NotificationCenter, NotificationToast,
-    PaneSlot, PaneSnapshot, PeerSnapshot, PlacementHandleHover, RenderSnapshot, ScrollbackMetadata,
-    SessionSnapshot, TabMetadata, TabSnapshot, ViewerChrome,
+    FloatingPaneMoveDraft, FloatingPaneSlot, FloatingPaneTray, GridView, KeybindingHintPopup,
+    KeymapHints, LayoutAreaSnapshot, MouseFrame, NotificationButton, NotificationCenter,
+    NotificationToast, PaneSlot, PaneSnapshot, PeerSnapshot, PlacementHandleHover, RenderSnapshot,
+    ScrollbackMetadata, SessionSnapshot, TabMetadata, TabSnapshot, ViewerChrome,
 };
 use koshi_renderer::theme::Theme;
 use koshi_renderer::{
@@ -314,6 +317,7 @@ fn paint_render_snapshot_with_notifications(
         None,
         None,
         notification_view,
+        None,
         DrawnRows::Every,
         &mut screen_buffer,
     );
@@ -475,6 +479,11 @@ fn every_cell_classifies_as_what_was_painted() {
                         "notification region at ({column_index}, {row_index}) in a frame with no notification"
                     );
                 }
+                HitRegion::KeybindingHintPopupClose | HitRegion::KeybindingHintPopup => {
+                    panic!(
+                        "keybinding hint popup region at ({column_index}, {row_index}) in a frame with no open popup"
+                    );
+                }
                 HitRegion::StackHeader { pane_id } => {
                     assert_eq!(pane_id, collapsed_pane_id);
                     assert_eq!(
@@ -508,6 +517,100 @@ fn every_cell_classifies_as_what_was_painted() {
             TEST_VIEWPORT_SIZE.column_count * 12
                 - EFFECTIVE_LAYOUT_SIZE.column_count * EFFECTIVE_LAYOUT_SIZE.row_count
         )
+    );
+}
+
+#[test]
+fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
+    let (render_snapshot, ..) = build_tiled_frame();
+    let committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0);
+    let viewer_chrome = ViewerChrome {
+        keybinding_hint_popup: Some(KeybindingHintPopup {
+            first_shown_row_index: 0,
+        }),
+        ..ViewerChrome::default()
+    };
+    let popup_content = KeybindingHintPopupContent {
+        rows: vec![KeybindingHintPopupRow::Binding {
+            key_text: "Alt+/".to_owned(),
+            action_label: "Toggle Keybinding Hint Popup".to_owned(),
+        }],
+        key_column_count: 5,
+    };
+    let viewport_area = build_viewport_area(TEST_VIEWPORT_SIZE);
+    let mut screen_buffer = Buffer::empty(viewport_area);
+    render_frame(
+        &build_frame_geometry(
+            &render_snapshot,
+            &committed_regions,
+            viewer_chrome,
+            viewport_area,
+            &Theme::default(),
+        ),
+        &KeymapHints::default(),
+        None,
+        ImageRenderMode::Placeholder,
+        &[],
+        None,
+        None,
+        NotificationView {
+            center_entries: &NotificationCenterEntries::default(),
+            dropped_entry_count: 0,
+            shown_toast: None,
+        },
+        Some(&popup_content),
+        DrawnRows::Every,
+        &mut screen_buffer,
+    );
+    let mouse_frame = MouseFrame::from_snapshot(
+        &render_snapshot,
+        committed_regions,
+        viewer_chrome,
+        DrawnNotifications::default(),
+        koshi_renderer::PaintedClientChipGroups::default(),
+    );
+    let frame_layout = mouse_frame.build_frame_layout();
+    let popup_layout = find_keybinding_hint_popup_layout(TEST_VIEWPORT_SIZE)
+        .expect("the test viewport fits the popup");
+    let close_button_rect = popup_layout
+        .close_button_rect
+        .expect("the popup's titlebar has room for its close button");
+
+    let mut popup_cell_count = 0_u32;
+    for row_index in 0..TEST_VIEWPORT_SIZE.row_count {
+        for column_index in 0..TEST_VIEWPORT_SIZE.column_count {
+            let screen_point = Point {
+                column: column_index,
+                row: row_index,
+            };
+            let hit_region = resolve_hit_region(frame_layout, screen_point);
+            if close_button_rect.is_point_inside(screen_point) {
+                assert_eq!(hit_region, HitRegion::KeybindingHintPopupClose);
+                assert_eq!(screen_buffer[(column_index, row_index)].symbol(), "✕");
+            } else if popup_layout.popup_rect.is_point_inside(screen_point) {
+                assert_eq!(
+                    hit_region,
+                    HitRegion::KeybindingHintPopup,
+                    "({column_index}, {row_index})"
+                );
+                popup_cell_count += 1;
+            } else {
+                assert!(
+                    !matches!(
+                        hit_region,
+                        HitRegion::KeybindingHintPopup | HitRegion::KeybindingHintPopupClose
+                    ),
+                    "popup region outside the popup at ({column_index}, {row_index})"
+                );
+            }
+        }
+    }
+    // The 48x12 popup of a 60x14 viewport, less its close button.
+    assert_eq!(popup_cell_count, 48 * 12 - 1);
+    assert_eq!(
+        get_row_text(&screen_buffer, 4, 8, 13),
+        "Alt+/",
+        "the popup's first body row"
     );
 }
 

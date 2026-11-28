@@ -6222,6 +6222,115 @@ fn a_typed_key_and_a_paste_go_up_tagged_with_the_painted_move_count() {
     );
 }
 
+/// A paste and `q` over the open keybinding hint popup each close it and go
+/// to no pane. The `a` typed after the popup closed goes up.
+#[test]
+fn a_paste_a_text_only_key_and_an_unbound_key_over_the_keybinding_hint_popup_only_close_it() {
+    let mut client = build_test_client();
+    let client_id = client.get_client_id();
+    let mut control_socket = build_test_control_socket();
+
+    client.open_keybinding_hint_popup(false);
+    process_runtime_input(
+        &mut client,
+        &mut control_socket.uplink,
+        RuntimeEvent::HostPaste {
+            client_id,
+            pasted_text: String::from("ls"),
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        client.get_keybinding_hint_popup_content(),
+        None,
+        "the paste closes it"
+    );
+    client.open_keybinding_hint_popup(false);
+    process_runtime_input(
+        &mut client,
+        &mut control_socket.uplink,
+        RuntimeEvent::KeyInput {
+            client_id,
+            key_input: build_text_only_key_input(KeyEventKind::Release),
+        },
+        Instant::now(),
+    );
+    assert!(
+        client.get_keybinding_hint_popup_content().is_some(),
+        "a release keeps it open"
+    );
+    process_runtime_input(
+        &mut client,
+        &mut control_socket.uplink,
+        RuntimeEvent::KeyInput {
+            client_id,
+            key_input: build_text_only_key_input(KeyEventKind::Press),
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        client.get_keybinding_hint_popup_content(),
+        None,
+        "a key that only carries text closes it"
+    );
+    client.open_keybinding_hint_popup(false);
+    for typed_character in ['q', 'a'] {
+        process_runtime_input(
+            &mut client,
+            &mut control_socket.uplink,
+            RuntimeEvent::KeyInput {
+                client_id,
+                key_input: crate::tests::build_key_input_for_chord(build_plain_chord(
+                    typed_character,
+                )),
+            },
+            Instant::now(),
+        );
+    }
+
+    let sentinel_request_id = control_socket
+        .uplink
+        .send_request(IpcRequestKind::Discovery);
+    let mut sent_input_request_kinds = Vec::new();
+    loop {
+        let request: IpcRequest = control_socket
+            .session_connection
+            .recv()
+            .expect("read the next request");
+        if request.request_id == sentinel_request_id {
+            break;
+        }
+        if matches!(
+            request.request_kind,
+            IpcRequestKind::Keyboard { .. } | IpcRequestKind::Paste { .. }
+        ) {
+            sent_input_request_kinds.push(request.request_kind);
+        }
+    }
+    assert_eq!(
+        sent_input_request_kinds,
+        vec![IpcRequestKind::Keyboard {
+            key_inputs: vec![crate::tests::build_key_input_for_chord(build_plain_chord(
+                'a'
+            ))],
+            painted_input_pane_moved_by_others_count: 0,
+        }]
+    );
+}
+
+/// A key of `key_event_kind` that carries the text `é` and no key a binding
+/// can name.
+fn build_text_only_key_input(key_event_kind: KeyEventKind) -> KeyInput {
+    KeyInput {
+        key: KeyIdentity::Codepoint(TEXT_ONLY_KEY_CODEPOINT),
+        key_event_kind,
+        shifted_key: None,
+        base_layout_key: None,
+        associated_text: "é".to_string(),
+        modifier_flags: KeyModifierFlags::NONE,
+    }
+}
+
 /// The input thread reads `a` while the screen shows a frame with move count
 /// `0`. The loop then paints a frame with move count `3` before it takes the
 /// read: `a` goes up tagged `0`.
@@ -11385,6 +11494,109 @@ fn a_lock_key_during_a_redial_is_dropped_and_switches_nothing() {
     assert_eq!(held_inputs, Vec::new());
     assert_eq!(viewer.client.get_lock_mode(), LockMode::Normal);
     assert_eq!(viewer.client.get_pending_lock_command_id(), None);
+}
+
+#[test]
+fn keybinding_hint_popup_bindings_with_no_link_run_on_the_viewer_and_are_held_as_nothing() {
+    let mut client = build_test_client();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let uplink = build_test_uplink(request_sender);
+    let mut link_recoveries = [
+        LinkRecovery::Redial(RedialSchedule::from_link_drop_at(Instant::now())),
+        LinkRecovery::RestartRejoin {
+            input_hold: Some(InputHold::default()),
+        },
+    ];
+
+    for link_recovery in &mut link_recoveries {
+        for action_name in [
+            "toggle-keybinding-hint-popup",
+            "scroll-keybinding-hint-popup-down",
+        ] {
+            assert_eq!(
+                hold_fired_binding(
+                    link_recovery,
+                    &mut client,
+                    &uplink,
+                    build_core_fired_action(action_name)
+                ),
+                ControlFlow::Continue(())
+            );
+        }
+        assert_eq!(
+            client
+                .find_shown_keybinding_hint_popup()
+                .map(
+                    |shown_keybinding_hint_popup| shown_keybinding_hint_popup.first_shown_row_index
+                ),
+            Some(1),
+            "the toggle opens the popup and the step scrolls it"
+        );
+        assert_eq!(
+            hold_fired_binding(
+                link_recovery,
+                &mut client,
+                &uplink,
+                build_core_fired_action("close-keybinding-hint-popup"),
+            ),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(client.get_keybinding_hint_popup_content(), None);
+    }
+
+    let [_, LinkRecovery::RestartRejoin {
+        input_hold: Some(input_hold),
+    }] = &link_recoveries
+    else {
+        panic!("holding never changes the recovery or ends the hold");
+    };
+    assert_eq!(input_hold.held_inputs, Vec::new());
+    assert_eq!(
+        request_receiver.try_recv().err(),
+        Some(mpsc::TryRecvError::Empty)
+    );
+}
+
+#[test]
+fn a_restart_drops_a_text_only_key_that_closes_the_keybinding_hint_popup() {
+    let mut viewer = TestViewerWithoutLink::new();
+    let client_id = viewer.client.get_client_id();
+    viewer.client.open_keybinding_hint_popup(false);
+    assert!(viewer.client.get_keybinding_hint_popup_content().is_some());
+    viewer.queue_incoming_event(Incoming::Input(Box::new(TerminalInput {
+        runtime_events: vec![
+            RuntimeEvent::KeyInput {
+                client_id,
+                key_input: build_text_only_key_input(KeyEventKind::Press),
+            },
+            build_key_press_runtime_event(&viewer.client, build_plain_chord('b')),
+        ],
+        read_stamp: build_input_read_stamp(Instant::now()),
+    })));
+    let (joined_answer, _session_connection) = build_joined_answer(client_id);
+    viewer.queue_incoming_event(joined_answer);
+    let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
+        build_blocked_attempt();
+
+    let stretch_result = viewer.run_without_link(
+        LinkRecovery::RestartRejoin {
+            input_hold: Some(InputHold::default()),
+        },
+        Vec::new(),
+        attempt_rejoin,
+    );
+
+    let Ok((_joined_session, held_inputs)) = stretch_result else {
+        panic!("the queued join ends the stretch");
+    };
+    assert_eq!(viewer.client.get_keybinding_hint_popup_content(), None);
+    assert_eq!(
+        held_inputs,
+        vec![HeldInput::Keyboard {
+            key_inputs: build_key_inputs_for_text("b"),
+            painted_input_pane_moved_by_others_count: 0
+        }]
+    );
 }
 
 #[test]
@@ -17643,6 +17855,34 @@ fn a_requested_notification_center_toggle_opens_the_center_and_answers_ok() {
         None
     );
 
+    assert_eq!(client.get_active_input_mode(), LockMode::NotificationCenter);
+    assert_eq!(
+        request_receiver.try_recv().err(),
+        Some(mpsc::TryRecvError::Empty)
+    );
+}
+
+#[test]
+fn a_requested_notification_center_toggle_over_the_keybinding_hint_popup_closes_it_and_opens_the_center(
+) {
+    let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
+    let mut client = build_client_viewing(&mouse_frame);
+    client.open_keybinding_hint_popup(false);
+    assert!(client.get_keybinding_hint_popup_content().is_some());
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+
+    assert_eq!(
+        uplink.run_requested_client_action(
+            &mut client,
+            &ActionReference::from_core_action_name("toggle-notification-center")
+                .expect("valid name"),
+            Some(&mouse_frame),
+        ),
+        None
+    );
+
+    assert_eq!(client.get_keybinding_hint_popup_content(), None);
     assert_eq!(client.get_active_input_mode(), LockMode::NotificationCenter);
     assert_eq!(
         request_receiver.try_recv().err(),

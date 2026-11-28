@@ -564,11 +564,13 @@ pub struct ModeBindings {
 /// unlock, quit, and mouse-select in `locked` mode, the placement actions in
 /// the `pane-placement` mode, the chooser actions in the `pane-move-choice`
 /// mode, the floating pane move actions in the `floating-pane-move` mode, the
-/// tray actions in the `floating-pane-tray` mode, and the notification center
-/// actions in the `notification-center` mode.
+/// tray actions in the `floating-pane-tray` mode, the notification center
+/// actions in the `notification-center` mode, and the keybinding hint popup
+/// actions in the `keybinding-hint-popup` mode. Every mode binds `<A-/>` to
+/// `core:toggle-keybinding-hint-popup`.
 ///
 /// Sequences written with `<leader>` resolve against `leader`: rebinding the
-/// leader moves them. Explicit chords — `<A-f>`, `<A-n>`, the reserved unlock, and
+/// leader moves them. Explicit chords — `<A-f>`, `<A-n>`, `<A-/>`, the reserved unlock, and
 /// the `Tab`/`Shift+Tab` pair — are written literally and never move.
 ///
 /// Under the default `C-` leader every `normal` and `locked` sequence OPENS
@@ -584,8 +586,9 @@ pub struct ModeBindings {
 /// `<C-t>`. Placement actions live in the `pane-placement` mode, the
 /// chooser's `t`, `f`, Enter and Esc in the `pane-move-choice` mode, the
 /// floating pane move keys in the `floating-pane-move` mode, the tray keys in
-/// the `floating-pane-tray` mode, and the notification center keys in the
-/// `notification-center` mode. An
+/// the `floating-pane-tray` mode, the notification center keys in the
+/// `notification-center` mode, and the keybinding hint popup keys in the
+/// `keybinding-hint-popup` mode. An
 /// action choice with a fixed set of values is part of the action
 /// name (`new-pane-left`, `select-pane-target-left`). Any key here can be
 /// rebound from `keybinding.kdl`.
@@ -765,6 +768,11 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             parse_default_key_sequence("<S-Tab>"),
             build_bound_action("previous-tab"),
         ),
+        // `Alt+/` opens the keybinding hint popup over this mode, and closes it.
+        (
+            parse_default_key_sequence("<A-/>"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
     ]
     .into_iter()
     .collect();
@@ -784,6 +792,11 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
         (
             parse_default_key_sequence("<leader>g"),
             build_bound_action("mouse-select"),
+        ),
+        // `Alt+/` opens the keybinding hint popup over this mode, and closes it.
+        (
+            parse_default_key_sequence("<A-/>"),
+            build_bound_action("toggle-keybinding-hint-popup"),
         ),
     ]
     .into_iter()
@@ -855,6 +868,11 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
                     parse_default_key_sequence("<Esc>"),
                     build_bound_action("cancel-pane-placement"),
                 ),
+                // `Alt+/` opens the keybinding hint popup over this mode, and closes it.
+                (
+                    parse_default_key_sequence("<A-/>"),
+                    build_bound_action("toggle-keybinding-hint-popup"),
+                ),
             ])
             .collect();
 
@@ -876,6 +894,11 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
         (
             parse_default_key_sequence("<Esc>"),
             build_bound_action("cancel-pane-move-choice"),
+        ),
+        // `Alt+/` opens the keybinding hint popup over this mode, and closes it.
+        (
+            parse_default_key_sequence("<A-/>"),
+            build_bound_action("toggle-keybinding-hint-popup"),
         ),
     ]
     .into_iter()
@@ -914,6 +937,11 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             parse_default_key_sequence("<Esc>"),
             build_bound_action("cancel-floating-pane-move"),
         ),
+        // `Alt+/` opens the keybinding hint popup over this mode, and closes it.
+        (
+            parse_default_key_sequence("<A-/>"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
     ]
     .into_iter()
     .collect();
@@ -951,6 +979,11 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             parse_default_key_sequence("<leader>p w"),
             build_bound_action("toggle-floating-pane-tray"),
         ),
+        // `Alt+/` opens the keybinding hint popup over this mode, and closes it.
+        (
+            parse_default_key_sequence("<A-/>"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
     ]
     .into_iter()
     .collect();
@@ -979,6 +1012,42 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
         (
             parse_default_key_sequence("<A-n>"),
             build_bound_action("toggle-notification-center"),
+        ),
+        // `Alt+/` opens the keybinding hint popup over this mode, and closes it.
+        (
+            parse_default_key_sequence("<A-/>"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    // The keybinding hint popup holds the keys that scroll and close it. Every
+    // other key only closes the popup, and no pane gets it.
+    let keybinding_hint_popup_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
+        (
+            parse_default_key_sequence("<Up>"),
+            build_bound_action("scroll-keybinding-hint-popup-up"),
+        ),
+        (
+            parse_default_key_sequence("<Down>"),
+            build_bound_action("scroll-keybinding-hint-popup-down"),
+        ),
+        (
+            parse_default_key_sequence("<PageUp>"),
+            build_bound_action("scroll-keybinding-hint-popup-page-up"),
+        ),
+        (
+            parse_default_key_sequence("<PageDown>"),
+            build_bound_action("scroll-keybinding-hint-popup-page-down"),
+        ),
+        (
+            parse_default_key_sequence("<Esc>"),
+            build_bound_action("close-keybinding-hint-popup"),
+        ),
+        (
+            parse_default_key_sequence("<A-/>"),
+            build_bound_action("toggle-keybinding-hint-popup"),
         ),
     ]
     .into_iter()
@@ -1031,6 +1100,13 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             ModeName::from_text(LockMode::NotificationCenter.get_keymap_name()),
             ModeBindings {
                 bound_action_by_key_sequence: notification_center_mode_bindings,
+                removed_key_sequences: BTreeSet::new(),
+            },
+        ),
+        (
+            ModeName::from_text(LockMode::KeybindingHintPopup.get_keymap_name()),
+            ModeBindings {
+                bound_action_by_key_sequence: keybinding_hint_popup_mode_bindings,
                 removed_key_sequences: BTreeSet::new(),
             },
         ),

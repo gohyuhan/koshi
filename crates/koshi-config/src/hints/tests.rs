@@ -60,8 +60,8 @@ fn build_hint_catalog_with_config(keybindings_config: &KeybindingsConfig) -> Key
 fn normal_mode_joins_defaults_to_hint_labels_and_tiers() {
     let hints = build_default_hint_catalog().build_frame_hints(LockMode::Normal, false, false);
 
-    // All 33 shipped normal-mode bindings fire in this build.
-    assert_eq!(hints.hint_bindings.len(), 33);
+    // All 34 shipped normal-mode bindings fire in this build.
+    assert_eq!(hints.hint_bindings.len(), 34);
 
     let pane_prefix_chord = build_character_chord(BindingModifierFlags::CTRL, 'p');
     // Each case: the key, then the label and the tier its hint carries.
@@ -103,6 +103,7 @@ fn normal_mode_joins_defaults_to_hint_labels_and_tiers() {
                 hint_tier,
                 is_user_authored: false,
                 is_pinned: false,
+                is_shown_in_hint_bar: true,
             }
         );
     }
@@ -156,9 +157,9 @@ fn quit_binding_surfaces_in_both_modes() {
 #[test]
 fn locked_mode_pins_the_reserved_unlock() {
     let hints = build_default_hint_catalog().build_frame_hints(LockMode::Locked, false, false);
-    // The reserved unlock (the same `<C-l>` that locks in normal mode), and
-    // the quit and mouse-select chords.
-    assert_eq!(hints.hint_bindings.len(), 3);
+    // The reserved unlock (the same `<C-l>` that locks in normal mode), the
+    // quit and mouse-select chords, and the keybinding hint popup toggle.
+    assert_eq!(hints.hint_bindings.len(), 4);
     let hint_binding = hints
         .hint_bindings
         .iter()
@@ -249,9 +250,14 @@ fn pane_placement_mode_hints_expose_every_rebindable_placement_action() {
             "Cancel Pane Placement",
             HintTier::Essential,
         ),
+        (
+            KeyChord::from_parts(BindingModifierFlags::ALT, Key::Char('/')),
+            "Toggle Keybinding Hint Popup",
+            HintTier::Other,
+        ),
     ];
 
-    assert_eq!(hints.hint_bindings.len(), 14);
+    assert_eq!(hints.hint_bindings.len(), 15);
     for (key_chord, action_label, hint_tier) in expected_hint_bindings {
         let key_sequence = KeySequence::from(key_chord);
         let hint_binding = hints
@@ -267,6 +273,7 @@ fn pane_placement_mode_hints_expose_every_rebindable_placement_action() {
                 hint_tier,
                 is_user_authored: false,
                 is_pinned: false,
+                is_shown_in_hint_bar: action_label != "Toggle Keybinding Hint Popup",
             }
         );
     }
@@ -538,7 +545,7 @@ fn a_user_binding_takes_the_default_key_and_shows_as_user_set() {
     let hints = hint_catalog.build_frame_hints(LockMode::Normal, false, false);
 
     // The user entry replaces the default on that key rather than adding one.
-    assert_eq!(hints.hint_bindings.len(), 33);
+    assert_eq!(hints.hint_bindings.len(), 34);
     let hint_binding = hints
         .hint_bindings
         .iter()
@@ -565,7 +572,7 @@ fn a_user_removal_drops_the_hint_and_matches_nothing() {
     );
     let hints = hint_catalog.build_frame_hints(LockMode::Normal, false, false);
 
-    assert_eq!(hints.hint_bindings.len(), 32);
+    assert_eq!(hints.hint_bindings.len(), 33);
     assert_eq!(
         hints
             .hint_bindings
@@ -602,7 +609,7 @@ fn a_binding_the_resolver_refuses_yields_no_hint() {
     );
     let hints = hint_catalog.build_frame_hints(LockMode::Normal, false, false);
 
-    assert_eq!(hints.hint_bindings.len(), 33);
+    assert_eq!(hints.hint_bindings.len(), 34);
     assert_eq!(
         hints
             .hint_bindings
@@ -660,7 +667,7 @@ fn every_locked_entry_firing_unlock_is_pinned() {
     );
     let hints = hint_catalog.build_frame_hints(LockMode::Locked, false, false);
 
-    assert_eq!(hints.hint_bindings.len(), 4);
+    assert_eq!(hints.hint_bindings.len(), 5);
     let pinned_key_sequences: Vec<String> = hints
         .hint_bindings
         .iter()
@@ -685,7 +692,7 @@ fn a_chord_depth_cap_of_one_drops_every_multi_chord_default() {
         .collect();
     assert_eq!(
         key_sequence_strings,
-        vec!["<Tab>", "<C-g>", "<C-l>", "<C-q>", "<A-f>", "<A-n>", "<S-Tab>"]
+        vec!["<Tab>", "<C-g>", "<C-l>", "<C-q>", "<A-/>", "<A-f>", "<A-n>", "<S-Tab>"]
     );
     // Every pane-group entry under `<C-p>` is two chords long, and at a cap of
     // one `<C-p>` opens nothing.
@@ -785,7 +792,7 @@ fn a_binding_in_a_mode_the_build_does_not_register_yields_no_hint() {
             .build_frame_hints(LockMode::Normal, false, false)
             .hint_bindings
             .len(),
-        33
+        34
     );
 }
 
@@ -830,7 +837,7 @@ fn a_removal_of_a_key_nothing_binds_is_still_listed_as_removed() {
     );
     let hints = hint_catalog.build_frame_hints(LockMode::Normal, false, false);
 
-    assert_eq!(hints.hint_bindings.len(), 33);
+    assert_eq!(hints.hint_bindings.len(), 34);
     assert_eq!(
         *hints.removed_key_sequences,
         BTreeSet::from([unbound_key_sequence.clone()])
@@ -854,7 +861,7 @@ fn a_locked_sequence_holding_the_unlock_chord_yields_no_hint() {
     );
     let hints = hint_catalog.build_frame_hints(LockMode::Locked, false, false);
 
-    assert_eq!(hints.hint_bindings.len(), 3);
+    assert_eq!(hints.hint_bindings.len(), 4);
     assert_eq!(
         hints
             .hint_bindings
@@ -892,4 +899,27 @@ fn entries_are_sorted_by_key_sequence_with_no_key_twice() {
     sorted_unique_key_sequences.sort();
     sorted_unique_key_sequences.dedup();
     assert_eq!(key_sequences, sorted_unique_key_sequences);
+}
+
+#[test]
+fn every_mode_keeps_only_the_keybinding_hint_popup_toggle_off_the_hint_bar() {
+    let hint_catalog = build_default_hint_catalog();
+    let toggle_key_sequence = KeySequence::from(KeyChord::from_parts(
+        BindingModifierFlags::ALT,
+        Key::Char('/'),
+    ));
+    for lock_mode in LockMode::ALL {
+        let hints = hint_catalog.build_frame_hints(lock_mode, false, false);
+        let hidden_key_sequences: Vec<&KeySequence> = hints
+            .hint_bindings
+            .iter()
+            .filter(|hint_binding| !hint_binding.is_shown_in_hint_bar)
+            .map(|hint_binding| &hint_binding.key_sequence)
+            .collect();
+        assert_eq!(
+            hidden_key_sequences,
+            vec![&toggle_key_sequence],
+            "{lock_mode:?}"
+        );
+    }
 }

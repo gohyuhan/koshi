@@ -663,6 +663,7 @@ fn viewer_chrome_defaults_to_no_pointer_no_tab_offset_and_no_reconnect() {
                 unread_entry_count: 0,
             },
             notification_toast: None,
+            keybinding_hint_popup: None,
         }
     );
 }

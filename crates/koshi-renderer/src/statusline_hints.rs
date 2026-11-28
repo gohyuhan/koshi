@@ -147,7 +147,11 @@ pub(crate) fn draw_statusline(
         }
     }
 
-    let modifier_groups = group_hint_entries(list_hint_entries(keymap_hints, pending_chords));
+    let modifier_groups = group_hint_entries(list_hint_entries(
+        keymap_hints,
+        pending_chords,
+        HintListing::HintBar,
+    ));
     let modifier_group_count = modifier_groups.len();
     for (modifier_group_index, modifier_group) in modifier_groups.into_iter().enumerate() {
         // A modifier-less group has no header: its key takes the header's
@@ -240,8 +244,9 @@ fn draw_overflow_marker(
     );
 }
 
+/// One chord the hint bar can show after the pressed chords, and its label.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct HintEntry {
+pub(crate) struct HintEntry {
     chord: KeyChord,
     action_label: String,
     is_pinned: bool,
@@ -258,16 +263,22 @@ struct ChordSummary {
     hint_tier: HintTier,
 }
 
+/// The hints of one modifier set, in the order the hint bar draws them.
 #[derive(Debug, PartialEq, Eq)]
-struct ModifierGroup {
-    modifier_flags: BindingModifierFlags,
-    action_ribbons: Vec<ActionRibbon>,
+pub(crate) struct ModifierGroup {
+    /// The modifiers every key of the group holds.
+    pub(crate) modifier_flags: BindingModifierFlags,
+    /// The group's ribbons, in draw order.
+    pub(crate) action_ribbons: Vec<ActionRibbon>,
 }
 
+/// The keys of one modifier group that show one action label.
 #[derive(Debug, PartialEq, Eq)]
-struct ActionRibbon {
-    keys: Vec<Key>,
-    action_label: String,
+pub(crate) struct ActionRibbon {
+    /// The keys, in draw order, without their modifiers.
+    pub(crate) keys: Vec<Key>,
+    /// The label every key of the ribbon shows.
+    pub(crate) action_label: String,
     is_pinned: bool,
 }
 
@@ -277,9 +288,31 @@ struct LeafAction {
     is_pinned: bool,
 }
 
-fn list_hint_entries(keymap_hints: &KeymapHints, pending_chords: &[KeyChord]) -> Vec<HintEntry> {
+/// Which bindings [`list_hint_entries`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HintListing {
+    /// The bindings whose `is_shown_in_hint_bar` is `true`: the hint bar.
+    HintBar,
+    /// Every binding: the keybinding hint popup.
+    EveryBinding,
+}
+
+/// One entry per chord that continues `pending_chords` in the bindings of
+/// `keymap_hints` that `hint_listing` reads, sorted pinned first, then by
+/// hint tier, then by key. A chord that only opens longer bindings shows its
+/// prefix label (`PANE`) or `+N`; a chord that fires an action and opens
+/// longer bindings shows `<label> +N`. A binding `hint_listing` does not
+/// read counts in no `+N`.
+pub(crate) fn list_hint_entries(
+    keymap_hints: &KeymapHints,
+    pending_chords: &[KeyChord],
+    hint_listing: HintListing,
+) -> Vec<HintEntry> {
     let mut summary_by_chord: BTreeMap<KeyChord, ChordSummary> = BTreeMap::new();
     for hint_binding in keymap_hints.hint_bindings.iter() {
+        if hint_listing == HintListing::HintBar && !hint_binding.is_shown_in_hint_bar {
+            continue;
+        }
         let binding_chords = hint_binding.key_sequence.list_chords();
         if binding_chords.len() <= pending_chords.len()
             || &binding_chords[..pending_chords.len()] != pending_chords
@@ -344,7 +377,10 @@ fn list_hint_entries(keymap_hints: &KeymapHints, pending_chords: &[KeyChord]) ->
     hint_entries
 }
 
-fn group_hint_entries(hint_entries: Vec<HintEntry>) -> Vec<ModifierGroup> {
+/// `hint_entries` grouped by modifier set, each group's entries with one
+/// label folded into one ribbon. A group holding a pinned hint comes first,
+/// then the groups in modifier order (`compute_modifier_sort_rank`).
+pub(crate) fn group_hint_entries(hint_entries: Vec<HintEntry>) -> Vec<ModifierGroup> {
     let mut modifier_groups: Vec<ModifierGroup> = Vec::new();
     for hint_entry in hint_entries {
         let modifier_flags = hint_entry.chord.modifier_flags;
@@ -394,10 +430,17 @@ fn group_hint_entries(hint_entries: Vec<HintEntry>) -> Vec<ModifierGroup> {
     modifier_groups
 }
 
+/// The label of `opening_chord`, the first chord of the open sequence:
+/// [`format_prefix_label`] over the bindings under it whose
+/// `is_shown_in_hint_bar` is `true`, or `None` when no such binding is under
+/// it.
 fn find_prefix_label(keymap_hints: &KeymapHints, opening_chord: KeyChord) -> Option<String> {
     let mut deeper_binding_count = 0;
     let mut has_user_binding = false;
     for hint_binding in keymap_hints.hint_bindings.iter() {
+        if !hint_binding.is_shown_in_hint_bar {
+            continue;
+        }
         let binding_chords = hint_binding.key_sequence.list_chords();
         if binding_chords.len() > 1 && binding_chords[0] == opening_chord {
             deeper_binding_count += 1;
@@ -478,37 +521,53 @@ fn build_chord_ribbon(theme: &Theme, chord: KeyChord, prefix_label: Option<&str>
     Line::from(ribbon_spans)
 }
 
-/// The key block, then the label block, of one action ribbon.
-///
-/// The key block holds every key name of the ribbon. When each name is one
-/// character, the names join with nothing: `←↓↑→`, `hjkl`. When any name is
-/// longer, a `|` separates every two names: `ENTER` and `f` read `ENTER|f`.
+/// The key block, then the label block, of one action ribbon. The key block
+/// holds [`format_ribbon_key_text`] of the ribbon's keys.
 fn build_action_ribbon(
     action_ribbon: &ActionRibbon,
     key_style: Style,
     label_style: Style,
 ) -> Line<'static> {
-    let key_names: Vec<String> = action_ribbon
-        .keys
-        .iter()
-        .map(|key| format_key_name(*key))
-        .collect();
-    let is_every_key_name_one_character = key_names
-        .iter()
-        .all(|key_name| key_name.chars().count() == 1);
-    let key_name_separator = if is_every_key_name_one_character {
-        ""
-    } else {
-        "|"
-    };
-    let key_text = key_names.join(key_name_separator);
+    let key_text = format_ribbon_key_text(&action_ribbon.keys);
     Line::from(vec![
         Span::styled(format!(" {key_text} "), key_style),
         Span::styled(format!(" {} ", action_ribbon.action_label), label_style),
     ])
 }
 
-fn format_modifier_names(modifier_flags: BindingModifierFlags) -> String {
+/// Every key name of a ribbon in one text. When each name is one character,
+/// the names join with nothing: `←↓↑→`, `hjkl`. When any name is longer, a
+/// `|` separates every two names: `ENTER` and `f` read `ENTER|f`.
+pub(crate) fn format_ribbon_key_text(keys: &[Key]) -> String {
+    list_ribbon_key_text_pieces(keys).concat()
+}
+
+/// The key names of `keys` as [`format_ribbon_key_text`] joins them, one
+/// piece per key: each name but the last ends in `|`, and no name does when
+/// every name is one character. `PageUp` and `PageDown` give `PageUp|` and
+/// `PageDown`; `←` and `→` give `←` and `→`.
+pub(crate) fn list_ribbon_key_text_pieces(keys: &[Key]) -> Vec<String> {
+    let key_names: Vec<String> = keys.iter().map(|key| format_key_name(*key)).collect();
+    let is_every_key_name_one_character = key_names
+        .iter()
+        .all(|key_name| key_name.chars().count() == 1);
+    let last_key_name_index = key_names.len().saturating_sub(1);
+    key_names
+        .into_iter()
+        .enumerate()
+        .map(|(key_name_index, key_name)| {
+            if is_every_key_name_one_character || key_name_index == last_key_name_index {
+                key_name
+            } else {
+                format!("{key_name}|")
+            }
+        })
+        .collect()
+}
+
+/// The modifier names of `modifier_flags` joined by `+`, in the order
+/// `Ctrl`, `Alt`, `Shift`, `Super`: `Ctrl+Shift`. Empty for no modifier.
+pub(crate) fn format_modifier_names(modifier_flags: BindingModifierFlags) -> String {
     let mut modifier_names = Vec::new();
     if modifier_flags.has_all_modifiers(BindingModifierFlags::CTRL) {
         modifier_names.push("Ctrl");
@@ -525,7 +584,10 @@ fn format_modifier_names(modifier_flags: BindingModifierFlags) -> String {
     modifier_names.join("+")
 }
 
-fn format_key_name(key: Key) -> String {
+/// The name the hint bar shows for `key`: the character itself, an arrow for
+/// an arrow key, `ENTER`, `BACKSPACE`, `ESC` or `SPACE`, else the named
+/// key's own name (`Tab`).
+pub(crate) fn format_key_name(key: Key) -> String {
     match key {
         Key::Char(character) => character.to_string(),
         Key::Named(NamedKey::Left) => "←".to_owned(),

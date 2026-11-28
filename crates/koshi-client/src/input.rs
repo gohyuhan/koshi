@@ -29,8 +29,10 @@
 //! the `<C-p>` breadcrumb and the chords that continue it.
 //!
 //! **Viewer-local modes run here too.** Pane placement mode, the move
-//! chooser, floating pane move mode, and the floating pane tray each own the
-//! keyboard while they are on and the viewer is linked.
+//! chooser, floating pane move mode, the floating pane tray, and the
+//! notification center each own the keyboard while they are on and the viewer
+//! is linked. The keybinding hint popup owns it over all of them while it is
+//! open, linked or not, and a key it binds nothing to only closes it.
 //! `Client::apply_client_action` runs one of their actions: it changes the
 //! mode, or returns the session command that the mode sends.
 
@@ -101,6 +103,16 @@ pub(crate) enum RequestedClientActionModes {
 /// The base modes, under every viewer-local submode: `normal` and `locked`.
 const BASE_INPUT_MODES: &[LockMode] = &[LockMode::Normal, LockMode::Locked];
 
+/// The viewer-local submodes the keybinding hint popup opens over, in the
+/// order the first one on owns the keyboard.
+const UNDER_POPUP_LOCAL_INPUT_MODES: [LockMode; 5] = [
+    LockMode::FloatingPaneTray,
+    LockMode::NotificationCenter,
+    LockMode::PanePlacement,
+    LockMode::PaneMoveChoice,
+    LockMode::FloatingPaneMove,
+];
+
 /// The modes `client_action_kind` applies in when `koshi actions run` asks for
 /// it. Each action applies where its keymap binds it by default: an action
 /// that opens a mode applies in the base modes, an action inside a mode
@@ -149,6 +161,9 @@ pub(crate) fn find_requested_client_action_modes(
         | ClientActionKind::SelectOlderNotification
         | ClientActionKind::DismissSelectedNotification => RunsIn(&[LockMode::NotificationCenter]),
         ClientActionKind::CloseNotificationCenter => Ends(LockMode::NotificationCenter),
+        ClientActionKind::ToggleKeybindingHintPopup => RunsIn(&LockMode::ALL),
+        ClientActionKind::ScrollKeybindingHintPopup(_) => RunsIn(&[LockMode::KeybindingHintPopup]),
+        ClientActionKind::CloseKeybindingHintPopup => Ends(LockMode::KeybindingHintPopup),
     }
 }
 
@@ -325,7 +340,21 @@ impl Client {
         self.lock_mode
     }
 
-    /// Return the keymap mode that currently owns this viewer's keyboard.
+    /// Return the keymap mode that currently owns this viewer's keyboard:
+    /// `KeybindingHintPopup` while the keybinding hint popup is open, also
+    /// with no link to the session, and the mode under the popup
+    /// ([`get_input_mode_under_keybinding_hint_popup`](Self::get_input_mode_under_keybinding_hint_popup))
+    /// while it is closed.
+    #[must_use]
+    pub(crate) fn get_active_input_mode(&self) -> LockMode {
+        if self.keybinding_hint_popup.is_some() {
+            return LockMode::KeybindingHintPopup;
+        }
+        self.get_input_mode_under_keybinding_hint_popup()
+    }
+
+    /// Return the keymap mode that owns this viewer's keyboard with the
+    /// keybinding hint popup closed.
     ///
     /// The floating pane tray, the open notification center, pane placement
     /// mode, the move chooser, and floating pane move mode are local submodes
@@ -336,31 +365,28 @@ impl Client {
     /// is [`LinkStatus::Linked`]: with no link, the stored base mode does, and
     /// `<C-q>` in the default keymap reaches `core:quit`.
     #[must_use]
-    pub(crate) fn get_active_input_mode(&self) -> LockMode {
+    pub(crate) fn get_input_mode_under_keybinding_hint_popup(&self) -> LockMode {
         if self.link_status != LinkStatus::Linked {
             return self.lock_mode;
         }
-        self.find_viewer_local_input_mode()
+        UNDER_POPUP_LOCAL_INPUT_MODES
+            .into_iter()
+            .find(|lock_mode| self.is_input_mode_on(*lock_mode))
             .unwrap_or(self.lock_mode)
     }
 
-    /// Return the local submode on: `FloatingPaneTray` while the floating pane
-    /// tray is open, `NotificationCenter` while the notification center is
-    /// open, `PanePlacement` while pane placement mode is active,
+    /// Return the local submode on: `KeybindingHintPopup` while the
+    /// keybinding hint popup is open, `FloatingPaneTray` while the floating
+    /// pane tray is open, `NotificationCenter` while the notification center
+    /// is open, `PanePlacement` while pane placement mode is active,
     /// `PaneMoveChoice` while the move chooser is on, and
     /// `FloatingPaneMove` while floating pane move mode is on. `None` when no
     /// submode is on.
     #[must_use]
     pub(crate) fn find_viewer_local_input_mode(&self) -> Option<LockMode> {
-        [
-            LockMode::FloatingPaneTray,
-            LockMode::NotificationCenter,
-            LockMode::PanePlacement,
-            LockMode::PaneMoveChoice,
-            LockMode::FloatingPaneMove,
-        ]
-        .into_iter()
-        .find(|lock_mode| self.is_input_mode_on(*lock_mode))
+        std::iter::once(LockMode::KeybindingHintPopup)
+            .chain(UNDER_POPUP_LOCAL_INPUT_MODES)
+            .find(|lock_mode| self.is_input_mode_on(*lock_mode))
     }
 
     /// Whether `lock_mode` is on in this viewer: the stored base mode for
@@ -377,6 +403,7 @@ impl Client {
             LockMode::FloatingPaneMove => {
                 matches!(self.pane_move_mode, Some(PaneMoveMode::FloatingPaneMove(_)))
             }
+            LockMode::KeybindingHintPopup => self.keybinding_hint_popup.is_some(),
         }
     }
 
@@ -385,7 +412,14 @@ impl Client {
     /// run the action ([`find_requested_client_action_modes`]):
     ///
     /// - an action that runs in listed modes runs when one of them owns the
-    ///   keyboard ([`get_active_input_mode`](Self::get_active_input_mode));
+    ///   keyboard: the mode that owns it with the keybinding hint popup
+    ///   closed for an action that is no popup action
+    ///   ([`get_input_mode_under_keybinding_hint_popup`](Self::get_input_mode_under_keybinding_hint_popup)),
+    ///   and the mode that owns it now for a popup action
+    ///   ([`get_active_input_mode`](Self::get_active_input_mode)). Example:
+    ///   `core:toggle-notification-center` runs over the open popup in normal
+    ///   mode, and closes the popup first
+    ///   ([`apply_client_action`](Self::apply_client_action));
     /// - an action that ends one mode runs while that mode owns the keyboard,
     ///   and has its result already while the mode is off;
     /// - every other case is refused with the modes the action runs in, such
@@ -397,7 +431,11 @@ impl Client {
         client_action_kind: ClientActionKind,
         action_reference: &ActionReference,
     ) -> RequestedClientActionFit {
-        let active_input_mode = self.get_active_input_mode();
+        let action_input_mode = if client_action_kind.is_keybinding_hint_popup_action() {
+            self.get_active_input_mode()
+        } else {
+            self.get_input_mode_under_keybinding_hint_popup()
+        };
         let running_modes: Vec<LockMode> =
             match find_requested_client_action_modes(client_action_kind) {
                 RequestedClientActionModes::RunsIn(lock_modes) => lock_modes.to_vec(),
@@ -408,7 +446,7 @@ impl Client {
                 }
                 RequestedClientActionModes::Ends(lock_mode) => vec![lock_mode],
             };
-        if running_modes.contains(&active_input_mode) {
+        if running_modes.contains(&action_input_mode) {
             return RequestedClientActionFit::Runs;
         }
         let mode_names: Vec<&str> = running_modes
@@ -419,7 +457,7 @@ impl Client {
             refusal_help: format!(
                 "{action_reference} runs only in {} mode; the client is in {} mode",
                 mode_names.join(" or "),
-                active_input_mode.get_keymap_name()
+                action_input_mode.get_keymap_name()
             ),
         }
     }
@@ -567,10 +605,16 @@ impl Client {
     /// other's actions: while the tray is open, a notification center action
     /// does nothing and the tray stays open, and while the center is open, a
     /// floating pane tray action does nothing and the center stays open. Any
-    /// other action that is not a tray action closes the tray first
+    /// other action that is neither a tray action nor a keybinding hint popup
+    /// action closes the tray first
     /// ([`close_floating_pane_tray`](Self::close_floating_pane_tray)), and any
-    /// other action that is not a center action closes the center first
-    /// ([`close_notification_center`](Self::close_notification_center)).
+    /// other action that is neither a center action nor a popup action closes
+    /// the center first
+    /// ([`close_notification_center`](Self::close_notification_center)). Any
+    /// action that is not a popup action closes the popup first
+    /// ([`close_keybinding_hint_popup`](Self::close_keybinding_hint_popup)).
+    /// The popup opens and closes over the tray and the center, which stay
+    /// open under it.
     ///
     /// Example: `<A-n>` bound to `core:toggle-notification-center` in the
     /// `floating-pane-tray` mode does nothing while the tray is open.
@@ -595,6 +639,7 @@ impl Client {
                 | ClientActionKind::SelectOlderNotification
                 | ClientActionKind::DismissSelectedNotification
         );
+        let is_keybinding_hint_popup_action = client_action_kind.is_keybinding_hint_popup_action();
         let is_floating_pane_tray_open = self.floating_pane_tray.is_some();
         let is_notification_center_open = self.notification_history.is_notification_center_open();
         if (is_notification_center_action && is_floating_pane_tray_open)
@@ -602,10 +647,13 @@ impl Client {
         {
             return PlacementInputAction::Consumed;
         }
-        if !is_floating_pane_tray_action {
+        if !is_keybinding_hint_popup_action {
+            self.close_keybinding_hint_popup();
+        }
+        if !is_floating_pane_tray_action && !is_keybinding_hint_popup_action {
             self.close_floating_pane_tray();
         }
-        if !is_notification_center_action {
+        if !is_notification_center_action && !is_keybinding_hint_popup_action {
             self.close_notification_center();
         }
         match client_action_kind {
@@ -697,6 +745,23 @@ impl Client {
             }
             ClientActionKind::DismissSelectedNotification => {
                 self.dismiss_selected_notification(mouse_frame);
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::ToggleKeybindingHintPopup => {
+                self.toggle_keybinding_hint_popup(mouse_frame.is_some_and(|mouse_frame| {
+                    is_focused_pane_floating(
+                        &mouse_frame.session_snapshot,
+                        &mouse_frame.client_snapshot,
+                    )
+                }));
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::CloseKeybindingHintPopup => {
+                self.close_keybinding_hint_popup();
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::ScrollKeybindingHintPopup(scroll_step) => {
+                self.scroll_keybinding_hint_popup(scroll_step);
                 PlacementInputAction::Consumed
             }
         }
@@ -1414,7 +1479,10 @@ impl Client {
     /// says; `<C-p>` in the default keymap opens the pane group and yields
     /// `Pending`; a plain `a` with nothing bound yields `PassThrough('a')`.
     /// Escape while a floating pane's grab handle is held drops that move and
-    /// any open key sequence, and yields `Discard`.
+    /// any open key sequence, and yields `Discard`. A chord that binds nothing
+    /// in the open keybinding hint popup, with no sequence open, closes the
+    /// popup and yields `Discard`: a plain `a` over normal mode closes the
+    /// popup, and no pane gets `a`.
     ///
     /// `input_read_stamp` is the read that brought `chord`. A sequence `chord`
     /// opens hides its hint until the read's `read_at` plus the keymap's
@@ -1518,6 +1586,12 @@ impl Client {
                 Some(held_key_sequence) => {
                     self.pending_key_sequence = Some(held_key_sequence);
                     KeyOutcome::Pending
+                }
+                // No sequence is open: a key the keybinding hint popup binds
+                // nothing to closes it, and nothing else.
+                None if active_input_mode == LockMode::KeybindingHintPopup => {
+                    self.close_keybinding_hint_popup();
+                    KeyOutcome::Discard
                 }
                 // No sequence is open, so the key is the user's own to type.
                 None if active_input_mode.should_pass_unbound_input_to_pane() => {

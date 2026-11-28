@@ -1223,6 +1223,7 @@ fn a_placement_preview_keeps_the_number_of_the_moving_panes_chip_in_its_outline_
         Some(&placement_presentation),
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut render_buffer,
     );

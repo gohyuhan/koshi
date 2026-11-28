@@ -375,7 +375,7 @@ impl Client {
             },
             placement_handle_hover: find_shown_placement_handle_hover(
                 self.pointer_hover.placement_handle_hover,
-                active_input_mode,
+                self.get_input_mode_under_keybinding_hint_popup(),
                 self.link_status,
                 is_pane_placement_visible,
                 self.sent_floating_pane_move.is_some() || self.is_floating_pane_move_pending(),
@@ -423,6 +423,7 @@ impl Client {
             notification_center: self.notification_history.get_notification_center(),
             notification_button: self.build_notification_button(),
             notification_toast: self.build_notification_toast(committed_regions),
+            keybinding_hint_popup: self.find_shown_keybinding_hint_popup(),
         }
     }
 
@@ -552,6 +553,8 @@ impl Client {
                 | HitRegion::NotificationCenter
                 | HitRegion::NotificationToastClose
                 | HitRegion::NotificationToastFocusPane
+                | HitRegion::KeybindingHintPopupClose
+                | HitRegion::KeybindingHintPopup
                 | HitRegion::Statusline
                 | HitRegion::None => PlacementInputAction::Consumed,
             },
@@ -1411,6 +1414,8 @@ impl Client {
             | HitRegion::NotificationCenter
             | HitRegion::NotificationToastClose
             | HitRegion::NotificationToastFocusPane
+            | HitRegion::KeybindingHintPopupClose
+            | HitRegion::KeybindingHintPopup
             | HitRegion::Statusline
             | HitRegion::None => Vec::new(),
         }
@@ -2376,14 +2381,26 @@ impl Client {
 }
 
 /// `mouse_frame`'s frame layout with the chrome it was painted with, and no
-/// floating pane tray, notification center or toast. Escape and a left press
-/// on a painted tray tile at `(8, 3)` in one read, before a paint, place the
-/// press on the pane under that cell.
+/// floating pane tray, notification center, toast or keybinding hint popup.
+/// Escape and a left press on a painted tray tile at `(8, 3)` in one read,
+/// before a paint, place the press on the pane under that cell.
 pub(crate) fn build_frame_layout_without_overlays(mouse_frame: &MouseFrame) -> FrameLayout<'_> {
-    let mut frame_layout = mouse_frame.build_frame_layout();
+    let mut frame_layout = build_frame_layout_without_keybinding_hint_popup(mouse_frame);
     frame_layout.viewer_chrome.floating_pane_tray = None;
     frame_layout.viewer_chrome.notification_center = None;
     frame_layout.viewer_chrome.notification_toast = None;
+    frame_layout
+}
+
+/// `mouse_frame`'s frame layout with the chrome it was painted with, and no
+/// keybinding hint popup. Escape and a left press on a notification card
+/// under the painted popup in one read, before a paint, place the press on
+/// that card.
+pub(crate) fn build_frame_layout_without_keybinding_hint_popup(
+    mouse_frame: &MouseFrame,
+) -> FrameLayout<'_> {
+    let mut frame_layout = mouse_frame.build_frame_layout();
+    frame_layout.viewer_chrome.keybinding_hint_popup = None;
     frame_layout
 }
 

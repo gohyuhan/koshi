@@ -11,6 +11,9 @@
 //! The frame is read the same way [`crate::render`] draws it, so the region a
 //! click lands on is the region that was painted there:
 //!
+//! - The viewer's open **keybinding hint popup** comes first. It is drawn over
+//!   every other surface, the tabline and the statusline included. Its
+//!   titlebar holds the floating chrome's close button `✕`.
 //! - The **tabline** (top row) and the **statusline** (bottom row) are koshi-owned
 //!   chrome painted last, over whatever lies beneath, so a click on those rows
 //!   is chrome, not the pane under it.
@@ -51,6 +54,7 @@ use crate::floating_chrome::{
 use crate::floating_pane_tray::{
     compute_tray_tile_count, find_drawn_floating_pane_tray_layout, FloatingPaneTrayLayout,
 };
+use crate::keybinding_hint_popup::find_keybinding_hint_popup_layout;
 use crate::notification::{
     find_drawn_notification_center_layout, find_drawn_notification_toast_layout,
     NotificationCenterLayout,
@@ -167,6 +171,11 @@ pub enum HitRegion {
     /// A cell of the viewer's notification center off its close button, its
     /// clear-all label and its body: its border, its title, or a blank cell.
     NotificationCenter,
+    /// The close button `✕` on the titlebar of the viewer's open keybinding
+    /// hint popup; clicking it closes the popup.
+    KeybindingHintPopupClose,
+    /// A cell of the viewer's open keybinding hint popup off its close button.
+    KeybindingHintPopup,
     /// The close control ` ✕ ` on the top border of the viewer's toast;
     /// clicking it slides the toast out.
     NotificationToastClose,
@@ -187,8 +196,10 @@ pub enum HitRegion {
 /// Classify the client-local screen cell `screen_point` against `frame_layout`.
 ///
 /// Reads the frame in the renderer's own paint order so chrome wins over the
-/// pane content beneath it: the committed tabline and statusline regions are
-/// tested first, then the close control and the focus control of the
+/// pane content beneath it: the viewer's open keybinding hint popup
+/// ([`find_keybinding_hint_popup_layout`]) is tested first, then the committed
+/// tabline and statusline regions, then the close control and the focus
+/// control of the
 /// viewer's toast ([`find_drawn_notification_toast_layout`]), then the
 /// viewer's open
 /// floating pane tray ([`find_drawn_floating_pane_tray_layout`]), then the
@@ -204,12 +215,30 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
         return HitRegion::None;
     }
 
+    // The keybinding hint popup is painted over every other surface.
+    if frame_layout.viewer_chrome.keybinding_hint_popup.is_some() {
+        if let Some(popup_layout) = find_keybinding_hint_popup_layout(Size {
+            column_count: viewport_area.width,
+            row_count: viewport_area.height,
+        }) {
+            if popup_layout
+                .close_button_rect
+                .is_some_and(|close_button_rect| close_button_rect.is_point_inside(screen_point))
+            {
+                return HitRegion::KeybindingHintPopupClose;
+            }
+            if popup_layout.popup_rect.is_point_inside(screen_point) {
+                return HitRegion::KeybindingHintPopup;
+            }
+        }
+    }
+
     let active_layout_area = &frame_layout
         .session_snapshot
         .active_tab_snapshot
         .layout_area;
-    // No room for any pane: the frame draws only the too-small overlay, no
-    // chrome row and no pane.
+    // No room for any pane: the frame draws only the too-small overlay and the
+    // popup, no chrome row and no pane.
     if active_layout_area.is_every_pane_suppressed {
         return HitRegion::None;
     }

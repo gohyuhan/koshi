@@ -21,7 +21,7 @@ fn keys_list_refuses_a_mode_that_is_not_built_in_and_names_the_built_in_ones() {
             standard_output: String::new(),
             standard_error: "\
 error: invalid value 'bogus' for '--mode <MODE>'
-  [possible values: normal, locked, pane-placement, pane-move-choice, floating-pane-move, floating-pane-tray, notification-center]
+  [possible values: normal, locked, pane-placement, pane-move-choice, floating-pane-move, floating-pane-tray, notification-center, keybinding-hint-popup]
 
 For more information, try '--help'.
 "
@@ -75,10 +75,11 @@ fn keys_list_scopes_split_a_displaced_default_from_the_user_binding_that_took_it
         ),
         KoshiRunOutput {
             standard_output: "\
-mode    key    action             source
-locked  <C-g>  core:mouse-select  defaults (unbound)
-locked  <C-l>  core:unlock        defaults
-locked  <C-q>  core:quit          defaults
+mode    key    action                             source
+locked  <A-/>  core:toggle-keybinding-hint-popup  defaults
+locked  <C-g>  core:mouse-select                  defaults (unbound)
+locked  <C-l>  core:unlock                        defaults
+locked  <C-q>  core:quit                          defaults
 "
             .to_string(),
             standard_error: String::new(),
@@ -116,10 +117,11 @@ fn keys_list_names_the_keybinding_file_it_ignores_and_where_the_file_breaks() {
         ),
         KoshiRunOutput {
             standard_output: "\
-mode    key    action             source
-locked  <C-g>  core:mouse-select  defaults
-locked  <C-l>  core:unlock        defaults
-locked  <C-q>  core:quit          defaults
+mode    key    action                             source
+locked  <A-/>  core:toggle-keybinding-hint-popup  defaults
+locked  <C-g>  core:mouse-select                  defaults
+locked  <C-l>  core:unlock                        defaults
+locked  <C-q>  core:quit                          defaults
 "
             .to_string(),
             standard_error: format!(

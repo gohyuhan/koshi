@@ -31,7 +31,10 @@ use koshi_renderer::snapshot::{
 };
 use koshi_renderer::{resolve_hit_region, HitRegion};
 
-use crate::mouse::{build_focus_pane_action, build_frame_layout_without_overlays, MouseAction};
+use crate::mouse::{
+    build_focus_pane_action, build_frame_layout_without_keybinding_hint_popup,
+    build_frame_layout_without_overlays, MouseAction,
+};
 use crate::notification_history::NotificationTakeError;
 use crate::notification_toast::ToastTiming;
 use crate::Client;
@@ -401,7 +404,10 @@ impl Client {
         let MouseKind::Press(pressed_button) = mouse_input.mouse_kind else {
             return None;
         };
-        let hit_region = resolve_hit_region(mouse_frame.build_frame_layout(), mouse_input.position);
+        let hit_region = resolve_hit_region(
+            build_frame_layout_without_keybinding_hint_popup(mouse_frame),
+            mouse_input.position,
+        );
         if !matches!(
             hit_region,
             HitRegion::NotificationToastClose | HitRegion::NotificationToastFocusPane
@@ -718,18 +724,13 @@ impl Client {
 
 /// `mouse_frame`'s frame layout with `notification_center` shown: the viewer
 /// chrome it was painted with, the center set to `notification_center`, and
-/// no floating pane tray and no toast.
+/// no floating pane tray, no toast and no keybinding hint popup.
 fn build_center_frame_layout(
     mouse_frame: &MouseFrame,
     notification_center: NotificationCenter,
 ) -> FrameLayout<'_> {
-    let mut frame_layout = mouse_frame.build_frame_layout();
-    frame_layout.viewer_chrome = ViewerChrome {
-        notification_center: Some(notification_center),
-        floating_pane_tray: None,
-        notification_toast: None,
-        ..mouse_frame.viewer_chrome
-    };
+    let mut frame_layout = build_frame_layout_without_overlays(mouse_frame);
+    frame_layout.viewer_chrome.notification_center = Some(notification_center);
     frame_layout
 }
 

@@ -4,7 +4,7 @@
 //! keystrokes drive the focused pane, are held verbatim for the pane, or are
 //! interpreted by one of Koshi's modal layers (pane placement, the pane move
 //! chooser, floating pane move, the floating pane tray, the notification
-//! center).
+//! center, the keybinding hint popup).
 //! It is client-scoped: two clients attached to the same session hold
 //! independent modes. The command layer's `SetLockMode` carries a `bool` and
 //! moves a client only into or out of [`LockMode::Locked`].
@@ -85,21 +85,37 @@ pub enum LockMode {
     ///   `core:toggle-notification-center` close the center and end the mode.
     /// - A press outside the center closes it and ends the mode.
     NotificationCenter,
+    /// The keybinding hint popup, opened by `core:toggle-keybinding-hint-popup`
+    /// from every mode, while it is open.
+    ///
+    /// - The viewer overlays the mode on every other mode without changing it.
+    ///   Closing the popup gives the keyboard back to that mode. The popup's
+    ///   actions send no command.
+    /// - `core:scroll-keybinding-hint-popup-up`, `-down`, `-page-up` and
+    ///   `-page-down` scroll the popup.
+    /// - `core:close-keybinding-hint-popup` and
+    ///   `core:toggle-keybinding-hint-popup` close the popup and end the mode.
+    /// - A key that no binding of this mode starts closes the popup, and no
+    ///   pane gets it: `q` closes the popup and types nothing. A paste closes
+    ///   it the same way, and no pane gets the text.
+    /// - A press outside the popup closes it, then acts as it does with no
+    ///   popup.
+    KeybindingHintPopup,
 }
 
 impl LockMode {
     /// Whether input that binds nothing reaches the pane in this mode.
     /// `Normal` and `Locked` pass what they do not bind; the modal layers
     /// (`PanePlacement`, `PaneMoveChoice`, `FloatingPaneMove`,
-    /// `FloatingPaneTray`, `NotificationCenter`) own the keyboard while they
-    /// are held and discard it.
+    /// `FloatingPaneTray`, `NotificationCenter`, `KeybindingHintPopup`) own
+    /// the keyboard while they are held and pass it to no pane.
     #[must_use]
     pub fn should_pass_unbound_input_to_pane(self) -> bool {
         matches!(self, LockMode::Normal | LockMode::Locked)
     }
 
     /// Every built-in mode, in declaration order.
-    pub const ALL: [LockMode; 7] = [
+    pub const ALL: [LockMode; 8] = [
         LockMode::Normal,
         LockMode::Locked,
         LockMode::PanePlacement,
@@ -107,6 +123,7 @@ impl LockMode {
         LockMode::FloatingPaneMove,
         LockMode::FloatingPaneTray,
         LockMode::NotificationCenter,
+        LockMode::KeybindingHintPopup,
     ];
 
     /// The mode's canonical keymap name — the string the keybinding config
@@ -121,6 +138,7 @@ impl LockMode {
             LockMode::FloatingPaneMove => "floating-pane-move",
             LockMode::FloatingPaneTray => "floating-pane-tray",
             LockMode::NotificationCenter => "notification-center",
+            LockMode::KeybindingHintPopup => "keybinding-hint-popup",
         }
     }
 }

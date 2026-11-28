@@ -214,6 +214,7 @@ use koshi_ipc::router::{
 use koshi_ipc::transport::{FrameReader, FrameWriter, MAX_FRAME_BYTE_COUNT};
 use koshi_ipc::wire::{MaybeKnown, WireName};
 use koshi_observability::cleanup::{install_panic_hook, TerminalCleanupGuard};
+use koshi_renderer::keybinding_hint_popup::KeybindingHintPopupContent;
 use koshi_renderer::notification::has_notification_toast_room;
 use koshi_renderer::placement::PlacementPreviewError;
 use koshi_renderer::snapshot::{
@@ -337,7 +338,8 @@ struct SentBorderMove {
 
 /// The viewer state a frame paint uses: its chrome, the input mode and
 /// mouse-select state, the sequence the hint bar displays, the placement
-/// target and its in-pane presentation, and the notification revision.
+/// target and its in-pane presentation, the notification revision, and the
+/// rows of the keybinding hint popup.
 ///
 /// [`Screen`] holds the value the frame on the screen was drawn with, and
 /// compares it against a fresh read at the end of every loop pass.
@@ -364,6 +366,9 @@ pub(crate) struct ViewerPaint {
     /// the notification button draw
     /// ([`NotificationHistory::get_revision`](crate::notification_history::NotificationHistory::get_revision)).
     pub(crate) notification_revision: u64,
+    /// The rows of the open keybinding hint popup, or `None` while it is
+    /// closed ([`Client::get_keybinding_hint_popup_content`]).
+    pub(crate) keybinding_hint_popup_content: Option<Arc<KeybindingHintPopupContent>>,
 }
 
 /// How long one placement preview change, committed placement slide,
@@ -556,6 +561,7 @@ impl ViewerPaint {
             placement_target: client.get_placement_target().cloned(),
             placement_presentation: build_pane_placement_presentation(client, render_snapshot),
             notification_revision: client.get_notification_history().get_revision(),
+            keybinding_hint_popup_content: client.get_keybinding_hint_popup_content().cloned(),
         }
     }
 }
@@ -1150,6 +1156,7 @@ impl<B: Backend> Screen<B> {
             &self.floating_pane_minimize_animations,
         );
         let displayed_snapshot = displayed_render_snapshot.as_ref().unwrap_or(snapshot);
+        client.update_keybinding_hint_popup_content(snapshot);
         let mut frame_paint = ViewerPaint::from_client(
             client,
             displayed_snapshot.client_snapshot.active_tab_id,
@@ -1338,6 +1345,7 @@ impl<B: Backend> Screen<B> {
         let animated_floating_pane_slots =
             self.update_floating_pane_animations(client, placement_display.is_some(), current_time);
         let snapshot = self.last_snapshot.as_ref()?;
+        client.update_keybinding_hint_popup_content(snapshot);
         let displayed_active_tab_id = placement_display.as_ref().map_or(
             snapshot.client_snapshot.active_tab_id,
             |placement_display| placement_display.displayed_tab_snapshot.tab_snapshot.tab_id,
@@ -5291,6 +5299,11 @@ fn run_without_link<B: Backend>(
                                 client.close_client_chip_tooltip();
                             }
                             let Some(chord) = key_input.to_binding_chord() else {
+                                if key_input.key_event_kind != KeyEventKind::Release
+                                    && client.close_keybinding_hint_popup()
+                                {
+                                    continue;
+                                }
                                 pane_key_inputs.push(key_input);
                                 continue;
                             };
@@ -5327,6 +5340,9 @@ fn run_without_link<B: Backend>(
                             }
                         }
                         RuntimeEvent::HostPaste { pasted_text, .. } => {
+                            if client.close_keybinding_hint_popup() {
+                                continue;
+                            }
                             link_recovery.hold_input(
                                 client,
                                 HeldInput::Paste {
@@ -5445,10 +5461,13 @@ fn hold_pane_key_inputs(
 /// nothing, and [`ControlFlow::Continue`] for every other binding.
 ///
 /// A lock binding is held as [`HeldInput::LockCommand`] for the lock mode it
-/// sets from `client`'s lock mode, under a new command id. Every other binding
-/// is held as its [`HeldInput::FiredBinding`]. Both go through
-/// [`LinkRecovery::hold_input`]. A binding that [`refuse_stale_fired_action`]
-/// refuses, and an action the table refuses, are held as nothing.
+/// sets from `client`'s lock mode, under a new command id. A keybinding hint
+/// popup action ([`ClientActionKind::is_keybinding_hint_popup_action`]) runs
+/// on `client` at once with no painted frame ([`Client::apply_client_action`]).
+/// Every other binding is held as its [`HeldInput::FiredBinding`]. Both
+/// held kinds go through [`LinkRecovery::hold_input`]. A binding that
+/// [`refuse_stale_fired_action`] refuses, and an action the table refuses,
+/// are held as nothing.
 fn hold_fired_binding(
     link_recovery: &mut LinkRecovery,
     client: &mut Client,
@@ -5464,6 +5483,12 @@ fn hold_fired_binding(
     };
     if is_quit_dispatch_plan(&dispatch_plan) {
         return ControlFlow::Break(());
+    }
+    if let DispatchPlan::ClientAction(client_action_kind) = dispatch_plan {
+        if client_action_kind.is_keybinding_hint_popup_action() {
+            client.apply_client_action(client_action_kind, None);
+            return ControlFlow::Continue(());
+        }
     }
     let held_input = match find_lock_mode_set_by(&dispatch_plan, client.get_lock_mode()) {
         Some(lock_mode) => HeldInput::LockCommand {
@@ -6672,10 +6697,16 @@ fn process_runtime_input_with_cell_size(
             if key_input.key_event_kind != KeyEventKind::Release {
                 client.close_client_chip_tooltip();
             }
-            // A release has no binding chord. Pane placement mode, the move
-            // chooser, and floating pane move mode own releases while on; every
-            // other release goes to the focused pane.
+            // A release has no binding chord, and neither has a key that only
+            // carries text. Such a key that is no release closes the open
+            // keybinding hint popup, and no pane gets it. A local input mode
+            // owns the rest while on; the focused pane gets them otherwise.
             let Some(chord) = key_input.to_binding_chord() else {
+                if key_input.key_event_kind != KeyEventKind::Release
+                    && client.close_keybinding_hint_popup()
+                {
+                    return ControlFlow::Continue(());
+                }
                 if client.find_viewer_local_input_mode().is_none() {
                     pane_key_inputs.push(key_input);
                 }
@@ -6724,6 +6755,11 @@ fn process_runtime_input_with_cell_size(
             }
         }
         RuntimeEvent::HostPaste { pasted_text, .. } => {
+            // A paste over the keybinding hint popup closes it, and no pane
+            // gets the text.
+            if client.close_keybinding_hint_popup() {
+                return ControlFlow::Continue(());
+            }
             if client.find_viewer_local_input_mode().is_some() {
                 return ControlFlow::Continue(());
             }
@@ -6880,7 +6916,8 @@ fn handle_terminal_input_event(
                     continue;
                 };
                 if let Some(mouse_actions) = client
-                    .handle_notification_toast_mouse(mouse_input, mouse_frame)
+                    .handle_keybinding_hint_popup_mouse(mouse_input, mouse_frame)
+                    .or_else(|| client.handle_notification_toast_mouse(mouse_input, mouse_frame))
                     .or_else(|| client.handle_floating_pane_tray_mouse(mouse_input, mouse_frame))
                     .or_else(|| client.handle_notification_center_mouse(mouse_input, mouse_frame))
                 {

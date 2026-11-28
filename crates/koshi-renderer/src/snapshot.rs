@@ -497,6 +497,10 @@ pub struct ViewerChrome {
     /// The viewer's toast as this frame draws it, over every other part of
     /// the pane area. `None` while no toast shows.
     pub notification_toast: Option<NotificationToast>,
+    /// The viewer's keybinding hint popup, drawn over every other surface and
+    /// hit-tested before every other region. `None` while the popup is
+    /// closed.
+    pub keybinding_hint_popup: Option<KeybindingHintPopup>,
 }
 
 impl ViewerChrome {
@@ -547,6 +551,14 @@ pub struct NotificationCenter {
     /// in thousandths: `0` in place, `1000` fully past the edge, and `500`
     /// half past it.
     pub hidden_per_mille: u16,
+}
+
+/// One viewer's open keybinding hint popup as one frame draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeybindingHintPopup {
+    /// The content row drawn on the popup's first body row, counted from `0`.
+    /// `3` draws the content from its fourth row.
+    pub first_shown_row_index: usize,
 }
 
 /// The tabline's notification button: ` ● ` while the viewer's notification
@@ -612,7 +624,7 @@ pub struct FloatingPaneTray {
 ///   unpinned pane shows in `Normal`, `Locked`, `PaneMoveChoice`,
 ///   `FloatingPaneMove`, `FloatingPaneTray` and `NotificationCenter` while
 ///   `is_floating_pane_move_waiting` is `false`.
-/// - No hover shows in `PanePlacement`.
+/// - No hover shows in `PanePlacement` and `KeybindingHintPopup`.
 ///
 /// `TiledTopBorder { pane_id: pane-123 }` gives itself in `Normal` and `None`
 /// in `FloatingPaneMove`.
@@ -636,7 +648,9 @@ pub fn find_shown_placement_handle_hover(
                 | LockMode::PaneMoveChoice
                 | LockMode::FloatingPaneTray
                 | LockMode::NotificationCenter => true,
-                LockMode::PanePlacement | LockMode::FloatingPaneMove => false,
+                LockMode::PanePlacement
+                | LockMode::FloatingPaneMove
+                | LockMode::KeybindingHintPopup => false,
             }
         }
         PlacementHandleHover::FloatingHandle { is_pinned, .. } => match active_input_mode {
@@ -646,7 +660,7 @@ pub fn find_shown_placement_handle_hover(
             | LockMode::FloatingPaneMove
             | LockMode::FloatingPaneTray
             | LockMode::NotificationCenter => !is_pinned && !is_floating_pane_move_waiting,
-            LockMode::PanePlacement => false,
+            LockMode::PanePlacement | LockMode::KeybindingHintPopup => false,
         },
     };
     is_drag_started_by_press.then_some(placement_handle_hover)

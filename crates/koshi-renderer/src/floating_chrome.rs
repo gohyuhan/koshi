@@ -1,7 +1,7 @@
 //! Where the parts of floating chrome sit inside an outer rect.
 //!
-//! The floating pane tray and the notification center draw a one-cell border
-//! ring, a titlebar row under the top border, and a separator row under the
+//! The floating pane tray, the notification center and the keybinding hint
+//! popup draw a one-cell border ring, a titlebar row under the top border, and a separator row under the
 //! titlebar. The content fills the rest. The titlebar holds a title and the
 //! close button `✕`:
 //!

@@ -60,6 +60,9 @@ use crate::images::{
     compute_floating_pane_image_placeholder_rects, compute_image_placeholder_rects,
     draw_image_placeholders, ImagePlacementKey, ImageRenderMode,
 };
+use crate::keybinding_hint_popup::{
+    find_keybinding_hint_popup_layout, KeybindingHintPopupContent, KeybindingHintPopupLayout,
+};
 use crate::notification::{
     find_drawn_notification_center_layout, find_drawn_notification_toast_layout,
     NotificationCenterLayout, NotificationToastLayout, NotificationView,
@@ -85,6 +88,7 @@ mod client_chip;
 mod client_chip_tooltip;
 mod floating;
 mod floating_pane_tray;
+mod keybinding_hint_popup;
 mod notification;
 mod pane_chip;
 mod peer_cursor_marker;
@@ -98,6 +102,7 @@ pub use client_chip_tooltip::{
 use floating::{clear_overlay_area, draw_floating_pane};
 pub(crate) use floating::{list_placed_floating_panes, PlacedFloatingPane};
 use floating_pane_tray::draw_floating_pane_tray;
+use keybinding_hint_popup::draw_keybinding_hint_popup;
 use notification::{draw_notification_center, draw_notification_toast};
 pub use pane_chip::FramePaneChipGroups;
 use pane_chip::{find_layer_pane_chip_group, list_frame_pane_chip_groups, PaneChipGroup};
@@ -181,6 +186,10 @@ pub struct FrameGeometry<'a> {
     /// The viewer's toast ([`find_drawn_notification_toast_layout`]). `None`
     /// while no toast shows or the frame draws none of its cells.
     pub(crate) notification_toast_layout: Option<NotificationToastLayout>,
+    /// The viewer's open keybinding hint popup
+    /// ([`find_keybinding_hint_popup_layout`]). `None` while the popup is
+    /// closed or the viewport has no room for it.
+    pub(crate) keybinding_hint_popup_layout: Option<KeybindingHintPopupLayout>,
     /// The color of the viewing client, then of each peer of the session in
     /// list order, in `theme` ([`list_client_colors`]). Empty while the
     /// session has no peer.
@@ -299,9 +308,9 @@ impl<'a> FrameGeometry<'a> {
     /// The screen areas this frame draws over every floating pane, in draw
     /// order: the cells the notification center covers
     /// ([`NotificationCenterLayout::drawn_rect`]), the open tray's box, the
-    /// cells the toast covers ([`NotificationToastLayout::drawn_rect`]), and
-    /// the client chip tooltip's box. Each one is listed only while it is
-    /// drawn.
+    /// cells the toast covers ([`NotificationToastLayout::drawn_rect`]), the
+    /// client chip tooltip's box, and the keybinding hint popup's box. Each one
+    /// is listed only while it is drawn.
     pub(crate) fn list_overlay_areas(&self) -> impl Iterator<Item = RatatuiRect> + '_ {
         [
             self.notification_center_layout
@@ -319,15 +328,20 @@ impl<'a> FrameGeometry<'a> {
                 .iter()
                 .map(|client_chip_tooltip| client_chip_tooltip.get_rect()),
         )
+        .chain(
+            self.keybinding_hint_popup_layout
+                .map(|popup_layout| place_screen_rect(popup_layout.popup_rect)),
+        )
     }
 }
 
 /// Solve where `render_snapshot` places its surfaces when it is painted over
 /// `viewport_area` with `committed_regions`, `viewer_chrome` and `theme`: the
 /// centered tiled layout, the floating panes this viewer draws, the open
-/// floating pane tray, the open notification center, the toast, the colors
-/// of the attached clients, the placement hover tint, the peer cursor markers
-/// and the pane chip groups. Each is solved once.
+/// floating pane tray, the open notification center, the toast, the open
+/// keybinding hint popup, the colors of the attached clients, the placement
+/// hover tint, the peer cursor markers and the pane chip groups. Each is
+/// solved once.
 #[must_use]
 pub fn build_frame_geometry<'a>(
     render_snapshot: &'a RenderSnapshot,
@@ -417,6 +431,12 @@ pub fn build_frame_geometry_with_client_chip_groups<'a>(
         floating_pane_tray_layout: find_drawn_floating_pane_tray_layout(painted_frame_layout),
         notification_center_layout: find_drawn_notification_center_layout(painted_frame_layout),
         notification_toast_layout: find_drawn_notification_toast_layout(painted_frame_layout),
+        keybinding_hint_popup_layout: viewer_chrome.keybinding_hint_popup.and_then(|_| {
+            find_keybinding_hint_popup_layout(Size {
+                column_count: viewport_area.width,
+                row_count: viewport_area.height,
+            })
+        }),
         client_colors,
         placement_hover_tint,
         peer_cursor_markers,
@@ -558,7 +578,8 @@ fn find_placement_hover_tint(
 ///
 /// It does nothing for a zero-size area. When the active tab has no room for any
 /// pane (`is_every_pane_suppressed`), it blanks `viewport_area`, draws a centered too-small
-/// overlay, and returns, skipping the panes and both chrome rows.
+/// overlay, runs steps 15 and 16 below, and returns, skipping the panes and
+/// both chrome rows.
 ///
 /// Otherwise paints in this order:
 ///
@@ -605,7 +626,14 @@ fn find_placement_hover_tint(
 ///     has room for them, and the client chips left of them while another
 ///     client is attached.
 /// 13. Draws the statusline in the second committed region, over that margin.
-/// 14. Gives each cell of `viewport_area` whose symbol ratatui measures at
+/// 14. Draws the client chip tooltip at `frame_geometry`'s
+///     `client_chip_tooltip`, while the viewer hovers a chip or a mark.
+/// 15. Draws the viewer's open keybinding hint popup over every cell drawn
+///     before it, at `frame_geometry`'s `keybinding_hint_popup_layout`, while
+///     `viewer_chrome.keybinding_hint_popup` is `Some`, the popup fits, and
+///     `keybinding_hint_popup_content` is `Some`. It lists the rows of
+///     `keybinding_hint_popup_content`.
+/// 16. Gives each cell of `viewport_area` whose symbol ratatui measures at
 ///     another width than [`compute_text_display_width`] gives it that width as
 ///     its forced width. Example: a cell that holds `U+17D8` takes 1 column, not
 ///     the 3 that ratatui measures.
@@ -636,8 +664,8 @@ fn find_placement_hover_tint(
 ///
 /// `drawn_rows` [`DrawnRows::Every`] runs every step above over every row.
 /// [`DrawnRows::Listed`] leaves each listed row as `Every` would, and runs
-/// each step that writes whole rows (steps 1, 3, 7, 8's cells, 9, 10, 11 and
-/// 14) only over the listed rows. A box, strip or bar that covers no listed
+/// each step that writes whole rows (steps 1, 3, 7, 8's cells, 9, 10, 11, 15
+/// and 16) only over the listed rows. A box, strip or bar that covers no listed
 /// row is not drawn. Example: rows `[10]` of a frame whose one pane prints on
 /// row 10 redraws the 200 cells of row 10, and the pane's border cells on
 /// that row.
@@ -656,6 +684,7 @@ pub fn render_frame(
     placement_presentation: Option<&PanePlacementPresentation>,
     placement_target: Option<&TiledPlacementTarget>,
     notification_view: NotificationView<'_>,
+    keybinding_hint_popup_content: Option<&KeybindingHintPopupContent>,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
 ) {
@@ -689,6 +718,13 @@ pub fn render_frame(
         .layout_area;
     if active_layout_area.is_every_pane_suppressed {
         draw_too_small_overlay(viewport_area, drawn_rows, screen_buffer);
+        draw_open_keybinding_hint_popup(
+            frame_geometry,
+            keybinding_hint_popup_content,
+            drawn_rows,
+            screen_buffer,
+        );
+        apply_display_widths(viewport_area, drawn_rows, screen_buffer);
         return;
     }
 
@@ -881,12 +917,46 @@ pub fn render_frame(
         );
     }
 
-    // The client chip tooltip draws over every other surface.
+    // The client chip tooltip draws over every surface but the popup.
     if let Some(client_chip_tooltip) = &frame_geometry.client_chip_tooltip {
         draw_client_chip_tooltip(client_chip_tooltip, theme, drawn_rows, screen_buffer);
     }
 
+    draw_open_keybinding_hint_popup(
+        frame_geometry,
+        keybinding_hint_popup_content,
+        drawn_rows,
+        screen_buffer,
+    );
+
     apply_display_widths(viewport_area, drawn_rows, screen_buffer);
+}
+
+/// Draw the viewer's open keybinding hint popup over every cell drawn before
+/// it ([`draw_keybinding_hint_popup`]), while
+/// `frame_geometry.viewer_chrome.keybinding_hint_popup` is `Some`, the popup
+/// fits (`frame_geometry.keybinding_hint_popup_layout`), and
+/// `keybinding_hint_popup_content` is `Some`. Draws nothing otherwise.
+fn draw_open_keybinding_hint_popup(
+    frame_geometry: &FrameGeometry<'_>,
+    keybinding_hint_popup_content: Option<&KeybindingHintPopupContent>,
+    drawn_rows: DrawnRows<'_>,
+    screen_buffer: &mut Buffer,
+) {
+    if let (Some(keybinding_hint_popup), Some(popup_layout), Some(popup_content)) = (
+        frame_geometry.viewer_chrome.keybinding_hint_popup,
+        &frame_geometry.keybinding_hint_popup_layout,
+        keybinding_hint_popup_content,
+    ) {
+        draw_keybinding_hint_popup(
+            popup_layout,
+            popup_content,
+            keybinding_hint_popup,
+            frame_geometry.theme,
+            drawn_rows,
+            screen_buffer,
+        );
+    }
 }
 
 /// The buffer rows that differ between the frame [`render_frame`] draws from
@@ -2122,6 +2192,7 @@ fn lock_mode_tag(lock_mode: LockMode) -> Option<&'static str> {
         LockMode::FloatingPaneMove => Some("MOVE FLOAT"),
         LockMode::FloatingPaneTray => Some("TRAY"),
         LockMode::NotificationCenter => Some("NOTIFICATIONS"),
+        LockMode::KeybindingHintPopup => Some("KEYBINDINGS"),
     }
 }
 

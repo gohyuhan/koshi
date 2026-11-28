@@ -352,6 +352,42 @@ pub enum ClientActionKind {
     /// Remove the selected card's entry from the viewer's notification
     /// center, and select the next older card, else the next newer one.
     DismissSelectedNotification,
+    /// Open the keybinding hint popup, which then holds the viewer's keys,
+    /// when it is closed, and close it when it is open.
+    ToggleKeybindingHintPopup,
+    /// Close the keybinding hint popup and give the keyboard back to the mode
+    /// under it.
+    CloseKeybindingHintPopup,
+    /// Move the rows the keybinding hint popup shows by one `scroll_step`.
+    ScrollKeybindingHintPopup(KeybindingHintPopupScrollStep),
+}
+
+impl ClientActionKind {
+    /// Whether this action opens, closes or scrolls the keybinding hint popup:
+    /// `ToggleKeybindingHintPopup`, `CloseKeybindingHintPopup` and
+    /// `ScrollKeybindingHintPopup`.
+    #[must_use]
+    pub fn is_keybinding_hint_popup_action(self) -> bool {
+        matches!(
+            self,
+            Self::ToggleKeybindingHintPopup
+                | Self::CloseKeybindingHintPopup
+                | Self::ScrollKeybindingHintPopup(_)
+        )
+    }
+}
+
+/// How far one scroll of the keybinding hint popup moves the rows it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeybindingHintPopupScrollStep {
+    /// One row toward the first row.
+    RowUp,
+    /// One row toward the last row.
+    RowDown,
+    /// The popup's body height in rows, toward the first row.
+    PageUp,
+    /// The popup's body height in rows, toward the last row.
+    PageDown,
 }
 
 /// Where an action's key sorts among the keys of its modifier group in the
@@ -396,10 +432,13 @@ pub struct ActionMetadata {
     pub hint_label: Option<&'static str>,
     /// Where the action's key sorts in its modifier group of the hint bar.
     pub hint_tier: HintTier,
+    /// Whether the hint bar lists the action's keys. `false` keeps them off
+    /// the hint bar only: the keybinding hint popup lists them either way.
+    pub is_shown_in_hint_bar: bool,
 }
 
-/// Build one `core:` seed entry with `is_continuous` `false`, no hint label
-/// and the [`HintTier::Other`] hint tier.
+/// Build one `core:` seed entry with `is_continuous` `false`, no hint label,
+/// the [`HintTier::Other`] hint tier and `is_shown_in_hint_bar` `true`.
 ///
 /// # Panics
 /// Panics if `action_name` violates the action-name grammar.
@@ -422,6 +461,7 @@ fn build_core_action_seed(
         is_continuous: false,
         hint_label: None,
         hint_tier: HintTier::Other,
+        is_shown_in_hint_bar: true,
     };
     (action_reference, action_metadata)
 }
@@ -489,15 +529,20 @@ pub const MOVE_FOCUSED_PANE_HINT: &str = "Move Focused Pane";
 /// `Select Tray Tile`, `focus-pane-*` `Focus Pane`,
 /// `scroll-pane-up`/`scroll-pane-down` `Scroll Pane`, and
 /// `select-newer-notification`/`select-older-notification`
-/// `Select Notification`. Every other action has none.
+/// `Select Notification`, `scroll-keybinding-hint-popup-up`/`-down`
+/// `Scroll`, and `scroll-keybinding-hint-popup-page-up`/`-page-down`
+/// `Scroll Page`. Every other action has none.
 ///
 /// Every `confirm-*` and `cancel-*` action, `new-pane`, `close-pane`,
 /// `close-pane-tree`, `new-tab`, `close-tab`, `lock`, `unlock`,
-/// `close-floating-pane-tray` and `close-notification-center` are
-/// [`HintTier::Essential`]. The direction
+/// `close-floating-pane-tray`, `close-notification-center` and
+/// `close-keybinding-hint-popup` are [`HintTier::Essential`]. The direction
 /// families, `next-tab`, `previous-tab`, and the next and previous floating
 /// pane and placement tab actions are [`HintTier::Navigation`]. Every other
 /// action is [`HintTier::Other`].
+///
+/// Every action is `is_shown_in_hint_bar` except
+/// `toggle-keybinding-hint-popup`.
 #[must_use]
 pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
     use ActionHandlerReference::{CoreClient, CoreCommand};
@@ -939,6 +984,62 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             CoreClient(ClientActionKind::DismissSelectedNotification),
         ),
         build_core_action_seed(
+            "toggle-keybinding-hint-popup",
+            "Toggle Keybinding Hint Popup",
+            "Open the popup that lists every keybinding of this client, its current keys first, or close it when it is open",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::ToggleKeybindingHintPopup),
+        ),
+        build_core_action_seed(
+            "close-keybinding-hint-popup",
+            "Close Keybinding Hint Popup",
+            "Close the keybinding hint popup",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::CloseKeybindingHintPopup),
+        ),
+        build_core_action_seed(
+            "scroll-keybinding-hint-popup-up",
+            "Scroll Keybinding Hint Popup Up",
+            "Scroll the keybinding hint popup up by one row",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::ScrollKeybindingHintPopup(
+                KeybindingHintPopupScrollStep::RowUp,
+            )),
+        ),
+        build_core_action_seed(
+            "scroll-keybinding-hint-popup-down",
+            "Scroll Keybinding Hint Popup Down",
+            "Scroll the keybinding hint popup down by one row",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::ScrollKeybindingHintPopup(
+                KeybindingHintPopupScrollStep::RowDown,
+            )),
+        ),
+        build_core_action_seed(
+            "scroll-keybinding-hint-popup-page-up",
+            "Scroll Keybinding Hint Popup Page Up",
+            "Scroll the keybinding hint popup up by the rows it shows",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::ScrollKeybindingHintPopup(
+                KeybindingHintPopupScrollStep::PageUp,
+            )),
+        ),
+        build_core_action_seed(
+            "scroll-keybinding-hint-popup-page-down",
+            "Scroll Keybinding Hint Popup Page Down",
+            "Scroll the keybinding hint popup down by the rows it shows",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::ScrollKeybindingHintPopup(
+                KeybindingHintPopupScrollStep::PageDown,
+            )),
+        ),
+        build_core_action_seed(
             "move-pane",
             "Move Pane",
             "Swap a pane with its visible neighbor in one direction and commit the swap at once",
@@ -1291,38 +1392,43 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
 
     for (action_reference, action_metadata) in &mut action_seeds {
         let action_name = action_reference.action_name.get_name();
-        action_metadata.hint_label = match action_name {
-            "new-pane-left" | "new-pane-down" | "new-pane-up" | "new-pane-right" => {
-                Some("Split Pane")
-            }
-            "resize-pane-left" | "resize-pane-down" | "resize-pane-up" | "resize-pane-right" => {
-                Some("Resize Pane")
-            }
-            "select-pane-target-left"
-            | "select-pane-target-down"
-            | "select-pane-target-up"
-            | "select-pane-target-right" => Some("Select Pane Target"),
-            "select-pane-insertion-left"
-            | "select-pane-insertion-down"
-            | "select-pane-insertion-up"
-            | "select-pane-insertion-right" => Some("Select Pane Insertion"),
-            "move-floating-pane-left"
-            | "move-floating-pane-down"
-            | "move-floating-pane-up"
-            | "move-floating-pane-right" => Some("Move Floating Pane"),
-            "select-tray-tile-left"
-            | "select-tray-tile-down"
-            | "select-tray-tile-up"
-            | "select-tray-tile-right" => Some("Select Tray Tile"),
-            "focus-pane-left" | "focus-pane-down" | "focus-pane-up" | "focus-pane-right" => {
-                Some("Focus Pane")
-            }
-            "scroll-pane-up" | "scroll-pane-down" => Some("Scroll Pane"),
-            "select-newer-notification" | "select-older-notification" => {
-                Some("Select Notification")
-            }
-            _ => None,
-        };
+        action_metadata.hint_label =
+            match action_name {
+                "new-pane-left" | "new-pane-down" | "new-pane-up" | "new-pane-right" => {
+                    Some("Split Pane")
+                }
+                "resize-pane-left" | "resize-pane-down" | "resize-pane-up"
+                | "resize-pane-right" => Some("Resize Pane"),
+                "select-pane-target-left"
+                | "select-pane-target-down"
+                | "select-pane-target-up"
+                | "select-pane-target-right" => Some("Select Pane Target"),
+                "select-pane-insertion-left"
+                | "select-pane-insertion-down"
+                | "select-pane-insertion-up"
+                | "select-pane-insertion-right" => Some("Select Pane Insertion"),
+                "move-floating-pane-left"
+                | "move-floating-pane-down"
+                | "move-floating-pane-up"
+                | "move-floating-pane-right" => Some("Move Floating Pane"),
+                "select-tray-tile-left"
+                | "select-tray-tile-down"
+                | "select-tray-tile-up"
+                | "select-tray-tile-right" => Some("Select Tray Tile"),
+                "focus-pane-left" | "focus-pane-down" | "focus-pane-up" | "focus-pane-right" => {
+                    Some("Focus Pane")
+                }
+                "scroll-pane-up" | "scroll-pane-down" => Some("Scroll Pane"),
+                "select-newer-notification" | "select-older-notification" => {
+                    Some("Select Notification")
+                }
+                "scroll-keybinding-hint-popup-up" | "scroll-keybinding-hint-popup-down" => {
+                    Some("Scroll")
+                }
+                "scroll-keybinding-hint-popup-page-up"
+                | "scroll-keybinding-hint-popup-page-down" => Some("Scroll Page"),
+                _ => None,
+            };
         let is_direction_family_member = action_metadata.hint_label.is_some();
         action_metadata.hint_tier = match action_name {
             "new-pane"
@@ -1333,7 +1439,8 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             | "lock"
             | "unlock"
             | "close-floating-pane-tray"
-            | "close-notification-center" => HintTier::Essential,
+            | "close-notification-center"
+            | "close-keybinding-hint-popup" => HintTier::Essential,
             _ if action_name.starts_with("confirm-") || action_name.starts_with("cancel-") => {
                 HintTier::Essential
             }
@@ -1348,6 +1455,7 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             _ if is_direction_family_member => HintTier::Navigation,
             _ => HintTier::Other,
         };
+        action_metadata.is_shown_in_hint_bar = action_name != "toggle-keybinding-hint-popup";
     }
 
     action_seeds

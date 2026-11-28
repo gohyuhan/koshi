@@ -35,7 +35,7 @@ const CLI_ONLY: [&str; 12] = [
 ];
 
 /// The viewer-local actions: each resolves to [`DispatchPlan::ClientAction`].
-const CLIENT_ACTIONS: [&str; 40] = [
+const CLIENT_ACTIONS: [&str; 46] = [
     "begin-pane-placement",
     "select-pane-target-left",
     "select-pane-target-down",
@@ -76,6 +76,12 @@ const CLIENT_ACTIONS: [&str; 40] = [
     "select-newer-notification",
     "select-older-notification",
     "dismiss-selected-notification",
+    "toggle-keybinding-hint-popup",
+    "close-keybinding-hint-popup",
+    "scroll-keybinding-hint-popup-up",
+    "scroll-keybinding-hint-popup-down",
+    "scroll-keybinding-hint-popup-page-up",
+    "scroll-keybinding-hint-popup-page-down",
 ];
 
 /// The `layout.new-pane-direction` the resolving client holds throughout this

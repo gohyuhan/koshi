@@ -540,17 +540,43 @@ pub fn wrap_text_rows(text: &str, column_count: u16) -> Vec<String> {
 /// and reads none of the text after it. With a `max_row_count` of 2, in 10
 /// columns, `pane …a1b2 killed by signal 9` gives `pane …a1b2`, `killed by`.
 fn wrap_text_rows_up_to(text: &str, column_count: u16, max_row_count: usize) -> Vec<String> {
+    let words = text
+        .split(|character: char| character == ' ' || character.is_control())
+        .filter(|word| !word.is_empty());
+    wrap_word_rows_up_to(words, " ", column_count, max_row_count)
+}
+
+/// The first `max_row_count` rows that `words` take, in order, in rows
+/// `column_count` cells wide, with `word_separator` between two words of one
+/// row.
+///
+/// Each row holds the most words that fit. A word that does not fit after the
+/// words of its row starts the next row. A word wider than a row is cut
+/// between two graphemes where the row is full, and a grapheme wider than a
+/// whole row takes a row alone. No word takes no row.
+///
+/// In 9 columns with no separator, `Ctrl+`, `PageUp|` and `PageDown` give
+/// `Ctrl+`, `PageUp|`, `PageDown`.
+pub(crate) fn wrap_word_rows_up_to<'word>(
+    words: impl IntoIterator<Item = &'word str>,
+    word_separator: &str,
+    column_count: u16,
+    max_row_count: usize,
+) -> Vec<String> {
+    let separator_column_count = get_text_width(word_separator);
     let mut text_rows = Vec::new();
     let mut row_text = String::new();
     let mut row_column_count: u16 = 0;
-    let words = text.split(|character: char| character == ' ' || character.is_control());
-    for word in words.filter(|word| !word.is_empty()) {
+    for word in words {
         let word_column_count = get_text_width(word);
         if !row_text.is_empty() {
-            if row_column_count.saturating_add(1 + word_column_count) <= column_count {
-                row_text.push(' ');
+            let joined_column_count = row_column_count
+                .saturating_add(separator_column_count)
+                .saturating_add(word_column_count);
+            if joined_column_count <= column_count {
+                row_text.push_str(word_separator);
                 row_text.push_str(word);
-                row_column_count += 1 + word_column_count;
+                row_column_count = joined_column_count;
                 continue;
             }
             text_rows.push(std::mem::take(&mut row_text));

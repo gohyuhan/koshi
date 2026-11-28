@@ -139,6 +139,14 @@ pub(crate) fn compute_attention_border_style(theme: &Theme) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+/// A section title of the keybinding hint popup: the theme's accent color, in
+/// bold.
+pub(super) fn compute_popup_section_title_style(theme: &Theme) -> Style {
+    Style::default()
+        .fg(theme.accent_color)
+        .add_modifier(Modifier::BOLD)
+}
+
 /// The pane under the placement pointer: the theme's accent color, in bold.
 pub(super) fn compute_placement_hover_border_style(theme: &Theme) -> Style {
     Style::default()

@@ -1,8 +1,9 @@
 //! Tests for the viewer's notification center and toast: the keys and the
 //! mouse events that open, close, select, dismiss, scroll and clear the
 //! center, the center's fit and its slide, the toast's close control, the
-//! notification button, the toast's clock, and the state each viewer keeps
-//! for itself.
+//! notification button, the toast's clock, a press on a card or a toast
+//! control under a painted keybinding hint popup that closed before it, and
+//! the state each viewer keeps for itself.
 //!
 //! Every frame here is `80x24` with one tiled pane. The open center takes
 //! `(56, 1)` `24x22`: its close button `✕` at `(76, 2)`, `Clear all` at
@@ -74,6 +75,10 @@ const SECOND_CARD_DISMISS_BUTTON_CELL: Point = Point { column: 75, row: 8 };
 
 /// A cell of a top-right toast's close control ` ✕ `.
 const TOAST_CLOSE_CONTROL_CELL: Point = Point { column: 76, row: 1 };
+
+/// A cell of a top-left toast's close control ` ✕ `, under the popup's top
+/// border at `(8, 1)` `64x21`.
+const TOP_LEFT_TOAST_CLOSE_CONTROL_CELL: Point = Point { column: 20, row: 1 };
 
 /// The cell of `↗` in a top-right toast's focus control ` ↗ `.
 const TOAST_FOCUS_PANE_CONTROL_CELL: Point = Point { column: 73, row: 1 };
@@ -686,6 +691,28 @@ fn a_left_press_on_a_card_selects_it_and_on_its_dismiss_button_removes_it() {
 }
 
 #[test]
+fn a_press_on_a_card_under_a_painted_keybinding_hint_popup_that_closed_selects_the_card() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 3);
+    open_center(&mut client, &mouse_frame);
+    client.apply_client_action(
+        ClientActionKind::ToggleKeybindingHintPopup,
+        Some(&mouse_frame),
+    );
+    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    assert!(client.close_keybinding_hint_popup(), "the popup was open");
+
+    let card_answer = client.handle_notification_center_mouse(
+        build_left_mouse_press(SECOND_CARD_HEADER_CELL),
+        &painted_mouse_frame,
+    );
+
+    assert_eq!(card_answer, Some(Vec::new()));
+    assert_eq!(find_selected_text(&client), Some("entry 1".to_string()));
+    assert_eq!(client.get_active_input_mode(), LockMode::NotificationCenter);
+}
+
+#[test]
 fn a_press_on_a_drawn_card_acts_on_that_card_after_a_newer_entry_arrives() {
     let (mut client, mouse_frame) = build_center_client();
     post_own_entries(&mut client, 2);
@@ -1289,6 +1316,48 @@ fn a_left_press_on_the_toast_close_control_withdraws_the_toast_and_keeps_its_ent
         None
     );
     assert_eq!(list_merged_entry_texts(&client), vec!["entry 0"]);
+}
+
+#[test]
+fn a_press_on_a_toast_close_control_under_a_painted_keybinding_hint_popup_that_closed_withdraws_the_toast(
+) {
+    let (mut client, mouse_frame) = build_sliding_center_client();
+    client.client_config.notifications.toast_position = ToastPosition::TopLeft;
+    post_own_entries(&mut client, 1);
+    let start = Instant::now();
+    client.advance_notification_clocks(start, false, &|_| false);
+    client.advance_notification_clocks(
+        compute_instant_after_milliseconds(start, 1000),
+        false,
+        &|_| false,
+    );
+    client.apply_client_action(
+        ClientActionKind::ToggleKeybindingHintPopup,
+        Some(&mouse_frame),
+    );
+    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    assert!(client.close_keybinding_hint_popup(), "the popup was open");
+
+    let press_answer = client.handle_notification_toast_mouse(
+        build_left_mouse_press(TOP_LEFT_TOAST_CLOSE_CONTROL_CELL),
+        &painted_mouse_frame,
+    );
+    client.advance_notification_clocks(
+        compute_instant_after_milliseconds(start, 1000),
+        false,
+        &|_| false,
+    );
+    client.advance_notification_clocks(
+        compute_instant_after_milliseconds(start, 2000),
+        false,
+        &|_| false,
+    );
+
+    assert_eq!(press_answer, Some(Vec::new()));
+    assert_eq!(
+        client.build_notification_toast(&mouse_frame.committed_regions),
+        None
+    );
 }
 
 #[test]
