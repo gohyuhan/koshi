@@ -25,6 +25,8 @@ mod floating_pane_tray;
 
 pub mod input;
 
+mod keybinding_hint_popup;
+
 pub mod mouse;
 
 mod notification_center;
@@ -65,6 +67,7 @@ use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::PaintedInputView;
 use koshi_layout::placement::PlacedTabLayout;
 use koshi_observability::cleanup::TerminalCleanupGuard;
+use koshi_renderer::keybinding_hint_popup::find_keybinding_hint_popup_layout;
 use koshi_renderer::placement::{PlacedPreview, PlacementPreviewError};
 use koshi_renderer::region::solve_core_regions;
 use koshi_renderer::snapshot::{
@@ -75,6 +78,7 @@ use koshi_renderer::theme::Theme;
 use koshi_renderer::ClientChipHover;
 
 use crate::input::InputReadClock;
+use crate::keybinding_hint_popup::KeybindingHintPopupState;
 use crate::mouse::{LastPress, LeftButtonGesture, MouseCapture, SentFloatingPaneMove, TablinePeek};
 use crate::notification_history::{
     NotificationCenterState, NotificationHistory, NotificationTakeError,
@@ -470,6 +474,10 @@ pub struct Client {
     /// `None` while the tray is closed. It is `None` while any other local
     /// submode is on, and while the viewer is not [`LinkStatus::Linked`].
     floating_pane_tray: Option<FloatingPaneTray>,
+    /// The keybinding hint popup this viewer shows over every other surface,
+    /// or `None` while it is closed. It stays open over every other mode, and
+    /// while the viewer is not [`LinkStatus::Linked`].
+    keybinding_hint_popup: Option<KeybindingHintPopupState>,
     /// This viewer's own notification queue, and every entry it took from its
     /// session's queue, merged in one bounded history.
     notification_history: NotificationHistory,
@@ -537,6 +545,7 @@ impl Client {
             visible_tab_ids: Vec::new(),
             pane_move_mode: None,
             floating_pane_tray: None,
+            keybinding_hint_popup: None,
             notification_history: NotificationHistory::from_client_id(client_id),
             reported_is_terminal_focused: None,
             is_output_terminal: false,
@@ -657,7 +666,8 @@ impl Client {
     /// Close the floating pane tray and the notification center
     /// ([`close_notification_center`](Self::close_notification_center)): the
     /// local input modes that end with the link to the session. Pane
-    /// placement mode, the move chooser, and floating pane move mode stay on.
+    /// placement mode, the move chooser, floating pane move mode, and the
+    /// keybinding hint popup stay on.
     pub(crate) fn close_link_bound_input_modes(&mut self) {
         self.close_floating_pane_tray();
         self.close_notification_center();
@@ -670,9 +680,14 @@ impl Client {
     }
 
     /// Record the outer terminal's new size. The caller also reports the
-    /// resize to the session, which owns the reconciled tab sizes.
+    /// resize to the session, which owns the reconciled tab sizes. A size
+    /// with no room for the keybinding hint popup closes it: a resize to
+    /// `12x30` closes it.
     pub fn set_viewport_size(&mut self, viewport_size: Size) {
         self.viewport_size = viewport_size;
+        if find_keybinding_hint_popup_layout(viewport_size).is_none() {
+            self.close_keybinding_hint_popup();
+        }
     }
 
     /// Record the session that supplies the current event stream. Another

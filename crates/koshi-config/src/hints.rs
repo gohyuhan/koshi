@@ -72,6 +72,10 @@ pub struct HintBinding {
     /// group, and its group ahead of every group with no pinned hint — set on
     /// every locked-mode entry firing `core:unlock`.
     pub is_pinned: bool,
+    /// Whether the hint bar lists the binding, from the bound action's
+    /// registry `is_shown_in_hint_bar`. The keybinding hint popup lists every
+    /// binding.
+    pub is_shown_in_hint_bar: bool,
 }
 
 /// Per-mode hint-bar data: every mode's bindings joined to hint-bar labels,
@@ -382,8 +386,8 @@ fn has_longer_key_sequence_starting_with<Binding>(
 ///
 /// Walks the mode's user-authored entries and surviving defaults — the merge
 /// leaves no key in both — reads each action's `hint_label`, else its
-/// `display_name`, and its `hint_tier` from the registry, and flags every
-/// locked-mode binding firing `unlock` pinned.
+/// `display_name`, its `hint_tier` and its `is_shown_in_hint_bar` from the
+/// registry, and flags every locked-mode binding firing `unlock` pinned.
 fn build_mode_hint_bindings(
     merged_mode_keymap: &MergedModeKeymap,
     registry: &ActionRegistry,
@@ -418,6 +422,7 @@ fn build_mode_hint_bindings(
                 is_user_authored,
                 is_pinned: lock_mode == LockMode::Locked
                     && bound_action.action_reference == *unlock_action_reference,
+                is_shown_in_hint_bar: action_metadata.is_shown_in_hint_bar,
             }
         })
         .collect();

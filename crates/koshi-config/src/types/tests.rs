@@ -3,7 +3,7 @@
 
 use super::*;
 
-use koshi_core::action::{ActionReference, ClientActionKind};
+use koshi_core::action::{ActionReference, ClientActionKind, KeybindingHintPopupScrollStep};
 use koshi_core::command::{
     ClosePaneArgs, CloseTabArgs, Command, DockFloatingPaneArgs, FocusPaneArgs, FocusTabArgs,
     FocusTarget, LockModeArgs, NewPaneArgs, NewPanePlacement, NewTabArgs, PanePlacementTarget,
@@ -120,6 +120,7 @@ fn default_server_and_client_configs_match_expected_settings() {
         vec![
             &ModeName::from_text("floating-pane-move"),
             &ModeName::from_text("floating-pane-tray"),
+            &ModeName::from_text("keybinding-hint-popup"),
             &ModeName::from_text("locked"),
             &ModeName::from_text("normal"),
             &ModeName::from_text("notification-center"),
@@ -588,7 +589,7 @@ fn a_shift_modifier_leader_moves_every_leader_binding() {
         build_default_mode_bindings(Leader::Modifiers(BindingModifierFlags::SHIFT));
     let normal_mode_bindings = &mode_bindings_by_name[&ModeName::from_text("normal")];
 
-    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 33);
+    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 34);
     assert_eq!(
         normal_mode_bindings.bound_action_by_key_sequence
             [&build_single_chord_sequence(BindingModifierFlags::SHIFT, 'q')],
@@ -624,7 +625,7 @@ fn a_chord_leader_prefixes_the_locked_bindings_and_leaves_the_unlock_chord() {
         )
     };
 
-    assert_eq!(locked_mode_bindings.bound_action_by_key_sequence.len(), 3);
+    assert_eq!(locked_mode_bindings.bound_action_by_key_sequence.len(), 4);
     // The reserved unlock is written literally: it stays `<C-l>`.
     assert_eq!(
         locked_mode_bindings.bound_action_by_key_sequence
@@ -645,12 +646,12 @@ fn a_chord_leader_prefixes_the_locked_bindings_and_leaves_the_unlock_chord() {
 fn a_leader_chord_that_is_also_a_binding_keeps_both() {
     // `<A-f>` is the fullscreen binding and, here, the leader as well. The
     // one-chord sequence and the sequences it opens are separate map keys:
-    // the table holds all 33 normal-mode bindings.
+    // the table holds all 34 normal-mode bindings.
     let fullscreen_key_chord = build_character_chord(BindingModifierFlags::ALT, 'f');
     let mode_bindings_by_name = build_default_mode_bindings(Leader::Chord(fullscreen_key_chord));
     let normal_mode_bindings = &mode_bindings_by_name[&ModeName::from_text("normal")];
 
-    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 33);
+    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 34);
     assert_eq!(
         normal_mode_bindings.bound_action_by_key_sequence[&KeySequence::from(fullscreen_key_chord)],
         build_bound_action("toggle-pane-fullscreen")
@@ -1241,6 +1242,84 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
             "mouse-select",
             Ok(Command::ToggleMouseSelect),
         ),
+        build_expected_client_binding(
+            "normal",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "locked",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "pane-placement",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "pane-move-choice",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "floating-pane-move",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "floating-pane-tray",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "notification-center",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "keybinding-hint-popup",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "keybinding-hint-popup",
+            "<Up>",
+            "scroll-keybinding-hint-popup-up",
+            ClientActionKind::ScrollKeybindingHintPopup(KeybindingHintPopupScrollStep::RowUp),
+        ),
+        build_expected_client_binding(
+            "keybinding-hint-popup",
+            "<Down>",
+            "scroll-keybinding-hint-popup-down",
+            ClientActionKind::ScrollKeybindingHintPopup(KeybindingHintPopupScrollStep::RowDown),
+        ),
+        build_expected_client_binding(
+            "keybinding-hint-popup",
+            "<PageUp>",
+            "scroll-keybinding-hint-popup-page-up",
+            ClientActionKind::ScrollKeybindingHintPopup(KeybindingHintPopupScrollStep::PageUp),
+        ),
+        build_expected_client_binding(
+            "keybinding-hint-popup",
+            "<PageDown>",
+            "scroll-keybinding-hint-popup-page-down",
+            ClientActionKind::ScrollKeybindingHintPopup(KeybindingHintPopupScrollStep::PageDown),
+        ),
+        build_expected_client_binding(
+            "keybinding-hint-popup",
+            "<Esc>",
+            "close-keybinding-hint-popup",
+            ClientActionKind::CloseKeybindingHintPopup,
+        ),
     ]
 }
 
@@ -1336,6 +1415,7 @@ fn default_keybindings_use_non_typeable_openers_and_avoid_ambiguous_ctrl_chords(
             "floating-pane-move",
             "floating-pane-tray",
             "notification-center",
+            "keybinding-hint-popup",
         ]
         .contains(&mode_name.get_name())
         {
@@ -1370,8 +1450,9 @@ fn reserved_unlock_is_the_locked_mode_binding() {
 
     let locked_mode_bindings =
         &client_config.keybindings.mode_bindings_by_name[&ModeName::from_text("locked")];
-    // The reserved unlock, quit, and mouse-select.
-    assert_eq!(locked_mode_bindings.bound_action_by_key_sequence.len(), 3);
+    // The reserved unlock, quit, mouse-select, and the keybinding hint popup
+    // toggle.
+    assert_eq!(locked_mode_bindings.bound_action_by_key_sequence.len(), 4);
     let reserved_unlock_bound_action = locked_mode_bindings
         .bound_action_by_key_sequence
         .get(&KeySequence::from(KeybindingsConfig::RESERVED_UNLOCK))

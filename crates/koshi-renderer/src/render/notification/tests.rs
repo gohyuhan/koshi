@@ -60,6 +60,7 @@ fn render_notification_frame(
         None,
         None,
         notification_view,
+        None,
         DrawnRows::Every,
         &mut render_buffer,
     );

@@ -6222,6 +6222,74 @@ fn a_typed_key_and_a_paste_go_up_tagged_with_the_painted_move_count() {
     );
 }
 
+/// A paste and `q` over the open keybinding hint popup each close it and go
+/// to no pane. The `a` typed after the popup closed goes up.
+#[test]
+fn a_paste_and_an_unbound_key_over_the_keybinding_hint_popup_only_close_it() {
+    let mut client = build_test_client();
+    let client_id = client.get_client_id();
+    let mut control_socket = build_test_control_socket();
+
+    client.open_keybinding_hint_popup(false);
+    process_runtime_input(
+        &mut client,
+        &mut control_socket.uplink,
+        RuntimeEvent::HostPaste {
+            client_id,
+            pasted_text: String::from("ls"),
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        client.get_keybinding_hint_popup_content(),
+        None,
+        "the paste closes it"
+    );
+    client.open_keybinding_hint_popup(false);
+    for typed_character in ['q', 'a'] {
+        process_runtime_input(
+            &mut client,
+            &mut control_socket.uplink,
+            RuntimeEvent::KeyInput {
+                client_id,
+                key_input: crate::tests::build_key_input_for_chord(build_plain_chord(
+                    typed_character,
+                )),
+            },
+            Instant::now(),
+        );
+    }
+
+    let sentinel_request_id = control_socket
+        .uplink
+        .send_request(IpcRequestKind::Discovery);
+    let mut sent_input_request_kinds = Vec::new();
+    loop {
+        let request: IpcRequest = control_socket
+            .session_connection
+            .recv()
+            .expect("read the next request");
+        if request.request_id == sentinel_request_id {
+            break;
+        }
+        if matches!(
+            request.request_kind,
+            IpcRequestKind::Keyboard { .. } | IpcRequestKind::Paste { .. }
+        ) {
+            sent_input_request_kinds.push(request.request_kind);
+        }
+    }
+    assert_eq!(
+        sent_input_request_kinds,
+        vec![IpcRequestKind::Keyboard {
+            key_inputs: vec![crate::tests::build_key_input_for_chord(build_plain_chord(
+                'a'
+            ))],
+            painted_input_pane_moved_by_others_count: 0,
+        }]
+    );
+}
+
 /// The input thread reads `a` while the screen shows a frame with move count
 /// `0`. The loop then paints a frame with move count `3` before it takes the
 /// read: `a` goes up tagged `0`.

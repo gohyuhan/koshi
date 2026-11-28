@@ -157,6 +157,7 @@ use koshi_layout::solver::{solve_layout_with_mode, PaneSizing};
 use koshi_layout::tree::{LayoutNode, SplitNode};
 use koshi_pty::backend::state::PtyBackend;
 use koshi_renderer::notification::NotificationCenterEntries;
+use koshi_renderer::snapshot::KeybindingHintPopup;
 use koshi_renderer::snapshot::{
     CommittedRegions, GridView, LayoutAreaSnapshot, PaneSlot, PeerSnapshot, PlacementSnapshot,
     PlacementSource, PlacementTabSnapshot, RenderSnapshot, TabSnapshot, ViewerChrome,
@@ -4266,6 +4267,7 @@ fn pane_insertion_preview_shows_both_messages_and_terminal_contents() {
         Some(&placement_presentation),
         Some(&placement_target),
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -5040,6 +5042,9 @@ impl ListedRowPaintCheck {
                         notification_view: build_test_notification_view(
                             &NotificationCenterEntries::default(),
                         ),
+                        keybinding_hint_popup_content: frame_inputs
+                            .keybinding_hint_popup_content
+                            .as_deref(),
                         drawn_rows,
                     }
                     .render(render_area, frame_buffer);
@@ -5424,11 +5429,12 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
         terminal_size: TEST_VIEWPORT_SIZE,
         has_placement_state: false,
         notification_revision: 0,
+        keybinding_hint_popup_content: None,
         peer_cursor_markers: FramePeerCursorMarkers::default(),
         pane_chip_groups: FramePaneChipGroups::default(),
         client_chip_tooltip: None,
     };
-    let changes: [FrameInputsChange; 10] = [
+    let changes: [FrameInputsChange; 12] = [
         ("the region solve", |frame_inputs| {
             frame_inputs.committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 1);
         }),
@@ -5467,6 +5473,15 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
         }),
         ("the notification revision", |frame_inputs| {
             frame_inputs.notification_revision = 1;
+        }),
+        ("the open keybinding hint popup", |frame_inputs| {
+            frame_inputs.viewer_chrome.keybinding_hint_popup = Some(KeybindingHintPopup {
+                first_shown_row_index: 0,
+            });
+        }),
+        ("the keybinding hint popup rows", |frame_inputs| {
+            frame_inputs.keybinding_hint_popup_content =
+                Some(Arc::new(KeybindingHintPopupContent::default()));
         }),
     ];
 
@@ -5529,6 +5544,7 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
         terminal_size: TEST_VIEWPORT_SIZE,
         has_placement_state: false,
         notification_revision: 0,
+        keybinding_hint_popup_content: None,
         peer_cursor_markers: FramePeerCursorMarkers::default(),
         pane_chip_groups: FramePaneChipGroups::default(),
         client_chip_tooltip: None,

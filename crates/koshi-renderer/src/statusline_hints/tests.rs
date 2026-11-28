@@ -6,7 +6,8 @@
 //! whole-item truncation, the shipped rows of every mode and of the `<C-p>`
 //! continuations at 40, 80 and 120 columns, the blanked row for a mode with
 //! nothing to hint, the cells outside the given area that the bar leaves
-//! untouched, and the count of waiting panes at the right end of the row.
+//! untouched, the count of waiting panes at the right end of the row, and a
+//! binding kept off the hint bar that draws nothing and counts in no `+N`.
 
 use super::*;
 
@@ -54,6 +55,7 @@ fn build_hint_binding(
         hint_tier: HintTier::Other,
         is_user_authored,
         is_pinned,
+        is_shown_in_hint_bar: true,
     }
 }
 
@@ -1768,4 +1770,77 @@ fn a_row_exactly_as_wide_as_the_waiting_count_draws_the_count_alone() {
         list_row_cells(&render_buffer, 0, 11),
         build_three_waiting_cells()
     );
+}
+
+#[test]
+fn a_binding_kept_off_the_hint_bar_draws_nothing_and_counts_in_no_prefix() {
+    let ctrl_p = build_ctrl_chord('p');
+    let shown_hint_bindings = vec![
+        build_hint_binding(
+            build_key_sequence(&[ctrl_p, build_plain_chord('n')]),
+            "New Pane",
+            false,
+            false,
+        ),
+        build_hint_binding(
+            KeySequence::from(build_ctrl_chord('q')),
+            "Quit",
+            false,
+            false,
+        ),
+    ];
+    let mut hidden_hint_bindings = vec![
+        build_hint_binding(
+            KeySequence::from(KeyChord::from_parts(
+                BindingModifierFlags::ALT,
+                Key::Char('/'),
+            )),
+            "Toggle Keybinding Hint Popup",
+            false,
+            false,
+        ),
+        build_hint_binding(
+            build_key_sequence(&[ctrl_p, build_plain_chord('?')]),
+            "Toggle Keybinding Hint Popup",
+            false,
+            false,
+        ),
+    ];
+    for hidden_hint_binding in &mut hidden_hint_bindings {
+        hidden_hint_binding.is_shown_in_hint_bar = false;
+    }
+    let shown_keymap_hints = build_keymap_hints(shown_hint_bindings.clone(), &[], Vec::new());
+    let every_keymap_hints = build_keymap_hints(
+        shown_hint_bindings
+            .into_iter()
+            .chain(hidden_hint_bindings)
+            .collect(),
+        &[],
+        Vec::new(),
+    );
+
+    assert_eq!(
+        format_rendered_row(&render_statusline(&every_keymap_hints, 80)),
+        " Ctrl +  p  +1  q  Quit"
+    );
+    for column_count in [40, 80] {
+        assert_eq!(
+            render_statusline(&every_keymap_hints, column_count),
+            render_statusline(&shown_keymap_hints, column_count),
+            "{column_count} columns"
+        );
+        assert_eq!(
+            render_pending_statusline(
+                &every_keymap_hints,
+                &KeySequence::from(ctrl_p),
+                column_count
+            ),
+            render_pending_statusline(
+                &shown_keymap_hints,
+                &KeySequence::from(ctrl_p),
+                column_count
+            ),
+            "{column_count} columns, Ctrl+p pressed"
+        );
+    }
 }

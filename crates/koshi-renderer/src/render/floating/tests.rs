@@ -275,6 +275,7 @@ fn render_core_frame(
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut render_buffer,
     );

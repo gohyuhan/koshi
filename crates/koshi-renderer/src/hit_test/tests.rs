@@ -17,6 +17,8 @@
 //! cells apart, and below it each pane of the tree by its content, its border
 //! and its stack header. A gap cell inside a floating pane, and every cell below
 //! the strip of a floating pane whose every pane is suppressed, hits nothing.
+//! The open keybinding hint popup wins every cell it covers, the tabline row
+//! and a too-small frame included, and its close button hits apart.
 
 use koshi_test_support::fixtures::build_floating_pane_id;
 
@@ -33,6 +35,7 @@ use koshi_layout::tree::{LayoutNode, SplitNode};
 use koshi_test_support::fixtures::build_cell_rect;
 
 use crate::render::tests::compute_version_badge_column_count;
+use crate::snapshot::KeybindingHintPopup;
 use crate::snapshot::{
     ClientSnapshot, CommittedRegions, DrawnNotifications, FloatingPaneMoveDraft, FloatingPaneSlot,
     LayoutAreaSnapshot, MouseFrame, PaneSlot, PlacementHandleHover, RenderSnapshot,
@@ -2629,4 +2632,84 @@ fn the_notification_button_sits_left_of_the_tray_button_with_no_floating_pane() 
             "{screen_point:?}"
         );
     }
+}
+
+/// The open popup of a `40x10` viewer takes `(4, 0)` `32x9`, its close
+/// button `(32, 1)`: it covers the tabline row and leaves the statusline row
+/// and the columns at each side to the frame under it.
+#[test]
+fn an_open_keybinding_hint_popup_wins_every_cell_it_covers() {
+    let pane_id = PaneId::new();
+    let mut render_snapshot = build_render_snapshot(
+        Size {
+            column_count: 40,
+            row_count: 10,
+        },
+        Size {
+            column_count: 40,
+            row_count: 8,
+        },
+        &[(pane_id, build_cell_rect(0, 0, 40, 8), true)],
+        &[],
+        &[(TabId::new(), "main")],
+    );
+    let open_popup_viewer_chrome = ViewerChrome {
+        keybinding_hint_popup: Some(KeybindingHintPopup {
+            first_shown_row_index: 0,
+        }),
+        ..ViewerChrome::default()
+    };
+    let resolve_hit_regions = |render_snapshot: &RenderSnapshot, screen_point: Point| {
+        (
+            resolve_hit_region(
+                render_snapshot.build_frame_layout(open_popup_viewer_chrome),
+                screen_point,
+            ),
+            resolve_hit_region(
+                render_snapshot.build_frame_layout(ViewerChrome::default()),
+                screen_point,
+            ),
+        )
+    };
+
+    assert_eq!(
+        resolve_hit_regions(&render_snapshot, build_screen_point(10, 0)),
+        (HitRegion::KeybindingHintPopup, HitRegion::Tabline)
+    );
+    assert_eq!(
+        resolve_hit_regions(&render_snapshot, build_screen_point(32, 1)).0,
+        HitRegion::KeybindingHintPopupClose
+    );
+    assert_eq!(
+        resolve_hit_regions(&render_snapshot, build_screen_point(35, 8)).0,
+        HitRegion::KeybindingHintPopup
+    );
+    for outside_screen_point in [
+        build_screen_point(3, 4),
+        build_screen_point(36, 4),
+        build_screen_point(20, 9),
+    ] {
+        let (open_popup_hit_region, closed_popup_hit_region) =
+            resolve_hit_regions(&render_snapshot, outside_screen_point);
+        assert_eq!(
+            open_popup_hit_region, closed_popup_hit_region,
+            "{outside_screen_point:?}"
+        );
+    }
+
+    render_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .layout_area
+        .is_every_pane_suppressed = true;
+    assert_eq!(
+        resolve_hit_regions(&render_snapshot, build_screen_point(20, 5)),
+        (HitRegion::KeybindingHintPopup, HitRegion::None),
+        "a too-small frame"
+    );
+    assert_eq!(
+        resolve_hit_regions(&render_snapshot, build_screen_point(1, 5)),
+        (HitRegion::None, HitRegion::None),
+        "a too-small frame outside the popup"
+    );
 }

@@ -339,6 +339,7 @@ pub(crate) fn render_frame_to_buffer(
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -406,6 +407,7 @@ fn render_placement_preview(
         Some(placement_presentation),
         placement_target,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -448,6 +450,7 @@ fn build_lock_hint_keymap() -> KeymapHints {
             hint_tier: HintTier::Essential,
             is_user_authored: false,
             is_pinned: false,
+            is_shown_in_hint_bar: true,
         }]),
         ..KeymapHints::default()
     }
@@ -2210,6 +2213,7 @@ fn reused_buffer_is_blanked_before_painting() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -3346,7 +3350,7 @@ fn cursor_style_follows_focus_between_panes() {
 /// A snapshot whose active tab has no room for any pane: every slot suppressed
 /// and `is_every_pane_suppressed` set, as the layout solver produces on a
 /// too-small tab.
-fn build_too_small_render_snapshot(viewport_size: Size) -> RenderSnapshot {
+pub(crate) fn build_too_small_render_snapshot(viewport_size: Size) -> RenderSnapshot {
     let pane_id = PaneId::new();
     let mut render_snapshot = build_render_snapshot(
         "sess",
@@ -3658,6 +3662,7 @@ fn letterbox_clips_to_a_buffer_smaller_than_the_area() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -3701,6 +3706,7 @@ fn an_area_smaller_than_the_committed_regions_letterboxes_nothing_below_it() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -5494,6 +5500,7 @@ fn render_core_frame_rows(
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         drawn_rows,
         screen_buffer,
     );

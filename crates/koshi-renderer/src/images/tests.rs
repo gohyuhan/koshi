@@ -1109,6 +1109,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut placeholder_buffer,
     );
@@ -1141,6 +1142,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         Some(&placement_presentation),
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut placement_buffer,
     );
@@ -1166,6 +1168,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut native_buffer,
     );
@@ -1192,6 +1195,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut unavailable_buffer,
     );
@@ -1214,6 +1218,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         DrawnRows::Every,
         &mut other_unavailable_buffer,
     );

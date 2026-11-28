@@ -44,6 +44,7 @@ use koshi_kitty::{
     KITTY_QUERY_IMAGE_ID,
 };
 use koshi_observability::cleanup::TerminalCleanupGuard;
+use koshi_renderer::keybinding_hint_popup::KeybindingHintPopupContent;
 use koshi_renderer::notification::NotificationView;
 use koshi_renderer::snapshot::{
     CommittedRegions, CursorStyle, FloatingPaneSlot, KeymapHints, PanePlacementPresentation,
@@ -141,6 +142,9 @@ pub(crate) struct SnapshotWidget<'a> {
     pub(crate) placement_presentation: Option<&'a PanePlacementPresentation>,
     /// The notification center's entries and the toast's content.
     pub(crate) notification_view: NotificationView<'a>,
+    /// The rows of the open keybinding hint popup, or `None` while it is
+    /// closed.
+    pub(crate) keybinding_hint_popup_content: Option<&'a KeybindingHintPopupContent>,
     /// The rows of the buffer the frame draws.
     pub(crate) drawn_rows: DrawnRows<'a>,
 }
@@ -156,6 +160,7 @@ impl Widget for SnapshotWidget<'_> {
             self.placement_presentation,
             self.placement_target,
             self.notification_view,
+            self.keybinding_hint_popup_content,
             self.drawn_rows,
             render_buffer,
         );
@@ -1888,6 +1893,9 @@ pub(crate) struct FrameInputs {
     /// The count of changes to what the notification center, the toast and
     /// the notification button draw.
     notification_revision: u64,
+    /// The rows of the open keybinding hint popup, or `None` while it is
+    /// closed.
+    keybinding_hint_popup_content: Option<Arc<KeybindingHintPopupContent>>,
     /// The peer cursor markers of the frame drawn from these inputs
     /// ([`FrameGeometry::get_peer_cursor_markers`]).
     peer_cursor_markers: FramePeerCursorMarkers,
@@ -1926,6 +1934,7 @@ impl FrameInputs {
             terminal_size,
             has_placement_state,
             notification_revision,
+            keybinding_hint_popup_content,
             peer_cursor_markers: _,
             pane_chip_groups: _,
             client_chip_tooltip: _,
@@ -1945,6 +1954,7 @@ impl FrameInputs {
             || self.unavailable_image_placement_keys != *unavailable_image_placement_keys
             || self.terminal_size != *terminal_size
             || self.notification_revision != *notification_revision
+            || self.keybinding_hint_popup_content != *keybinding_hint_popup_content
         {
             return None;
         }
@@ -2127,6 +2137,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
             || frame_paint.placement_target.is_some()
             || frame_paint.placement_presentation.is_some(),
         notification_revision: frame_paint.notification_revision,
+        keybinding_hint_popup_content: frame_paint.keybinding_hint_popup_content.clone(),
         peer_cursor_markers: frame_geometry.get_peer_cursor_markers().clone(),
         pane_chip_groups: frame_geometry.get_pane_chip_groups().clone(),
         client_chip_tooltip: frame_geometry.get_client_chip_tooltip().cloned(),
@@ -2164,6 +2175,9 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
                         notification_view: client
                             .get_notification_history()
                             .build_notification_view(),
+                        keybinding_hint_popup_content: frame_inputs
+                            .keybinding_hint_popup_content
+                            .as_deref(),
                         drawn_rows,
                     }
                     .render(render_area, frame_buffer);

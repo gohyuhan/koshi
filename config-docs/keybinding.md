@@ -91,9 +91,10 @@ went before.
 
 A `mode` block holds the bindings for one built-in keymap — `"normal"`,
 `"locked"`, `"pane-placement"`, `"pane-move-choice"`, `"floating-pane-move"`,
-`"floating-pane-tray"`, or `"notification-center"`. Normal and locked are base
-modes. The other five are local modes. Each one takes priority over the base
-mode while it is open.
+`"floating-pane-tray"`, `"notification-center"`, or `"keybinding-hint-popup"`.
+Normal and locked are base modes. The other six are local modes. Each one
+takes priority over the base mode while it is open, and
+`"keybinding-hint-popup"` takes priority over every other mode.
 
 A block for any other mode name, such as `mode "resize"`, binds nothing. The
 rest of the file still applies, and `koshi keys conflicts` warns that the mode
@@ -113,7 +114,7 @@ center.
 ## Full example
 
 Complete built-in keymap. `<leader>` bindings follow the configured leader.
-`<C-l>`, `<A-f>`, `<A-n>`, Tab, and Shift+Tab stay fixed. `unlock-alternative`
+`<C-l>`, `<A-f>`, `<A-n>`, `<A-/>`, Tab, and Shift+Tab stay fixed. `unlock-alternative`
 and `remove` are commented out: by default, koshi has no alternative unlock
 chord and removes no key.
 
@@ -164,6 +165,7 @@ mode "normal" {
     // explicit chords — they never move with the leader
     bind "<A-f>" "core:toggle-pane-fullscreen"
     bind "<A-n>" "core:toggle-notification-center"
+    bind "<A-/>" "core:toggle-keybinding-hint-popup"   // in every mode
     bind "<Tab>" "core:next-tab"
     bind "<S-Tab>" "core:previous-tab"
 
@@ -175,6 +177,7 @@ mode "locked" {
     bind "<C-l>" "core:unlock"
     bind "<leader>q" "core:quit"
     bind "<leader>g" "core:mouse-select"
+    bind "<A-/>" "core:toggle-keybinding-hint-popup"
 }
 
 mode "pane-placement" {
@@ -193,6 +196,7 @@ mode "pane-placement" {
     bind "<S-Tab>" "core:select-previous-placement-tab"
     bind "<CR>" "core:confirm-pane-placement"
     bind "<Esc>" "core:cancel-pane-placement"
+    bind "<A-/>" "core:toggle-keybinding-hint-popup"
 }
 
 mode "pane-move-choice" {
@@ -201,6 +205,7 @@ mode "pane-move-choice" {
     bind "f" "core:begin-floating-pane-move"
     bind "<CR>" "core:confirm-pane-move-choice"
     bind "<Esc>" "core:cancel-pane-move-choice"
+    bind "<A-/>" "core:toggle-keybinding-hint-popup"
 }
 
 mode "floating-pane-move" {
@@ -213,6 +218,7 @@ mode "floating-pane-move" {
     bind "<S-Tab>" "core:select-previous-floating-pane"
     bind "<CR>" "core:confirm-floating-pane-move"
     bind "<Esc>" "core:cancel-floating-pane-move"
+    bind "<A-/>" "core:toggle-keybinding-hint-popup"
 }
 
 mode "floating-pane-tray" {
@@ -225,6 +231,7 @@ mode "floating-pane-tray" {
     bind "a" "core:toggle-minimize-all-floating-panes"
     bind "<Esc>" "core:close-floating-pane-tray"
     bind "<leader>p w" "core:toggle-floating-pane-tray"
+    bind "<A-/>" "core:toggle-keybinding-hint-popup"
 }
 
 mode "notification-center" {
@@ -235,6 +242,17 @@ mode "notification-center" {
     bind "c" "core:clear-notifications"
     bind "<Esc>" "core:close-notification-center"
     bind "<A-n>" "core:toggle-notification-center"
+    bind "<A-/>" "core:toggle-keybinding-hint-popup"
+}
+
+mode "keybinding-hint-popup" {
+    // The keybinding hint popup owns these keys while it is open.
+    bind "<Up>" "core:scroll-keybinding-hint-popup-up"
+    bind "<Down>" "core:scroll-keybinding-hint-popup-down"
+    bind "<PageUp>" "core:scroll-keybinding-hint-popup-page-up"
+    bind "<PageDown>" "core:scroll-keybinding-hint-popup-page-down"
+    bind "<Esc>" "core:close-keybinding-hint-popup"
+    bind "<A-/>" "core:toggle-keybinding-hint-popup"
 }
 ```
 
@@ -323,8 +341,9 @@ The effective `pane-placement` map must keep one live
 action to another key rejects the keymap. The same rule holds for
 `core:cancel-pane-move-choice` in `pane-move-choice`,
 `core:cancel-floating-pane-move` in `floating-pane-move`,
-`core:close-floating-pane-tray` in `floating-pane-tray`, and
-`core:close-notification-center` in `notification-center`.
+`core:close-floating-pane-tray` in `floating-pane-tray`,
+`core:close-notification-center` in `notification-center`, and
+`core:close-keybinding-hint-popup` in `keybinding-hint-popup`.
 
 `<leader>p m` opens the mode, then `<Right>` selects a destination instead of
 running `core:focus-pane-right`. A normal-mode binding for `<leader>p
@@ -539,7 +558,8 @@ It closes when the terminal has no room for it. A lock mode change, a
 mouse-select change, the loss of the terminal's focus, a lost link to the
 session and a session switch also close it. The tray and the notification
 center are never open together: while the center is open, the tray's actions
-do nothing.
+do nothing. The keybinding hint popup opens over the tray, and the tray stays
+open under it.
 
 A minimize shrinks the pane into its tile in 160 ms. With the tray closed, it
 shrinks into the cell under the glyph `⧉`, on the top row of the pane area. A
@@ -664,7 +684,8 @@ and the center consumes every key it does not bind. No key reaches a pane.
   with no center open.
 
 Any other action, a lock mode change and a lost link to the session also
-close the center. While the center slides out, it takes no key, and a click
+close the center. A keybinding hint popup action does not: the popup opens
+over the center, and the center stays open under it. While the center slides out, it takes no key, and a click
 on it does nothing. The center
 and the floating pane tray are never open together. While the tray is open,
 the center's actions do nothing, and a click on the notification button
@@ -707,6 +728,60 @@ Example: a build in a command pane fails with exit code 2 while the center is
 closed. The toast `[Koshi] Error` `pane …c3d4 exited 2` slides in at the top
 right, and the button changes from `●` to `●1`. `<A-n>` opens the center with
 the notification on top, and the button changes back to `●`.
+
+## Keybinding hint popup
+
+The hint bar shows only the keys that fit on its row. `<A-/>`
+(`core:toggle-keybinding-hint-popup`) opens the keybinding hint popup, which
+lists every key of this client's keymap. Every mode binds `<A-/>`, locked mode
+included, so the popup opens over every mode. A program in a pane does not get
+`<A-/>`. To give `<A-/>` back to programs in one mode, remove it there:
+
+```kdl
+mode "locked" {
+    remove "<A-/>"
+}
+```
+
+The popup is 80% of the terminal's width and 90% of its height, rounded down,
+and it is centered. It draws over every other surface. Its top row holds the
+title `Keybindings` and the close button `✕`. The popup lists one section per
+mode, and each section lists its keys in the order the hint bar shows them:
+
+1. The mode under the popup, titled `(current)`: `Normal (current)`.
+2. One section for each key in that mode that starts longer keys, with the
+   keys that follow it: `Normal · Ctrl+p PANE` lists `n New Pane`.
+3. Every other mode, each with its own sections, in the order of the list in
+   [`mode` blocks](#mode-blocks). A mode with no key has no section.
+
+A blank row separates two sections. The popup lists keys that the hint bar
+does not show: the hint bar never shows the keys of
+`core:toggle-keybinding-hint-popup`. While the rows do not fit,
+the bottom border shows the rows on screen and the row count: ` 1–17 of 140 `.
+
+While the popup is open, the tabline shows the tag `KEYBINDINGS`, and the
+`keybinding-hint-popup` keymap has priority over every other mode:
+
+- Up (`core:scroll-keybinding-hint-popup-up`) and Down
+  (`core:scroll-keybinding-hint-popup-down`) scroll one row. PageUp
+  (`core:scroll-keybinding-hint-popup-page-up`) and PageDown
+  (`core:scroll-keybinding-hint-popup-page-down`) scroll one popup height.
+  The mouse wheel scrolls `scroll-lines` rows.
+- Escape (`core:close-keybinding-hint-popup`), `<A-/>`, and a click on the
+  close button `✕` close the popup.
+- Any other key closes the popup, and no pane gets it: `q` closes the popup
+  and types nothing in the shell.
+- A paste closes the popup, and no pane gets the text.
+- A click outside the popup closes it. The same click then acts as it does
+  with no popup. A click inside the popup does nothing.
+- Any other client action, such as `<A-n>`, closes the popup first.
+
+The popup stays open when the lock mode changes, when the link to the session
+is lost, and when the terminal loses focus. Its sections then follow the new
+mode: a `koshi lock --client` under the open popup moves the `Locked
+(current)` section first. The popup does not open, and a resize closes it,
+when the terminal is narrower than 13 columns or shorter than 6 rows. The
+popup belongs to this client only and sends nothing to the session.
 
 ## Floating pane actions
 

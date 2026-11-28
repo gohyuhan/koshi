@@ -2459,6 +2459,7 @@ fn frame_hints_follow_the_viewers_own_mode() {
             "Split Pane",
             "Split Pane",
             "Toggle Floating Pane Tray",
+            "Toggle Keybinding Hint Popup",
             "Toggle Notification Center",
             "Toggle Pane Floating",
             "Toggle Pane Fullscreen",
@@ -2469,8 +2470,13 @@ fn frame_hints_follow_the_viewers_own_mode() {
     );
     assert_eq!(
         list_sorted_hint_labels(&locked_mode_hints),
-        [("Mouse Select", false), ("Quit", false), ("Unlock", true)]
-            .map(|(hint_label, is_pinned)| (hint_label.to_string(), is_pinned))
+        [
+            ("Mouse Select", false),
+            ("Quit", false),
+            ("Toggle Keybinding Hint Popup", false),
+            ("Unlock", true),
+        ]
+        .map(|(hint_label, is_pinned)| (hint_label.to_string(), is_pinned))
     );
 }
 
