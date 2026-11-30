@@ -15,6 +15,8 @@ use crate::render::tests::{
     build_core_regions, build_one_pane_floating_pane_slot, build_peer_snapshot,
     build_render_snapshot, render_frame_to_buffer,
 };
+use crate::render::tooltip::compute_line_cell_count;
+use crate::render::TooltipHover;
 use crate::render::{
     build_frame_geometry, list_changed_screen_rows, solve_painted_client_chip_groups,
     solve_tabline_layout,
@@ -148,10 +150,7 @@ fn build_tab_strip_mark_hover(render_snapshot: &RenderSnapshot) -> ClientChipHov
     }
 }
 
-fn solve_tab_strip_tooltip(
-    render_snapshot: &RenderSnapshot,
-    hover: ClientChipHover,
-) -> ClientChipTooltip {
+fn solve_tab_strip_tooltip(render_snapshot: &RenderSnapshot, hover: ClientChipHover) -> Tooltip {
     let committed_regions = build_core_regions(VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     let frame_layout = build_frame_layout(render_snapshot, &committed_regions);
     let viewport_area = compute_viewport_area(frame_layout);
@@ -171,7 +170,7 @@ fn solve_tooltip_in_viewport(
     render_snapshot: &RenderSnapshot,
     viewport_area: RatatuiRect,
     hover: ClientChipHover,
-) -> Option<ClientChipTooltip> {
+) -> Option<Tooltip> {
     let committed_regions = build_core_regions(viewport_area.width, viewport_area.height.max(3));
     let client_chip_groups =
         build_client_chip_groups(render_snapshot, &committed_regions, viewport_area);
@@ -447,6 +446,7 @@ fn a_pane_chip_under_the_open_tray_opens_no_tooltip() {
     let theme = Theme::default();
     let frame_layout =
         render_snapshot.build_painted_frame_layout(viewer_chrome, &committed_regions);
+    let default_keymap_hints = KeymapHints::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
@@ -458,6 +458,7 @@ fn a_pane_chip_under_the_open_tray_opens_no_tooltip() {
             EIGHTY_BY_TWENTY_FOUR_SIZE.row_count,
         ),
         &theme,
+        &default_keymap_hints,
     );
     let pane_chip_group = frame_geometry
         .get_pane_chip_groups()
@@ -511,12 +512,14 @@ fn a_pane_chip_under_a_toast_opens_no_tooltip() {
     let frame_layout =
         render_snapshot.build_painted_frame_layout(viewer_chrome, &committed_regions);
     let theme = Theme::default();
+    let default_keymap_hints = KeymapHints::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
         viewer_chrome,
         RatatuiRect::new(0, 0, 80, 24),
         &theme,
+        &default_keymap_hints,
     );
     let pane_chip_group = frame_geometry
         .get_pane_chip_groups()
@@ -1033,34 +1036,41 @@ fn opening_the_box_lists_the_rows_it_covers() {
     let (render_snapshot, committed_regions, _) =
         build_tooltip_frame(1, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     let viewer_chrome = ViewerChrome {
-        client_chip_hover: Some(build_tab_strip_hover(&render_snapshot, 1)),
+        tooltip_hover: Some(TooltipHover::ClientChip(build_tab_strip_hover(
+            &render_snapshot,
+            1,
+        ))),
         ..ViewerChrome::default()
     };
     let viewport_area = RatatuiRect::new(0, 0, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     let theme = Theme::default();
+    let default_keymap_hints = KeymapHints::default();
     let previous_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
         ViewerChrome::default(),
         viewport_area,
         &theme,
+        &default_keymap_hints,
     );
+    let default_keymap_hints = KeymapHints::default();
     let next_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
         viewer_chrome,
         viewport_area,
         &theme,
+        &default_keymap_hints,
     );
     let tooltip = next_geometry
-        .get_client_chip_tooltip()
+        .get_tooltip()
         .expect("the hovered chip opens a box");
 
     let changed_screen_rows = list_changed_screen_rows(
         &render_snapshot,
         previous_geometry.get_peer_cursor_markers(),
         previous_geometry.get_pane_chip_groups(),
-        previous_geometry.get_client_chip_tooltip(),
+        previous_geometry.get_tooltip(),
         &next_geometry,
     )
     .expect("the frame is compared row by row");
@@ -1077,33 +1087,40 @@ fn a_tooltip_change_lists_the_rows_of_the_old_and_the_new_box() {
         build_tooltip_frame(1, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     set_peer(&mut render_snapshot, 0, "bob", ClientOrigin::Remote, None);
     let viewer_chrome = ViewerChrome {
-        client_chip_hover: Some(build_tab_strip_hover(&render_snapshot, 1)),
+        tooltip_hover: Some(TooltipHover::ClientChip(build_tab_strip_hover(
+            &render_snapshot,
+            1,
+        ))),
         ..ViewerChrome::default()
     };
     let viewport_area = RatatuiRect::new(0, 0, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     let theme = Theme::default();
+    let default_keymap_hints = KeymapHints::default();
     let previous_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
         viewer_chrome,
         viewport_area,
         &theme,
+        &default_keymap_hints,
     );
     let previous_tooltip = previous_geometry
-        .get_client_chip_tooltip()
+        .get_tooltip()
         .expect("the hovered chip opens a box")
         .clone();
     let mut next_render_snapshot = render_snapshot.clone();
     next_render_snapshot.session_snapshot.peers[0].label = "carol".to_string();
+    let default_keymap_hints = KeymapHints::default();
     let next_geometry = build_frame_geometry(
         &next_render_snapshot,
         &committed_regions,
         viewer_chrome,
         viewport_area,
         &theme,
+        &default_keymap_hints,
     );
     let next_tooltip = next_geometry
-        .get_client_chip_tooltip()
+        .get_tooltip()
         .expect("the hovered chip opens a box");
 
     let changed_screen_rows = list_changed_screen_rows(
@@ -1132,20 +1149,25 @@ fn a_whole_frame_draws_the_open_box_over_the_tab_strip() {
         build_tooltip_frame(1, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     set_peer(&mut render_snapshot, 0, "bob", ClientOrigin::Remote, None);
     let viewer_chrome = ViewerChrome {
-        client_chip_hover: Some(build_tab_strip_hover(&render_snapshot, 1)),
+        tooltip_hover: Some(TooltipHover::ClientChip(build_tab_strip_hover(
+            &render_snapshot,
+            1,
+        ))),
         ..ViewerChrome::default()
     };
     let viewport_area = RatatuiRect::new(0, 0, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     let theme = Theme::default();
+    let default_keymap_hints = KeymapHints::default();
     let geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
         viewer_chrome,
         viewport_area,
         &theme,
+        &default_keymap_hints,
     );
     let tooltip = geometry
-        .get_client_chip_tooltip()
+        .get_tooltip()
         .expect("the hovered chip opens a box");
 
     let buffer = render_frame_to_buffer(

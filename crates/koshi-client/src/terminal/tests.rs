@@ -568,6 +568,7 @@ fn build_source_image_pixel_map(
         viewer_chrome,
         Rect::new(0, 0, viewport_size.column_count, viewport_size.row_count),
         &koshi_renderer::theme::Theme::default(),
+        &koshi_renderer::snapshot::KeymapHints::default(),
     )) {
         for target_row_offset in 0..image_paint.target_area.height {
             for target_column_offset in 0..image_paint.target_area.width {
@@ -1176,7 +1177,8 @@ fn two_images_survive_partial_full_and_reverse_scrolling_for_every_protocol_pair
                 &build_committed_regions(TEST_VIEWPORT_SIZE),
                 ViewerChrome::default(),
                 Rect::new(0, 0, 80, 24),
-                &koshi_renderer::theme::Theme::default()
+                &koshi_renderer::theme::Theme::default(),
+                &koshi_renderer::snapshot::KeymapHints::default()
             ))
             .len()
                 >= 2,
@@ -1236,6 +1238,7 @@ fn a_native_paint_snapshots_only_the_cells_under_its_images() {
             TEST_VIEWPORT_SIZE.row_count,
         ),
         &koshi_renderer::theme::Theme::default(),
+        &koshi_renderer::snapshot::KeymapHints::default(),
     ))
     .iter()
     .map(|image_paint| image_paint.target_area)
@@ -1567,6 +1570,7 @@ fn assert_partial_native_frame_write_recovers(
         ViewerChrome::default(),
         render_area,
         &koshi_renderer::theme::Theme::default(),
+        &koshi_renderer::snapshot::KeymapHints::default(),
     ));
     let image_cell_snapshot = build_image_cell_snapshot(
         &build_frame_geometry(
@@ -1575,6 +1579,7 @@ fn assert_partial_native_frame_write_recovers(
             ViewerChrome::default(),
             render_area,
             &koshi_renderer::theme::Theme::default(),
+            &koshi_renderer::snapshot::KeymapHints::default(),
         ),
         render_area,
     )
@@ -4259,8 +4264,8 @@ fn pane_insertion_preview_shows_both_messages_and_terminal_contents() {
             },
             viewport_area,
             &theme,
+            &koshi_renderer::snapshot::KeymapHints::default(),
         ),
-        &koshi_renderer::snapshot::KeymapHints::default(),
         None,
         ImageRenderMode::Placeholder,
         &[],
@@ -5030,7 +5035,6 @@ impl ListedRowPaintCheck {
                 |frame_buffer, drawn_rows| {
                     SnapshotWidget {
                         frame_geometry: &frame_geometry,
-                        keymap_hints: &frame_inputs.keymap_hints,
                         pending_key_sequence: frame_inputs.pending_key_sequence.as_ref(),
                         image_mode: frame_inputs.image_mode,
                         unavailable_image_placement_keys: &frame_inputs
@@ -5077,6 +5081,7 @@ fn build_frame_inputs_geometry(frame_inputs: &FrameInputs) -> FrameGeometry<'_> 
             frame_inputs.terminal_size.row_count,
         ),
         &frame_inputs.theme,
+        &frame_inputs.keymap_hints,
     )
 }
 
@@ -5432,7 +5437,7 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
         keybinding_hint_popup_content: None,
         peer_cursor_markers: FramePeerCursorMarkers::default(),
         pane_chip_groups: FramePaneChipGroups::default(),
-        client_chip_tooltip: None,
+        tooltip: None,
     };
     let changes: [FrameInputsChange; 12] = [
         ("the region solve", |frame_inputs| {
@@ -5517,7 +5522,7 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
 #[test]
 fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
     use koshi_renderer::snapshot::PeerSnapshot;
-    use koshi_renderer::{find_client_chip_hover, HitRegion};
+    use koshi_renderer::{find_tooltip_hover, HitRegion};
 
     let (server, client_id, _) = build_test_server_with_pane();
     let mut render_snapshot = build_render_snapshot(&server, client_id);
@@ -5547,7 +5552,7 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
         keybinding_hint_popup_content: None,
         peer_cursor_markers: FramePeerCursorMarkers::default(),
         pane_chip_groups: FramePaneChipGroups::default(),
-        client_chip_tooltip: None,
+        tooltip: None,
     };
     let frame_layout = frame_inputs
         .render_snapshot
@@ -5565,7 +5570,7 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
         ),
         &theme,
     );
-    let client_chip_hover = find_client_chip_hover(
+    let tooltip_hover = find_tooltip_hover(
         frame_layout,
         &client_chip_groups,
         HitRegion::Tabline,
@@ -5573,18 +5578,18 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
     )
     .expect("the viewer chip draws its tooltip");
     assert_eq!(
-        client_chip_hover,
-        ClientChipHover::TabStrip {
+        tooltip_hover,
+        koshi_renderer::TooltipHover::ClientChip(ClientChipHover::TabStrip {
             target: ClientChipHoverTarget::ViewerClient,
             row_index: 0,
             start_column: 57,
-        }
+        })
     );
     let mut changed_frame_inputs = frame_inputs.clone();
-    changed_frame_inputs.viewer_chrome.client_chip_hover = Some(client_chip_hover);
+    changed_frame_inputs.viewer_chrome.tooltip_hover = Some(tooltip_hover);
     let changed_geometry = build_frame_inputs_geometry(&changed_frame_inputs);
     let tooltip = changed_geometry
-        .get_client_chip_tooltip()
+        .get_tooltip()
         .expect("the viewer chip draws its tooltip");
     let tooltip_rows = tooltip.list_rows().collect::<Vec<_>>();
     assert_eq!(tooltip_rows, vec![1, 2, 3]);

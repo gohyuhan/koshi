@@ -115,6 +115,7 @@ fn list_core_peer_cursor_markers(
         viewer_chrome,
         build_viewport_area(),
         &Theme::default(),
+        &KeymapHints::default(),
     )
     .peer_cursor_markers
     .peer_cursor_markers
@@ -141,24 +142,27 @@ fn list_core_changed_screen_rows(
 ) -> Option<Vec<u16>> {
     let committed_regions = build_core_regions();
     let frame_theme = Theme::default();
+    let default_keymap_hints = KeymapHints::default();
     let previous_frame_geometry = build_frame_geometry(
         previous_render_snapshot,
         &committed_regions,
         ViewerChrome::default(),
         build_viewport_area(),
         &frame_theme,
+        &default_keymap_hints,
     );
     list_changed_screen_rows(
         previous_render_snapshot,
         previous_frame_geometry.get_peer_cursor_markers(),
         previous_frame_geometry.get_pane_chip_groups(),
-        previous_frame_geometry.get_client_chip_tooltip(),
+        previous_frame_geometry.get_tooltip(),
         &build_frame_geometry(
             next_render_snapshot,
             &committed_regions,
             ViewerChrome::default(),
             build_viewport_area(),
             &Theme::default(),
+            &KeymapHints::default(),
         ),
     )
 }
@@ -277,6 +281,7 @@ fn at_scroll_offset_zero_the_marker_is_the_cell_the_hardware_cursor_takes_in_tha
         ViewerChrome::default(),
         build_viewport_area(),
         &Theme::default(),
+        &KeymapHints::default(),
     ));
 
     assert_eq!(hardware_cursor_position, Some(BOB_MARKER_POSITION));
@@ -437,18 +442,19 @@ fn a_marker_paints_only_on_a_row_the_frame_draws() {
     let (render_snapshot, _, _) = build_two_pane_frame();
     let committed_regions = build_core_regions();
     let frame_theme = Theme::default();
+    let default_keymap_hints = KeymapHints::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
         ViewerChrome::default(),
         build_viewport_area(),
         &frame_theme,
+        &default_keymap_hints,
     );
     let render_rows = |listed_rows: &[u16]| {
         let mut render_buffer = Buffer::empty(build_viewport_area());
         render_frame(
             &frame_geometry,
-            &KeymapHints::default(),
             None,
             ImageRenderMode::Placeholder,
             &[],
@@ -513,12 +519,14 @@ fn each_layer_lists_only_the_markers_on_its_own_panes() {
     ];
     let committed_regions = build_core_regions();
     let frame_theme = Theme::default();
+    let default_keymap_hints = KeymapHints::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
         ViewerChrome::default(),
         build_viewport_area(),
         &frame_theme,
+        &default_keymap_hints,
     );
     let peer_cursor_markers = frame_geometry.get_peer_cursor_markers();
 
@@ -616,8 +624,8 @@ fn a_marker_on_the_pane_a_placement_preview_moves_takes_the_tint_and_another_kee
                 ViewerChrome::default(),
                 build_viewport_area(),
                 &Theme::default(),
+                &KeymapHints::default(),
             ),
-            &KeymapHints::default(),
             None,
             ImageRenderMode::Placeholder,
             &[],

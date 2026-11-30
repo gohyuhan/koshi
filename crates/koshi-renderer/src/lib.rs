@@ -31,8 +31,9 @@ pub use images::{
 };
 pub use render::{
     build_frame_geometry, build_frame_geometry_with_client_chip_groups, compute_content_rect,
-    compute_pane_area, find_client_chip_hover, get_cursor_position, get_cursor_style,
+    compute_pane_area, find_tooltip_hover, get_cursor_position, get_cursor_style,
     is_placement_target_pane, list_changed_screen_rows, render_frame,
-    solve_painted_client_chip_groups, ClientChipHover, ClientChipHoverTarget, ClientChipTooltip,
-    DrawnRows, FrameGeometry, FramePaneChipGroups, FramePeerCursorMarkers, PaintedClientChipGroups,
+    solve_painted_client_chip_groups, ChromeButton, ChromeButtonHover, ClientChipHover,
+    ClientChipHoverTarget, DrawnRows, FrameGeometry, FramePaneChipGroups, FramePeerCursorMarkers,
+    PaintedClientChipGroups, Tooltip, TooltipHover,
 };

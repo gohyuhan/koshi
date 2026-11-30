@@ -52,8 +52,8 @@ fn render_notification_frame(
             viewer_chrome,
             viewport_area,
             &Theme::default(),
+            &KeymapHints::default(),
         ),
-        &KeymapHints::default(),
         None,
         ImageRenderMode::Placeholder,
         &[],
@@ -712,6 +712,7 @@ fn the_cursor_under_the_open_center_or_the_drawn_toast_is_hidden() {
             viewer_chrome,
             viewport_area,
             &Theme::default(),
+            &KeymapHints::default(),
         ))
     };
 

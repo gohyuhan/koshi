@@ -502,7 +502,10 @@ and `[vim]` stays at the size `48x13`.
 ## Floating pane tray
 
 The tabline shows the tray button `⧉` left of the mode tag, also while the
-session holds no floating pane. `<leader>p w`
+session holds no floating pane. With the pointer on the button, a tooltip
+names the tray and its shortest key: `Floating panes`, then the key of
+`core:toggle-floating-pane-tray`. The tooltip shows the name alone when no
+key toggles the tray. `<leader>p w`
 (`core:toggle-floating-pane-tray`) or a click on the button opens the tray under
 the button. The tray lists every floating pane of the session as a tile, in the
 order the floating panes were created, then the `+ new` tile:
@@ -636,7 +639,9 @@ while this client holds no notification. A tabline with no room for the tray
 button shows no notification button. With unread notifications, the button
 shows their count: `●3`, and `●99+` above 99. A notification is read once the
 center opens after it arrives. With no notification, the center reads
-`No notifications`.
+`No notifications`. With the pointer on the button, a tooltip names the
+center and its shortest key: `Notifications  Alt+n`. A press on a button
+closes the button's tooltip until the pointer leaves the button.
 
 `<A-n>` (`core:toggle-notification-center`) or a click on the button opens the
 center. The center covers the right side of the pane area and changes no pane.
@@ -743,18 +748,50 @@ mode "locked" {
 }
 ```
 
-The popup is 80% of the terminal's width and 90% of its height, rounded down,
-and it is centered. It draws over every other surface. Its top row holds the
-title `Keybindings` and the close button `✕`. The popup lists one section per
-mode, and each section lists its keys in the order the hint bar shows them:
+The statusline shows the button `[?]` on its last three columns. A click on
+`[?]` opens the popup in every mode, pane placement and floating pane move
+mode included, and a second click closes it. While the popup is open,
+the button shows in reverse video. With the pointer on the button, a tooltip
+names the popup and its shortest key: `Keybindings  Alt+/`. The tooltip closes
+when the button is clicked, and it opens again after the pointer leaves the
+button and comes back. A statusline narrower than 3 columns shows no button.
 
-1. The mode under the popup, titled `(current)`: `Normal (current)`.
+The popup is 80% of the terminal's width and 90% of its height, rounded down,
+and it is centered. It draws over every other surface, except a tooltip. Its
+top row holds the title `Keybindings` and the close button `✕`. The popup
+lists one section per mode, and each section lists its keys in the order the
+hint bar shows them:
+
+1. The mode under the popup, headed `(current)`: `Normal (current)`.
 2. One section for each key in that mode that starts longer keys, with the
-   keys that follow it: `Normal · Ctrl+p PANE` lists `n New Pane`.
+   keys that follow it: `Normal › Ctrl+p PANE` lists `n New Pane`.
 3. Every other mode, each with its own sections, in the order of the list in
    [`mode` blocks](#mode-blocks). A mode with no key has no section.
 
-A blank row separates two sections. The popup lists keys that the hint bar
+A blank row separates two sections. The colors come from the theme
+([theme.md](theme.md)):
+
+- A mode heading is a block of `on-accent` text on `accent` for the mode
+  under the popup, and of `on-ramp` text on `ramp-end` for every other mode.
+- A prefix heading, such as `Normal › Ctrl+p PANE`, is bold `accent` text.
+- A key is a key cap: a block of bold `on-ramp` text on `ramp-start`, with
+  one blank cell on each side: ` Ctrl+p `.
+- The label of a key that starts longer keys, such as `PANE`, is bold
+  `accent` text. Every other label has the terminal's default colors.
+
+The keys of a section fill as many columns as fit the popup, top to bottom,
+then left to right. Three blank cells separate two columns:
+
+```text
+ Normal (current)
+ Ctrl+p  PANE        Alt+/  Toggle Keybinding Hint Popup
+ Ctrl+q  Quit
+
+ Normal › Ctrl+p PANE
+ ←↓↑→  Focus Pane    x  Close Pane
+ n     New Pane
+```
+ The popup lists keys that the hint bar
 does not show: the hint bar never shows the keys of
 `core:toggle-keybinding-hint-popup`. While the rows do not fit,
 the bottom border shows the rows on screen and the row count: ` 1–17 of 140 `.

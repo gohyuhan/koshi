@@ -331,8 +331,8 @@ pub(crate) fn render_frame_to_buffer(
             viewer_chrome,
             viewport_area,
             theme,
+            keymap_hints,
         ),
-        keymap_hints,
         None,
         ImageRenderMode::Placeholder,
         &[],
@@ -399,8 +399,8 @@ fn render_placement_preview(
             viewer_chrome,
             viewport_area,
             &Theme::default(),
+            &KeymapHints::default(),
         ),
-        &KeymapHints::default(),
         None,
         ImageRenderMode::Placeholder,
         &[],
@@ -446,6 +446,8 @@ fn build_lock_hint_keymap() -> KeymapHints {
                 BindingModifierFlags::CTRL,
                 Key::Char('l'),
             )),
+            action_reference: koshi_core::action::ActionReference::from_core_action_name("lock")
+                .expect("valid core action name"),
             action_label: "Lock".to_string(),
             hint_tier: HintTier::Essential,
             is_user_authored: false,
@@ -562,7 +564,8 @@ fn committed_regions_keep_panes_and_cursor_inside_a_side_region() {
             &committed_regions,
             ViewerChrome::default(),
             build_viewport_area(&render_snapshot),
-            &Theme::default()
+            &Theme::default(),
+            &KeymapHints::default()
         )),
         Some(Position::new(21, 2))
     );
@@ -776,6 +779,7 @@ fn get_whole_viewport_cursor_position(render_snapshot: &RenderSnapshot) -> Optio
         ViewerChrome::default(),
         viewport_area,
         &Theme::default(),
+        &KeymapHints::default(),
     ))
 }
 
@@ -824,10 +828,11 @@ fn renders_tabline_pane_border_and_reserved_hint_bar() {
     assert_eq!(render_buffer[(0, 2)].symbol(), "│");
 
     // Bottom row (row 7): the statusline row is koshi-owned chrome. This
-    // snapshot carries no hint data, and every cell of the row is a space.
+    // snapshot carries no hint data: the row holds the button `[?]` in its
+    // last three cells and spaces before it.
     assert_eq!(
         format_rendered_row_text(&render_buffer, 7),
-        " ".repeat(column_count as usize)
+        format!("{}[?]", " ".repeat(column_count as usize - 3))
     );
 }
 
@@ -856,7 +861,7 @@ fn hint_bar_paints_the_bottom_row_from_the_hints_it_is_given() {
     // Hint row is outside pane area: border bottom remains intact above it.
     assert_eq!(
         format_rendered_row_text(&render_buffer, 7),
-        format!(" Ctrl +  l  Lock{}", " ".repeat(24))
+        format!(" Ctrl +  l  Lock{}[?]", " ".repeat(21))
     );
     assert_eq!(render_buffer[(0, 6)].symbol(), "└");
     assert_eq!(render_buffer[(39, 6)].symbol(), "┘");
@@ -892,8 +897,8 @@ fn two_rows_is_enough_for_both_chrome_rows() {
     assert_eq!(
         format_rendered_row_text(&render_buffer, 1),
         format!(
-            " Ctrl +  l  Lock{}",
-            " ".repeat(usize::from(column_count - 16))
+            " Ctrl +  l  Lock{}[?]",
+            " ".repeat(usize::from(column_count - 19))
         )
     );
 }
@@ -2205,8 +2210,8 @@ fn reused_buffer_is_blanked_before_painting() {
             ViewerChrome::default(),
             viewport_area,
             &Theme::default(),
+            &KeymapHints::default(),
         ),
-        &KeymapHints::default(),
         None,
         ImageRenderMode::Placeholder,
         &[],
@@ -3654,8 +3659,8 @@ fn letterbox_clips_to_a_buffer_smaller_than_the_area() {
             ViewerChrome::default(),
             RatatuiRect::new(0, 0, 60, 12),
             &Theme::default(),
+            &KeymapHints::default(),
         ),
-        &KeymapHints::default(),
         None,
         ImageRenderMode::Placeholder,
         &[],
@@ -3698,8 +3703,8 @@ fn an_area_smaller_than_the_committed_regions_letterboxes_nothing_below_it() {
             ViewerChrome::default(),
             viewport_area,
             &Theme::default(),
+            &KeymapHints::default(),
         ),
-        &KeymapHints::default(),
         None,
         ImageRenderMode::Placeholder,
         &[],
@@ -3762,7 +3767,7 @@ fn chrome_below_a_shrunk_buffer_is_skipped_not_panicked() {
     // No panic, and the strip laid out at row 8 wrote nothing: row 0 is the
     // tabline (too narrow for the tab: only the `▶` arrow, the notification
     // and tray buttons and the mode tag), row 3 the pane box's top border, row
-    // 4 the blanked hint row, and the rest blank.
+    // 4 the hint row with only the button `[?]`, and the rest blank.
     let version_badge_text = format_version_badge_text();
     assert_eq!(
         format_rendered_row_text(&render_buffer, 0),
@@ -3782,7 +3787,7 @@ fn chrome_below_a_shrunk_buffer_is_skipped_not_panicked() {
     );
     assert_eq!(
         format_rendered_row_text(&render_buffer, 4),
-        " ".repeat(column_count as usize)
+        format!("{}[?]", " ".repeat(column_count as usize - 3))
     );
 }
 
@@ -5002,6 +5007,7 @@ fn get_core_cursor_position(
         viewer_chrome,
         viewport_area,
         &Theme::default(),
+        &KeymapHints::default(),
     ))
 }
 
@@ -5492,8 +5498,8 @@ fn render_core_frame_rows(
             viewer_chrome,
             build_viewport_area(render_snapshot),
             &Theme::default(),
+            &KeymapHints::default(),
         ),
-        &KeymapHints::default(),
         None,
         image_render_mode,
         &[],
@@ -5611,24 +5617,27 @@ fn list_core_changed_screen_rows(
     let previous_committed_regions =
         CommittedRegions::build_core(previous_render_snapshot.client_snapshot.viewport_size, 0);
     let frame_theme = Theme::default();
+    let default_keymap_hints = KeymapHints::default();
     let previous_frame_geometry = build_frame_geometry(
         previous_render_snapshot,
         &previous_committed_regions,
         ViewerChrome::default(),
         build_viewport_area(previous_render_snapshot),
         &frame_theme,
+        &default_keymap_hints,
     );
     list_changed_screen_rows(
         previous_render_snapshot,
         previous_frame_geometry.get_peer_cursor_markers(),
         previous_frame_geometry.get_pane_chip_groups(),
-        previous_frame_geometry.get_client_chip_tooltip(),
+        previous_frame_geometry.get_tooltip(),
         &build_frame_geometry(
             next_render_snapshot,
             &CommittedRegions::build_core(next_render_snapshot.client_snapshot.viewport_size, 0),
             ViewerChrome::default(),
             build_viewport_area(next_render_snapshot),
             &Theme::default(),
+            &KeymapHints::default(),
         ),
     )
 }

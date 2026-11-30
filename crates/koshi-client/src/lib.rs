@@ -74,7 +74,7 @@ use koshi_renderer::snapshot::{
     PlacementSnapshot, RenderSnapshot, SessionSnapshot,
 };
 use koshi_renderer::theme::Theme;
-use koshi_renderer::ClientChipHover;
+use koshi_renderer::{ChromeButton, TooltipHover};
 
 use crate::input::InputReadClock;
 use crate::keybinding_hint_popup::KeybindingHintPopupState;
@@ -289,9 +289,12 @@ struct PointerHover {
     /// every pane. The renderer draws an unfocused hovered pane in the hover
     /// color.
     hovered_pane_id: Option<PaneId>,
-    /// The client chip or `+N` mark the pointer is over, or `None` over no
-    /// chip. The renderer opens the client chip tooltip at it.
-    client_chip_hover: Option<ClientChipHover>,
+    /// The client chip, `+N` mark or chrome button the pointer is over, or
+    /// `None` over none of them, while
+    /// `Client::is_tooltip_closed_until_mouse_event` holds, and over the
+    /// button `Client::pressed_chrome_button` names. The renderer opens the
+    /// tooltip at it.
+    tooltip_hover: Option<TooltipHover>,
     /// Where the pointer rests on a pane's placement handle or on the tiled
     /// top border that shows it, or `None` off both.
     placement_handle_hover: Option<PlacementHandleHover>,
@@ -446,9 +449,16 @@ pub struct Client {
     pointer_position: Option<Point>,
     /// What this viewer's pointer is over at `pointer_position`.
     pointer_hover: PointerHover,
-    /// Whether a key press or focus loss closed the client chip tooltip. The
-    /// tooltip reopens at the next mouse event.
-    is_client_chip_hover_suppressed: bool,
+    /// Whether a key press or a focus loss closed the tooltip. The next mouse
+    /// event clears it.
+    is_tooltip_closed_until_mouse_event: bool,
+    /// The chrome button whose tooltip a press on it closed, or `None`. It
+    /// stays set while the pointer hovers that button, wherever the frame
+    /// draws it, and clears once the pointer hovers anything else: `[?]`
+    /// pressed opens the popup with no tooltip, a motion along `[?]` or a
+    /// resize that moves `[?]` under the pointer keeps the tooltip closed,
+    /// and a motion off it clears the field.
+    pressed_chrome_button: Option<ChromeButton>,
     /// Whether this viewer holds a link to its session, and how it is getting
     /// one back when it does not. The tabline draws
     /// `RECONNECTING (attempt 4, retry in 8s)` while it holds
@@ -535,7 +545,8 @@ impl Client {
             selection_scroll_origin_row_index: None,
             pointer_position: None,
             pointer_hover: PointerHover::default(),
-            is_client_chip_hover_suppressed: false,
+            is_tooltip_closed_until_mouse_event: false,
+            pressed_chrome_button: None,
             link_status: LinkStatus::Linked,
             placement_state: PlacementState::default(),
             active_tab_id: None,

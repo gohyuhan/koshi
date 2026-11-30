@@ -240,9 +240,9 @@ its theme ([theme.md](theme.md)):
   front pane of a floating pane marks the floating pane's strip.
 - `●` in place of the leading space of the name of each tab that holds a
   waiting pane: ` build ` becomes `● build`, at the same width.
-- ` N waiting ` at the right end of the statusline, where `N` counts every
-  waiting pane of the session, floating panes included. A row narrower than
-  the text shows no count.
+- ` N waiting ` at the right end of the statusline, left of the button
+  `[?]`, where `N` counts every waiting pane of the session, floating panes
+  included. A row with no room for the text left of `[?]` shows no count.
 - The tray tile of a floating pane that holds a waiting pane: its text, and
   its ring while the tile is not selected.
 

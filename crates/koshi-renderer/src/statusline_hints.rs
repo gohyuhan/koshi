@@ -19,9 +19,10 @@
 //! background (black by default) before anything is painted, and each modifier
 //! group takes one stop on the theme's chrome ramp (light-purple → light-blue
 //! by default), matching the tab list above; hints that don't fit are dropped
-//! whole with a trailing `…` marker. While a pane of the session waits for a
-//! person, ` 2 waiting ` sits at the row's right end and the hints stop
-//! before it.
+//! whole with a trailing `…` marker. The button `[?]` sits in the row's last
+//! three cells, and a click on it opens or closes the keybinding hint popup.
+//! While a pane of the session waits for a person, ` 2 waiting ` sits left
+//! of the button and the hints stop before it.
 
 use std::collections::BTreeMap;
 
@@ -35,10 +36,27 @@ use ratatui::widgets::{Clear, Widget};
 
 use crate::region::StatuslineInputs;
 use crate::render::{
-    compute_attention_border_style, compute_bar_style, get_line_width, set_line_clipped,
+    compute_attention_border_style, compute_bar_style, compute_mode_style, get_line_width,
+    set_line_clipped,
 };
 use crate::snapshot::KeymapHints;
 use crate::theme::Theme;
+
+/// The statusline's keybinding hint popup button.
+pub(crate) const KEYBINDING_HINT_POPUP_BUTTON_TEXT: &str = "[?]";
+
+/// The cells [`KEYBINDING_HINT_POPUP_BUTTON_TEXT`] takes.
+pub(crate) const KEYBINDING_HINT_POPUP_BUTTON_COLUMN_COUNT: u16 = 3;
+
+/// The column where the button `[?]` starts on the statusline row
+/// `statusline_area`: its last three cells. `None` when the row is narrower
+/// than three cells. An `80`-column row from column `0` gives `77`.
+pub(crate) fn find_keybinding_hint_popup_button_column(
+    statusline_area: RatatuiRect,
+) -> Option<u16> {
+    (statusline_area.width >= KEYBINDING_HINT_POPUP_BUTTON_COLUMN_COUNT)
+        .then(|| statusline_area.right() - KEYBINDING_HINT_POPUP_BUTTON_COLUMN_COUNT)
+}
 
 /// Paint the statusline from [`StatuslineInputs`] in `theme`'s colors.
 /// `statusline_area` is the row to paint into `screen_buffer`.
@@ -46,18 +64,23 @@ use crate::theme::Theme;
 /// Does nothing for a zero-size area. Otherwise paints in this order:
 ///
 /// 1. Blanks the row, then fills it with the theme's bar background.
-/// 2. While `waiting_pane_count` is above `0`, draws ` N waiting ` in the
-///    theme's attention color at the right end of the row, when the row has
+/// 2. Draws the button `[?]` in the row's last three cells
+///    ([`find_keybinding_hint_popup_button_column`]), in the mode tag's
+///    style, in reverse video while `is_keybinding_hint_popup_open`. A row
+///    narrower than three cells draws no button. Every later step ends before
+///    the button.
+/// 3. While `waiting_pane_count` is above `0`, draws ` N waiting ` in the
+///    theme's attention color right before the button, when the row has
 ///    room for all of it. Every later step ends before it: 3 waiting panes on
-///    an 80-column row draw ` 3 waiting ` on columns 69 to 79, and the hints
-///    end by column 68. When the count takes the whole row, no later step
-///    draws.
-/// 3. Draws one accent ribbon per already-pressed chord of `pending_key_sequence`, left to
+///    an 80-column row draw ` 3 waiting ` on columns 66 to 76 and the button
+///    on columns 77 to 79, and the hints end by column 65. When the count
+///    takes the rest of the row, no later step draws.
+/// 4. Draws one accent ribbon per already-pressed chord of `pending_key_sequence`, left to
 ///    right, then a ` ▶ ` arrow. Only the first chord's ribbon carries that
 ///    chord's prefix label, and only when bindings sit under it.
-/// 4. Draws each modifier group left to right: its ` Ctrl + ` header, then one
+/// 5. Draws each modifier group left to right: its ` Ctrl + ` header, then one
 ///    two-block ribbon per action.
-/// 5. Draws a `…` marker where the row ran out of room, and stops there.
+/// 6. Draws a `…` marker where the row ran out of room, and stops there.
 pub(crate) fn draw_statusline(
     statusline_inputs: StatuslineInputs<'_>,
     theme: &Theme,
@@ -71,6 +94,7 @@ pub(crate) fn draw_statusline(
         keymap_hints,
         pending_key_sequence,
         waiting_pane_count,
+        is_keybinding_hint_popup_open,
     } = statusline_inputs;
     // Clear drops stale cells, then the bar background fills the row whole.
     // Ribbons painted after this set their own background; plain text such as
@@ -80,13 +104,30 @@ pub(crate) fn draw_statusline(
 
     let pending_chords = pending_key_sequence.map_or(&[][..], KeySequence::list_chords);
     let mut right_edge_column = statusline_area.right();
+    if let Some(button_column) = find_keybinding_hint_popup_button_column(statusline_area) {
+        let mut button_style = compute_mode_style(theme);
+        if is_keybinding_hint_popup_open {
+            button_style = button_style.add_modifier(Modifier::REVERSED);
+        }
+        set_line_clipped(
+            screen_buffer,
+            button_column,
+            statusline_area.y,
+            &Line::from(Span::styled(
+                KEYBINDING_HINT_POPUP_BUTTON_TEXT,
+                button_style,
+            )),
+            KEYBINDING_HINT_POPUP_BUTTON_COLUMN_COUNT,
+        );
+        right_edge_column = button_column;
+    }
     if waiting_pane_count > 0 {
         let waiting_count_line = Line::from(Span::styled(
             format!(" {waiting_pane_count} waiting "),
             compute_attention_border_style(theme),
         ));
         let waiting_count_width = get_line_width(&waiting_count_line);
-        if waiting_count_width <= statusline_area.width {
+        if waiting_count_width <= right_edge_column - statusline_area.x {
             right_edge_column -= waiting_count_width;
             set_line_clipped(
                 screen_buffer,

@@ -6,12 +6,9 @@
 //! titled `N more` with one row per hidden client of that chip group. When the
 //! hidden clients do not fit the box, its last row counts the clients left out.
 //!
-//! The box draws last, over the tray, the notification center, toasts and
-//! floating panes. It is not a hit region: a cell under it classifies as the
-//! cell beneath it. The box opens below the hovered row, moves left at the
-//! viewport's right edge, and opens above the row when it does not fit below.
+//! The box is a [`Tooltip`], drawn and placed as the tooltip module places
+//! every tooltip.
 
-use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect as RatatuiRect};
 use ratatui::text::{Line, Span};
 
@@ -29,10 +26,10 @@ use super::client_chip::{
     build_client_chip_text, compute_client_chip_width, compute_hidden_client_mark_width,
     ClientChipGroup, ClientChipSpan,
 };
-use super::floating::clear_overlay_area;
-use super::style::compute_focused_border_style;
-use super::PaintedClientChipGroups;
-use super::{draw_pane_border, place_screen_rect, set_line_clipped, DrawnRows};
+use super::tooltip::{
+    choose_tooltip_side, compute_tooltip_content_width, place_tooltip_rect, Tooltip,
+};
+use super::{place_screen_rect, PaintedClientChipGroups};
 
 #[cfg(test)]
 mod tests;
@@ -40,38 +37,6 @@ mod tests;
 /// The most text rows a `+N` tooltip draws. Further hidden clients are counted
 /// by its last row.
 const MAX_CLIENT_CHIP_TOOLTIP_TEXT_ROW_COUNT: usize = 10;
-
-/// The cells the box spends on its two border columns and its two padding
-/// columns.
-const CLIENT_CHIP_TOOLTIP_CHROME_CELL_COUNT: u16 = 4;
-
-/// The narrowest box: its two border columns, its two padding columns, and one
-/// text cell.
-const MINIMUM_CLIENT_CHIP_TOOLTIP_WIDTH: u16 = 5;
-
-/// The box drawn for the client chip or `+N` mark under the pointer, at
-/// `rect` in screen cells.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientChipTooltip {
-    /// The box: its border and every text row.
-    rect: RatatuiRect,
-    /// The title in the top border, after the left corner.
-    title: Line<'static>,
-    /// The text rows inside the border, top to bottom.
-    text_rows: Vec<Line<'static>>,
-}
-
-impl ClientChipTooltip {
-    /// The rows the box covers.
-    pub fn list_rows(&self) -> std::ops::Range<u16> {
-        self.rect.y..self.rect.bottom()
-    }
-
-    /// The box's screen rectangle.
-    pub fn get_rect(&self) -> RatatuiRect {
-        self.rect
-    }
-}
 
 /// What one hovered chip group is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,15 +155,6 @@ impl<'a> TooltipClient<'a> {
     }
 }
 
-/// The side of the hovered row the box opens on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClientChipTooltipSide {
-    /// The box starts one row under the hovered row.
-    Below,
-    /// The box ends one row over the hovered row.
-    Above,
-}
-
 /// The chip group under `pointer_position`, or `None` when the pointer lies on
 /// no chip or mark of the group drawn there.
 ///
@@ -280,7 +236,7 @@ pub(crate) fn solve_client_chip_tooltip(
     theme: &Theme,
     client_chip_groups: &PaintedClientChipGroups,
     hover: ClientChipHover,
-) -> Option<ClientChipTooltip> {
+) -> Option<Tooltip> {
     let (title, text_rows, hidden_client_count) = match hover.get_target() {
         ClientChipHoverTarget::ViewerClient => {
             let client = TooltipClient::Viewer {
@@ -321,19 +277,16 @@ pub(crate) fn solve_client_chip_tooltip(
         }
     };
     let capped_text_row_count = text_rows.len().min(MAX_CLIENT_CHIP_TOOLTIP_TEXT_ROW_COUNT);
-    let (side, text_row_count) = choose_client_chip_tooltip_side(
-        hover.get_row_index(),
-        capped_text_row_count,
-        viewport_area,
-    )?;
+    let (side, text_row_count) =
+        choose_tooltip_side(hover.get_row_index(), capped_text_row_count, viewport_area)?;
     let text_rows = match hidden_client_count {
         Some(hidden_client_count) => {
             cut_hidden_client_rows(text_rows, text_row_count, hidden_client_count)
         }
         None => text_rows.into_iter().take(text_row_count).collect(),
     };
-    let content_width = compute_client_chip_tooltip_content_width(&title, &text_rows);
-    let rect = place_client_chip_tooltip(
+    let content_width = compute_tooltip_content_width(&title, &text_rows);
+    let rect = place_tooltip_rect(
         hover.get_row_index(),
         hover.get_start_column(),
         content_width,
@@ -341,95 +294,11 @@ pub(crate) fn solve_client_chip_tooltip(
         side,
         viewport_area,
     )?;
-    Some(ClientChipTooltip {
+    Some(Tooltip {
         rect,
         title,
         text_rows,
     })
-}
-
-/// Draw `tooltip` over every other frame surface. Its title goes on the top
-/// border after the left corner. Each text row starts one blank cell after
-/// the left border. A row wider than the box ends in `…`.
-pub(super) fn draw_client_chip_tooltip(
-    tooltip: &ClientChipTooltip,
-    theme: &Theme,
-    drawn_rows: DrawnRows<'_>,
-    screen_buffer: &mut Buffer,
-) {
-    clear_overlay_area(tooltip.rect, drawn_rows, screen_buffer);
-    draw_pane_border(
-        tooltip.rect,
-        compute_focused_border_style(theme),
-        drawn_rows,
-        screen_buffer,
-    );
-    if drawn_rows.is_row_drawn(tooltip.rect.y) {
-        write_line_fitted(
-            screen_buffer,
-            RatatuiRect {
-                x: tooltip.rect.x.saturating_add(1),
-                y: tooltip.rect.y,
-                width: tooltip.rect.width.saturating_sub(2),
-                height: 1,
-            },
-            &tooltip.title,
-        );
-    }
-    for (text_row_index, text_row) in tooltip.text_rows.iter().enumerate() {
-        let row_index = tooltip
-            .rect
-            .y
-            .saturating_add(1)
-            .saturating_add(text_row_index as u16);
-        if !drawn_rows.is_row_drawn(row_index) {
-            continue;
-        }
-        write_line_fitted(
-            screen_buffer,
-            RatatuiRect {
-                x: tooltip.rect.x.saturating_add(2),
-                y: row_index,
-                width: tooltip.rect.width.saturating_sub(4),
-                height: 1,
-            },
-            text_row,
-        );
-    }
-}
-
-/// Write `line` at `line_area.x`. When the line is wider than
-/// `line_area.width`, write its first `width - 1` cells and `…` in the last
-/// cell.
-fn write_line_fitted(screen_buffer: &mut Buffer, line_area: RatatuiRect, line: &Line<'_>) {
-    if compute_line_cell_count(line) <= line_area.width {
-        set_line_clipped(
-            screen_buffer,
-            line_area.x,
-            line_area.y,
-            line,
-            line_area.width,
-        );
-        return;
-    }
-    let next_column = set_line_clipped(
-        screen_buffer,
-        line_area.x,
-        line_area.y,
-        line,
-        line_area.width.saturating_sub(1),
-    );
-    set_line_clipped(screen_buffer, next_column, line_area.y, &Line::from("…"), 1);
-}
-
-/// The width of `line` in cells.
-fn compute_line_cell_count(line: &Line<'_>) -> u16 {
-    let cell_count = line
-        .spans
-        .iter()
-        .map(|span| compute_text_display_width(&span.content))
-        .sum::<usize>();
-    u16::try_from(cell_count).unwrap_or(u16::MAX)
 }
 
 /// Whether `pointer_position` lies in the cells the toast draws.
@@ -657,92 +526,4 @@ fn cut_hidden_client_rows(
         "…and {omitted_client_count} more · koshi list-clients"
     )));
     client_text_rows
-}
-
-/// Return the side of the anchor and the number of text rows the box shows.
-///
-/// The four outcomes, with an example for a 10-row viewport:
-/// - all rows below when they fit: anchor row 2, 3 text rows -> below, 3;
-/// - all rows above when they fit: anchor row 7, 3 text rows -> above, 3;
-/// - the side with more rows, cut to that side's row count: anchor row 4,
-///   10 text rows -> below, 3;
-/// - no side holds one text row: anchor row 1, 1 text row -> `None`.
-fn choose_client_chip_tooltip_side(
-    anchor_row_index: u16,
-    text_row_count: usize,
-    viewport_area: RatatuiRect,
-) -> Option<(ClientChipTooltipSide, usize)> {
-    if text_row_count == 0 {
-        return None;
-    }
-    let below_row_count = viewport_area
-        .bottom()
-        .saturating_sub(anchor_row_index.saturating_add(1))
-        .saturating_sub(2) as usize;
-    let above_row_count = anchor_row_index
-        .saturating_sub(viewport_area.y)
-        .saturating_sub(2) as usize;
-    if below_row_count >= text_row_count {
-        return Some((ClientChipTooltipSide::Below, text_row_count));
-    }
-    if above_row_count >= text_row_count {
-        return Some((ClientChipTooltipSide::Above, text_row_count));
-    }
-    if below_row_count >= above_row_count && below_row_count > 0 {
-        return Some((
-            ClientChipTooltipSide::Below,
-            text_row_count.min(below_row_count),
-        ));
-    }
-    if above_row_count > 0 {
-        return Some((
-            ClientChipTooltipSide::Above,
-            text_row_count.min(above_row_count),
-        ));
-    }
-    None
-}
-
-/// The cells the widest title or text row needs.
-fn compute_client_chip_tooltip_content_width(title: &Line<'_>, text_rows: &[Line<'_>]) -> u16 {
-    std::iter::once(compute_line_cell_count(title))
-        .chain(text_rows.iter().map(compute_line_cell_count))
-        .max()
-        .unwrap_or(0)
-}
-
-/// Where the box of `text_row_count` text rows sits, or `None` when the
-/// viewport cannot hold it.
-fn place_client_chip_tooltip(
-    anchor_row_index: u16,
-    anchor_start_column: u16,
-    content_width: u16,
-    text_row_count: usize,
-    side: ClientChipTooltipSide,
-    viewport_area: RatatuiRect,
-) -> Option<RatatuiRect> {
-    let text_row_count = u16::try_from(text_row_count).ok()?;
-    let box_width = content_width
-        .saturating_add(CLIENT_CHIP_TOOLTIP_CHROME_CELL_COUNT)
-        .min(viewport_area.width);
-    if box_width < MINIMUM_CLIENT_CHIP_TOOLTIP_WIDTH {
-        return None;
-    }
-    let box_height = text_row_count.saturating_add(2);
-    let box_column = anchor_start_column
-        .min(viewport_area.right().saturating_sub(box_width))
-        .max(viewport_area.x);
-    let box_row = match side {
-        ClientChipTooltipSide::Below => anchor_row_index.saturating_add(1),
-        ClientChipTooltipSide::Above => anchor_row_index.saturating_sub(box_height),
-    };
-    if box_row < viewport_area.y || box_row.saturating_add(box_height) > viewport_area.bottom() {
-        return None;
-    }
-    Some(RatatuiRect {
-        x: box_column,
-        y: box_row,
-        width: box_width,
-        height: box_height,
-    })
 }

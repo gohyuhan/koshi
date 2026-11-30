@@ -92,8 +92,9 @@ use koshi_renderer::snapshot::{
     SessionSnapshot, TabMetadata, TabSnapshot,
 };
 use koshi_renderer::{
-    build_frame_geometry_with_client_chip_groups, find_client_chip_hover, resolve_hit_region,
+    build_frame_geometry_with_client_chip_groups, find_tooltip_hover, resolve_hit_region,
     solve_painted_client_chip_groups, ClientChipHover, ClientChipHoverTarget, HitRegion,
+    TooltipHover,
 };
 use koshi_terminal::graphics::{
     DecodedImage, GraphicsProtocol, ImageAction, ImageDisplay, ImageRecord,
@@ -4142,6 +4143,87 @@ fn an_empty_answer_changes_nothing() {
     );
 }
 
+/// Send a left press on the statusline's button `[?]`, screen cell
+/// `(78, 23)` of the `80x24` frame `mouse_frame`, through one input pass of
+/// `client`.
+fn press_keybinding_hint_popup_button(client: &mut Client, mouse_frame: &MouseFrame) {
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let mut cell_size_query = terminal::CellSizeQuery::from_current_measurement(None, false, false);
+    let client_id = client.get_client_id();
+    assert_eq!(
+        handle_terminal_input_event(
+            client,
+            &mut uplink,
+            &mut cell_size_query,
+            Some(mouse_frame),
+            TerminalInput {
+                runtime_events: vec![RuntimeEvent::MouseInput {
+                    client_id,
+                    mouse_input: crate::mouse::tests::build_left_mouse_press(Point {
+                        column: 78,
+                        row: 23,
+                    }),
+                }],
+                read_stamp: build_input_read_stamp(Instant::now()),
+            },
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        ControlFlow::Continue(())
+    );
+}
+
+#[test]
+fn a_press_on_the_popup_button_opens_the_popup_during_pane_placement() {
+    let pane_id = PaneId::new();
+    let mouse_frame =
+        crate::mouse::tests::build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
+    let active_tab_id = mouse_frame.client_snapshot.active_tab_id;
+    let mut client = build_test_client();
+    client.set_frame_view(
+        active_tab_id,
+        Some(pane_id),
+        Some(pane_id),
+        vec![active_tab_id],
+    );
+    assert!(client.begin_placement_mode());
+
+    press_keybinding_hint_popup_button(&mut client, &mouse_frame);
+
+    assert_eq!(
+        client.find_shown_keybinding_hint_popup(),
+        Some(koshi_renderer::snapshot::KeybindingHintPopup {
+            first_shown_row_index: 0
+        })
+    );
+    assert!(client.is_placement_mode_active());
+}
+
+#[test]
+fn a_press_on_the_popup_button_opens_the_popup_during_floating_pane_move_mode() {
+    let pane_id = PaneId::new();
+    let mouse_frame =
+        crate::mouse::tests::build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
+    let mut client = build_test_client();
+    let floating_pane_move_mode = PaneMoveMode::FloatingPaneMove(FloatingPaneMoveSelection {
+        selected_floating_pane_id: build_floating_pane_id(pane_id),
+        draft_top_left_cell: None,
+        pending_move_command_id: None,
+    });
+    client.pane_move_mode = Some(floating_pane_move_mode);
+
+    press_keybinding_hint_popup_button(&mut client, &mouse_frame);
+
+    assert_eq!(
+        client.find_shown_keybinding_hint_popup(),
+        Some(koshi_renderer::snapshot::KeybindingHintPopup {
+            first_shown_row_index: 0
+        })
+    );
+    assert_eq!(client.pane_move_mode, Some(floating_pane_move_mode));
+}
+
 #[test]
 fn a_click_then_a_key_in_one_pass_reach_the_session_in_that_order() {
     let back_floating_slot_pane_id = PaneId::new();
@@ -5633,11 +5715,13 @@ fn a_border_move_the_session_refused_stops_coming_off_the_next_one() {
 #[test]
 fn a_key_press_closes_the_chip_tooltip_and_still_goes_up_the_connection_whole() {
     let mut client = build_test_client();
-    client.pointer_hover.client_chip_hover = Some(ClientChipHover::TabStrip {
-        target: ClientChipHoverTarget::ViewerClient,
-        row_index: 0,
-        start_column: 54,
-    });
+    client.pointer_hover.tooltip_hover = Some(koshi_renderer::TooltipHover::ClientChip(
+        ClientChipHover::TabStrip {
+            target: ClientChipHoverTarget::ViewerClient,
+            row_index: 0,
+            start_column: 54,
+        },
+    ));
     let client_id = client.get_client_id();
     let mut control_socket = build_test_control_socket();
     let key_input = crate::tests::build_key_input_for_chord(KeyChord::from_parts(
@@ -5655,8 +5739,8 @@ fn a_key_press_closes_the_chip_tooltip_and_still_goes_up_the_connection_whole() 
         Instant::now(),
     );
 
-    assert_eq!(client.pointer_hover.client_chip_hover, None);
-    assert!(client.is_client_chip_hover_suppressed);
+    assert_eq!(client.pointer_hover.tooltip_hover, None);
+    assert!(client.is_tooltip_closed_until_mouse_event);
     control_socket
         .uplink
         .send_request(IpcRequestKind::Discovery);
@@ -8813,7 +8897,7 @@ fn the_frame_that_locks_the_client_draws_the_locked_hint_bar() {
 
     assert_eq!(
         locked_hint_row,
-        " Ctrl +  l  Unlock  g  Mouse Select  q  Quit"
+        format!("{:<77}[?]", " Ctrl +  l  Unlock  g  Mouse Select  q  Quit")
     );
     assert_ne!(normal_hint_row, locked_hint_row);
 }
@@ -18205,8 +18289,10 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
         Instant::now(),
     );
     assert_eq!(
-        client.pointer_hover.client_chip_hover,
-        Some(expected_mouse_hover)
+        client.pointer_hover.tooltip_hover,
+        Some(koshi_renderer::TooltipHover::ClientChip(
+            expected_mouse_hover
+        ))
     );
     let active_tab_id = displayed_snapshot.client_snapshot.active_tab_id;
     let mut viewer_paint = ViewerPaint::from_client(
@@ -18227,7 +18313,7 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
     let displayed_layout =
         displayed_snapshot.build_painted_frame_layout(viewer_paint.chrome, &committed_regions);
     let displayed_chip = |column| {
-        find_client_chip_hover(
+        find_tooltip_hover(
             displayed_layout,
             &pointer_hover_chip_groups.painted_client_chip_groups,
             HitRegion::PaneBorder {
@@ -18240,7 +18326,7 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
     };
     assert_eq!(
         displayed_chip(63),
-        Some(ClientChipHover::Pane {
+        Some(TooltipHover::ClientChip(ClientChipHover::Pane {
             pane_id,
             is_on_stack_header: false,
             target: ClientChipHoverTarget::PeerClient {
@@ -18248,11 +18334,11 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
             },
             row_index: 3,
             start_column: 63,
-        })
+        }))
     );
     assert_eq!(
         displayed_chip(67),
-        Some(ClientChipHover::Pane {
+        Some(TooltipHover::ClientChip(ClientChipHover::Pane {
             pane_id,
             is_on_stack_header: false,
             target: ClientChipHoverTarget::PeerClient {
@@ -18260,11 +18346,11 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
             },
             row_index: 3,
             start_column: 67,
-        })
+        }))
     );
     assert_eq!(
         displayed_chip(71),
-        Some(ClientChipHover::Pane {
+        Some(TooltipHover::ClientChip(ClientChipHover::Pane {
             pane_id,
             is_on_stack_header: false,
             target: ClientChipHoverTarget::PeerClient {
@@ -18272,23 +18358,23 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
             },
             row_index: 3,
             start_column: 71,
-        })
+        }))
     );
     assert_eq!(
         displayed_chip(75),
-        Some(ClientChipHover::Pane {
+        Some(TooltipHover::ClientChip(ClientChipHover::Pane {
             pane_id,
             is_on_stack_header: false,
             target: ClientChipHoverTarget::HiddenClients,
             row_index: 3,
             start_column: 75,
-        })
+        }))
     );
     for blank_column in [62, 66, 70, 74] {
         assert_eq!(displayed_chip(blank_column), None);
     }
     assert_eq!(
-        find_client_chip_hover(
+        find_tooltip_hover(
             displayed_layout,
             &pointer_hover_chip_groups.painted_client_chip_groups,
             HitRegion::PaneBorder {
@@ -18300,7 +18386,7 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
         ),
         None
     );
-    assert_eq!(viewer_paint.chrome.client_chip_hover, None);
+    assert_eq!(viewer_paint.chrome.tooltip_hover, None);
     assert_eq!(
         build_frame_geometry_with_client_chip_groups(
             &displayed_snapshot,
@@ -18308,9 +18394,10 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
             viewer_paint.chrome,
             viewport_area,
             &theme,
+            &koshi_renderer::snapshot::KeymapHints::default(),
             pointer_hover_chip_groups.painted_client_chip_groups.clone(),
         )
-        .get_client_chip_tooltip(),
+        .get_tooltip(),
         None
     );
 
@@ -18324,7 +18411,7 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
         pointer_hover_chip_groups.mouse_frame_client_chip_groups,
     );
     assert_eq!(
-        find_client_chip_hover(
+        find_tooltip_hover(
             painted_mouse_frame.build_frame_layout(),
             &painted_mouse_frame.client_chip_groups,
             HitRegion::PaneBorder {
@@ -18334,7 +18421,7 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
             },
             Point { column: 63, row: 1 },
         ),
-        Some(expected_mouse_hover)
+        Some(TooltipHover::ClientChip(expected_mouse_hover))
     );
 }
 
@@ -18386,7 +18473,10 @@ fn one_frame_with_no_animation_solves_the_chip_groups_once_and_keeps_the_tooltip
         &frame_with_groups,
         Instant::now(),
     );
-    assert_eq!(client.pointer_hover.client_chip_hover, Some(expected_hover));
+    assert_eq!(
+        client.pointer_hover.tooltip_hover,
+        Some(koshi_renderer::TooltipHover::ClientChip(expected_hover))
+    );
     let active_tab_id = render_snapshot.client_snapshot.active_tab_id;
     let mut viewer_paint =
         ViewerPaint::from_client(&client, active_tab_id, &render_snapshot, &committed_regions);
@@ -18408,17 +18498,22 @@ fn one_frame_with_no_animation_solves_the_chip_groups_once_and_keeps_the_tooltip
         pointer_hover_chip_groups.mouse_frame_client_chip_groups,
         expected_groups
     );
-    assert_eq!(viewer_paint.chrome.client_chip_hover, Some(expected_hover));
+    assert_eq!(
+        viewer_paint.chrome.tooltip_hover,
+        Some(koshi_renderer::TooltipHover::ClientChip(expected_hover))
+    );
 }
 
 #[test]
 fn a_key_press_while_reconnecting_closes_the_chip_tooltip_and_stays_held() {
     let mut viewer = TestViewerWithoutLink::new();
-    viewer.client.pointer_hover.client_chip_hover = Some(ClientChipHover::TabStrip {
-        target: ClientChipHoverTarget::ViewerClient,
-        row_index: 0,
-        start_column: 57,
-    });
+    viewer.client.pointer_hover.tooltip_hover = Some(koshi_renderer::TooltipHover::ClientChip(
+        ClientChipHover::TabStrip {
+            target: ClientChipHoverTarget::ViewerClient,
+            row_index: 0,
+            start_column: 57,
+        },
+    ));
     let client_id = viewer.client.get_client_id();
     let key_event = viewer.build_key_press_event(build_plain_chord('a'));
     let (joined_answer, _session_connection) = build_joined_answer(client_id);
@@ -18437,8 +18532,8 @@ fn a_key_press_while_reconnecting_closes_the_chip_tooltip_and_stays_held() {
     let Ok((_joined_session, held_inputs)) = stretch_result else {
         panic!("the queued join ends the stretch");
     };
-    assert_eq!(viewer.client.pointer_hover.client_chip_hover, None);
-    assert!(viewer.client.is_client_chip_hover_suppressed);
+    assert_eq!(viewer.client.pointer_hover.tooltip_hover, None);
+    assert!(viewer.client.is_tooltip_closed_until_mouse_event);
     assert_eq!(
         held_inputs,
         vec![HeldInput::Keyboard {
@@ -18453,11 +18548,13 @@ fn a_key_press_while_reconnecting_closes_the_chip_tooltip_and_stays_held() {
 #[test]
 fn a_mouse_event_while_reconnecting_closes_the_chip_tooltip() {
     let mut viewer = TestViewerWithoutLink::new();
-    viewer.client.pointer_hover.client_chip_hover = Some(ClientChipHover::TabStrip {
-        target: ClientChipHoverTarget::ViewerClient,
-        row_index: 0,
-        start_column: 57,
-    });
+    viewer.client.pointer_hover.tooltip_hover = Some(koshi_renderer::TooltipHover::ClientChip(
+        ClientChipHover::TabStrip {
+            target: ClientChipHoverTarget::ViewerClient,
+            row_index: 0,
+            start_column: 57,
+        },
+    ));
     let client_id = viewer.client.get_client_id();
     let mouse_event = RuntimeEvent::MouseInput {
         client_id,
@@ -18479,8 +18576,8 @@ fn a_mouse_event_while_reconnecting_closes_the_chip_tooltip() {
     let Ok((_joined_session, held_inputs)) = stretch_result else {
         panic!("the queued join ends the stretch");
     };
-    assert_eq!(viewer.client.pointer_hover.client_chip_hover, None);
-    assert!(viewer.client.is_client_chip_hover_suppressed);
+    assert_eq!(viewer.client.pointer_hover.tooltip_hover, None);
+    assert!(viewer.client.is_tooltip_closed_until_mouse_event);
     assert_eq!(held_inputs, Vec::new());
 }
 

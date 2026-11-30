@@ -92,9 +92,10 @@ pub(super) fn compute_stack_header_style(theme: &Theme) -> Style {
         .bg(theme.stack_header_background_color)
 }
 
-/// The mode tag anchoring the tabline's right edge: the ramp's other end as
-/// bold text over the bar background.
-pub(super) fn compute_mode_style(theme: &Theme) -> Style {
+/// The mode tag anchoring the tabline's right edge, and the buttons of the
+/// tabline and the statusline: the ramp's other end as bold text over the bar
+/// background.
+pub(crate) fn compute_mode_style(theme: &Theme) -> Style {
     Style::default()
         .fg(theme.get_ramp_color(1, 2))
         .add_modifier(Modifier::BOLD)
@@ -139,11 +140,37 @@ pub(crate) fn compute_attention_border_style(theme: &Theme) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// A section title of the keybinding hint popup: the theme's accent color, in
-/// bold.
-pub(super) fn compute_popup_section_title_style(theme: &Theme) -> Style {
+/// A prefix heading of the keybinding hint popup, and the label of a binding
+/// whose key opens longer bindings: the theme's accent color, in bold.
+pub(super) fn compute_popup_prefix_style(theme: &Theme) -> Style {
     Style::default()
         .fg(theme.accent_color)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// A mode heading of the keybinding hint popup, in bold: the theme's
+/// accent-block text color on its accent color for the current mode
+/// (`is_current_mode`), and its ramp-block text color on the ramp's end color
+/// for another mode.
+pub(super) fn compute_popup_mode_heading_style(theme: &Theme, is_current_mode: bool) -> Style {
+    let mode_heading_style = if is_current_mode {
+        Style::default()
+            .fg(theme.accent_block_text_color)
+            .bg(theme.accent_color)
+    } else {
+        Style::default()
+            .fg(theme.ramp_block_text_color)
+            .bg(theme.get_ramp_color(1, 2))
+    };
+    mode_heading_style.add_modifier(Modifier::BOLD)
+}
+
+/// A key cap of the keybinding hint popup: the theme's ramp-block text color
+/// on the ramp's start color, in bold.
+pub(super) fn compute_popup_key_cap_style(theme: &Theme) -> Style {
+    Style::default()
+        .fg(theme.ramp_block_text_color)
+        .bg(theme.get_ramp_color(0, 2))
         .add_modifier(Modifier::BOLD)
 }
 

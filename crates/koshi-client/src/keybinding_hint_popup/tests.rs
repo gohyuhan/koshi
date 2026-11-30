@@ -19,7 +19,7 @@ use koshi_core::action::ClientActionKind;
 use koshi_core::geometry::{Direction, Point, Size};
 use koshi_core::ids::PaneId;
 use koshi_core::key::{BindingModifierFlags, Key, KeyChord, NamedKey};
-use koshi_renderer::keybinding_hint_popup::KeybindingHintPopupRow;
+use koshi_renderer::keybinding_hint_popup::{BindingCell, BindingColumns, KeybindingHintPopupRow};
 use koshi_renderer::snapshot::LinkStatus;
 
 use crate::attach::tests::build_plain_chord;
@@ -40,6 +40,13 @@ const POPUP_BODY_CELL: Point = Point {
 
 /// The popup's close button `✕`.
 const POPUP_CLOSE_CELL: Point = Point { column: 68, row: 2 };
+
+/// The middle cell of the statusline's button `[?]`, on columns 77 to 79 of
+/// the bottom row.
+const POPUP_BUTTON_CELL: Point = Point {
+    column: 78,
+    row: 23,
+};
 
 /// A cell of the pane left of the popup.
 const PANE_CELL_LEFT_OF_POPUP: Point = Point { column: 2, row: 12 };
@@ -81,29 +88,64 @@ fn count_popup_rows(client: &Client) -> usize {
         .len()
 }
 
-/// The first two rows of `client`'s open popup.
-fn list_first_two_popup_rows(client: &Client) -> Vec<KeybindingHintPopupRow> {
+/// The first row of `client`'s open popup.
+fn get_first_popup_row(client: &Client) -> KeybindingHintPopupRow {
     client
         .get_keybinding_hint_popup_content()
         .expect("the popup is open")
-        .rows[..2]
-        .to_vec()
+        .rows[0]
+        .clone()
 }
 
-/// A section title row of `title_text`.
-fn build_section_title_row(title_text: &str) -> KeybindingHintPopupRow {
-    KeybindingHintPopupRow::SectionTitle {
-        title_text: title_text.to_owned(),
+/// The first binding of the second row of `client`'s open popup, the row
+/// under the first mode heading.
+fn get_first_popup_binding(client: &Client) -> BindingCell {
+    let popup_content = client
+        .get_keybinding_hint_popup_content()
+        .expect("the popup is open");
+    let KeybindingHintPopupRow::Bindings { binding_cells, .. } = &popup_content.rows[1] else {
+        panic!("the second row lists bindings: {:?}", popup_content.rows[1]);
+    };
+    binding_cells[0].clone()
+}
+
+/// A mode heading row of `heading_text`, of the current mode when
+/// `is_current_mode`.
+fn build_mode_heading_row(heading_text: &str, is_current_mode: bool) -> KeybindingHintPopupRow {
+    KeybindingHintPopupRow::ModeHeading {
+        heading_text: heading_text.to_owned(),
+        is_current_mode,
     }
 }
 
-/// A binding row of `key_text` and `action_label`.
-fn build_binding_row(key_text: &str, action_label: &str) -> KeybindingHintPopupRow {
-    KeybindingHintPopupRow::Binding {
+/// A binding of `key_text` and `action_label` whose keys open no longer
+/// binding.
+fn build_binding_cell(key_text: &str, action_label: &str) -> BindingCell {
+    BindingCell {
         key_text: key_text.to_owned(),
         action_label: action_label.to_owned(),
+        is_prefix_key: false,
     }
 }
+
+/// A row of `binding_cell` alone in a one-column section 12 cells wide with a
+/// 5-cell key column: the shape of every built-in section on a `20`-column
+/// viewport.
+fn build_one_binding_row(binding_cell: BindingCell) -> KeybindingHintPopupRow {
+    KeybindingHintPopupRow::Bindings {
+        binding_columns: BindingColumns {
+            key_column_count: 5,
+            binding_column_count: 12,
+        },
+        binding_cells: vec![binding_cell],
+    }
+}
+
+/// A short viewport: the popup takes `(8, 0)` `64x7`, and its body 3 rows.
+const SHORT_VIEWPORT_SIZE: Size = Size {
+    column_count: 80,
+    row_count: 8,
+};
 
 /// `Alt+/`, the chord every built-in mode binds to the popup's toggle.
 fn build_toggle_chord() -> KeyChord {
@@ -133,11 +175,12 @@ fn the_toggle_opens_the_popup_over_normal_mode_with_its_keys_first_and_closes_it
         Some(LockMode::KeybindingHintPopup)
     );
     assert_eq!(
-        list_first_two_popup_rows(&client),
-        vec![
-            build_section_title_row("Normal (current)"),
-            build_binding_row("Ctrl+l", "Lock"),
-        ]
+        get_first_popup_row(&client),
+        build_mode_heading_row("Normal (current)", true)
+    );
+    assert_eq!(
+        get_first_popup_binding(&client),
+        build_binding_cell("Ctrl+l", "Lock")
     );
     assert_eq!(
         client
@@ -194,10 +237,12 @@ fn a_viewport_with_no_room_opens_no_popup_and_a_resize_to_one_closes_it() {
 fn scroll_steps_move_by_one_row_or_one_body_and_stop_at_each_end() {
     let mouse_frame = build_one_pane_frame();
     let mut client = build_client_with_open_popup(&mouse_frame);
+    client.set_viewport_size(SHORT_VIEWPORT_SIZE);
+    let body_row_count = 3;
     let row_count = count_popup_rows(&client);
-    let last_first_row_index = row_count - BODY_ROW_COUNT;
+    let last_first_row_index = row_count - body_row_count;
     assert!(
-        last_first_row_index > 2 * BODY_ROW_COUNT,
+        last_first_row_index > 2 * body_row_count,
         "the built-in rows fill more than three bodies"
     );
     let mut scroll = |scroll_step| {
@@ -212,7 +257,7 @@ fn scroll_steps_move_by_one_row_or_one_body_and_stop_at_each_end() {
     assert_eq!(scroll(KeybindingHintPopupScrollStep::RowDown), 1);
     assert_eq!(
         scroll(KeybindingHintPopupScrollStep::PageDown),
-        1 + BODY_ROW_COUNT
+        1 + body_row_count
     );
     assert_eq!(scroll(KeybindingHintPopupScrollStep::PageUp), 1);
     assert_eq!(scroll(KeybindingHintPopupScrollStep::PageUp), 0);
@@ -234,17 +279,18 @@ fn scroll_steps_move_by_one_row_or_one_body_and_stop_at_each_end() {
 fn a_taller_viewport_shows_the_scrolled_popup_from_the_row_that_fits_and_scrolls_from_there() {
     let mouse_frame = build_one_pane_frame();
     let mut client = build_client_with_open_popup(&mouse_frame);
+    client.set_viewport_size(SHORT_VIEWPORT_SIZE);
     let row_count = count_popup_rows(&client);
     for _ in 0..row_count {
         client.scroll_keybinding_hint_popup(KeybindingHintPopupScrollStep::PageDown);
     }
     let taller_size = Size {
         column_count: 80,
-        row_count: 60,
+        row_count: 12,
     };
     let taller_body_row_count = usize::from(
         find_keybinding_hint_popup_layout(taller_size)
-            .expect("a 80x60 viewport fits the popup")
+            .expect("a 80x12 viewport fits the popup")
             .body_rect
             .size
             .row_count,
@@ -252,7 +298,11 @@ fn a_taller_viewport_shows_the_scrolled_popup_from_the_row_that_fits_and_scrolls
 
     client.set_viewport_size(taller_size);
 
-    let taller_last_first_row_index = row_count.saturating_sub(taller_body_row_count);
+    let taller_last_first_row_index = row_count - taller_body_row_count;
+    assert!(
+        taller_last_first_row_index > 0,
+        "the built-in rows outgrow the taller body"
+    );
     assert_eq!(
         get_shown_first_row_index(&client),
         taller_last_first_row_index
@@ -342,19 +392,20 @@ fn the_popup_stays_open_through_a_lock_a_link_drop_and_a_focus_loss_and_lists_th
         LockMode::KeybindingHintPopup
     );
     assert_eq!(
-        list_first_two_popup_rows(&client)[0],
-        build_section_title_row("Normal (current)"),
+        get_first_popup_row(&client),
+        build_mode_heading_row("Normal (current)", true),
         "the rows change at the next paint"
     );
     client.update_keybinding_hint_popup_content(&build_render_snapshot_from_mouse_frame(
         &mouse_frame,
     ));
     assert_eq!(
-        list_first_two_popup_rows(&client),
-        vec![
-            build_section_title_row("Locked (current)"),
-            build_binding_row("Ctrl+l", "Unlock"),
-        ]
+        get_first_popup_row(&client),
+        build_mode_heading_row("Locked (current)", true)
+    );
+    assert_eq!(
+        get_first_popup_binding(&client),
+        build_binding_cell("Ctrl+l", "Unlock")
     );
 }
 
@@ -399,10 +450,10 @@ fn a_resize_builds_the_rows_again_for_the_new_text_width_and_scrolls_over_them()
             .rows[..4]
             .to_vec(),
         vec![
-            build_section_title_row("Normal"),
-            build_section_title_row("(current)"),
-            build_binding_row("Ctrl+", "Lock"),
-            build_binding_row("l", ""),
+            build_mode_heading_row("Normal", true),
+            build_mode_heading_row("(current)", true),
+            build_one_binding_row(build_binding_cell("Ctrl+", "Lock")),
+            build_one_binding_row(build_binding_cell("l", "")),
         ]
     );
     let narrow_row_count = count_popup_rows(&client);
@@ -462,8 +513,8 @@ fn the_popup_opens_over_the_tray_which_owns_the_keyboard_again_once_it_closes() 
         LockMode::KeybindingHintPopup
     );
     assert_eq!(
-        list_first_two_popup_rows(&client)[0],
-        build_section_title_row("Floating Pane Tray (current)")
+        get_first_popup_row(&client),
+        build_mode_heading_row("Floating Pane Tray (current)", true)
     );
 
     client.apply_client_action(
@@ -621,6 +672,45 @@ fn a_press_on_the_close_button_closes_the_popup_and_a_press_inside_is_consumed()
         None,
         "a closed popup leaves every event to the normal path"
     );
+}
+
+#[test]
+fn a_left_press_on_the_button_opens_the_popup_and_a_press_on_it_while_open_only_closes_it() {
+    let mouse_frame = build_one_pane_frame();
+    let mut client = build_client_viewing(&mouse_frame);
+    assert_eq!(
+        resolve_hit_region(mouse_frame.build_frame_layout(), POPUP_BUTTON_CELL),
+        HitRegion::KeybindingHintPopupButton
+    );
+
+    assert_eq!(
+        client.handle_keybinding_hint_popup_mouse(
+            build_left_mouse_press(POPUP_BUTTON_CELL),
+            &mouse_frame
+        ),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        client.find_shown_keybinding_hint_popup(),
+        Some(KeybindingHintPopup {
+            first_shown_row_index: 0
+        })
+    );
+    assert_eq!(
+        client.get_active_input_mode(),
+        LockMode::KeybindingHintPopup
+    );
+
+    assert_eq!(
+        client.handle_keybinding_hint_popup_mouse(
+            build_left_mouse_press(POPUP_BUTTON_CELL),
+            &mouse_frame
+        ),
+        Some(Vec::new()),
+        "the press closes the popup and keeps it off the normal path, which opens it again"
+    );
+    assert_eq!(client.keybinding_hint_popup, None);
+    assert_eq!(client.get_active_input_mode(), LockMode::Normal);
 }
 
 #[test]

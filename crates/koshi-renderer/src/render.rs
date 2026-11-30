@@ -93,12 +93,10 @@ mod notification;
 mod pane_chip;
 mod peer_cursor_marker;
 mod placement;
+mod tooltip;
 
 use client_chip::draw_client_chip_group;
-use client_chip_tooltip::{draw_client_chip_tooltip, solve_client_chip_tooltip};
-pub use client_chip_tooltip::{
-    find_client_chip_hover, ClientChipHover, ClientChipHoverTarget, ClientChipTooltip,
-};
+pub use client_chip_tooltip::{ClientChipHover, ClientChipHoverTarget};
 use floating::{clear_overlay_area, draw_floating_pane};
 pub(crate) use floating::{list_placed_floating_panes, PlacedFloatingPane};
 use floating_pane_tray::draw_floating_pane_tray;
@@ -110,6 +108,8 @@ pub use peer_cursor_marker::FramePeerCursorMarkers;
 pub(crate) use peer_cursor_marker::PeerCursorMarker;
 use peer_cursor_marker::{draw_peer_cursor_markers, list_frame_peer_cursor_markers};
 use placement::draw_pane_placement_presentation;
+use tooltip::{draw_tooltip, solve_tooltip};
+pub use tooltip::{find_tooltip_hover, ChromeButton, ChromeButtonHover, Tooltip, TooltipHover};
 
 /// The rows of the buffer that one [`render_frame`] call draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +165,9 @@ pub struct FrameGeometry<'a> {
     pub(crate) committed_regions: &'a CommittedRegions,
     /// The colors this viewer paints koshi's chrome in.
     pub(crate) theme: &'a Theme,
+    /// The bindings of the viewer's current mode: the hint bar lists them, and
+    /// a chrome button's tooltip names the keys that act like it.
+    pub(crate) keymap_hints: &'a KeymapHints,
     /// The viewer's own chrome, painted with the frame.
     pub(crate) viewer_chrome: ViewerChrome,
     /// The buffer area the frame is painted over.
@@ -203,9 +206,9 @@ pub struct FrameGeometry<'a> {
     /// The pane chip groups the frame draws on each layer
     /// ([`list_frame_pane_chip_groups`]).
     pub(crate) pane_chip_groups: FramePaneChipGroups,
-    /// The client chip tooltip the frame draws over every other surface, at
-    /// the chips or mark the viewer hovers.
-    pub(crate) client_chip_tooltip: Option<ClientChipTooltip>,
+    /// The tooltip the frame draws over every other surface, at the chip, mark
+    /// or chrome button the viewer hovers.
+    pub(crate) tooltip: Option<Tooltip>,
     /// The tabline layout and pane chip groups this frame draws. Hover reads
     /// them instead of solving the chips again.
     pub(crate) client_chip_groups: PaintedClientChipGroups,
@@ -278,11 +281,11 @@ impl<'a> FrameGeometry<'a> {
         &self.pane_chip_groups
     }
 
-    /// The client chip tooltip the frame draws, or `None` while the viewer
-    /// hovers no chip or mark.
+    /// The tooltip the frame draws, or `None` while the viewer hovers no chip,
+    /// mark or chrome button.
     #[must_use]
-    pub fn get_client_chip_tooltip(&self) -> Option<&ClientChipTooltip> {
-        self.client_chip_tooltip.as_ref()
+    pub fn get_tooltip(&self) -> Option<&Tooltip> {
+        self.tooltip.as_ref()
     }
 
     /// The cells the placement hover tint covers on `frame_layer`. Empty when
@@ -309,8 +312,8 @@ impl<'a> FrameGeometry<'a> {
     /// order: the cells the notification center covers
     /// ([`NotificationCenterLayout::drawn_rect`]), the open tray's box, the
     /// cells the toast covers ([`NotificationToastLayout::drawn_rect`]), the
-    /// client chip tooltip's box, and the keybinding hint popup's box. Each one
-    /// is listed only while it is drawn.
+    /// keybinding hint popup's box, and the tooltip's box. Each one is listed
+    /// only while it is drawn.
     pub(crate) fn list_overlay_areas(&self) -> impl Iterator<Item = RatatuiRect> + '_ {
         [
             self.notification_center_layout
@@ -324,19 +327,16 @@ impl<'a> FrameGeometry<'a> {
         .flatten()
         .map(place_screen_rect)
         .chain(
-            self.client_chip_tooltip
-                .iter()
-                .map(|client_chip_tooltip| client_chip_tooltip.get_rect()),
-        )
-        .chain(
             self.keybinding_hint_popup_layout
                 .map(|popup_layout| place_screen_rect(popup_layout.popup_rect)),
         )
+        .chain(self.tooltip.iter().map(Tooltip::get_rect))
     }
 }
 
 /// Solve where `render_snapshot` places its surfaces when it is painted over
-/// `viewport_area` with `committed_regions`, `viewer_chrome` and `theme`: the
+/// `viewport_area` with `committed_regions`, `viewer_chrome`, `theme` and the
+/// current mode's bindings `keymap_hints`: the
 /// centered tiled layout, the floating panes this viewer draws, the open
 /// floating pane tray, the open notification center, the toast, the open
 /// keybinding hint popup, the colors of the attached clients, the placement
@@ -349,6 +349,7 @@ pub fn build_frame_geometry<'a>(
     viewer_chrome: ViewerChrome,
     viewport_area: RatatuiRect,
     theme: &'a Theme,
+    keymap_hints: &'a KeymapHints,
 ) -> FrameGeometry<'a> {
     let client_chip_groups = solve_painted_client_chip_groups(
         render_snapshot,
@@ -363,6 +364,7 @@ pub fn build_frame_geometry<'a>(
         viewer_chrome,
         viewport_area,
         theme,
+        keymap_hints,
         client_chip_groups,
     )
 }
@@ -375,6 +377,7 @@ pub fn build_frame_geometry_with_client_chip_groups<'a>(
     viewer_chrome: ViewerChrome,
     viewport_area: RatatuiRect,
     theme: &'a Theme,
+    keymap_hints: &'a KeymapHints,
     client_chip_groups: PaintedClientChipGroups,
 ) -> FrameGeometry<'a> {
     let effective_layout_rect = compute_content_rect(
@@ -408,22 +411,22 @@ pub fn build_frame_geometry_with_client_chip_groups<'a>(
         viewport_area,
         &placed_floating_panes,
     );
-    let client_chip_tooltip = viewer_chrome
-        .client_chip_hover
-        .and_then(|client_chip_hover| {
-            solve_client_chip_tooltip(
-                render_snapshot,
-                viewport_area,
-                theme,
-                &client_chip_groups,
-                client_chip_hover,
-            )
-        });
+    let tooltip = viewer_chrome.tooltip_hover.and_then(|tooltip_hover| {
+        solve_tooltip(
+            render_snapshot,
+            viewport_area,
+            theme,
+            keymap_hints,
+            &client_chip_groups,
+            tooltip_hover,
+        )
+    });
     let pane_chip_groups = client_chip_groups.pane_chip_groups.clone();
     FrameGeometry {
         render_snapshot,
         committed_regions,
         theme,
+        keymap_hints,
         viewer_chrome,
         viewport_area,
         effective_layout_rect,
@@ -441,7 +444,7 @@ pub fn build_frame_geometry_with_client_chip_groups<'a>(
         placement_hover_tint,
         peer_cursor_markers,
         pane_chip_groups,
-        client_chip_tooltip,
+        tooltip,
         client_chip_groups,
     }
 }
@@ -625,23 +628,25 @@ fn find_placement_hover_tint(
 ///     the tray button ` ⧉ ` and the notification button ` ● ` while the row
 ///     has room for them, and the client chips left of them while another
 ///     client is attached.
-/// 13. Draws the statusline in the second committed region, over that margin.
-/// 14. Draws the client chip tooltip at `frame_geometry`'s
-///     `client_chip_tooltip`, while the viewer hovers a chip or a mark.
-/// 15. Draws the viewer's open keybinding hint popup over every cell drawn
+/// 13. Draws the statusline in the second committed region, over that margin,
+///     with the button `[?]` in its last three cells.
+/// 14. Draws the viewer's open keybinding hint popup over every cell drawn
 ///     before it, at `frame_geometry`'s `keybinding_hint_popup_layout`, while
 ///     `viewer_chrome.keybinding_hint_popup` is `Some`, the popup fits, and
 ///     `keybinding_hint_popup_content` is `Some`. It lists the rows of
 ///     `keybinding_hint_popup_content`.
+/// 15. Draws the tooltip at `frame_geometry`'s `tooltip` over every cell
+///     drawn before it, the popup included, while the viewer hovers a client
+///     chip, a `+N` mark or a chrome button.
 /// 16. Gives each cell of `viewport_area` whose symbol ratatui measures at
 ///     another width than [`compute_text_display_width`] gives it that width as
 ///     its forced width. Example: a cell that holds `U+17D8` takes 1 column, not
 ///     the 3 that ratatui measures.
 ///
-/// `keymap_hints` and `pending_key_sequence` come from the viewer: the
-/// statusline data for the mode it is in, and the multi-chord sequence it has
-/// open. The `theme` of `frame_geometry` holds the colors it paints koshi's
-/// chrome in, and its `viewer_chrome` holds the pane its pointer is over,
+/// The `keymap_hints` of `frame_geometry` and `pending_key_sequence` come from
+/// the viewer: the statusline data for the mode it is in, and the multi-chord
+/// sequence it has open. The `theme` of `frame_geometry` holds the colors it
+/// paints koshi's chrome in, and its `viewer_chrome` holds the pane its pointer is over,
 /// where its tab strip is scrolled and whether it is dialing the session
 /// again.
 /// The attached client passes the same `frame_geometry` to this function and
@@ -664,7 +669,7 @@ fn find_placement_hover_tint(
 ///
 /// `drawn_rows` [`DrawnRows::Every`] runs every step above over every row.
 /// [`DrawnRows::Listed`] leaves each listed row as `Every` would, and runs
-/// each step that writes whole rows (steps 1, 3, 7, 8's cells, 9, 10, 11, 15
+/// each step that writes whole rows (steps 1, 3, 7, 8's cells, 9, 10, 11, 14
 /// and 16) only over the listed rows. A box, strip or bar that covers no listed
 /// row is not drawn. Example: rows `[10]` of a frame whose one pane prints on
 /// row 10 redraws the 200 cells of row 10, and the pane's border cells on
@@ -677,7 +682,6 @@ fn find_placement_hover_tint(
 #[allow(clippy::too_many_arguments)]
 pub fn render_frame(
     frame_geometry: &FrameGeometry<'_>,
-    keymap_hints: &KeymapHints,
     pending_key_sequence: Option<&KeySequence>,
     image_render_mode: ImageRenderMode,
     unavailable_image_keys: &[ImagePlacementKey],
@@ -691,6 +695,7 @@ pub fn render_frame(
     let render_snapshot = frame_geometry.render_snapshot;
     let committed_regions = frame_geometry.committed_regions;
     let theme = frame_geometry.theme;
+    let keymap_hints = frame_geometry.keymap_hints;
     let viewer_chrome = frame_geometry.viewer_chrome;
     let viewport_area = frame_geometry.viewport_area;
     if viewport_area.width == 0 || viewport_area.height == 0 {
@@ -910,16 +915,12 @@ pub fn render_frame(
                     .render_snapshot
                     .session_snapshot
                     .waiting_pane_count,
+                is_keybinding_hint_popup_open: viewer_chrome.keybinding_hint_popup.is_some(),
             },
             theme,
             statusline_rect,
             screen_buffer,
         );
-    }
-
-    // The client chip tooltip draws over every surface but the popup.
-    if let Some(client_chip_tooltip) = &frame_geometry.client_chip_tooltip {
-        draw_client_chip_tooltip(client_chip_tooltip, theme, drawn_rows, screen_buffer);
     }
 
     draw_open_keybinding_hint_popup(
@@ -928,6 +929,11 @@ pub fn render_frame(
         drawn_rows,
         screen_buffer,
     );
+
+    // The tooltip draws over every surface, the popup included.
+    if let Some(tooltip) = &frame_geometry.tooltip {
+        draw_tooltip(tooltip, theme, drawn_rows, screen_buffer);
+    }
 
     apply_display_widths(viewport_area, drawn_rows, screen_buffer);
 }
@@ -978,9 +984,9 @@ fn draw_open_keybinding_hint_popup(
 /// `previous_pane_chip_groups` and the next frame's groups
 /// ([`FrameGeometry::get_pane_chip_groups`]) holds and the other does not,
 /// the tabline rows when the peers' `color_index` list differs, and the rows
-/// of the client chip tooltip when it differs between the two frames.
+/// of the tooltip when it differs between the two frames.
 /// `previous_peer_cursor_markers`, `previous_pane_chip_groups` and
-/// `previous_client_chip_tooltip` belong to the frame drawn from
+/// `previous_tooltip` belong to the frame drawn from
 /// `previous_render_snapshot`.
 /// Every other field must be equal, each grid view must keep its row count,
 /// column count and scroll offset, and each pane must show the same scroll
@@ -997,7 +1003,7 @@ pub fn list_changed_screen_rows(
     previous_render_snapshot: &RenderSnapshot,
     previous_peer_cursor_markers: &FramePeerCursorMarkers,
     previous_pane_chip_groups: &FramePaneChipGroups,
-    previous_client_chip_tooltip: Option<&ClientChipTooltip>,
+    previous_tooltip: Option<&Tooltip>,
     next_frame_geometry: &FrameGeometry<'_>,
 ) -> Option<Vec<u16>> {
     let viewport_area = next_frame_geometry.viewport_area;
@@ -1099,13 +1105,13 @@ pub fn list_changed_screen_rows(
     changed_screen_rows.extend(
         previous_pane_chip_groups.list_unshared_group_rows(&next_frame_geometry.pane_chip_groups),
     );
-    let next_client_chip_tooltip = next_frame_geometry.client_chip_tooltip.as_ref();
-    if previous_client_chip_tooltip != next_client_chip_tooltip {
+    let next_tooltip = next_frame_geometry.tooltip.as_ref();
+    if previous_tooltip != next_tooltip {
         changed_screen_rows.extend(
-            previous_client_chip_tooltip
+            previous_tooltip
                 .into_iter()
-                .chain(next_client_chip_tooltip)
-                .flat_map(ClientChipTooltip::list_rows),
+                .chain(next_tooltip)
+                .flat_map(Tooltip::list_rows),
         );
     }
     changed_screen_rows.sort_unstable();
@@ -2532,7 +2538,7 @@ mod tabline;
 use style::*;
 use tabline::{draw_tabline, TablineLayout};
 // The statusline fills its row with the same bar background as the tabline.
-pub(crate) use style::{compute_attention_border_style, compute_bar_style};
+pub(crate) use style::{compute_attention_border_style, compute_bar_style, compute_mode_style};
 pub(crate) use tabline::{
     compute_right_block_start_column, find_floating_pane_tray_button_column, solve_tabline_layout,
     FLOATING_PANE_TRAY_BUTTON_COLUMN_COUNT,

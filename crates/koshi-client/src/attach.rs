@@ -611,7 +611,7 @@ fn update_painted_pointer_hover(
             painted_client_chip_groups: mouse_client_chip_groups,
         };
     }
-    viewer_paint.chrome.client_chip_hover = None;
+    viewer_paint.chrome.tooltip_hover = None;
     let painted_client_chip_groups = solve_painted_client_chip_groups(
         displayed_frame_snapshot,
         committed_regions,
@@ -5296,7 +5296,7 @@ fn run_without_link<B: Backend>(
                     match runtime_event {
                         RuntimeEvent::KeyInput { key_input, .. } => {
                             if key_input.key_event_kind != KeyEventKind::Release {
-                                client.close_client_chip_tooltip();
+                                client.close_tooltip();
                             }
                             let Some(chord) = key_input.to_binding_chord() else {
                                 if key_input.key_event_kind != KeyEventKind::Release
@@ -5362,7 +5362,7 @@ fn run_without_link<B: Backend>(
                             client.handle_outer_terminal_focus_change(is_terminal_focused);
                         }
                         RuntimeEvent::MouseInput { .. } => {
-                            client.close_client_chip_tooltip();
+                            client.close_tooltip();
                         }
                         // A resize is dropped and not recorded; the new link
                         // reads the terminal's size itself.
@@ -6695,7 +6695,7 @@ fn process_runtime_input_with_cell_size(
         }
         RuntimeEvent::KeyInput { key_input, .. } => {
             if key_input.key_event_kind != KeyEventKind::Release {
-                client.close_client_chip_tooltip();
+                client.close_tooltip();
             }
             // A release has no binding chord, and neither has a key that only
             // carries text. Such a key that is no release closes the open
