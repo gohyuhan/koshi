@@ -5,7 +5,8 @@ use ratatui::style::Style;
 
 use crate::keybinding_hint_popup::{
     KeybindingHintPopupContent, KeybindingHintPopupLayout, KeybindingHintPopupRow,
-    KEYBINDING_HINT_POPUP_TITLE_TEXT, KEY_LABEL_GAP_COLUMN_COUNT,
+    BINDING_COLUMN_GAP_COLUMN_COUNT, KEYBINDING_HINT_POPUP_TITLE_TEXT, KEY_LABEL_GAP_COLUMN_COUNT,
+    MODE_HEADING_PADDING_COLUMN_COUNT,
 };
 use crate::notification::build_row_rect;
 use crate::snapshot::KeybindingHintPopup;
@@ -13,9 +14,14 @@ use crate::theme::Theme;
 
 use super::floating::draw_floating_frame;
 use super::style::{
-    compute_focused_border_style, compute_hover_border_style, compute_popup_section_title_style,
+    compute_focused_border_style, compute_popup_key_cap_style, compute_popup_mode_heading_style,
+    compute_popup_prefix_style,
 };
 use super::{get_text_width, place_screen_rect, write_text_clipped, write_text_fitted, DrawnRows};
+
+/// The cells a key cap spends around its keys: one blank cell on each side,
+/// inside its colored block.
+const KEY_CAP_PADDING_COLUMN_COUNT: u16 = 2;
 
 /// Draw the popup at `popup_layout` over every cell drawn before it, in this
 /// order:
@@ -23,12 +29,18 @@ use super::{get_text_width, place_screen_rect, write_text_clipped, write_text_fi
 /// 1. Draws the floating chrome ([`draw_floating_frame`]) in the focused border
 ///    style, and writes `Keybindings` in the title cells.
 /// 2. Writes the content rows from `keybinding_hint_popup.first_shown_row_index`,
-///    one per body row, one blank column in from each side of the body: a
-///    section title in the section title style, and a binding's key text in
-///    the hover border style with its label two cells after the key column
-///    (`popup_content.key_column_count`) in the default style. Text wider than
-///    its cells ends in `…`. A body too narrow for any label cell shows the
-///    keys alone.
+///    one per body row, each cut to the body's columns:
+///    - a mode heading as ` <heading> ` from the body's first column, in the
+///      mode heading style of the current mode or of another mode;
+///    - a prefix heading from one blank column in, in the prefix style;
+///    - each binding of a binding row in its column: the binding's first cell
+///      sits one blank column in, plus the binding width and three cells per
+///      binding before it. Its keys sit in a key cap, ` <keys> `, that starts
+///      one cell left of that first cell. Its label starts two cells after the
+///      key column, in the prefix style when a key of the binding opens
+///      longer bindings and in the default style otherwise.
+///
+///    Text wider than its cells ends in `…`.
 /// 3. While the content holds more rows than the body, writes the rows shown
 ///    and the row count, ` 21–43 of 140 `, on the bottom border, ending two
 ///    cells before its right corner, when that text fits between the corners.
@@ -36,8 +48,9 @@ use super::{get_text_width, place_screen_rect, write_text_clipped, write_text_fi
 /// Every step runs only over the rows `drawn_rows` draws. A popup on no drawn
 /// row is not drawn.
 ///
-/// Example: a body 30 columns wide with key column 6 reads
-/// `│ Normal (current)           │` and `│ Ctrl+p  PANE               │`.
+/// Example: a body 30 columns wide reads `│ Normal (current)            │`,
+/// with ` Normal (current) ` on the mode heading block, and
+/// `│ Ctrl+p  PANE                 │`, with ` Ctrl+p ` on the key cap.
 pub(super) fn draw_keybinding_hint_popup(
     popup_layout: &KeybindingHintPopupLayout,
     popup_content: &KeybindingHintPopupContent,
@@ -64,10 +77,9 @@ pub(super) fn draw_keybinding_hint_popup(
     }
 
     let body_rect = popup_layout.body_rect;
-    let text_start_column = body_rect.origin.column + 1;
-    let text_column_count = body_rect.size.column_count.saturating_sub(2);
-    let key_column_count = popup_content.key_column_count.min(text_column_count);
-    let label_column_offset = popup_content.key_column_count + KEY_LABEL_GAP_COLUMN_COUNT;
+    let body_start_column = body_rect.origin.column;
+    let body_end_column = body_start_column + body_rect.size.column_count;
+    let text_start_column = body_start_column + 1;
     let body_row_count = usize::from(body_rect.size.row_count);
     let shown_rows = popup_content
         .rows
@@ -79,33 +91,64 @@ pub(super) fn draw_keybinding_hint_popup(
         if !drawn_rows.is_row_drawn(screen_row) {
             continue;
         }
-        match popup_row {
-            KeybindingHintPopupRow::SectionTitle { title_text } => write_text_fitted(
-                screen_buffer,
-                build_row_rect(text_start_column, screen_row, text_column_count),
-                title_text,
-                compute_popup_section_title_style(theme),
-            ),
-            KeybindingHintPopupRow::Binding {
-                key_text,
-                action_label,
-            } => {
+        let mut write_body_text = |start_column: u16, column_count: u16, text: &str, style| {
+            let shown_column_count = column_count.min(body_end_column.saturating_sub(start_column));
+            if shown_column_count > 0 && !text.is_empty() {
                 write_text_fitted(
                     screen_buffer,
-                    build_row_rect(text_start_column, screen_row, key_column_count),
-                    key_text,
-                    compute_hover_border_style(theme),
+                    build_row_rect(start_column, screen_row, shown_column_count),
+                    text,
+                    style,
                 );
-                if text_column_count > label_column_offset {
-                    write_text_fitted(
-                        screen_buffer,
-                        build_row_rect(
-                            text_start_column + label_column_offset,
-                            screen_row,
-                            text_column_count - label_column_offset,
-                        ),
-                        action_label,
-                        Style::default(),
+            }
+        };
+        match popup_row {
+            KeybindingHintPopupRow::ModeHeading {
+                heading_text,
+                is_current_mode,
+            } => write_body_text(
+                body_start_column,
+                get_text_width(heading_text) + MODE_HEADING_PADDING_COLUMN_COUNT,
+                &format!(" {heading_text} "),
+                compute_popup_mode_heading_style(theme, *is_current_mode),
+            ),
+            KeybindingHintPopupRow::PrefixHeading { heading_text } => write_body_text(
+                text_start_column,
+                body_rect.size.column_count,
+                heading_text,
+                compute_popup_prefix_style(theme),
+            ),
+            KeybindingHintPopupRow::Bindings {
+                binding_columns,
+                binding_cells,
+            } => {
+                let label_column_offset =
+                    binding_columns.key_column_count + KEY_LABEL_GAP_COLUMN_COUNT;
+                for (binding_index, binding_cell) in (0u16..).zip(binding_cells) {
+                    let binding_start_column =
+                        text_start_column.saturating_add(binding_index.saturating_mul(
+                            binding_columns.binding_column_count + BINDING_COLUMN_GAP_COLUMN_COUNT,
+                        ));
+                    let key_text_column_count = get_text_width(&binding_cell.key_text)
+                        .min(binding_columns.key_column_count);
+                    write_body_text(
+                        binding_start_column - 1,
+                        key_text_column_count + KEY_CAP_PADDING_COLUMN_COUNT,
+                        &format!(" {} ", binding_cell.key_text),
+                        compute_popup_key_cap_style(theme),
+                    );
+                    let label_style = if binding_cell.is_prefix_key {
+                        compute_popup_prefix_style(theme)
+                    } else {
+                        Style::default()
+                    };
+                    write_body_text(
+                        binding_start_column + label_column_offset,
+                        binding_columns
+                            .binding_column_count
+                            .saturating_sub(label_column_offset),
+                        &binding_cell.action_label,
+                        label_style,
                     );
                 }
             }

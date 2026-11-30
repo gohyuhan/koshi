@@ -58,6 +58,8 @@ pub struct KeymapHints {
 pub struct HintBinding {
     /// The chords pressed to fire the binding.
     pub key_sequence: KeySequence,
+    /// The action the binding fires: `core:new-pane` for `<C-p> n`.
+    pub action_reference: ActionReference,
     /// The label the hint bar shows for the bound action: the action's
     /// registry `hint_label` when it has one, else its `display_name`.
     /// `<C-p> <Left>` reads `Focus Pane`; `<C-p> n` reads `New Pane`.
@@ -417,6 +419,7 @@ fn build_mode_hint_bindings(
             };
             HintBinding {
                 key_sequence: key_sequence.clone(),
+                action_reference: bound_action.action_reference.clone(),
                 action_label,
                 hint_tier: action_metadata.hint_tier,
                 is_user_authored,

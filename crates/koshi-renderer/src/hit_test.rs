@@ -16,7 +16,8 @@
 //!   titlebar holds the floating chrome's close button `✕`.
 //! - The **tabline** (top row) and the **statusline** (bottom row) are koshi-owned
 //!   chrome painted last, over whatever lies beneath, so a click on those rows
-//!   is chrome, not the pane under it.
+//!   is chrome, not the pane under it. The statusline's last three cells hold
+//!   the button `[?]`.
 //! - The close control of the viewer's **toast** comes next. The toast is drawn
 //!   over every other part of the pane area. Its other cells are no region: a
 //!   click on them is the cell under the toast.
@@ -64,6 +65,7 @@ use crate::render::{
     solve_tabline_layout, FLOATING_PANE_TRAY_BUTTON_COLUMN_COUNT,
 };
 use crate::snapshot::{DrawnFloatingPaneSlot, FrameLayout, LayoutAreaSnapshot};
+use crate::statusline_hints::find_keybinding_hint_popup_button_column;
 
 /// The UI region under a client-local screen cell, as classified by
 /// [`resolve_hit_region`].
@@ -185,7 +187,10 @@ pub enum HitRegion {
     /// The tabline row, off any tab ribbon, arrow or tray button (session
     /// name, gap, or mode tag).
     Tabline,
-    /// The keybinding statusline on the bottom row.
+    /// The statusline's button `[?]`; clicking it opens or closes the
+    /// viewer's keybinding hint popup.
+    KeybindingHintPopupButton,
+    /// The keybinding statusline on the bottom row, off the button `[?]`.
     Statusline,
     /// No region: the letterbox margin, a cell inside the pane area or below
     /// a floating pane's strip that no pane box covers, the too-small overlay,
@@ -251,6 +256,11 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
     }
     if let Some(statusline_rect) = compute_statusline_area(frame_layout, viewport_area) {
         if is_screen_point_inside(statusline_rect, screen_point) {
+            let is_on_button = find_keybinding_hint_popup_button_column(statusline_rect)
+                .is_some_and(|button_column| screen_point.column >= button_column);
+            if is_on_button {
+                return HitRegion::KeybindingHintPopupButton;
+            }
             return HitRegion::Statusline;
         }
     }
@@ -893,6 +903,14 @@ fn compute_statusline_area(
             height: 1,
         }),
     }
+}
+
+/// The statusline row of `frame_layout` over its viewport, as
+/// [`resolve_hit_region`] places it. `None` while the frame draws no
+/// statusline: a viewport shorter than two rows, or a region solve with no
+/// statusline region.
+pub(crate) fn find_statusline_area(frame_layout: FrameLayout<'_>) -> Option<RatatuiRect> {
+    compute_statusline_area(frame_layout, compute_viewport_area(frame_layout))
 }
 
 /// Whether `screen_point` is inside the half-open ratatui rectangle `screen_rect`.

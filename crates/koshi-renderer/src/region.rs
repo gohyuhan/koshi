@@ -28,7 +28,8 @@ pub fn solve_core_regions(viewport_size: Size) -> SolvedRegions {
 }
 
 /// The statusline facts needed to paint it: keybinding hints, the open key
-/// sequence and the count of panes that wait for a person.
+/// sequence, the count of panes that wait for a person and whether the
+/// keybinding hint popup is open.
 ///
 /// This value excludes colors. [`crate::statusline_hints::draw_statusline`]
 /// takes the theme as its own argument.
@@ -43,6 +44,9 @@ pub(crate) struct StatuslineInputs<'a> {
     /// How many panes of the session wait for a person, the panes of its
     /// floating panes included.
     pub(crate) waiting_pane_count: usize,
+    /// Whether the viewer's keybinding hint popup is open: the button `[?]`
+    /// then draws in reverse video.
+    pub(crate) is_keybinding_hint_popup_open: bool,
 }
 
 /// The tabline facts needed to solve its geometry and paint it.

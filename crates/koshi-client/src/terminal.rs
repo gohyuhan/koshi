@@ -54,9 +54,9 @@ use koshi_renderer::snapshot::{
 use koshi_renderer::theme::Theme;
 use koshi_renderer::{
     build_frame_geometry_with_client_chip_groups, build_image_cell_snapshot, build_image_paints,
-    get_cursor_position, get_cursor_style, list_changed_screen_rows, render_frame,
-    ClientChipTooltip, DrawnRows, FrameGeometry, FramePaneChipGroups, FramePeerCursorMarkers,
-    ImagePlacementKey, ImageRenderMode, PaintedClientChipGroups,
+    get_cursor_position, get_cursor_style, list_changed_screen_rows, render_frame, DrawnRows,
+    FrameGeometry, FramePaneChipGroups, FramePeerCursorMarkers, ImagePlacementKey, ImageRenderMode,
+    PaintedClientChipGroups, Tooltip,
 };
 use koshi_runtime::runtime::event::RuntimeEvent;
 use koshi_sixel::{PRIMARY_DEVICE_ATTRIBUTES_QUERY, SIXEL_GEOMETRY_QUERY, SIXEL_PALETTE_QUERY};
@@ -123,8 +123,6 @@ pub(crate) struct SnapshotWidget<'a> {
     /// chrome it is painted with, placed over the area this widget renders
     /// into.
     pub(crate) frame_geometry: &'a FrameGeometry<'a>,
-    /// The hint-bar data for the mode this viewer is in.
-    pub(crate) keymap_hints: &'a KeymapHints,
     /// The multi-chord sequence this viewer has open.
     pub(crate) pending_key_sequence: Option<&'a KeySequence>,
     /// The image mode selected for this outer terminal.
@@ -153,7 +151,6 @@ impl Widget for SnapshotWidget<'_> {
     fn render(self, render_area: Rect, render_buffer: &mut Buffer) {
         render_frame(
             self.frame_geometry,
-            self.keymap_hints,
             self.pending_key_sequence,
             self.image_mode,
             self.unavailable_image_placement_keys,
@@ -1902,9 +1899,9 @@ pub(crate) struct FrameInputs {
     /// The pane chip groups of the frame drawn from these inputs
     /// ([`FrameGeometry::get_pane_chip_groups`]).
     pane_chip_groups: FramePaneChipGroups,
-    /// The client chip tooltip of the frame drawn from these inputs
-    /// ([`FrameGeometry::get_client_chip_tooltip`]).
-    client_chip_tooltip: Option<ClientChipTooltip>,
+    /// The tooltip of the frame drawn from these inputs
+    /// ([`FrameGeometry::get_tooltip`]).
+    tooltip: Option<Tooltip>,
 }
 
 impl FrameInputs {
@@ -1937,12 +1934,12 @@ impl FrameInputs {
             keybinding_hint_popup_content,
             peer_cursor_markers: _,
             pane_chip_groups: _,
-            client_chip_tooltip: _,
+            tooltip: _,
         } = next_frame_inputs;
         let mut previous_viewer_chrome = self.viewer_chrome;
         let mut next_viewer_chrome = *viewer_chrome;
-        previous_viewer_chrome.client_chip_hover = None;
-        next_viewer_chrome.client_chip_hover = None;
+        previous_viewer_chrome.tooltip_hover = None;
+        next_viewer_chrome.tooltip_hover = None;
         if self.has_placement_state
             || *has_placement_state
             || self.committed_regions != *committed_regions
@@ -1962,7 +1959,7 @@ impl FrameInputs {
             &self.render_snapshot,
             &self.peer_cursor_markers,
             &self.pane_chip_groups,
-            self.client_chip_tooltip.as_ref(),
+            self.tooltip.as_ref(),
             next_frame_geometry,
         )
     }
@@ -2063,6 +2060,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
         frame_paint.chrome,
         render_area,
         client.get_theme(),
+        &keymap_hints,
         client_chip_groups.clone(),
     );
     let is_focused_pane_softened = displayed_snapshot
@@ -2124,7 +2122,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
         render_snapshot: displayed_snapshot.clone(),
         committed_regions: committed_regions.clone(),
         theme: *client.get_theme(),
-        keymap_hints,
+        keymap_hints: keymap_hints.clone(),
         pending_key_sequence: frame_paint.pending_key_sequence.clone(),
         viewer_chrome: frame_paint.chrome,
         image_mode,
@@ -2140,7 +2138,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
         keybinding_hint_popup_content: frame_paint.keybinding_hint_popup_content.clone(),
         peer_cursor_markers: frame_geometry.get_peer_cursor_markers().clone(),
         pane_chip_groups: frame_geometry.get_pane_chip_groups().clone(),
-        client_chip_tooltip: frame_geometry.get_client_chip_tooltip().cloned(),
+        tooltip: frame_geometry.get_tooltip().cloned(),
     };
     let changed_rows = shown_frame_inputs.take().and_then(|last_frame_inputs| {
         last_frame_inputs.list_changed_screen_rows(&frame_inputs, &frame_geometry)
@@ -2163,7 +2161,6 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
                 |frame_buffer, drawn_rows| {
                     SnapshotWidget {
                         frame_geometry: &frame_geometry,
-                        keymap_hints: &frame_inputs.keymap_hints,
                         pending_key_sequence: frame_inputs.pending_key_sequence.as_ref(),
                         image_mode,
                         unavailable_image_placement_keys: &frame_inputs

@@ -63,7 +63,7 @@ use koshi_terminal::state::{CursorShape, ImagePlacement, ImagePlacementId};
 use crate::hit_test::{compute_frame_pane_area, compute_viewport_area};
 use crate::notification::NotificationCardRow;
 use crate::region::{solve_core_regions, TablineInputs};
-use crate::render::ClientChipHover;
+use crate::render::TooltipHover;
 
 /// The statusline data the renderer draws, re-exported from the keymap crate
 /// that produces it: `koshi_config::hints`.
@@ -453,9 +453,10 @@ pub struct ViewerChrome {
     /// The renderer draws an unfocused pane under the pointer in the hover color
     /// outside pane placement mode; the focused pane keeps its focus color.
     pub hovered_pane_id: Option<PaneId>,
-    /// The client chip or `+N` mark the viewer's pointer is over, or `None`
-    /// over no chip. The renderer opens the client chip tooltip at it.
-    pub client_chip_hover: Option<ClientChipHover>,
+    /// The client chip, `+N` mark or chrome button the viewer's pointer is
+    /// over, or `None` over none of them. The renderer opens the tooltip at
+    /// it.
+    pub tooltip_hover: Option<TooltipHover>,
     /// The placement handle hover this frame shows, as
     /// [`find_shown_placement_handle_hover`] gives it, or `None`. Hit-testing
     /// and painting read it as it is.

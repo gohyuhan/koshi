@@ -59,8 +59,8 @@ fn render_tray_frame_rows(
             viewer_chrome,
             build_viewport_area(render_snapshot),
             &Theme::default(),
+            &KeymapHints::default(),
         ),
-        &KeymapHints::default(),
         None,
         ImageRenderMode::Placeholder,
         &[],
@@ -417,7 +417,8 @@ fn the_cursor_under_the_open_tray_is_hidden_and_shows_once_the_tray_closes() {
             &committed_regions,
             build_open_tray_viewer_chrome(0),
             viewport_area,
-            &Theme::default()
+            &Theme::default(),
+            &KeymapHints::default()
         )),
         None
     );
@@ -427,7 +428,8 @@ fn the_cursor_under_the_open_tray_is_hidden_and_shows_once_the_tray_closes() {
             &committed_regions,
             ViewerChrome::default(),
             viewport_area,
-            &Theme::default()
+            &Theme::default(),
+            &KeymapHints::default()
         )),
         Some(Position::new(21, 2))
     );

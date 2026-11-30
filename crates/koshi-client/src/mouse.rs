@@ -70,8 +70,8 @@ use koshi_renderer::snapshot::{
 };
 use koshi_renderer::{
     compute_clamped_pane_cell, compute_content_rect, compute_pane_area,
-    compute_tiled_pane_top_border, find_client_chip_hover, find_first_visible_tab_index,
-    find_pane_content_rect, resolve_hit_region, HitRegion, PaintedClientChipGroups,
+    compute_tiled_pane_top_border, find_first_visible_tab_index, find_pane_content_rect,
+    find_tooltip_hover, resolve_hit_region, HitRegion, PaintedClientChipGroups, TooltipHover,
 };
 
 use crate::input::is_same_tab_placement_noop;
@@ -368,10 +368,10 @@ impl Client {
             } else {
                 self.pointer_hover.hovered_pane_id
             },
-            client_chip_hover: if is_pane_placement_visible {
+            tooltip_hover: if is_pane_placement_visible {
                 None
             } else {
-                self.pointer_hover.client_chip_hover
+                self.pointer_hover.tooltip_hover
             },
             placement_handle_hover: find_shown_placement_handle_hover(
                 self.pointer_hover.placement_handle_hover,
@@ -555,6 +555,7 @@ impl Client {
                 | HitRegion::NotificationToastFocusPane
                 | HitRegion::KeybindingHintPopupClose
                 | HitRegion::KeybindingHintPopup
+                | HitRegion::KeybindingHintPopupButton
                 | HitRegion::Statusline
                 | HitRegion::None => PlacementInputAction::Consumed,
             },
@@ -1416,6 +1417,7 @@ impl Client {
             | HitRegion::NotificationToastFocusPane
             | HitRegion::KeybindingHintPopupClose
             | HitRegion::KeybindingHintPopup
+            | HitRegion::KeybindingHintPopupButton
             | HitRegion::Statusline
             | HitRegion::None => Vec::new(),
         }
@@ -1991,14 +1993,19 @@ impl Client {
     /// `TiledTopBorder { pane_id: pane-1 }`.
     pub fn update_pointer_hover(&mut self, mouse_input: MouseInput, mouse_frame: &MouseFrame) {
         self.pointer_position = Some(mouse_input.position);
-        self.is_client_chip_hover_suppressed = false;
         let pointer_hover = find_pointer_hover(
             self.build_frame_layout_with_current_chrome(mouse_frame),
             &mouse_frame.client_chip_groups,
             mouse_input.position,
         );
+        self.is_tooltip_closed_until_mouse_event = false;
+        self.update_pressed_chrome_button(
+            pointer_hover.tooltip_hover,
+            matches!(mouse_input.mouse_kind, MouseKind::Press(_)),
+        );
         let is_pointer_motion = mouse_input.mouse_kind == MouseKind::Motion;
         self.pointer_hover = PointerHover {
+            tooltip_hover: self.find_shown_tooltip_hover(pointer_hover.tooltip_hover),
             placement_handle_hover: pointer_hover.placement_handle_hover.filter(
                 |placement_handle_hover| match placement_handle_hover {
                     PlacementHandleHover::TiledTopBorder { .. }
@@ -2028,9 +2035,8 @@ impl Client {
         };
         let mut pointer_hover =
             find_pointer_hover(frame_layout, client_chip_groups, pointer_position);
-        if self.is_client_chip_hover_suppressed {
-            pointer_hover.client_chip_hover = None;
-        }
+        self.update_pressed_chrome_button(pointer_hover.tooltip_hover, false);
+        pointer_hover.tooltip_hover = self.find_shown_tooltip_hover(pointer_hover.tooltip_hover);
         let shown_tiled_handle_pane_id = match self.pointer_hover.placement_handle_hover {
             Some(
                 PlacementHandleHover::TiledTopBorder { pane_id }
@@ -2052,11 +2058,48 @@ impl Client {
         };
     }
 
-    /// Close the client chip tooltip and keep it closed until the next mouse
-    /// event. A key press and focus loss call it.
-    pub(crate) fn close_client_chip_tooltip(&mut self) {
-        self.pointer_hover.client_chip_hover = None;
-        self.is_client_chip_hover_suppressed = true;
+    /// Close the tooltip and keep it closed until the next mouse event. A key
+    /// press and focus loss call it.
+    pub(crate) fn close_tooltip(&mut self) {
+        self.pointer_hover.tooltip_hover = None;
+        self.is_tooltip_closed_until_mouse_event = true;
+    }
+
+    /// Set `pressed_chrome_button` to the chrome button `tooltip_hover` is
+    /// on when `is_press` holds or when it is the button already pressed, and
+    /// to `None` otherwise.
+    fn update_pressed_chrome_button(
+        &mut self,
+        tooltip_hover: Option<TooltipHover>,
+        is_press: bool,
+    ) {
+        self.pressed_chrome_button = match tooltip_hover {
+            Some(TooltipHover::ChromeButton(chrome_button_hover))
+                if is_press
+                    || self.pressed_chrome_button == Some(chrome_button_hover.chrome_button) =>
+            {
+                Some(chrome_button_hover.chrome_button)
+            }
+            _ => None,
+        };
+    }
+
+    /// `tooltip_hover`, or `None` while `is_tooltip_closed_until_mouse_event`
+    /// holds or while `tooltip_hover` is on the button
+    /// `pressed_chrome_button` names.
+    fn find_shown_tooltip_hover(
+        &self,
+        tooltip_hover: Option<TooltipHover>,
+    ) -> Option<TooltipHover> {
+        if self.is_tooltip_closed_until_mouse_event {
+            return None;
+        }
+        tooltip_hover.filter(|tooltip_hover| match tooltip_hover {
+            TooltipHover::ChromeButton(chrome_button_hover) => {
+                self.pressed_chrome_button != Some(chrome_button_hover.chrome_button)
+            }
+            TooltipHover::ClientChip(_) => true,
+        })
     }
 
     /// Start a grab-handle drag of floating pane `floating_pane_id`, drawn with
@@ -2513,7 +2556,7 @@ fn find_pointer_hover(
     pointer_position: Point,
 ) -> PointerHover {
     let hit_region = resolve_hit_region(frame_layout, pointer_position);
-    let client_chip_hover = find_client_chip_hover(
+    let tooltip_hover = find_tooltip_hover(
         frame_layout,
         client_chip_groups,
         hit_region,
@@ -2545,7 +2588,7 @@ fn find_pointer_hover(
     };
     PointerHover {
         hovered_pane_id,
-        client_chip_hover,
+        tooltip_hover,
         placement_handle_hover,
     }
 }

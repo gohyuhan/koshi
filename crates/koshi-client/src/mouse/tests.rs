@@ -6349,23 +6349,175 @@ fn losing_the_outer_terminals_focus_closes_the_chip_tooltip_until_the_next_mouse
     let pane_id = PaneId::new();
     let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
     let mut client = build_test_client();
-    client.pointer_hover.client_chip_hover = Some(ClientChipHover::TabStrip {
-        target: ClientChipHoverTarget::ViewerClient,
-        row_index: 0,
-        start_column: 54,
-    });
+    client.pointer_hover.tooltip_hover = Some(koshi_renderer::TooltipHover::ClientChip(
+        ClientChipHover::TabStrip {
+            target: ClientChipHoverTarget::ViewerClient,
+            row_index: 0,
+            start_column: 54,
+        },
+    ));
 
     client.handle_outer_terminal_focus_change(false);
 
-    assert_eq!(client.pointer_hover.client_chip_hover, None);
-    assert!(client.is_client_chip_hover_suppressed);
+    assert_eq!(client.pointer_hover.tooltip_hover, None);
+    assert!(client.is_tooltip_closed_until_mouse_event);
     handle_mouse_and_update_pointer_hover(
         &mut client,
         build_mouse_motion(Point { column: 0, row: 0 }),
         &mouse_frame,
         Instant::now(),
     );
-    assert!(!client.is_client_chip_hover_suppressed);
+    assert!(!client.is_tooltip_closed_until_mouse_event);
+}
+
+#[test]
+fn a_press_on_a_button_closes_its_tooltip_until_the_pointer_leaves_the_button() {
+    let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(PaneId::new()));
+    let popup_button_hover = koshi_renderer::ChromeButtonHover {
+        chrome_button: koshi_renderer::ChromeButton::KeybindingHintPopup,
+        row_index: 23,
+        start_column: 77,
+    };
+    let mut client = build_test_client();
+    handle_mouse_and_update_pointer_hover(
+        &mut client,
+        build_mouse_motion(Point {
+            column: 78,
+            row: 23,
+        }),
+        &mouse_frame,
+        Instant::now(),
+    );
+    assert_eq!(
+        client.pointer_hover.tooltip_hover,
+        Some(koshi_renderer::TooltipHover::ChromeButton(
+            popup_button_hover
+        ))
+    );
+
+    handle_mouse_and_update_pointer_hover(
+        &mut client,
+        build_left_mouse_press(Point {
+            column: 78,
+            row: 23,
+        }),
+        &mouse_frame,
+        Instant::now(),
+    );
+    assert_eq!(client.pointer_hover.tooltip_hover, None);
+    assert_eq!(
+        client.pressed_chrome_button,
+        Some(koshi_renderer::ChromeButton::KeybindingHintPopup)
+    );
+
+    handle_mouse_and_update_pointer_hover(
+        &mut client,
+        build_mouse_motion(Point {
+            column: 79,
+            row: 23,
+        }),
+        &mouse_frame,
+        Instant::now(),
+    );
+    assert_eq!(client.pointer_hover.tooltip_hover, None);
+    assert_eq!(
+        client.pressed_chrome_button,
+        Some(koshi_renderer::ChromeButton::KeybindingHintPopup)
+    );
+
+    handle_mouse_and_update_pointer_hover(
+        &mut client,
+        build_mouse_motion(Point {
+            column: 76,
+            row: 23,
+        }),
+        &mouse_frame,
+        Instant::now(),
+    );
+    assert_eq!(client.pointer_hover.tooltip_hover, None);
+    assert_eq!(client.pressed_chrome_button, None);
+
+    handle_mouse_and_update_pointer_hover(
+        &mut client,
+        build_mouse_motion(Point {
+            column: 77,
+            row: 23,
+        }),
+        &mouse_frame,
+        Instant::now(),
+    );
+    assert_eq!(
+        client.pointer_hover.tooltip_hover,
+        Some(koshi_renderer::TooltipHover::ChromeButton(
+            popup_button_hover
+        ))
+    );
+}
+
+#[test]
+fn a_key_press_after_a_press_on_a_button_keeps_its_tooltip_closed_while_the_pointer_stays_on_it() {
+    let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(PaneId::new()));
+    let mut client = build_test_client();
+    handle_mouse_and_update_pointer_hover(
+        &mut client,
+        build_left_mouse_press(Point {
+            column: 78,
+            row: 23,
+        }),
+        &mouse_frame,
+        Instant::now(),
+    );
+
+    client.close_tooltip();
+    handle_mouse_and_update_pointer_hover(
+        &mut client,
+        build_mouse_motion(Point {
+            column: 79,
+            row: 23,
+        }),
+        &mouse_frame,
+        Instant::now(),
+    );
+
+    assert_eq!(client.pointer_hover.tooltip_hover, None);
+    assert!(!client.is_tooltip_closed_until_mouse_event);
+    assert_eq!(
+        client.pressed_chrome_button,
+        Some(koshi_renderer::ChromeButton::KeybindingHintPopup)
+    );
+}
+
+#[test]
+fn a_resize_that_moves_a_pressed_button_under_the_pointer_keeps_its_tooltip_closed() {
+    let pane_id = PaneId::new();
+    let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
+    let mut client = build_test_client();
+    handle_mouse_and_update_pointer_hover(
+        &mut client,
+        build_left_mouse_press(Point {
+            column: 78,
+            row: 23,
+        }),
+        &mouse_frame,
+        Instant::now(),
+    );
+    // At 81 columns the button `[?]` takes columns 78 to 80, still under the
+    // pointer at column 78.
+    let wider_mouse_frame = build_one_pane_mouse_frame_with_viewport_size(
+        pane_id,
+        Size {
+            column_count: 81,
+            row_count: 24,
+        },
+    );
+
+    update_pointer_hover_for_mouse_frame(&mut client, &wider_mouse_frame);
+
+    assert_eq!(client.pointer_hover.tooltip_hover, None);
+    assert_eq!(
+        client.pressed_chrome_button,
+        Some(koshi_renderer::ChromeButton::KeybindingHintPopup)
+    );
 }
 
 #[test]
@@ -6380,11 +6532,13 @@ fn showing_a_pane_placement_closes_the_chip_tooltip() {
         Some(pane_id),
         vec![active_tab_id],
     );
-    client.pointer_hover.client_chip_hover = Some(ClientChipHover::TabStrip {
-        target: ClientChipHoverTarget::ViewerClient,
-        row_index: 0,
-        start_column: 54,
-    });
+    client.pointer_hover.tooltip_hover = Some(koshi_renderer::TooltipHover::ClientChip(
+        ClientChipHover::TabStrip {
+            target: ClientChipHoverTarget::ViewerClient,
+            row_index: 0,
+            start_column: 54,
+        },
+    ));
 
     assert!(client.begin_placement_mode());
 
@@ -6392,7 +6546,7 @@ fn showing_a_pane_placement_closes_the_chip_tooltip() {
         active_tab_id,
         &CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0),
     );
-    assert_eq!(viewer_chrome.client_chip_hover, None);
+    assert_eq!(viewer_chrome.tooltip_hover, None);
 }
 
 fn solve_mouse_frame_client_chip_groups(
@@ -6443,12 +6597,14 @@ fn a_chip_that_leaves_under_the_pointer_closes_the_tooltip() {
         Instant::now(),
     );
     assert_eq!(
-        client.pointer_hover.client_chip_hover,
-        Some(ClientChipHover::TabStrip {
-            target: ClientChipHoverTarget::ViewerClient,
-            row_index: 0,
-            start_column: 53,
-        })
+        client.pointer_hover.tooltip_hover,
+        Some(koshi_renderer::TooltipHover::ClientChip(
+            ClientChipHover::TabStrip {
+                target: ClientChipHoverTarget::ViewerClient,
+                row_index: 0,
+                start_column: 53,
+            }
+        ))
     );
     let mut removed_mouse_frame = mouse_frame.clone();
     removed_mouse_frame.session_snapshot.peers.clear();
@@ -6458,7 +6614,7 @@ fn a_chip_that_leaves_under_the_pointer_closes_the_tooltip() {
     update_pointer_hover_for_mouse_frame(&mut client, &removed_mouse_frame);
 
     assert_eq!(client.pointer_position, Some(chip_pointer_position));
-    assert_eq!(client.pointer_hover.client_chip_hover, None);
+    assert_eq!(client.pointer_hover.tooltip_hover, None);
 }
 
 #[test]

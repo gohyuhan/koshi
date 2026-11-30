@@ -26,6 +26,7 @@ fn build_client_chip_groups(
         viewer_chrome,
         ratatui::layout::Rect::new(0, 0, viewport_size.column_count, viewport_size.row_count),
         &crate::theme::Theme::default(),
+        &KeymapHints::default(),
     )
     .client_chip_groups
     .clone()
@@ -649,7 +650,7 @@ fn viewer_chrome_defaults_to_no_pointer_no_tab_offset_and_no_reconnect() {
         ViewerChrome::default(),
         ViewerChrome {
             hovered_pane_id: None,
-            client_chip_hover: None,
+            tooltip_hover: None,
             placement_handle_hover: None,
             active_input_mode: None,
             tabline_offset: None,

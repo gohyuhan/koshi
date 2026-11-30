@@ -6,9 +6,11 @@
 //! whole-item truncation, the shipped rows of every mode and of the `<C-p>`
 //! continuations at 40, 80 and 120 columns, the blanked row for a mode with
 //! nothing to hint, the cells outside the given area that the bar leaves
-//! untouched, the count of waiting panes at the right end of the row, a
-//! binding kept off the hint bar that draws nothing and counts in no `+N`,
-//! and the pieces a folded ribbon's key text wraps after.
+//! untouched, the button `[?]` in the row's last three cells and its reverse
+//! video while the keybinding hint popup is open, the count of waiting panes
+//! right before the button, a binding kept off the hint bar that draws
+//! nothing and counts in no `+N`, and the pieces a folded ribbon's key text
+//! wraps after.
 
 use super::*;
 
@@ -42,8 +44,8 @@ fn build_key_sequence(key_chords: &[KeyChord]) -> KeySequence {
     KeySequence::from_first_and_rest(key_chords[0], key_chords[1..].to_vec())
 }
 
-/// Create a hint binding with the given flags, in the [`HintTier::Other`]
-/// hint tier.
+/// Create a hint binding that fires `core:new-pane` with the given flags, in
+/// the [`HintTier::Other`] hint tier.
 fn build_hint_binding(
     key_sequence: KeySequence,
     action_label: &str,
@@ -52,6 +54,8 @@ fn build_hint_binding(
 ) -> HintBinding {
     HintBinding {
         key_sequence,
+        action_reference: ActionReference::from_core_action_name("new-pane")
+            .expect("valid core action name"),
         action_label: action_label.to_string(),
         hint_tier: HintTier::Other,
         is_user_authored,
@@ -78,10 +82,10 @@ fn build_keymap_hints(
     }
 }
 
-/// Draw the bar into a fresh one-row buffer of `column_count` cells, with no
-/// open sequence.
-fn render_statusline(keymap_hints: &KeymapHints, column_count: u16) -> Buffer {
-    render_statusline_row(keymap_hints, &Theme::default(), None, column_count)
+/// Draw the bar into a fresh one-row buffer of `hint_column_count` cells for
+/// the hints and the three cells of the button `[?]`, with no open sequence.
+fn render_statusline(keymap_hints: &KeymapHints, hint_column_count: u16) -> Buffer {
+    render_statusline_row(keymap_hints, &Theme::default(), None, hint_column_count)
 }
 
 /// Paint `keymap_hints` into `render_buffer` over `render_area`, in `theme`'s colors.
@@ -99,6 +103,7 @@ fn paint_statusline(
             keymap_hints,
             pending_key_sequence,
             waiting_pane_count: 0,
+            is_keybinding_hint_popup_open: false,
         },
         theme,
         render_area,
@@ -106,18 +111,19 @@ fn paint_statusline(
     );
 }
 
-/// Draw the bar into a fresh one-row buffer of `column_count` cells, in
-/// `theme`'s colors. `pending_key_sequence` is `None` when no sequence is open.
+/// Draw the bar into a fresh one-row buffer of `hint_column_count` cells for
+/// the hints and the three cells of the button `[?]`, in `theme`'s colors.
+/// `pending_key_sequence` is `None` when no sequence is open.
 fn render_statusline_row(
     keymap_hints: &KeymapHints,
     theme: &Theme,
     pending_key_sequence: Option<&KeySequence>,
-    column_count: u16,
+    hint_column_count: u16,
 ) -> Buffer {
     let render_area = RatatuiRect {
         x: 0,
         y: 0,
-        width: column_count,
+        width: hint_column_count + KEYBINDING_HINT_POPUP_BUTTON_COLUMN_COUNT,
         height: 1,
     };
     let mut render_buffer = Buffer::empty(render_area);
@@ -131,28 +137,47 @@ fn render_statusline_row(
     render_buffer
 }
 
-/// Draw the bar into a fresh one-row buffer of `column_count` cells, with
+/// Draw the bar into a fresh one-row buffer of `hint_column_count` cells for
+/// the hints and the three cells of the button `[?]`, with
 /// `pending_key_sequence` open.
 fn render_pending_statusline(
     keymap_hints: &KeymapHints,
     pending_key_sequence: &KeySequence,
-    column_count: u16,
+    hint_column_count: u16,
 ) -> Buffer {
     render_statusline_row(
         keymap_hints,
         &Theme::default(),
         Some(pending_key_sequence),
-        column_count,
+        hint_column_count,
     )
 }
 
 /// The buffer's single row as a string, trailing spaces trimmed.
-fn format_rendered_row(render_buffer: &Buffer) -> String {
-    let rendered_row_text: String = (0..render_buffer.area.width)
+fn format_whole_row(render_buffer: &Buffer) -> String {
+    (0..render_buffer.area.width)
         .map(|column_index| render_buffer[(column_index, 0)].symbol().to_string())
-        .collect::<Vec<_>>()
-        .join("");
-    rendered_row_text.trim_end().to_string()
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// The cells of the buffer's single row before the button `[?]` as a string,
+/// trailing spaces trimmed. Panics unless the row's last three cells read
+/// `[?]`.
+fn format_rendered_row(render_buffer: &Buffer) -> String {
+    let button_column = render_buffer.area.width - KEYBINDING_HINT_POPUP_BUTTON_COLUMN_COUNT;
+    let read_row_text = |columns: std::ops::Range<u16>| {
+        columns
+            .map(|column_index| render_buffer[(column_index, 0)].symbol().to_string())
+            .collect::<String>()
+    };
+    assert_eq!(
+        read_row_text(button_column..render_buffer.area.width),
+        KEYBINDING_HINT_POPUP_BUTTON_TEXT,
+        "the row ends in the button"
+    );
+    read_row_text(0..button_column).trim_end().to_string()
 }
 
 /// One cell per `char` of `text`, each carrying that char and `style`.
@@ -1056,7 +1081,7 @@ fn the_bar_paints_only_the_cells_of_the_area_it_is_given() {
             .collect()
     };
     assert_eq!(format_row_text(0), "X".repeat(20));
-    assert_eq!(format_row_text(1), "XXX q  Go      XXXXX");
+    assert_eq!(format_row_text(1), "XXX q  Go   [?]XXXXX");
     assert_eq!(format_row_text(2), "X".repeat(20));
 }
 
@@ -1277,7 +1302,7 @@ fn a_zero_height_area_leaves_the_row_untouched() {
         render_area,
         &mut render_buffer,
     );
-    assert_eq!(format_rendered_row(&render_buffer), "XXXXXXXXXX");
+    assert_eq!(format_whole_row(&render_buffer), "XXXXXXXXXX");
 }
 
 #[test]
@@ -1332,7 +1357,7 @@ fn zero_size_area_draws_nothing() {
         render_area,
         &mut render_buffer,
     );
-    assert_eq!(format_rendered_row(&render_buffer), "");
+    assert_eq!(format_whole_row(&render_buffer), "");
 }
 
 /// A non-default palette recolors the bar: the open-sequence breadcrumb takes
@@ -1709,6 +1734,7 @@ fn render_statusline_with_waiting_count(
             keymap_hints,
             pending_key_sequence: None,
             waiting_pane_count,
+            is_keybinding_hint_popup_open: false,
         },
         &Theme::default(),
         render_area,
@@ -1742,35 +1768,36 @@ fn waiting_panes_draw_their_count_at_the_right_end_and_the_hints_end_before_it()
     let render_buffer = render_statusline_with_waiting_count(&keymap_hints, 3, 80);
 
     assert_eq!(
-        list_row_cells(&render_buffer, 69, 80),
+        list_row_cells(&render_buffer, 66, 77),
         build_three_waiting_cells()
     );
     assert_eq!(
-        list_row_cells(&render_buffer, 0, 69),
-        list_row_cells(&render_statusline(&keymap_hints, 69), 0, 69)
+        list_row_cells(&render_buffer, 0, 66),
+        list_row_cells(&render_statusline(&keymap_hints, 66), 0, 66)
     );
 }
 
 #[test]
-fn a_row_too_narrow_for_the_waiting_count_draws_the_hints_alone() {
+fn a_row_too_narrow_for_the_waiting_count_and_the_button_draws_the_hints_and_the_button() {
     let keymap_hints = build_pane_keymap_hints(false);
 
     assert_eq!(
-        render_statusline_with_waiting_count(&keymap_hints, 3, 10),
+        render_statusline_with_waiting_count(&keymap_hints, 3, 13),
         render_statusline(&keymap_hints, 10)
     );
 }
 
 #[test]
-fn a_row_exactly_as_wide_as_the_waiting_count_draws_the_count_alone() {
+fn a_row_as_wide_as_the_waiting_count_and_the_button_draws_them_alone() {
     let keymap_hints = build_pane_keymap_hints(false);
 
-    let render_buffer = render_statusline_with_waiting_count(&keymap_hints, 3, 11);
+    let render_buffer = render_statusline_with_waiting_count(&keymap_hints, 3, 14);
 
     assert_eq!(
         list_row_cells(&render_buffer, 0, 11),
         build_three_waiting_cells()
     );
+    assert_eq!(format_rendered_row(&render_buffer), " 3 waiting");
 }
 
 #[test]
@@ -1859,5 +1886,105 @@ fn ribbon_key_text_pieces_end_each_longer_name_but_the_last_in_a_bar() {
     assert_eq!(
         list_ribbon_key_text_pieces(&[Key::Named(NamedKey::Left), Key::Char('h')]),
         vec!["←", "h"]
+    );
+}
+
+#[test]
+fn the_button_sits_in_the_last_three_cells_in_the_mode_tag_style() {
+    let theme = Theme::default();
+
+    let render_buffer = render_statusline(&build_pane_keymap_hints(false), 30);
+
+    assert_eq!(
+        list_row_cells(&render_buffer, 30, 33),
+        build_painted_cells(
+            "[?]",
+            compute_bar_style(&theme).patch(compute_mode_style(&theme))
+        )
+    );
+}
+
+#[test]
+fn an_open_keybinding_hint_popup_draws_the_button_in_reverse_video() {
+    let theme = Theme::default();
+    let render_area = RatatuiRect {
+        x: 0,
+        y: 0,
+        width: 20,
+        height: 1,
+    };
+    let mut render_buffer = Buffer::empty(render_area);
+
+    draw_statusline(
+        StatuslineInputs {
+            keymap_hints: &KeymapHints::default(),
+            pending_key_sequence: None,
+            waiting_pane_count: 0,
+            is_keybinding_hint_popup_open: true,
+        },
+        &theme,
+        render_area,
+        &mut render_buffer,
+    );
+
+    assert_eq!(
+        list_row_cells(&render_buffer, 17, 20),
+        build_painted_cells(
+            "[?]",
+            compute_bar_style(&theme)
+                .patch(compute_mode_style(&theme).add_modifier(Modifier::REVERSED))
+        )
+    );
+}
+
+#[test]
+fn a_row_narrower_than_the_button_draws_only_the_bar_background() {
+    let theme = Theme::default();
+    let render_area = RatatuiRect {
+        x: 0,
+        y: 0,
+        width: 2,
+        height: 1,
+    };
+    let mut render_buffer = Buffer::empty(render_area);
+
+    paint_statusline(
+        &KeymapHints::default(),
+        &theme,
+        None,
+        render_area,
+        &mut render_buffer,
+    );
+
+    assert_eq!(
+        list_row_cells(&render_buffer, 0, 2),
+        build_painted_cells("  ", compute_bar_style(&theme))
+    );
+}
+
+#[test]
+fn the_button_column_is_the_rows_third_cell_from_its_end() {
+    let build_row_area = |x: u16, width: u16| RatatuiRect {
+        x,
+        y: 5,
+        width,
+        height: 1,
+    };
+
+    assert_eq!(
+        find_keybinding_hint_popup_button_column(build_row_area(0, 80)),
+        Some(77)
+    );
+    assert_eq!(
+        find_keybinding_hint_popup_button_column(build_row_area(3, 12)),
+        Some(12)
+    );
+    assert_eq!(
+        find_keybinding_hint_popup_button_column(build_row_area(4, 3)),
+        Some(4)
+    );
+    assert_eq!(
+        find_keybinding_hint_popup_button_column(build_row_area(4, 2)),
+        None
     );
 }

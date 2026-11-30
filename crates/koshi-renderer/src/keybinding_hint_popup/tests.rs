@@ -1,17 +1,18 @@
 //! Tests for the keybinding hint popup's layout and rows: the 80% by 90%
 //! centered box and its parts, the smallest box drawn and the boxes too small
-//! for it, the sections of the current mode first, the prefix sections in row
-//! order, the nested prefix section, the folded ribbon, the modifier group
-//! order, the skipped mode with no binding, the binding kept off the hint bar
-//! that the popup still lists, the key column, the rows wrapped to a narrow
-//! text width, and the mode title.
+//! for it, the sections of the current mode first, the prefix sections in
+//! binding order, the nested prefix section, the folded ribbon, the modifier
+//! group order, the prefix keys, the skipped mode with no binding, the binding
+//! kept off the hint bar that the popup still lists, the columns filled top to
+//! bottom, the one-column section wrapped to a narrow text width, and the mode
+//! title.
 
 use super::*;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use koshi_core::action::HintTier;
+use koshi_core::action::{ActionReference, HintTier};
 use koshi_core::geometry::Point;
 use koshi_core::key::{BindingModifierFlags, Key, KeySequence, NamedKey};
 
@@ -20,11 +21,14 @@ use crate::snapshot::HintBinding;
 /// A text width that fits every row of these tests on one row.
 const WIDE_TEXT_COLUMN_COUNT: u16 = 76;
 
-/// A default binding of `key_chords` in press order, labeled `action_label`,
-/// in the [`HintTier::Other`] hint tier.
+/// A default binding of `key_chords` in press order that fires
+/// `core:new-pane`, labeled `action_label`, in the [`HintTier::Other`] hint
+/// tier.
 fn build_hint_binding(key_chords: &[KeyChord], action_label: &str) -> HintBinding {
     HintBinding {
         key_sequence: KeySequence::from_first_and_rest(key_chords[0], key_chords[1..].to_vec()),
+        action_reference: ActionReference::from_core_action_name("new-pane")
+            .expect("valid core action name"),
         action_label: action_label.to_owned(),
         hint_tier: HintTier::Other,
         is_user_authored: false,
@@ -60,18 +64,54 @@ fn build_named_chord(modifier_flags: BindingModifierFlags, named_key: NamedKey) 
     KeyChord::from_parts(modifier_flags, Key::Named(named_key))
 }
 
-/// A section title row of `title_text`.
-fn build_section_title_row(title_text: &str) -> KeybindingHintPopupRow {
-    KeybindingHintPopupRow::SectionTitle {
-        title_text: title_text.to_owned(),
+/// A mode heading row of `heading_text`, of the current mode when
+/// `is_current_mode`.
+fn build_mode_heading_row(heading_text: &str, is_current_mode: bool) -> KeybindingHintPopupRow {
+    KeybindingHintPopupRow::ModeHeading {
+        heading_text: heading_text.to_owned(),
+        is_current_mode,
     }
 }
 
-/// A binding row of `key_text` and `action_label`.
-fn build_binding_row(key_text: &str, action_label: &str) -> KeybindingHintPopupRow {
-    KeybindingHintPopupRow::Binding {
+/// A prefix heading row of `heading_text`.
+fn build_prefix_heading_row(heading_text: &str) -> KeybindingHintPopupRow {
+    KeybindingHintPopupRow::PrefixHeading {
+        heading_text: heading_text.to_owned(),
+    }
+}
+
+/// A binding of `key_text` and `action_label` whose keys open no longer
+/// binding.
+fn build_binding_cell(key_text: &str, action_label: &str) -> BindingCell {
+    BindingCell {
         key_text: key_text.to_owned(),
         action_label: action_label.to_owned(),
+        is_prefix_key: false,
+    }
+}
+
+/// A binding of `key_text` and `action_label` whose key opens longer
+/// bindings.
+fn build_prefix_binding_cell(key_text: &str, action_label: &str) -> BindingCell {
+    BindingCell {
+        is_prefix_key: true,
+        ..build_binding_cell(key_text, action_label)
+    }
+}
+
+/// A binding row of `binding_cells` with a `key_column_count`-cell key column
+/// in bindings `binding_column_count` cells wide.
+fn build_bindings_row(
+    key_column_count: u16,
+    binding_column_count: u16,
+    binding_cells: Vec<BindingCell>,
+) -> KeybindingHintPopupRow {
+    KeybindingHintPopupRow::Bindings {
+        binding_columns: BindingColumns {
+            key_column_count,
+            binding_column_count,
+        },
+        binding_cells,
     }
 }
 
@@ -251,23 +291,34 @@ fn content_lists_the_current_mode_first_then_its_prefix_sections_then_every_othe
         popup_content,
         KeybindingHintPopupContent {
             rows: vec![
-                build_section_title_row("Normal (current)"),
-                build_binding_row("Ctrl+p", "PANE"),
-                build_binding_row("Ctrl+q", "Quit"),
-                build_binding_row("Alt+/", "Toggle"),
+                build_mode_heading_row("Normal (current)", true),
+                build_bindings_row(
+                    6,
+                    14,
+                    vec![
+                        build_prefix_binding_cell("Ctrl+p", "PANE"),
+                        build_binding_cell("Ctrl+q", "Quit"),
+                        build_binding_cell("Alt+/", "Toggle"),
+                    ],
+                ),
                 KeybindingHintPopupRow::Blank,
-                build_section_title_row("Normal · Ctrl+p PANE"),
-                build_binding_row("←→", "Focus Pane"),
-                build_binding_row("n", "New Pane"),
-                build_binding_row("s", "+1"),
+                build_prefix_heading_row("Normal › Ctrl+p PANE"),
+                build_bindings_row(
+                    2,
+                    14,
+                    vec![
+                        build_binding_cell("←→", "Focus Pane"),
+                        build_binding_cell("n", "New Pane"),
+                        build_prefix_binding_cell("s", "+1"),
+                    ],
+                ),
                 KeybindingHintPopupRow::Blank,
-                build_section_title_row("Normal · Ctrl+p s +1"),
-                build_binding_row("h", "Split Left"),
+                build_prefix_heading_row("Normal › Ctrl+p s +1"),
+                build_bindings_row(1, 13, vec![build_binding_cell("h", "Split Left")]),
                 KeybindingHintPopupRow::Blank,
-                build_section_title_row("Locked"),
-                build_binding_row("Ctrl+g", "Unlock"),
+                build_mode_heading_row("Locked", false),
+                build_bindings_row(6, 14, vec![build_binding_cell("Ctrl+g", "Unlock")]),
             ],
-            key_column_count: 6,
         }
     );
 }
@@ -292,17 +343,21 @@ fn a_key_that_fires_an_action_and_opens_longer_bindings_gets_its_own_section() {
     assert_eq!(
         popup_content.rows,
         vec![
-            build_section_title_row("Normal (current)"),
-            build_binding_row("Ctrl+t", "New Tab +1"),
+            build_mode_heading_row("Normal (current)", true),
+            build_bindings_row(
+                6,
+                18,
+                vec![build_prefix_binding_cell("Ctrl+t", "New Tab +1")],
+            ),
             KeybindingHintPopupRow::Blank,
-            build_section_title_row("Normal · Ctrl+t New Tab +1"),
-            build_binding_row("x", "Close Tab"),
+            build_prefix_heading_row("Normal › Ctrl+t New Tab +1"),
+            build_bindings_row(1, 12, vec![build_binding_cell("x", "Close Tab")]),
         ]
     );
 }
 
 #[test]
-fn no_mode_with_a_binding_gives_no_row_and_a_zero_key_column() {
+fn no_mode_with_a_binding_gives_no_row() {
     let popup_content = build_keybinding_hint_popup_content(
         &[
             ("normal", &KeymapHints::default()),
@@ -315,7 +370,7 @@ fn no_mode_with_a_binding_gives_no_row_and_a_zero_key_column() {
 }
 
 #[test]
-fn a_current_mode_with_no_binding_leaves_the_current_title_unshown() {
+fn a_current_mode_with_no_binding_leaves_the_current_heading_unshown() {
     let locked_keymap_hints = build_keymap_hints(
         vec![build_hint_binding(
             &[build_chord(BindingModifierFlags::CTRL, 'g')],
@@ -335,8 +390,8 @@ fn a_current_mode_with_no_binding_leaves_the_current_title_unshown() {
     assert_eq!(
         popup_content.rows,
         vec![
-            build_section_title_row("Locked"),
-            build_binding_row("Ctrl+g", "Unlock"),
+            build_mode_heading_row("Locked", false),
+            build_bindings_row(6, 14, vec![build_binding_cell("Ctrl+g", "Unlock")]),
         ]
     );
 }
@@ -356,14 +411,59 @@ fn a_binding_kept_off_the_hint_bar_is_listed() {
     assert_eq!(
         popup_content.rows,
         vec![
-            build_section_title_row("Locked (current)"),
-            build_binding_row("Alt+/", "Toggle Keybinding Hint Popup"),
+            build_mode_heading_row("Locked (current)", true),
+            build_bindings_row(
+                5,
+                35,
+                vec![build_binding_cell("Alt+/", "Toggle Keybinding Hint Popup")],
+            ),
         ]
     );
 }
 
 #[test]
-fn a_narrow_text_width_wraps_keys_after_a_key_name_and_titles_and_labels_at_spaces() {
+fn bindings_fill_every_column_that_fits_top_to_bottom_then_left_to_right() {
+    let keymap_hints = build_keymap_hints(
+        ['a', 'b', 'c', 'd', 'e']
+            .into_iter()
+            .map(|key_character| {
+                build_hint_binding(
+                    &[build_chord(BindingModifierFlags::NONE, key_character)],
+                    &key_character.to_uppercase().to_string(),
+                )
+            })
+            .collect(),
+        &[],
+    );
+
+    // One binding takes 4 cells: 18 cells fit 3 of them with 3 cells between
+    // two, and 5 bindings in 3 columns take 2 rows.
+    let popup_content = build_keybinding_hint_popup_content(&[("normal", &keymap_hints)], 18);
+
+    assert_eq!(
+        popup_content.rows,
+        vec![
+            build_mode_heading_row("Normal (current)", true),
+            build_bindings_row(
+                1,
+                4,
+                vec![
+                    build_binding_cell("a", "A"),
+                    build_binding_cell("c", "C"),
+                    build_binding_cell("e", "E"),
+                ],
+            ),
+            build_bindings_row(
+                1,
+                4,
+                vec![build_binding_cell("b", "B"), build_binding_cell("d", "D")],
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_binding_wider_than_the_text_width_puts_its_section_in_one_wrapped_column() {
     let keymap_hints = build_keymap_hints(
         vec![
             build_hint_binding(
@@ -382,19 +482,43 @@ fn a_narrow_text_width_wraps_keys_after_a_key_name_and_titles_and_labels_at_spac
     let popup_content = build_keybinding_hint_popup_content(&[("normal", &keymap_hints)], 12);
 
     assert_eq!(
-        popup_content,
-        KeybindingHintPopupContent {
-            rows: vec![
-                build_section_title_row("Normal"),
-                build_section_title_row("(current)"),
-                build_binding_row("Ctrl+", "Delet"),
-                build_binding_row("BACKS", "e"),
-                build_binding_row("PACE", "Word"),
-                build_binding_row("Alt+h", "Focus"),
-                build_binding_row("l", ""),
-            ],
-            key_column_count: 5,
-        }
+        popup_content.rows,
+        vec![
+            build_mode_heading_row("Normal", true),
+            build_mode_heading_row("(current)", true),
+            build_bindings_row(5, 12, vec![build_binding_cell("Ctrl+", "Delet")]),
+            build_bindings_row(5, 12, vec![build_binding_cell("BACKS", "e")]),
+            build_bindings_row(5, 12, vec![build_binding_cell("PACE", "Word")]),
+            build_bindings_row(5, 12, vec![build_binding_cell("Alt+h", "Focus")]),
+            build_bindings_row(5, 12, vec![build_binding_cell("l", "")]),
+        ]
+    );
+}
+
+#[test]
+fn a_prefix_heading_wraps_at_its_spaces_in_the_whole_text_width() {
+    let ctrl_p = build_chord(BindingModifierFlags::CTRL, 'p');
+    let keymap_hints = build_keymap_hints(
+        vec![build_hint_binding(
+            &[ctrl_p, build_chord(BindingModifierFlags::NONE, 'n')],
+            "New",
+        )],
+        &[(ctrl_p, "PANE")],
+    );
+
+    let popup_content = build_keybinding_hint_popup_content(&[("locked", &keymap_hints)], 15);
+
+    assert_eq!(
+        popup_content.rows,
+        vec![
+            build_mode_heading_row("Locked", true),
+            build_mode_heading_row("(current)", true),
+            build_bindings_row(6, 12, vec![build_prefix_binding_cell("Ctrl+p", "PANE")]),
+            KeybindingHintPopupRow::Blank,
+            build_prefix_heading_row("Locked › Ctrl+p"),
+            build_prefix_heading_row("PANE"),
+            build_bindings_row(1, 6, vec![build_binding_cell("n", "New")]),
+        ]
     );
 }
 

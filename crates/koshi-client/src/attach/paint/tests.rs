@@ -2076,12 +2076,14 @@ fn a_typed_character_lists_only_its_row_after_the_painted_updates_travel() {
     let viewport_area =
         ratatui::layout::Rect::new(0, 0, viewport_size.column_count, viewport_size.row_count);
     let frame_theme = koshi_renderer::theme::Theme::default();
+    let default_keymap_hints = koshi_renderer::snapshot::KeymapHints::default();
     let first_frame_geometry = koshi_renderer::build_frame_geometry(
         &first_received_render_snapshot,
         &committed_regions,
         koshi_renderer::snapshot::ViewerChrome::default(),
         viewport_area,
         &frame_theme,
+        &default_keymap_hints,
     );
 
     // The `12x4` tab centers in the `20x4` pane area at `(4, 1)`, so grid row
@@ -2091,13 +2093,14 @@ fn a_typed_character_lists_only_its_row_after_the_painted_updates_travel() {
             &first_received_render_snapshot,
             first_frame_geometry.get_peer_cursor_markers(),
             first_frame_geometry.get_pane_chip_groups(),
-            first_frame_geometry.get_client_chip_tooltip(),
+            first_frame_geometry.get_tooltip(),
             &koshi_renderer::build_frame_geometry(
                 &second_received_render_snapshot,
                 &committed_regions,
                 koshi_renderer::snapshot::ViewerChrome::default(),
                 viewport_area,
                 &koshi_renderer::theme::Theme::default(),
+                &koshi_renderer::snapshot::KeymapHints::default(),
             )
         ),
         Some(vec![3])

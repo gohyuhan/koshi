@@ -36,7 +36,8 @@ use koshi_layout::regions::SolvedRegions;
 use koshi_layout::solver::{solve_layout_with_sizing, PaneSizing, StackHeader};
 use koshi_layout::tree::LayoutNode;
 use koshi_renderer::keybinding_hint_popup::{
-    find_keybinding_hint_popup_layout, KeybindingHintPopupContent, KeybindingHintPopupRow,
+    find_keybinding_hint_popup_layout, BindingCell, BindingColumns, KeybindingHintPopupContent,
+    KeybindingHintPopupRow,
 };
 use koshi_renderer::notification::{
     NotificationCenterEntries, NotificationCenterEntry, NotificationToastContent,
@@ -309,8 +310,8 @@ fn paint_render_snapshot_with_notifications(
             viewer_chrome,
             viewport_area,
             &Theme::default(),
+            &KeymapHints::default(),
         ),
-        &KeymapHints::default(),
         None,
         ImageRenderMode::Placeholder,
         &[],
@@ -363,6 +364,7 @@ fn every_cell_classifies_as_what_was_painted() {
     let mut letterbox_cell_count = 0_u32;
     let mut floating_pane_tray_button_cell_count = 0_u32;
     let mut notification_button_cell_count = 0_u32;
+    let mut keybinding_hint_popup_button_cell_count = 0_u32;
 
     for row_index in 0..TEST_VIEWPORT_SIZE.row_count {
         for column_index in 0..TEST_VIEWPORT_SIZE.column_count {
@@ -457,6 +459,17 @@ fn every_cell_classifies_as_what_was_painted() {
                     );
                     notification_button_cell_count += 1;
                 }
+                HitRegion::KeybindingHintPopupButton => {
+                    assert_eq!(row_index, statusline_row_index);
+                    let button_text_index =
+                        usize::from(column_index - (TEST_VIEWPORT_SIZE.column_count - 3));
+                    assert_eq!(
+                        painted_cell.symbol(),
+                        &"[?]"[button_text_index..=button_text_index],
+                        "keybinding hint popup button cell ({column_index}, {row_index}) was not painted"
+                    );
+                    keybinding_hint_popup_button_cell_count += 1;
+                }
                 HitRegion::PaneTitlebar { .. }
                 | HitRegion::PanePinToggle { .. }
                 | HitRegion::PaneMinimizeButton { .. }
@@ -510,6 +523,7 @@ fn every_cell_classifies_as_what_was_painted() {
     // ` ⧉ ` and ` ● ` show with no floating pane and no notification.
     assert_eq!(floating_pane_tray_button_cell_count, 3);
     assert_eq!(notification_button_cell_count, 3);
+    assert_eq!(keybinding_hint_popup_button_cell_count, 3);
     // The 60x14 viewport less the two chrome rows and the centered 50x10 layout.
     assert_eq!(
         letterbox_cell_count,
@@ -531,11 +545,17 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
         ..ViewerChrome::default()
     };
     let popup_content = KeybindingHintPopupContent {
-        rows: vec![KeybindingHintPopupRow::Binding {
-            key_text: "Alt+/".to_owned(),
-            action_label: "Toggle Keybinding Hint Popup".to_owned(),
+        rows: vec![KeybindingHintPopupRow::Bindings {
+            binding_columns: BindingColumns {
+                key_column_count: 5,
+                binding_column_count: 35,
+            },
+            binding_cells: vec![BindingCell {
+                key_text: "Alt+/".to_owned(),
+                action_label: "Toggle Keybinding Hint Popup".to_owned(),
+                is_prefix_key: false,
+            }],
         }],
-        key_column_count: 5,
     };
     let viewport_area = build_viewport_area(TEST_VIEWPORT_SIZE);
     let mut screen_buffer = Buffer::empty(viewport_area);
@@ -546,8 +566,8 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
             viewer_chrome,
             viewport_area,
             &Theme::default(),
+            &KeymapHints::default(),
         ),
-        &KeymapHints::default(),
         None,
         ImageRenderMode::Placeholder,
         &[],
@@ -1331,6 +1351,7 @@ fn the_cursor_lands_in_the_focused_pane_content() {
         ViewerChrome::default(),
         build_viewport_area(TEST_VIEWPORT_SIZE),
         &Theme::default(),
+        &KeymapHints::default(),
     ))
     .expect("the focused pane has a cursor");
     let mouse_frame = MouseFrame::from_snapshot(

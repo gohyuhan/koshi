@@ -42,8 +42,10 @@ leading `#` is optional).
 
 ## `colors`
 
-The tab and key-hint bars fade from `ramp-start` to `ramp-end`. `bar-bg` fills
-both rows. `on-ramp` and `on-accent` color text drawn over filled blocks.
+The tab and key-hint bars fade from `ramp-start` to `ramp-end`. `bar-bg`
+fills both rows. The keybinding hint popup draws its key caps on `ramp-start`
+and the headings of the modes not under it on `ramp-end`. `on-ramp` and
+`on-accent` color text drawn over filled blocks.
 
 | Key | Value / type | Default | Since |
 |---|---|---|---|
@@ -51,7 +53,7 @@ both rows. `on-ramp` and `on-accent` color text drawn over filled blocks.
 | `ramp-end` | `#RRGGBB` — second end of the gradient | `#7dbcff` | ≥ 0.1.0 |
 | `on-ramp` | `#RRGGBB` — text over a ramp-colored block | `#12091f` | ≥ 0.1.0 |
 | `on-ramp-dim` | `#RRGGBB` — text over a dimmed ramp block | `#f0ecfa` | ≥ 0.1.0 |
-| `accent` | `#RRGGBB` — marks the chords already pressed in a pending shortcut | `#f5c2ff` | ≥ 0.1.0 |
+| `accent` | `#RRGGBB` — marks the chords already pressed in a pending shortcut; in the keybinding hint popup, the current mode's heading block, the prefix headings and the labels of keys that start longer keys | `#f5c2ff` | ≥ 0.1.0 |
 | `on-accent` | `#RRGGBB` — text over an accent block | `#1e1033` | ≥ 0.1.0 |
 | `bar-bg` | `#RRGGBB` — background of the tab bar and the key-hint bar | `#000000` | ≥ 0.1.0 |
 | `border-focused` | `#RRGGBB` — border of the focused pane | `#00afd7` | ≥ 0.1.0 |

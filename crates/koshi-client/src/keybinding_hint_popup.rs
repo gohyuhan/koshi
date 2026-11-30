@@ -320,17 +320,23 @@ impl Client {
     }
 
     /// Answer `mouse_input` against `mouse_frame`, the frame this viewer last
-    /// painted, while the popup is open. Returns the actions to send, always
-    /// none, or `None` when the event takes the normal mouse path. Every event
-    /// takes the normal mouse path while the popup is closed.
+    /// painted. Returns the actions to send, always none, or `None` when the
+    /// event takes the normal mouse path.
     ///
-    /// The event is placed against the popup as this viewer holds it:
+    /// While the popup is closed, a left press on the statusline's button `[?]`
+    /// opens the popup, in every mode: pane placement and floating pane move
+    /// mode included. Every other event takes the normal mouse path.
+    ///
+    /// While the popup is open, the event is placed against the popup as this
+    /// viewer holds it:
     ///
     /// - A wheel step up or down anywhere moves the popup's first shown row by
     ///   `mouse.scroll_line_count` rows. A sideways wheel step does nothing.
     /// - A left press on the close button `✕` closes the popup.
-    /// - A press outside the popup closes it and returns `None`: the press
-    ///   then acts as it does with no popup.
+    /// - A press on the statusline's button `[?]` closes the popup and
+    ///   returns no action.
+    /// - A press elsewhere outside the popup closes it and returns `None`:
+    ///   the press then acts as it does with no popup.
     /// - Every other event over the popup is consumed. Off the popup it
     ///   returns `None`.
     pub(crate) fn handle_keybinding_hint_popup_mouse(
@@ -338,7 +344,20 @@ impl Client {
         mouse_input: MouseInput,
         mouse_frame: &MouseFrame,
     ) -> Option<Vec<MouseAction>> {
-        let shown_keybinding_hint_popup = self.find_shown_keybinding_hint_popup()?;
+        let Some(shown_keybinding_hint_popup) = self.find_shown_keybinding_hint_popup() else {
+            let is_left_press_on_button = mouse_input.mouse_kind
+                == MouseKind::Press(MouseButton::Left)
+                && resolve_hit_region(mouse_frame.build_frame_layout(), mouse_input.position)
+                    == HitRegion::KeybindingHintPopupButton;
+            if !is_left_press_on_button {
+                return None;
+            }
+            self.open_keybinding_hint_popup(is_focused_pane_floating(
+                &mouse_frame.session_snapshot,
+                &mouse_frame.client_snapshot,
+            ));
+            return Some(Vec::new());
+        };
         let mut frame_layout = mouse_frame.build_frame_layout();
         frame_layout.viewer_chrome.keybinding_hint_popup = Some(shown_keybinding_hint_popup);
         let hit_region = resolve_hit_region(frame_layout, mouse_input.position);
@@ -365,7 +384,7 @@ impl Client {
             }
             MouseKind::Press(_) if !is_on_popup => {
                 self.close_keybinding_hint_popup();
-                None
+                (hit_region == HitRegion::KeybindingHintPopupButton).then(Vec::new)
             }
             MouseKind::Press(_)
             | MouseKind::Release(_)

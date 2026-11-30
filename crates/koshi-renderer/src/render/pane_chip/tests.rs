@@ -31,6 +31,7 @@ use crate::images::ImageRenderMode;
 use crate::notification::tests::build_test_notification_view;
 use crate::notification::NotificationCenterEntries;
 use crate::render::client_chip::{ClientChipGroup, ClientChipSpan, HiddenClientMark};
+use crate::render::client_chip_tooltip::find_client_chip_hover;
 use crate::render::tests::{
     build_floating_pane_slot, build_one_pane_floating_pane_slot, build_peer_snapshot,
     build_render_snapshot, format_rendered_cells, get_pane_snapshot_mut, render_frame_to_buffer,
@@ -38,7 +39,7 @@ use crate::render::tests::{
 use crate::render::{
     build_frame_geometry, list_changed_screen_rows, render_frame, DrawnRows, PeerCursorMarker,
 };
-use crate::render::{find_client_chip_hover, ClientChipHover, ClientChipHoverTarget};
+use crate::render::{ClientChipHover, ClientChipHoverTarget};
 use crate::snapshot::{
     CommittedRegions, FloatingPane, GridView, KeymapHints, PanePlacementMessage,
     PanePlacementPresentation, PlacementHandleHover, ViewerChrome,
@@ -136,6 +137,7 @@ fn list_core_pane_chip_groups(
         viewer_chrome,
         build_viewport_area(),
         &frame_theme,
+        &KeymapHints::default(),
     )
     .pane_chip_groups
     .pane_chip_groups
@@ -153,6 +155,7 @@ fn list_core_active_tab_markers(render_snapshot: &RenderSnapshot) -> Vec<PeerCur
         ViewerChrome::default(),
         build_viewport_area(),
         &frame_theme,
+        &KeymapHints::default(),
     )
     .get_peer_cursor_markers()
     .list_layer_markers(FrameLayer::ActiveTab)
@@ -168,24 +171,27 @@ fn list_core_changed_screen_rows(
 ) -> Option<Vec<u16>> {
     let committed_regions = build_core_regions();
     let frame_theme = Theme::default();
+    let default_keymap_hints = KeymapHints::default();
     let previous_frame_geometry = build_frame_geometry(
         previous_render_snapshot,
         &committed_regions,
         ViewerChrome::default(),
         build_viewport_area(),
         &frame_theme,
+        &default_keymap_hints,
     );
     list_changed_screen_rows(
         previous_render_snapshot,
         previous_frame_geometry.get_peer_cursor_markers(),
         previous_frame_geometry.get_pane_chip_groups(),
-        previous_frame_geometry.get_client_chip_tooltip(),
+        previous_frame_geometry.get_tooltip(),
         &build_frame_geometry(
             next_render_snapshot,
             &committed_regions,
             ViewerChrome::default(),
             build_viewport_area(),
             &frame_theme,
+            &KeymapHints::default(),
         ),
     )
 }
@@ -1215,8 +1221,8 @@ fn a_placement_preview_keeps_the_number_of_the_moving_panes_chip_in_its_outline_
             ViewerChrome::default(),
             build_viewport_area(),
             &frame_theme,
+            &KeymapHints::default(),
         ),
-        &KeymapHints::default(),
         None,
         ImageRenderMode::Placeholder,
         &[],
@@ -1306,12 +1312,14 @@ fn a_frame_lists_the_groups_of_each_layer_apart() {
     ];
     let committed_regions = build_core_regions();
     let frame_theme = Theme::default();
+    let default_keymap_hints = KeymapHints::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
         ViewerChrome::default(),
         build_viewport_area(),
         &frame_theme,
+        &default_keymap_hints,
     );
     let pane_chip_groups = frame_geometry.get_pane_chip_groups();
 
@@ -1456,12 +1464,14 @@ fn a_stack_header_chip_is_hoverable_and_names_its_peer() {
     let frame_layout =
         render_snapshot.build_painted_frame_layout(viewer_chrome, &committed_regions);
     let frame_theme = Theme::default();
+    let default_keymap_hints = KeymapHints::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
         viewer_chrome,
         build_viewport_area(),
         &frame_theme,
+        &default_keymap_hints,
     );
     let pane_chip_group = frame_geometry
         .pane_chip_groups
@@ -1520,12 +1530,14 @@ fn a_recent_input_chip_that_expires_under_the_pointer_opens_no_tooltip() {
     let frame_layout =
         render_snapshot.build_painted_frame_layout(ViewerChrome::default(), &committed_regions);
     let hit_region = resolve_hit_region(frame_layout, pointer_position);
+    let default_keymap_hints = KeymapHints::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
         ViewerChrome::default(),
         build_viewport_area(),
         &frame_theme,
+        &default_keymap_hints,
     );
     assert!(find_client_chip_hover(
         frame_layout,
@@ -1541,12 +1553,14 @@ fn a_recent_input_chip_that_expires_under_the_pointer_opens_no_tooltip() {
     let expired_frame_layout = expired_render_snapshot
         .build_painted_frame_layout(ViewerChrome::default(), &committed_regions);
     let expired_hit_region = resolve_hit_region(expired_frame_layout, pointer_position);
+    let default_keymap_hints = KeymapHints::default();
     let expired_frame_geometry = build_frame_geometry(
         &expired_render_snapshot,
         &committed_regions,
         ViewerChrome::default(),
         build_viewport_area(),
         &frame_theme,
+        &default_keymap_hints,
     );
 
     assert_eq!(
@@ -1587,12 +1601,14 @@ fn a_floating_pane_over_a_chip_makes_that_chip_not_hoverable() {
         .build_painted_frame_layout(ViewerChrome::default(), &committed_regions);
     let hit_region = resolve_hit_region(frame_layout, pointer_position);
     let theme = Theme::default();
+    let default_keymap_hints = KeymapHints::default();
     let frame_geometry = build_frame_geometry(
         &covered_render_snapshot,
         &committed_regions,
         ViewerChrome::default(),
         build_viewport_area(),
         &theme,
+        &default_keymap_hints,
     );
 
     assert_ne!(

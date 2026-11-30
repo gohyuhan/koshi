@@ -64,10 +64,11 @@ fn normal_mode_joins_defaults_to_hint_labels_and_tiers() {
     assert_eq!(hints.hint_bindings.len(), 34);
 
     let pane_prefix_chord = build_character_chord(BindingModifierFlags::CTRL, 'p');
-    // Each case: the key, then the label and the tier its hint carries.
+    // Each case: the key, then the label and the tier its hint carries, and
+    // the action it fires.
     // `core:new-pane` has no hint label and shows its display name;
     // `core:focus-pane-left` shows its family's hint label.
-    for (key_sequence, action_label, hint_tier) in [
+    for (key_sequence, action_label, hint_tier, action_name) in [
         (
             build_two_chord_sequence(
                 pane_prefix_chord,
@@ -75,6 +76,7 @@ fn normal_mode_joins_defaults_to_hint_labels_and_tiers() {
             ),
             "New Pane",
             HintTier::Essential,
+            "new-pane",
         ),
         (
             build_two_chord_sequence(
@@ -83,11 +85,13 @@ fn normal_mode_joins_defaults_to_hint_labels_and_tiers() {
             ),
             "Focus Pane",
             HintTier::Navigation,
+            "focus-pane-left",
         ),
         (
             build_single_chord_sequence(BindingModifierFlags::CTRL, 'g'),
             MOUSE_SELECT_HINT,
             HintTier::Other,
+            "mouse-select",
         ),
     ] {
         let hint_binding = hints
@@ -99,6 +103,8 @@ fn normal_mode_joins_defaults_to_hint_labels_and_tiers() {
             *hint_binding,
             HintBinding {
                 key_sequence,
+                action_reference: ActionReference::from_core_action_name(action_name)
+                    .expect("valid core action name"),
                 action_label: action_label.to_string(),
                 hint_tier,
                 is_user_authored: false,
@@ -184,81 +190,96 @@ fn pane_placement_mode_hints_expose_every_rebindable_placement_action() {
             build_named_chord(no_modifier_flags, NamedKey::Left),
             "Select Pane Target",
             HintTier::Navigation,
+            "select-pane-target-left",
         ),
         (
             build_named_chord(no_modifier_flags, NamedKey::Down),
             "Select Pane Target",
             HintTier::Navigation,
+            "select-pane-target-down",
         ),
         (
             build_named_chord(no_modifier_flags, NamedKey::Up),
             "Select Pane Target",
             HintTier::Navigation,
+            "select-pane-target-up",
         ),
         (
             build_named_chord(no_modifier_flags, NamedKey::Right),
             "Select Pane Target",
             HintTier::Navigation,
+            "select-pane-target-right",
         ),
         (
             build_named_chord(shift_modifier_flags, NamedKey::Left),
             "Select Pane Insertion",
             HintTier::Navigation,
+            "select-pane-insertion-left",
         ),
         (
             build_named_chord(shift_modifier_flags, NamedKey::Down),
             "Select Pane Insertion",
             HintTier::Navigation,
+            "select-pane-insertion-down",
         ),
         (
             build_named_chord(shift_modifier_flags, NamedKey::Up),
             "Select Pane Insertion",
             HintTier::Navigation,
+            "select-pane-insertion-up",
         ),
         (
             build_named_chord(shift_modifier_flags, NamedKey::Right),
             "Select Pane Insertion",
             HintTier::Navigation,
+            "select-pane-insertion-right",
         ),
         (
             build_named_chord(no_modifier_flags, NamedKey::Space),
             "Cycle Pane Placement Span",
             HintTier::Other,
+            "cycle-pane-placement-span",
         ),
         (
             KeyChord::from_parts(no_modifier_flags, Key::Char('s')),
             "Toggle Pane Placement Stack",
             HintTier::Other,
+            "toggle-pane-placement-stack",
         ),
         (
             build_named_chord(no_modifier_flags, NamedKey::Tab),
             "Select Next Placement Tab",
             HintTier::Navigation,
+            "select-next-placement-tab",
         ),
         (
             build_named_chord(shift_modifier_flags, NamedKey::Tab),
             "Select Previous Placement Tab",
             HintTier::Navigation,
+            "select-previous-placement-tab",
         ),
         (
             build_named_chord(no_modifier_flags, NamedKey::Enter),
             "Confirm Pane Placement",
             HintTier::Essential,
+            "confirm-pane-placement",
         ),
         (
             build_named_chord(no_modifier_flags, NamedKey::Esc),
             "Cancel Pane Placement",
             HintTier::Essential,
+            "cancel-pane-placement",
         ),
         (
             KeyChord::from_parts(BindingModifierFlags::ALT, Key::Char('/')),
             "Toggle Keybinding Hint Popup",
             HintTier::Other,
+            "toggle-keybinding-hint-popup",
         ),
     ];
 
     assert_eq!(hints.hint_bindings.len(), 15);
-    for (key_chord, action_label, hint_tier) in expected_hint_bindings {
+    for (key_chord, action_label, hint_tier, action_name) in expected_hint_bindings {
         let key_sequence = KeySequence::from(key_chord);
         let hint_binding = hints
             .hint_bindings
@@ -269,6 +290,8 @@ fn pane_placement_mode_hints_expose_every_rebindable_placement_action() {
             *hint_binding,
             HintBinding {
                 key_sequence,
+                action_reference: ActionReference::from_core_action_name(action_name)
+                    .expect("valid core action name"),
                 action_label: action_label.to_string(),
                 hint_tier,
                 is_user_authored: false,

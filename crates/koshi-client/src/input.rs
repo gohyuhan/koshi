@@ -515,7 +515,7 @@ impl Client {
         self.cancel_placement_mode();
         self.close_pane_move_mode();
         self.close_floating_pane_tray();
-        self.close_client_chip_tooltip();
+        self.close_tooltip();
     }
 
     /// The keyboard focus the outer terminal last reported: `Some(true)` after
