@@ -704,31 +704,16 @@ impl Connection {
     /// includes a peer process of another user: opening it fails with
     /// `ERROR_ACCESS_DENIED`.
     pub fn is_peer_same_user(&self) -> Result<bool, IpcError> {
-        let credentials = self.socket_stream.peer_creds().map_err(convert_io_error)?;
         #[cfg(unix)]
         {
-            let peer_user_id = credentials.euid().ok_or_else(|| IpcError::Transport {
-                error_detail: "the socket reported no peer user id".to_string(),
-            })?;
+            let peer_user_id = self.read_peer_user_id()?;
             // SAFETY: `geteuid` takes no arguments and always succeeds.
             let effective_user_id = unsafe { libc::geteuid() };
             Ok(peer_user_id == effective_user_id)
         }
         #[cfg(windows)]
         {
-            let process_id = credentials.pid().ok_or_else(|| IpcError::Transport {
-                error_detail: "the pipe reported no peer process id".to_string(),
-            })?;
-            // SAFETY: `OpenProcess` takes its arguments by value and reads no
-            // memory.
-            let peer_process_handle =
-                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
-            if peer_process_handle.is_null() {
-                return Err(convert_io_error(io::Error::last_os_error()));
-            }
-            // SAFETY: `peer_process_handle` is the non-NULL handle that
-            // `OpenProcess` returned, and nothing else owns it.
-            let peer_process_handle = unsafe { OwnedHandle::from_raw_handle(peer_process_handle) };
+            let peer_process_handle = self.open_peer_process()?;
             let peer_token_buffer =
                 read_token_information_buffer(peer_process_handle.as_raw_handle(), TokenUser)?;
             let own_token_buffer =
@@ -744,6 +729,62 @@ impl Connection {
                 )
             } != 0)
         }
+    }
+
+    /// The account of the peer process as text that names it on this machine:
+    /// `uid:<effective user id>` on Unix, such as `uid:1000`, and the user's
+    /// SID on Windows, such as `S-1-5-21-1-2-3-1001`. Two connections of one
+    /// account give the same text.
+    ///
+    /// # Errors
+    /// The failure of learning the peer's identity, as for
+    /// [`is_peer_same_user`](Self::is_peer_same_user).
+    pub fn read_peer_account_id(&self) -> Result<String, IpcError> {
+        #[cfg(unix)]
+        {
+            Ok(format!("uid:{}", self.read_peer_user_id()?))
+        }
+        #[cfg(windows)]
+        {
+            format_process_user_sid(self.open_peer_process()?.as_raw_handle())
+        }
+    }
+
+    /// The effective user id the socket reports for the peer process.
+    ///
+    /// # Errors
+    /// The failure of reading the socket's peer credentials, or credentials
+    /// that hold no user id.
+    #[cfg(unix)]
+    fn read_peer_user_id(&self) -> Result<libc::uid_t, IpcError> {
+        let credentials = self.socket_stream.peer_creds().map_err(convert_io_error)?;
+        credentials.euid().ok_or_else(|| IpcError::Transport {
+            error_detail: "the socket reported no peer user id".to_string(),
+        })
+    }
+
+    /// A handle on the peer process that the pipe reports, open for
+    /// `PROCESS_QUERY_LIMITED_INFORMATION`.
+    ///
+    /// # Errors
+    /// The failure of reading the pipe's peer process id, or of opening that
+    /// process: `ERROR_ACCESS_DENIED` for a process of another user.
+    #[cfg(windows)]
+    fn open_peer_process(&self) -> Result<OwnedHandle, IpcError> {
+        let credentials = self.socket_stream.peer_creds().map_err(convert_io_error)?;
+        let process_id = credentials.pid().ok_or_else(|| IpcError::Transport {
+            error_detail: "the pipe reported no peer process id".to_string(),
+        })?;
+        // SAFETY: `OpenProcess` takes its arguments by value and reads no
+        // memory.
+        let peer_process_handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
+        if peer_process_handle.is_null() {
+            return Err(convert_io_error(io::Error::last_os_error()));
+        }
+        // SAFETY: `peer_process_handle` is the non-NULL handle that
+        // `OpenProcess` returned, and nothing else owns it.
+        Ok(unsafe { OwnedHandle::from_raw_handle(peer_process_handle) })
     }
 
     /// Split the connection into its reading and its writing half; one
@@ -2111,28 +2152,28 @@ unsafe fn get_owner_sid_from_token_buffer(token_buffer: &[u64]) -> PSID {
 /// https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format
 #[cfg(windows)]
 fn build_pipe_access() -> Result<SecurityDescriptor, IpcError> {
-    let own_user_sid = format_own_user_sid()?;
+    // SAFETY: `GetCurrentProcess` takes no arguments and gives a pseudo
+    // handle that needs no closing.
+    let own_user_sid = format_process_user_sid(unsafe { GetCurrentProcess() })?;
     let access_text = U16CString::from_str(format!("O:{own_user_sid}D:(A;;FA;;;{own_user_sid})"))
         .expect("a SID holds no NUL character");
     SecurityDescriptor::deserialize(&access_text).map_err(convert_io_error)
 }
 
-/// This process's user SID as text, such as `S-1-5-21-1-2-3-1001`.
+/// The user SID of the process `process_handle` names, as text, such as
+/// `S-1-5-21-1-2-3-1001`. The handle needs `PROCESS_QUERY_LIMITED_INFORMATION`.
 ///
 /// # Errors
-/// The failure of reading this process's token, or of converting its user SID.
+/// The failure of reading the process's token, or of converting its user SID.
 #[cfg(windows)]
-fn format_own_user_sid() -> Result<String, IpcError> {
-    let own_token_buffer =
-        // SAFETY: `GetCurrentProcess` takes no arguments and gives a pseudo
-        // handle that needs no closing.
-        read_token_information_buffer(unsafe { GetCurrentProcess() }, TokenUser)?;
+fn format_process_user_sid(process_handle: HANDLE) -> Result<String, IpcError> {
+    let process_token_buffer = read_token_information_buffer(process_handle, TokenUser)?;
     let mut sid_text_pointer: *mut u16 = std::ptr::null_mut();
-    // SAFETY: `own_token_buffer` was filled for `TokenUser`, and
+    // SAFETY: `process_token_buffer` was filled for `TokenUser`, and
     // `sid_text_pointer` is a writable pointer.
     let is_converted = unsafe {
         ConvertSidToStringSidW(
-            get_user_sid_from_token_buffer(&own_token_buffer),
+            get_user_sid_from_token_buffer(&process_token_buffer),
             &mut sid_text_pointer,
         )
     };

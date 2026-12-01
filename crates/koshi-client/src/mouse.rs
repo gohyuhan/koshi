@@ -424,6 +424,7 @@ impl Client {
             notification_button: self.build_notification_button(),
             notification_toast: self.build_notification_toast(committed_regions),
             keybinding_hint_popup: self.find_shown_keybinding_hint_popup(),
+            file_upload_card: self.find_shown_file_upload_card(),
         }
     }
 
@@ -553,9 +554,13 @@ impl Client {
                 | HitRegion::NotificationCenter
                 | HitRegion::NotificationToastClose
                 | HitRegion::NotificationToastFocusPane
+                | HitRegion::NotificationToastSaveDownload
+                | HitRegion::NotificationToastDeclineDownload
                 | HitRegion::KeybindingHintPopupClose
                 | HitRegion::KeybindingHintPopup
                 | HitRegion::KeybindingHintPopupButton
+                | HitRegion::FileUploadCardButton { .. }
+                | HitRegion::FileUploadCard
                 | HitRegion::Statusline
                 | HitRegion::None => PlacementInputAction::Consumed,
             },
@@ -1415,9 +1420,13 @@ impl Client {
             | HitRegion::NotificationCenter
             | HitRegion::NotificationToastClose
             | HitRegion::NotificationToastFocusPane
+            | HitRegion::NotificationToastSaveDownload
+            | HitRegion::NotificationToastDeclineDownload
             | HitRegion::KeybindingHintPopupClose
             | HitRegion::KeybindingHintPopup
             | HitRegion::KeybindingHintPopupButton
+            | HitRegion::FileUploadCardButton { .. }
+            | HitRegion::FileUploadCard
             | HitRegion::Statusline
             | HitRegion::None => Vec::new(),
         }
@@ -2424,14 +2433,15 @@ impl Client {
 }
 
 /// `mouse_frame`'s frame layout with the chrome it was painted with, and no
-/// floating pane tray, notification center, toast or keybinding hint popup.
-/// Escape and a left press on a painted tray tile at `(8, 3)` in one read,
+/// floating pane tray, notification center, toast, keybinding hint popup or
+/// file upload card. Escape and a left press on a painted tray tile at `(8, 3)` in one read,
 /// before a paint, place the press on the pane under that cell.
 pub(crate) fn build_frame_layout_without_overlays(mouse_frame: &MouseFrame) -> FrameLayout<'_> {
     let mut frame_layout = build_frame_layout_without_keybinding_hint_popup(mouse_frame);
     frame_layout.viewer_chrome.floating_pane_tray = None;
     frame_layout.viewer_chrome.notification_center = None;
     frame_layout.viewer_chrome.notification_toast = None;
+    frame_layout.viewer_chrome.file_upload_card = None;
     frame_layout
 }
 
@@ -2586,10 +2596,15 @@ fn find_pointer_hover(
         ),
         _ => (None, None),
     };
+    let hovered_file_upload_card_button = match hit_region {
+        HitRegion::FileUploadCardButton { card_button } => Some(card_button),
+        _ => None,
+    };
     PointerHover {
         hovered_pane_id,
         tooltip_hover,
         placement_handle_hover,
+        hovered_file_upload_card_button,
     }
 }
 

@@ -1577,15 +1577,16 @@ fn the_shipped_normal_row_at_80_columns_leads_with_lock_and_the_new_and_close_pr
 }
 
 #[test]
-fn the_shipped_normal_row_at_151_columns_puts_the_bare_tab_ahead_of_shift_tab() {
+fn the_shipped_normal_row_at_178_columns_puts_the_bare_tab_ahead_of_shift_tab() {
     assert_eq!(
         format_rendered_row(&render_statusline(
             &build_shipped_keymap_hints(LockMode::Normal),
-            151
+            178
         )),
         concat!(
             " Ctrl +  l  Lock  p  PANE  t  TAB  s  RESIZE  g  Mouse Select  q  Quit ",
             " Alt +  f  Toggle Pane Fullscreen  n  Toggle Notification Center ",
+            " v  Upload Clipboard Image ",
             " Tab  Next Tab…"
         )
     );
@@ -1598,7 +1599,7 @@ fn the_shipped_locked_row_at_80_columns_leads_with_the_pinned_unlock() {
             &build_shipped_keymap_hints(LockMode::Locked),
             80
         )),
-        " Ctrl +  l  Unlock  g  Mouse Select  q  Quit"
+        " Ctrl +  l  Unlock  g  Mouse Select  q  Quit  Alt +  v  Upload Clipboard Image"
     );
 }
 
@@ -1680,7 +1681,7 @@ fn an_alt_unlock_alternative_keeps_the_pinned_unlock_first_at_40_and_80_columns(
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Alt +  u  Unlock  Ctrl +  g  Mouse Select  q  Quit"
+        " Alt +  u  Unlock  v  Upload Clipboard Image  Ctrl +  g  Mouse Select  q  Quit"
     );
 }
 

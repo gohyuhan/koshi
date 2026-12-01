@@ -249,6 +249,7 @@ fn a_subscriber_awaiting_its_attach_answer_takes_only_the_stream_end() {
         build_test_render_snapshot(),
         build_test_notification_queue(),
         Vec::new(),
+        Vec::new(),
     );
 
     assert_eq!(queued_frame_number, None);
@@ -309,6 +310,7 @@ fn a_released_subscriber_that_missed_a_delivery_takes_a_resync_snapshot_first() 
             render_snapshot.clone(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -324,6 +326,7 @@ fn a_released_subscriber_that_missed_a_delivery_takes_a_resync_snapshot_first() 
             notification_queue: build_test_notification_queue(),
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         })
     );
     assert!(bus.can_take_frame(subscriber_id));
@@ -475,6 +478,7 @@ fn a_resync_onto_a_still_full_queue_fails_and_leaves_the_subscriber_desynced() {
             build_test_render_snapshot(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         None
     );
@@ -510,6 +514,7 @@ fn a_resync_queues_the_snapshot_behind_the_backlog_and_ahead_of_live_events() {
             render_snapshot.clone(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -532,6 +537,7 @@ fn a_resync_queues_the_snapshot_behind_the_backlog_and_ahead_of_live_events() {
                 },
                 held_command_rejections: Vec::new(),
                 dropped_command_rejection_count: 0,
+                download_offers: Vec::new(),
             },
             build_second_test_placement_delivery(tab_id),
         ]
@@ -562,6 +568,7 @@ fn the_dropped_count_holds_the_trigger_plus_every_withheld_event() {
             render_snapshot.clone(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -578,6 +585,7 @@ fn the_dropped_count_holds_the_trigger_plus_every_withheld_event() {
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }]
     );
 }
@@ -752,6 +760,7 @@ fn a_last_frame_that_does_not_fit_a_desynced_queue_is_counted() {
             render_snapshot.clone(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -767,6 +776,7 @@ fn a_last_frame_that_does_not_fit_a_desynced_queue_is_counted() {
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }]
     );
 }
@@ -790,6 +800,7 @@ fn a_desynced_subscriber_whose_receiver_is_gone_is_removed_by_the_resync() {
             build_test_render_snapshot(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         None
     );
@@ -812,6 +823,7 @@ fn a_resync_of_a_live_or_unknown_subscriber_does_nothing() {
             build_test_render_snapshot(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         None
     );
@@ -820,6 +832,7 @@ fn a_resync_of_a_live_or_unknown_subscriber_does_nothing() {
             SubscriberId::new(),
             build_test_render_snapshot(),
             build_test_notification_queue(),
+            Vec::new(),
             Vec::new(),
         ),
         None
@@ -854,6 +867,7 @@ fn a_second_desync_counts_from_one_again() {
             build_test_render_snapshot(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -873,6 +887,7 @@ fn a_second_desync_counts_from_one_again() {
             render_snapshot.clone(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(2)
     );
@@ -889,6 +904,7 @@ fn a_second_desync_counts_from_one_again() {
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }]
     );
 }
@@ -910,6 +926,7 @@ fn a_resync_of_a_just_resynced_subscriber_does_nothing() {
             build_test_render_snapshot(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -920,6 +937,7 @@ fn a_resync_of_a_just_resynced_subscriber_does_nothing() {
             subscriber_id,
             build_test_render_snapshot(),
             build_test_notification_queue(),
+            Vec::new(),
             Vec::new(),
         ),
         None
@@ -964,6 +982,7 @@ fn every_desynced_subscriber_is_listed_in_subscription_order() {
             build_test_render_snapshot(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -999,6 +1018,7 @@ fn a_desynced_subscriber_whose_receiver_is_gone_survives_every_publish() {
             subscriber_id,
             build_test_render_snapshot(),
             build_test_notification_queue(),
+            Vec::new(),
             Vec::new(),
         ),
         None
@@ -1200,6 +1220,7 @@ fn a_resync_snapshot_that_does_not_fit_marks_one_owed_frame_and_the_dropped_even
             build_test_render_snapshot(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         None
     );
@@ -1359,6 +1380,7 @@ fn a_mouse_answer_that_does_not_fit_desyncs_the_subscriber_and_a_resync_follows(
             render_snapshot.clone(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -1376,6 +1398,7 @@ fn a_mouse_answer_that_does_not_fit_desyncs_the_subscriber_and_a_resync_follows(
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }]
     );
     assert_eq!(
@@ -1386,6 +1409,7 @@ fn a_mouse_answer_that_does_not_fit_desyncs_the_subscriber_and_a_resync_follows(
             held_panes: Vec::new(),
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         })
     );
     assert_eq!(bus.list_desynced_subscriber_ids(), Vec::new());
@@ -1731,6 +1755,7 @@ fn waiting_host_writes_outlast_a_resync_that_fills_the_last_free_slot() {
             render_snapshot.clone(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -1749,6 +1774,7 @@ fn waiting_host_writes_outlast_a_resync_that_fills_the_last_free_slot() {
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         })
     );
     assert_eq!(
@@ -1947,6 +1973,7 @@ fn a_rejection_that_finds_the_queue_full_is_held_and_the_resync_carries_it() {
             render_snapshot.clone(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -1960,6 +1987,7 @@ fn a_rejection_that_finds_the_queue_full_is_held_and_the_resync_carries_it() {
         },
         held_command_rejections: vec![build_held_resize_rejection("resize-pane-left", 1)],
         dropped_command_rejection_count: 0,
+        download_offers: Vec::new(),
     };
     assert_eq!(
         subscriber_receiver.try_iter().collect::<Vec<_>>(),
@@ -1973,6 +2001,7 @@ fn a_rejection_that_finds_the_queue_full_is_held_and_the_resync_carries_it() {
             held_panes: Vec::new(),
             held_command_rejections: vec![build_held_resize_rejection("resize-pane-left", 1)],
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         })
     );
     assert_eq!(bus.list_desynced_subscriber_ids(), Vec::new());
@@ -2002,6 +2031,7 @@ fn a_desynced_subscriber_merges_equal_rejections_in_a_row_and_misses_none_of_the
             render_snapshot.clone(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -2021,6 +2051,7 @@ fn a_desynced_subscriber_merges_equal_rejections_in_a_row_and_misses_none_of_the
                 build_held_resize_rejection("resize-pane-left", 1),
             ],
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }]
     );
 }
@@ -2052,6 +2083,7 @@ fn a_desynced_subscriber_holding_the_most_runs_drops_the_oldest_for_a_new_one() 
             subscriber_id,
             build_test_render_snapshot(),
             build_test_notification_queue(),
+            Vec::new(),
             Vec::new(),
         ),
         Some(1)
@@ -2120,6 +2152,7 @@ fn a_resync_that_finds_the_queue_full_keeps_the_held_rejections_for_the_next_res
             build_test_render_snapshot(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         None
     );
@@ -2134,6 +2167,7 @@ fn a_resync_that_finds_the_queue_full_keeps_the_held_rejections_for_the_next_res
             subscriber_id,
             render_snapshot.clone(),
             build_test_notification_queue(),
+            Vec::new(),
             Vec::new(),
         ),
         Some(1)
@@ -2151,6 +2185,7 @@ fn a_resync_that_finds_the_queue_full_keeps_the_held_rejections_for_the_next_res
             },
             held_command_rejections: vec![build_held_resize_rejection("resize-pane-left", 2)],
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }]
     );
 }
@@ -2330,6 +2365,7 @@ fn a_resync_writes_the_held_panes_it_carries() {
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }),
         Some(SessionEvent::Resync {
             dropped_event_count: 1,
@@ -2337,6 +2373,7 @@ fn a_resync_writes_the_held_panes_it_carries() {
             held_panes,
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         })
     );
 }
@@ -2502,6 +2539,7 @@ fn an_event_with_no_wire_form_reaches_no_subscriber_and_adds_to_no_missed_count(
             render_snapshot.clone(),
             build_test_notification_queue(),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -2517,6 +2555,7 @@ fn an_event_with_no_wire_form_reaches_no_subscriber_and_adds_to_no_missed_count(
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }]
     );
 }
@@ -2542,6 +2581,7 @@ fn a_snapshot_converts_to_a_resync_carrying_the_dropped_count() {
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }),
         Some(SessionEvent::Resync {
             dropped_event_count: 4,
@@ -2549,6 +2589,7 @@ fn a_snapshot_converts_to_a_resync_carrying_the_dropped_count() {
             held_panes: Vec::new(),
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         })
     );
 }

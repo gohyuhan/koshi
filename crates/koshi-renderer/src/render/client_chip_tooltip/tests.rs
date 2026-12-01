@@ -502,7 +502,7 @@ fn a_pane_chip_under_a_toast_opens_no_tooltip() {
     }
     let viewer_chrome = ViewerChrome {
         notification_toast: Some(NotificationToast {
-            has_focus_pane_control: false,
+            toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 3,
             hidden_per_mille: 0,
@@ -674,7 +674,15 @@ fn a_floating_handle_over_a_chip_mark_opens_no_tooltip() {
 fn a_remote_peer_names_its_remote_origin() {
     let (mut render_snapshot, _, _) =
         build_tooltip_frame(1, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
-    set_peer(&mut render_snapshot, 0, "bob", ClientOrigin::Remote, None);
+    set_peer(
+        &mut render_snapshot,
+        0,
+        "bob",
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        None,
+    );
     let hover = build_tab_strip_hover(&render_snapshot, 1);
 
     let tooltip = solve_tab_strip_tooltip(&render_snapshot, hover);
@@ -743,7 +751,15 @@ fn the_viewers_own_chip_names_you_with_one_text_row() {
 fn the_hidden_list_names_each_hidden_client_in_the_groups_order() {
     let (mut render_snapshot, _, _) =
         build_tooltip_frame(4, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
-    set_peer(&mut render_snapshot, 0, "bob", ClientOrigin::Remote, None);
+    set_peer(
+        &mut render_snapshot,
+        0,
+        "bob",
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        None,
+    );
     set_peer(
         &mut render_snapshot,
         1,
@@ -760,7 +776,15 @@ fn the_hidden_list_names_each_hidden_client_in_the_groups_order() {
         },
         None,
     );
-    set_peer(&mut render_snapshot, 3, "dave", ClientOrigin::Remote, None);
+    set_peer(
+        &mut render_snapshot,
+        3,
+        "dave",
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        None,
+    );
 
     let tooltip = solve_tab_strip_tooltip(
         &render_snapshot,
@@ -780,8 +804,24 @@ fn the_hidden_list_names_each_hidden_client_in_the_groups_order() {
 fn a_hidden_label_takes_one_column_after_the_widest_hidden_label() {
     let (mut render_snapshot, _, _) =
         build_tooltip_frame(4, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
-    set_peer(&mut render_snapshot, 0, "bob", ClientOrigin::Remote, None);
-    set_peer(&mut render_snapshot, 1, "carol", ClientOrigin::Remote, None);
+    set_peer(
+        &mut render_snapshot,
+        0,
+        "bob",
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        None,
+    );
+    set_peer(
+        &mut render_snapshot,
+        1,
+        "carol",
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        None,
+    );
     set_peer(
         &mut render_snapshot,
         2,
@@ -874,7 +914,9 @@ fn a_pane_of_102_peers_lists_nine_hidden_clients_and_counts_ninety_more() {
         build_tooltip_frame(102, VIEWPORT_COLUMN_COUNT, 15);
     for peer_snapshot in &mut render_snapshot.session_snapshot.peers {
         peer_snapshot.label = format!("peer-{}", peer_snapshot.color_index);
-        peer_snapshot.origin = ClientOrigin::Remote;
+        peer_snapshot.origin = ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        };
         peer_snapshot.typed_pane_id = Some(pane_id);
     }
     let viewport_area = RatatuiRect::new(0, 0, VIEWPORT_COLUMN_COUNT, 15);
@@ -949,7 +991,15 @@ fn a_hidden_list_takes_at_most_ten_text_rows() {
 fn the_box_opens_below_the_chip_at_the_chips_first_column() {
     let (mut render_snapshot, _, _) =
         build_tooltip_frame(1, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
-    set_peer(&mut render_snapshot, 0, "bob", ClientOrigin::Remote, None);
+    set_peer(
+        &mut render_snapshot,
+        0,
+        "bob",
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        None,
+    );
     let hover = build_tab_strip_hover(&render_snapshot, 1);
 
     let tooltip = solve_tab_strip_tooltip(&render_snapshot, hover);
@@ -1085,7 +1135,15 @@ fn opening_the_box_lists_the_rows_it_covers() {
 fn a_tooltip_change_lists_the_rows_of_the_old_and_the_new_box() {
     let (mut render_snapshot, committed_regions, _) =
         build_tooltip_frame(1, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
-    set_peer(&mut render_snapshot, 0, "bob", ClientOrigin::Remote, None);
+    set_peer(
+        &mut render_snapshot,
+        0,
+        "bob",
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        None,
+    );
     let viewer_chrome = ViewerChrome {
         tooltip_hover: Some(TooltipHover::ClientChip(build_tab_strip_hover(
             &render_snapshot,
@@ -1147,7 +1205,15 @@ fn a_tooltip_change_lists_the_rows_of_the_old_and_the_new_box() {
 fn a_whole_frame_draws_the_open_box_over_the_tab_strip() {
     let (mut render_snapshot, committed_regions, _) =
         build_tooltip_frame(1, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
-    set_peer(&mut render_snapshot, 0, "bob", ClientOrigin::Remote, None);
+    set_peer(
+        &mut render_snapshot,
+        0,
+        "bob",
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        None,
+    );
     let viewer_chrome = ViewerChrome {
         tooltip_hover: Some(TooltipHover::ClientChip(build_tab_strip_hover(
             &render_snapshot,

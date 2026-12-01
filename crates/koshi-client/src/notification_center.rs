@@ -21,9 +21,11 @@ use koshi_core::mouse::{MouseButton, MouseInput, MouseKind, ScrollDirection};
 use koshi_core::notification::{
     NotificationEntry, NotificationId, NotificationQueue, NotificationSeverity,
 };
+use koshi_ipc::transfer::TransferId;
 use koshi_renderer::notification::{
     compute_notification_panel_column_count, find_drawn_notification_center_layout,
-    find_notification_card_at, find_notification_card_row_range, NotificationCenterLayout,
+    find_notification_card_at, find_notification_card_row_range, CardButton,
+    NotificationCenterLayout, ToastControl,
 };
 use koshi_renderer::snapshot::{
     CommittedRegions, DrawnNotifications, FrameLayout, LinkStatus, MouseFrame, NotificationButton,
@@ -37,7 +39,7 @@ use crate::mouse::{
 };
 use crate::notification_history::NotificationTakeError;
 use crate::notification_toast::ToastTiming;
-use crate::Client;
+use crate::{Client, DownloadAnswer};
 
 impl Client {
     /// Post `text` from koshi at `severity` `post_count` times in a row to
@@ -60,6 +62,34 @@ impl Client {
             created_at,
             should_show_toasts,
         );
+    }
+
+    /// Post `text` from koshi at `Info` to this viewer's own queue as the
+    /// question about the download offer `download_id`, arriving at
+    /// `created_at`
+    /// ([`NotificationHistory::post_download_offer_entry`](crate::notification_history::NotificationHistory::post_download_offer_entry)).
+    /// The entry queues a toast preview while toasts are on and the center is
+    /// closed.
+    pub(crate) fn post_download_offer_notification(
+        &mut self,
+        text: &str,
+        download_id: TransferId,
+        created_at: SystemTime,
+    ) {
+        let should_show_toasts = self.client_config.notifications.should_show_toasts;
+        self.notification_history.post_download_offer_entry(
+            text,
+            download_id,
+            created_at,
+            should_show_toasts,
+        );
+    }
+
+    /// Remove the entry that asks about the download offer `download_id`
+    /// ([`NotificationHistory::remove_download_offer_entry`](crate::notification_history::NotificationHistory::remove_download_offer_entry)).
+    pub(crate) fn remove_download_offer_notification(&mut self, download_id: TransferId) {
+        self.notification_history
+            .remove_download_offer_entry(download_id);
     }
 
     /// Take `notification_queue`, the queue of session `session_id`, with
@@ -189,8 +219,9 @@ impl Client {
 
     /// Remove every entry from the open center and close it
     /// ([`NotificationHistory::clear_merged_entries`](crate::notification_history::NotificationHistory::clear_merged_entries),
-    /// [`close_notification_center`](Self::close_notification_center)). Does
-    /// nothing while the center is closed or slides out.
+    /// [`close_notification_center`](Self::close_notification_center)). An
+    /// entry that asks about a download offer stays until the offer is
+    /// answered. Does nothing while the center is closed or slides out.
     pub(crate) fn clear_notifications(&mut self) {
         if self.notification_history.is_notification_center_open() {
             self.notification_history.clear_merged_entries();
@@ -198,25 +229,99 @@ impl Client {
         }
     }
 
-    /// Remove the selected card's entry from the open center
-    /// ([`NotificationHistory::dismiss_merged_entry`](crate::notification_history::NotificationHistory::dismiss_merged_entry)),
-    /// and bring the card selected next into view as `mouse_frame`, the frame
-    /// this viewer last painted, lays out the center
+    /// Remove the selected card's entry from the open center, and bring the
+    /// card selected next into view as `mouse_frame`, the frame this viewer
+    /// last painted, lays out the center
     /// ([`reveal_notification_card`](Self::reveal_notification_card)). Does
-    /// nothing while the center is not open or selects no card.
+    /// nothing while the center is not open, selects no card, or selects a
+    /// card that asks about a download offer: only its answer removes it.
     pub(crate) fn dismiss_selected_notification(&mut self, mouse_frame: Option<&MouseFrame>) {
-        if !self.notification_history.is_notification_center_open() {
-            return;
-        }
-        let Some(selected_notification_id) = self
-            .notification_history
-            .get_notification_center()
-            .and_then(|notification_center| notification_center.selected_notification_id)
+        let Some(selected_notification_id) = self.find_open_center_selected_notification_id()
         else {
             return;
         };
+        if self
+            .notification_history
+            .find_entry_download_id(selected_notification_id)
+            .is_some()
+        {
+            return;
+        }
         self.notification_history
             .dismiss_merged_entry(selected_notification_id);
+        self.reveal_selected_notification(mouse_frame);
+    }
+
+    /// Answer the download offer the selected card of the open center asks
+    /// about with `download_answer`, remove the card's entry, and bring the
+    /// card selected next into view as `mouse_frame`, the frame this viewer
+    /// last painted, lays out the center. Does nothing while the center is
+    /// not open, selects no card, or selects a card about anything but a
+    /// download offer.
+    ///
+    /// Example: the selected card asks `work sends report.pdf (2 MB) to your
+    /// Downloads folder`. `<CR>` queues `Save` for that offer, and the card
+    /// goes.
+    pub(crate) fn answer_selected_download(
+        &mut self,
+        download_answer: DownloadAnswer,
+        mouse_frame: Option<&MouseFrame>,
+    ) {
+        let Some(selected_notification_id) = self.find_open_center_selected_notification_id()
+        else {
+            return;
+        };
+        self.answer_download_entry(selected_notification_id, download_answer);
+        self.reveal_selected_notification(mouse_frame);
+    }
+
+    /// Take the download answers queued since the last take, oldest first.
+    pub(crate) fn take_download_answers(&mut self) -> Vec<(TransferId, DownloadAnswer)> {
+        std::mem::take(&mut self.queued_download_answers)
+    }
+
+    /// Take the download offers whose question entries the history evicted
+    /// for room since the last take, oldest first
+    /// ([`NotificationHistory::take_evicted_download_ids`](crate::notification_history::NotificationHistory::take_evicted_download_ids)).
+    pub(crate) fn take_evicted_download_ids(&mut self) -> Vec<TransferId> {
+        self.notification_history.take_evicted_download_ids()
+    }
+
+    /// Queue `download_answer` for the download offer the entry
+    /// `notification_id` asks about, and remove the entry
+    /// ([`NotificationHistory::dismiss_merged_entry`](crate::notification_history::NotificationHistory::dismiss_merged_entry)).
+    /// Does nothing for an entry about anything else.
+    fn answer_download_entry(
+        &mut self,
+        notification_id: NotificationId,
+        download_answer: DownloadAnswer,
+    ) {
+        let Some(download_id) = self
+            .notification_history
+            .find_entry_download_id(notification_id)
+        else {
+            return;
+        };
+        self.queued_download_answers
+            .push((download_id, download_answer));
+        self.notification_history
+            .dismiss_merged_entry(notification_id);
+    }
+
+    /// The id of the card the open center selects, or `None` while the
+    /// center is not open or selects no card.
+    fn find_open_center_selected_notification_id(&self) -> Option<NotificationId> {
+        if !self.notification_history.is_notification_center_open() {
+            return None;
+        }
+        self.notification_history
+            .get_notification_center()
+            .and_then(|notification_center| notification_center.selected_notification_id)
+    }
+
+    /// Bring the card the open center selects into view as `mouse_frame`
+    /// lays out the center. Does nothing while the center selects no card.
+    fn reveal_selected_notification(&mut self, mouse_frame: Option<&MouseFrame>) {
         if let Some(next_notification_id) = self
             .notification_history
             .get_notification_center()
@@ -410,7 +515,10 @@ impl Client {
         );
         if !matches!(
             hit_region,
-            HitRegion::NotificationToastClose | HitRegion::NotificationToastFocusPane
+            HitRegion::NotificationToastClose
+                | HitRegion::NotificationToastFocusPane
+                | HitRegion::NotificationToastSaveDownload
+                | HitRegion::NotificationToastDeclineDownload
         ) {
             return None;
         }
@@ -422,9 +530,23 @@ impl Client {
         if self.notification_history.find_shown_toast_number() != Some(toast_number) {
             return Some(Vec::new());
         }
-        if hit_region == HitRegion::NotificationToastClose {
-            self.notification_history
-                .request_toast_withdraw(toast_number);
+        let toast_download_answer = match hit_region {
+            HitRegion::NotificationToastClose => {
+                self.notification_history
+                    .request_toast_withdraw(toast_number);
+                return Some(Vec::new());
+            }
+            HitRegion::NotificationToastSaveDownload => Some(DownloadAnswer::Save),
+            HitRegion::NotificationToastDeclineDownload => Some(DownloadAnswer::Decline),
+            _ => None,
+        };
+        if let Some(download_answer) = toast_download_answer {
+            if let Some(download_id) = self.notification_history.find_toast_download_id() {
+                self.queued_download_answers
+                    .push((download_id, download_answer));
+                self.notification_history
+                    .remove_download_offer_entry(download_id);
+            }
             return Some(Vec::new());
         }
         let is_layout_input_mode_on =
@@ -455,7 +577,9 @@ impl Client {
     ///   ([`clear_notifications`](Self::clear_notifications)).
     /// - A left press on a card's dismiss button removes that card's entry
     ///   ([`NotificationHistory::dismiss_merged_entry`](crate::notification_history::NotificationHistory::dismiss_merged_entry)),
-    ///   a left press on a card's focus button `↗` closes the center and
+    ///   a left press on `Save` or `Decline` of a download offer's card
+    ///   answers the offer and removes the entry, a left press on a card's
+    ///   focus button `↗` closes the center and
     ///   returns a `FocusPane` for the card's pane and this viewer, and a left
     ///   press elsewhere on a card selects it. The card is the one
     ///   `mouse_frame` drew under the press
@@ -533,7 +657,11 @@ impl Client {
     /// under it ([`DrawnNotifications::center_card_rows`]), and return the
     /// actions to send:
     ///
-    /// - A press on that card's dismiss button removes its entry.
+    /// - A press on that card's dismiss button removes its entry. A download
+    ///   offer's card has none.
+    /// - A press on `Save` or `Decline` of a download offer's card queues
+    ///   that answer for the offer and removes its entry
+    ///   ([`answer_download_entry`](Self::answer_download_entry)).
     /// - A press on that card's focus button `↗` closes the center and
     ///   returns a `FocusPane` for the pane the card's entry is about and
     ///   this viewer, while the session still holds that pane
@@ -567,23 +695,32 @@ impl Client {
         ) else {
             return Vec::new();
         };
-        if card_hit.is_on_dismiss_button {
-            self.notification_history
-                .dismiss_merged_entry(card_hit.notification_id);
-            return Vec::new();
+        match card_hit.pressed_button {
+            Some(CardButton::Dismiss) => {
+                self.notification_history
+                    .dismiss_merged_entry(card_hit.notification_id);
+            }
+            Some(CardButton::DeclineDownload) => {
+                self.answer_download_entry(card_hit.notification_id, DownloadAnswer::Decline);
+            }
+            Some(CardButton::SaveDownload) => {
+                self.answer_download_entry(card_hit.notification_id, DownloadAnswer::Save);
+            }
+            Some(CardButton::FocusPane(_)) => {
+                let Some(focus_pane_id) = self
+                    .notification_history
+                    .find_entry_focus_pane_id(card_hit.notification_id)
+                else {
+                    return Vec::new();
+                };
+                self.close_notification_center();
+                return vec![build_focus_pane_action(self.client_id, focus_pane_id)];
+            }
+            None => {
+                self.notification_history
+                    .select_entry(card_hit.notification_id);
+            }
         }
-        if card_hit.focus_pane_id.is_some() {
-            let Some(focus_pane_id) = self
-                .notification_history
-                .find_entry_focus_pane_id(card_hit.notification_id)
-            else {
-                return Vec::new();
-            };
-            self.close_notification_center();
-            return vec![build_focus_pane_action(self.client_id, focus_pane_id)];
-        }
-        self.notification_history
-            .select_entry(card_hit.notification_id);
         Vec::new()
     }
 
@@ -703,11 +840,27 @@ impl Client {
             toast_position: self.client_config.notifications.toast_position,
             text_row_count,
             hidden_per_mille,
-            has_focus_pane_control: self
-                .notification_history
-                .find_toast_focus_pane_id()
-                .is_some(),
+            toast_control: self.find_toast_control(),
         })
+    }
+
+    /// The controls the shown toast draws: the focus control while the
+    /// toast's entry names a pane the session holds
+    /// ([`NotificationHistory::find_toast_focus_pane_id`](crate::notification_history::NotificationHistory::find_toast_focus_pane_id)),
+    /// the save and decline controls while it asks about a download offer
+    /// ([`NotificationHistory::find_toast_download_id`](crate::notification_history::NotificationHistory::find_toast_download_id)),
+    /// and `None` otherwise.
+    fn find_toast_control(&self) -> Option<ToastControl> {
+        if self
+            .notification_history
+            .find_toast_focus_pane_id()
+            .is_some()
+        {
+            return Some(ToastControl::FocusPane);
+        }
+        self.notification_history
+            .find_toast_download_id()
+            .map(|_| ToastControl::DownloadAnswer)
     }
 
     /// The phase lengths this viewer's settings give the toast:
@@ -735,4 +888,4 @@ fn build_center_frame_layout(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

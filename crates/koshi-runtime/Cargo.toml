@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+fs4.workspace = true
 koshi-config.workspace = true
 koshi-core.workspace = true
 koshi-input.workspace = true
@@ -21,7 +22,9 @@ koshi-storage.workspace = true
 koshi-terminal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
@@ -29,6 +32,7 @@ tracing.workspace = true
 koshi-client.workspace = true
 koshi-image.workspace = true
 koshi-test-support.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
 
@@ -38,3 +42,6 @@ harness = false
 
 [lints]
 workspace = true
+
+[target."cfg(unix)".dev-dependencies]
+libc.workspace = true

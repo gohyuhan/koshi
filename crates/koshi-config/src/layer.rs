@@ -32,8 +32,8 @@ use koshi_core::log::{LogFormat, LogLevel};
 
 use crate::key::Leader;
 use crate::types::{
-    AttentionConfig, ClientConfig, ColorPalette, CopyConfig, KeybindingsConfig, LayoutDefaults,
-    LoggingConfig, ModeBindings, ModeName, MouseConfig, NotificationConfig,
+    AttentionConfig, ClientConfig, ColorPalette, CopyConfig, FileTransferConfig, KeybindingsConfig,
+    LayoutDefaults, LoggingConfig, ModeBindings, ModeName, MouseConfig, NotificationConfig,
     PaneClipboardWriteConfig, PaneConfig, RgbColor, ScrollbackLimits, ScrollbackView, ServerConfig,
     TerminalConfig, ThemeConfig, ToastPosition, UpdateConfig, WheelScroll,
 };
@@ -218,6 +218,8 @@ pub struct PartialKoshiConfig {
     pub pane_clipboard_writes: Option<PartialPaneClipboardWriteConfig>,
     /// Attention signal overrides.
     pub attention: Option<PartialAttentionConfig>,
+    /// File transfer overrides.
+    pub file_transfer: Option<PartialFileTransferConfig>,
 }
 
 impl PartialKoshiConfig {
@@ -262,6 +264,12 @@ impl PartialKoshiConfig {
         }
         if let Some(attention) = self.attention {
             attention.apply_to_attention_config(&mut server_config.attention);
+        }
+        if let Some(file_transfer) = self.file_transfer {
+            merge_override_field(
+                &mut server_config.upload_cleanup_days,
+                file_transfer.upload_cleanup_days,
+            );
         }
     }
 
@@ -319,6 +327,9 @@ impl PartialKoshiConfig {
             &mut client_config.max_frames_per_second,
             self.max_frames_per_second,
         );
+        if let Some(file_transfer) = self.file_transfer {
+            file_transfer.apply_to_file_transfer_config(&mut client_config.file_transfer);
+        }
     }
 
     /// The effective logging settings: this layer's `logging` section over
@@ -621,6 +632,38 @@ impl PartialAttentionConfig {
             &mut attention_config.should_raise_for_program_failed,
             self.should_raise_for_program_failed,
         );
+    }
+}
+
+/// File transfer overrides. The viewer folds the first three keys and the
+/// session machine folds `upload_cleanup_days`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartialFileTransferConfig {
+    /// Whether a drop or a clipboard image asks before it uploads.
+    pub should_ask_before_upload: Option<bool>,
+    /// Whether a pane's download offer asks before it lands.
+    pub should_ask_before_download: Option<bool>,
+    /// The absolute folder a download lands in.
+    pub download_directory: Option<PathBuf>,
+    /// The days a finished upload stays. The outer `Option` is whether this
+    /// layer sets the field; the inner `Option` is the value (`None` = keep
+    /// every upload).
+    pub upload_cleanup_days: Option<Option<u32>>,
+}
+
+impl PartialFileTransferConfig {
+    fn apply_to_file_transfer_config(self, file_transfer_config: &mut FileTransferConfig) {
+        merge_override_field(
+            &mut file_transfer_config.should_ask_before_upload,
+            self.should_ask_before_upload,
+        );
+        merge_override_field(
+            &mut file_transfer_config.should_ask_before_download,
+            self.should_ask_before_download,
+        );
+        if let Some(download_directory) = self.download_directory {
+            file_transfer_config.download_directory = Some(download_directory);
+        }
     }
 }
 

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 koshi-config.workspace = true
 koshi-core.workspace = true
 koshi-host.workspace = true
@@ -32,20 +33,13 @@ rustix = { workspace = true, features = ["event", "std", "stdio", "termios"] }
 signal-hook.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = [
-  "Win32_Foundation",
-  "Win32_Security",
-  "Win32_Storage_FileSystem",
-  "Win32_System_Console",
-  "Win32_System_IO",
-  "Win32_System_Threading",
-  "Win32_UI_Input_KeyboardAndMouse",
-] }
+image = { workspace = true, features = ["bmp", "png"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]
-base64.workspace = true
 koshi-pty.workspace = true
 koshi-test-support.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

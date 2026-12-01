@@ -166,6 +166,9 @@ pub struct AdmittedGrant {
     /// Who the grant was handed to, in the words the operator typed
     /// ([`TokenRecord::identity`]).
     pub granted_identity: String,
+    /// When the grant stops working on its own ([`TokenRecord::expires_at`]),
+    /// or `None` when it never does.
+    pub grant_expires_at: Option<SystemTime>,
 }
 
 /// One grant as a caller may see it: every field of a [`TokenRecord`] except
@@ -371,6 +374,7 @@ impl TokenStore {
         matching_token_record.map(|token_record| AdmittedGrant {
             token_scope: token_record.scope.clone(),
             granted_identity: token_record.identity.clone(),
+            grant_expires_at: token_record.expires_at,
         })
     }
 

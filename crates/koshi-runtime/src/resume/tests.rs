@@ -495,6 +495,12 @@ fn migrate_format_five_keeps_the_floating_panes_every_client_view_and_the_saved_
             SystemTime::UNIX_EPOCH + Duration::from_secs(101),
         )
         .expect("the format-five view comes back");
+    assert_eq!(
+        migrated_saved_view.client_id.get_uuid().get_version_num(),
+        7
+    );
+    assert_ne!(migrated_saved_view.client_id, first_client_id);
+    assert_ne!(migrated_saved_view.client_id, second_client.get_client_id());
     let migrated_label_parts: Vec<&str> = migrated_saved_view.label.split('-').collect();
     assert_eq!(
         (migrated_label_parts.len(), migrated_label_parts[0]),
@@ -505,6 +511,7 @@ fn migrate_format_five_keeps_the_floating_panes_every_client_view_and_the_saved_
     assert_eq!(
         migrated_saved_view,
         SavedView {
+            client_id: migrated_saved_view.client_id,
             color_index: 0,
             label: migrated_saved_view.label.clone(),
             active_tab_id: first_tab_id,
@@ -1538,7 +1545,7 @@ fn format_pane_state_parse_error(pane_state_json: &serde_json::Value) -> String 
 /// of one JSON object, as the map of pane states.
 fn build_raw_resume_body(pane_states_text: &str) -> Box<serde_json::value::RawValue> {
     serde_json::value::RawValue::from_string(format!(
-        r#"{{"session_by_id":{{}},"carried_pane_state_by_pane_id":{pane_states_text},"carried_quit":null,"saved_view_store":{{"connection_token_hash_by_client_id":{{}},"presented_token_hash_by_client_id":{{}},"saved_view_records":[]}},"left_running_child_process_ids":[]}}"#
+        r#"{{"session_by_id":{{}},"carried_pane_state_by_pane_id":{pane_states_text},"carried_quit":null,"saved_view_store":{{"connection_token_hash_by_client_id":{{}},"presented_token_hash_by_client_id":{{}},"saved_view_records":[]}},"left_running_child_process_ids":[],"download_offers":[]}}"#
     ))
     .expect("the body is json")
 }
@@ -1823,6 +1830,7 @@ fn build_resume_body_with_quit(carried_quit: Option<CarriedQuit>) -> ResumeBody 
         carried_quit,
         saved_view_store: SavedViewStore::default(),
         left_running_child_process_ids: Vec::new(),
+        download_offers: Vec::new(),
     }
 }
 
@@ -3455,7 +3463,18 @@ fn a_carried_session_with_its_client_comes_back_whole() {
             },
             serde_json::json!({"Local": {"is_same_user": false}}),
         ),
-        (ClientOrigin::Remote, serde_json::json!("Remote")),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
+            serde_json::json!({"Remote": {"has_whole_machine_grant": false}}),
+        ),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: true,
+            },
+            serde_json::json!({"Remote": {"has_whole_machine_grant": true}}),
+        ),
     ] {
         let resume_test_directory = TempDir::new().expect("create temp dir");
         let resume_file_path = resume_test_directory.path().join("client.resume");
@@ -3490,8 +3509,8 @@ fn a_carried_session_with_its_client_comes_back_whole() {
         let (read_header, raw_body) =
             read_resume_header(&resume_file_path).expect("read the header back");
 
-        // Format 5 writes the origin and no authority key, and the header
-        // names format 5.
+        // Format 6 writes the origin and no authority key, and the header
+        // names format 6.
         let body_json: serde_json::Value =
             serde_json::from_str(raw_body.get()).expect("the body is json");
         let client_record_json = &body_json["session_by_id"][session_id.get_uuid().to_string()]
@@ -3597,6 +3616,7 @@ fn a_saved_view_store_crosses_the_file_with_its_waiting_hash_and_its_filed_view(
     assert_eq!(
         read_saved_view_store.take_saved_view(&filed_resume_token, filed_at),
         Some(SavedView {
+            client_id: filed_client.get_client_id(),
             color_index: 300,
             label: "C-swift-otter".to_string(),
             active_tab_id: filed_tab_id,
@@ -3771,6 +3791,7 @@ fn ten_panes_with_full_history_encode_as_a_stream_of_small_pieces() {
         carried_quit: None,
         saved_view_store: SavedViewStore::default(),
         left_running_child_process_ids: Vec::new(),
+        download_offers: Vec::new(),
     };
     let resume_header = build_resume_header(SessionId::new(), Vec::new());
     let resume_file_reference = ResumeFileReference {

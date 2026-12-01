@@ -1192,6 +1192,7 @@ fn a_live_secret_is_admitted_with_the_scope_and_identity_it_was_granted_on() {
         Some(AdmittedGrant {
             token_scope: TokenScope::Session(session_id),
             granted_identity: "ada".to_string(),
+            grant_expires_at: None,
         })
     );
     assert_eq!(token_store.token_records[0].last_used_at, None);
@@ -1235,6 +1236,7 @@ fn a_revoked_secret_and_an_expired_one_are_admitted_by_nothing() {
         Some(AdmittedGrant {
             token_scope: TokenScope::HostWide,
             granted_identity: "ada".to_string(),
+            grant_expires_at: Some(build_system_time_at_seconds(150)),
         })
     );
 }
@@ -1350,6 +1352,7 @@ fn the_last_live_record_holding_a_secret_is_the_one_that_answers() {
         Some(AdmittedGrant {
             token_scope: TokenScope::HostWide,
             granted_identity: "bea".to_string(),
+            grant_expires_at: None,
         })
     );
 }
@@ -1385,6 +1388,7 @@ fn a_later_revoked_record_leaves_an_earlier_live_one_answering() {
         Some(AdmittedGrant {
             token_scope: TokenScope::Session(session_id),
             granted_identity: "ada".to_string(),
+            grant_expires_at: None,
         })
     );
 }

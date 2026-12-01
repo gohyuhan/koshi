@@ -9,7 +9,7 @@
 use std::ops::ControlFlow;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use koshi_core::command::{
     Command, CommandResult, CommandSource, FocusPaneArgs, FocusTarget, LockModeArgs,
@@ -41,8 +41,10 @@ impl Server {
     /// 1. When no pane's output queue holds output or an exit, wait for one
     ///    inbox event, at most until
     ///    [`compute_next_render_wakeup`](Self::compute_next_render_wakeup) or
-    ///    the earliest answer deadline of a waiting viewer action request,
-    ///    whichever comes first.
+    ///    the earliest answer deadline of a waiting viewer action request, or
+    ///    the earliest rebind deadline of a pane download a restart kept, or
+    ///    the earliest instant a view stops standing that a pane download
+    ///    offered to a departed terminal waits for, whichever comes first.
     /// 2. Handle that event, then every event the inbox already holds: keys,
     ///    IPC requests, resizes, timers, and output wakes. A run of
     ///    [`RuntimeEvent::Resize`] events with no other event between them
@@ -54,7 +56,9 @@ impl Server {
     ///    the rotation, behind every pane whose wake arrived during its turn. A
     ///    pass that handled a [`RuntimeEvent::Quit`] in step 2 gives no turn.
     /// 4. Answer each viewer action request whose answer deadline has passed,
-    ///    then push the frames that are due
+    ///    withdraw each pane download a restart kept whose rebind deadline has
+    ///    passed, end each pane download whose terminal left no view that
+    ///    still stands (`end_unreturned_client_offers`), then push the frames that are due
     ///    ([`push_due_frames`](Self::push_due_frames)).
     ///
     /// Example — pane `A` holds 1 MiB, and the wake of pane `B`, which holds
@@ -70,9 +74,23 @@ impl Server {
                 .waiting_client_actions
                 .find_earliest_answer_deadline()
                 .map(|answer_deadline| answer_deadline.saturating_duration_since(wait_start_time));
+            let download_offer_rebind_wakeup = self
+                .download_offers
+                .find_earliest_rebind_deadline()
+                .map(|rebind_deadline| rebind_deadline.saturating_duration_since(wait_start_time));
+            let wait_start_wall_time = SystemTime::now();
+            let download_offer_return_wakeup = self
+                .find_earliest_offer_return_deadline(wait_start_wall_time)
+                .map(|return_deadline| {
+                    return_deadline
+                        .duration_since(wait_start_wall_time)
+                        .unwrap_or(Duration::ZERO)
+                });
             let next_wakeup = [
                 self.compute_next_render_wakeup(wait_start_time),
                 client_action_answer_wakeup,
+                download_offer_rebind_wakeup,
+                download_offer_return_wakeup,
             ]
             .into_iter()
             .flatten()
@@ -103,6 +121,8 @@ impl Server {
         }
         let pass_end_time = Instant::now();
         self.answer_overdue_client_actions(pass_end_time);
+        self.withdraw_unbound_download_offers(pass_end_time);
+        self.end_unreturned_client_offers(SystemTime::now());
         self.push_due_frames(pass_end_time);
         if has_quit_event {
             DispatchPassOutcome::QuitEventHandled
@@ -221,6 +241,29 @@ impl Server {
                 client_action_request_id,
                 refusal,
             } => self.answer_client_action(client_id, client_action_request_id, refusal),
+            RuntimeEvent::IpcOfferDownload {
+                download_offer_request,
+            } => self.offer_download(*download_offer_request),
+            RuntimeEvent::IpcWithdrawDownloadOffer {
+                download_id,
+                offer_binding_id,
+            } => self.withdraw_download_offer(download_id, offer_binding_id),
+            RuntimeEvent::ClientDeclineDownload {
+                client_id,
+                download_id,
+                receive_failure,
+            } => self.decline_download(client_id, download_id, receive_failure),
+            RuntimeEvent::IpcOpenDownload {
+                download_id,
+                transfer_ticket,
+                response_sender,
+            } => {
+                let _ = response_sender.send(self.open_download(download_id, &transfer_ticket));
+            }
+            RuntimeEvent::IpcDownloadTransferEnded {
+                download_id,
+                download_transfer_end,
+            } => self.end_download_transfer(download_id, download_transfer_end),
             // A raw mouse event is the viewer's to read: only the frame it
             // painted says which pane the pointer is over and which gesture is
             // under way. One arriving here belongs to no attached viewer, and
@@ -237,6 +280,11 @@ impl Server {
             // attached viewer, and is dropped.
             RuntimeEvent::HostPaste { client_id, .. } => {
                 tracing::debug!(%client_id, "dropping a paste no attached viewer read");
+            }
+            // The viewer answers a drag-and-drop message. One arriving here
+            // belongs to no attached viewer, and is dropped.
+            RuntimeEvent::HostDragAndDrop { client_id, .. } => {
+                tracing::debug!(%client_id, "dropping a drag-and-drop message no viewer read");
             }
             // A paste typed against a frame older than the last move of the
             // client's input pane by others reaches no pane, as keys do.
@@ -382,6 +430,7 @@ impl Server {
                 attached_at,
                 client_origin,
                 granted_identity,
+                remote_attachment,
                 max_frames_per_second,
                 placement_preview_target,
                 painted_input_view,
@@ -391,7 +440,7 @@ impl Server {
                 // The client and its subscription are registered together here:
                 // the notification queue in the answer holds every post made
                 // before the subscription, and every later post reaches it.
-                let _ = response_sender.send(self.handle_ipc_attach(
+                let attach_accepted = self.handle_ipc_attach(
                     resume_client_id,
                     resume_token,
                     viewport_size,
@@ -404,7 +453,28 @@ impl Server {
                     placement_preview_target,
                     painted_input_view,
                     is_viewer_local_input_mode_on,
-                ));
+                );
+                if let (Some(attach_accepted), Some(remote_attachment)) =
+                    (&attach_accepted, remote_attachment)
+                {
+                    self.file_remote_attachment(attach_accepted.client_id, remote_attachment);
+                }
+                let _ = response_sender.send(attach_accepted);
+            }
+            RuntimeEvent::IpcEndRemoteGrants {
+                grant_token_hashes,
+                ended_at,
+                response_sender,
+            } => {
+                self.end_remote_grants(&grant_token_hashes, ended_at);
+                let _ = response_sender.send(());
+            }
+            RuntimeEvent::IpcFindTicketClient {
+                transfer_ticket,
+                response_sender,
+            } => {
+                let _ =
+                    response_sender.send(self.find_transfer_ticket_client_label(&transfer_ticket));
             }
             RuntimeEvent::IpcDiscovery { response_sender } => {
                 let _ = response_sender.send(self.build_overview());

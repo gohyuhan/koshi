@@ -296,7 +296,9 @@ fn build_clipboard_routing_fixture(
         active_tab_id,
         None,
         SystemTime::UNIX_EPOCH,
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         None,
         None,
     );
@@ -325,7 +327,12 @@ fn both_clients_of_the_fixture_focus_its_pane_from_where_they_connected() {
     let fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
 
     let mut focusing_clients = fixture.server.list_clients_focusing_pane(fixture.pane_id);
-    focusing_clients.sort_by_key(|(_, client_origin)| *client_origin == ClientOrigin::Remote);
+    focusing_clients.sort_by_key(|(_, client_origin)| {
+        *client_origin
+            == ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            }
+    });
     assert_eq!(
         focusing_clients,
         vec![
@@ -333,7 +340,12 @@ fn both_clients_of_the_fixture_focus_its_pane_from_where_they_connected() {
                 fixture.local_client_id,
                 ClientOrigin::Local { is_same_user: true }
             ),
-            (fixture.remote_client_id, ClientOrigin::Remote),
+            (
+                fixture.remote_client_id,
+                ClientOrigin::Remote {
+                    has_whole_machine_grant: false
+                }
+            ),
         ]
     );
 }
@@ -642,7 +654,9 @@ fn a_tool_copy_that_one_client_on_another_machine_cannot_take_still_reaches_the_
         active_tab_id,
         None,
         SystemTime::UNIX_EPOCH,
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         None,
         None,
     );

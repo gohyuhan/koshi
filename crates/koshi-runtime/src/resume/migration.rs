@@ -11,7 +11,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Number, Value};
 
 use koshi_core::geometry::Size;
-use koshi_core::ids::{PaneId, SessionId};
+use koshi_core::ids::{ClientId, PaneId, SessionId};
 use koshi_core::naming::{generate_name, NameKind};
 use koshi_core::notification::{NotificationQueue, NotificationQueueOwner, NotificationSeverity};
 use koshi_session::session::state::{compute_floating_layout_size, Session};
@@ -565,6 +565,7 @@ pub(super) fn migrate_resume_body(
         carried_quit,
         saved_view_store,
         left_running_child_process_ids,
+        download_offers: Vec::new(),
     })
 }
 
@@ -1347,7 +1348,8 @@ fn migrate_resume_four_to_five(resume_body: &mut Value) -> Result<(), StorageErr
 /// 5. The client records of each session hold distinct `color_index` values,
 ///    as [`assign_unique_color_indexes_five_to_six`] states.
 /// 6. Each client record's `origin` of `"Local"` becomes
-///    `{"Local": {"is_same_user": false}}`, and `"Remote"` stays `"Remote"`.
+///    `{"Local": {"is_same_user": false}}`, and `"Remote"` becomes
+///    `{"Remote": {"has_whole_machine_grant": false}}`.
 /// 7. Each entry of each session's `notification_queue.queued_entries` gains
 ///    `subject: null`.
 /// 8. Each client record and each saved view gains `unannounced_arrival:
@@ -1359,6 +1361,8 @@ fn migrate_resume_four_to_five(resume_body: &mut Value) -> Result<(), StorageErr
 ///     `attention: null`, no pane waits for a person,
 ///     `program_status_records: []`, no pane holds a program status record,
 ///     and `notified_attention_kinds: []`, no pane posted an attention entry.
+/// 11. Each saved view gains a `client_id` freshly generated for it
+///     ([`ClientId::new`]). No pane download names that id.
 ///
 /// # Errors
 /// Returns an invalid-resume error when a session, a floating member, a tab,
@@ -1485,6 +1489,7 @@ fn migrate_resume_five_to_six(resume_body: &mut Value) -> Result<(), StorageErro
                 serde_json::json!(generate_name(NameKind::Client, |_| false)),
             );
             saved_view_fields.insert("unannounced_arrival".to_string(), Value::Null);
+            saved_view_fields.insert("client_id".to_string(), serde_json::json!(ClientId::new()));
             Ok(())
         },
     )
@@ -1586,7 +1591,9 @@ fn migrate_client_origin_five_to_six(
     let origin = get_required_json_field(client_fields, "origin", json_path)?;
     match origin.as_str() {
         Some("Local") => *origin = serde_json::json!({"Local": {"is_same_user": false}}),
-        Some("Remote") => {}
+        Some("Remote") => {
+            *origin = serde_json::json!({"Remote": {"has_whole_machine_grant": false}});
+        }
         _ => {
             return Err(build_invalid_resume_error(format!(
                 "{json_path}.origin must be \"Local\" or \"Remote\""

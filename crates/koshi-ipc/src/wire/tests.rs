@@ -772,6 +772,7 @@ fn sample_events() -> Vec<SessionEvent> {
             held_panes: Vec::new(),
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         },
         SessionEvent::NotificationPosted {
             revision: 1,
@@ -804,6 +805,17 @@ fn sample_events() -> Vec<SessionEvent> {
                 "toggle-notification-center",
             )
             .expect("valid name"),
+        },
+        SessionEvent::DownloadOffered {
+            download_id: crate::transfer::TransferId::from_bytes([1; 32]),
+            offer_summary: koshi_core::download_offer::DownloadOfferSummary {
+                first_entry_name: "report.pdf".to_string(),
+                top_level_entry_count: 1,
+                total_byte_count: 6,
+            },
+        },
+        SessionEvent::DownloadOfferWithdrawn {
+            download_id: crate::transfer::TransferId::from_bytes([1; 32]),
         },
     ]
 }

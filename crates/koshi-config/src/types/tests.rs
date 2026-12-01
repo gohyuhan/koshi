@@ -118,6 +118,8 @@ fn default_server_and_client_configs_match_expected_settings() {
             .keys()
             .collect::<Vec<_>>(),
         vec![
+            &ModeName::from_text("file-upload-progress"),
+            &ModeName::from_text("file-upload-question"),
             &ModeName::from_text("floating-pane-move"),
             &ModeName::from_text("floating-pane-tray"),
             &ModeName::from_text("keybinding-hint-popup"),
@@ -589,7 +591,7 @@ fn a_shift_modifier_leader_moves_every_leader_binding() {
         build_default_mode_bindings(Leader::Modifiers(BindingModifierFlags::SHIFT));
     let normal_mode_bindings = &mode_bindings_by_name[&ModeName::from_text("normal")];
 
-    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 34);
+    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 35);
     assert_eq!(
         normal_mode_bindings.bound_action_by_key_sequence
             [&build_single_chord_sequence(BindingModifierFlags::SHIFT, 'q')],
@@ -625,7 +627,7 @@ fn a_chord_leader_prefixes_the_locked_bindings_and_leaves_the_unlock_chord() {
         )
     };
 
-    assert_eq!(locked_mode_bindings.bound_action_by_key_sequence.len(), 4);
+    assert_eq!(locked_mode_bindings.bound_action_by_key_sequence.len(), 5);
     // The reserved unlock is written literally: it stays `<C-l>`.
     assert_eq!(
         locked_mode_bindings.bound_action_by_key_sequence
@@ -646,12 +648,12 @@ fn a_chord_leader_prefixes_the_locked_bindings_and_leaves_the_unlock_chord() {
 fn a_leader_chord_that_is_also_a_binding_keeps_both() {
     // `<A-f>` is the fullscreen binding and, here, the leader as well. The
     // one-chord sequence and the sequences it opens are separate map keys:
-    // the table holds all 34 normal-mode bindings.
+    // the table holds all 35 normal-mode bindings.
     let fullscreen_key_chord = build_character_chord(BindingModifierFlags::ALT, 'f');
     let mode_bindings_by_name = build_default_mode_bindings(Leader::Chord(fullscreen_key_chord));
     let normal_mode_bindings = &mode_bindings_by_name[&ModeName::from_text("normal")];
 
-    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 34);
+    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 35);
     assert_eq!(
         normal_mode_bindings.bound_action_by_key_sequence[&KeySequence::from(fullscreen_key_chord)],
         build_bound_action("toggle-pane-fullscreen")
@@ -1214,6 +1216,18 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
         ),
         build_expected_client_binding(
             "notification-center",
+            "<CR>",
+            "save-selected-download",
+            ClientActionKind::SaveSelectedDownload,
+        ),
+        build_expected_client_binding(
+            "notification-center",
+            "<Del>",
+            "decline-selected-download",
+            ClientActionKind::DeclineSelectedDownload,
+        ),
+        build_expected_client_binding(
+            "notification-center",
             "c",
             "clear-notifications",
             ClientActionKind::ClearNotifications,
@@ -1320,6 +1334,48 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
             "close-keybinding-hint-popup",
             ClientActionKind::CloseKeybindingHintPopup,
         ),
+        build_expected_client_binding(
+            "normal",
+            "<A-v>",
+            "upload-clipboard-image",
+            ClientActionKind::UploadClipboardImage,
+        ),
+        build_expected_client_binding(
+            "locked",
+            "<A-v>",
+            "upload-clipboard-image",
+            ClientActionKind::UploadClipboardImage,
+        ),
+        build_expected_client_binding(
+            "file-upload-question",
+            "<CR>",
+            "upload-pasted-files",
+            ClientActionKind::UploadPastedFiles,
+        ),
+        build_expected_client_binding(
+            "file-upload-question",
+            "<Esc>",
+            "paste-pasted-text",
+            ClientActionKind::PastePastedText,
+        ),
+        build_expected_client_binding(
+            "file-upload-question",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "file-upload-progress",
+            "<Esc>",
+            "stop-file-upload",
+            ClientActionKind::StopFileUpload,
+        ),
+        build_expected_client_binding(
+            "file-upload-progress",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
     ]
 }
 
@@ -1421,6 +1477,11 @@ fn default_keybindings_use_non_typeable_openers_and_avoid_ambiguous_ctrl_chords(
         {
             continue;
         }
+        // The file upload card modes run only while their card shows, and
+        // take `<CR>` and `<Esc>` then.
+        if ["file-upload-question", "file-upload-progress"].contains(&mode_name.get_name()) {
+            continue;
+        }
         for key_sequence in mode_bindings.bound_action_by_key_sequence.keys() {
             // Only the OPENING chord competes with plain typing; subsequent
             // chords are read while the pending sequence is live.
@@ -1450,9 +1511,9 @@ fn reserved_unlock_is_the_locked_mode_binding() {
 
     let locked_mode_bindings =
         &client_config.keybindings.mode_bindings_by_name[&ModeName::from_text("locked")];
-    // The reserved unlock, quit, mouse-select, and the keybinding hint popup
-    // toggle.
-    assert_eq!(locked_mode_bindings.bound_action_by_key_sequence.len(), 4);
+    // The reserved unlock, quit, mouse-select, the keybinding hint popup
+    // toggle, and the clipboard image upload.
+    assert_eq!(locked_mode_bindings.bound_action_by_key_sequence.len(), 5);
     let reserved_unlock_bound_action = locked_mode_bindings
         .bound_action_by_key_sequence
         .get(&KeySequence::from(KeybindingsConfig::RESERVED_UNLOCK))

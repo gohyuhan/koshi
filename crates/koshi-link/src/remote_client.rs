@@ -1226,6 +1226,12 @@ fn validate_remote_server_answer(
         RemoteServerFrame::Sessions { .. } => Err(DialError::Refused(CliError::Runtime {
             detail: format_unexpected_remote_answer(server_address, "Sessions"),
         })),
+        RemoteServerFrame::Bridged { .. } => Err(DialError::Refused(CliError::Runtime {
+            detail: format_unexpected_remote_answer(server_address, "Bridged"),
+        })),
+        RemoteServerFrame::TransferWaiting { .. } => Err(DialError::Refused(CliError::Runtime {
+            detail: format_unexpected_remote_answer(server_address, "TransferWaiting"),
+        })),
     }
 }
 
@@ -1472,6 +1478,12 @@ pub fn list_remote_sessions(
         RemoteServerFrame::Welcome { .. } => Err(CliError::IpcUnavailable {
             detail: format_unexpected_remote_answer("the server", "Welcome"),
         }),
+        RemoteServerFrame::Bridged { .. } => Err(CliError::IpcUnavailable {
+            detail: format_unexpected_remote_answer("the server", "Bridged"),
+        }),
+        RemoteServerFrame::TransferWaiting { .. } => Err(CliError::IpcUnavailable {
+            detail: format_unexpected_remote_answer("the server", "TransferWaiting"),
+        }),
     }
 }
 
@@ -1511,16 +1523,119 @@ pub fn attach_remote_session(
     Ok((frame_reader, frame_writer))
 }
 
-/// Read the frame that answers the Hello the serving machine wrote on this
-/// caller's behalf after an Attach for `session_selector`.
+/// What the serving machine and the session wrote after an Attach: the
+/// session server's answer to the Hello written on the caller's behalf, and
+/// the transfer ticket of the attach.
+#[derive(Debug)]
+pub struct ForwardedHelloAnswer {
+    /// The session server's answer to the Hello.
+    pub hello_response: IncomingResponse,
+    /// The ticket the serving machine's `Bridged` carried: the secret this
+    /// attach opens transfer connections with while it lives.
+    pub transfer_ticket: Option<ConnectionToken>,
+}
+
+/// Open a transfer connection to the session `session_selector` names on
+/// `remote_link`, a link the server at `server_address` welcomed: the
+/// connection one `koshi download --remote` or `koshi upload --remote` moves
+/// files over, with no attach and no ticket.
+///
+/// 1. A [`RemoteClientFrame::OpenTransfer`] goes out, naming `link_timeout`
+///    as [`attach_remote_session`] names it, and its first answer comes back
+///    under [`JOIN_TIMEOUT_DURATION`].
+/// 2. Each [`RemoteServerFrame::TransferWaiting`] calls
+///    `report_transfer_wait` with the live transfer connection count of the
+///    grant, and the frame after it is read with no deadline.
+/// 3. A `Bridged` is followed by the session's answer to the Hello the server
+///    writes on this connection's behalf, read under
+///    [`JOIN_TIMEOUT_DURATION`] and checked by
+///    [`talk::parse_session_hello_answer`].
+///
+/// The halves come back with no deadline, each socket read and write waiting
+/// at most `link_timeout` for a byte.
+///
+/// # Errors
+/// [`DialError::Unreachable`] when a frame could not be written or read.
+/// For a refusal, what [`read_forwarded_hello_answer`] gives an Attach.
+/// [`DialError::Refused`] for any other first frame, and
+/// [`DialError::from_session_refusal`] of a Hello answer that refuses the
+/// connection.
+pub fn open_remote_transfer(
+    remote_link: RemoteLink,
+    server_address: &str,
+    session_selector: &SessionSelector,
+    link_timeout: Duration,
+    mut report_transfer_wait: impl FnMut(u32),
+) -> Result<(FrameReader, FrameWriter), DialError> {
+    let RemoteLink {
+        mut frame_reader,
+        mut frame_writer,
+    } = remote_link;
+    let build_link_failure =
+        |ipc_error| DialError::Unreachable(build_ipc_unavailable_error(ipc_error));
+    let link_timeout_ms = u32::try_from(link_timeout.as_millis()).unwrap_or(u32::MAX);
+    frame_writer
+        .send(&RemoteClientFrame::OpenTransfer {
+            session_selector: session_selector.clone(),
+            link_timeout_ms: Some(link_timeout_ms),
+        })
+        .map_err(build_link_failure)?;
+    frame_reader.set_deadline(Some(Instant::now() + JOIN_TIMEOUT_DURATION));
+    let bridged_frame: Box<RawValue> = loop {
+        let server_frame: Box<RawValue> = frame_reader.recv().map_err(build_link_failure)?;
+        match serde_json::from_str(server_frame.get()) {
+            Ok(RemoteServerFrame::TransferWaiting {
+                live_transfer_connection_count,
+            }) => {
+                report_transfer_wait(live_transfer_connection_count);
+                frame_reader.set_deadline(None);
+            }
+            _ => break server_frame,
+        }
+    };
+    match serde_json::from_str(bridged_frame.get()) {
+        Ok(RemoteServerFrame::Bridged { .. }) => {}
+        Ok(RemoteServerFrame::Refused {
+            message: refusal_message,
+            ..
+        }) => {
+            return Err(build_forwarded_attach_refusal(
+                refusal_message,
+                server_address,
+                session_selector,
+            ));
+        }
+        _ => {
+            return Err(DialError::Refused(CliError::IpcUnavailable {
+                detail: "the server answered the transfer connection with a frame this koshi \
+                         cannot read"
+                    .to_string(),
+            }));
+        }
+    }
+    frame_reader.set_deadline(Some(Instant::now() + JOIN_TIMEOUT_DURATION));
+    let hello_answer_frame: Box<RawValue> = frame_reader.recv().map_err(build_link_failure)?;
+    let hello_response = parse_forwarded_hello_answer(&hello_answer_frame, session_selector)?;
+    talk::parse_session_hello_answer(hello_response).map_err(DialError::from_session_refusal)?;
+    frame_reader.set_deadline(None);
+    frame_writer.set_deadline(None);
+    frame_reader.set_idle_timeout(Some(link_timeout));
+    frame_writer.set_idle_timeout(Some(link_timeout));
+    Ok((frame_reader, frame_writer))
+}
+
+/// Read the frames that answer an Attach for `session_selector`: the serving
+/// machine's `Bridged`, then the session server's answer to the Hello the
+/// serving machine wrote on this caller's behalf.
 ///
 /// `server_address` is the address of the serving machine. Every refusal read
 /// here names it.
 ///
-/// Two senders write this one frame: the serving machine writes a refusal when
-/// it does not attach the caller, and otherwise the session server's own
-/// answer arrives unread through the bridge. The frame is held as its JSON
-/// text and parsed as a refusal first, then as an [`IncomingResponse`].
+/// Two senders write the first frame: the serving machine writes a refusal
+/// when it does not attach the caller, and otherwise its `Bridged`. The frame
+/// after `Bridged` is the session server's own answer, arriving unread through
+/// the bridge. Each frame is held as its JSON text and parsed as a remote
+/// frame first, then as an [`IncomingResponse`].
 ///
 /// Example — a `Refused` frame carrying [`ROUTER_RESTARTING_MESSAGE`] is
 /// [`DialError::Restarting`]. One carrying
@@ -1538,42 +1653,236 @@ pub fn attach_remote_session(
 /// [`DialError::Unreachable`] when the frame could not be read at all.
 /// [`DialError::Restarting`] for a refusal carrying
 /// [`ROUTER_RESTARTING_MESSAGE`]. [`DialError::Refused`] for every other
-/// refusal, for an answer from a session that koshi 0.1.0 to 0.4.0 started,
-/// and for an answer that parses as neither, carrying the parse error
-/// filtered by [`sanitize_reported_text`].
+/// refusal, for a first frame that is neither a refusal nor a `Bridged`, for
+/// an answer from a session that koshi 0.1.0 to 0.4.0 started, and for an
+/// answer that parses as neither, carrying the parse error filtered by
+/// [`sanitize_reported_text`].
 pub fn read_forwarded_hello_answer(
     frame_reader: &mut FrameReader,
     server_address: &str,
     session_selector: &SessionSelector,
-) -> Result<IncomingResponse, DialError> {
+) -> Result<ForwardedHelloAnswer, DialError> {
+    let first_frame: Box<RawValue> = frame_reader
+        .recv()
+        .map_err(|ipc_error| DialError::Unreachable(build_ipc_unavailable_error(ipc_error)))?;
+    let transfer_ticket = match serde_json::from_str(first_frame.get()) {
+        Ok(RemoteServerFrame::Bridged { transfer_ticket }) => transfer_ticket,
+        Ok(RemoteServerFrame::Refused {
+            message: refusal_message,
+            ..
+        }) => {
+            return Err(build_forwarded_attach_refusal(
+                refusal_message,
+                server_address,
+                session_selector,
+            ))
+        }
+        _ => {
+            return Err(DialError::Refused(CliError::IpcUnavailable {
+                detail: "the server answered the attach with a frame this attach cannot read"
+                    .to_string(),
+            }))
+        }
+    };
     let hello_answer_frame: Box<RawValue> = frame_reader
         .recv()
         .map_err(|ipc_error| DialError::Unreachable(build_ipc_unavailable_error(ipc_error)))?;
+    let hello_response = parse_forwarded_hello_answer(&hello_answer_frame, session_selector)?;
+    Ok(ForwardedHelloAnswer {
+        hello_response,
+        transfer_ticket,
+    })
+}
+
+/// Open a transfer connection to the server at `server_address` with the
+/// ticket `transfer_ticket` that the server handed the attach to
+/// `session_selector`, and read the session's answer to the Hello the
+/// server writes on this connection's behalf.
+///
+/// 1. The saved server at `server_address` names the certificate fingerprint
+///    the server must present. A server with no saved fingerprint is refused
+///    and nothing is dialled.
+/// 2. A [`RemoteClientFrame::TransferHello`] goes out, and its first answer
+///    comes back, under [`JOIN_TIMEOUT_DURATION`].
+/// 3. Each [`RemoteServerFrame::TransferWaiting`] calls
+///    `report_transfer_wait` with the live transfer connection count of the
+///    grant, and the frame after it is read with no deadline. The `Welcome`
+///    is checked as [`connect_remote_server`] checks it, and the session's
+///    Hello answer after it is read under [`JOIN_TIMEOUT_DURATION`].
+///
+/// The halves come back with no deadline, each socket read and write waiting
+/// at most `link_timeout` for a byte.
+///
+/// # Errors
+/// [`DialError::Unreachable`] when the connection could not be opened.
+/// [`DialError::Restarting`] for a refusal carrying
+/// [`ROUTER_RESTARTING_MESSAGE`]. [`DialError::Refused`] when no saved server
+/// holds `server_address`, when it holds no fingerprint, for every other
+/// refusal, for a `Welcome` naming a version this build does not speak, for
+/// any other frame, and for a Hello answer that refuses the connection.
+pub fn open_ticket_transfer_connection(
+    server_address: &str,
+    session_selector: &SessionSelector,
+    transfer_ticket: &ConnectionToken,
+    link_timeout: Duration,
+    report_transfer_wait: impl FnMut(u32),
+) -> Result<(FrameReader, FrameWriter), DialError> {
+    let saved_server = find_saved_server_at_address(server_address).map_err(|lookup_error| {
+        DialError::Refused(CliError::Runtime {
+            detail: lookup_error.to_string(),
+        })
+    })?;
+    let saved_server_label = format_saved_server_label(&saved_server);
+    let Some(expected_certificate_fingerprint) = saved_server.certificate_fingerprint.as_deref()
+    else {
+        return Err(DialError::Refused(CliError::InvalidArgs {
+            detail: format_missing_fingerprint_refusal(&saved_server_label),
+        }));
+    };
+    let transfer_hello = RemoteClientFrame::TransferHello {
+        minimum_remote_version: MIN_REMOTE_PROTOCOL_VERSION,
+        maximum_remote_version: REMOTE_PROTOCOL_VERSION,
+        minimum_protocol_version: MIN_PROTOCOL_VERSION,
+        maximum_protocol_version: PROTOCOL_VERSION,
+        transfer_ticket: transfer_ticket.clone(),
+    };
+    let (mut frame_reader, mut frame_writer, first_server_frame) =
+        remote_wire::open_remote_connection(
+            server_address,
+            expected_certificate_fingerprint,
+            &transfer_hello,
+            JOIN_TIMEOUT_DURATION,
+            None,
+        )
+        .map_err(|ipc_error| classify_dial_failure(ipc_error, Some(&saved_server_label)))?;
+    read_transfer_connection_answers(
+        &mut frame_reader,
+        first_server_frame,
+        server_address,
+        session_selector,
+        report_transfer_wait,
+    )?;
+    frame_reader.set_idle_timeout(Some(link_timeout));
+    frame_writer.set_idle_timeout(Some(link_timeout));
+    Ok((frame_reader, frame_writer))
+}
+
+/// Read what the server at `server_address` answers a
+/// [`RemoteClientFrame::TransferHello`] with, from `first_server_frame` on.
+///
+/// 1. Each [`RemoteServerFrame::TransferWaiting`] calls
+///    `report_transfer_wait` with the live transfer connection count of the
+///    grant. The frame after it is read with no deadline.
+/// 2. A `Welcome` is checked as [`connect_remote_server`] checks it.
+/// 3. The frame after the `Welcome` is read under
+///    [`JOIN_TIMEOUT_DURATION`]: a refusal reads as
+///    [`read_forwarded_hello_answer`] reads one, and the session's Hello
+///    answer is checked by [`talk::parse_session_hello_answer`]. The deadline
+///    is taken off after it.
+///
+/// Example — a `Refused` frame carrying [`remote_wire::REMOTE_REFUSED`] from
+/// `desk.local:7654` reads `the server desk.local:7654 did not admit the
+/// transfer connection: the attach that holds its ticket has ended`.
+///
+/// # Errors
+/// [`DialError::Unreachable`] when a frame could not be read.
+/// [`DialError::Restarting`] for a refusal carrying
+/// [`ROUTER_RESTARTING_MESSAGE`]. [`DialError::Refused`] for every other
+/// refusal, a `Welcome` naming a version this build does not speak, any other
+/// frame, and a Hello answer that refuses the connection.
+fn read_transfer_connection_answers(
+    frame_reader: &mut FrameReader,
+    first_server_frame: RemoteServerFrame,
+    server_address: &str,
+    session_selector: &SessionSelector,
+    mut report_transfer_wait: impl FnMut(u32),
+) -> Result<(), DialError> {
+    let build_link_failure =
+        |ipc_error| DialError::Unreachable(build_ipc_unavailable_error(ipc_error));
+    let mut server_frame = first_server_frame;
+    while let RemoteServerFrame::TransferWaiting {
+        live_transfer_connection_count,
+    } = server_frame
+    {
+        report_transfer_wait(live_transfer_connection_count);
+        server_frame = frame_reader.recv().map_err(build_link_failure)?;
+    }
+    match &server_frame {
+        RemoteServerFrame::Refused {
+            message: refusal_message,
+            ..
+        } if refusal_message == ROUTER_RESTARTING_MESSAGE => {
+            return Err(DialError::Restarting(CliError::IpcUnavailable {
+                detail: refusal_message.clone(),
+            }));
+        }
+        RemoteServerFrame::Refused {
+            message: refusal_message,
+            ..
+        } if refusal_message == remote_wire::REMOTE_REFUSED => {
+            return Err(DialError::Refused(CliError::Runtime {
+                detail: format!(
+                    "the server {server_address} did not admit the transfer connection: the \
+                     attach that holds its ticket has ended"
+                ),
+            }));
+        }
+        _ => validate_remote_server_answer(server_address, None, &server_frame)?,
+    }
+    frame_reader.set_deadline(Some(Instant::now() + JOIN_TIMEOUT_DURATION));
+    let hello_answer_frame: Box<RawValue> = frame_reader.recv().map_err(build_link_failure)?;
     if let Ok(RemoteServerFrame::Refused {
         message: refusal_message,
         ..
     }) = serde_json::from_str(hello_answer_frame.get())
     {
-        if refusal_message == ROUTER_RESTARTING_MESSAGE {
-            return Err(DialError::Restarting(CliError::IpcUnavailable {
-                detail: refusal_message,
-            }));
-        }
-        if refusal_message == SESSION_NOT_ANSWERING_MESSAGE {
-            return Err(DialError::Refused(CliError::Runtime {
-                detail: format!(
-                    "session {} did not answer on the server {server_address}",
-                    format_session_selector_name(session_selector)
-                ),
-            }));
-        }
-        return Err(DialError::Refused(CliError::Runtime {
+        return Err(build_forwarded_attach_refusal(
+            refusal_message,
+            server_address,
+            session_selector,
+        ));
+    }
+    let hello_response = parse_forwarded_hello_answer(&hello_answer_frame, session_selector)?;
+    talk::parse_session_hello_answer(hello_response).map_err(DialError::Refused)?;
+    frame_reader.set_deadline(None);
+    Ok(())
+}
+
+/// The error a refusal frame carrying `refusal_message` gives an Attach for
+/// `session_selector` on `server_address`, as
+/// [`read_forwarded_hello_answer`] states.
+fn build_forwarded_attach_refusal(
+    refusal_message: String,
+    server_address: &str,
+    session_selector: &SessionSelector,
+) -> DialError {
+    if refusal_message == ROUTER_RESTARTING_MESSAGE {
+        return DialError::Restarting(CliError::IpcUnavailable {
+            detail: refusal_message,
+        });
+    }
+    if refusal_message == SESSION_NOT_ANSWERING_MESSAGE {
+        return DialError::Refused(CliError::Runtime {
             detail: format!(
-                "the token saved for the server {server_address} does not reach session {}",
+                "session {} did not answer on the server {server_address}",
                 format_session_selector_name(session_selector)
             ),
-        }));
+        });
     }
+    DialError::Refused(CliError::Runtime {
+        detail: format!(
+            "the token saved for the server {server_address} does not reach session {}",
+            format_session_selector_name(session_selector)
+        ),
+    })
+}
+
+/// The session server's answer to the Hello, read from `hello_answer_frame`,
+/// as [`read_forwarded_hello_answer`] states.
+fn parse_forwarded_hello_answer(
+    hello_answer_frame: &RawValue,
+    session_selector: &SessionSelector,
+) -> Result<IncomingResponse, DialError> {
     match parse_answer(hello_answer_frame.get().as_bytes()) {
         Ok(incoming_response) => Ok(incoming_response),
         Err(IpcError::PreviousReleaseAnswer) => Err(DialError::Refused(CliError::Runtime {
@@ -1851,12 +2160,13 @@ fn run_remote_session_exchange<ExchangeAnswer>(
             REPLY_TIMEOUT_DURATION,
         )
         .map_err(DialError::Unreachable)?;
-        let hello_response = read_forwarded_hello_answer(
+        let forwarded_hello_answer = read_forwarded_hello_answer(
             &mut frame_reader,
             &saved_server_record.server_address,
             &session_selector,
         )?;
-        talk::parse_session_hello_answer(hello_response).map_err(DialError::Refused)?;
+        talk::parse_session_hello_answer(forwarded_hello_answer.hello_response)
+            .map_err(DialError::Refused)?;
         frame_writer.send(ipc_request).map_err(build_link_failure)?;
         let incoming_response: IncomingResponse =
             frame_reader.recv_answer().map_err(build_link_failure)?;

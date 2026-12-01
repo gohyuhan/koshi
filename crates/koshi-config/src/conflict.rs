@@ -840,12 +840,14 @@ fn validate_reserved_unlock_binding(
 
 /// The viewer-local modes that own the keyboard until cancelled, each with
 /// the action that cancels it.
-const CANCEL_ACTION_NAME_BY_MODE: [(LockMode, &str); 6] = [
+const CANCEL_ACTION_NAME_BY_MODE: [(LockMode, &str); 8] = [
     (LockMode::PanePlacement, "cancel-pane-placement"),
     (LockMode::PaneMoveChoice, "cancel-pane-move-choice"),
     (LockMode::FloatingPaneMove, "cancel-floating-pane-move"),
     (LockMode::FloatingPaneTray, "close-floating-pane-tray"),
     (LockMode::NotificationCenter, "close-notification-center"),
+    (LockMode::FileUploadQuestion, "paste-pasted-text"),
+    (LockMode::FileUploadProgress, "stop-file-upload"),
     (LockMode::KeybindingHintPopup, "close-keybinding-hint-popup"),
 ];
 

@@ -1,0 +1,518 @@
+//! Tests for the file transfer wire: the id and digest text, the entry-list
+//! and path rules, the received-name rules on each receiver family, and the
+//! chunk frame head, read back from every payload.
+
+use proptest::prelude::*;
+use sha2::Digest;
+
+use super::*;
+
+/// A file entry at `relative_path` holding `byte_count` bytes.
+fn build_file_entry(relative_path: &str, byte_count: u64) -> TransferEntry {
+    TransferEntry {
+        relative_path: relative_path.to_string(),
+        entry_kind: TransferEntryKind::File,
+        byte_count,
+        is_owner_executable: false,
+        modified_unix_ms: None,
+    }
+}
+
+/// A folder entry at `relative_path`.
+fn build_folder_entry(relative_path: &str) -> TransferEntry {
+    TransferEntry {
+        relative_path: relative_path.to_string(),
+        entry_kind: TransferEntryKind::Folder,
+        byte_count: 0,
+        is_owner_executable: false,
+        modified_unix_ms: None,
+    }
+}
+
+#[test]
+fn a_transfer_id_encodes_as_64_lowercase_hex_and_reads_back() {
+    let mut id_bytes = [0u8; 32];
+    id_bytes[0] = 0x3f;
+    id_bytes[1] = 0x9a;
+    id_bytes[2] = 0x0c;
+    id_bytes[3] = 0x1d;
+    id_bytes[31] = 0xff;
+    let transfer_id = TransferId::from_bytes(id_bytes);
+    let expected_hex = format!("3f9a0c1d{}ff", "00".repeat(27));
+
+    assert_eq!(
+        serde_json::to_value(transfer_id).expect("the id encodes"),
+        serde_json::json!(expected_hex)
+    );
+    assert_eq!(
+        serde_json::from_value::<TransferId>(serde_json::json!(expected_hex))
+            .expect("the id reads back"),
+        transfer_id
+    );
+    assert_eq!(transfer_id.format_short_hex(), "3f9a0c1d");
+}
+
+#[test]
+fn a_transfer_id_that_is_not_64_lowercase_hex_is_refused() {
+    for refused_text in [
+        "A".repeat(64),
+        "a".repeat(63),
+        "a".repeat(65),
+        format!("{}g", "a".repeat(63)),
+        String::new(),
+    ] {
+        let decode_error = serde_json::from_value::<TransferId>(serde_json::json!(refused_text))
+            .expect_err("the text is refused");
+        assert_eq!(
+            decode_error.to_string(),
+            "a transfer id is 64 lowercase hex characters"
+        );
+    }
+}
+
+#[test]
+fn two_generated_transfer_ids_differ() {
+    assert_ne!(
+        TransferId::generate().expect("the random source answers"),
+        TransferId::generate().expect("the random source answers")
+    );
+}
+
+#[test]
+fn a_digest_of_abc_is_the_sha256_test_vector() {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"abc");
+
+    let sha256 = Sha256Digest::from_hasher(hasher);
+
+    assert_eq!(
+        sha256.to_string(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        serde_json::from_value::<Sha256Digest>(serde_json::json!(sha256.to_string()))
+            .expect("the digest reads back"),
+        sha256
+    );
+}
+
+#[test]
+fn a_digest_in_uppercase_hex_is_refused() {
+    let decode_error = serde_json::from_value::<Sha256Digest>(serde_json::json!("AB".repeat(32)))
+        .expect_err("uppercase is refused");
+
+    assert_eq!(
+        decode_error.to_string(),
+        "a SHA-256 digest is 64 lowercase hex characters"
+    );
+}
+
+#[test]
+fn a_relative_path_splits_into_its_components() {
+    assert_eq!(
+        validate_relative_path("My Docs/notes/a.txt"),
+        Ok(vec!["My Docs", "notes", "a.txt"])
+    );
+    assert_eq!(validate_relative_path("..a"), Ok(vec!["..a"]));
+    assert_eq!(validate_relative_path("a\\b"), Ok(vec!["a\\b"]));
+}
+
+#[test]
+fn each_relative_path_rule_refuses_its_path() {
+    for (relative_path, path_error) in [
+        (String::new(), RelativePathError::EmptyComponent),
+        ("/etc/passwd".to_string(), RelativePathError::EmptyComponent),
+        ("a/".to_string(), RelativePathError::EmptyComponent),
+        ("a//b".to_string(), RelativePathError::EmptyComponent),
+        (".".to_string(), RelativePathError::DotComponent),
+        ("a/../../b".to_string(), RelativePathError::DotComponent),
+        ("a\0b".to_string(), RelativePathError::NulCharacter),
+        ("a".repeat(4097), RelativePathError::TooLong),
+        (
+            vec!["a"; 65].join("/"),
+            RelativePathError::TooManyComponents,
+        ),
+    ] {
+        assert_eq!(
+            validate_relative_path(&relative_path),
+            Err(path_error),
+            "{relative_path:?}"
+        );
+    }
+    assert_eq!(
+        validate_relative_path(&"a".repeat(4096)).map(|path_components| path_components.len()),
+        Ok(1)
+    );
+    assert_eq!(
+        validate_relative_path(&vec!["a"; 64].join("/"))
+            .map(|path_components| path_components.len()),
+        Ok(64)
+    );
+}
+
+#[test]
+fn an_entry_list_with_folders_before_their_files_gives_its_total() {
+    let transfer_entries = vec![
+        build_folder_entry("My Docs"),
+        build_file_entry("My Docs/a.txt", 10),
+        build_folder_entry("My Docs/notes"),
+        build_file_entry("My Docs/notes/b.txt", 5),
+        build_file_entry("shot.png", 7),
+    ];
+
+    assert_eq!(validate_transfer_entries(&transfer_entries), Ok(22));
+}
+
+#[test]
+fn each_entry_list_rule_refuses_its_list() {
+    let too_many_entries: Vec<TransferEntry> = (0..=MAX_TRANSFER_ENTRY_COUNT)
+        .map(|entry_index| build_file_entry(&format!("f{entry_index}"), 0))
+        .collect();
+    for (transfer_entries, entry_error) in [
+        (Vec::new(), TransferEntryError::NoEntries),
+        (
+            too_many_entries,
+            TransferEntryError::TooManyEntries {
+                entry_count: MAX_TRANSFER_ENTRY_COUNT + 1,
+            },
+        ),
+        (
+            vec![build_file_entry("../x", 1)],
+            TransferEntryError::InvalidPath {
+                entry_index: 0,
+                path_error: RelativePathError::DotComponent,
+            },
+        ),
+        (
+            vec![build_file_entry("a", 1), build_file_entry("a", 2)],
+            TransferEntryError::DuplicatePath {
+                first_entry_index: 0,
+                second_entry_index: 1,
+            },
+        ),
+        (
+            vec![TransferEntry {
+                byte_count: 3,
+                ..build_folder_entry("a")
+            }],
+            TransferEntryError::FolderWithBytes {
+                entry_index: 0,
+                byte_count: 3,
+            },
+        ),
+        (
+            vec![build_file_entry("a/b.txt", 1), build_folder_entry("a")],
+            TransferEntryError::ParentNotListed { entry_index: 0 },
+        ),
+        (
+            vec![build_file_entry("a", 1), build_file_entry("a/b.txt", 1)],
+            TransferEntryError::ParentNotListed { entry_index: 1 },
+        ),
+        (
+            vec![build_file_entry("a", u64::MAX), build_file_entry("b", 1)],
+            TransferEntryError::TotalByteCountOverflow,
+        ),
+    ] {
+        assert_eq!(
+            validate_transfer_entries(&transfer_entries),
+            Err(entry_error)
+        );
+    }
+}
+
+#[test]
+fn a_received_name_has_every_control_character_replaced_on_every_receiver() {
+    for receiver_os_family in [OsFamily::Posix, OsFamily::Windows] {
+        assert_eq!(
+            sanitize_received_name("a\u{1b}[201~b", receiver_os_family),
+            "a_[201~b"
+        );
+        assert_eq!(
+            sanitize_received_name("x\u{7f}\u{85}\u{202e}gpj.exe", receiver_os_family),
+            "x___gpj.exe"
+        );
+        assert_eq!(
+            sanitize_received_name("a\tb\nc", receiver_os_family),
+            "a_b_c"
+        );
+    }
+}
+
+#[test]
+fn a_received_name_keeps_the_characters_windows_refuses_on_a_posix_receiver() {
+    assert_eq!(
+        sanitize_received_name("a<b>c:d\"e\\f?g*h|i. ", OsFamily::Posix),
+        "a<b>c:d\"e\\f?g*h|i. "
+    );
+    assert_eq!(sanitize_received_name("CON", OsFamily::Posix), "CON");
+}
+
+#[test]
+fn a_received_name_follows_the_windows_rules_on_a_windows_receiver() {
+    for (received_name, written_name) in [
+        ("a<b>c:d\"e\\f?g*h|i", "a_b_c_d_e_f_g_h_i"),
+        ("report?.txt", "report_.txt"),
+        ("notes.", "notes_"),
+        ("notes ", "notes_"),
+        ("con", "_con"),
+        ("CON.txt", "_CON.txt"),
+        ("nul.tar.gz", "_nul.tar.gz"),
+        ("COM1 .log", "_COM1 .log"),
+        ("lpt\u{b9}", "_lpt\u{b9}"),
+        ("console.txt", "console.txt"),
+        ("COM10", "COM10"),
+    ] {
+        assert_eq!(
+            sanitize_received_name(received_name, OsFamily::Windows),
+            written_name,
+            "{received_name:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_name_that_is_not_utf8_has_each_bad_byte_replaced() {
+    use std::os::unix::ffi::OsStrExt;
+
+    assert_eq!(
+        convert_file_name_to_wire_text(std::ffi::OsStr::from_bytes(b"caf\xe9\xff.txt")),
+        "caf__.txt"
+    );
+    assert_eq!(
+        convert_file_name_to_wire_text(std::ffi::OsStr::from_bytes("日本.txt".as_bytes())),
+        "日本.txt"
+    );
+}
+
+#[test]
+fn a_chunk_head_spells_kind_entry_offset_and_flag() {
+    assert_eq!(
+        build_transfer_chunk_frame_head(2, 0x10_0000, false),
+        [3, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0x10, 0, 0, 0]
+    );
+    assert_eq!(
+        build_transfer_chunk_frame_head(u32::MAX, u64::MAX, true),
+        [3, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+    );
+}
+
+#[test]
+fn a_chunk_frame_reads_back_its_head_and_bytes() {
+    let mut frame_payload = build_transfer_chunk_frame_head(7, 1024, true).to_vec();
+    frame_payload.extend_from_slice(b"hello");
+
+    let chunk_frame = decode_transfer_chunk_frame(frame_payload).expect("the chunk reads");
+
+    assert_eq!(chunk_frame.get_entry_index(), 7);
+    assert_eq!(chunk_frame.get_byte_offset(), 1024);
+    assert!(chunk_frame.is_last_chunk());
+    assert_eq!(chunk_frame.get_chunk_bytes(), b"hello");
+}
+
+#[test]
+fn each_malformed_chunk_frame_is_refused_with_its_fault() {
+    let mut flag_two_payload = build_transfer_chunk_frame_head(0, 0, false).to_vec();
+    flag_two_payload[13] = 2;
+    let mut image_kind_payload = build_transfer_chunk_frame_head(0, 0, false).to_vec();
+    image_kind_payload[0] = 2;
+    let mut oversize_payload = build_transfer_chunk_frame_head(0, 0, false).to_vec();
+    oversize_payload.resize(
+        TRANSFER_CHUNK_FRAME_HEAD_BYTE_COUNT + MAX_TRANSFER_CHUNK_BYTE_COUNT + 1,
+        0,
+    );
+    for (frame_payload, decode_error) in [
+        (Vec::new(), TransferChunkDecodeError::Truncated),
+        (vec![3; 13], TransferChunkDecodeError::Truncated),
+        (
+            image_kind_payload,
+            TransferChunkDecodeError::WrongFrameKind { frame_kind: 2 },
+        ),
+        (
+            flag_two_payload,
+            TransferChunkDecodeError::InvalidLastChunkFlag { last_chunk_flag: 2 },
+        ),
+        (
+            oversize_payload,
+            TransferChunkDecodeError::ChunkTooLarge {
+                chunk_byte_count: MAX_TRANSFER_CHUNK_BYTE_COUNT + 1,
+            },
+        ),
+    ] {
+        assert_eq!(
+            decode_transfer_chunk_frame(frame_payload),
+            Err(decode_error)
+        );
+    }
+}
+
+#[test]
+fn a_chunk_of_exactly_the_largest_size_reads() {
+    let mut frame_payload = build_transfer_chunk_frame_head(0, 0, false).to_vec();
+    frame_payload.resize(
+        TRANSFER_CHUNK_FRAME_HEAD_BYTE_COUNT + MAX_TRANSFER_CHUNK_BYTE_COUNT,
+        9,
+    );
+
+    let chunk_frame = decode_transfer_chunk_frame(frame_payload).expect("the chunk reads");
+
+    assert_eq!(
+        chunk_frame.get_chunk_bytes().len(),
+        MAX_TRANSFER_CHUNK_BYTE_COUNT
+    );
+}
+
+#[test]
+fn a_transfer_client_frame_encodes_with_its_variant_name() {
+    let client_frame = TransferSenderFrame::EntryDone {
+        entry_index: 1,
+        sha256: Sha256Digest::from_bytes([0xab; 32]),
+    };
+
+    assert_eq!(
+        serde_json::to_value(&client_frame).expect("the frame encodes"),
+        serde_json::json!({"EntryDone": {"entry_index": 1, "sha256": "ab".repeat(32)}})
+    );
+}
+
+proptest! {
+    #[test]
+    fn every_chunk_head_and_body_reads_back_unchanged(
+        entry_index in any::<u32>(),
+        byte_offset in any::<u64>(),
+        is_last_chunk in any::<bool>(),
+        chunk_bytes in proptest::collection::vec(any::<u8>(), 0..4096),
+    ) {
+        let mut frame_payload =
+            build_transfer_chunk_frame_head(entry_index, byte_offset, is_last_chunk).to_vec();
+        frame_payload.extend_from_slice(&chunk_bytes);
+
+        let chunk_frame = decode_transfer_chunk_frame(frame_payload).expect("the chunk reads");
+
+        prop_assert_eq!(chunk_frame.get_entry_index(), entry_index);
+        prop_assert_eq!(chunk_frame.get_byte_offset(), byte_offset);
+        prop_assert_eq!(chunk_frame.is_last_chunk(), is_last_chunk);
+        prop_assert_eq!(chunk_frame.get_chunk_bytes(), chunk_bytes.as_slice());
+    }
+
+    #[test]
+    fn any_payload_reads_as_a_chunk_or_a_fault_without_panicking(
+        frame_payload in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        let _ = decode_transfer_chunk_frame(frame_payload);
+    }
+
+    #[test]
+    fn a_received_name_never_holds_a_control_character_or_a_windows_refused_one(
+        received_name in "\\PC{1,40}",
+    ) {
+        let windows_name = sanitize_received_name(&received_name, OsFamily::Windows);
+        let posix_name = sanitize_received_name(&received_name, OsFamily::Posix);
+
+        prop_assert!(!posix_name.chars().any(is_refused_character));
+        prop_assert!(!windows_name.chars().any(|name_character| is_refused_character(name_character)
+            || matches!(name_character, '<' | '>' | ':' | '"' | '/' | '\\' | '?' | '*' | '|')));
+        prop_assert!(!windows_name.ends_with(['.', ' ']));
+    }
+
+    #[test]
+    fn any_payload_that_reads_as_a_chunk_writes_back_to_the_same_bytes(
+        frame_payload in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        if let Ok(chunk_frame) = decode_transfer_chunk_frame(frame_payload.clone()) {
+            let mut written_payload = build_transfer_chunk_frame_head(
+                chunk_frame.get_entry_index(),
+                chunk_frame.get_byte_offset(),
+                chunk_frame.is_last_chunk(),
+            )
+            .to_vec();
+            written_payload.extend_from_slice(chunk_frame.get_chunk_bytes());
+            prop_assert_eq!(written_payload, frame_payload);
+        }
+    }
+
+    #[test]
+    fn an_accepted_relative_path_holds_no_empty_dot_or_nul_component(
+        relative_path in "[a./\\\\\\x00]{0,12}|\\PC{0,40}",
+    ) {
+        if let Ok(path_components) = validate_relative_path(&relative_path) {
+            prop_assert_eq!(path_components.join("/"), relative_path.clone());
+            for path_component in path_components {
+                prop_assert!(!path_component.is_empty());
+                prop_assert!(path_component != "." && path_component != "..");
+                prop_assert!(!path_component.contains('\0'));
+                prop_assert!(!path_component.contains('/'));
+            }
+        }
+    }
+
+    #[test]
+    fn only_64_lowercase_hex_characters_read_as_a_transfer_id(
+        hex_text in "[0-9a-fA-F]{60,68}|\\PC{0,70}",
+    ) {
+        let is_transfer_id_text = hex_text.len() == 64
+            && hex_text.bytes().all(|hex_byte| matches!(hex_byte, b'0'..=b'9' | b'a'..=b'f'));
+        match TransferId::parse_hex(&hex_text) {
+            Some(transfer_id) => {
+                prop_assert!(is_transfer_id_text);
+                prop_assert_eq!(transfer_id.to_string(), hex_text);
+            }
+            None => prop_assert!(!is_transfer_id_text),
+        }
+    }
+
+    #[test]
+    fn any_bytes_read_as_a_transfer_frame_or_an_error_without_panicking(
+        frame_bytes in proptest::collection::vec(any::<u8>(), 0..256),
+    ) {
+        let _ = serde_json::from_slice::<TransferSenderFrame>(&frame_bytes);
+        let _ = serde_json::from_slice::<TransferReceiverFrame>(&frame_bytes);
+        let _ = serde_json::from_slice::<DownloadOfferUpdate>(&frame_bytes);
+        let _ = serde_json::from_slice::<TransferFailure>(&frame_bytes);
+    }
+
+    #[test]
+    fn any_entry_list_is_accepted_or_refused_without_panicking(
+        relative_paths in proptest::collection::vec("[a./]{0,6}", 0..8),
+    ) {
+        let transfer_entries: Vec<TransferEntry> = relative_paths
+            .iter()
+            .map(|relative_path| build_file_entry(relative_path, 1))
+            .collect();
+
+        let _ = validate_transfer_entries(&transfer_entries);
+    }
+}
+
+#[test]
+fn transfer_id_parse_hex_reads_64_lowercase_hex_characters_and_nothing_else() {
+    let transfer_id = TransferId::from_bytes([0xab; 32]);
+    assert_eq!(TransferId::parse_hex(&"ab".repeat(32)), Some(transfer_id));
+    assert_eq!(TransferId::parse_hex(&"AB".repeat(32)), None);
+    assert_eq!(TransferId::parse_hex(&"ab".repeat(31)), None);
+    assert_eq!(TransferId::parse_hex(&format!("{}g", "a".repeat(63))), None);
+}
+
+#[test]
+fn pick_free_name_adds_the_first_free_number_before_the_extension() {
+    let taken_names: HashSet<String> = ["a.png", ".bashrc", "makefile", "makefile (2)"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    assert_eq!(pick_free_name("b.png", &taken_names), "b.png");
+    assert_eq!(pick_free_name("a.png", &taken_names), "a (2).png");
+    assert_eq!(pick_free_name(".bashrc", &taken_names), ".bashrc (2)");
+    assert_eq!(pick_free_name("Makefile", &taken_names), "Makefile (3)");
+}
+
+#[test]
+fn format_numbered_name_puts_the_number_before_the_extension() {
+    assert_eq!(format_numbered_name("report.pdf", 1), "report (1).pdf");
+    assert_eq!(
+        format_numbered_name("archive.tar.gz", 2),
+        "archive.tar (2).gz"
+    );
+    assert_eq!(format_numbered_name(".bashrc", 2), ".bashrc (2)");
+    assert_eq!(format_numbered_name("photos", 1), "photos (1)");
+}

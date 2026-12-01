@@ -86,14 +86,16 @@ use std::sync::{Arc, Mutex};
 
 use koshi_core::action::ActionReference;
 use koshi_core::attention::HeldPane;
+use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::event::{Event, HeldCommandRejection, RejectReason, SubscriberLagged};
 use koshi_core::ids::{CommandId, SessionId, SubscriberId};
 use koshi_core::mouse::MouseAnswer;
 use koshi_core::notification::{
     NotificationEntry, NotificationQueue, MAX_QUEUED_NOTIFICATION_COUNT,
 };
-use koshi_ipc::event::{SessionEvent, MAX_HOST_WRITE_BYTE_COUNT};
-use koshi_renderer::snapshot::{Delivery, RenderSnapshot};
+use koshi_ipc::event::{HeldDownloadOffer, SessionEvent, MAX_HOST_WRITE_BYTE_COUNT};
+use koshi_ipc::transfer::TransferId;
+use koshi_renderer::snapshot::{Delivery, DownloadOfferDelivery, RenderSnapshot};
 
 use crate::runtime::clipboard::encode_osc52_copy;
 use crate::runtime::delivery_queue::{create_delivery_queue, DeliveryReceiver, DeliverySender};
@@ -627,10 +629,11 @@ impl EventBus {
     }
 
     /// Put `snapshot`, `notification_queue`, the session's notification
-    /// queue, and `held_panes`, every pane the session holds, on desynced
-    /// subscriber `subscriber_id`'s queue and return it to live delivery,
-    /// reporting how many deliveries it missed and carrying the command
-    /// rejections it held.
+    /// queue, `held_panes`, every pane the session holds, and
+    /// `download_offers`, every pane download offered to the subscriber's
+    /// client that has not ended, on desynced subscriber `subscriber_id`'s
+    /// queue and return it to live delivery, reporting how many deliveries it
+    /// missed and carrying the command rejections it held.
     ///
     /// Returns the snapshot's frame number on the queue
     /// ([`DeliverySender::try_send_frame`]) once the snapshot is queued.
@@ -644,6 +647,7 @@ impl EventBus {
         render_snapshot: Box<RenderSnapshot>,
         notification_queue: Box<NotificationQueue>,
         held_panes: Vec<HeldPane>,
+        download_offers: Vec<DownloadOfferDelivery>,
     ) -> Option<u64> {
         let subscriber_index = self.find_subscriber_index(subscriber_id)?;
         let subscriber = &mut self.subscribers[subscriber_index];
@@ -676,6 +680,7 @@ impl EventBus {
                 held_panes,
                 held_command_rejections,
                 dropped_command_rejection_count,
+                download_offers,
             },
         ) {
             Ok(frame_number) => {
@@ -824,6 +829,48 @@ impl EventBus {
             }
             QueueDeliveryStatus::Skipped => false,
         }
+    }
+
+    /// Put [`Delivery::DownloadOffered`] for the offer `download_id` holding
+    /// `offer_summary` on a live subscriber's queue.
+    ///
+    /// Returns `true` when `subscriber_id` stays registered: the offer is on
+    /// its queue, or the subscriber is desynced and its next
+    /// [`Delivery::Snapshot`] names the offer. A full queue marks the
+    /// subscriber desynced. Returns `false` for a subscriber that is unknown
+    /// or whose receiver is gone, which is removed.
+    pub(crate) fn send_download_offer(
+        &mut self,
+        subscriber_id: SubscriberId,
+        download_id: TransferId,
+        offer_summary: DownloadOfferSummary,
+    ) -> bool {
+        let _ = self.try_send_delivery(
+            subscriber_id,
+            Delivery::DownloadOffered(DownloadOfferDelivery {
+                download_id_bytes: download_id.get_bytes(),
+                offer_summary,
+            }),
+        );
+        self.find_subscriber_index(subscriber_id).is_some()
+    }
+
+    /// Put [`Delivery::DownloadOfferWithdrawn`] for the offer `download_id` on
+    /// a live subscriber's queue. A full queue marks the subscriber desynced
+    /// and drops the delivery, and a missing, paused or disconnected
+    /// subscriber takes nothing: a desynced subscriber's next
+    /// [`Delivery::Snapshot`] does not name the offer.
+    pub(crate) fn send_download_offer_withdrawal(
+        &mut self,
+        subscriber_id: SubscriberId,
+        download_id: TransferId,
+    ) {
+        let _ = self.try_send_delivery(
+            subscriber_id,
+            Delivery::DownloadOfferWithdrawn {
+                download_id_bytes: download_id.get_bytes(),
+            },
+        );
     }
 
     /// Add `host_write` behind the host writes that wait for the terminal
@@ -1108,7 +1155,11 @@ fn hold_command_rejection(
 /// carrying the same command id, fired action, reason and hint. A
 /// [`Delivery::ClientActionRequested`] becomes
 /// [`SessionEvent::ClientActionRequested`] carrying the same number and
-/// action.
+/// action. A [`Delivery::DownloadOffered`] becomes
+/// [`SessionEvent::DownloadOffered`] and a
+/// [`Delivery::DownloadOfferWithdrawn`] becomes
+/// [`SessionEvent::DownloadOfferWithdrawn`], each carrying the id that its 32
+/// bytes hold.
 ///
 /// A [`Delivery::PanePlacementCommitted`] becomes
 /// [`SessionEvent::PanePlacementCommitted`] carrying the same command id,
@@ -1166,6 +1217,7 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
             held_panes,
             held_command_rejections,
             dropped_command_rejection_count,
+            download_offers,
             ..
         } => Some(SessionEvent::Resync {
             dropped_event_count: lag_report.dropped_event_count,
@@ -1173,6 +1225,10 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
             held_panes: held_panes.clone(),
             held_command_rejections: held_command_rejections.clone(),
             dropped_command_rejection_count: *dropped_command_rejection_count,
+            download_offers: download_offers
+                .iter()
+                .map(build_held_download_offer)
+                .collect(),
         }),
         Delivery::NotificationPosted {
             revision,
@@ -1214,6 +1270,27 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
             client_action_request_id: *client_action_request_id,
             action_reference: action_reference.clone(),
         }),
+        Delivery::DownloadOffered(download_offer_delivery) => {
+            let held_download_offer = build_held_download_offer(download_offer_delivery);
+            Some(SessionEvent::DownloadOffered {
+                download_id: held_download_offer.download_id,
+                offer_summary: held_download_offer.offer_summary,
+            })
+        }
+        Delivery::DownloadOfferWithdrawn { download_id_bytes } => {
+            Some(SessionEvent::DownloadOfferWithdrawn {
+                download_id: TransferId::from_bytes(*download_id_bytes),
+            })
+        }
+    }
+}
+
+/// The wire form of `download_offer_delivery`: the id its 32 bytes hold, and
+/// its summary.
+fn build_held_download_offer(download_offer_delivery: &DownloadOfferDelivery) -> HeldDownloadOffer {
+    HeldDownloadOffer {
+        download_id: TransferId::from_bytes(download_offer_delivery.download_id_bytes),
+        offer_summary: download_offer_delivery.offer_summary.clone(),
     }
 }
 

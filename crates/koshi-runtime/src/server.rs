@@ -52,6 +52,7 @@ use crate::{
     runtime::{
         bus::{EventBus, HostWrite, WriterHandoff},
         command::client_action::WaitingClientActions,
+        command::download_offer::{DownloadOffers, RemoteAttachment},
         delivery_queue::DeliveryReceiver,
         event::{RuntimeEvent, SessionEnding},
         mouse::HeldMouseButton,
@@ -360,6 +361,21 @@ pub struct Server {
     /// that runs in it, by pane, until the command's `D` or the pane's
     /// removal. Never carried across an image swap.
     pub(crate) command_started_at_by_pane_id: HashMap<PaneId, Instant>,
+    /// What the router's Hello said about each attached client from another
+    /// machine, by client: its transfer ticket and its grant. Filed at the
+    /// attach and removed with the client's record. A transfer connection
+    /// presenting the ticket acts for that client. Never carried across an
+    /// image swap.
+    pub(crate) remote_attachment_by_client_id: HashMap<ClientId, RemoteAttachment>,
+    /// The pane downloads that wait for their terminal or move their files
+    /// ([`offer_download`](Self::offer_download)). An image swap carries each
+    /// one ([`carry_out`](Self::carry_out), [`resume`](Self::resume)).
+    pub(crate) download_offers: DownloadOffers,
+    /// The client whose keys, paste, or mouse report last reached each pane
+    /// ([`record_client_input_in_pane`](Self::record_client_input_in_pane)),
+    /// by pane. An entry goes with its pane, and with its client's record.
+    /// Never carried across an image swap.
+    pub(crate) last_input_client_id_by_pane_id: HashMap<PaneId, ClientId>,
 }
 
 impl Server {
@@ -405,6 +421,9 @@ impl Server {
             saved_view_store: SavedViewStore::default(),
             device_reply_failure_warning: WarningRateLimiter::new(),
             command_started_at_by_pane_id: HashMap::new(),
+            remote_attachment_by_client_id: HashMap::new(),
+            download_offers: DownloadOffers::default(),
+            last_input_client_id_by_pane_id: HashMap::new(),
             app_layer,
             config,
             client_config,
@@ -495,6 +514,7 @@ impl Server {
             .collect();
         server.saved_view_store = body.saved_view_store;
         server.session_by_id = body.session_by_id;
+        server.restore_download_offers(body.download_offers, Instant::now());
         if source_resume_format <= NEWEST_FORMAT_WITH_RESIZE_DELTAS_BEFORE_PREFERRED {
             let pane_sizing = server.get_pane_sizing();
             for session in server.session_by_id.values_mut() {
@@ -706,6 +726,7 @@ impl Server {
                 }),
             saved_view_store: std::mem::take(&mut self.saved_view_store),
             left_running_child_process_ids: Vec::new(),
+            download_offers: self.list_carried_download_offers(),
         };
         Some((header, resume_body))
     }
@@ -875,11 +896,13 @@ impl Server {
                 .iter()
                 .map(|peer_snapshot| (peer_snapshot.client_id, peer_snapshot.typed_pane_id))
                 .collect();
+            let download_offers = self.list_client_download_offers(client_id);
             if let Some(queued_frame_number) = self.event_bus.try_resync(
                 desynced_subscriber_id,
                 Box::new(snapshot),
                 notification_queue,
                 held_panes,
+                download_offers,
             ) {
                 let frame_subscription = &mut self.subscriptions[subscription_index];
                 frame_subscription

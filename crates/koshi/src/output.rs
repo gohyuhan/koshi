@@ -44,6 +44,7 @@ use serde::Serialize;
 
 use koshi_core::registry::ActionRegistry;
 use koshi_core::resolve::{resolve_action, ResolveError};
+use koshi_core::utc_time::format_utc_timestamp;
 
 use crate::cli::{
     format_argument_verb_invocation, parse_action_reference_text, KeymapScope, OutputFormat,

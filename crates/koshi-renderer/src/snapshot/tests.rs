@@ -665,6 +665,7 @@ fn viewer_chrome_defaults_to_no_pointer_no_tab_offset_and_no_reconnect() {
             },
             notification_toast: None,
             keybinding_hint_popup: None,
+            file_upload_card: None,
         }
     );
 }

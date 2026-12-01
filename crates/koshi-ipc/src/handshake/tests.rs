@@ -75,8 +75,7 @@ fn build_hello_speaking(
         minimum_protocol_version,
         maximum_protocol_version,
         connection_token: build_expected_connection_token(),
-        is_remote: false,
-        granted_identity: None,
+        remote_caller: None,
     }
 }
 
@@ -85,16 +84,27 @@ fn build_good_hello() -> IpcRequestKind {
     build_hello_speaking(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION)
 }
 
-/// A Hello speaking this build's range, presenting the right token, saying
-/// `remote` and carrying `granted_identity` — the shape the router sends for a
-/// caller it accepted over TLS.
-fn build_remote_hello(granted_identity: Option<&str>) -> IpcRequestKind {
+/// The caller on another machine the router names for a grant handed to
+/// `granted_identity` that reaches one session.
+fn build_remote_caller(granted_identity: &str) -> RemoteCaller {
+    RemoteCaller {
+        granted_identity: granted_identity.to_string(),
+        grant_token_hash: "a".repeat(64),
+        has_whole_machine_grant: false,
+        transfer_ticket: Some(ConnectionToken::from_secret("ticket")),
+        grant_expires_at: None,
+    }
+}
+
+/// A Hello speaking this build's range, presenting the right token, and
+/// carrying the caller `build_remote_caller` builds for `granted_identity` —
+/// the shape the router sends for a caller it accepted over TLS.
+fn build_remote_hello(granted_identity: &str) -> IpcRequestKind {
     IpcRequestKind::Hello {
         minimum_protocol_version: MIN_PROTOCOL_VERSION,
         maximum_protocol_version: PROTOCOL_VERSION,
         connection_token: build_expected_connection_token(),
-        is_remote: true,
-        granted_identity: granted_identity.map(str::to_string),
+        remote_caller: Some(build_remote_caller(granted_identity)),
     }
 }
 
@@ -104,8 +114,7 @@ fn build_wrong_token_hello() -> IpcRequestKind {
         minimum_protocol_version: MIN_PROTOCOL_VERSION,
         maximum_protocol_version: PROTOCOL_VERSION,
         connection_token: ConnectionToken::from_secret("wrongToken"),
-        is_remote: false,
-        granted_identity: None,
+        remote_caller: None,
     }
 }
 
@@ -214,8 +223,7 @@ fn an_allowed_other_user_opens_the_gate_without_a_token() {
         minimum_protocol_version: MIN_PROTOCOL_VERSION,
         maximum_protocol_version: PROTOCOL_VERSION,
         connection_token: ConnectionToken::from_secret(""),
-        is_remote: false,
-        granted_identity: None,
+        remote_caller: None,
     };
 
     assert_eq!(gate.validate_request_kind(&hello), Ok(()));
@@ -411,8 +419,7 @@ fn an_out_of_range_hello_with_a_wrong_token_is_refused_for_the_version() {
         minimum_protocol_version: ABOVE_PROTOCOL_VERSION,
         maximum_protocol_version: ABOVE_PROTOCOL_VERSION,
         connection_token: ConnectionToken::from_secret("wrongToken"),
-        is_remote: false,
-        granted_identity: None,
+        remote_caller: None,
     };
 
     assert_eq!(
@@ -613,7 +620,7 @@ fn a_hello_saying_remote_marks_the_connection() {
     let mut gate = build_test_handshake();
 
     assert_eq!(
-        gate.validate_request_kind(&build_remote_hello(None)),
+        gate.validate_request_kind(&build_remote_hello("bob")),
         Ok(())
     );
 
@@ -624,7 +631,7 @@ fn a_hello_saying_remote_marks_the_connection() {
 fn a_second_hello_cannot_clear_the_remote_mark() {
     let mut gate = build_test_handshake();
     assert_eq!(
-        gate.validate_request_kind(&build_remote_hello(None)),
+        gate.validate_request_kind(&build_remote_hello("bob")),
         Ok(())
     );
 
@@ -642,7 +649,7 @@ fn a_second_hello_can_still_set_the_remote_mark() {
     assert_eq!(gate.validate_request_kind(&build_good_hello()), Ok(()));
 
     assert_eq!(
-        gate.validate_request_kind(&build_remote_hello(None)),
+        gate.validate_request_kind(&build_remote_hello("bob")),
         Ok(())
     );
 
@@ -656,8 +663,7 @@ fn a_refused_hello_saying_remote_does_not_mark_the_connection() {
         minimum_protocol_version: MIN_PROTOCOL_VERSION,
         maximum_protocol_version: PROTOCOL_VERSION,
         connection_token: ConnectionToken::from_secret("wrongToken"),
-        is_remote: true,
-        granted_identity: None,
+        remote_caller: Some(build_remote_caller("alice")),
     };
 
     assert_eq!(
@@ -680,8 +686,7 @@ fn a_refused_hello_saying_remote_leaves_the_gate_closed() {
         minimum_protocol_version: MIN_PROTOCOL_VERSION,
         maximum_protocol_version: PROTOCOL_VERSION,
         connection_token: ConnectionToken::from_secret("wrongToken"),
-        is_remote: true,
-        granted_identity: None,
+        remote_caller: Some(build_remote_caller("alice")),
     };
 
     assert_eq!(
@@ -699,8 +704,7 @@ fn an_allowed_other_users_hello_saying_remote_with_an_identity_records_neither()
         minimum_protocol_version: MIN_PROTOCOL_VERSION,
         maximum_protocol_version: PROTOCOL_VERSION,
         connection_token: ConnectionToken::from_secret(""),
-        is_remote: true,
-        granted_identity: Some("alice".to_string()),
+        remote_caller: Some(build_remote_caller("alice")),
     };
 
     assert_eq!(gate.validate_request_kind(&hello), Ok(()));
@@ -721,12 +725,43 @@ fn a_remote_hello_with_the_owners_token_records_its_identity_and_the_remote_orig
     let mut gate = build_test_handshake();
 
     assert_eq!(
-        gate.validate_request_kind(&build_remote_hello(Some("bob"))),
+        gate.validate_request_kind(&build_remote_hello("bob")),
         Ok(())
     );
 
-    assert_eq!(gate.get_client_origin(), ClientOrigin::Remote);
+    assert_eq!(
+        gate.get_client_origin(),
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false
+        }
+    );
     assert_eq!(gate.get_granted_identity(), Some("bob"));
+    assert_eq!(gate.get_remote_caller(), Some(&build_remote_caller("bob")));
+}
+
+#[test]
+fn a_remote_hello_of_a_whole_machine_grant_gives_that_grant_in_the_origin() {
+    let mut gate = build_test_handshake();
+    let whole_machine_caller = RemoteCaller {
+        has_whole_machine_grant: true,
+        ..build_remote_caller("bob")
+    };
+    let hello = IpcRequestKind::Hello {
+        minimum_protocol_version: MIN_PROTOCOL_VERSION,
+        maximum_protocol_version: PROTOCOL_VERSION,
+        connection_token: build_expected_connection_token(),
+        remote_caller: Some(whole_machine_caller.clone()),
+    };
+
+    assert_eq!(gate.validate_request_kind(&hello), Ok(()));
+
+    assert_eq!(
+        gate.get_client_origin(),
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true
+        }
+    );
+    assert_eq!(gate.get_remote_caller(), Some(&whole_machine_caller));
 }
 
 #[test]
@@ -759,53 +794,16 @@ fn a_local_hello_gives_the_origin_of_its_peers_account() {
 fn a_second_hello_does_not_change_the_recorded_identity() {
     let mut gate = build_test_handshake();
     assert_eq!(
-        gate.validate_request_kind(&build_remote_hello(Some("bob"))),
+        gate.validate_request_kind(&build_remote_hello("bob")),
         Ok(())
     );
 
     assert_eq!(
-        gate.validate_request_kind(&build_remote_hello(Some("eve"))),
-        Ok(())
-    );
-
-    assert_eq!(gate.get_granted_identity(), Some("bob"));
-}
-
-#[test]
-fn a_later_remote_hello_names_the_identity_an_earlier_one_left_unnamed() {
-    let mut gate = build_test_handshake();
-    assert_eq!(
-        gate.validate_request_kind(&build_remote_hello(None)),
-        Ok(())
-    );
-    assert_eq!(gate.get_granted_identity(), None);
-
-    assert_eq!(
-        gate.validate_request_kind(&build_remote_hello(Some("bob"))),
+        gate.validate_request_kind(&build_remote_hello("eve")),
         Ok(())
     );
 
     assert_eq!(gate.get_granted_identity(), Some("bob"));
-}
-
-#[test]
-fn a_hello_saying_local_records_no_identity_it_carries() {
-    let mut gate = build_test_handshake();
-    let hello = IpcRequestKind::Hello {
-        minimum_protocol_version: MIN_PROTOCOL_VERSION,
-        maximum_protocol_version: PROTOCOL_VERSION,
-        connection_token: build_expected_connection_token(),
-        is_remote: false,
-        granted_identity: Some("alice".to_string()),
-    };
-
-    assert_eq!(gate.validate_request_kind(&hello), Ok(()));
-
-    assert_eq!(gate.get_granted_identity(), None);
-    assert_eq!(
-        gate.get_client_origin(),
-        ClientOrigin::Local { is_same_user: true }
-    );
 }
 
 #[test]
@@ -815,8 +813,7 @@ fn a_hello_with_a_wrong_token_records_no_identity() {
         minimum_protocol_version: MIN_PROTOCOL_VERSION,
         maximum_protocol_version: PROTOCOL_VERSION,
         connection_token: ConnectionToken::from_secret("wrongToken"),
-        is_remote: true,
-        granted_identity: Some("alice".to_string()),
+        remote_caller: Some(build_remote_caller("alice")),
     };
 
     assert_eq!(
@@ -835,8 +832,7 @@ fn a_refused_other_users_hello_saying_remote_does_not_mark_the_connection() {
         minimum_protocol_version: MIN_PROTOCOL_VERSION,
         maximum_protocol_version: PROTOCOL_VERSION,
         connection_token: build_expected_connection_token(),
-        is_remote: true,
-        granted_identity: None,
+        remote_caller: Some(build_remote_caller("alice")),
     };
 
     assert_eq!(

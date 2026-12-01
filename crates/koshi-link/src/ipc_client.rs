@@ -698,6 +698,52 @@ pub fn fetch_session_overview_from_endpoint(
     }
 }
 
+/// Tell the session `session_id` of this user's in `runtime_directory` that
+/// the grants whose secrets hash to `grant_token_hashes` were revoked
+/// ([`IpcRequestKind::EndRemoteGrants`]), and wait for its
+/// `RemoteGrantsEnded` answer. A session met while it replaces its process
+/// image is asked again through its new image
+/// ([`run_session_exchange_across_restart`]). The connect and every write
+/// and read end by `answer_deadline`.
+///
+/// # Errors
+/// What the exchange gives. A refusal carries the session's own sentence
+/// through, and any other answer is an unexpected-reply error.
+pub fn end_remote_grants_in_session(
+    runtime_directory: &Path,
+    session_id: SessionId,
+    grant_token_hashes: &[String],
+    answer_deadline: Instant,
+) -> Result<(), CliError> {
+    run_session_exchange_across_restart(
+        runtime_directory,
+        None,
+        session_id,
+        None,
+        Some(answer_deadline),
+        |session_endpoint| {
+            let ipc_request = IpcRequest {
+                request_id: 2,
+                request_kind: IpcRequestKind::EndRemoteGrants {
+                    grant_token_hashes: grant_token_hashes.to_vec(),
+                },
+            };
+            match exchange_session_request(
+                session_endpoint,
+                session_id,
+                ipc_request,
+                Some(answer_deadline),
+            )? {
+                IpcResult::RemoteGrantsEnded => Ok(()),
+                IpcResult::Error(refusal) => Err(build_peer_refusal_error(&refusal)),
+                unexpected_result => {
+                    Err(talk::SESSION_PEER_WORDS.build_unexpected_reply_error(&unexpected_result))
+                }
+            }
+        },
+    )
+}
+
 /// Ask the running session `session_id` to describe its layout: each tab's
 /// split tree, and the rectangles each viewing client solves it to
 /// ([`SessionLayout`]). `tab` narrows the answer to one tab; absent, every
@@ -2801,7 +2847,7 @@ pub fn commit_prepared_request(
 /// reached is [`CliError::SessionAnswerTimedOut`]. Both halves keep that
 /// deadline. With `None`, the connect waits at most [`CONNECT_WAIT_DURATION`],
 /// and nothing ends the writes and reads early.
-fn open_session_exchange(
+pub(crate) fn open_session_exchange(
     endpoint: &EndpointFile,
     session_id: SessionId,
     ipc_request: IpcRequest,

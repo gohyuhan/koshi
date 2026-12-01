@@ -194,6 +194,7 @@ fn shutdown_stops_the_attached_control_socket_and_removes_its_endpoint_file() {
         Arc::clone(runtime.get_recent_event_ring()),
         None,
         None,
+        None,
     )
     .expect("serving");
     let endpoint_path = EndpointFile::resolve_endpoint_file_path(&runtime_directory, session_id);

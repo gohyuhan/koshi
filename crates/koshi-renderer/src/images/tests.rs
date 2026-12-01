@@ -1127,6 +1127,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
+        None,
         DrawnRows::Every,
         &mut placeholder_buffer,
     );
@@ -1160,6 +1161,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
+        None,
         DrawnRows::Every,
         &mut placement_buffer,
     );
@@ -1185,6 +1187,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         None,
         DrawnRows::Every,
         &mut native_buffer,
@@ -1213,6 +1216,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
+        None,
         DrawnRows::Every,
         &mut unavailable_buffer,
     );
@@ -1235,6 +1239,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
+        None,
         None,
         DrawnRows::Every,
         &mut other_unavailable_buffer,
@@ -1843,7 +1848,9 @@ fn an_image_the_open_client_chip_tooltip_meets_is_left_out_and_paints_again_once
             client_id: ClientId::new(),
             color_index,
             label: format!("peer-{color_index}"),
-            origin: ClientOrigin::Remote,
+            origin: ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
             typed_pane_id: None,
             recent_input_pane_ids: Vec::new(),
         })
@@ -1995,7 +2002,7 @@ fn an_image_the_open_notification_center_or_the_drawn_toast_meets_is_left_out() 
     assert_eq!(
         list_sorted_paint_targets(ViewerChrome {
             notification_toast: Some(NotificationToast {
-                has_focus_pane_control: false,
+                toast_control: None,
                 toast_position: ToastPosition::TopRight,
                 text_row_count: 2,
                 hidden_per_mille: 0,

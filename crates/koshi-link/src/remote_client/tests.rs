@@ -14,7 +14,7 @@ use std::net::TcpListener;
 use std::time::SystemTime;
 
 use koshi_core::text::MAX_REPORTED_TEXT_BYTE_COUNT;
-use koshi_ipc::protocol::{IpcErrorCode, IpcErrorPayload, IpcResponse};
+use koshi_ipc::protocol::{IpcErrorCode, IpcErrorPayload, IpcResponse, ProcessImageId};
 use koshi_ipc::wire::MaybeKnown;
 use koshi_test_support::fixtures::PREVIOUS_RELEASE_MALFORMED_REQUEST_ANSWER_TEXT;
 
@@ -1878,6 +1878,17 @@ fn a_selector_reads_in_a_message_as_its_id_or_its_display_name() {
     );
 }
 
+/// The bytes of a `Bridged` frame carrying `transfer_ticket`, then
+/// `session_frame_bytes`.
+fn build_bridged_frame_bytes(
+    transfer_ticket: Option<ConnectionToken>,
+    session_frame_bytes: Vec<u8>,
+) -> Vec<u8> {
+    let mut frame_bytes = serialize_server_frame(&RemoteServerFrame::Bridged { transfer_ticket });
+    frame_bytes.extend(session_frame_bytes);
+    frame_bytes
+}
+
 /// The reading half of a link whose server side sent `server_frame_bytes`.
 fn build_frame_reader(server_frame_bytes: Vec<u8>) -> FrameReader {
     build_remote_link(server_frame_bytes).0.frame_reader
@@ -1956,12 +1967,15 @@ fn a_forwarded_session_answer_parses_as_the_session_response() {
         code: IpcErrorCode::RequestFailed,
         message: "the session is ending".to_string(),
     };
-    let mut frame_reader = build_frame_reader(serialize_server_frame(&IpcResponse {
-        request_id: Some(1),
-        answer_result: IpcResult::Error(session_refusal.clone()),
-    }));
+    let mut frame_reader = build_frame_reader(build_bridged_frame_bytes(
+        Some(ConnectionToken::from_secret("ticket")),
+        serialize_server_frame(&IpcResponse {
+            request_id: Some(1),
+            answer_result: IpcResult::Error(session_refusal.clone()),
+        }),
+    ));
 
-    let incoming_response = read_forwarded_hello_answer(
+    let forwarded_hello_answer = read_forwarded_hello_answer(
         &mut frame_reader,
         "desk.local:7654",
         &SessionSelector::SessionName(String::from("quiet-lake")),
@@ -1969,11 +1983,57 @@ fn a_forwarded_session_answer_parses_as_the_session_response() {
     .expect("a session answer is handed back");
 
     assert_eq!(
-        incoming_response,
+        forwarded_hello_answer.hello_response,
         IncomingResponse {
             request_id: Some(1),
             answer_result: MaybeKnown::Known(IpcResult::Error(session_refusal)),
         }
+    );
+    assert_eq!(
+        forwarded_hello_answer.transfer_ticket,
+        Some(ConnectionToken::from_secret("ticket"))
+    );
+}
+
+#[test]
+fn a_first_forwarded_frame_that_is_neither_a_refusal_nor_bridged_is_refused() {
+    let mut frame_reader =
+        build_frame_reader(serialize_server_frame(&RemoteServerFrame::Welcome {
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        }));
+
+    let forwarded_answer_result = read_forwarded_hello_answer(
+        &mut frame_reader,
+        "desk.local:7654",
+        &SessionSelector::SessionName(String::from("quiet-lake")),
+    );
+
+    let Err(DialError::Refused(CliError::IpcUnavailable { detail })) = forwarded_answer_result
+    else {
+        panic!("expected a refusal, got {forwarded_answer_result:?}");
+    };
+    assert_eq!(
+        detail,
+        "the server answered the attach with a frame this attach cannot read"
+    );
+}
+
+#[test]
+fn a_link_that_ends_after_bridged_is_unreachable() {
+    let mut frame_reader = build_frame_reader(build_bridged_frame_bytes(None, Vec::new()));
+
+    let forwarded_answer_result = read_forwarded_hello_answer(
+        &mut frame_reader,
+        "desk.local:7654",
+        &SessionSelector::SessionName(String::from("quiet-lake")),
+    );
+
+    let Err(DialError::Unreachable(unreachable_error)) = forwarded_answer_result else {
+        panic!("expected an unreachable answer, got {forwarded_answer_result:?}");
+    };
+    assert_eq!(
+        unreachable_error.to_string(),
+        build_ipc_unavailable_error(IpcError::Disconnected).to_string()
     );
 }
 
@@ -1986,7 +2046,10 @@ fn a_forwarded_answer_that_parses_as_neither_is_refused_naming_the_parse_error()
         &serde_json::to_string(&welcome_frame).expect("a frame serializes"),
     )
     .expect_err("a Welcome is no session answer");
-    let mut frame_reader = build_frame_reader(serialize_server_frame(&welcome_frame));
+    let mut frame_reader = build_frame_reader(build_bridged_frame_bytes(
+        None,
+        serialize_server_frame(&welcome_frame),
+    ));
 
     let forwarded_answer_result = read_forwarded_hello_answer(
         &mut frame_reader,
@@ -2006,9 +2069,12 @@ fn a_forwarded_answer_that_parses_as_neither_is_refused_naming_the_parse_error()
 
 #[test]
 fn a_forwarded_answer_quoting_escape_bytes_is_refused_with_them_filtered_out() {
-    let mut frame_reader = build_frame_reader(serialize_server_frame(
-        &RawValue::from_string(r#"{"request_id":1,"\u001b[2Jx":1}"#.to_string())
-            .expect("the answer is JSON"),
+    let mut frame_reader = build_frame_reader(build_bridged_frame_bytes(
+        None,
+        serialize_server_frame(
+            &RawValue::from_string(r#"{"request_id":1,"\u001b[2Jx":1}"#.to_string())
+                .expect("the answer is JSON"),
+        ),
     ));
 
     let forwarded_answer_result = read_forwarded_hello_answer(
@@ -2030,9 +2096,12 @@ fn a_forwarded_answer_quoting_escape_bytes_is_refused_with_them_filtered_out() {
 
 #[test]
 fn a_forwarded_answer_from_a_session_of_koshi_0_4_0_names_the_step_on_the_serving_machine() {
-    let mut frame_reader = build_frame_reader(serialize_server_frame(
-        &RawValue::from_string(PREVIOUS_RELEASE_MALFORMED_REQUEST_ANSWER_TEXT.to_string())
-            .expect("the answer is JSON"),
+    let mut frame_reader = build_frame_reader(build_bridged_frame_bytes(
+        None,
+        serialize_server_frame(
+            &RawValue::from_string(PREVIOUS_RELEASE_MALFORMED_REQUEST_ANSWER_TEXT.to_string())
+                .expect("the answer is JSON"),
+        ),
     ));
 
     let forwarded_answer_result = read_forwarded_hello_answer(
@@ -2344,4 +2413,208 @@ fn a_format_1_store_naming_a_server_with_a_secret_loads_with_the_name_dropped() 
             .expect("the store on disk reads"),
         expected_server_store
     );
+}
+
+/// The bytes of each frame in `server_frames`, one after another.
+fn serialize_server_frames(server_frames: &[RemoteServerFrame]) -> Vec<u8> {
+    server_frames
+        .iter()
+        .flat_map(serialize_server_frame)
+        .collect()
+}
+
+/// The bytes of a session's Hello answer that accepts the connection.
+fn serialize_accepted_hello_answer() -> Vec<u8> {
+    serialize_server_frame(&IpcResponse {
+        request_id: Some(1),
+        answer_result: IpcResult::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            build_version: "0.9.9".to_string(),
+            process_image_id: ProcessImageId::generate(),
+        },
+    })
+}
+
+/// The selector every transfer connection test names: `quiet-lake`.
+fn build_transfer_session_selector() -> SessionSelector {
+    SessionSelector::SessionName(String::from("quiet-lake"))
+}
+
+/// The Welcome a server speaking this build's remote protocol sends.
+fn build_current_welcome() -> RemoteServerFrame {
+    RemoteServerFrame::Welcome {
+        remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+    }
+}
+
+#[test]
+fn a_transfer_connection_reports_each_wait_then_opens_on_the_welcome_and_the_session_answer() {
+    let mut server_frame_bytes = serialize_server_frames(&[
+        RemoteServerFrame::TransferWaiting {
+            live_transfer_connection_count: 4,
+        },
+        build_current_welcome(),
+    ]);
+    server_frame_bytes.extend(serialize_accepted_hello_answer());
+    let mut frame_reader = build_frame_reader(server_frame_bytes);
+    let mut reported_wait_counts = Vec::new();
+
+    read_transfer_connection_answers(
+        &mut frame_reader,
+        RemoteServerFrame::TransferWaiting {
+            live_transfer_connection_count: 4,
+        },
+        "desk.local:7654",
+        &build_transfer_session_selector(),
+        |live_transfer_connection_count| reported_wait_counts.push(live_transfer_connection_count),
+    )
+    .expect("a Welcome and an accepting Hello answer open the connection");
+
+    assert_eq!(reported_wait_counts, vec![4, 4]);
+}
+
+#[test]
+fn a_transfer_ticket_no_live_attach_holds_is_refused_naming_the_ended_attach() {
+    let mut frame_reader = build_frame_reader(Vec::new());
+
+    let refusal = read_transfer_connection_answers(
+        &mut frame_reader,
+        RemoteServerFrame::Refused {
+            message: remote_wire::REMOTE_REFUSED.to_string(),
+            remote_protocol_version: Some(REMOTE_PROTOCOL_VERSION),
+        },
+        "desk.local:7654",
+        &build_transfer_session_selector(),
+        |_| panic!("no wait is reported"),
+    )
+    .expect_err("an unknown ticket is refused");
+
+    let DialError::Refused(CliError::Runtime { detail }) = refusal else {
+        panic!("expected a refusal, got {refusal:?}");
+    };
+    assert_eq!(
+        detail,
+        "the server desk.local:7654 did not admit the transfer connection: the attach that \
+         holds its ticket has ended"
+    );
+}
+
+#[test]
+fn a_transfer_connection_refused_while_the_router_restarts_reads_as_restarting() {
+    let mut frame_reader = build_frame_reader(Vec::new());
+
+    let refusal = read_transfer_connection_answers(
+        &mut frame_reader,
+        RemoteServerFrame::Refused {
+            message: ROUTER_RESTARTING_MESSAGE.to_string(),
+            remote_protocol_version: None,
+        },
+        "desk.local:7654",
+        &build_transfer_session_selector(),
+        |_| panic!("no wait is reported"),
+    )
+    .expect_err("a restarting router refuses");
+
+    let DialError::Restarting(CliError::IpcUnavailable { detail }) = refusal else {
+        panic!("expected a restarting answer, got {refusal:?}");
+    };
+    assert_eq!(detail, ROUTER_RESTARTING_MESSAGE);
+}
+
+#[test]
+fn a_transfer_connection_whose_session_does_not_answer_after_the_welcome_names_that_session() {
+    let mut frame_reader =
+        build_frame_reader(serialize_server_frame(&RemoteServerFrame::Refused {
+            message: SESSION_NOT_ANSWERING_MESSAGE.to_string(),
+            remote_protocol_version: None,
+        }));
+
+    let refusal = read_transfer_connection_answers(
+        &mut frame_reader,
+        build_current_welcome(),
+        "desk.local:7654",
+        &build_transfer_session_selector(),
+        |_| panic!("no wait is reported"),
+    )
+    .expect_err("a session that does not answer refuses");
+
+    let DialError::Refused(CliError::Runtime { detail }) = refusal else {
+        panic!("expected a refusal, got {refusal:?}");
+    };
+    assert_eq!(
+        detail,
+        "session quiet-lake did not answer on the server desk.local:7654"
+    );
+}
+
+#[test]
+fn a_transfer_connection_whose_session_refuses_the_hello_carries_that_refusal() {
+    let mut frame_reader = build_frame_reader(serialize_server_frame(&IpcResponse {
+        request_id: Some(1),
+        answer_result: IpcResult::Error(IpcErrorPayload {
+            code: IpcErrorCode::BadToken,
+            message: "this ticket is bound to another client".to_string(),
+        }),
+    }));
+
+    let refusal = read_transfer_connection_answers(
+        &mut frame_reader,
+        build_current_welcome(),
+        "desk.local:7654",
+        &build_transfer_session_selector(),
+        |_| panic!("no wait is reported"),
+    )
+    .expect_err("a refused Hello refuses the connection");
+
+    let DialError::Refused(CliError::ConnectionTokenRefused { detail }) = refusal else {
+        panic!("expected a token refusal, got {refusal:?}");
+    };
+    assert_eq!(detail, "this ticket is bound to another client");
+}
+
+#[test]
+fn a_transfer_connection_whose_welcome_names_a_version_this_build_does_not_speak_is_refused() {
+    let mut frame_reader = build_frame_reader(Vec::new());
+
+    let refusal = read_transfer_connection_answers(
+        &mut frame_reader,
+        RemoteServerFrame::Welcome {
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION + 1,
+        },
+        "desk.local:7654",
+        &build_transfer_session_selector(),
+        |_| panic!("no wait is reported"),
+    )
+    .expect_err("an unknown version is refused");
+
+    let DialError::Refused(CliError::Runtime { detail }) = refusal else {
+        panic!("expected a refusal, got {refusal:?}");
+    };
+    assert_eq!(
+        detail,
+        format!(
+            "server desk.local:7654 settled on remote protocol version {}, which this koshi \
+             does not speak: it speaks {MIN_REMOTE_PROTOCOL_VERSION} to {REMOTE_PROTOCOL_VERSION}",
+            REMOTE_PROTOCOL_VERSION + 1
+        )
+    );
+}
+
+#[test]
+fn a_transfer_connection_that_ends_after_the_welcome_is_unreachable() {
+    let mut frame_reader = build_frame_reader(Vec::new());
+
+    let refusal = read_transfer_connection_answers(
+        &mut frame_reader,
+        build_current_welcome(),
+        "desk.local:7654",
+        &build_transfer_session_selector(),
+        |_| panic!("no wait is reported"),
+    )
+    .expect_err("a link that ends is unreachable");
+
+    let DialError::Unreachable(CliError::IpcUnavailable { detail }) = refusal else {
+        panic!("expected an unreachable link, got {refusal:?}");
+    };
+    assert_eq!(detail, "ipc peer disconnected");
 }

@@ -145,7 +145,7 @@ impl<'a> TooltipClient<'a> {
         match self {
             Self::Viewer { .. } => "you",
             Self::Peer(peer_snapshot) => match peer_snapshot.origin {
-                ClientOrigin::Remote => "remote",
+                ClientOrigin::Remote { .. } => "remote",
                 ClientOrigin::Local { is_same_user: true } => "this account",
                 ClientOrigin::Local {
                     is_same_user: false,

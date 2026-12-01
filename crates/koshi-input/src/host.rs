@@ -277,4 +277,41 @@ pub enum Event {
     /// The Kitty keyboard enhancements the terminal reports as active, as the
     /// flag bits of its `CSI ? flags u` answer.
     KeyboardEnhancementFlags(u8),
+    /// One message of the kitty drag-and-drop protocol (`OSC 72`).
+    DragAndDrop(DragAndDropMessage),
+}
+
+/// One message of the kitty drag-and-drop protocol,
+/// `OSC 72 ; metadata ; payload ST`, as the terminal sent it. The metadata is
+/// a `:`-separated list of `key=value` pairs with one-letter keys.
+///
+/// Example: `ESC ] 72 ; t=M:x=3:y=4 ; text/uri-list ESC \` gives the message
+/// type `b'M'`, the metadata values `[(b'x', 3), (b'y', 4)]` and the payload
+/// `text/uri-list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragAndDropMessage {
+    /// The value of the `t` key: `b'm'` for a drag over the window or a
+    /// drag that left it, `b'M'` for a drop, `b'r'` for data the client
+    /// asked for, `b'R'` for a request that failed, or another byte the
+    /// terminal sent.
+    pub message_type: u8,
+    /// Every other `key=value` pair, in the order sent, each value a decimal
+    /// integer.
+    pub metadata_values: Vec<(u8, i64)>,
+    /// The bytes after the second `;`, or no bytes when the message has no
+    /// second `;`.
+    pub payload: Vec<u8>,
+}
+
+impl DragAndDropMessage {
+    /// The value of the first metadata pair whose key is `metadata_key`, or
+    /// `None` when the message carries no such pair. Example: `b'x'` in
+    /// `t=r:x=2:m=1` gives `Some(2)`.
+    #[must_use]
+    pub fn find_metadata_value(&self, metadata_key: u8) -> Option<i64> {
+        self.metadata_values
+            .iter()
+            .find(|(value_key, _)| *value_key == metadata_key)
+            .map(|(_, metadata_value)| *metadata_value)
+    }
 }

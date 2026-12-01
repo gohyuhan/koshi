@@ -7,7 +7,10 @@
 //! entry, newest first, and its last content row holds the label
 //! `Clear all`. Each card's top border holds its dismiss button `✕`, and
 //! the card of an entry about a pane holds `↗` left of it while the session
-//! holds the pane, or `pane closed` once it is gone. A `24`-column center:
+//! holds the pane, or `pane closed` once it is gone. The card of a download
+//! offer holds ` Save` and ` Decline` in place of `✕`, drawn only on a card
+//! at least [`MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT`] columns wide:
+//! `┌─── Save Decline ───┐`. A `24`-column center:
 //!
 //! ```text
 //! ┌──────────────────────┐   top border
@@ -30,7 +33,8 @@
 //!
 //! The toast is a box of the same width in one corner of the pane area. Its
 //! top border holds the close control, with the focus control ` ↗ ` left of
-//! it for an entry about a pane the session holds. Its first body row holds
+//! it for an entry about a pane the session holds, or the save and decline
+//! controls ` Save` and ` Decline` for a download offer. Its first body row holds
 //! the entry's header, and up to [`MAX_TOAST_TEXT_ROW_COUNT`] rows of its
 //! text sit under that row:
 //!
@@ -56,6 +60,7 @@ use koshi_core::geometry::{Point, Rect, Size};
 use koshi_core::ids::PaneId;
 use koshi_core::notification::{
     NotificationEntry, NotificationId, NotificationSeverity, NotificationSource,
+    NotificationSubject,
 };
 use ratatui::layout::Rect as RatatuiRect;
 use ratatui::style::Style;
@@ -130,6 +135,24 @@ const NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_COLUMN_COUNT: u16 = 3;
 /// The columns a card's focus button `↗` sits left of its dismiss button: 2,
 /// with one blank column between them.
 const CARD_FOCUS_PANE_BUTTON_DISMISS_COLUMN_OFFSET: u16 = 2;
+
+/// The save control on the top border of a card or a toast about a download
+/// offer, left of the decline control.
+pub(crate) const DOWNLOAD_SAVE_CONTROL_TEXT: &str = " Save";
+
+/// The columns [`DOWNLOAD_SAVE_CONTROL_TEXT`] takes.
+const DOWNLOAD_SAVE_CONTROL_COLUMN_COUNT: u16 = 5;
+
+/// The decline control on the top border of a card or a toast about a
+/// download offer, left of the dismiss or close control.
+pub(crate) const DOWNLOAD_DECLINE_CONTROL_TEXT: &str = " Decline";
+
+/// The columns [`DOWNLOAD_DECLINE_CONTROL_TEXT`] takes.
+const DOWNLOAD_DECLINE_CONTROL_COLUMN_COUNT: u16 = 8;
+
+/// The narrowest card or toast whose top border draws the save and decline
+/// controls: 20 columns, which leave the corner and one `─` left of ` Save`.
+pub const MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT: u16 = 20;
 
 /// The text on the top border of the card of an entry about a pane the
 /// session no longer holds, ending right before the dismiss button's blank
@@ -297,10 +320,29 @@ pub struct NotificationToastLayout {
     /// `None` while any of its cells lies past the side edge.
     pub close_rect: Option<Rect>,
     /// The focus control ` ↗ ` on the top border, where this frame draws it.
-    /// `None` for a toast with no focus control
-    /// ([`NotificationToast::has_focus_pane_control`](crate::snapshot::NotificationToast::has_focus_pane_control)),
+    /// `None` for a toast whose control is not [`ToastControl::FocusPane`],
     /// and while any of its cells lies past the side edge.
     pub focus_pane_rect: Option<Rect>,
+    /// The save control ` Save` on the top border, where this frame draws
+    /// it. `None` for a toast whose control is not
+    /// [`ToastControl::DownloadAnswer`], for a box under
+    /// [`MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT`] columns, and while any of
+    /// its cells lies past the side edge.
+    pub save_download_rect: Option<Rect>,
+    /// The decline control ` Decline` on the top border, where this frame
+    /// draws it, under the same conditions as `save_download_rect`.
+    pub decline_download_rect: Option<Rect>,
+}
+
+/// What the top border of a toast holds left of its close control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastControl {
+    /// The focus control ` ↗ `: the toast shows an entry about a pane the
+    /// session holds.
+    FocusPane,
+    /// The save control ` Save` and the decline control ` Decline`: the
+    /// toast shows a download offer this viewer has not answered.
+    DownloadAnswer,
 }
 
 /// Whether `frame_layout` has room for the box of the toast
@@ -345,7 +387,9 @@ pub fn has_notification_toast_room(frame_layout: FrameLayout<'_>) -> bool {
 ///
 /// A toast of no text row at `top-right` over a pane area at `(0, 1)` `80x22`
 /// sits at `(56, 1)` `24x3`, with its close control at `(75, 1)` and, for a
-/// toast about a pane, its focus control at `(72, 1)`. Half hidden, it draws
+/// toast about a pane, its focus control at `(72, 1)`. A toast about a
+/// download offer has its save control at `(62, 1)` and its decline control at
+/// `(67, 1)`. Half hidden, it draws
 /// its 12 left columns at `(68, 1)`, and both controls lie past the edge. A toast of 2 text rows
 /// over a pane area 4 rows tall keeps 1 text row.
 #[must_use]
@@ -423,16 +467,25 @@ pub fn find_drawn_notification_toast_layout(
             )
         })
     };
+    let download_answer_rects = match notification_toast.toast_control {
+        Some(ToastControl::DownloadAnswer) => compute_toast_download_answer_rects(toast_rect),
+        Some(ToastControl::FocusPane) | None => None,
+    };
     Some(NotificationToastLayout {
         toast_rect,
         drawn_rect,
         first_drawn_box_column,
         close_rect: find_drawn_control_rect(compute_toast_close_rect(toast_rect)),
-        focus_pane_rect: if notification_toast.has_focus_pane_control {
-            find_drawn_control_rect(compute_toast_focus_pane_rect(toast_rect))
-        } else {
-            None
+        focus_pane_rect: match notification_toast.toast_control {
+            Some(ToastControl::FocusPane) => {
+                find_drawn_control_rect(compute_toast_focus_pane_rect(toast_rect))
+            }
+            Some(ToastControl::DownloadAnswer) | None => None,
         },
+        save_download_rect: download_answer_rects
+            .and_then(|(save_rect, _)| find_drawn_control_rect(save_rect)),
+        decline_download_rect: download_answer_rects
+            .and_then(|(_, decline_rect)| find_drawn_control_rect(decline_rect)),
     })
 }
 
@@ -711,11 +764,14 @@ pub struct NotificationCenterEntry {
 
 /// What the top border of an entry's card holds left of its dismiss button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CardPaneControl {
+pub enum CardControl {
     /// The focus button `↗`, which focuses this pane.
     FocusPane(PaneId),
     /// The text `pane closed`: the session no longer holds the pane.
     PaneClosed,
+    /// The save button `Save` and the decline button `Decline` of a
+    /// download offer.
+    DownloadAnswer,
 }
 
 /// Two entries are equal when their entries and whether their panes are gone
@@ -758,27 +814,29 @@ impl NotificationCenterEntry {
 
     /// What the card's top border holds left of its dismiss button: the focus
     /// button for the pane the entry is about while the session holds it,
-    /// `pane closed` once it is gone, and `None` for an entry about no pane
-    /// ([`NotificationEntry::find_subject_pane_id`]).
+    /// `pane closed` once it is gone, the save and decline buttons for a
+    /// download offer, and `None` for every other entry.
     #[must_use]
-    pub fn find_card_pane_control(&self) -> Option<CardPaneControl> {
-        let pane_id = self.notification_entry.find_subject_pane_id()?;
-        if self.is_subject_pane_closed {
-            Some(CardPaneControl::PaneClosed)
-        } else {
-            Some(CardPaneControl::FocusPane(pane_id))
+    pub fn find_card_control(&self) -> Option<CardControl> {
+        match self.notification_entry.subject? {
+            NotificationSubject::Pane { .. } if self.is_subject_pane_closed => {
+                Some(CardControl::PaneClosed)
+            }
+            NotificationSubject::Pane { pane_id, .. } => Some(CardControl::FocusPane(pane_id)),
+            NotificationSubject::DownloadOffer { .. } => Some(CardControl::DownloadAnswer),
+            NotificationSubject::Client(_) => None,
         }
     }
 
     /// The pane the card's focus button `↗` focuses: the pane the entry is
     /// about while the session holds it. `None` for an entry about no pane
     /// and for a card that shows `pane closed`
-    /// ([`find_card_pane_control`](Self::find_card_pane_control)).
+    /// ([`find_card_control`](Self::find_card_control)).
     #[must_use]
     pub fn find_focus_pane_id(&self) -> Option<PaneId> {
-        match self.find_card_pane_control()? {
-            CardPaneControl::FocusPane(pane_id) => Some(pane_id),
-            CardPaneControl::PaneClosed => None,
+        match self.find_card_control()? {
+            CardControl::FocusPane(pane_id) => Some(pane_id),
+            CardControl::PaneClosed | CardControl::DownloadAnswer => None,
         }
     }
 
@@ -831,7 +889,7 @@ impl NotificationCenterEntry {
 ///
 /// [`add_newest_center_entry`](Self::add_newest_center_entry),
 /// [`remove_center_entry_at`](Self::remove_center_entry_at),
-/// [`clear_center_entries`](Self::clear_center_entries) and
+/// [`retain_center_entries`](Self::retain_center_entries) and
 /// [`mark_subject_panes_closed`](Self::mark_subject_panes_closed) are the
 /// only changes to the entries. Each of the first three drops the counted rows
 /// and the kept body rows, and the fourth drops the kept body rows.
@@ -923,9 +981,13 @@ impl NotificationCenterEntries {
         Some(removed_entry)
     }
 
-    /// Remove every entry, and drop the counted rows and the kept body rows.
-    pub fn clear_center_entries(&mut self) {
-        self.center_entries.clear();
+    /// Keep only the entries `should_keep` gives `true` for, in their order,
+    /// and drop the counted rows and the kept body rows.
+    pub fn retain_center_entries(
+        &mut self,
+        should_keep: impl FnMut(&NotificationCenterEntry) -> bool,
+    ) {
+        self.center_entries.retain(should_keep);
         self.clear_counted_rows();
     }
 
@@ -1176,20 +1238,20 @@ impl NotificationView<'_> {
                 NotificationCenterRow::CardTopBorder(center_entry) => Some(NotificationCardRow {
                     notification_id: center_entry.get_notification_entry().notification_id,
                     is_top_border: true,
-                    focus_pane_id: center_entry.find_focus_pane_id(),
+                    card_control: center_entry.find_card_control(),
                 }),
                 NotificationCenterRow::CardHeader(notification_entry)
                 | NotificationCenterRow::CardBottomBorder(notification_entry) => {
                     Some(NotificationCardRow {
                         notification_id: notification_entry.notification_id,
                         is_top_border: false,
-                        focus_pane_id: None,
+                        card_control: None,
                     })
                 }
                 NotificationCenterRow::CardText { center_entry, .. } => Some(NotificationCardRow {
                     notification_id: center_entry.get_notification_entry().notification_id,
                     is_top_border: false,
-                    focus_pane_id: None,
+                    card_control: None,
                 }),
                 NotificationCenterRow::StatusText(_) => None,
             })
@@ -1298,8 +1360,9 @@ fn compute_status_text_column_count(body_column_count: u16) -> u16 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationCenterRow<'a> {
     /// The top border of an entry's card, which holds its dismiss button and,
-    /// for an entry about a pane, `↗` or `pane closed`
-    /// ([`NotificationCenterEntry::find_card_pane_control`]).
+    /// for an entry about a pane, `↗` or `pane closed`, or for a download
+    /// offer, `Save` and `Decline`
+    /// ([`NotificationCenterEntry::find_card_control`]).
     CardTopBorder(&'a NotificationCenterEntry),
     /// The header row of an entry's card ([`format_notification_header`]).
     CardHeader(&'a NotificationEntry),
@@ -1441,17 +1504,28 @@ pub fn find_notification_card_row_range(
     Some(card_start_row..card_row_ends[newest_first_entry_index])
 }
 
-/// The card under one cell of the center's body, and whether the cell is its
-/// dismiss button or its focus button.
+/// The card under one cell of the center's body, and the button the cell is
+/// part of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotificationCardHit {
     /// The entry whose card is under the cell.
     pub notification_id: NotificationId,
-    /// Whether the cell is the card's dismiss button `✕`.
-    pub is_on_dismiss_button: bool,
-    /// The pane the card's focus button `↗` names while the cell is that
-    /// button, or `None` on every other cell.
-    pub focus_pane_id: Option<PaneId>,
+    /// The button of the card's top border under the cell, or `None` on
+    /// every other cell.
+    pub pressed_button: Option<CardButton>,
+}
+
+/// A button on the top border of a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardButton {
+    /// The dismiss button `✕`.
+    Dismiss,
+    /// The focus button `↗`, which names this pane.
+    FocusPane(PaneId),
+    /// The save button `Save` of a download offer.
+    SaveDownload,
+    /// The decline button `Decline` of a download offer.
+    DeclineDownload,
 }
 
 /// The card one body row of the center draws.
@@ -1462,11 +1536,10 @@ pub struct NotificationCardRow {
     /// Whether the row is the card's top border, which holds its dismiss
     /// button `✕`.
     pub is_top_border: bool,
-    /// The pane the focus button `↗` on this top border names, or `None`
-    /// on a row that draws no focus button: every row but the top border,
-    /// and the top border of a card that is not about a pane the session
-    /// holds ([`NotificationCenterEntry::find_focus_pane_id`]).
-    pub focus_pane_id: Option<PaneId>,
+    /// What this top border holds left of its dismiss button
+    /// ([`NotificationCenterEntry::find_card_control`]), or `None` on every
+    /// row but the top border.
+    pub card_control: Option<CardControl>,
 }
 
 /// The rows the center's body draws for one body size, scroll and dropped
@@ -1500,9 +1573,13 @@ pub struct NotificationCenterBodyRows {
 /// row `card_rows` has no item for.
 ///
 /// The dismiss button is the cell 4 columns in from the card's right edge on
-/// its top border: column `18` of a `22`-column card. The focus button is
+/// its top border: column `18` of a `22`-column card. The card of a
+/// download offer has no dismiss button. The focus button is
 /// the cell 2 columns left of it, column `16`, on a top border that names a
-/// focus pane.
+/// focus pane. On the top border of a download offer at least
+/// [`MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT`] columns wide, the word
+/// `Decline` takes columns `10` to `16` and the word `Save` columns `5` to
+/// `8`.
 #[must_use]
 pub fn find_notification_card_at(
     card_rows: &[Option<NotificationCardRow>],
@@ -1515,13 +1592,36 @@ pub fn find_notification_card_at(
     }
     let body_row_index = usize::from(resting_point.row - body_rect.origin.row);
     let card_row = card_rows.get(body_row_index).copied().flatten()?;
+    let pressed_column = resting_point.column;
+    let pressed_button = if !card_row.is_top_border {
+        None
+    } else if pressed_column == compute_card_dismiss_button_column(body_rect)
+        && card_row.card_control != Some(CardControl::DownloadAnswer)
+    {
+        Some(CardButton::Dismiss)
+    } else {
+        match card_row.card_control {
+            Some(CardControl::FocusPane(pane_id))
+                if pressed_column == compute_card_focus_pane_button_column(body_rect) =>
+            {
+                Some(CardButton::FocusPane(pane_id))
+            }
+            Some(CardControl::DownloadAnswer) => compute_card_download_answer_columns(body_rect)
+                .and_then(|(save_columns, decline_columns)| {
+                    if save_columns.contains(&pressed_column) {
+                        Some(CardButton::SaveDownload)
+                    } else if decline_columns.contains(&pressed_column) {
+                        Some(CardButton::DeclineDownload)
+                    } else {
+                        None
+                    }
+                }),
+            _ => None,
+        }
+    };
     Some(NotificationCardHit {
         notification_id: card_row.notification_id,
-        is_on_dismiss_button: card_row.is_top_border
-            && resting_point.column == compute_card_dismiss_button_column(body_rect),
-        focus_pane_id: card_row
-            .focus_pane_id
-            .filter(|_| resting_point.column == compute_card_focus_pane_button_column(body_rect)),
+        pressed_button,
     })
 }
 
@@ -1570,6 +1670,59 @@ pub(crate) fn compute_toast_focus_pane_rect(toast_rect: Rect) -> Rect {
 pub(crate) fn compute_card_focus_pane_button_column(body_rect: Rect) -> u16 {
     compute_card_dismiss_button_column(body_rect)
         .saturating_sub(CARD_FOCUS_PANE_BUTTON_DISMISS_COLUMN_OFFSET)
+}
+
+/// The screen columns of the words `Save` and `Decline` on the top border of
+/// a download offer's card that spans `body_rect`'s columns: `Decline` ends 2
+/// columns left of the dismiss button, and `Save` ends 2 columns left of
+/// `Decline`. `None` for a card under
+/// [`MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT`] columns, whose top border
+/// draws neither word.
+///
+/// A body at `(57, 4)` `22x17` gives `62..66` and `67..74`, and the
+/// 22-column top border reads `┌─── Save Decline ───┐`.
+pub(crate) fn compute_card_download_answer_columns(
+    body_rect: Rect,
+) -> Option<(Range<u16>, Range<u16>)> {
+    if body_rect.size.column_count < MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT {
+        return None;
+    }
+    let decline_end_column = compute_card_dismiss_button_column(body_rect) - 1;
+    let decline_start_column = decline_end_column - (DOWNLOAD_DECLINE_CONTROL_COLUMN_COUNT - 1);
+    let save_end_column = decline_start_column - 1;
+    let save_start_column = save_end_column - (DOWNLOAD_SAVE_CONTROL_COLUMN_COUNT - 1);
+    Some((
+        save_start_column..save_end_column,
+        decline_start_column..decline_end_column,
+    ))
+}
+
+/// The save control ` Save` and the decline control ` Decline` on the top
+/// border of the toast whose box is `toast_rect`: the decline control ends
+/// where the close control starts ([`compute_toast_close_rect`]), and the save
+/// control ends where the decline control starts. `None` for a box under
+/// [`MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT`] columns. A `24`-column box at
+/// `(56, 1)` gives `(62, 1)` `5x1` and `(67, 1)` `8x1`, and its top border
+/// reads `┌───── Save Decline ✕ ─┐`.
+pub(crate) fn compute_toast_download_answer_rects(toast_rect: Rect) -> Option<(Rect, Rect)> {
+    if toast_rect.size.column_count < MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT {
+        return None;
+    }
+    let close_rect = compute_toast_close_rect(toast_rect);
+    let decline_start_column = close_rect.origin.column - DOWNLOAD_DECLINE_CONTROL_COLUMN_COUNT;
+    let save_start_column = decline_start_column - DOWNLOAD_SAVE_CONTROL_COLUMN_COUNT;
+    Some((
+        build_row_rect(
+            save_start_column,
+            toast_rect.origin.row,
+            DOWNLOAD_SAVE_CONTROL_COLUMN_COUNT,
+        ),
+        build_row_rect(
+            decline_start_column,
+            toast_rect.origin.row,
+            DOWNLOAD_DECLINE_CONTROL_COLUMN_COUNT,
+        ),
+    ))
 }
 
 /// A one-row rect at `(start_column, row)`, `column_count` columns wide.

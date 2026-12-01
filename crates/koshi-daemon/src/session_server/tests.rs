@@ -200,6 +200,7 @@ fn assert_socket_serves_carried_recent_events(
 fn attach_test_client(server: &mut Server) -> AttachAccepted {
     let (attach_response_sender, attach_response_receiver) = mpsc::channel();
     let _ = server.handle_runtime_event(RuntimeEvent::IpcAttach {
+        remote_attachment: None,
         resume_client_id: None,
         resume_token: None,
         viewport_size: STARTING_VIEWPORT,
@@ -1753,6 +1754,7 @@ fn build_empty_carried_state(session_start: &SessionStart) -> (ResumeHeader, Res
         carried_quit: None,
         saved_view_store: SavedViewStore::default(),
         left_running_child_process_ids: Vec::new(),
+        download_offers: Vec::new(),
     };
     (resume_header, resume_body)
 }
@@ -2248,8 +2250,7 @@ fn connect_greeted_session(session_start: &SessionStart) -> (FrameReader, FrameW
                 minimum_protocol_version: MIN_PROTOCOL_VERSION,
                 maximum_protocol_version: PROTOCOL_VERSION,
                 connection_token: endpoint_file.connection_token,
-                is_remote: false,
-                granted_identity: None,
+                remote_caller: None,
             },
         })
         .expect("send the Hello");

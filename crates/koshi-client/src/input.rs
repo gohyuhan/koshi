@@ -63,8 +63,8 @@ use koshi_renderer::snapshot::{
 };
 
 use crate::{
-    is_focused_pane_floating, Client, FloatingPaneMoveSelection, LinkStatus, PaneMoveMode,
-    PlacementInputAction, PlacementTargetOutcome,
+    is_focused_pane_floating, Client, DownloadAnswer, FileUploadAction, FloatingPaneMoveSelection,
+    LinkStatus, PaneMoveMode, PlacementInputAction, PlacementTargetOutcome,
 };
 
 #[cfg(test)]
@@ -105,7 +105,9 @@ const BASE_INPUT_MODES: &[LockMode] = &[LockMode::Normal, LockMode::Locked];
 
 /// The viewer-local submodes the keybinding hint popup opens over, in the
 /// order the first one on owns the keyboard.
-const UNDER_POPUP_LOCAL_INPUT_MODES: [LockMode; 5] = [
+const UNDER_POPUP_LOCAL_INPUT_MODES: [LockMode; 7] = [
+    LockMode::FileUploadQuestion,
+    LockMode::FileUploadProgress,
     LockMode::FloatingPaneTray,
     LockMode::NotificationCenter,
     LockMode::PanePlacement,
@@ -159,11 +161,17 @@ pub(crate) fn find_requested_client_action_modes(
         ClientActionKind::ClearNotifications
         | ClientActionKind::SelectNewerNotification
         | ClientActionKind::SelectOlderNotification
-        | ClientActionKind::DismissSelectedNotification => RunsIn(&[LockMode::NotificationCenter]),
+        | ClientActionKind::DismissSelectedNotification
+        | ClientActionKind::SaveSelectedDownload
+        | ClientActionKind::DeclineSelectedDownload => RunsIn(&[LockMode::NotificationCenter]),
         ClientActionKind::CloseNotificationCenter => Ends(LockMode::NotificationCenter),
         ClientActionKind::ToggleKeybindingHintPopup => RunsIn(&LockMode::ALL),
         ClientActionKind::ScrollKeybindingHintPopup(_) => RunsIn(&[LockMode::KeybindingHintPopup]),
         ClientActionKind::CloseKeybindingHintPopup => Ends(LockMode::KeybindingHintPopup),
+        ClientActionKind::UploadPastedFiles => RunsIn(&[LockMode::FileUploadQuestion]),
+        ClientActionKind::PastePastedText => Ends(LockMode::FileUploadQuestion),
+        ClientActionKind::StopFileUpload => Ends(LockMode::FileUploadProgress),
+        ClientActionKind::UploadClipboardImage => RunsIn(BASE_INPUT_MODES),
     }
 }
 
@@ -356,16 +364,20 @@ impl Client {
     /// Return the keymap mode that owns this viewer's keyboard with the
     /// keybinding hint popup closed.
     ///
-    /// The floating pane tray, the open notification center, pane placement
-    /// mode, the move chooser, and floating pane move mode are local submodes
-    /// layered over the stored normal or locked mode
+    /// The file upload card, the floating pane tray, the open notification
+    /// center, pane placement mode, the move chooser, and floating pane move
+    /// mode are local submodes layered over the stored normal or locked mode
     /// ([`find_viewer_local_input_mode`](Self::find_viewer_local_input_mode)).
     /// Entering one changes key resolution only; it does not change the
-    /// session lock state. A submode owns the keyboard only while the viewer
-    /// is [`LinkStatus::Linked`]: with no link, the stored base mode does, and
-    /// `<C-q>` in the default keymap reaches `core:quit`.
+    /// session lock state. The file upload card's mode owns the keyboard
+    /// whatever the link does. Every other submode owns it only while the
+    /// viewer is [`LinkStatus::Linked`]: with no link, the stored base mode
+    /// does, and `<C-q>` in the default keymap reaches `core:quit`.
     #[must_use]
     pub(crate) fn get_input_mode_under_keybinding_hint_popup(&self) -> LockMode {
+        if let Some(file_upload_card_mode) = self.find_file_upload_card_mode() {
+            return file_upload_card_mode;
+        }
         if self.link_status != LinkStatus::Linked {
             return self.lock_mode;
         }
@@ -376,7 +388,9 @@ impl Client {
     }
 
     /// Return the local submode on: `KeybindingHintPopup` while the
-    /// keybinding hint popup is open, `FloatingPaneTray` while the floating
+    /// keybinding hint popup is open, `FileUploadQuestion` or
+    /// `FileUploadProgress` while that file upload card shows,
+    /// `FloatingPaneTray` while the floating
     /// pane tray is open, `NotificationCenter` while the notification center
     /// is open, `PanePlacement` while pane placement mode is active,
     /// `PaneMoveChoice` while the move chooser is on, and
@@ -404,6 +418,9 @@ impl Client {
                 matches!(self.pane_move_mode, Some(PaneMoveMode::FloatingPaneMove(_)))
             }
             LockMode::KeybindingHintPopup => self.keybinding_hint_popup.is_some(),
+            LockMode::FileUploadQuestion | LockMode::FileUploadProgress => {
+                self.find_file_upload_card_mode() == Some(lock_mode)
+            }
         }
     }
 
@@ -638,6 +655,8 @@ impl Client {
                 | ClientActionKind::SelectNewerNotification
                 | ClientActionKind::SelectOlderNotification
                 | ClientActionKind::DismissSelectedNotification
+                | ClientActionKind::SaveSelectedDownload
+                | ClientActionKind::DeclineSelectedDownload
         );
         let is_keybinding_hint_popup_action = client_action_kind.is_keybinding_hint_popup_action();
         let is_floating_pane_tray_open = self.floating_pane_tray.is_some();
@@ -747,6 +766,14 @@ impl Client {
                 self.dismiss_selected_notification(mouse_frame);
                 PlacementInputAction::Consumed
             }
+            ClientActionKind::SaveSelectedDownload => {
+                self.answer_selected_download(DownloadAnswer::Save, mouse_frame);
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::DeclineSelectedDownload => {
+                self.answer_selected_download(DownloadAnswer::Decline, mouse_frame);
+                PlacementInputAction::Consumed
+            }
             ClientActionKind::ToggleKeybindingHintPopup => {
                 self.toggle_keybinding_hint_popup(mouse_frame.is_some_and(|mouse_frame| {
                     is_focused_pane_floating(
@@ -756,6 +783,18 @@ impl Client {
                 }));
                 PlacementInputAction::Consumed
             }
+            ClientActionKind::UploadPastedFiles => PlacementInputAction::FileUpload {
+                file_upload_action: FileUploadAction::UploadPastedFiles,
+            },
+            ClientActionKind::PastePastedText => PlacementInputAction::FileUpload {
+                file_upload_action: FileUploadAction::PastePastedText,
+            },
+            ClientActionKind::StopFileUpload => PlacementInputAction::FileUpload {
+                file_upload_action: FileUploadAction::StopFileUpload,
+            },
+            ClientActionKind::UploadClipboardImage => PlacementInputAction::FileUpload {
+                file_upload_action: FileUploadAction::UploadClipboardImage,
+            },
             ClientActionKind::CloseKeybindingHintPopup => {
                 self.close_keybinding_hint_popup();
                 PlacementInputAction::Consumed
@@ -1482,7 +1521,11 @@ impl Client {
     /// any open key sequence, and yields `Discard`. A chord that binds nothing
     /// in the open keybinding hint popup, with no sequence open, closes the
     /// popup and yields `Discard`: a plain `a` over normal mode closes the
-    /// popup, and no pane gets `a`.
+    /// popup, and no pane gets `a`. Under a file upload card, a sequence whose
+    /// first chord the card's mode binds resolves in the card's mode, and every
+    /// other sequence resolves in the base mode: `Esc` on the progress card fires
+    /// `core:stop-file-upload`, and `a` over normal mode yields
+    /// `PassThrough('a')`, which the attachment holds.
     ///
     /// `input_read_stamp` is the read that brought `chord`. A sequence `chord`
     /// opens hides its hint until the read's `read_at` plus the keymap's
@@ -1500,8 +1543,12 @@ impl Client {
             self.pending_key_sequence = None;
             return KeyOutcome::Discard;
         }
-        let active_input_mode = self.get_active_input_mode();
         let open_key_sequence = self.pending_key_sequence.take();
+        let first_chord = match open_key_sequence.as_ref() {
+            Some(open_key_sequence) => open_key_sequence.sequence.list_chords()[0],
+            None => chord,
+        };
+        let active_input_mode = self.find_key_resolution_mode(first_chord);
 
         // In locked base mode the unlock chord fires before the keymap is
         // read. While placement mode owns the keyboard, this check is skipped
@@ -1602,6 +1649,34 @@ impl Client {
         }
     }
 
+    /// The keymap mode that resolves a key sequence whose first chord is
+    /// `first_chord`: the mode that owns the keyboard
+    /// ([`get_active_input_mode`](Self::get_active_input_mode)), except under a
+    /// file upload card. There, a sequence whose first chord the card's mode
+    /// binds, alone or as a prefix, resolves in the card's mode, and every other
+    /// sequence resolves in the stored base mode. Example: on the question card,
+    /// `Enter` resolves in `file-upload-question`, and `<C-t>` resolves in
+    /// `normal`, where it fires `core:new-tab`.
+    fn find_key_resolution_mode(&self, first_chord: KeyChord) -> LockMode {
+        let active_input_mode = self.get_active_input_mode();
+        if !matches!(
+            active_input_mode,
+            LockMode::FileUploadQuestion | LockMode::FileUploadProgress
+        ) {
+            return active_input_mode;
+        }
+        let first_chord_match = self
+            .keymap_catalog
+            .match_sequence(active_input_mode, &KeySequence::from(first_chord));
+        if first_chord_match.exact_bound_action.is_some()
+            || first_chord_match.has_longer_key_sequence
+        {
+            active_input_mode
+        } else {
+            self.lock_mode
+        }
+    }
+
     /// How long until an open sequence's earlier deadline: its ambiguity
     /// deadline or its hint deadline. A sequence with neither, a prefix-only
     /// sequence whose hint shows, returns `None`. While an input event this
@@ -1650,9 +1725,11 @@ impl Client {
                 .is_some_and(|ambiguity_deadline| ambiguity_deadline <= current_time)
         });
         let fired_bound_action = due_key_sequence.and_then(|due_key_sequence| {
+            let key_resolution_mode =
+                self.find_key_resolution_mode(due_key_sequence.sequence.list_chords()[0]);
             let bound_action = self
                 .keymap_catalog
-                .match_sequence(self.get_active_input_mode(), &due_key_sequence.sequence)
+                .match_sequence(key_resolution_mode, &due_key_sequence.sequence)
                 .exact_bound_action?;
             self.rearm_continuous_sequence_prefix(
                 &bound_action,

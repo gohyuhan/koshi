@@ -2465,6 +2465,7 @@ fn frame_hints_follow_the_viewers_own_mode() {
             "Toggle Pane Fullscreen",
             "Toggle Pane Pinned",
             "Undock Pane",
+            "Upload Clipboard Image",
         ]
         .map(|hint_label| (hint_label.to_string(), false))
     );
@@ -2475,6 +2476,7 @@ fn frame_hints_follow_the_viewers_own_mode() {
             ("Quit", false),
             ("Toggle Keybinding Hint Popup", false),
             ("Unlock", true),
+            ("Upload Clipboard Image", false),
         ]
         .map(|(hint_label, is_pinned)| (hint_label.to_string(), is_pinned))
     );

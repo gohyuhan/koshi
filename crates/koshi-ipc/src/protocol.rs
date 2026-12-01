@@ -17,7 +17,11 @@
 
 use std::fmt;
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
+use crate::transfer::{
+    DownloadRefusal, HeldPrefix, TransferEntry, TransferFailure, TransferId, UploadRefusal,
+};
 use koshi_core::action::ActionReference;
 use koshi_core::attention::HeldPane;
 use koshi_core::command::{
@@ -91,7 +95,7 @@ pub fn compute_agreed_protocol_version(
 ///   the endpoint file and the socket.
 ///   `serde_json::to_string(&IpcRequestKind::build_hello_request(connection_token))`
 ///   yields `{"Hello":{"minimum_protocol_version":6,"maximum_protocol_version":6,
-///   "connection_token":"k7Qx…","is_remote":false,"granted_identity":null}}`,
+///   "connection_token":"k7Qx…","remote_caller":null}}`,
 ///   secret included.
 /// - `Debug` and `Display` write `***`. A token that reaches a log line, a
 ///   trace, or an error dump reveals nothing.
@@ -400,7 +404,8 @@ pub enum IpcRequestKind {
     ///
     /// A second Hello on an open connection is checked and answered the same
     /// way. It settles the connection's version again from its own range, and
-    /// an `is_remote` of `true` and a `granted_identity` stay set from then on.
+    /// the `remote_caller` of the first accepted Hello that carried one stays
+    /// the connection's caller from then on.
     Hello {
         /// The lowest protocol version the caller speaks.
         minimum_protocol_version: u32,
@@ -408,21 +413,18 @@ pub enum IpcRequestKind {
         maximum_protocol_version: u32,
         /// The secret read from the endpoint file.
         connection_token: ConnectionToken,
-        /// Whether the connection this Hello opens carries a caller on
-        /// another machine. The router sets it on the local connection it
-        /// opens for a remote caller. It changes nothing about whether the
-        /// Hello is accepted. A session records it only from a Hello that
-        /// presented the session owner's token
-        /// ([`Handshake`](crate::handshake::Handshake)), as the origin of every
-        /// client attached on this connection.
-        is_remote: bool,
-        /// The identity of the grant a caller on another machine attached
-        /// with, which the router sets beside `is_remote`. `None` on every
-        /// other connection, and when the field is absent. A session records it
-        /// only from a Hello that presented the session owner's token and set
-        /// `is_remote`, and the client takes its label from it
-        /// ([`resolve_client_label`](koshi_core::client::resolve_client_label)).
-        granted_identity: Option<String>,
+        /// The caller on another machine that the connection this Hello opens
+        /// carries. The router sets it on the local connection it opens for a
+        /// remote caller, and it is `None` on every other connection. It
+        /// changes nothing about whether the Hello is accepted. A session
+        /// records it only from a Hello that presented the session owner's
+        /// token ([`Handshake`](crate::handshake::Handshake)): it gives every
+        /// client attached on this connection the origin
+        /// [`ClientOrigin::Remote`](koshi_core::client::ClientOrigin::Remote)
+        /// and the label
+        /// [`resolve_client_label`](koshi_core::client::resolve_client_label)
+        /// makes from `granted_identity`.
+        remote_caller: Option<RemoteCaller>,
     },
     /// Join the session as a viewing client: the server mints the client,
     /// subscribes it to the session's event stream, and answers with
@@ -847,11 +849,122 @@ pub enum IpcRequestKind {
     /// Example: `Prepare(SubmitCommand(Quit))`, answered `Prepared`, then a
     /// closed connection: the session never quits.
     Prepare(Box<IpcRequestKind>),
+    /// Open an upload, or resume one, on this connection: the session makes
+    /// the staging folder for `upload_id`, checks the names and the free
+    /// space, and answers [`IpcResult::UploadOpened`] with the bytes each
+    /// entry already holds, or [`IpcResult::UploadRefused`]. After
+    /// `UploadOpened`, the connection carries this upload alone: chunk frames
+    /// and [`TransferSenderFrame`](crate::transfer::TransferSenderFrame)s from
+    /// the caller, and
+    /// [`TransferReceiverFrame`](crate::transfer::TransferReceiverFrame)s from the
+    /// session.
+    ///
+    /// The session takes it from a caller on this machine, from a caller on
+    /// another machine whose grant reaches the whole machine, and from a
+    /// caller on another machine whose transfer ticket names a client
+    /// attached to this session. Every other caller gets
+    /// [`UploadRefusal::NotAllowed`].
+    ///
+    /// The same `upload_id` again resumes the upload, under the credential
+    /// that started it: the grant's token hash, or the account of this machine.
+    OpenUpload {
+        /// The id the caller made for this upload: 256 random bits.
+        upload_id: TransferId,
+        /// The files and folders, parents before their children.
+        transfer_entries: Vec<TransferEntry>,
+        /// The sum of the entries' byte counts.
+        total_byte_count: u64,
+    },
+    /// Offer the files and folders at `source_paths` to one attached
+    /// terminal of this session, for the pane `pane_id`. It travels inside a
+    /// [`Prepare`](Self::Prepare), and the session takes it only from the
+    /// account that runs the session, on this machine.
+    ///
+    /// The session walks the paths, picks the receiving terminal, puts
+    /// [`SessionEvent::DownloadOffered`](crate::event::SessionEvent::DownloadOffered)
+    /// on that terminal's queue, and answers [`IpcResult::DownloadOffered`],
+    /// [`IpcResult::DownloadAlreadyHere`] or [`IpcResult::DownloadRefused`].
+    /// After `DownloadOffered`, the connection carries this offer alone: the
+    /// session writes
+    /// [`DownloadOfferUpdate`](crate::transfer::DownloadOfferUpdate) frames,
+    /// and the caller writes nothing. A connection that ends withdraws the
+    /// offer.
+    ///
+    /// The same `download_id` again binds the caller to the offer of that id,
+    /// such as an offer that a session restart kept.
+    OfferDownload {
+        /// The id the caller made for this offer: 256 random bits.
+        download_id: TransferId,
+        /// The pane the caller runs in.
+        pane_id: PaneId,
+        /// The absolute paths of the files and folders to offer, in the order
+        /// the caller named them.
+        source_paths: Vec<String>,
+        /// The terminal `--client` names, or `None` to let the session pick
+        /// the terminal.
+        #[serde(deserialize_with = "Option::deserialize")]
+        receiving_client_id: Option<ClientId>,
+    },
+    /// Open the download of an offer on this connection, or resume it: the
+    /// caller is the terminal the offer was made to, on a transfer connection
+    /// whose transfer ticket names it. The session answers
+    /// [`IpcResult::DownloadOpened`] or [`IpcResult::DownloadRefused`]. After
+    /// `DownloadOpened`, the connection carries this download alone: chunk
+    /// frames and [`TransferSenderFrame`](crate::transfer::TransferSenderFrame)s
+    /// from the session, and
+    /// [`TransferReceiverFrame`](crate::transfer::TransferReceiverFrame)s from
+    /// the caller.
+    OpenDownload {
+        /// The id of the offer.
+        download_id: TransferId,
+        /// The bytes the caller holds of each entry, in entry order, or empty
+        /// for a download that starts from byte `0`.
+        held_byte_count_by_entry: Vec<u64>,
+    },
+    /// Decline the offer `download_id`, on the attached connection of the
+    /// terminal it was made to. The session ends the offer, and nothing
+    /// answers.
+    DeclineDownload {
+        /// The id of the offer.
+        download_id: TransferId,
+        /// Why this terminal cannot receive the offer, or `None` when the
+        /// person declined it. The offer ends `Failed` with this failure, or
+        /// `Declined` for `None`.
+        receive_failure: Option<TransferFailure>,
+    },
+    /// Download the files and folders at `remote_paths` on this connection: a
+    /// connection the router bridged for a caller whose grant reaches the
+    /// whole machine. A relative path starts at the home folder of the
+    /// account that runs the session. The session answers
+    /// [`IpcResult::DownloadOpened`] or [`IpcResult::DownloadRefused`], then
+    /// sends the bytes as for `OpenDownload`.
+    RequestDownload {
+        /// The id the caller made for this download: 256 random bits.
+        download_id: TransferId,
+        /// The paths of the files and folders to download, in the order the
+        /// caller named them.
+        remote_paths: Vec<String>,
+        /// What the caller holds of each file from an earlier run. The session
+        /// sends a file from its held count when the SHA-256 of the same
+        /// first bytes of its own file matches, and from byte `0` otherwise.
+        held_prefixes: Vec<HeldPrefix>,
+    },
     /// Run the request that [`Prepare`](Self::Prepare) handed the session on
     /// this connection. The answer is the held request's own answer, under
     /// this request's `request_id`. With nothing held, the session refuses it
     /// with [`IpcErrorCode::RequestFailed`] and the connection keeps serving.
     Commit,
+    /// The grants whose secrets hash to `grant_token_hashes` stopped
+    /// standing: the router revoked them. A terminal on another machine that
+    /// one of them admitted cannot attach again with it. The answer is
+    /// [`IpcResult::RemoteGrantsEnded`]. The router sends it to every session
+    /// of this user's after a revoke. A caller on another machine is refused
+    /// with [`IpcErrorCode::RequestFailed`].
+    EndRemoteGrants {
+        /// The hashes of the revoked secrets, as the token store keeps them:
+        /// 64 lowercase hex characters each.
+        grant_token_hashes: Vec<String>,
+    },
 }
 
 /// The input fields of a client's newest painted frame, named when the client
@@ -920,19 +1033,49 @@ pub struct ClientActionRefusal {
 /// and 3 bytes more do not.
 pub const MAX_CLIPBOARD_COPY_PART_BYTE_COUNT: usize = 12_582_774;
 
+/// A caller on another machine, as the router's remote listener admitted it.
+/// The router writes it into the session-plane Hello of every connection it
+/// opens for that caller: the attach connection, and each transfer connection
+/// the caller opens with the attach's transfer ticket.
+///
+/// A field this build does not know is ignored. Every field below is required:
+/// a misspelled name is the missing-field error for the name it displaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCaller {
+    /// The identity the caller's grant was handed to, as
+    /// [`sanitize_client_label`](koshi_core::client::sanitize_client_label)
+    /// gives it.
+    pub granted_identity: String,
+    /// The hash of the grant's secret, as the token store keeps it: 64
+    /// lowercase hex characters. Two connections of one grant carry the same
+    /// hash, and connections of two grants carry different hashes.
+    pub grant_token_hash: String,
+    /// `true` when the grant reaches every session of this machine
+    /// (`TokenScope::HostWide`), and `false` when it reaches one session.
+    pub has_whole_machine_grant: bool,
+    /// The transfer ticket the router minted when it admitted the caller's
+    /// attach. The attach connection and every transfer connection opened with
+    /// that ticket carry the same value. `None` on a connection a
+    /// [`RemoteClientFrame::OpenTransfer`](crate::remote_wire::RemoteClientFrame::OpenTransfer)
+    /// opened: that connection holds no attach and no ticket.
+    pub transfer_ticket: Option<ConnectionToken>,
+    /// When the grant stops working on its own, or `None` when it never
+    /// does. A revoke can end the grant before it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub grant_expires_at: Option<SystemTime>,
+}
+
 impl IpcRequestKind {
     /// The Hello this build opens a connection with: the versions it speaks,
     /// [`MIN_PROTOCOL_VERSION`] then [`PROTOCOL_VERSION`], the connection
-    /// token the
-    /// caller presents, `is_remote` set to `false`, and no `granted_identity`.
+    /// token the caller presents, and no `remote_caller`.
     #[must_use]
     pub fn build_hello_request(connection_token: ConnectionToken) -> IpcRequestKind {
         IpcRequestKind::Hello {
             minimum_protocol_version: MIN_PROTOCOL_VERSION,
             maximum_protocol_version: PROTOCOL_VERSION,
             connection_token,
-            is_remote: false,
-            granted_identity: None,
+            remote_caller: None,
         }
     }
 
@@ -966,7 +1109,13 @@ impl IpcRequestKind {
             IpcRequestKind::RunClientAction { .. } => "RunClientAction",
             IpcRequestKind::ClientActionAnswer { .. } => "ClientActionAnswer",
             IpcRequestKind::Prepare(_) => "Prepare",
+            IpcRequestKind::OpenUpload { .. } => "OpenUpload",
+            IpcRequestKind::OfferDownload { .. } => "OfferDownload",
+            IpcRequestKind::OpenDownload { .. } => "OpenDownload",
+            IpcRequestKind::DeclineDownload { .. } => "DeclineDownload",
+            IpcRequestKind::RequestDownload { .. } => "RequestDownload",
             IpcRequestKind::Commit => "Commit",
+            IpcRequestKind::EndRemoteGrants { .. } => "EndRemoteGrants",
         }
     }
 }
@@ -1130,6 +1279,52 @@ pub enum IpcResult {
     /// Answers [`IpcRequestKind::Prepare`]: the session holds the request, and
     /// runs it when [`IpcRequestKind::Commit`] arrives.
     Prepared,
+    /// Answers [`IpcRequestKind::OpenUpload`]: the upload is open on this
+    /// connection.
+    UploadOpened {
+        /// The bytes the staging folder already holds for each entry, in entry
+        /// order: `0` for a fresh upload and for each folder. The caller sends
+        /// each file from its held count.
+        held_byte_count_by_entry: Vec<u64>,
+    },
+    /// Answers [`IpcRequestKind::OpenUpload`]: the upload is refused, and
+    /// nothing was written for it. The connection keeps serving.
+    UploadRefused {
+        /// Why it was refused.
+        upload_refusal: UploadRefusal,
+    },
+    /// Answers [`IpcRequestKind::OfferDownload`]: the offer waits on the queue
+    /// of the terminal `receiving_client_label` names.
+    DownloadOffered {
+        /// The label of the receiving terminal: `alice (laptop)`.
+        receiving_client_label: String,
+        /// The sum of the byte counts of every file the offer holds.
+        total_byte_count: u64,
+    },
+    /// Answers [`IpcRequestKind::OfferDownload`]: the receiving terminal runs
+    /// as the account that runs the session, on this machine, and reads the
+    /// files where they are. Nothing was offered.
+    DownloadAlreadyHere,
+    /// Answers [`IpcRequestKind::OpenDownload`] and
+    /// [`IpcRequestKind::RequestDownload`]: the download is open on this
+    /// connection.
+    DownloadOpened {
+        /// The files and folders, parents before their children.
+        transfer_entries: Vec<TransferEntry>,
+        /// The bytes the caller holds of each entry, as the session accepts
+        /// them, in entry order. The session sends each file from its count.
+        held_byte_count_by_entry: Vec<u64>,
+    },
+    /// Answers [`IpcRequestKind::OfferDownload`],
+    /// [`IpcRequestKind::OpenDownload`] and
+    /// [`IpcRequestKind::RequestDownload`]: the request is refused, and
+    /// nothing was sent for it. The connection keeps serving.
+    DownloadRefused {
+        /// Why it was refused.
+        download_refusal: DownloadRefusal,
+    },
+    /// Answers [`IpcRequestKind::EndRemoteGrants`]: the session applied it.
+    RemoteGrantsEnded,
 }
 
 /// Why a request was refused.
@@ -1242,7 +1437,13 @@ impl WireVariants for IpcRequestKind {
         "RunClientAction",
         "ClientActionAnswer",
         "Prepare",
+        "OpenUpload",
+        "OfferDownload",
+        "OpenDownload",
+        "DeclineDownload",
+        "RequestDownload",
         "Commit",
+        "EndRemoteGrants",
     ];
 }
 
@@ -1267,6 +1468,13 @@ impl WireVariants for IpcResult {
         "ClipboardCopyPartTaken",
         "ClipboardCopyRouted",
         "Prepared",
+        "UploadOpened",
+        "UploadRefused",
+        "DownloadOffered",
+        "DownloadAlreadyHere",
+        "DownloadOpened",
+        "DownloadRefused",
+        "RemoteGrantsEnded",
     ];
 }
 
@@ -1284,6 +1492,13 @@ impl WireName for IpcResult {
             IpcResult::ClipboardCopyPartTaken => "ClipboardCopyPartTaken",
             IpcResult::ClipboardCopyRouted { .. } => "ClipboardCopyRouted",
             IpcResult::Prepared => "Prepared",
+            IpcResult::UploadOpened { .. } => "UploadOpened",
+            IpcResult::UploadRefused { .. } => "UploadRefused",
+            IpcResult::DownloadOffered { .. } => "DownloadOffered",
+            IpcResult::DownloadAlreadyHere => "DownloadAlreadyHere",
+            IpcResult::DownloadOpened { .. } => "DownloadOpened",
+            IpcResult::DownloadRefused { .. } => "DownloadRefused",
+            IpcResult::RemoteGrantsEnded => "RemoteGrantsEnded",
         }
     }
 }

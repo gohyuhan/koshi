@@ -94,7 +94,9 @@ impl Server {
     /// `color_index` and the label it names while no attached client holds
     /// each one ([`Self::handle_client_attach`]), and then
     /// restores the rest of the view onto the freshly minted client
-    /// ([`Self::restore_saved_view`]). The token
+    /// ([`Self::restore_saved_view`]). The pane downloads offered to the
+    /// client that left the view go to the fresh client
+    /// ([`Self::move_returned_client_offers`]), before it subscribes. The token
     /// is consumed by this one attach: presenting it again restores nothing. A
     /// token the session holds no view under, and a token older than 24
     /// hours, attach with a fresh view instead of failing. An attach that
@@ -303,6 +305,7 @@ impl Server {
             saved_view.as_ref(),
         ));
         if let Some(saved_view) = saved_view {
+            self.move_returned_client_offers(saved_view.client_id, client_id);
             emitted_events.extend(self.restore_saved_view(
                 session_id,
                 client_id,
@@ -345,6 +348,33 @@ impl Server {
             resume_token,
             pane_area,
         })
+    }
+
+    /// The label of the attached client whose transfer ticket is
+    /// `transfer_ticket`, or `None` when no client holds it. Every filed
+    /// ticket is compared, each through its last byte
+    /// ([`ConnectionToken`]'s `==`).
+    pub(crate) fn find_transfer_ticket_client_label(
+        &self,
+        transfer_ticket: &ConnectionToken,
+    ) -> Option<String> {
+        let mut matched_client_id = None;
+        for (&client_id, remote_attachment) in &self.remote_attachment_by_client_id {
+            if remote_attachment.transfer_ticket.as_ref() == Some(transfer_ticket) {
+                matched_client_id = Some(client_id);
+            }
+        }
+        let matched_client_id = matched_client_id?;
+        let session = self.session_by_id.values().find(|session| {
+            session
+                .clients
+                .get_client_by_id(matched_client_id)
+                .is_some()
+        })?;
+        session
+            .clients
+            .get_client_by_id(matched_client_id)
+            .map(|client| client.get_label().to_string())
     }
 
     /// Record whether the viewer of `client_id` keeps its keys in one of its
@@ -952,7 +982,8 @@ impl Server {
 
     /// Release every mouse button the client `client_id` holds
     /// ([`release_client_mouse_buttons`](Self::release_client_mouse_buttons)),
-    /// answer every viewer action request that waits for it
+    /// drop the transfer ticket and grant filed for it, answer every viewer action
+    /// request that waits for it
     /// ([`answer_departed_client_actions`](Self::answer_departed_client_actions)),
     /// then remove its record and reflow the tab it was viewing and the
     /// session's floating panes, as
@@ -968,7 +999,16 @@ impl Server {
     ///
     /// `departure` is the change the client's leave notice reports,
     /// [`PresenceChange::Left`] or [`PresenceChange::Disconnected`], or
-    /// `None` for a removal that posts no notice. The notice posts after the
+    /// `None` for a removal that posts no notice. A client that left,
+    /// [`PresenceChange::Left`], ends every pane download offered to it with
+    /// `ReceiverLeft` ([`end_departed_client_offers`](Self::end_departed_client_offers)).
+    /// Any other removal keeps those offers, and each one that can wait for
+    /// the client tells its `koshi download` `ReceiverAway`
+    /// ([`note_departed_client_offers_away`](Self::note_departed_client_offers_away)).
+    /// The client that takes back the client's view takes them, and they end
+    /// once no view of the client stands or its grant ends
+    /// ([`end_unreturned_client_offers`](Self::end_unreturned_client_offers)).
+    /// The notice posts after the
     /// client's subscriptions are dropped, only for a client whose arrival the
     /// session announced ([`Client::get_unannounced_arrival`] is `None`), and
     /// only when [`build_presence_notice`] gives one for the client records
@@ -986,6 +1026,14 @@ impl Server {
     ) -> Option<SessionId> {
         self.release_client_mouse_buttons(client_id);
         self.answer_departed_client_actions(client_id);
+        if departure == Some(PresenceChange::Left) {
+            self.end_departed_client_offers(client_id);
+        } else {
+            self.note_departed_client_offers_away(client_id, SystemTime::now());
+        }
+        self.remote_attachment_by_client_id.remove(&client_id);
+        self.last_input_client_id_by_pane_id
+            .retain(|_, last_input_client_id| *last_input_client_id != client_id);
         // A detach for a client no session holds is dropped.
         let session = self.get_session_for_client_mut(client_id)?;
         let session_id = session.session_id;

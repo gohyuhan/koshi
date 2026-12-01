@@ -75,8 +75,8 @@ fn a_remote_flag_after_a_share_verb_is_refused_before_anything_is_asked() {
         let (exit_code, stdout, stderr) = run_koshi_with_arguments(&command_arguments);
 
         // `--remote` is global: this spelling parses and reaches koshi's own
-        // check. `--remote` carries `attach`, `list-sessions`, and the action
-        // verbs, and a share verb is none of them. Exit 2 is
+        // check. `--remote` carries `attach`, `list-sessions`, `download`,
+        // `upload`, and the action verbs, and a share verb is none of them. Exit 2 is
         // `CliExitCode::UsageOrConfig`, which `CliError::InvalidArgs` maps to
         // — the same code clap's own usage error uses.
         assert_eq!(
@@ -88,7 +88,8 @@ fn a_remote_flag_after_a_share_verb_is_refused_before_anything_is_asked() {
         assert_eq!(
             stderr.trim_end(),
             "koshi: invalid arguments: --remote works with `attach`, `list-sessions`, \
-             and the action verbs, such as `koshi attach --remote <server>`",
+             `download`, `upload`, and the action verbs, such as `koshi attach --remote \
+             <server>`",
             "the refusal names what to type instead"
         );
         assert!(

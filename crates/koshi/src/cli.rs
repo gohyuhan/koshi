@@ -891,6 +891,46 @@ pub enum CliCommand {
         #[command(subcommand)]
         command: RemoteCommand,
     },
+    /// Copy files and folders. In a pane: offer files of this machine to a
+    /// terminal attached to the pane's session, which saves them to its
+    /// download folder. With `--remote`: copy files of that server into this
+    /// machine's download folder.
+    Download {
+        /// Files and folders to copy: paths of this machine in a pane, paths
+        /// of the server with `--remote`. A relative server path starts at the
+        /// home folder of the account that runs the server's sessions.
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
+        /// Terminal that receives, by client id; defaults to the terminal
+        /// whose input last reached the pane, else the only terminal that can
+        /// receive. In a pane only.
+        #[arg(
+            long = "client",
+            value_parser = parse_client_id,
+            value_name = "CLIENT_ID",
+            conflicts_with = "remote_server_reference"
+        )]
+        client_id: Option<ClientId>,
+        /// Folder the copies go into, in place of the download folder. With
+        /// `--remote` only.
+        #[arg(
+            long = "to",
+            value_name = "FOLDER",
+            requires = "remote_server_reference"
+        )]
+        destination_directory: Option<PathBuf>,
+        /// Replace an entry of the same name in the folder the copies go into.
+        /// With `--remote` only.
+        #[arg(long = "replace", requires = "remote_server_reference")]
+        should_replace: bool,
+    },
+    /// Copy files and folders of this machine into the uploads folder of the
+    /// server `--remote` names, and print the path of each copy there.
+    Upload {
+        /// Files and folders to copy.
+        #[arg(required = true, value_name = "PATH")]
+        local_paths: Vec<PathBuf>,
+    },
     /// Print diagnostics for a bug report.
     Debug {
         /// Which dump to print.
@@ -1095,7 +1135,9 @@ pub enum ShareCommand {
         #[arg(value_name = "IDENTITY")]
         identity: String,
         /// The one session the token reaches, by id or name. Without this
-        /// flag the token reaches every session on this machine.
+        /// flag the token reaches every session on this machine. A token for
+        /// one session cannot run `koshi download --remote` or `koshi upload
+        /// --remote`.
         #[arg(long = "session", value_parser = parse_session_reference, value_name = "SESSION")]
         session_reference: Option<SessionReference>,
         /// How long the token works: a length such as `30s`, `15m`, `24h` or
@@ -1476,6 +1518,8 @@ impl CliCommand {
             | CliCommand::Config { .. }
             | CliCommand::Share { .. }
             | CliCommand::Remote { .. }
+            | CliCommand::Download { .. }
+            | CliCommand::Upload { .. }
             | CliCommand::Debug { .. }
             | CliCommand::Update
             | CliCommand::RestartServers
@@ -1888,6 +1932,8 @@ impl CliCommand {
             | CliCommand::Config { .. }
             | CliCommand::Share { .. }
             | CliCommand::Remote { .. }
+            | CliCommand::Download { .. }
+            | CliCommand::Upload { .. }
             | CliCommand::Debug { .. }
             | CliCommand::Update
             | CliCommand::RestartServers
@@ -2123,6 +2169,8 @@ impl CliCommand {
             | CliCommand::Config { .. }
             | CliCommand::Share { .. }
             | CliCommand::Remote { .. }
+            | CliCommand::Download { .. }
+            | CliCommand::Upload { .. }
             | CliCommand::Debug { .. }
             | CliCommand::Update
             | CliCommand::RestartServers

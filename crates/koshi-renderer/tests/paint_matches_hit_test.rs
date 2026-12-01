@@ -35,6 +35,9 @@ use koshi_layout::mode::LayoutMode;
 use koshi_layout::regions::SolvedRegions;
 use koshi_layout::solver::{solve_layout_with_sizing, PaneSizing, StackHeader};
 use koshi_layout::tree::LayoutNode;
+use koshi_renderer::file_upload_card::{
+    find_file_upload_card_layout, FileUploadCard, FileUploadCardKind,
+};
 use koshi_renderer::keybinding_hint_popup::{
     find_keybinding_hint_popup_layout, BindingCell, BindingColumns, KeybindingHintPopupContent,
     KeybindingHintPopupRow,
@@ -319,6 +322,7 @@ fn paint_render_snapshot_with_notifications(
         None,
         notification_view,
         None,
+        None,
         DrawnRows::Every,
         &mut screen_buffer,
     );
@@ -487,7 +491,9 @@ fn every_cell_classifies_as_what_was_painted() {
                 | HitRegion::NotificationCenterBody
                 | HitRegion::NotificationCenter
                 | HitRegion::NotificationToastClose
-                | HitRegion::NotificationToastFocusPane => {
+                | HitRegion::NotificationToastFocusPane
+                | HitRegion::NotificationToastSaveDownload
+                | HitRegion::NotificationToastDeclineDownload => {
                     panic!(
                         "notification region at ({column_index}, {row_index}) in a frame with no notification"
                     );
@@ -495,6 +501,11 @@ fn every_cell_classifies_as_what_was_painted() {
                 HitRegion::KeybindingHintPopupClose | HitRegion::KeybindingHintPopup => {
                     panic!(
                         "keybinding hint popup region at ({column_index}, {row_index}) in a frame with no open popup"
+                    );
+                }
+                HitRegion::FileUploadCardButton { .. } | HitRegion::FileUploadCard => {
+                    panic!(
+                        "file upload card region at ({column_index}, {row_index}) in a frame with no card"
                     );
                 }
                 HitRegion::StackHeader { pane_id } => {
@@ -579,6 +590,7 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
             shown_toast: None,
         },
         Some(&popup_content),
+        None,
         DrawnRows::Every,
         &mut screen_buffer,
     );
@@ -632,6 +644,115 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
         "Alt+/",
         "the popup's first body row"
     );
+}
+
+#[test]
+fn every_file_upload_card_cell_classifies_as_what_was_painted() {
+    let (render_snapshot, ..) = build_tiled_frame();
+    let committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0);
+    let card_text = "Upload a.png?";
+    let file_upload_card = FileUploadCard {
+        card_kind: FileUploadCardKind::Question,
+        text_column_count: 13,
+        hovered_button: None,
+    };
+    let viewer_chrome = ViewerChrome {
+        file_upload_card: Some(file_upload_card),
+        ..ViewerChrome::default()
+    };
+    let viewport_area = build_viewport_area(TEST_VIEWPORT_SIZE);
+    let mut screen_buffer = Buffer::empty(viewport_area);
+    render_frame(
+        &build_frame_geometry(
+            &render_snapshot,
+            &committed_regions,
+            viewer_chrome,
+            viewport_area,
+            &Theme::default(),
+            &KeymapHints::default(),
+        ),
+        None,
+        ImageRenderMode::Placeholder,
+        &[],
+        None,
+        None,
+        NotificationView {
+            center_entries: &NotificationCenterEntries::default(),
+            dropped_entry_count: 0,
+            shown_toast: None,
+        },
+        None,
+        Some(card_text),
+        DrawnRows::Every,
+        &mut screen_buffer,
+    );
+    let mouse_frame = MouseFrame::from_snapshot(
+        &render_snapshot,
+        committed_regions,
+        viewer_chrome,
+        DrawnNotifications::default(),
+        koshi_renderer::PaintedClientChipGroups::default(),
+    );
+    let frame_layout = mouse_frame.build_frame_layout();
+    // The pane area of the 60x14 viewport: every row between the tabline and
+    // the statusline.
+    let card_layout = find_file_upload_card_layout(
+        file_upload_card,
+        RatatuiRect::new(0, 1, TEST_VIEWPORT_SIZE.column_count, 12),
+    )
+    .expect("the test viewport fits the card");
+
+    let mut card_cell_count = 0_u32;
+    let mut button_cell_count = 0_u32;
+    for row_index in 0..TEST_VIEWPORT_SIZE.row_count {
+        for column_index in 0..TEST_VIEWPORT_SIZE.column_count {
+            let screen_point = Point {
+                column: column_index,
+                row: row_index,
+            };
+            let hit_region = resolve_hit_region(frame_layout, screen_point);
+            if let Some((card_button, button_rect)) = card_layout
+                .button_rects
+                .iter()
+                .find(|(_, button_rect)| button_rect.is_point_inside(screen_point))
+            {
+                assert_eq!(
+                    hit_region,
+                    HitRegion::FileUploadCardButton {
+                        card_button: *card_button
+                    }
+                );
+                let button_text_index = usize::from(column_index - button_rect.origin.column);
+                assert_eq!(
+                    screen_buffer[(column_index, row_index)].symbol(),
+                    &card_button.get_button_text()[button_text_index..=button_text_index],
+                    "({column_index}, {row_index})"
+                );
+                button_cell_count += 1;
+            } else if card_layout.card_rect.is_point_inside(screen_point) {
+                assert_eq!(
+                    hit_region,
+                    HitRegion::FileUploadCard,
+                    "({column_index}, {row_index})"
+                );
+                card_cell_count += 1;
+            } else {
+                assert!(
+                    !matches!(
+                        hit_region,
+                        HitRegion::FileUploadCard | HitRegion::FileUploadCardButton { .. }
+                    ),
+                    "card region outside the card at ({column_index}, {row_index})"
+                );
+            }
+        }
+    }
+    // A 45x3 card at (7, 10): 13 columns of text, `[Upload]` and
+    // `[Paste the text]` with 2 blank columns before each.
+    assert_eq!(card_layout.card_rect.origin, Point { column: 7, row: 10 });
+    assert_eq!(button_cell_count, 8 + 16);
+    assert_eq!(card_cell_count, 45 * 3 - 8 - 16);
+    assert_eq!(get_row_text(&screen_buffer, 11, 9, 22), card_text);
 }
 
 #[test]
@@ -966,7 +1087,7 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
             unread_entry_count: 3,
         },
         notification_toast: Some(NotificationToast {
-            has_focus_pane_control: true,
+            toast_control: Some(koshi_renderer::notification::ToastControl::FocusPane),
             toast_position: ToastPosition::BottomLeft,
             text_row_count: 1,
             hidden_per_mille: 0,

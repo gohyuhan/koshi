@@ -337,6 +337,7 @@ fn the_tooltip_draws_over_the_open_keybinding_hint_popup() {
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         Some(&KeybindingHintPopupContent::default()),
+        None,
         DrawnRows::Every,
         &mut render_buffer,
     );

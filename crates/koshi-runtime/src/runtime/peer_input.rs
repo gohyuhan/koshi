@@ -265,6 +265,8 @@ impl Server {
         else {
             return;
         };
+        self.last_input_client_id_by_pane_id
+            .insert(pane_id, client_id);
         let input_at = Instant::now();
         for subscription_index in 0..self.subscriptions.len() {
             let viewing_client_id = self.subscriptions[subscription_index].client_id;

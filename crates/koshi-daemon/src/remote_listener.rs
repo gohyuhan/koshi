@@ -68,7 +68,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -80,15 +80,15 @@ use koshi_core::constant::MIN_LINK_TIMEOUT_MS;
 use koshi_core::ids::SessionId;
 use koshi_ipc::endpoint::{is_replacing_its_image, EndpointFile};
 use koshi_ipc::protocol::{
-    compute_agreed_protocol_version, ConnectionToken, IpcRequest, IpcRequestKind,
+    compute_agreed_protocol_version, ConnectionToken, IpcRequest, IpcRequestKind, RemoteCaller,
 };
 use koshi_ipc::remote_state::CertificateFile;
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::remote_wire::{
     format_version_refusal, RemoteClientFrame, RemoteServerFrame, RemoteSessionRow,
-    MAX_ADMISSION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION,
-    RATE_WINDOW_DURATION, REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
-    SESSION_NOT_ANSWERING_MESSAGE,
+    MAX_ADMISSION_COUNT, MAX_LIVE_TRANSFER_CONNECTION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT,
+    MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION, REMOTE_HELLO_MAX_BYTE_COUNT,
+    REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED, SESSION_NOT_ANSWERING_MESSAGE,
 };
 use koshi_ipc::router::{SessionSelector, ROUTER_RESTARTING_MESSAGE};
 use koshi_ipc::tls::{self, TlsReader, TlsWriter};
@@ -152,7 +152,9 @@ pub(crate) enum AdmissionAsk {
         response_sender: Sender<Vec<RemoteSessionRow>>,
     },
     /// Which session a selector names, when this connection still stands and
-    /// the admitted scope covers it.
+    /// the admitted scope covers it. A located session registers the
+    /// connection as an attach, which mints its transfer ticket, or as a
+    /// transfer connection, as `locate_purpose` names.
     Locate {
         /// How far the admitting grant reaches.
         scope: TokenScope,
@@ -160,9 +162,26 @@ pub(crate) enum AdmissionAsk {
         remote_connection_id: u64,
         /// The session the caller named.
         session_selector: SessionSelector,
-        /// Where the answer goes: the session to attach to, or why the attach
+        /// Whether the caller sent an `Attach` or an `OpenTransfer`.
+        locate_purpose: RemoteLocatePurpose,
+        /// The frame's `link_timeout_ms`. An attach keeps it for the
+        /// transfer connections its ticket opens.
+        link_timeout_ms: Option<u32>,
+        /// Where the answer goes: how to open the session, or why the frame
         /// is refused.
-        response_sender: Sender<Result<LocatedSession, LocateRefusal>>,
+        response_sender: Sender<Result<RemoteSessionOpening, LocateRefusal>>,
+    },
+    /// What a presented transfer ticket reaches. A ticket of a live attach
+    /// registers this connection with the router as a transfer connection of
+    /// that attach's grant.
+    AdmitTransfer {
+        /// The ticket the caller presented.
+        transfer_ticket: ConnectionToken,
+        /// The connection's socket. A revoke, and the end of the attach that
+        /// minted the ticket, shut it.
+        remote_connection_stream: TcpStream,
+        /// Where the answer goes.
+        response_sender: Sender<Result<TransferAdmission, TransferRefusal>>,
     },
     /// Remove one admitted connection that has ended from the router's list.
     RemoveConnection {
@@ -178,6 +197,56 @@ pub(crate) struct LocatedSession {
     pub(crate) runtime_directory: PathBuf,
     /// The session the attach named.
     pub(crate) session_id: SessionId,
+}
+
+/// What an admitted connection asked a session for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteLocatePurpose {
+    /// A [`RemoteClientFrame::Attach`]: the connection becomes an attach,
+    /// and the router mints its transfer ticket.
+    Attach,
+    /// A [`RemoteClientFrame::OpenTransfer`]: the connection becomes a
+    /// transfer connection of its grant, with no ticket.
+    OpenTransfer,
+}
+
+/// How a connection opens the session the dispatcher located for it.
+#[derive(Debug)]
+pub(crate) struct RemoteSessionOpening {
+    /// The session to open.
+    pub(crate) located_session: LocatedSession,
+    /// The caller, as the session-plane Hello names it.
+    pub(crate) remote_caller: RemoteCaller,
+    /// `None` when the connection may open the session at once. A transfer
+    /// connection that arrived while its grant held
+    /// [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] transfer connections gets a
+    /// receiver that yields once a place is free, and errs when the
+    /// connection is dropped before that.
+    pub(crate) transfer_place_wait: Option<Receiver<()>>,
+}
+
+/// What a presented transfer ticket reached.
+#[derive(Debug)]
+pub(crate) struct TransferAdmission {
+    /// The number this connection is registered under.
+    pub(crate) remote_connection_id: u64,
+    /// How to open the session of the attach that minted the ticket.
+    pub(crate) remote_session_opening: RemoteSessionOpening,
+    /// The `link_timeout_ms` of the attach that minted the ticket.
+    pub(crate) link_timeout_ms: Option<u32>,
+}
+
+/// Why the dispatcher refused a transfer ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferRefusal {
+    /// No live attach holds the ticket, or the router holds
+    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
+    /// connections. The caller gets [`REMOTE_REFUSED`], as for a secret the
+    /// router does not admit.
+    NotAdmitted,
+    /// The router has decided to restart into a new build. The caller gets
+    /// [`ROUTER_RESTARTING_MESSAGE`].
+    RouterRestarting,
 }
 
 /// Why the dispatcher refused a remote attach.
@@ -665,6 +734,29 @@ fn serve_remote_connection(
             (minimum_protocol_version, maximum_protocol_version),
             connection_token,
         ),
+        RemoteClientFrameRead::Frame(RemoteClientFrame::TransferHello {
+            minimum_remote_version,
+            maximum_remote_version,
+            minimum_protocol_version,
+            maximum_protocol_version,
+            transfer_ticket,
+        }) => {
+            serve_transfer_hello(
+                reader,
+                writer,
+                control_stream,
+                TransferHelloOpening {
+                    remote_protocol_versions: (minimum_remote_version, maximum_remote_version),
+                    session_protocol_versions: (minimum_protocol_version, maximum_protocol_version),
+                    transfer_ticket,
+                    admission_deadline,
+                },
+                dispatcher_events_sender,
+                admission_slot,
+                counted_attempt,
+            );
+            return;
+        }
         RemoteClientFrameRead::PreviousReleaseHello {
             minimum_remote_version,
             maximum_remote_version,
@@ -757,9 +849,176 @@ fn serve_remote_connection(
     );
 }
 
+/// What a [`RemoteClientFrame::TransferHello`] named, and when its admission
+/// window ends.
+struct TransferHelloOpening {
+    /// The remote protocol range the caller speaks, as `(minimum, maximum)`.
+    remote_protocol_versions: (u32, u32),
+    /// The session protocol range the caller speaks, as `(minimum, maximum)`.
+    session_protocol_versions: (u32, u32),
+    /// The ticket the caller presented.
+    transfer_ticket: ConnectionToken,
+    /// When the admission window of this connection ends.
+    admission_deadline: Instant,
+}
+
+/// Serve a connection that opened with a [`RemoteClientFrame::TransferHello`]:
+/// check its remote protocol range, admit its ticket, and carry it to the
+/// session of the attach that minted the ticket.
+///
+/// A range that does not overlap gets the refusal naming both ranges. A ticket
+/// no live attach holds gets the refusal an unknown secret gets: the same
+/// sentence, [`REMOTE_REFUSED`], and the settled version. A ticket that
+/// arrives while the router is about to restart gets
+/// [`ROUTER_RESTARTING_MESSAGE`].
+///
+/// An admitted ticket leaves the admission window and its address count, as an
+/// admitted secret does. A connection over its grant's
+/// [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] gets one
+/// [`RemoteServerFrame::TransferWaiting`] and waits for a free place. Then the
+/// `Welcome` goes out, and the bridge carries the connection, timed by the
+/// attach's `link_timeout_ms`.
+fn serve_transfer_hello(
+    reader: TlsReader,
+    mut writer: TlsWriter,
+    control_stream: TcpStream,
+    transfer_hello_opening: TransferHelloOpening,
+    dispatcher_events_sender: &Sender<RouterEvent>,
+    admission_slot: AdmissionSlot,
+    counted_attempt: CountedAttempt,
+) {
+    let TransferHelloOpening {
+        remote_protocol_versions: (minimum_remote_version, maximum_remote_version),
+        session_protocol_versions,
+        transfer_ticket,
+        admission_deadline,
+    } = transfer_hello_opening;
+    let Some(agreed_remote_protocol_version) = compute_agreed_protocol_version(
+        minimum_remote_version,
+        maximum_remote_version,
+        MIN_REMOTE_PROTOCOL_VERSION,
+        REMOTE_PROTOCOL_VERSION,
+    ) else {
+        send_refusal_message(
+            &mut writer,
+            &format_version_refusal(minimum_remote_version, maximum_remote_version),
+            None,
+            admission_deadline,
+        );
+        return;
+    };
+    let Ok(registered_stream) = control_stream.try_clone() else {
+        return;
+    };
+    let admission_response = ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
+        AdmissionAsk::AdmitTransfer {
+            transfer_ticket,
+            remote_connection_stream: registered_stream,
+            response_sender,
+        }
+    });
+    let transfer_admission = match admission_response {
+        Some(Ok(transfer_admission)) => transfer_admission,
+        Some(Err(TransferRefusal::RouterRestarting)) => {
+            send_refusal_message(
+                &mut writer,
+                ROUTER_RESTARTING_MESSAGE,
+                None,
+                compute_refusal_deadline(admission_deadline),
+            );
+            return;
+        }
+        Some(Err(TransferRefusal::NotAdmitted)) | None => {
+            send_refusal_message(
+                &mut writer,
+                REMOTE_REFUSED,
+                Some(agreed_remote_protocol_version),
+                compute_refusal_deadline(admission_deadline),
+            );
+            return;
+        }
+    };
+    drop(admission_slot);
+    counted_attempt.remove_attempt();
+
+    let mut reader = reader;
+    reader.set_deadline(None);
+    writer.set_deadline(None);
+    reader.set_idle_timeout(Some(ADMITTED_FRAME_TIMEOUT_DURATION));
+    writer.set_idle_timeout(Some(ADMITTED_FRAME_TIMEOUT_DURATION));
+    let TransferAdmission {
+        remote_connection_id,
+        remote_session_opening,
+        link_timeout_ms,
+    } = transfer_admission;
+    let RemoteSessionOpening {
+        located_session,
+        remote_caller,
+        transfer_place_wait,
+    } = remote_session_opening;
+    let is_place_held = wait_for_transfer_place(&mut writer, transfer_place_wait);
+    if !is_place_held
+        || send_remote_frame(
+            &mut writer,
+            &RemoteServerFrame::Welcome {
+                remote_protocol_version: agreed_remote_protocol_version,
+            },
+        )
+        .is_err()
+    {
+        report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
+        return;
+    }
+    bridge_remote_connection_to_session(
+        reader,
+        writer,
+        control_stream,
+        SessionBridge {
+            located_session: &located_session,
+            remote_connection_id,
+            session_protocol_versions,
+            remote_caller: &remote_caller,
+            bridged_frame: None,
+            link_timeout: link_timeout_ms
+                .map(|link_timeout_ms| Duration::from_millis(u64::from(link_timeout_ms))),
+        },
+        dispatcher_events_sender,
+    );
+}
+
+/// Wait for a free place among the transfer connections of this connection's
+/// grant, when `transfer_place_wait` is `Some`: write one
+/// [`RemoteServerFrame::TransferWaiting`] to `writer`, then block until the
+/// dispatcher hands the place over.
+///
+/// `true` once the connection holds its place: at once for `None`, and when
+/// the receiver yields. `false` when the frame cannot be written or the
+/// dispatcher dropped the connection while it waited: a revoke, or the end of
+/// the attach whose ticket opened it.
+fn wait_for_transfer_place(
+    writer: &mut impl Write,
+    transfer_place_wait: Option<Receiver<()>>,
+) -> bool {
+    let Some(transfer_place_receiver) = transfer_place_wait else {
+        return true;
+    };
+    if send_remote_frame(
+        writer,
+        &RemoteServerFrame::TransferWaiting {
+            live_transfer_connection_count: MAX_LIVE_TRANSFER_CONNECTION_COUNT,
+        },
+    )
+    .is_err()
+    {
+        return false;
+    }
+    transfer_place_receiver.recv().is_ok()
+}
+
 /// Serve an admitted connection: list the sessions its secret reaches, as
-/// often as it asks, attach to one when it asks for that, and report the
-/// connection ended when no bridge took it over.
+/// often as it asks, attach to one or open a transfer connection to one when
+/// it asks for that, and report the connection ended when no bridge took it
+/// over.
 ///
 /// The Attach's `link_timeout_ms` times the bridge, as
 /// [`bridge_remote_connection_to_session`] states.
@@ -776,49 +1035,70 @@ fn serve_admitted_remote_connection(
     session_protocol_versions: (u32, u32),
     dispatcher_events_sender: &Sender<RouterEvent>,
 ) {
-    let attached_session = process_admitted_remote_frames(
+    let opened_session = process_admitted_remote_frames(
         &mut reader,
         &mut writer,
         &admitted_connection,
         dispatcher_events_sender,
     );
-    let Some((located_session, link_timeout_ms)) = attached_session else {
+    let Some((remote_session_opening, link_timeout_ms)) = opened_session else {
         report_remote_connection_ended(
             dispatcher_events_sender,
             admitted_connection.remote_connection_id,
         );
         return;
     };
+    let RemoteSessionOpening {
+        located_session,
+        remote_caller,
+        transfer_place_wait,
+    } = remote_session_opening;
+    if !wait_for_transfer_place(&mut writer, transfer_place_wait) {
+        report_remote_connection_ended(
+            dispatcher_events_sender,
+            admitted_connection.remote_connection_id,
+        );
+        return;
+    }
+    let bridged_frame = RemoteServerFrame::Bridged {
+        transfer_ticket: remote_caller.transfer_ticket.clone(),
+    };
     bridge_remote_connection_to_session(
         reader,
         writer,
         control_stream,
-        &located_session,
-        admitted_connection.remote_connection_id,
-        session_protocol_versions,
-        &admitted_connection.granted_identity,
-        link_timeout_ms.map(|link_timeout_ms| Duration::from_millis(u64::from(link_timeout_ms))),
+        SessionBridge {
+            located_session: &located_session,
+            remote_connection_id: admitted_connection.remote_connection_id,
+            session_protocol_versions,
+            remote_caller: &remote_caller,
+            bridged_frame: Some(bridged_frame),
+            link_timeout: link_timeout_ms
+                .map(|link_timeout_ms| Duration::from_millis(u64::from(link_timeout_ms))),
+        },
         dispatcher_events_sender,
     );
 }
 
-/// Read the frames an admitted connection sends until it attaches or ends.
+/// Read the frames an admitted connection sends until it attaches, opens a
+/// transfer connection, or ends.
 ///
 /// A list is answered and the next frame is read, so one connection may list
-/// and then attach. `Some` is the session an admitted attach reached, with that
-/// attach's `link_timeout_ms`; the bytes after that attach belong to that
-/// session's server. `None` means the connection is finished: it hung up, a
-/// read ran out of time, it sent something this loop does not serve, its attach
-/// was refused, or the dispatcher is gone.
+/// and then attach. `Some` is how to open the session an admitted
+/// [`RemoteClientFrame::Attach`] or [`RemoteClientFrame::OpenTransfer`]
+/// reached, with that frame's `link_timeout_ms`; the bytes after that frame
+/// belong to that session's server. `None` means the connection is finished: it
+/// hung up, a read ran out of time, it sent something this loop does not
+/// serve, its frame was refused, or the dispatcher is gone.
 ///
-/// An attach naming a `link_timeout_ms` below [`MIN_LINK_TIMEOUT_MS`],
-/// `1000`, is refused before the dispatcher is asked where its session is.
+/// A frame naming a `link_timeout_ms` below [`MIN_LINK_TIMEOUT_MS`], `1000`,
+/// is refused before the dispatcher is asked where its session is.
 fn process_admitted_remote_frames(
     reader: &mut impl Read,
     writer: &mut (impl Write + Deadlined),
     admitted_connection: &RemoteConnectionAdmission,
     dispatcher_events_sender: &Sender<RouterEvent>,
-) -> Option<(LocatedSession, Option<u32>)> {
+) -> Option<(RemoteSessionOpening, Option<u32>)> {
     loop {
         let remote_client_frame = match read_client_frame(reader, MAX_FRAME_BYTE_COUNT) {
             RemoteClientFrameRead::Frame(remote_client_frame) => remote_client_frame,
@@ -829,7 +1109,7 @@ fn process_admitted_remote_frames(
             }
             RemoteClientFrameRead::Closed => return None,
         };
-        match remote_client_frame {
+        let (session_selector, link_timeout_ms, locate_purpose) = match remote_client_frame {
             RemoteClientFrame::List => {
                 let admitted_token_scope = admitted_connection.scope.clone();
                 let remote_session_rows =
@@ -849,64 +1129,74 @@ fn process_admitted_remote_frames(
                 {
                     return None;
                 }
+                continue;
             }
             RemoteClientFrame::Attach {
                 session_selector,
                 link_timeout_ms,
-            } => {
-                if link_timeout_ms
-                    .is_some_and(|link_timeout_ms| link_timeout_ms < MIN_LINK_TIMEOUT_MS)
-                {
-                    send_refusal(writer);
-                    return None;
-                }
-                let admitted_token_scope = admitted_connection.scope.clone();
-                let remote_connection_id = admitted_connection.remote_connection_id;
-                let locate_answer =
-                    ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
-                        AdmissionAsk::Locate {
-                            scope: admitted_token_scope,
-                            remote_connection_id,
-                            session_selector,
-                            response_sender,
-                        }
-                    })?;
-                return match locate_answer {
-                    Ok(located_session) => Some((located_session, link_timeout_ms)),
-                    Err(LocateRefusal::NotReached) => {
-                        send_refusal(writer);
-                        None
-                    }
-                    Err(LocateRefusal::RouterRestarting) => {
-                        send_refusal_message(
-                            writer,
-                            ROUTER_RESTARTING_MESSAGE,
-                            None,
-                            Instant::now() + REFUSAL_WINDOW_DURATION,
-                        );
-                        None
-                    }
-                };
-            }
-            RemoteClientFrame::Hello { .. } => {
+            } => (
+                session_selector,
+                link_timeout_ms,
+                RemoteLocatePurpose::Attach,
+            ),
+            RemoteClientFrame::OpenTransfer {
+                session_selector,
+                link_timeout_ms,
+            } => (
+                session_selector,
+                link_timeout_ms,
+                RemoteLocatePurpose::OpenTransfer,
+            ),
+            RemoteClientFrame::Hello { .. } | RemoteClientFrame::TransferHello { .. } => {
                 send_refusal(writer);
                 return None;
             }
+        };
+        if link_timeout_ms.is_some_and(|link_timeout_ms| link_timeout_ms < MIN_LINK_TIMEOUT_MS) {
+            send_refusal(writer);
+            return None;
         }
+        let admitted_token_scope = admitted_connection.scope.clone();
+        let remote_connection_id = admitted_connection.remote_connection_id;
+        let locate_answer = ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
+            AdmissionAsk::Locate {
+                scope: admitted_token_scope,
+                remote_connection_id,
+                session_selector,
+                locate_purpose,
+                link_timeout_ms,
+                response_sender,
+            }
+        })?;
+        return match locate_answer {
+            Ok(remote_session_opening) => Some((remote_session_opening, link_timeout_ms)),
+            Err(LocateRefusal::NotReached) => {
+                send_refusal(writer);
+                None
+            }
+            Err(LocateRefusal::RouterRestarting) => {
+                send_refusal_message(
+                    writer,
+                    ROUTER_RESTARTING_MESSAGE,
+                    None,
+                    Instant::now() + REFUSAL_WINDOW_DURATION,
+                );
+                None
+            }
+        };
     }
 }
 
 /// The Hello the router sends a session server for a caller this listener
 /// accepted: `connection_token` from that session's endpoint file, the
 /// caller's own version range in `session_protocol_versions` as
-/// `(minimum, maximum)`, `is_remote` set to `true`, and `granted_identity`,
-/// the label text of the caller's grant.
+/// `(minimum, maximum)`, and `remote_caller`.
 ///
-/// This is the only place `is_remote` and `granted_identity` are set.
+/// This is the only place a `remote_caller` is set.
 fn build_bridged_hello(
     connection_token: ConnectionToken,
     session_protocol_versions: (u32, u32),
-    granted_identity: &str,
+    remote_caller: &RemoteCaller,
 ) -> IpcRequest {
     let (minimum_protocol_version, maximum_protocol_version) = session_protocol_versions;
     IpcRequest {
@@ -915,15 +1205,14 @@ fn build_bridged_hello(
             minimum_protocol_version,
             maximum_protocol_version,
             connection_token,
-            is_remote: true,
-            granted_identity: Some(granted_identity.to_string()),
+            remote_caller: Some(remote_caller.clone()),
         },
     }
 }
 
 /// Open the local connection to the session advertised at
 /// `session_endpoint_path` and send it the Hello carrying that session's
-/// endpoint token, `session_protocol_versions` and `granted_identity`.
+/// endpoint token, `session_protocol_versions` and `remote_caller`.
 ///
 /// Hands back the connection's two raw halves and the handle that closes its
 /// read direction.
@@ -934,7 +1223,7 @@ fn build_bridged_hello(
 fn open_local_session_bridge(
     session_endpoint_path: &Path,
     session_protocol_versions: (u32, u32),
-    granted_identity: &str,
+    remote_caller: &RemoteCaller,
 ) -> Option<(RawReader, RawWriter, ReadCloser)> {
     let session_endpoint = EndpointFile::load_from_path(session_endpoint_path).ok()?;
     let mut session_connection = Connection::connect_to_own_server_within(
@@ -947,7 +1236,7 @@ fn open_local_session_bridge(
         .send(&build_bridged_hello(
             session_endpoint.connection_token,
             session_protocol_versions,
-            granted_identity,
+            remote_caller,
         ))
         .ok()?;
     let (session_reader, session_writer) = session_connection.split_raw();
@@ -968,7 +1257,7 @@ fn open_local_session_bridge(
 fn open_local_session_bridge_across_restart(
     located_session: &LocatedSession,
     session_protocol_versions: (u32, u32),
-    granted_identity: &str,
+    remote_caller: &RemoteCaller,
 ) -> Option<(RawReader, RawWriter, ReadCloser)> {
     let session_endpoint_path = EndpointFile::resolve_endpoint_file_path(
         &located_session.runtime_directory,
@@ -978,7 +1267,7 @@ fn open_local_session_bridge_across_restart(
         if let Some(session_bridge) = open_local_session_bridge(
             &session_endpoint_path,
             session_protocol_versions,
-            granted_identity,
+            remote_caller,
         ) {
             return Some(session_bridge);
         }
@@ -989,11 +1278,29 @@ fn open_local_session_bridge_across_restart(
             return open_local_session_bridge(
                 &session_endpoint_path,
                 session_protocol_versions,
-                granted_identity,
+                remote_caller,
             );
         }
         std::thread::sleep(RESTART_POLL_INTERVAL_DURATION);
     }
+}
+
+/// What [`bridge_remote_connection_to_session`] carries one connection to.
+struct SessionBridge<'bridge> {
+    /// The session to open.
+    located_session: &'bridge LocatedSession,
+    /// The number the connection is registered under.
+    remote_connection_id: u64,
+    /// The session protocol range the caller named, as `(minimum, maximum)`.
+    session_protocol_versions: (u32, u32),
+    /// The caller, as the session-plane Hello names it.
+    remote_caller: &'bridge RemoteCaller,
+    /// The frame written to the caller once the session is open and before
+    /// its bytes: the [`RemoteServerFrame::Bridged`] that answers an
+    /// `Attach` or an `OpenTransfer`, or `None` after a `TransferHello`.
+    bridged_frame: Option<RemoteServerFrame>,
+    /// The frame's `link_timeout_ms` as a duration. `None` sets no limit.
+    link_timeout: Option<Duration>,
 }
 
 /// Open the local connection to the session `located_session` names for an
@@ -1001,12 +1308,12 @@ fn open_local_session_bridge_across_restart(
 /// and carry the bytes both ways.
 ///
 /// The router sends the session-plane Hello carrying the session's endpoint
-/// token, the client's version range and `granted_identity`. The session
-/// server's answer to that
-/// Hello, and everything after it, travels back through the bridge unread. A
-/// session that cannot be opened is refused with
-/// [`SESSION_NOT_ANSWERING_MESSAGE`], and the connection is reported ended
-/// with nothing bridged.
+/// token, the client's version range and the `remote_caller` of
+/// `session_bridge`. Once the session is open, the `bridged_frame` goes to the
+/// client. The session server's answer to that Hello, and everything after
+/// it, travels back through the bridge unread. A session that cannot be
+/// opened is refused with [`SESSION_NOT_ANSWERING_MESSAGE`], and the
+/// connection is reported ended with nothing bridged.
 ///
 /// `link_timeout` is the Attach's `link_timeout_ms`. Each socket write to the
 /// client waits at most `link_timeout` for the client to take a byte. Each
@@ -1027,24 +1334,27 @@ fn open_local_session_bridge_across_restart(
 ///
 /// The connection is reported ended once, by whichever direction finishes
 /// first.
-#[allow(clippy::too_many_arguments)]
 fn bridge_remote_connection_to_session(
     reader: TlsReader,
     mut writer: TlsWriter,
     control_stream: TcpStream,
-    located_session: &LocatedSession,
-    remote_connection_id: u64,
-    session_protocol_versions: (u32, u32),
-    granted_identity: &str,
-    link_timeout: Option<Duration>,
+    session_bridge: SessionBridge<'_>,
     dispatcher_events_sender: &Sender<RouterEvent>,
 ) {
+    let SessionBridge {
+        located_session,
+        remote_connection_id,
+        session_protocol_versions,
+        remote_caller,
+        bridged_frame,
+        link_timeout,
+    } = session_bridge;
     writer.set_idle_timeout(link_timeout);
     let Some((mut session_reader, mut session_writer, session_read_closer)) =
         open_local_session_bridge_across_restart(
             located_session,
             session_protocol_versions,
-            granted_identity,
+            remote_caller,
         )
     else {
         send_refusal_message(
@@ -1061,6 +1371,14 @@ fn bridge_remote_connection_to_session(
             dispatcher_events_sender.clone(),
             remote_connection_id,
         ));
+    if let Some(bridged_frame) = bridged_frame {
+        if send_remote_frame(&mut writer, &bridged_frame).is_err() {
+            session_read_closer.close();
+            let _ = control_stream.shutdown(Shutdown::Both);
+            remote_connection_end_report.report_once();
+            return;
+        }
+    }
 
     let Ok(inbound_control_stream) = control_stream.try_clone() else {
         remote_connection_end_report.report_once();

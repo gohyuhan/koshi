@@ -4314,7 +4314,9 @@ fn a_token_that_takes_a_client_over_releases_the_button_that_client_held() {
             None,
             None,
             SystemTime::UNIX_EPOCH,
-            ClientOrigin::Remote,
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
             None,
             60,
             None,
@@ -4339,7 +4341,9 @@ fn a_token_that_takes_a_client_over_releases_the_button_that_client_held() {
             None,
             None,
             SystemTime::UNIX_EPOCH,
-            ClientOrigin::Remote,
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
             None,
             60,
             None,

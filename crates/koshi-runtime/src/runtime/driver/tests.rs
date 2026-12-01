@@ -529,6 +529,7 @@ fn an_attach_paces_its_client_at_the_frame_rate_the_attach_names() {
     let (_client_id, pane_id) = bootstrap_test_session(&mut server, SessionId::new());
     let (attach_response_sender, attach_response_receiver) = mpsc::channel();
     let _ = server.handle_runtime_event(RuntimeEvent::IpcAttach {
+        remote_attachment: None,
         resume_client_id: None,
         resume_token: None,
         viewport_size: Size {
@@ -2391,6 +2392,7 @@ fn attach_client_naming_painted_input_view(
 ) -> AttachAccepted {
     let (attach_response_sender, attach_response_receiver) = mpsc::channel();
     let _ = server.handle_runtime_event(RuntimeEvent::IpcAttach {
+        remote_attachment: None,
         resume_client_id: None,
         resume_token: None,
         viewport_size: Size {

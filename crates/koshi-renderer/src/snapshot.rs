@@ -37,6 +37,7 @@ use koshi_core::action::ActionReference;
 use koshi_core::attention::HeldPane;
 use koshi_core::client::ClientOrigin;
 use koshi_core::constant::FLOATING_TITLEBAR_STRIP_ROW_COUNT;
+use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::event::{
     HeldCommandRejection, PaneAttentionCleared, PaneAttentionRaised, PanePlacementCommitted,
     PaneRemoved, RejectReason, SubscriberLagged,
@@ -60,6 +61,7 @@ use koshi_terminal::grid::row_snapshot::RowSnapshot;
 use koshi_terminal::grid::state::{Cell, Grid};
 use koshi_terminal::state::{CursorShape, ImagePlacement, ImagePlacementId};
 
+use crate::file_upload_card::FileUploadCard;
 use crate::hit_test::{compute_frame_pane_area, compute_viewport_area};
 use crate::notification::NotificationCardRow;
 use crate::region::{solve_core_regions, TablineInputs};
@@ -379,6 +381,9 @@ pub enum Delivery {
         /// How many runs of held rejections were dropped for room, oldest
         /// first.
         dropped_command_rejection_count: u64,
+        /// Every pane download offered to the subscriber's client that has
+        /// not ended, in download id order.
+        download_offers: Vec<DownloadOfferDelivery>,
     },
     /// One post the session's notification queue took, for every subscriber.
     NotificationPosted {
@@ -432,6 +437,23 @@ pub enum Delivery {
         /// The action to run, such as `core:toggle-notification-center`.
         action_reference: ActionReference,
     },
+    /// Offer the subscriber's client the files of one pane download.
+    DownloadOffered(DownloadOfferDelivery),
+    /// The offer whose id holds `download_id_bytes` ended before the
+    /// subscriber's client saved it.
+    DownloadOfferWithdrawn {
+        /// The 32 bytes of the offer's id.
+        download_id_bytes: [u8; 32],
+    },
+}
+
+/// One pane download offered to a subscriber's client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadOfferDelivery {
+    /// The 32 bytes of the offer's id.
+    pub download_id_bytes: [u8; 32],
+    /// What the offer holds.
+    pub offer_summary: DownloadOfferSummary,
 }
 
 /// The viewer-owned frame state: which pane the pointer is over, which pane
@@ -498,6 +520,10 @@ pub struct ViewerChrome {
     /// The viewer's toast as this frame draws it, over every other part of
     /// the pane area. `None` while no toast shows.
     pub notification_toast: Option<NotificationToast>,
+    /// The viewer's file upload card, drawn at the bottom of the pane area
+    /// over the toast and the panes, and hit-tested before the toast. `None`
+    /// while no card shows.
+    pub file_upload_card: Option<FileUploadCard>,
     /// The viewer's keybinding hint popup, drawn over every other surface and
     /// hit-tested before every other region. `None` while the popup is
     /// closed.
@@ -583,10 +609,9 @@ pub struct NotificationToast {
     /// How much of the toast's width lies past its side edge, in thousandths:
     /// `0` in place, `1000` fully past the edge, and `500` half past it.
     pub hidden_per_mille: u16,
-    /// Whether the toast's top border holds the focus control ` ↗ ` left of
-    /// its close control: the toast shows an entry about a pane the session
-    /// holds.
-    pub has_focus_pane_control: bool,
+    /// What the toast's top border holds left of its close control, or
+    /// `None` for the close control alone.
+    pub toast_control: Option<crate::notification::ToastControl>,
 }
 
 /// One viewer's open floating pane tray: the tile its keys act on, and the
@@ -625,7 +650,8 @@ pub struct FloatingPaneTray {
 ///   unpinned pane shows in `Normal`, `Locked`, `PaneMoveChoice`,
 ///   `FloatingPaneMove`, `FloatingPaneTray` and `NotificationCenter` while
 ///   `is_floating_pane_move_waiting` is `false`.
-/// - No hover shows in `PanePlacement` and `KeybindingHintPopup`.
+/// - No hover shows in `PanePlacement`, `FileUploadQuestion`,
+///   `FileUploadProgress` and `KeybindingHintPopup`.
 ///
 /// `TiledTopBorder { pane_id: pane-123 }` gives itself in `Normal` and `None`
 /// in `FloatingPaneMove`.
@@ -651,6 +677,8 @@ pub fn find_shown_placement_handle_hover(
                 | LockMode::NotificationCenter => true,
                 LockMode::PanePlacement
                 | LockMode::FloatingPaneMove
+                | LockMode::FileUploadQuestion
+                | LockMode::FileUploadProgress
                 | LockMode::KeybindingHintPopup => false,
             }
         }
@@ -661,7 +689,10 @@ pub fn find_shown_placement_handle_hover(
             | LockMode::FloatingPaneMove
             | LockMode::FloatingPaneTray
             | LockMode::NotificationCenter => !is_pinned && !is_floating_pane_move_waiting,
-            LockMode::PanePlacement | LockMode::KeybindingHintPopup => false,
+            LockMode::PanePlacement
+            | LockMode::FileUploadQuestion
+            | LockMode::FileUploadProgress
+            | LockMode::KeybindingHintPopup => false,
         },
     };
     is_drag_started_by_press.then_some(placement_handle_hover)

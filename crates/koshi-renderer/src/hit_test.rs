@@ -48,6 +48,7 @@ use koshi_core::geometry::{Direction, Point, Rect, Size};
 use koshi_core::ids::{PaneId, TabId};
 use ratatui::layout::Rect as RatatuiRect;
 
+use crate::file_upload_card::{find_file_upload_card_layout, FileUploadCardButton};
 use crate::floating_chrome::{
     compute_floating_content_rect, compute_floating_pane_layout_origin,
     compute_floating_pane_strip, compute_floating_titlebar,
@@ -178,12 +179,26 @@ pub enum HitRegion {
     KeybindingHintPopupClose,
     /// A cell of the viewer's open keybinding hint popup off its close button.
     KeybindingHintPopup,
+    /// A button of the viewer's file upload card; clicking it runs the card
+    /// action the button names.
+    FileUploadCardButton {
+        /// The button that was hit.
+        card_button: FileUploadCardButton,
+    },
+    /// A cell of the viewer's file upload card off its buttons.
+    FileUploadCard,
     /// The close control ` ✕ ` on the top border of the viewer's toast;
     /// clicking it slides the toast out.
     NotificationToastClose,
     /// The focus control ` ↗ ` on the top border of the viewer's toast about
     /// a pane; clicking it takes the viewer to that pane.
     NotificationToastFocusPane,
+    /// The save control ` Save` on the top border of the viewer's toast
+    /// about a download offer; clicking it saves the download.
+    NotificationToastSaveDownload,
+    /// The decline control ` Decline` on the top border of the viewer's
+    /// toast about a download offer; clicking it declines the download.
+    NotificationToastDeclineDownload,
     /// The tabline row, off any tab ribbon, arrow or tray button (session
     /// name, gap, or mode tag).
     Tabline,
@@ -203,7 +218,8 @@ pub enum HitRegion {
 /// Reads the frame in the renderer's own paint order so chrome wins over the
 /// pane content beneath it: the viewer's open keybinding hint popup
 /// ([`find_keybinding_hint_popup_layout`]) is tested first, then the committed
-/// tabline and statusline regions, then the close control and the focus
+/// tabline and statusline regions, then the viewer's file upload card
+/// ([`find_file_upload_card_layout`]), then the close control and the focus
 /// control of the
 /// viewer's toast ([`find_drawn_notification_toast_layout`]), then the
 /// viewer's open
@@ -265,8 +281,21 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
         }
     }
 
-    // The toast draws over every other part of the pane area. Only its close
-    // control and its focus control are regions.
+    // The file upload card draws over the toast and the panes.
+    if let Some(file_upload_card) = frame_layout.viewer_chrome.file_upload_card {
+        let frame_pane_area = compute_frame_pane_area(frame_layout, viewport_area);
+        if let Some(card_layout) = find_file_upload_card_layout(file_upload_card, frame_pane_area) {
+            if let Some(card_button) = card_layout.find_button_at(screen_point) {
+                return HitRegion::FileUploadCardButton { card_button };
+            }
+            if card_layout.card_rect.is_point_inside(screen_point) {
+                return HitRegion::FileUploadCard;
+            }
+        }
+    }
+
+    // The toast draws over every other part of the pane area. Only its close,
+    // focus, save and decline controls are regions.
     if let Some(toast_layout) = find_drawn_notification_toast_layout(frame_layout) {
         if toast_layout
             .close_rect
@@ -279,6 +308,20 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
             .is_some_and(|focus_pane_rect| focus_pane_rect.is_point_inside(screen_point))
         {
             return HitRegion::NotificationToastFocusPane;
+        }
+        if toast_layout
+            .save_download_rect
+            .is_some_and(|save_download_rect| save_download_rect.is_point_inside(screen_point))
+        {
+            return HitRegion::NotificationToastSaveDownload;
+        }
+        if toast_layout
+            .decline_download_rect
+            .is_some_and(|decline_download_rect| {
+                decline_download_rect.is_point_inside(screen_point)
+            })
+        {
+            return HitRegion::NotificationToastDeclineDownload;
         }
     }
 

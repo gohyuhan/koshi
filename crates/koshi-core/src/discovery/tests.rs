@@ -209,7 +209,9 @@ fn a_client_row_stating_its_origin_keeps_that_answer() {
         ClientOrigin::Local {
             is_same_user: false,
         },
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
     ] {
         let client_discovery_json =
             serde_json::to_value(build_client_discovery(client_origin)).expect("serialize");
@@ -301,7 +303,9 @@ fn client_discovery_round_trips_with_every_optional_field_set() {
             column_count: 80,
             row_count: 22,
         })),
-        ..build_client_discovery(ClientOrigin::Remote)
+        ..build_client_discovery(ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        })
     };
 
     let client_discovery_json = serde_json::to_string(&client_discovery).expect("serializes");
@@ -385,7 +389,10 @@ fn an_unknown_pane_lifecycle_variant_is_rejected() {
 #[test]
 fn a_client_row_missing_its_id_is_rejected() {
     let mut client_discovery_json =
-        serde_json::to_value(build_client_discovery(ClientOrigin::Remote)).expect("serialize");
+        serde_json::to_value(build_client_discovery(ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        }))
+        .expect("serialize");
     client_discovery_json
         .as_object_mut()
         .expect("a client row is a JSON object")

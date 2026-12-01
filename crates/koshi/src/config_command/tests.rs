@@ -8,10 +8,11 @@ use koshi_config::error::ConfigError;
 use koshi_config::key::Leader;
 use koshi_config::keybinding::parse_keybindings;
 use koshi_config::layer::{
-    PartialAttentionConfig, PartialColorPalette, PartialCopyConfig, PartialKeybindingsConfig,
-    PartialKoshiConfig, PartialLayoutDefaults, PartialLoggingConfig, PartialMouseConfig,
-    PartialNotificationConfig, PartialPaneClipboardWriteConfig, PartialPaneConfig,
-    PartialScrollbackConfig, PartialTerminalConfig, PartialThemeConfig, PartialUpdateConfig,
+    PartialAttentionConfig, PartialColorPalette, PartialCopyConfig, PartialFileTransferConfig,
+    PartialKeybindingsConfig, PartialKoshiConfig, PartialLayoutDefaults, PartialLoggingConfig,
+    PartialMouseConfig, PartialNotificationConfig, PartialPaneClipboardWriteConfig,
+    PartialPaneConfig, PartialScrollbackConfig, PartialTerminalConfig, PartialThemeConfig,
+    PartialUpdateConfig,
 };
 use koshi_config::parser::parse_kdl;
 use koshi_config::profile::parse_profile;
@@ -196,6 +197,13 @@ fn list_explained_config_keys(config_file_name: &str) -> Vec<String> {
     config_keys
 }
 
+/// An absolute folder on the OS the test runs on, for `download-folder`.
+#[cfg(unix)]
+const TEST_DOWNLOAD_FOLDER: &str = "/home/user/Downloads";
+/// An absolute folder on the OS the test runs on, for `download-folder`.
+#[cfg(windows)]
+const TEST_DOWNLOAD_FOLDER: &str = "C:/Users/user/Downloads";
+
 #[test]
 fn explain_covers_every_key_that_koshi_kdl_accepts() {
     let every_app_config_key_text = r##"version 2
@@ -250,6 +258,12 @@ attention {
     program-done #true
     program-failed #false
 }
+file-transfer {
+    ask-before-upload #true
+    ask-before-download #false
+    download-folder "TEST_DOWNLOAD_FOLDER"
+    upload-cleanup-days 7
+}
 terminal {
     term "xterm-kitty"
     colorterm "24bit"
@@ -267,10 +281,11 @@ update {
     check-interval-days 7
     allow-prerelease #true
 }
-"##;
+"##
+    .replace("TEST_DOWNLOAD_FOLDER", TEST_DOWNLOAD_FOLDER);
 
     let app_config_file =
-        parse_app_config(Path::new("koshi.kdl"), every_app_config_key_text).unwrap();
+        parse_app_config(Path::new("koshi.kdl"), &every_app_config_key_text).unwrap();
 
     assert_eq!(
         app_config_file,
@@ -345,6 +360,12 @@ update {
                     should_raise_for_program_done: Some(true),
                     should_raise_for_program_failed: Some(false),
                 }),
+                file_transfer: Some(PartialFileTransferConfig {
+                    should_ask_before_upload: Some(true),
+                    should_ask_before_download: Some(false),
+                    download_directory: Some(PathBuf::from(TEST_DOWNLOAD_FOLDER)),
+                    upload_cleanup_days: Some(Some(7)),
+                }),
             },
             theme_name: Some("midnight".to_string()),
             parse_warnings: Vec::new(),
@@ -352,7 +373,7 @@ update {
         }
     );
     assert_eq!(
-        list_config_keys_in_text("koshi", every_app_config_key_text, &[]),
+        list_config_keys_in_text("koshi", &every_app_config_key_text, &[]),
         list_explained_config_keys("koshi.kdl")
     );
 }

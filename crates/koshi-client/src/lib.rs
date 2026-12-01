@@ -29,9 +29,12 @@ mod keybinding_hint_popup;
 
 pub mod mouse;
 
+mod clipboard_reader;
+mod file_upload_card;
 mod notification_center;
 mod notification_history;
 mod notification_toast;
+mod paste_classifier;
 
 /// The outer terminal an attached client owns: its viewer, its input thread,
 /// and painting frames into it.
@@ -65,8 +68,10 @@ use koshi_core::{
 };
 use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::PaintedInputView;
+use koshi_ipc::transfer::TransferId;
 use koshi_layout::placement::PlacedTabLayout;
 use koshi_observability::cleanup::TerminalCleanupGuard;
+use koshi_renderer::file_upload_card::FileUploadCardButton;
 use koshi_renderer::placement::{PlacedPreview, PlacementPreviewError};
 use koshi_renderer::region::solve_core_regions;
 use koshi_renderer::snapshot::{
@@ -76,6 +81,7 @@ use koshi_renderer::snapshot::{
 use koshi_renderer::theme::Theme;
 use koshi_renderer::{ChromeButton, TooltipHover};
 
+use crate::file_upload_card::FileUploadCardState;
 use crate::input::InputReadClock;
 use crate::keybinding_hint_popup::KeybindingHintPopupState;
 use crate::mouse::{LastPress, LeftButtonGesture, MouseCapture, SentFloatingPaneMove, TablinePeek};
@@ -298,6 +304,9 @@ struct PointerHover {
     /// Where the pointer rests on a pane's placement handle or on the tiled
     /// top border that shows it, or `None` off both.
     placement_handle_hover: Option<PlacementHandleHover>,
+    /// The file upload card button the pointer is over, or `None` off every
+    /// card button. The renderer draws it in the hover style.
+    hovered_file_upload_card_button: Option<FileUploadCardButton>,
 }
 
 /// What a viewer-local action, or a mouse event that pane placement owns, asks
@@ -334,8 +343,39 @@ pub(crate) enum PlacementInputAction {
         /// ([`PlacementSnapshot::build_placed_preview`]).
         expected_placed_tab_layout: Box<PlacedTabLayout>,
     },
+    /// Run `file_upload_action` on the paste upload the attachment holds.
+    FileUpload {
+        /// The file upload action a key, a card button or `koshi actions run`
+        /// asked for.
+        file_upload_action: FileUploadAction,
+    },
     /// Consume the event without a request or command.
     Consumed,
+}
+
+/// One action on the paste upload the attachment holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileUploadAction {
+    /// `core:upload-pasted-files`: the question card's files upload.
+    UploadPastedFiles,
+    /// `core:paste-pasted-text`: the question card's paste goes up exactly as
+    /// pasted.
+    PastePastedText,
+    /// `core:stop-file-upload`: the upload stops, nothing is pasted, and the
+    /// held input is dropped.
+    StopFileUpload,
+    /// `core:upload-clipboard-image`: the clipboard image of this machine
+    /// uploads, and its path is pasted.
+    UploadClipboardImage,
+}
+
+/// How this viewer answers a download offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadAnswer {
+    /// Save the offer's files to this machine's download folder.
+    Save,
+    /// Decline the offer.
+    Decline,
 }
 
 /// One attached terminal's view side: its id, its own terminal size, its event
@@ -487,9 +527,17 @@ pub struct Client {
     /// or `None` while it is closed. It stays open over every other mode, and
     /// while the viewer is not [`LinkStatus::Linked`].
     keybinding_hint_popup: Option<KeybindingHintPopupState>,
+    /// The file upload card this viewer shows at the bottom of its pane area,
+    /// or `None` while it shows none. The attachment sets it while a paste
+    /// upload asks or runs. It stays while the link to the session drops.
+    file_upload_card: Option<FileUploadCardState>,
     /// This viewer's own notification queue, and every entry it took from its
     /// session's queue, merged in one bounded history.
     notification_history: NotificationHistory,
+    /// The answers this viewer's keys and clicks gave to download offers
+    /// since the attachment last took them, oldest first
+    /// ([`take_download_answers`](Self::take_download_answers)).
+    queued_download_answers: Vec<(TransferId, DownloadAnswer)>,
     /// The keyboard focus the outer terminal last reported: `Some(true)` after
     /// `CSI I`, `Some(false)` after `CSI O`, and `None` before its first
     /// report.
@@ -556,7 +604,9 @@ impl Client {
             pane_move_mode: None,
             floating_pane_tray: None,
             keybinding_hint_popup: None,
+            file_upload_card: None,
             notification_history: NotificationHistory::from_client_id(client_id),
+            queued_download_answers: Vec::new(),
             reported_is_terminal_focused: None,
             is_output_terminal: false,
             _terminal_cleanup_guard: terminal_cleanup_guard,

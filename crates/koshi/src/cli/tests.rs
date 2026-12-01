@@ -1131,6 +1131,7 @@ fn the_command_tree_lists_exactly_the_declared_subcommands() {
         "detach",
         "dock-pane",
         "doctor",
+        "download",
         "focus-pane",
         "focus-tab",
         "input",
@@ -1169,6 +1170,7 @@ fn the_command_tree_lists_exactly_the_declared_subcommands() {
         "unlock",
         "unpin-pane",
         "update",
+        "upload",
         "version",
     ]
     .map(String::from)
@@ -1509,7 +1511,8 @@ fn an_unknown_flag_prints_the_flag_and_the_usage_lines() {
 fn an_unknown_subcommand_prints_the_subcommand_and_the_usage_lines() {
     assert_eq!(
         parse_cli_error(&["koshi", "explode"]).to_string(),
-        "error: unrecognized subcommand 'explode'\n\n\
+        "error: unrecognized subcommand 'explode'\n\n  tip: a similar subcommand exists: \
+         'upload'\n\n\
          Usage: koshi [OPTIONS]\n       koshi <COMMAND>\n\n\
          For more information, try '--help'.\n"
     );
@@ -5220,7 +5223,7 @@ fn build_actions_run_request_for(action_reference_text: &str) -> Result<SessionR
 fn every_registered_action_runs_as_its_key_does_or_names_the_verb_that_takes_its_arguments() {
     let action_registry = ActionRegistry::new();
     let action_seeds = build_core_action_seeds();
-    assert_eq!(action_seeds.len(), 100);
+    assert_eq!(action_seeds.len(), 106);
     for (action_reference, action_metadata) in &action_seeds {
         let key_dispatch_plan = koshi_core::resolve::resolve_action_with_scroll_line_count(
             action_reference,
@@ -5464,4 +5467,96 @@ fn an_action_that_takes_arguments_names_the_verb_that_supplies_them() {
             expected_invocation
         );
     }
+}
+
+#[test]
+fn download_parses_paths_client_folder_and_replace() {
+    assert_eq!(
+        parse_cli_command(&["koshi", "download", "report.pdf", "notes"]),
+        CliCommand::Download {
+            paths: vec!["report.pdf".to_string(), "notes".to_string()],
+            client_id: None,
+            destination_directory: None,
+            should_replace: false,
+        }
+    );
+    let parsed_cli = parse_cli_arguments(&[
+        "koshi",
+        "download",
+        "/srv/db.dump",
+        "--remote",
+        "desk",
+        "--to",
+        "/home/user/backups",
+        "--replace",
+    ]);
+    assert_eq!(parsed_cli.remote_server_reference.as_deref(), Some("desk"));
+    assert_eq!(
+        parsed_cli.command,
+        Some(CliCommand::Download {
+            paths: vec!["/srv/db.dump".to_string()],
+            client_id: None,
+            destination_directory: Some(PathBuf::from("/home/user/backups")),
+            should_replace: true,
+        })
+    );
+}
+
+#[test]
+fn download_and_upload_need_at_least_one_path() {
+    assert_eq!(
+        parse_cli_error(&["koshi", "download"]).kind(),
+        ErrorKind::MissingRequiredArgument
+    );
+    assert_eq!(
+        parse_cli_error(&["koshi", "upload", "--remote", "desk"]).kind(),
+        ErrorKind::MissingRequiredArgument
+    );
+}
+
+#[test]
+fn download_refuses_client_with_remote() {
+    let client_id_text = Uuid::nil().to_string();
+    assert_eq!(
+        parse_cli_error(&[
+            "koshi",
+            "download",
+            "report.pdf",
+            "--client",
+            &client_id_text,
+            "--remote",
+            "desk",
+        ])
+        .kind(),
+        ErrorKind::ArgumentConflict
+    );
+}
+
+#[test]
+fn download_refuses_to_and_replace_without_remote() {
+    assert_eq!(
+        parse_cli_error(&[
+            "koshi",
+            "download",
+            "report.pdf",
+            "--to",
+            "/home/user/backups"
+        ])
+        .kind(),
+        ErrorKind::MissingRequiredArgument
+    );
+    assert_eq!(
+        parse_cli_error(&["koshi", "download", "report.pdf", "--replace"]).kind(),
+        ErrorKind::MissingRequiredArgument
+    );
+}
+
+#[test]
+fn upload_parses_local_paths() {
+    assert_eq!(
+        parse_cli_command(&["koshi", "upload", "shot.png", "--remote", "desk"]),
+        CliCommand::Upload {
+            local_paths: vec![PathBuf::from("shot.png")],
+        }
+    );
 }

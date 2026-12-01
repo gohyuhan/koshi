@@ -1084,6 +1084,14 @@ fn step_five_converts_every_session_client_queued_entry_and_saved_view_record_to
         (3, "C"),
         "a generated C-<adjective>-<noun>, got {migrated_label}"
     );
+    let migrated_client_id = resume_body["saved_view_store"]["saved_view_records"][0]["saved_view"]
+        .as_object_mut()
+        .expect("the migrated saved view is an object")
+        .remove("client_id")
+        .expect("step 5 gives the saved view a client id");
+    let migrated_client_id: ClientId =
+        serde_json::from_value(migrated_client_id).expect("the client id reads as a ClientId");
+    assert_eq!(migrated_client_id.get_uuid().get_version_num(), 7);
     assert_eq!(
         resume_body,
         serde_json::json!({
@@ -1140,7 +1148,7 @@ fn step_five_converts_every_session_client_queued_entry_and_saved_view_record_to
                         },
                         "R": {
                             "color_index": 1,
-                            "origin": "Remote",
+                            "origin": {"Remote": {"has_whole_machine_grant": false}},
                             "floating_pane_view_by_floating_pane_id": {},
                             "shown_floating_pane_ids": [],
                             "focused_floating_pane_id": null,

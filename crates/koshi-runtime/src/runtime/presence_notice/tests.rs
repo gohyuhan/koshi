@@ -36,7 +36,13 @@ const OTHER_ACCOUNT: ClientOrigin = ClientOrigin::Local {
 
 #[test]
 fn a_remote_client_gets_each_notice_with_its_label_and_number() {
-    let bob = build_client(ClientOrigin::Remote, "bob", 1);
+    let bob = build_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        "bob",
+        1,
+    );
 
     let notices: Vec<Option<String>> = [
         PresenceChange::Joined,
@@ -110,7 +116,13 @@ fn another_account_joins_from_another_account_on_this_machine_with_nobody_presen
 fn a_host_terminal_gets_a_notice_only_as_the_only_host_terminal_beside_another_person() {
     let host = build_client(HOST_ACCOUNT, "host", 0);
     let second_host = build_client(HOST_ACCOUNT, "host-2", 3);
-    let bob = build_client(ClientOrigin::Remote, "bob", 1);
+    let bob = build_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        "bob",
+        1,
+    );
     let otter = build_client(OTHER_ACCOUNT, "C-swift-otter", 2);
 
     let cases: [(&str, Vec<&Client>, Option<&str>); 6] = [
@@ -152,7 +164,13 @@ fn a_host_terminal_gets_a_notice_only_as_the_only_host_terminal_beside_another_p
 
 #[test]
 fn a_remote_or_other_account_notice_ignores_who_is_present() {
-    let bob = build_client(ClientOrigin::Remote, "bob", 1);
+    let bob = build_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        "bob",
+        1,
+    );
     let otter = build_client(OTHER_ACCOUNT, "C-swift-otter", 2);
     let host = build_client(HOST_ACCOUNT, "host", 0);
 
@@ -169,8 +187,20 @@ fn a_remote_or_other_account_notice_ignores_who_is_present() {
 #[test]
 fn a_host_terminal_counts_no_present_client_whose_arrival_never_posted() {
     let host = build_client(HOST_ACCOUNT, "host", 0);
-    let bob = build_client(ClientOrigin::Remote, "bob", 1);
-    let mut unannounced_carol = build_client(ClientOrigin::Remote, "carol", 4);
+    let bob = build_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        "bob",
+        1,
+    );
+    let mut unannounced_carol = build_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        "carol",
+        4,
+    );
     unannounced_carol.set_unannounced_arrival(Some(ArrivalNotice::Joined));
     let mut unannounced_second_host = build_client(HOST_ACCOUNT, "host-2", 3);
     unannounced_second_host.set_unannounced_arrival(Some(ArrivalNotice::Reconnected));

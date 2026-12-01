@@ -73,7 +73,7 @@ use koshi_ipc::protocol::{
     ConnectionToken, FiredAction, IpcErrorCode, IpcErrorPayload, IpcResponse, IpcResult,
     PaintedInputView, ProcessImageId,
 };
-use koshi_ipc::remote_wire::RemoteClientFrame;
+use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame};
 use koshi_ipc::router::{
     compute_router_socket_address, resolve_router_endpoint_path, RouterRequest, RouterResponse,
     ROUTER_PROTOCOL_VERSION,
@@ -235,7 +235,7 @@ fn process_runtime_input(
 
 /// `runtime_event` on the attachment loop's channel, read from this terminal
 /// at `read_at`.
-fn build_input_incoming(runtime_event: RuntimeEvent, read_at: Instant) -> Incoming {
+pub(super) fn build_input_incoming(runtime_event: RuntimeEvent, read_at: Instant) -> Incoming {
     Incoming::Input(Box::new(TerminalInput {
         runtime_events: vec![runtime_event],
         read_stamp: build_input_read_stamp(read_at),
@@ -714,6 +714,7 @@ fn every_other_frame_keeps_the_stream_reading() {
             ),
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         },
     ];
     for session_event in session_events {
@@ -1398,7 +1399,8 @@ impl Deadlined for RecordedLinkHalf {
 }
 
 /// The frames a serving machine sends to join a client to `session_id` as
-/// `client_id`, as bytes: the session's answer to the Hello, its `Prepared`
+/// `client_id`, as bytes: its `Bridged` carrying the ticket `ticket`, the
+/// session's answer to the Hello, its `Prepared`
 /// answer to the `Prepare`, numbered 2, its answer to the `Commit`, numbered 3,
 /// then the string `after the join`.
 fn encode_remote_join_answers(client_id: ClientId, session_id: SessionId) -> Vec<u8> {
@@ -1408,6 +1410,11 @@ fn encode_remote_join_answers(client_id: ClientId, session_id: SessionId) -> Vec
         Box::new(build_recorded_link_half(Vec::new())),
         Box::new(encoding_half),
     );
+    frame_writer
+        .send(&RemoteServerFrame::Bridged {
+            transfer_ticket: Some(ConnectionToken::from_secret("ticket")),
+        })
+        .expect("the Bridged frame is encoded");
     frame_writer
         .send(&IpcResponse {
             request_id: Some(1),
@@ -1661,6 +1668,10 @@ fn a_remote_join_prepares_under_the_link_deadline_commits_under_a_fresh_join_tim
     assert_eq!(joined_session.attach_answer.client_id, client_id);
     assert_eq!(joined_session.attach_answer.session_id, session_id);
     assert_eq!(joined_session.connection_token, connection_token);
+    assert_eq!(
+        joined_session.transfer_ticket,
+        Some(ConnectionToken::from_secret("ticket"))
+    );
     assert_eq!(joined_session.attach_answer.resume_token, None);
     let prepare_link_limits = LinkLimits {
         deadline: Some(link_deadline),
@@ -1748,6 +1759,11 @@ fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_m
         .expect("the serving machine's Attach arrives");
     // The session's Attach goes up after the Hello answer arrives.
     let hello_answer_sent_at = Instant::now();
+    serving_frame_writer
+        .send(&RemoteServerFrame::Bridged {
+            transfer_ticket: None,
+        })
+        .expect("the Bridged frame is written");
     serving_frame_writer
         .send(&IpcResponse {
             request_id: Some(1),
@@ -3315,7 +3331,7 @@ struct TestControlSocket {
 
 /// An uplink numbered from [`FIRST_POST_ATTACH_REQUEST_ID`] that queues every
 /// request on `request_sender`, and whose writer thread reads as ended at once.
-fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Uplink {
+pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Uplink {
     Uplink {
         uplink_writer: Some(UplinkWriter {
             request_sender,
@@ -3326,7 +3342,18 @@ fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Uplink {
         sent_placement_preview_target: None,
         sent_is_viewer_local_input_mode_on: false,
         sent_is_terminal_focused: None,
+        session_name: SessionId::new().to_string(),
+        is_linked: true,
+        transfer_ticket: None,
+        paste_upload: build_test_paste_upload(),
+        pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
     }
+}
+
+/// A paste upload with no destination: no paste is classified, and every
+/// paste goes up as it is.
+fn build_test_paste_upload() -> PasteUpload {
+    PasteUpload::from_destination(None, build_incoming_channel().0)
 }
 
 fn build_test_control_socket() -> TestControlSocket {
@@ -3342,6 +3369,11 @@ fn build_test_control_socket() -> TestControlSocket {
             sent_placement_preview_target: None,
             sent_is_viewer_local_input_mode_on: false,
             sent_is_terminal_focused: None,
+            session_name: SessionId::new().to_string(),
+            is_linked: true,
+            transfer_ticket: None,
+            paste_upload: build_test_paste_upload(),
+            pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
         },
     }
 }
@@ -8897,7 +8929,10 @@ fn the_frame_that_locks_the_client_draws_the_locked_hint_bar() {
 
     assert_eq!(
         locked_hint_row,
-        format!("{:<77}[?]", " Ctrl +  l  Unlock  g  Mouse Select  q  Quit")
+        format!(
+            "{:<77}[?]",
+            " Ctrl +  l  Unlock  g  Mouse Select  q  Quit …"
+        )
     );
     assert_ne!(normal_hint_row, locked_hint_row);
 }
@@ -10031,11 +10066,11 @@ fn dialing_again_moves_what_the_viewer_paints() {
 
 /// A test viewer that drew one frame and lost its link, with the loop's channel
 /// it reads and the cell-size query it answers.
-struct TestViewerWithoutLink {
-    client: Client,
+pub(super) struct TestViewerWithoutLink {
+    pub(super) client: Client,
     screen: Screen<TestBackend>,
-    /// The active tab of the one frame `screen` drew.
-    active_tab_id: TabId,
+    /// The mouse frame of the one frame `screen` drew.
+    pub(super) mouse_frame: MouseFrame,
     cell_size_query: terminal::CellSizeQuery,
     incoming_sender: mpsc::SyncSender<Incoming>,
     incoming_receiver: mpsc::Receiver<Incoming>,
@@ -10044,19 +10079,17 @@ struct TestViewerWithoutLink {
 impl TestViewerWithoutLink {
     /// A [`build_test_client`] viewer that drew one [`build_test_painted_frame`],
     /// with no cell-size reply pending.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut client = build_test_client();
         let mut screen = build_test_screen();
-        let painted_frame = build_test_painted_frame();
-        let active_tab_id = painted_frame.client_snapshot.active_tab_id;
-        screen
-            .draw_painted_frame(&mut client, Box::new(painted_frame))
+        let mouse_frame = screen
+            .draw_painted_frame(&mut client, Box::new(build_test_painted_frame()))
             .expect("paint");
         let (incoming_sender, incoming_receiver) = build_incoming_channel();
         TestViewerWithoutLink {
             client,
             screen,
-            active_tab_id,
+            mouse_frame,
             cell_size_query: terminal::CellSizeQuery::from_current_measurement(None, false, false),
             incoming_sender,
             incoming_receiver,
@@ -10071,7 +10104,7 @@ impl TestViewerWithoutLink {
     }
 
     /// `key_chord` pressed on this viewer's terminal.
-    fn build_key_press_event(&self, key_chord: KeyChord) -> Incoming {
+    pub(super) fn build_key_press_event(&self, key_chord: KeyChord) -> Incoming {
         build_input_incoming(
             RuntimeEvent::KeyInput {
                 client_id: self.client.get_client_id(),
@@ -10091,15 +10124,27 @@ impl TestViewerWithoutLink {
         attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
     ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
         let (request_sender, _request_receiver) = mpsc::channel();
-        let uplink = build_test_uplink(request_sender);
+        let mut uplink = build_test_uplink(request_sender);
+        self.run_without_link_on_uplink(link_recovery, leftover_events, attempt_rejoin, &mut uplink)
+    }
+
+    /// [`Self::run_without_link`] on `uplink`.
+    pub(super) fn run_without_link_on_uplink(
+        &mut self,
+        link_recovery: LinkRecovery,
+        leftover_events: Vec<Incoming>,
+        attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
+        uplink: &mut Uplink,
+    ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
         run_without_link(
             link_recovery,
             leftover_events,
             &attempt_rejoin,
             &mut self.client,
             &mut self.screen,
-            Some(self.active_tab_id),
-            &uplink,
+            Some(&self.mouse_frame),
+            uplink,
+            &mut std::io::sink(),
             &mut self.cell_size_query,
             &self.incoming_sender,
             &self.incoming_receiver,
@@ -10109,7 +10154,7 @@ impl TestViewerWithoutLink {
 
 /// `<C-q>`, the chord the built-in keymap binds to `core:quit` in normal and
 /// locked mode.
-fn build_quit_chord() -> KeyChord {
+pub(super) fn build_quit_chord() -> KeyChord {
     KeyChord::from_parts(BindingModifierFlags::CTRL, Key::Char('q'))
 }
 
@@ -10137,7 +10182,7 @@ fn build_tab_chord() -> KeyChord {
 
 /// The `SetLockMode` command a lock binding sends: `is_locked` for
 /// `is_locked`, naming no client.
-fn build_expected_lock_command(is_locked: bool) -> Command {
+pub(super) fn build_expected_lock_command(is_locked: bool) -> Command {
     Command::SetLockMode(LockModeArgs {
         is_locked,
         client_id: None,
@@ -10146,7 +10191,7 @@ fn build_expected_lock_command(is_locked: bool) -> Command {
 
 /// An attempt that adds one to the returned count each time it runs and
 /// answers unreachable.
-fn build_counted_attempt() -> (
+pub(super) fn build_counted_attempt() -> (
     Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
     Arc<AtomicUsize>,
 ) {
@@ -10202,6 +10247,7 @@ fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
         reader,
         writer,
         connection_token: ConnectionToken::from_secret(NEW_CONNECTION_TOKEN),
+        transfer_ticket: None,
         attach_answer: SessionAttachAnswer {
             held_panes: Vec::new(),
             client_id,
@@ -10410,31 +10456,45 @@ fn redials_go_out_on_the_widening_schedule_and_stop_inside_the_window() {
 fn a_restart_hold_takes_inputs_up_to_its_count_and_paste_caps() {
     let mut input_hold = InputHold::default();
     for _ in 0..MAX_HELD_INPUT_COUNT {
-        assert!(input_hold.hold_input(HeldInput::Keyboard {
-            key_inputs: vec![crate::tests::build_key_input_for_chord(build_plain_chord(
-                'a'
-            ))],
-            painted_input_pane_moved_by_others_count: 0
-        }));
+        assert_eq!(
+            input_hold.hold_input(HeldInput::Keyboard {
+                key_inputs: vec![crate::tests::build_key_input_for_chord(build_plain_chord(
+                    'a'
+                ))],
+                painted_input_pane_moved_by_others_count: 0
+            }),
+            Ok(())
+        );
     }
-    assert!(!input_hold.hold_input(HeldInput::Keyboard {
+    let refused_key_input = HeldInput::Keyboard {
         key_inputs: vec![crate::tests::build_key_input_for_chord(build_plain_chord(
-            'b'
+            'b',
         ))],
-        painted_input_pane_moved_by_others_count: 0
-    }));
+        painted_input_pane_moved_by_others_count: 0,
+    };
+    assert_eq!(
+        input_hold.hold_input(refused_key_input.clone()),
+        Err(refused_key_input)
+    );
     assert_eq!(input_hold.held_inputs.len(), MAX_HELD_INPUT_COUNT);
 
     let mut paste_hold = InputHold::default();
     let frame_of_text = "x".repeat(MAX_FRAME_BYTE_COUNT as usize);
-    assert!(paste_hold.hold_input(HeldInput::Paste {
-        pasted_text: frame_of_text.clone(),
-        painted_input_pane_moved_by_others_count: 0
-    }));
-    assert!(!paste_hold.hold_input(HeldInput::Paste {
+    assert_eq!(
+        paste_hold.hold_input(HeldInput::Paste {
+            pasted_text: frame_of_text.clone(),
+            painted_input_pane_moved_by_others_count: 0
+        }),
+        Ok(())
+    );
+    let refused_paste = HeldInput::Paste {
         pasted_text: String::from("y"),
-        painted_input_pane_moved_by_others_count: 0
-    }));
+        painted_input_pane_moved_by_others_count: 0,
+    };
+    assert_eq!(
+        paste_hold.hold_input(refused_paste.clone()),
+        Err(refused_paste)
+    );
     assert_eq!(
         paste_hold.held_inputs,
         vec![HeldInput::Paste {
@@ -11521,6 +11581,7 @@ fn lock_keys_during_a_restart_switch_the_mode_the_next_key_resolves_in() {
         lock_command_id: first_lock_command_id,
         lock_mode: LockMode::Locked,
         fired_action: lock_fired_action,
+        lock_state_before_command: (LockMode::Normal, None),
     }, HeldInput::Keyboard {
         key_inputs: locked_tab_key_inputs,
         painted_input_pane_moved_by_others_count: 0,
@@ -11528,6 +11589,7 @@ fn lock_keys_during_a_restart_switch_the_mode_the_next_key_resolves_in() {
         lock_command_id: second_lock_command_id,
         lock_mode: LockMode::Normal,
         fired_action: unlock_fired_action,
+        lock_state_before_command: unlock_state_before_command,
     }, HeldInput::FiredBinding {
         dispatch_plan: next_tab_plan,
         fired_action: next_tab_fired_action,
@@ -11539,6 +11601,10 @@ fn lock_keys_during_a_restart_switch_the_mode_the_next_key_resolves_in() {
     assert_eq!(*unlock_fired_action, build_core_fired_action("unlock"));
     assert_eq!(*next_tab_fired_action, build_core_fired_action("next-tab"));
     assert_ne!(first_lock_command_id, second_lock_command_id);
+    assert_eq!(
+        *unlock_state_before_command,
+        (LockMode::Locked, Some(*first_lock_command_id))
+    );
     assert_eq!(
         *locked_tab_key_inputs,
         vec![crate::tests::build_key_input_for_chord(build_tab_chord())]
@@ -11584,7 +11650,7 @@ fn a_lock_key_during_a_redial_is_dropped_and_switches_nothing() {
 fn keybinding_hint_popup_bindings_with_no_link_run_on_the_viewer_and_are_held_as_nothing() {
     let mut client = build_test_client();
     let (request_sender, request_receiver) = mpsc::channel();
-    let uplink = build_test_uplink(request_sender);
+    let mut uplink = build_test_uplink(request_sender);
     let mut link_recoveries = [
         LinkRecovery::Redial(RedialSchedule::from_link_drop_at(Instant::now())),
         LinkRecovery::RestartRejoin {
@@ -11601,7 +11667,7 @@ fn keybinding_hint_popup_bindings_with_no_link_run_on_the_viewer_and_are_held_as
                 hold_fired_binding(
                     link_recovery,
                     &mut client,
-                    &uplink,
+                    &mut uplink,
                     build_core_fired_action(action_name)
                 ),
                 ControlFlow::Continue(())
@@ -11620,7 +11686,7 @@ fn keybinding_hint_popup_bindings_with_no_link_run_on_the_viewer_and_are_held_as
             hold_fired_binding(
                 link_recovery,
                 &mut client,
-                &uplink,
+                &mut uplink,
                 build_core_fired_action("close-keybinding-hint-popup"),
             ),
             ControlFlow::Continue(())
@@ -11687,7 +11753,7 @@ fn a_restart_drops_a_text_only_key_that_closes_the_keybinding_hint_popup() {
 fn a_binding_the_action_table_refuses_is_held_as_nothing() {
     let mut client = build_test_client();
     let (request_sender, _request_receiver) = mpsc::channel();
-    let uplink = build_test_uplink(request_sender);
+    let mut uplink = build_test_uplink(request_sender);
     let mut link_recovery = LinkRecovery::RestartRejoin {
         input_hold: Some(InputHold::default()),
     };
@@ -11697,7 +11763,7 @@ fn a_binding_the_action_table_refuses_is_held_as_nothing() {
         hold_fired_binding(
             &mut link_recovery,
             &mut client,
-            &uplink,
+            &mut uplink,
             unregistered_binding
         ),
         ControlFlow::Continue(())
@@ -11730,7 +11796,7 @@ fn a_binding_typed_against_an_older_painted_frame_during_a_restart_is_held_as_no
         SystemTime::UNIX_EPOCH,
     );
     let (request_sender, request_receiver) = mpsc::channel();
-    let uplink = build_test_uplink(request_sender);
+    let mut uplink = build_test_uplink(request_sender);
     let mut link_recovery = LinkRecovery::RestartRejoin {
         input_hold: Some(InputHold::default()),
     };
@@ -11738,13 +11804,13 @@ fn a_binding_typed_against_an_older_painted_frame_during_a_restart_is_held_as_no
     let stale_lock_flow = hold_fired_binding(
         &mut link_recovery,
         &mut client,
-        &uplink,
+        &mut uplink,
         build_core_fired_action("toggle-lock"),
     );
     let stale_center_flow = hold_fired_binding(
         &mut link_recovery,
         &mut client,
-        &uplink,
+        &mut uplink,
         build_core_fired_action("toggle-notification-center"),
     );
 
@@ -11781,7 +11847,7 @@ fn a_binding_typed_against_an_older_painted_frame_during_a_restart_is_held_as_no
     let current_lock_flow = hold_fired_binding(
         &mut link_recovery,
         &mut client,
-        &uplink,
+        &mut uplink,
         current_lock_binding.clone(),
     );
 
@@ -11797,6 +11863,7 @@ fn a_binding_typed_against_an_older_painted_frame_during_a_restart_is_held_as_no
         lock_command_id,
         lock_mode: LockMode::Locked,
         fired_action,
+        lock_state_before_command: (LockMode::Normal, None),
     }] = input_hold.held_inputs.as_slice()
     else {
         panic!("the current lock binding is held as its lock command");
@@ -11859,29 +11926,49 @@ fn an_overflowing_hold_puts_back_the_lock_mode_from_before_its_first_lock_comman
     let mut link_recovery = LinkRecovery::RestartRejoin {
         input_hold: Some(InputHold::default()),
     };
-    let held_unlock_command_id = CommandId::new();
-    link_recovery.hold_input(
+    let held_unlock_input = build_held_binding(
         &mut client,
+        DispatchPlan::Command(Box::new(build_expected_lock_command(false))),
+        build_core_fired_action("unlock"),
+    );
+    let HeldInput::LockCommand {
+        lock_command_id: held_unlock_command_id,
+        ..
+    } = held_unlock_input
+    else {
+        panic!("an unlock binding is held as a lock command, not {held_unlock_input:?}");
+    };
+    assert_eq!(
+        held_unlock_input,
         HeldInput::LockCommand {
             lock_command_id: held_unlock_command_id,
             lock_mode: LockMode::Normal,
             fired_action: build_core_fired_action("unlock"),
-        },
+            lock_state_before_command: (
+                LockMode::Locked,
+                Some(lock_command_id_sent_before_the_restart)
+            ),
+        }
     );
+    link_recovery.hold_input(&mut client, held_unlock_input);
     assert_eq!(client.get_lock_mode(), LockMode::Normal);
     assert_eq!(
         client.get_pending_lock_command_id(),
         Some(held_unlock_command_id)
     );
-    let held_lock_command_id = CommandId::new();
-    link_recovery.hold_input(
+    let held_lock_input = build_held_binding(
         &mut client,
-        HeldInput::LockCommand {
-            lock_command_id: held_lock_command_id,
-            lock_mode: LockMode::Locked,
-            fired_action: build_core_fired_action("lock"),
-        },
+        DispatchPlan::Command(Box::new(build_expected_lock_command(true))),
+        build_core_fired_action("lock"),
     );
+    let HeldInput::LockCommand {
+        lock_command_id: held_lock_command_id,
+        ..
+    } = held_lock_input
+    else {
+        panic!("a lock binding is held as a lock command, not {held_lock_input:?}");
+    };
+    link_recovery.hold_input(&mut client, held_lock_input);
     assert_eq!(client.get_lock_mode(), LockMode::Locked);
     assert_eq!(
         client.get_pending_lock_command_id(),
@@ -11963,6 +12050,7 @@ fn held_lock_commands_go_up_under_their_own_ids_and_leave_the_mode_and_open_sequ
                 lock_command_id: first_lock_command_id,
                 lock_mode: LockMode::Locked,
                 fired_action: build_core_fired_action("lock"),
+                lock_state_before_command: (LockMode::Normal, None),
             },
             HeldInput::Keyboard {
                 key_inputs: vec![crate::tests::build_key_input_for_chord(build_tab_chord())],
@@ -11972,6 +12060,7 @@ fn held_lock_commands_go_up_under_their_own_ids_and_leave_the_mode_and_open_sequ
                 lock_command_id: second_lock_command_id,
                 lock_mode: LockMode::Normal,
                 fired_action: build_core_fired_action("unlock"),
+                lock_state_before_command: (LockMode::Locked, Some(first_lock_command_id)),
             },
         ],
     );
@@ -12195,6 +12284,11 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         sent_placement_preview_target: None,
         sent_is_viewer_local_input_mode_on: false,
         sent_is_terminal_focused: None,
+        session_name: SessionId::new().to_string(),
+        is_linked: true,
+        transfer_ticket: None,
+        paste_upload: build_test_paste_upload(),
+        pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
     };
     let quit_started_at = Instant::now();
 
@@ -16134,7 +16228,7 @@ fn list_requests_for_one_read(
 }
 
 /// The presses of `typed_text`, one unmodified key per character.
-fn build_key_inputs_for_text(typed_text: &str) -> Vec<KeyInput> {
+pub(super) fn build_key_inputs_for_text(typed_text: &str) -> Vec<KeyInput> {
     typed_text
         .chars()
         .map(|typed_character| {
@@ -16420,21 +16514,31 @@ fn a_restart_holds_the_pane_keys_of_one_read_as_one_input() {
 fn a_restart_hold_counts_each_key_of_a_read() {
     let mut input_hold = InputHold::default();
     for _ in 0..MAX_HELD_INPUT_COUNT - 1 {
-        assert!(input_hold.hold_input(HeldInput::Paste {
-            pasted_text: String::from("p"),
-            painted_input_pane_moved_by_others_count: 0
-        }));
+        assert_eq!(
+            input_hold.hold_input(HeldInput::Paste {
+                pasted_text: String::from("p"),
+                painted_input_pane_moved_by_others_count: 0
+            }),
+            Ok(())
+        );
     }
 
-    assert!(!input_hold.hold_input(HeldInput::Keyboard {
+    let two_key_input = HeldInput::Keyboard {
         key_inputs: build_key_inputs_for_text("ab"),
-        painted_input_pane_moved_by_others_count: 0
-    }));
+        painted_input_pane_moved_by_others_count: 0,
+    };
+    assert_eq!(
+        input_hold.hold_input(two_key_input.clone()),
+        Err(two_key_input)
+    );
     assert_eq!(input_hold.held_input_count, MAX_HELD_INPUT_COUNT - 1);
-    assert!(input_hold.hold_input(HeldInput::Keyboard {
-        key_inputs: build_key_inputs_for_text("a"),
-        painted_input_pane_moved_by_others_count: 0
-    }));
+    assert_eq!(
+        input_hold.hold_input(HeldInput::Keyboard {
+            key_inputs: build_key_inputs_for_text("a"),
+            painted_input_pane_moved_by_others_count: 0
+        }),
+        Ok(())
+    );
     assert_eq!(input_hold.held_input_count, MAX_HELD_INPUT_COUNT);
     assert_eq!(input_hold.held_inputs.len(), MAX_HELD_INPUT_COUNT);
 }
@@ -17108,6 +17212,7 @@ fn the_viewer_holds_each_session_post_once_and_a_resync_adds_only_what_it_missed
                 notification_queue: session_notification_queue,
                 held_command_rejections: Vec::new(),
                 dropped_command_rejection_count: 0,
+                download_offers: Vec::new(),
             }),
             build_session_event_incoming(SessionEvent::NotificationPosted {
                 revision: 1,
@@ -17170,6 +17275,7 @@ fn a_resync_posts_each_held_rejection_run_once_with_its_count_and_counts_the_dro
                     },
                 ],
                 dropped_command_rejection_count: 2,
+                download_offers: Vec::new(),
             }),
         ],
     );
@@ -17225,6 +17331,7 @@ fn a_resync_carrying_another_sessions_queue_leaves_the_history_as_it_was() {
             notification_queue: foreign_notification_queue,
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         })],
     );
 
@@ -17610,7 +17717,7 @@ fn find_shown_toast_paint(
 /// the right edge.
 fn build_one_row_toast(hidden_per_mille: u16) -> Option<NotificationToast> {
     Some(NotificationToast {
-        has_focus_pane_control: false,
+        toast_control: None,
         toast_position: ToastPosition::TopRight,
         text_row_count: 1,
         hidden_per_mille,
@@ -18091,6 +18198,7 @@ fn a_resync_keeps_the_lock_command_the_viewer_waits_for() {
             notification_queue: attached_notification_queue.clone(),
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         })],
     );
 
@@ -18224,7 +18332,9 @@ fn build_peer_snapshot(color_index: u32, typed_pane_id: Option<PaneId>) -> PeerS
         client_id: ClientId::new(),
         color_index,
         label: format!("peer-{color_index}"),
-        origin: ClientOrigin::Remote,
+        origin: ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         typed_pane_id,
         recent_input_pane_ids: Vec::new(),
     }
@@ -18787,6 +18897,7 @@ fn a_resync_takes_down_the_toast_of_a_pane_that_waits_no_more_and_shows_one_that
                 ],
                 held_command_rejections: Vec::new(),
                 dropped_command_rejection_count: 0,
+                download_offers: Vec::new(),
             }),
         ],
     );

@@ -2301,6 +2301,7 @@ pub(crate) fn find_submitted_command(
         PlacementInputAction::SubmitCommand { command, .. } => Some(command),
         PlacementInputAction::FocusPane { .. }
         | PlacementInputAction::ConfirmPlacement { .. }
+        | PlacementInputAction::FileUpload { .. }
         | PlacementInputAction::Consumed => None,
     }
 }

@@ -50,6 +50,7 @@ use koshi_core::notification::{
     NotificationSubject, MAX_NOTIFICATION_TEXT_BYTE_COUNT, MAX_QUEUED_NOTIFICATION_COUNT,
 };
 use koshi_core::text::sanitize_text_to_byte_count;
+use koshi_ipc::transfer::TransferId;
 use koshi_renderer::notification::{
     NotificationCenterEntries, NotificationCenterEntry, NotificationToastContent,
     NotificationToastView, NotificationView, ToastTextRowCache,
@@ -237,6 +238,9 @@ pub(crate) struct NotificationHistory {
     /// cleared: each entry the history evicted for room, and each entry a
     /// session queue evicted before this viewer took it.
     dropped_entry_count: u64,
+    /// The download offers whose entries the history evicted for room since
+    /// the last take, oldest first.
+    evicted_download_ids: Vec<TransferId>,
     /// How many of the newest entries arrived since the center last opened,
     /// at most the entries the history holds. `0` while the center is open.
     unread_entry_count: usize,
@@ -271,6 +275,7 @@ impl NotificationHistory {
             session_queue_mark: None,
             merged_entries: NotificationCenterEntries::default(),
             dropped_entry_count: 0,
+            evicted_download_ids: Vec::new(),
             unread_entry_count: 0,
             is_session_local: false,
             notification_center: None,
@@ -506,9 +511,9 @@ impl NotificationHistory {
         self.notification_toast.remove_previews(notification_id);
     }
 
-    /// Remove every entry, the dropped count and the unread count, and drop
-    /// every toast preview. An open center selects no entry and scrolls to
-    /// its top. The marks on the viewer's own queue and on the session's queue
+    /// Remove every entry but the entries that ask about a download offer,
+    /// remove the dropped count and the unread count, and drop every toast
+    /// preview. An open center selects no entry and scrolls to its top. The marks on the viewer's own queue and on the session's queue
     /// stay: a queue or post of the same epoch that arrives after the clear
     /// adds only entries newer than every entry taken before.
     ///
@@ -516,7 +521,9 @@ impl NotificationHistory {
     /// `pane …a1b2 killed by signal 9` again adds nothing, and the next new
     /// entry of the same queue is the only entry the center lists.
     pub(crate) fn clear_merged_entries(&mut self) {
-        self.merged_entries.clear_center_entries();
+        self.merged_entries.retain_center_entries(|center_entry| {
+            find_subject_download_id(center_entry.get_notification_entry()).is_some()
+        });
         self.dropped_entry_count = 0;
         self.unread_entry_count = 0;
         if let Some(center_state) = &mut self.notification_center {
@@ -966,6 +973,78 @@ impl NotificationHistory {
         }
     }
 
+    /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
+    /// the viewer's own queue as the question about the download offer
+    /// `download_id`, and take the entry as the newest arrival. With
+    /// `should_show_toasts`, the arrival queues a toast preview while the
+    /// center is closed. Two offers never merge: each entry's subject names
+    /// its own offer.
+    pub(crate) fn post_download_offer_entry(
+        &mut self,
+        text: &str,
+        download_id: TransferId,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) {
+        let posted_entry = self
+            .client_queue
+            .post_core_entry(
+                NotificationSeverity::Info,
+                text,
+                Some(NotificationSubject::DownloadOffer {
+                    download_id_bytes: download_id.get_bytes(),
+                }),
+                NonZeroU32::MIN,
+                created_at,
+            )
+            .clone();
+        let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
+        self.take_arrival(posted_entry, held_entry_index, should_show_toasts);
+    }
+
+    /// The download offer the entry `notification_id` asks about, or `None`
+    /// for an entry the history does not hold and an entry about anything
+    /// else.
+    #[must_use]
+    pub(crate) fn find_entry_download_id(
+        &self,
+        notification_id: NotificationId,
+    ) -> Option<TransferId> {
+        self.list_merged_entries()
+            .find(|merged_entry| merged_entry.notification_id == notification_id)
+            .and_then(find_subject_download_id)
+    }
+
+    /// The download offer the shown toast asks about, or `None` while no
+    /// toast shows, for a summary, and for an entry about anything else.
+    #[must_use]
+    pub(crate) fn find_toast_download_id(&self) -> Option<TransferId> {
+        let (ToastPreview::Entry(shown_entry), _) = self.notification_toast.find_shown_preview()?
+        else {
+            return None;
+        };
+        self.find_entry_download_id(shown_entry.notification_id)
+    }
+
+    /// Take the download offers whose entries were evicted since the last
+    /// take, oldest first ([`evict_oldest_entry`](Self::evict_oldest_entry)).
+    pub(crate) fn take_evicted_download_ids(&mut self) -> Vec<TransferId> {
+        std::mem::take(&mut self.evicted_download_ids)
+    }
+
+    /// Remove the entry that asks about the download offer `download_id`
+    /// ([`dismiss_merged_entry`](Self::dismiss_merged_entry)). Does nothing
+    /// when no entry asks about it.
+    pub(crate) fn remove_download_offer_entry(&mut self, download_id: TransferId) {
+        let offer_notification_id = self
+            .list_merged_entries()
+            .find(|merged_entry| find_subject_download_id(merged_entry) == Some(download_id))
+            .map(|merged_entry| merged_entry.notification_id);
+        if let Some(offer_notification_id) = offer_notification_id {
+            self.dismiss_merged_entry(offer_notification_id);
+        }
+    }
+
     /// The pane the shown toast's focus control names: the pane the shown
     /// entry is about, while the session holds it
     /// ([`NotificationCenterEntry::find_focus_pane_id`]). `None` while no
@@ -1122,12 +1201,24 @@ impl NotificationHistory {
         self.revision += 1;
     }
 
-    /// Evict the oldest entry: the dropped count adds 1, and its toast
-    /// previews go ([`NotificationToastQueue::remove_previews`]).
+    /// Evict the oldest entry that does not ask about a download offer, or the
+    /// oldest entry when every entry asks about one: the dropped count adds 1,
+    /// and its toast previews go
+    /// ([`NotificationToastQueue::remove_previews`]). An evicted entry that
+    /// asks about a download offer queues that offer's id
+    /// ([`take_evicted_download_ids`](Self::take_evicted_download_ids)).
     fn evict_oldest_entry(&mut self) {
-        let Some(evicted_entry) = self.remove_merged_entry_at(0) else {
+        let evicted_entry_index = self
+            .list_merged_entries()
+            .position(|merged_entry| find_subject_download_id(merged_entry).is_none())
+            .unwrap_or(0);
+        let Some(evicted_entry) = self.remove_merged_entry_at(evicted_entry_index) else {
             return;
         };
+        if let Some(download_id) = find_subject_download_id(evicted_entry.get_notification_entry())
+        {
+            self.evicted_download_ids.push(download_id);
+        }
         self.dropped_entry_count += 1;
         self.notification_toast
             .remove_previews(evicted_entry.get_notification_entry().notification_id);
@@ -1227,6 +1318,17 @@ impl NotificationHistory {
 /// `received_entry` with its text stripped of every character
 /// [`sanitize_text_to_byte_count`] removes and cut to
 /// [`MAX_NOTIFICATION_TEXT_BYTE_COUNT`] bytes.
+/// The download offer `notification_entry` asks about, or `None` for an
+/// entry about anything else.
+fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<TransferId> {
+    match notification_entry.subject? {
+        NotificationSubject::DownloadOffer { download_id_bytes } => {
+            Some(TransferId::from_bytes(download_id_bytes))
+        }
+        NotificationSubject::Client(_) | NotificationSubject::Pane { .. } => None,
+    }
+}
+
 fn sanitize_received_entry(mut received_entry: NotificationEntry) -> NotificationEntry {
     received_entry.text =
         sanitize_text_to_byte_count(&received_entry.text, MAX_NOTIFICATION_TEXT_BYTE_COUNT);

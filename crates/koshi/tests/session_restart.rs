@@ -2475,6 +2475,7 @@ fn a_resume_run_that_cannot_bind_its_socket_leaves_no_resume_file_behind() {
             carried_quit: None,
             saved_view_store: koshi_runtime::runtime::saved_view::SavedViewStore::default(),
             left_running_child_process_ids: Vec::new(),
+            download_offers: Vec::new(),
         },
     )
     .expect("the resume file is written");

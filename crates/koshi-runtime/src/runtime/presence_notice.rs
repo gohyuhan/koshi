@@ -104,7 +104,7 @@ pub(crate) fn build_presence_notice<'a>(
 /// `bob (2) reconnected`.
 pub(crate) fn format_presence_notice(client: &Client, presence_change: PresenceChange) -> String {
     let change_words = match (presence_change, client.get_origin()) {
-        (PresenceChange::Joined, ClientOrigin::Remote) => "joined remotely",
+        (PresenceChange::Joined, ClientOrigin::Remote { .. }) => "joined remotely",
         (
             PresenceChange::Joined,
             ClientOrigin::Local {

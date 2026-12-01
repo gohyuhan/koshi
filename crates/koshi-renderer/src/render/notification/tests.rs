@@ -61,6 +61,7 @@ fn render_notification_frame(
         None,
         notification_view,
         None,
+        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -97,7 +98,7 @@ fn build_open_center_viewer_chrome(scroll_row_offset: usize) -> ViewerChrome {
 fn build_top_right_toast_viewer_chrome(text_row_count: u16, hidden_per_mille: u16) -> ViewerChrome {
     ViewerChrome {
         notification_toast: Some(NotificationToast {
-            has_focus_pane_control: false,
+            toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count,
             hidden_per_mille,
@@ -814,12 +815,92 @@ fn a_card_narrower_than_19_columns_draws_no_pane_closed_text() {
     );
 }
 
+/// A viewer entry about the download offer of 32 bytes of `7`.
+fn build_test_download_entry() -> NotificationEntry {
+    NotificationEntry {
+        subject: Some(
+            koshi_core::notification::NotificationSubject::DownloadOffer {
+                download_id_bytes: [7; 32],
+            },
+        ),
+        ..build_test_pane_notification_entry(0, PaneId::new())
+    }
+}
+
+#[test]
+fn a_download_offer_card_draws_save_and_decline_in_place_of_a_dismiss_button() {
+    let notification_entries = VecDeque::from([build_test_download_entry()]);
+    let render_buffer = render_notification_frame(
+        &build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &[]),
+        build_open_center_viewer_chrome(0),
+        NotificationView {
+            center_entries: &build_center_entries(&notification_entries),
+            dropped_entry_count: 0,
+            shown_toast: None,
+        },
+    );
+
+    assert_eq!(
+        format_rendered_cells(&render_buffer, 4, 56..80),
+        "│┌─── Save Decline ───┐│"
+    );
+}
+
+#[test]
+fn a_download_offer_card_narrower_than_20_columns_draws_neither_word_nor_a_dismiss_button() {
+    let twenty_column_size = Size {
+        column_count: 20,
+        row_count: 24,
+    };
+    let notification_entries = VecDeque::from([build_test_download_entry()]);
+    let render_buffer = render_notification_frame(
+        &build_tray_test_render_snapshot(twenty_column_size, &[]),
+        build_open_center_viewer_chrome(0),
+        NotificationView {
+            center_entries: &build_center_entries(&notification_entries),
+            dropped_entry_count: 0,
+            shown_toast: None,
+        },
+    );
+
+    assert_eq!(
+        format_rendered_cells(&render_buffer, 4, 0..20),
+        "│┌────────────────┐│"
+    );
+}
+
+#[test]
+fn a_toast_about_a_download_offer_draws_save_and_decline_left_of_its_close_control() {
+    let notification_entries = VecDeque::from([build_test_download_entry()]);
+    let mut viewer_chrome = build_top_right_toast_viewer_chrome(2, 0);
+    if let Some(notification_toast) = viewer_chrome.notification_toast.as_mut() {
+        notification_toast.toast_control = Some(crate::notification::ToastControl::DownloadAnswer);
+    }
+    let render_buffer = render_notification_frame(
+        &build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &[]),
+        viewer_chrome,
+        NotificationView {
+            center_entries: &build_center_entries(&notification_entries),
+            dropped_entry_count: 0,
+            shown_toast: Some(NotificationToastView {
+                toast_content: NotificationToastContent::Entry(&notification_entries[0]),
+                toast_text_row_cache: &ToastTextRowCache::default(),
+            }),
+        },
+    );
+
+    assert_eq!(
+        format_right_box_rows(&render_buffer, 1..2),
+        ["┌───── Save Decline ✕ ─┐"]
+    );
+}
+
 #[test]
 fn a_toast_with_a_focus_control_draws_it_left_of_its_close_control() {
     let notification_entries = build_two_test_entries();
     let mut viewer_chrome = build_top_right_toast_viewer_chrome(2, 0);
     if let Some(notification_toast) = viewer_chrome.notification_toast.as_mut() {
-        notification_toast.has_focus_pane_control = true;
+        notification_toast.toast_control = Some(crate::notification::ToastControl::FocusPane);
     }
     let render_buffer = render_notification_frame(
         &build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &[]),

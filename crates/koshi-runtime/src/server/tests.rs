@@ -455,10 +455,27 @@ fn every_fresh_client_takes_the_label_its_origin_and_grant_identity_give() {
             client_id
         };
 
-    let first_bob_client_id = attach_fresh_client(&mut server, ClientOrigin::Remote, Some("bob"));
-    let second_bob_client_id = attach_fresh_client(&mut server, ClientOrigin::Remote, Some("bob"));
-    let remote_host_client_id =
-        attach_fresh_client(&mut server, ClientOrigin::Remote, Some("host"));
+    let first_bob_client_id = attach_fresh_client(
+        &mut server,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+    );
+    let second_bob_client_id = attach_fresh_client(
+        &mut server,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+    );
+    let remote_host_client_id = attach_fresh_client(
+        &mut server,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("host"),
+    );
     let other_account_client_id = attach_fresh_client(
         &mut server,
         ClientOrigin::Local {
@@ -466,7 +483,13 @@ fn every_fresh_client_takes_the_label_its_origin_and_grant_identity_give() {
         },
         Some("alice"),
     );
-    let unnamed_remote_client_id = attach_fresh_client(&mut server, ClientOrigin::Remote, None);
+    let unnamed_remote_client_id = attach_fresh_client(
+        &mut server,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        None,
+    );
     let _ = server.handle_client_attach(
         session_id,
         first_bob_client_id,
@@ -475,7 +498,9 @@ fn every_fresh_client_takes_the_label_its_origin_and_grant_identity_give() {
         active_tab_id,
         None,
         SystemTime::UNIX_EPOCH,
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("carol"),
         None,
     );
@@ -766,6 +791,7 @@ fn resyncing_hands_a_paused_subscriber_a_frame_of_the_client_it_views() {
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }]
     );
     assert_eq!(
@@ -834,6 +860,7 @@ fn resyncing_a_starving_sole_viewer_keeps_its_subscription() {
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }]
     );
 }
@@ -908,6 +935,7 @@ fn a_resync_blocked_by_a_full_queue_retries_with_a_newer_frame() {
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }]
     );
 }
@@ -946,6 +974,7 @@ fn one_unresyncable_subscriber_does_not_block_the_others_frame() {
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }]
     );
     assert!(!server.event_bus.has_subscriber(orphan_subscriber_id));
@@ -1217,6 +1246,7 @@ fn a_frame_blocked_by_a_full_queue_leaves_the_subscription_in_place() {
         },
         held_command_rejections: Vec::new(),
         dropped_command_rejection_count: 0,
+        download_offers: Vec::new(),
     });
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),
@@ -1390,6 +1420,7 @@ fn a_freed_slot_for_a_paused_subscriber_takes_the_resync_snapshot_and_no_frame()
         },
         held_command_rejections: Vec::new(),
         dropped_command_rejection_count: 0,
+        download_offers: Vec::new(),
     });
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),
@@ -1519,11 +1550,12 @@ fn get_booted_parts(server: &Server, client_id: ClientId) -> (SessionId, TabId, 
     (session_id, tab_id, pane_id)
 }
 
-/// The view a client of a booted session files: `color_index`, `label`,
+/// The view the client `client_id` of a booted session files: `color_index`, `label`,
 /// `booted_tab_id` active with `root_pane_id` focused, no zoom,
 /// `scroll_offset_by_pane_id` as its scroll positions, and no floating pane
 /// view.
 fn build_booted_saved_view(
+    client_id: ClientId,
     color_index: u32,
     label: &str,
     booted_tab_id: TabId,
@@ -1531,6 +1563,7 @@ fn build_booted_saved_view(
     scroll_offset_by_pane_id: HashMap<PaneId, usize>,
 ) -> SavedView {
     SavedView {
+        client_id,
         color_index,
         label: label.to_string(),
         active_tab_id: booted_tab_id,
@@ -2252,7 +2285,14 @@ fn three_hundred_attached_clients_each_hold_an_index_no_other_client_holds() {
 fn a_re_attach_keeps_its_index_and_label_whatever_saved_view_it_names() {
     let (mut server, booted_client_id) = boot_server();
     let (session_id, booted_tab_id, root_pane_id) = get_booted_parts(&server, booted_client_id);
-    let saved_view = build_booted_saved_view(7, "bob", booted_tab_id, root_pane_id, HashMap::new());
+    let saved_view = build_booted_saved_view(
+        booted_client_id,
+        7,
+        "bob",
+        booted_tab_id,
+        root_pane_id,
+        HashMap::new(),
+    );
 
     let _ = server.handle_client_attach(
         session_id,
@@ -2330,18 +2370,29 @@ fn a_label_that_shows_the_same_text_as_an_attached_label_takes_a_suffix() {
     let joined_bob_attachment = attach_from_origin_with_token(
         &mut server,
         None,
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("b\u{2060}ob"),
         now,
     );
     server.save_client_view(joined_bob_attachment.client_id, now);
     let _ = server.handle_client_detach(joined_bob_attachment.client_id);
-    let plain_bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let plain_bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
     let spaced_bob_attachment = attach_from_origin_with_token(
         &mut server,
         None,
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob\u{200B}"),
         now,
     );
@@ -2349,7 +2400,9 @@ fn a_label_that_shows_the_same_text_as_an_attached_label_takes_a_suffix() {
     let returning_attachment = attach_from_origin_with_token(
         &mut server,
         Some(joined_bob_attachment.resume_token),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("b\u{2060}ob"),
         now,
     );
@@ -2375,10 +2428,24 @@ fn a_label_that_shows_the_same_text_as_an_attached_label_takes_a_suffix() {
 fn a_token_takes_back_the_label_its_client_held_while_no_attached_client_holds_it() {
     let (mut server, _booted_client_id) = boot_server();
     let now = SystemTime::now();
-    let first_bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
-    let dropped_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let first_bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
+    let dropped_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
     assert_eq!(
         get_client_label(&server, dropped_attachment.client_id),
         "bob-2"
@@ -2390,7 +2457,9 @@ fn a_token_takes_back_the_label_its_client_held_while_no_attached_client_holds_i
     let redialed_attachment = attach_from_origin_with_token(
         &mut server,
         Some(dropped_attachment.resume_token),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
@@ -2407,19 +2476,42 @@ fn a_token_takes_back_the_label_its_client_held_while_no_attached_client_holds_i
 fn a_token_whose_label_another_client_took_gets_the_label_its_grant_gives() {
     let (mut server, _booted_client_id) = boot_server();
     let now = SystemTime::now();
-    let _first_bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
-    let dropped_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let _first_bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
+    let dropped_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
     server.save_client_view(dropped_attachment.client_id, now);
     let _ = server.handle_client_detach(dropped_attachment.client_id);
-    let taking_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let taking_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
 
     let returning_attachment = attach_from_origin_with_token(
         &mut server,
         Some(dropped_attachment.resume_token),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
@@ -3151,6 +3243,7 @@ fn a_client_the_restart_grace_still_holds_files_no_view_and_keeps_its_token() {
     assert_eq!(
         server.saved_view_store.take_saved_view(&resume_token, now),
         Some(build_booted_saved_view(
+            client_id,
             0,
             "host",
             booted_tab_id,
@@ -3225,6 +3318,7 @@ fn an_attach_that_finds_no_session_spends_no_token() {
             .saved_view_store
             .take_saved_view(&leaving_attachment.resume_token, now),
         Some(build_booted_saved_view(
+            leaving_attachment.client_id,
             1,
             "host-2",
             booted_tab_id,
@@ -3288,6 +3382,7 @@ fn a_client_the_session_no_longer_holds_files_no_view_and_drops_its_token() {
             .saved_view_store
             .take_saved_view(&next_attachment.resume_token, now),
         Some(build_booted_saved_view(
+            next_attachment.client_id,
             1,
             "host-2",
             booted_tab_id,
@@ -3687,7 +3782,9 @@ fn after_a_swap_a_carried_client_comes_back_only_with_the_token_its_last_attach_
             None,
             None,
             SystemTime::now(),
-            ClientOrigin::Remote,
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
             None,
             60,
             None,
@@ -3703,7 +3800,9 @@ fn after_a_swap_a_carried_client_comes_back_only_with_the_token_its_last_attach_
             None,
             None,
             SystemTime::now(),
-            ClientOrigin::Remote,
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
             None,
             60,
             None,
@@ -3947,7 +4046,9 @@ fn a_token_proven_claim_on_a_client_a_connection_is_streaming_for_takes_that_cli
             None,
             None,
             SystemTime::now(),
-            ClientOrigin::Remote,
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
             None,
             60,
             None,
@@ -4516,6 +4617,7 @@ fn a_returning_client_leaves_its_view_filed_and_its_session_running_under_auto_c
             .saved_view_store
             .take_saved_view(&attachment.resume_token, detached_at),
         Some(build_booted_saved_view(
+            attachment.client_id,
             1,
             "host-2",
             booted_tab_id,
@@ -4558,6 +4660,7 @@ fn a_client_that_does_not_return_ends_its_session_under_auto_close_and_still_fil
                 .saved_view_store
                 .take_saved_view(&attachment.resume_token, detached_at),
             Some(build_booted_saved_view(
+                attachment.client_id,
                 1,
                 "host-2",
                 booted_tab_id,
@@ -4840,6 +4943,7 @@ fn a_paused_subscriber_that_missed_a_post_gets_the_whole_queue_in_its_resync() {
             },
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
         }]
     );
 }
@@ -4901,7 +5005,9 @@ fn a_remote_attach_posts_joined_remotely_to_every_client_once_the_joiner_reads_i
     let bob_attachment = attach_from_origin_with_lost_answer(
         &mut server,
         None,
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         SystemTime::now(),
     );
@@ -4946,14 +5052,18 @@ fn a_client_that_never_reads_its_answer_leaves_or_disconnects_with_no_notice() {
     let bob_attachment = attach_from_origin_with_lost_answer(
         &mut server,
         None,
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
     let carol_attachment = attach_from_origin_with_lost_answer(
         &mut server,
         None,
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("carol"),
         now,
     );
@@ -5003,8 +5113,15 @@ fn an_attach_from_another_account_posts_joined_from_another_account_on_this_mach
 fn the_host_account_posts_for_its_last_and_first_terminal_while_another_person_is_present() {
     let now = SystemTime::now();
     let (mut server, first_host_client_id) = boot_server();
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
     let second_host_attachment = attach_with_token(&mut server, None, now);
 
     let _ = server.handle_client_detach(second_host_attachment.client_id);
@@ -5037,10 +5154,24 @@ fn a_host_terminal_with_nobody_else_present_posts_nothing() {
 fn a_leaving_that_does_not_attach_again_posts_left_and_a_connection_that_may_posts_disconnected() {
     let now = SystemTime::now();
     let (mut server, host_client_id) = boot_server();
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
-    let carol_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("carol"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
+    let carol_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("carol"),
+        now,
+    );
     let (host_delivery_receiver, _) = server.subscribe(host_client_id, 60, None);
     server.handle_attach_answer_received(host_client_id);
     let _ = take_posted_notices(&bob_attachment.deliveries);
@@ -5114,7 +5245,9 @@ fn a_detach_command_posts_left_once_and_the_connection_end_after_it_posts_nothin
     let bob_attachment = attach_from_origin_with_token(
         &mut server,
         None,
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         SystemTime::now(),
     );
@@ -5143,10 +5276,24 @@ fn a_detach_command_posts_left_once_and_the_connection_end_after_it_posts_nothin
 fn detach_all_posts_left_for_each_client_in_client_id_order() {
     let now = SystemTime::now();
     let (mut server, host_client_id) = boot_server();
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
-    let carol_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("carol"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
+    let carol_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("carol"),
+        now,
+    );
     let _ = server.handle_client_detach(host_client_id);
     let notice_count_before = server
         .get_sole_session()
@@ -5185,15 +5332,24 @@ fn a_dropped_link_posts_disconnected_and_its_redial_posts_reconnected_under_the_
     let (mut server, host_client_id) = boot_server();
     let (host_delivery_receiver, _) = server.subscribe(host_client_id, 60, None);
     server.handle_attach_answer_received(host_client_id);
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
 
     let _ =
         server.handle_runtime_event(build_lost_connection_detach(bob_attachment.client_id, true));
     let returning_bob_attachment = attach_from_origin_with_token(
         &mut server,
         Some(bob_attachment.resume_token.clone()),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
@@ -5226,8 +5382,15 @@ fn a_link_that_drops_and_comes_back_again_and_again_holds_one_entry_in_the_sessi
     let session_id = *server.list_sessions().keys().next().expect("session");
     let (host_delivery_receiver, _) = server.subscribe(host_client_id, 60, None);
     server.handle_attach_answer_received(host_client_id);
-    let mut bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let mut bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
     let mut expected_posted_notices = vec![build_notice(
         "bob (2) joined remotely",
         bob_attachment.client_id,
@@ -5239,7 +5402,9 @@ fn a_link_that_drops_and_comes_back_again_and_again_holds_one_entry_in_the_sessi
         bob_attachment = attach_from_origin_with_token(
             &mut server,
             Some(bob_attachment.resume_token.clone()),
-            ClientOrigin::Remote,
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
             Some("bob"),
             now,
         );
@@ -5277,13 +5442,22 @@ fn a_redial_before_the_drop_is_read_posts_disconnected_then_reconnected() {
     let (mut server, host_client_id) = boot_server();
     let (host_delivery_receiver, _) = server.subscribe(host_client_id, 60, None);
     server.handle_attach_answer_received(host_client_id);
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
 
     let returning_bob_attachment = attach_from_origin_with_token(
         &mut server,
         Some(bob_attachment.resume_token.clone()),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
@@ -5344,7 +5518,13 @@ fn swap_server_image(server: &mut Server) -> Server {
 /// Attach to `server` from another machine as `claimed_attachment`'s client,
 /// presenting its token, and hand back what the session answered.
 fn claim_remote_client(server: &mut Server, claimed_attachment: &AttachAccepted) -> AttachAccepted {
-    claim_client_from_origin(server, claimed_attachment, ClientOrigin::Remote)
+    claim_client_from_origin(
+        server,
+        claimed_attachment,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+    )
 }
 
 /// Attach to `server` from `client_origin` as `claimed_attachment`'s client,
@@ -5377,10 +5557,24 @@ fn claim_client_from_origin(
 fn a_resume_claim_and_a_token_takeover_of_a_record_awaiting_its_reattach_post_nothing() {
     let now = SystemTime::now();
     let (mut server, _host_client_id) = boot_server();
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
-    let carol_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("carol"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
+    let carol_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("carol"),
+        now,
+    );
     let mut resumed_server = swap_server_image(&mut server);
     let notices_before = list_queued_notices(
         &resumed_server
@@ -5407,7 +5601,9 @@ fn a_resume_claim_and_a_token_takeover_of_a_record_awaiting_its_reattach_post_no
     let carol_takeover_attachment = attach_from_origin_with_token(
         &mut resumed_server,
         Some(carol_attachment.resume_token.clone()),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("carol"),
         now,
     );
@@ -5428,10 +5624,24 @@ fn a_resume_claim_and_a_token_takeover_of_a_record_awaiting_its_reattach_post_no
 fn the_grace_window_closing_posts_disconnected_for_each_unclaimed_client_host_account_first() {
     let now = SystemTime::now();
     let (mut server, host_client_id) = boot_server();
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
-    let dave_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("dave"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
+    let dave_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("dave"),
+        now,
+    );
     let mut resumed_server = swap_server_image(&mut server);
     let claimed_dave_attachment = claim_remote_client(&mut resumed_server, &dave_attachment);
     receive_attach_answer(&mut resumed_server, claimed_dave_attachment.client_id);
@@ -5452,8 +5662,15 @@ fn the_grace_window_closing_posts_disconnected_for_a_host_terminal_whose_only_ot
 ) {
     let now = SystemTime::now();
     let (mut server, genesis_host_client_id) = boot_server();
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
     let host_attachment = attach_with_token(&mut server, None, now);
     let _ = server.handle_client_detach(genesis_host_client_id);
     let host_label = get_client_label(&server, host_attachment.client_id);
@@ -5509,15 +5726,24 @@ fn a_redial_whose_answer_is_lost_posts_nothing_and_the_next_redial_with_the_same
     let (mut server, host_client_id) = boot_server();
     let (host_delivery_receiver, _) = server.subscribe(host_client_id, 60, None);
     server.handle_attach_answer_received(host_client_id);
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
     let _ =
         server.handle_runtime_event(build_lost_connection_detach(bob_attachment.client_id, true));
 
     let lost_redial_attachment = attach_from_origin_with_lost_answer(
         &mut server,
         Some(bob_attachment.resume_token.clone()),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
@@ -5528,7 +5754,9 @@ fn a_redial_whose_answer_is_lost_posts_nothing_and_the_next_redial_with_the_same
     let redial_attachment = attach_from_origin_with_token(
         &mut server,
         Some(bob_attachment.resume_token.clone()),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
@@ -5556,22 +5784,33 @@ fn a_second_redial_with_the_same_token_replaces_a_redial_whose_answer_is_lost_wi
     let (mut server, host_client_id) = boot_server();
     let (host_delivery_receiver, _) = server.subscribe(host_client_id, 60, None);
     server.handle_attach_answer_received(host_client_id);
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
     let _ =
         server.handle_runtime_event(build_lost_connection_detach(bob_attachment.client_id, true));
 
     let lost_redial_attachment = attach_from_origin_with_lost_answer(
         &mut server,
         Some(bob_attachment.resume_token.clone()),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
     let redial_attachment = attach_from_origin_with_token(
         &mut server,
         Some(bob_attachment.resume_token.clone()),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
@@ -5596,8 +5835,15 @@ fn a_second_redial_with_the_same_token_replaces_a_redial_whose_answer_is_lost_wi
 fn a_restart_claim_whose_answer_is_lost_comes_back_with_the_token_it_presented() {
     let now = SystemTime::now();
     let (mut server, _host_client_id) = boot_server();
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
     let mut resumed_server = swap_server_image(&mut server);
     let queued_notice_count = list_queued_notices_after(&resumed_server, 0).len();
 
@@ -5609,7 +5855,9 @@ fn a_restart_claim_whose_answer_is_lost_comes_back_with_the_token_it_presented()
     let redial_attachment = attach_from_origin_with_token(
         &mut resumed_server,
         Some(bob_attachment.resume_token.clone()),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
@@ -5634,8 +5882,15 @@ fn a_restart_claim_whose_answer_is_lost_comes_back_with_the_token_it_presented()
 fn a_late_detach_of_a_restart_claim_whose_answer_is_lost_leaves_the_next_dial_attached() {
     let now = SystemTime::now();
     let (mut server, _host_client_id) = boot_server();
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
     let mut resumed_server = swap_server_image(&mut server);
     let session_id = resumed_server
         .get_sole_session()
@@ -5695,7 +5950,9 @@ fn a_token_takeover_of_a_record_whose_arrival_never_posted_posts_that_arrival_on
     let bob_attachment = attach_from_origin_with_lost_answer(
         &mut server,
         None,
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
@@ -5705,7 +5962,9 @@ fn a_token_takeover_of_a_record_whose_arrival_never_posted_posts_that_arrival_on
     let takeover_attachment = attach_from_origin_with_lost_answer(
         &mut resumed_server,
         Some(bob_attachment.resume_token.clone()),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
@@ -5731,12 +5990,21 @@ fn the_grace_window_closing_posts_nothing_for_a_client_whose_arrival_never_poste
     let _bob_attachment = attach_from_origin_with_lost_answer(
         &mut server,
         None,
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
-    let dave_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("dave"), now);
+    let dave_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("dave"),
+        now,
+    );
     let mut resumed_server = swap_server_image(&mut server);
     let claimed_dave_attachment = claim_remote_client(&mut resumed_server, &dave_attachment);
     receive_attach_answer(&mut resumed_server, claimed_dave_attachment.client_id);
@@ -5755,14 +6023,23 @@ fn a_redial_whose_reply_was_never_written_files_its_view_under_the_token_it_pres
     let (mut server, host_client_id) = boot_server();
     let (host_delivery_receiver, _) = server.subscribe(host_client_id, 60, None);
     server.handle_attach_answer_received(host_client_id);
-    let bob_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("bob"), now);
+    let bob_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("bob"),
+        now,
+    );
     let _ =
         server.handle_runtime_event(build_lost_connection_detach(bob_attachment.client_id, true));
     let unwritten_redial_attachment = attach_from_origin_with_lost_answer(
         &mut server,
         Some(bob_attachment.resume_token.clone()),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
@@ -5784,7 +6061,9 @@ fn a_redial_whose_reply_was_never_written_files_its_view_under_the_token_it_pres
     let redial_attachment = attach_from_origin_with_token(
         &mut server,
         Some(bob_attachment.resume_token.clone()),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some("bob"),
         now,
     );
@@ -5806,8 +6085,15 @@ fn an_owner_terminal_whose_reclaim_answer_is_lost_keeps_the_owner_present_until_
     let (mut server, host_client_id) = boot_server();
     let host_attachment = attach_with_token(&mut server, None, now);
     let second_host_attachment = attach_with_token(&mut server, None, now);
-    let carol_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("carol"), now);
+    let carol_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("carol"),
+        now,
+    );
     let _ = server.handle_client_detach(host_client_id);
     let second_host_label = get_client_label(&server, second_host_attachment.client_id);
     let second_host_number = server
@@ -5856,8 +6142,15 @@ fn an_owner_terminal_still_on_its_way_back_after_an_update_keeps_the_owner_prese
     let (mut server, host_client_id) = boot_server();
     let host_attachment = attach_with_token(&mut server, None, now);
     let second_host_attachment = attach_with_token(&mut server, None, now);
-    let carol_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("carol"), now);
+    let carol_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("carol"),
+        now,
+    );
     let _ = server.handle_client_detach(host_client_id);
     let second_host_label = get_client_label(&server, second_host_attachment.client_id);
     let second_host_number = server
@@ -5912,8 +6205,15 @@ fn the_grace_window_closing_posts_one_owner_departure_for_two_unclaimed_owner_te
     let now = SystemTime::now();
     let (mut server, host_client_id) = boot_server();
     let second_host_attachment = attach_with_token(&mut server, None, now);
-    let carol_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("carol"), now);
+    let carol_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("carol"),
+        now,
+    );
     let last_owner_client_id = host_client_id.max(second_host_attachment.client_id);
     let last_owner_label = get_client_label(&server, last_owner_client_id);
     let last_owner_number = server
@@ -5941,8 +6241,15 @@ fn a_fresh_owner_terminal_posts_nothing_while_another_owner_terminal_is_on_its_w
     let now = SystemTime::now();
     let (mut server, genesis_host_client_id) = boot_server();
     let _waiting_host_attachment = attach_with_token(&mut server, None, now);
-    let carol_attachment =
-        attach_from_origin_with_token(&mut server, None, ClientOrigin::Remote, Some("carol"), now);
+    let carol_attachment = attach_from_origin_with_token(
+        &mut server,
+        None,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        Some("carol"),
+        now,
+    );
     let _ = server.handle_client_detach(genesis_host_client_id);
     let mut resumed_server = swap_server_image(&mut server);
     let claimed_carol_attachment = claim_remote_client(&mut resumed_server, &carol_attachment);

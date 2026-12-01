@@ -782,66 +782,6 @@ pub(super) fn format_optional_cell<DisplayValue: std::fmt::Display>(
     }
 }
 
-/// Seconds in one day.
-const SECONDS_PER_DAY: i128 = 86_400;
-
-/// A moment as RFC 3339 UTC text, floored to the whole second:
-/// `2025-01-01T00:00:00Z` for 1735689600 seconds after the Unix epoch, and
-/// `1969-12-31T23:59:59Z` for half a second before it.
-///
-/// Dates follow the proleptic Gregorian calendar with year `0` before year
-/// `1`. A year from `0` to `9999` prints as four digits. Any other year prints
-/// in the ISO 8601 expanded form, a sign and at least five digits:
-/// `+10000-01-01T00:00:00Z`, `-00001-12-31T23:59:59Z`. Every moment a
-/// [`SystemTime`] holds formats.
-pub(super) fn format_utc_timestamp(timestamp: SystemTime) -> String {
-    let unix_seconds: i128 = match timestamp.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(duration_after_epoch) => i128::from(duration_after_epoch.as_secs()),
-        Err(before_epoch_error) => {
-            let duration_before_epoch = before_epoch_error.duration();
-            let whole_seconds_before_epoch = i128::from(duration_before_epoch.as_secs());
-            if duration_before_epoch.subsec_nanos() == 0 {
-                -whole_seconds_before_epoch
-            } else {
-                -whole_seconds_before_epoch - 1
-            }
-        }
-    };
-    let second_of_day = unix_seconds.rem_euclid(SECONDS_PER_DAY);
-
-    // Howard Hinnant's `civil_from_days`: the day count is shifted to start on
-    // 0000-03-01, cut into 400-year eras of 146097 days, and each day of an era
-    // maps to a year, a month counted from March, and a day.
-    let day_count_from_year_zero_march = unix_seconds.div_euclid(SECONDS_PER_DAY) + 719_468;
-    let era_index = day_count_from_year_zero_march.div_euclid(146_097);
-    let day_of_era = day_count_from_year_zero_march.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index_from_march = (5 * day_of_year + 2) / 153;
-    let day_of_month = day_of_year - (153 * month_index_from_march + 2) / 5 + 1;
-    let (month, year) = if month_index_from_march < 10 {
-        (month_index_from_march + 3, era_index * 400 + year_of_era)
-    } else {
-        (
-            month_index_from_march - 9,
-            era_index * 400 + year_of_era + 1,
-        )
-    };
-
-    let year_text = if (0..=9999).contains(&year) {
-        format!("{year:04}")
-    } else {
-        format!("{year:+06}")
-    };
-    format!(
-        "{year_text}-{month:02}-{day_of_month:02}T{:02}:{:02}:{:02}Z",
-        second_of_day / 3_600,
-        second_of_day / 60 % 60,
-        second_of_day % 60
-    )
-}
-
 /// A size as a cell: `<cols>x<rows>`.
 pub(super) fn format_size_cell(size: Size) -> String {
     format!("{}x{}", size.column_count, size.row_count)
@@ -885,6 +825,6 @@ fn format_program_status_state(program_status_state: ProgramStatusState) -> &'st
 fn format_client_origin(client_origin: ClientOrigin) -> &'static str {
     match client_origin {
         ClientOrigin::Local { .. } => "local",
-        ClientOrigin::Remote => "remote",
+        ClientOrigin::Remote { .. } => "remote",
     }
 }

@@ -50,20 +50,21 @@ use koshi_core::log::{LogFormat, LogLevel};
 
 use crate::error::ConfigError;
 use crate::layer::{
-    PartialAttentionConfig, PartialCopyConfig, PartialKoshiConfig, PartialLayoutDefaults,
-    PartialLoggingConfig, PartialMouseConfig, PartialNotificationConfig,
+    PartialAttentionConfig, PartialCopyConfig, PartialFileTransferConfig, PartialKoshiConfig,
+    PartialLayoutDefaults, PartialLoggingConfig, PartialMouseConfig, PartialNotificationConfig,
     PartialPaneClipboardWriteConfig, PartialPaneConfig, PartialScrollbackConfig,
     PartialTerminalConfig, PartialUpdateConfig,
 };
 use crate::parser::{
     find_newer_version_error, find_section_block, format_unknown_key, parse_boolean_kdl_value,
     parse_integer_kdl_value, parse_kdl, parse_nonempty_string_kdl_value,
-    parse_ranged_integer_kdl_value, parse_string_kdl_value, parse_supported_schema_version,
-    set_parsed_field, ParseProblems,
+    parse_ranged_integer_kdl_value, parse_single_kdl_value, parse_string_kdl_value,
+    parse_supported_schema_version, set_parsed_field, ParseProblems,
 };
 use crate::types::{
     ToastPosition, WheelScroll, HIGHEST_MAX_LOG_FILE_SIZE_IN_MB, HIGHEST_TOAST_DURATION_MS,
-    LOWEST_MAX_LOG_FILE_SIZE_IN_MB, LOWEST_TOAST_DURATION_MS, SCHEMA_VERSION,
+    HIGHEST_UPLOAD_CLEANUP_DAYS, LOWEST_MAX_LOG_FILE_SIZE_IN_MB, LOWEST_TOAST_DURATION_MS,
+    LOWEST_UPLOAD_CLEANUP_DAYS, SCHEMA_VERSION,
 };
 
 /// The top-level node names. Each may appear at most once; an unknown name is
@@ -93,6 +94,7 @@ const APP_CONFIG_SECTION_NAMES: &[&str] = &[
     "auto-close-session",
     "pane-clipboard-writes",
     "attention",
+    "file-transfer",
 ];
 
 /// A parsed `koshi.kdl`.
@@ -326,6 +328,10 @@ pub(crate) fn parse_app_config_from_document(
             "attention" => {
                 partial_koshi_config.attention =
                     Some(parse_attention_config(config_node, &mut parse_problems));
+            }
+            "file-transfer" => {
+                partial_koshi_config.file_transfer =
+                    Some(parse_file_transfer_config(config_node, &mut parse_problems));
             }
             unknown_section_name => parse_problems.record_warning(
                 config_node.span(),
@@ -889,6 +895,106 @@ fn parse_pane_clipboard_write_config(
         }
     }
     partial_pane_clipboard_write_config
+}
+
+/// Reads the `file-transfer { … }` block: `ask-before-upload` and
+/// `ask-before-download`, each a boolean; `download-folder`, an absolute path;
+/// and `upload-cleanup-days`, an integer from 1 to 36500 or `#false`.
+///
+/// `download-folder "Downloads"` records
+/// ``ignored `file-transfer.download-folder`: `Downloads` is not an absolute
+/// path``. `upload-cleanup-days 0` records ``ignored
+/// `file-transfer.upload-cleanup-days`: expected an integer from 1 to 36500,
+/// or #false``.
+fn parse_file_transfer_config(
+    config_node: &KdlNode,
+    parse_problems: &mut ParseProblems,
+) -> PartialFileTransferConfig {
+    let mut partial_file_transfer_config = PartialFileTransferConfig::default();
+    let Some(section_children) = find_section_block(config_node, parse_problems) else {
+        return partial_file_transfer_config;
+    };
+    for field_node in section_children.nodes() {
+        let field_name = field_node.name().value();
+        match field_name {
+            "ask-before-upload" => set_parsed_field(
+                &mut partial_file_transfer_config.should_ask_before_upload,
+                parse_boolean_kdl_value(field_node),
+                "file-transfer",
+                field_node,
+                parse_problems,
+            ),
+            "ask-before-download" => set_parsed_field(
+                &mut partial_file_transfer_config.should_ask_before_download,
+                parse_boolean_kdl_value(field_node),
+                "file-transfer",
+                field_node,
+                parse_problems,
+            ),
+            "download-folder" => set_parsed_field(
+                &mut partial_file_transfer_config.download_directory,
+                parse_nonempty_string_kdl_value(field_node).and_then(|download_folder_text| {
+                    let download_directory = PathBuf::from(&download_folder_text);
+                    if download_directory.is_absolute() {
+                        Ok(download_directory)
+                    } else {
+                        Err(format!("`{download_folder_text}` is not an absolute path"))
+                    }
+                }),
+                "file-transfer",
+                field_node,
+                parse_problems,
+            ),
+            "upload-cleanup-days" => set_parsed_field(
+                &mut partial_file_transfer_config.upload_cleanup_days,
+                parse_upload_cleanup_days(field_node),
+                "file-transfer",
+                field_node,
+                parse_problems,
+            ),
+            unknown_field_name => parse_problems.record_warning(
+                field_node.span(),
+                format!(
+                    "ignored {}",
+                    format_unknown_key(
+                        &format!("file-transfer.{unknown_field_name}"),
+                        &[
+                            "file-transfer.ask-before-upload",
+                            "file-transfer.ask-before-download",
+                            "file-transfer.download-folder",
+                            "file-transfer.upload-cleanup-days",
+                        ],
+                    )
+                ),
+            ),
+        }
+    }
+    partial_file_transfer_config
+}
+
+/// Reads `upload-cleanup-days`: `#false` gives `None`, and an integer from
+/// [`LOWEST_UPLOAD_CLEANUP_DAYS`] to [`HIGHEST_UPLOAD_CLEANUP_DAYS`] gives
+/// `Some` of it. Any other value gives `expected an integer from 1 to 36500,
+/// or #false`.
+fn parse_upload_cleanup_days(field_node: &KdlNode) -> Result<Option<u32>, String> {
+    let cleanup_days_value = parse_single_kdl_value(field_node)?;
+    if cleanup_days_value.as_bool() == Some(false) {
+        return Ok(None);
+    }
+    let cleanup_days = cleanup_days_value
+        .as_integer()
+        .and_then(|cleanup_days_integer| u32::try_from(cleanup_days_integer).ok());
+    match cleanup_days {
+        Some(cleanup_days)
+            if (LOWEST_UPLOAD_CLEANUP_DAYS..=HIGHEST_UPLOAD_CLEANUP_DAYS)
+                .contains(&cleanup_days) =>
+        {
+            Ok(Some(cleanup_days))
+        }
+        _ => Err(format!(
+            "expected an integer from {LOWEST_UPLOAD_CLEANUP_DAYS} to {HIGHEST_UPLOAD_CLEANUP_DAYS}, or #false"
+        )),
+    }
 }
 
 /// Reads the `attention { … }` block: `bell`, `notify`, `command-finished`,

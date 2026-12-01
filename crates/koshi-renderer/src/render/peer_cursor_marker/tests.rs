@@ -462,6 +462,7 @@ fn a_marker_paints_only_on_a_row_the_frame_draws() {
             None,
             build_test_notification_view(&NotificationCenterEntries::default()),
             None,
+            None,
             DrawnRows::Listed(listed_rows),
             &mut render_buffer,
         );
@@ -632,6 +633,7 @@ fn a_marker_on_the_pane_a_placement_preview_moves_takes_the_tint_and_another_kee
             Some(&placement_presentation),
             None,
             build_test_notification_view(&NotificationCenterEntries::default()),
+            None,
             None,
             DrawnRows::Every,
             &mut render_buffer,

@@ -51,6 +51,10 @@ pub mod session_control;
 /// system for a session process that keeps running.
 pub mod session_end;
 
+/// The `koshi download` and `koshi upload` commands: copy files between
+/// this machine and a session's machine.
+pub mod file_transfer;
+
 /// The `koshi remote` commands: list, forget and re-secret the servers this
 /// machine has saved.
 pub mod remote_cmd;

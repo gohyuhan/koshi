@@ -1,0 +1,171 @@
+//! The sending side of an upload: the `OpenUpload` that opens the upload on a
+//! transfer connection, then every byte of its
+//! [`TransferInventory`] sent as [`send_transfer_files`] states.
+
+use std::sync::atomic::AtomicBool;
+
+use koshi_core::text::sanitize_reported_text;
+use koshi_ipc::protocol::{IncomingResponse, IpcRequest, IpcRequestKind, IpcResult};
+use koshi_ipc::transfer::{TransferFailure, TransferId, UploadRefusal};
+use koshi_ipc::transport::{FrameReader, FrameWriter};
+use koshi_runtime::transfer_inventory::TransferInventory;
+use koshi_runtime::transfer_sender::{send_transfer_files, FinishedTransfer, TransferSendError};
+
+use crate::error::CliError;
+use crate::talk::{self, build_peer_refusal_error};
+
+/// The request id of the `OpenUpload` a transfer connection sends after its
+/// Hello: `2`.
+const OPEN_UPLOAD_REQUEST_ID: u64 = 2;
+
+/// Why an upload ended before the session saved it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UploadSendError {
+    /// The session refused the `OpenUpload`.
+    #[error("{upload_refusal}")]
+    Refused {
+        /// Why it refused.
+        upload_refusal: UploadRefusal,
+    },
+    /// The session answered the `OpenUpload` with an error or a reply
+    /// another request gives.
+    #[error("{error_detail}")]
+    SessionRefused {
+        /// The error the answer gives, as text.
+        error_detail: String,
+    },
+    /// The bytes stopped going out ([`send_transfer_files`]).
+    #[error(transparent)]
+    Sending(TransferSendError),
+}
+
+/// Open the upload `upload_id` of `transfer_inventory` on a transfer
+/// connection whose Hello the session accepted, send every byte the session
+/// does not hold, and hand back the final path of each top-level entry.
+///
+/// 1. `OpenUpload` goes out. `UploadOpened` names the bytes the session
+///    holds for each entry.
+/// 2. The bytes go out as [`send_transfer_files`] states, and
+///    `report_held_byte_count` gets the bytes the session holds.
+/// 3. `UploadFinished` names the final paths.
+///
+/// `should_stop` is read before each chunk.
+///
+/// # Errors
+/// [`UploadSendError`]: a refusal, a session error, held counts that do not
+/// fit the entries, a `DownloadFinished` in place of `UploadFinished`, and
+/// every error of [`send_transfer_files`].
+pub fn send_upload(
+    frame_reader: &mut FrameReader,
+    frame_writer: &mut FrameWriter,
+    upload_id: TransferId,
+    transfer_inventory: &TransferInventory,
+    should_stop: &AtomicBool,
+    report_held_byte_count: impl FnMut(u64),
+) -> Result<Vec<String>, UploadSendError> {
+    let held_byte_count_by_entry =
+        open_upload_on_connection(frame_reader, frame_writer, upload_id, transfer_inventory)?;
+    let finished_transfer = send_transfer_files(
+        frame_reader,
+        frame_writer,
+        transfer_inventory,
+        held_byte_count_by_entry,
+        should_stop,
+        report_held_byte_count,
+    )
+    .map_err(UploadSendError::Sending)?;
+    match finished_transfer {
+        FinishedTransfer::Upload { remote_paths } => Ok(remote_paths),
+        FinishedTransfer::Download { .. } => Err(build_malformed_answer(
+            "the session finished the upload as a download",
+        )),
+    }
+}
+
+/// Send the `OpenUpload` of `transfer_inventory` under `upload_id` and read the
+/// bytes the session holds for each entry.
+///
+/// # Errors
+/// [`UploadSendError::Refused`] for `UploadRefused`,
+/// [`UploadSendError::SessionRefused`] for an error or another reply,
+/// [`UploadSendError::Sending`] with [`TransferSendError::Failed`] for held
+/// counts that do not fit the entries, and with
+/// [`TransferSendError::LinkEnded`] when the connection ends.
+fn open_upload_on_connection(
+    frame_reader: &mut FrameReader,
+    frame_writer: &mut FrameWriter,
+    upload_id: TransferId,
+    transfer_inventory: &TransferInventory,
+) -> Result<Vec<u64>, UploadSendError> {
+    frame_writer
+        .send(&IpcRequest {
+            request_id: OPEN_UPLOAD_REQUEST_ID,
+            request_kind: IpcRequestKind::OpenUpload {
+                upload_id,
+                transfer_entries: transfer_inventory.list_transfer_entries().to_vec(),
+                total_byte_count: transfer_inventory.get_total_byte_count(),
+            },
+        })
+        .map_err(build_link_ended)?;
+    let incoming_response: IncomingResponse =
+        frame_reader.recv_answer().map_err(build_link_ended)?;
+    let upload_answer = talk::SESSION_PEER_WORDS
+        .take_response_result(incoming_response)
+        .map_err(build_session_refused)?;
+    let held_byte_count_by_entry = match upload_answer {
+        IpcResult::UploadOpened {
+            held_byte_count_by_entry,
+        } => held_byte_count_by_entry,
+        IpcResult::UploadRefused { upload_refusal } => {
+            return Err(UploadSendError::Refused { upload_refusal })
+        }
+        IpcResult::Error(refusal) => {
+            return Err(build_session_refused(build_peer_refusal_error(&refusal)))
+        }
+        unexpected_answer => {
+            return Err(build_session_refused(
+                talk::SESSION_PEER_WORDS.build_unexpected_reply_error(&unexpected_answer),
+            ))
+        }
+    };
+    let do_held_counts_fit = held_byte_count_by_entry.len()
+        == transfer_inventory.list_transfer_entries().len()
+        && held_byte_count_by_entry
+            .iter()
+            .zip(transfer_inventory.list_transfer_entries())
+            .all(|(held_byte_count, transfer_entry)| *held_byte_count <= transfer_entry.byte_count);
+    if !do_held_counts_fit {
+        return Err(build_malformed_answer(
+            "the session named held byte counts that do not fit the file list",
+        ));
+    }
+    Ok(held_byte_count_by_entry)
+}
+
+/// The [`UploadSendError::Sending`] with [`TransferSendError::LinkEnded`]
+/// that `ipc_error` gives.
+fn build_link_ended(ipc_error: koshi_ipc::error::IpcError) -> UploadSendError {
+    UploadSendError::Sending(TransferSendError::LinkEnded {
+        error_detail: sanitize_reported_text(&ipc_error.to_string()),
+    })
+}
+
+/// The [`UploadSendError::SessionRefused`] that `session_error` gives.
+fn build_session_refused(session_error: CliError) -> UploadSendError {
+    UploadSendError::SessionRefused {
+        error_detail: session_error.to_string(),
+    }
+}
+
+/// The [`UploadSendError::Sending`] with [`TransferSendError::Failed`] for a
+/// session answer that breaks the upload's order, naming `error_detail`.
+fn build_malformed_answer(error_detail: &str) -> UploadSendError {
+    UploadSendError::Sending(TransferSendError::Failed {
+        transfer_failure: TransferFailure::MalformedFrame {
+            error_detail: error_detail.to_string(),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests;

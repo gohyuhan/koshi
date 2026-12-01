@@ -10,7 +10,8 @@
 //! reports each painted update it passes.
 //! [`send_session_request`], [`submit_session_command`] and [`create_pane`]
 //! ask the session for something on a connection that carries no client's
-//! event stream.
+//! event stream. [`read_offer_update_within_wait`] reads the next update of a
+//! `koshi download` offer.
 
 use std::path::Path;
 use std::sync::mpsc;
@@ -29,7 +30,9 @@ use koshi_ipc::event::SessionEvent;
 use koshi_ipc::protocol::{
     GraphicsCapabilities, IpcRequest, IpcRequestKind, IpcResponse, IpcResult,
 };
+use koshi_ipc::transfer::DownloadOfferUpdate;
 use koshi_ipc::transport::{Connection, FrameReader, FrameWriter};
+use koshi_link::download_offer_client::DownloadOfferConnection;
 use koshi_runtime::runtime::painted_update::{PaintedUpdateReceiver, SessionFrame};
 use koshi_test_support::fixtures::{
     build_paint_report_request, send_attach_answer_received, send_committed_request,
@@ -327,4 +330,23 @@ pub fn read_next_session_event(
             Some(SessionFrame::ImageChunk(_)) | None => {}
         }
     }
+}
+
+/// Read the next update of `offer_connection` on a thread, and hand back the
+/// connection and the update.
+///
+/// # Panics
+/// When no update arrives within [`WAIT_DURATION`], or the read fails.
+pub fn read_offer_update_within_wait(
+    mut offer_connection: DownloadOfferConnection,
+) -> (DownloadOfferConnection, DownloadOfferUpdate) {
+    let (update_sender, update_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let offer_update = offer_connection.read_offer_update();
+        let _ = update_sender.send((offer_connection, offer_update));
+    });
+    let (offer_connection, offer_update) = update_receiver
+        .recv_timeout(WAIT_DURATION)
+        .expect("an offer update arrives within the wait");
+    (offer_connection, offer_update.expect("an offer update"))
 }

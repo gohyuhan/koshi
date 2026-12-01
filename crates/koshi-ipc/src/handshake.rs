@@ -29,7 +29,7 @@ use koshi_core::client::ClientOrigin;
 
 use crate::protocol::{
     compute_agreed_protocol_version, ConnectionToken, IpcErrorCode, IpcErrorPayload,
-    IpcRequestKind, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    IpcRequestKind, RemoteCaller, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 
 /// Who opened a connection on this machine's own socket or named pipe, as the
@@ -243,20 +243,11 @@ pub struct Handshake {
     /// Who opened this connection, which decides whether its Hello is asked
     /// for the token at all.
     peer: Peer,
-    /// The caller on another machine this connection carries, set by the
-    /// first accepted Hello that presented this Koshi's token with
-    /// `is_remote: true`, and `None` until then. Latched: no Hello after it
-    /// clears it.
+    /// The caller on another machine this connection carries: the
+    /// `remote_caller` of the first accepted Hello that presented this
+    /// Koshi's token and carried one, and `None` until then. Latched: no
+    /// Hello after it changes or clears it.
     remote_caller: Option<RemoteCaller>,
-}
-
-/// A caller on another machine, as the accepted Hellos of its connection
-/// named it.
-#[derive(Debug)]
-struct RemoteCaller {
-    /// The `granted_identity` of the first such Hello that carried one, or
-    /// `None` while none did. No Hello after that one changes it.
-    granted_identity: Option<String>,
 }
 
 impl Handshake {
@@ -280,38 +271,48 @@ impl Handshake {
     /// Whether this connection carries a caller on another machine.
     ///
     /// `false` until an accepted Hello from this Koshi's own user, holding
-    /// this Koshi's token, says `is_remote: true`, and `true` from then on. A
-    /// refused Hello leaves this unchanged, an accepted Hello after it saying
-    /// `false` leaves this `true`, and a Hello from another user of this
-    /// machine never sets it.
+    /// this Koshi's token, carries a `remote_caller`, and `true` from then on.
+    /// A refused Hello leaves this unchanged, an accepted Hello after it with
+    /// no `remote_caller` leaves this `true`, and a Hello from another user of
+    /// this machine never sets it.
     #[must_use]
     pub fn is_remote_caller(&self) -> bool {
         self.remote_caller.is_some()
     }
 
     /// Where a client attached on this connection connected from:
-    /// [`ClientOrigin::Remote`] while [`is_remote_caller`](Self::is_remote_caller),
-    /// else [`ClientOrigin::Local`] carrying the peer's `is_same_user`.
+    /// [`ClientOrigin::Remote`] carrying the caller's
+    /// `has_whole_machine_grant` while
+    /// [`is_remote_caller`](Self::is_remote_caller), else
+    /// [`ClientOrigin::Local`] carrying the peer's `is_same_user`.
     #[must_use]
     pub fn get_client_origin(&self) -> ClientOrigin {
-        if self.is_remote_caller() {
-            return ClientOrigin::Remote;
-        }
-        ClientOrigin::Local {
-            is_same_user: self.peer.is_same_user,
+        match &self.remote_caller {
+            Some(remote_caller) => ClientOrigin::Remote {
+                has_whole_machine_grant: remote_caller.has_whole_machine_grant,
+            },
+            None => ClientOrigin::Local {
+                is_same_user: self.peer.is_same_user,
+            },
         }
     }
 
+    /// The caller on another machine this connection carries, as the first
+    /// accepted Hello that carried one named it, or `None` on a connection
+    /// that carries no caller on another machine.
+    #[must_use]
+    pub fn get_remote_caller(&self) -> Option<&RemoteCaller> {
+        self.remote_caller.as_ref()
+    }
+
     /// The grant identity of the caller on another machine this connection
-    /// carries: the `granted_identity` of the first accepted Hello that set
-    /// [`is_remote_caller`](Self::is_remote_caller) or came after it and
-    /// carried one. `None` while no such Hello carried one, and on every
-    /// connection that carries no caller on another machine.
+    /// carries, or `None` on a connection that carries no caller on another
+    /// machine.
     #[must_use]
     pub fn get_granted_identity(&self) -> Option<&str> {
         self.remote_caller
             .as_ref()
-            .and_then(|remote_caller| remote_caller.granted_identity.as_deref())
+            .map(|remote_caller| remote_caller.granted_identity.as_str())
     }
 
     /// The protocol version this connection settled on, or `None` while no
@@ -353,13 +354,11 @@ impl Handshake {
     /// refused as [`OtherUsersOff`](IpcErrorCode::OtherUsersOff) while it is
     /// off.
     ///
-    /// An accepted Hello of this Koshi's own user with `is_remote: true` marks
-    /// the connection as carrying a caller on another machine
-    /// ([`is_remote_caller`](Self::is_remote_caller)), and its
-    /// `granted_identity` becomes the caller's identity while no earlier Hello
-    /// gave one ([`get_granted_identity`](Self::get_granted_identity)). The
-    /// `is_remote` and `granted_identity` of another user's Hello are not
-    /// recorded.
+    /// The first accepted Hello of this Koshi's own user that carries a
+    /// `remote_caller` marks the connection as carrying that caller on another
+    /// machine ([`get_remote_caller`](Self::get_remote_caller)). The
+    /// `remote_caller` of a second Hello on the same connection is not
+    /// recorded, and neither is the `remote_caller` of another user's Hello.
     ///
     /// A Hello passing its checks settles the connection's version and opens
     /// the gate. Any other kind is accepted while the gate is open and refused
@@ -380,8 +379,7 @@ impl Handshake {
                 minimum_protocol_version,
                 maximum_protocol_version,
                 connection_token,
-                is_remote,
-                granted_identity,
+                remote_caller,
             } => {
                 let agreed_protocol_version = self.gate.negotiate_protocol_version(
                     *minimum_protocol_version,
@@ -410,13 +408,8 @@ impl Handshake {
                         is_same_user: true, ..
                     } => {
                         self.gate.validate_connection_token(connection_token)?;
-                        if *is_remote {
-                            let remote_caller = self.remote_caller.get_or_insert(RemoteCaller {
-                                granted_identity: None,
-                            });
-                            if remote_caller.granted_identity.is_none() {
-                                remote_caller.granted_identity = granted_identity.clone();
-                            }
+                        if self.remote_caller.is_none() {
+                            self.remote_caller.clone_from(remote_caller);
                         }
                     }
                 }

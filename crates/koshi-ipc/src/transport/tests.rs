@@ -39,8 +39,7 @@ fn build_hello_request(request_id: u64) -> IpcRequest {
             minimum_protocol_version: MIN_PROTOCOL_VERSION,
             maximum_protocol_version: PROTOCOL_VERSION,
             connection_token: ConnectionToken::from_secret("test-secret"),
-            is_remote: false,
-            granted_identity: None,
+            remote_caller: None,
         },
     }
 }
@@ -936,7 +935,10 @@ fn a_bound_pipe_grants_access_to_this_user_alone() {
         unsafe { BorrowedSecurityDescriptor::from_ptr(pipe_security_descriptor) }
             .serialize(access_selector, U16CStr::to_string_lossy)
             .expect("the pipe's security descriptor converts to text");
-    let own_user_sid = format_own_user_sid().expect("read this process's user");
+    // SAFETY: `GetCurrentProcess` takes no arguments and gives a pseudo
+    // handle that needs no closing.
+    let own_user_sid =
+        format_process_user_sid(unsafe { GetCurrentProcess() }).expect("read this process's user");
     let expected_access_source =
         U16CString::from_str(format!("O:{own_user_sid}D:(A;;FA;;;{own_user_sid})"))
             .expect("a SID holds no NUL character");

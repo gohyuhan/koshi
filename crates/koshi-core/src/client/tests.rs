@@ -176,15 +176,29 @@ fn resolve_client_label_suffixes_an_identity_that_shows_the_same_text_as_a_held_
     };
 
     assert_eq!(
-        resolve_client_label(ClientOrigin::Remote, Some("host\u{200B}"), is_label_held),
+        resolve_client_label(
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false
+            },
+            Some("host\u{200B}"),
+            is_label_held
+        ),
         "host\u{200B}-2"
     );
     assert_eq!(
-        resolve_client_label(ClientOrigin::Remote, Some("b\u{FEFF}ob"), is_label_held),
+        resolve_client_label(
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false
+            },
+            Some("b\u{FEFF}ob"),
+            is_label_held
+        ),
         "b\u{FEFF}ob-2"
     );
     assert!(is_generated_client_label(&resolve_client_label(
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false
+        },
         Some("\u{200B}\u{3164}"),
         is_label_held
     )));
@@ -212,9 +226,13 @@ fn resolve_client_label_names_a_remote_client_by_its_grant_identity_and_suffixes
     ] {
         let held_labels: HashSet<&str> = held_labels.into_iter().collect();
         assert_eq!(
-            resolve_client_label(ClientOrigin::Remote, Some("bob"), |candidate_label| {
-                held_labels.contains(candidate_label)
-            }),
+            resolve_client_label(
+                ClientOrigin::Remote {
+                    has_whole_machine_grant: false
+                },
+                Some("bob"),
+                |candidate_label| { held_labels.contains(candidate_label) }
+            ),
             expected_label,
             "held labels {held_labels:?}"
         );
@@ -267,9 +285,24 @@ fn resolve_client_label_generates_a_name_for_another_account_and_for_a_remote_cl
             },
             Some("alice"),
         ),
-        (ClientOrigin::Remote, None),
-        (ClientOrigin::Remote, Some("   ")),
-        (ClientOrigin::Remote, Some("\u{1b}\u{202E}")),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
+            None,
+        ),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
+            Some("   "),
+        ),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
+            Some("\u{1b}\u{202E}"),
+        ),
     ] {
         let resolved_label =
             resolve_client_label(client_origin, granted_identity, |candidate_label| {
@@ -285,13 +318,23 @@ fn resolve_client_label_generates_a_name_for_another_account_and_for_a_remote_cl
 #[test]
 fn resolve_client_label_names_a_remote_client_whose_grant_is_host_host() {
     assert_eq!(
-        resolve_client_label(ClientOrigin::Remote, Some("host"), |_| false),
+        resolve_client_label(
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false
+            },
+            Some("host"),
+            |_| false
+        ),
         "host"
     );
     assert_eq!(
-        resolve_client_label(ClientOrigin::Remote, Some("host"), |candidate_label| {
-            candidate_label == "host"
-        }),
+        resolve_client_label(
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false
+            },
+            Some("host"),
+            |candidate_label| { candidate_label == "host" }
+        ),
         "host-2"
     );
 }
@@ -300,7 +343,9 @@ fn resolve_client_label_names_a_remote_client_whose_grant_is_host_host() {
 fn resolve_client_label_suffixes_an_identity_that_matches_a_generated_label() {
     assert_eq!(
         resolve_client_label(
-            ClientOrigin::Remote,
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false
+            },
             Some("C-swift-otter"),
             |candidate_label| { candidate_label == "C-swift-otter" }
         ),
@@ -329,7 +374,9 @@ fn resolve_client_label_cuts_a_held_base_so_base_and_suffix_fit_32_cells() {
     ] {
         let held_label = sanitize_client_label(granted_identity);
         let resolved_label = resolve_client_label(
-            ClientOrigin::Remote,
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
             Some(granted_identity),
             |candidate_label| candidate_label == held_label,
         );
@@ -349,7 +396,9 @@ fn resolve_client_label_cuts_further_for_a_two_digit_suffix() {
         .collect();
 
     let resolved_label = resolve_client_label(
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         Some(&thirty_two_ascii_characters),
         |candidate_label| held_labels.contains(candidate_label),
     );
@@ -358,7 +407,7 @@ fn resolve_client_label_cuts_further_for_a_two_digit_suffix() {
 }
 
 #[test]
-fn client_origin_encodes_local_with_its_account_and_remote_as_a_word() {
+fn client_origin_encodes_local_with_its_account_and_remote_with_its_grant_reach() {
     for (client_origin, expected_json) in [
         (
             ClientOrigin::Local { is_same_user: true },
@@ -370,7 +419,18 @@ fn client_origin_encodes_local_with_its_account_and_remote_as_a_word() {
             },
             serde_json::json!({"Local": {"is_same_user": false}}),
         ),
-        (ClientOrigin::Remote, serde_json::json!("Remote")),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
+            serde_json::json!({"Remote": {"has_whole_machine_grant": false}}),
+        ),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: true,
+            },
+            serde_json::json!({"Remote": {"has_whole_machine_grant": true}}),
+        ),
     ] {
         let encoded_origin = serde_json::to_value(client_origin).expect("origin encodes");
         assert_eq!(encoded_origin, expected_json);
@@ -385,6 +445,16 @@ fn client_origin_encodes_local_with_its_account_and_remote_as_a_word() {
 fn client_origin_refuses_the_bare_local_word() {
     let decode_error = serde_json::from_value::<ClientOrigin>(serde_json::json!("Local"))
         .expect_err("a bare Local names no account");
+    assert_eq!(
+        decode_error.to_string(),
+        "invalid type: unit variant, expected struct variant"
+    );
+}
+
+#[test]
+fn client_origin_refuses_the_bare_remote_word() {
+    let decode_error = serde_json::from_value::<ClientOrigin>(serde_json::json!("Remote"))
+        .expect_err("a bare Remote names no grant reach");
     assert_eq!(
         decode_error.to_string(),
         "invalid type: unit variant, expected struct variant"

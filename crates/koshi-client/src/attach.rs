@@ -181,7 +181,7 @@ use crate::mouse::MouseAction;
 use crate::PlacementInputAction;
 use crate::{compute_core_pane_area, Client, LinkStatus, PlacementTargetOutcome};
 use koshi_config::layer::PartialKoshiConfig;
-use koshi_core::action::ActionReference;
+use koshi_core::action::{ActionReference, ClientActionKind};
 use koshi_core::attention::HeldPane;
 use koshi_core::command::{
     Command, CommandEnvelope, CommandResult, CommandSource, FocusPaneArgs, FocusTarget,
@@ -249,10 +249,14 @@ use koshi_link::remote_client::{
 };
 use koshi_link::router_client::{self, submit_router_request};
 use koshi_link::talk;
+use pane_download::{EndedDownloadAttempt, PaneDownload};
+use paste_upload::{PasteUpload, PasteUploadEvent, RemoteSession, UploadDestination};
 
 /// Rebuilding the snapshot this terminal paints from the frame the session
 /// sent.
 pub mod paint;
+mod pane_download;
+mod paste_upload;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -369,6 +373,9 @@ pub(crate) struct ViewerPaint {
     /// The rows of the open keybinding hint popup, or `None` while it is
     /// closed ([`Client::get_keybinding_hint_popup_content`]).
     pub(crate) keybinding_hint_popup_content: Option<Arc<KeybindingHintPopupContent>>,
+    /// The text of the file upload card, or `None` while no card shows
+    /// ([`Client::get_file_upload_card_text`]).
+    pub(crate) file_upload_card_text: Option<String>,
 }
 
 /// How long one placement preview change, committed placement slide,
@@ -562,6 +569,7 @@ impl ViewerPaint {
             placement_presentation: build_pane_placement_presentation(client, render_snapshot),
             notification_revision: client.get_notification_history().get_revision(),
             keybinding_hint_popup_content: client.get_keybinding_hint_popup_content().cloned(),
+            file_upload_card_text: client.get_file_upload_card_text().map(str::to_owned),
         }
     }
 }
@@ -2272,6 +2280,12 @@ enum Incoming {
     /// What one attempt to get the link back ended with. Only
     /// [`run_without_link`] starts an attempt, one at a time.
     RejoinAnswer(RejoinAnswer),
+    /// What a worker of the paste upload reported
+    /// ([`Uplink::handle_paste_upload_event`]).
+    PasteUpload(PasteUploadEvent),
+    /// The end of one pane download attempt, boxed
+    /// ([`Uplink::handle_ended_download_attempt`]).
+    DownloadAttemptEnded(Box<EndedDownloadAttempt>),
 }
 
 /// What one attempt to get the link back ended with, as its
@@ -2364,6 +2378,20 @@ struct Uplink {
     /// The terminal focus this link last reported in a `TerminalFocus`, or
     /// `None` when it reported none.
     sent_is_terminal_focused: Option<bool>,
+    /// The session's name as the last painted frame named it, or its id
+    /// before the first frame.
+    session_name: String,
+    /// Whether the attachment holds a link to the session.
+    is_linked: bool,
+    /// The ticket the server handed the attach that holds the link now, or
+    /// `None` when the server handed none. Every transfer connection to a
+    /// session on a server presents it.
+    transfer_ticket: Option<ConnectionToken>,
+    /// The paste upload, which holds every input from a paste of files until
+    /// that paste goes up. It lives across links.
+    paste_upload: PasteUpload,
+    /// The pane downloads offered to this viewer. They live across links.
+    pane_download: PaneDownload,
 }
 
 /// One writer thread [`spawn_uplink_writer`] started: the queue it writes from,
@@ -2458,6 +2486,40 @@ impl Uplink {
         self.sent_is_terminal_focused = None;
     }
 
+    /// Note the session name `mouse_frame` names, when it differs from the
+    /// name noted before. `None` changes nothing.
+    fn note_session_name(&mut self, mouse_frame: Option<&MouseFrame>) {
+        let Some(mouse_frame) = mouse_frame else {
+            return;
+        };
+        if self.session_name != mouse_frame.session_snapshot.session_name {
+            self.session_name
+                .clone_from(&mouse_frame.session_snapshot.session_name);
+        }
+    }
+
+    /// Note that the attachment's link to the session ended, and apply it to
+    /// the paste upload and the pane downloads.
+    fn note_link_lost(&mut self, client: &mut Client) {
+        self.is_linked = false;
+        self.note_upload_link_lost(client);
+        self.note_download_link_lost();
+    }
+
+    /// Note that the attachment holds a link again, on an attach that the
+    /// server handed `transfer_ticket`, and apply it to the paste upload and
+    /// the pane downloads.
+    fn note_link_restored(
+        &mut self,
+        client: &mut Client,
+        transfer_ticket: Option<ConnectionToken>,
+    ) {
+        self.is_linked = true;
+        self.transfer_ticket = transfer_ticket;
+        self.note_upload_link_restored(client);
+        self.note_download_link_restored(client);
+    }
+
     /// Report whether the client's terminal has keyboard focus
     /// (`TerminalFocus`) when `is_terminal_focused` differs from what this
     /// link reported last. Sends nothing when they are equal.
@@ -2532,10 +2594,13 @@ impl Uplink {
     /// - `SubmitCommand` sends its command under its `command_id`, issued by
     ///   `client`'s key binding.
     /// - `ConfirmPlacement` sends one `ConfirmPanePlacement`.
+    /// - `FileUpload` runs its action on the paste upload
+    ///   ([`Uplink::run_file_upload_action`]), typed against the move count of
+    ///   `fired_action`, or of the newest painted frame for a mouse event.
     /// - `Consumed` sends nothing.
     fn submit_placement_input_action(
         &mut self,
-        client: &Client,
+        client: &mut Client,
         placement_input_action: PlacementInputAction,
         fired_action: Option<&FiredAction>,
     ) {
@@ -2562,6 +2627,20 @@ impl Uplink {
                     expected_placed_tab_layout: *expected_placed_tab_layout,
                     fired_action: fired_action.cloned(),
                 });
+            }
+            PlacementInputAction::FileUpload { file_upload_action } => {
+                let painted_input_pane_moved_by_others_count = match fired_action {
+                    Some(fired_action) => fired_action.painted_input_pane_moved_by_others_count,
+                    None => client
+                        .get_input_read_clock()
+                        .get_painted_input_pane_moved_by_others_count(),
+                };
+                self.run_file_upload_action(
+                    client,
+                    file_upload_action,
+                    painted_input_pane_moved_by_others_count,
+                    None,
+                );
             }
             PlacementInputAction::Consumed => {}
         }
@@ -2659,6 +2738,11 @@ impl Uplink {
     /// A binding that [`refuse_stale_fired_action`] refuses runs nothing and
     /// sends nothing.
     ///
+    /// While the paste upload holds input, every binding other than the quit
+    /// binding and an action that runs while input is held
+    /// ([`is_run_while_input_is_held`]) is held in the upload's hold as
+    /// [`build_held_binding`] builds it.
+    ///
     /// A lock binding switches `client` to the lock mode it sets at once, as
     /// [`Client::apply_lock_command`] says, and goes up as `SetLockMode` for
     /// that mode under a new command id: `core:toggle-lock` in `Normal` goes
@@ -2678,6 +2762,17 @@ impl Uplink {
         else {
             return ControlFlow::Continue(());
         };
+        let is_run_while_held = match &dispatch_plan {
+            DispatchPlan::ClientAction(client_action_kind) => {
+                is_run_while_input_is_held(*client_action_kind)
+            }
+            DispatchPlan::Command(_) => is_quit_dispatch_plan(&dispatch_plan),
+        };
+        if self.paste_upload.is_holding_input() && !is_run_while_held {
+            let held_input = build_held_binding(client, dispatch_plan, fired_action);
+            self.hold_upload_input(client, held_input);
+            return ControlFlow::Continue(());
+        }
         if let Some(lock_mode) = find_lock_mode_set_by(&dispatch_plan, client.get_lock_mode()) {
             let lock_command_id = CommandId::new();
             client.apply_lock_command(lock_command_id, lock_mode);
@@ -2848,6 +2943,10 @@ struct JoinedSession {
     connection_token: ConnectionToken,
     /// What the session answered to this client's Attach.
     attach_answer: SessionAttachAnswer,
+    /// The ticket the serving machine handed this attach, which opens its
+    /// transfer connections while the attach lives. `None` on a connection to
+    /// a session on this machine.
+    transfer_ticket: Option<ConnectionToken>,
 }
 
 /// What a session answered to this client's Attach.
@@ -3381,14 +3480,15 @@ fn attach_once(
         max_frames_per_second: client_config.max_frames_per_second,
     };
     let mut cell_size_query = terminal_owner.build_cell_size_query();
+    let shared_sessions_base_directory =
+        resolve_shared_sessions_base_directory_for_layer(loaded_config.app_config_layer.as_ref());
     let joined_session = dial_session(
         home,
         session_selector,
         rejoin_claim,
         attach_settings,
         cell_size_query.get_current_cell_size(),
-        resolve_shared_sessions_base_directory_for_layer(loaded_config.app_config_layer.as_ref())
-            .as_deref(),
+        shared_sessions_base_directory.as_deref(),
         client_config.remote_link_timeout_ms,
     )?;
     let client_id = joined_session.attach_answer.client_id;
@@ -3455,6 +3555,7 @@ fn attach_once(
                 notification_queue,
                 held_panes,
             },
+        transfer_ticket,
     } = joined_session_guard.release_joined_session();
     if should_read_input {
         spawn_input_relay(input_receiver, incoming_sender.clone());
@@ -3493,6 +3594,12 @@ fn attach_once(
         &held_panes,
         &|_| false,
     );
+    let upload_destination =
+        find_upload_destination(home, session_id, shared_sessions_base_directory);
+    let remote_session = match &upload_destination {
+        Some(UploadDestination::Remote(remote_session)) => Some(remote_session.clone()),
+        Some(UploadDestination::OtherAccount { .. }) | None => None,
+    };
     let mut uplink = Uplink {
         uplink_writer: Some(spawn_uplink_writer(writer)),
         registry: ActionRegistry::new(),
@@ -3500,6 +3607,11 @@ fn attach_once(
         sent_placement_preview_target: None,
         sent_is_viewer_local_input_mode_on: false,
         sent_is_terminal_focused: None,
+        session_name: session_id.to_string(),
+        is_linked: true,
+        transfer_ticket,
+        paste_upload: PasteUpload::from_destination(upload_destination, incoming_sender.clone()),
+        pane_download: PaneDownload::from_remote_session(remote_session, incoming_sender.clone()),
     };
     // Every frame is drawn at the client's viewport size, read here and on
     // each resize event. A terminal that reports no size, which is what a
@@ -3552,6 +3664,53 @@ fn attach_once(
     drop(terminal_close_watch);
     end_process_after_termination_signal();
     report_attachment_ending(home, ending, session_id, client_executable_path)
+}
+
+/// Where a paste upload of an attachment of `home` to the session
+/// `session_id` goes:
+///
+/// - a session on a server: that server, through transfer connections that
+///   present the ticket the server handed the attach
+///   ([`Uplink::transfer_ticket`]);
+/// - a session that another account of this machine runs, which a folder of
+///   `shared_sessions_base_directory` advertises: its socket;
+/// - `None` for a session of this account, whose programs read this
+///   machine's files.
+fn find_upload_destination(
+    home: &Home,
+    session_id: SessionId,
+    shared_sessions_base_directory: Option<PathBuf>,
+) -> Option<UploadDestination> {
+    match home {
+        Home::Remote { server_address } => Some(UploadDestination::Remote(RemoteSession {
+            server_address: server_address.clone(),
+            session_id,
+        })),
+        Home::Local {
+            runtime_directory,
+            owner_user_id: Some(owner_user_id),
+        } if is_other_account(*owner_user_id) => Some(UploadDestination::OtherAccount {
+            runtime_directory: runtime_directory.clone(),
+            shared_sessions_base_directory,
+            session_id,
+            owner_user_id: *owner_user_id,
+        }),
+        Home::Local { .. } => None,
+    }
+}
+
+/// Whether `owner_user_id` names an account other than the one this process
+/// runs as. Always `false` on Windows, where no user id names a session.
+fn is_other_account(owner_user_id: u32) -> bool {
+    #[cfg(unix)]
+    {
+        owner_user_id != koshi_paths::get_effective_user_id()
+    }
+    #[cfg(windows)]
+    {
+        let _ = owner_user_id;
+        false
+    }
 }
 
 /// Run one attachment: paint every frame the session sends, send this
@@ -3673,12 +3832,19 @@ fn run_attachment<B: Backend, W: Write>(
     };
 
     let attachment_ending = loop {
+        write_host_reply_bytes(uplink, terminal_writer);
         let current_time = Instant::now();
         let next_wakeup_duration = select_earliest_duration(
             select_earliest_duration(
                 select_earliest_duration(
-                    client.compute_next_key_wakeup(current_time),
-                    client.compute_next_mouse_wakeup(current_time),
+                    select_earliest_duration(
+                        client.compute_next_key_wakeup(current_time),
+                        client.compute_next_mouse_wakeup(current_time),
+                    ),
+                    select_earliest_duration(
+                        uplink.paste_upload.compute_next_wakeup(current_time),
+                        uplink.pane_download.compute_next_wakeup(current_time),
+                    ),
                 ),
                 next_ping_at.map(|ping_due_at| ping_due_at.saturating_duration_since(current_time)),
             ),
@@ -3890,8 +4056,10 @@ fn run_attachment<B: Backend, W: Write>(
                             held_panes,
                             held_command_rejections,
                             dropped_command_rejection_count,
+                            download_offers,
                             ..
                         }) => {
+                            uplink.reconcile_download_offers(client, &download_offers);
                             sent_border_moves.clear();
                             client.prepare_placement_reconciliation();
                             client.forget_sent_floating_pane_move();
@@ -3942,6 +4110,17 @@ fn run_attachment<B: Backend, W: Write>(
                                 refusal,
                             });
                         }
+                        // A pane of the session offers this viewer files.
+                        Ok(SessionEvent::DownloadOffered {
+                            download_id,
+                            offer_summary,
+                        }) => {
+                            uplink.take_download_offer(client, download_id, &offer_summary);
+                        }
+                        // The `koshi download` that made an offer ended.
+                        Ok(SessionEvent::DownloadOfferWithdrawn { download_id }) => {
+                            uplink.withdraw_download_offer(client, download_id);
+                        }
                         // A pane that stopped waiting takes its toasts
                         // down; its entries stay in the center.
                         Ok(SessionEvent::PaneAttentionCleared { pane_id, .. }) => {
@@ -3991,6 +4170,12 @@ fn run_attachment<B: Backend, W: Write>(
                 // answer of its one running attempt before it hands a link
                 // back, and the loop ends when it hands none back.
                 Incoming::RejoinAnswer(_) => {}
+                Incoming::PasteUpload(paste_upload_event) => {
+                    uplink.handle_paste_upload_event(client, paste_upload_event);
+                }
+                Incoming::DownloadAttemptEnded(ended_download_attempt) => {
+                    uplink.handle_ended_download_attempt(client, *ended_download_attempt);
+                }
                 // The pass ends with the refresh that paints the result.
                 Incoming::ImageOutputReady => {}
             }
@@ -4082,6 +4267,7 @@ fn run_attachment<B: Backend, W: Write>(
             uplink.send_request(IpcRequestKind::Leaving { is_returning: true });
             let _ = uplink.drain_request_queue(Instant::now());
             client.prepare_placement_reconciliation();
+            uplink.note_link_lost(client);
             let leftover_events: Vec<Incoming> = incoming_batch_events
                 .chain(deferred_incoming_event.take())
                 .collect();
@@ -4091,10 +4277,9 @@ fn run_attachment<B: Backend, W: Write>(
                 &attempt_rejoin,
                 client,
                 screen,
-                last_mouse_frame
-                    .as_ref()
-                    .map(|mouse_frame| mouse_frame.client_snapshot.active_tab_id),
+                last_mouse_frame.as_ref(),
                 uplink,
+                terminal_writer,
                 cell_size_query,
                 &incoming_sender,
                 &incoming_receiver,
@@ -4103,7 +4288,8 @@ fn run_attachment<B: Backend, W: Write>(
                 Err(no_link_ending) => break no_link_ending,
             };
             let attach_answer = joined_session.attach_answer;
-            if attach_answer.client_id != client_id {
+            let is_same_client = attach_answer.client_id == client_id;
+            if !is_same_client {
                 tracing::warn!(
                     %session_id,
                     "the session did not hand this client back; this viewer goes on as the new client it minted"
@@ -4148,6 +4334,7 @@ fn run_attachment<B: Backend, W: Write>(
             if let Some(is_terminal_focused) = client.find_reported_terminal_focus() {
                 uplink.send_terminal_focus(is_terminal_focused);
             }
+            uplink.note_link_restored(client, joined_session.transfer_ticket);
             send_held_inputs(client, uplink, held_inputs);
             // The new connection numbers its rounds from the start, so no
             // answer to a border move written on the old one can arrive. The
@@ -4166,6 +4353,8 @@ fn run_attachment<B: Backend, W: Write>(
             uplink.send_request(IpcRequestKind::Ping);
             next_ping_at = Some(current_time + ping_interval);
         }
+        uplink.expire_paste_upload_timers(client, current_time);
+        uplink.expire_download_timers(client, current_time);
         // The input timers run at the clock only once every input event the
         // input thread read has reached this loop.
         if let Some(input_judge_time) = client.get_input_read_clock().find_input_judge_time() {
@@ -4194,6 +4383,8 @@ fn run_attachment<B: Backend, W: Write>(
         ) {
             adopt_painted_mouse_frame(client, &mut last_mouse_frame, mouse_frame);
         }
+        uplink.note_session_name(last_mouse_frame.as_ref());
+        uplink.apply_download_answers(client);
         // The placement target and the local input mode are read after the
         // refresh. A waiting frame that the refresh paints can end a local
         // input mode.
@@ -4274,6 +4465,8 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::Painted { .. }
         | Incoming::Input(_)
         | Incoming::RejoinAnswer(_)
+        | Incoming::PasteUpload(_)
+        | Incoming::DownloadAttemptEnded(_)
         | Incoming::ImageOutputReady => 0,
     }
 }
@@ -4362,6 +4555,7 @@ fn dial_session(
                         writer,
                         connection_token: endpoint.connection_token.clone(),
                         attach_answer,
+                        transfer_ticket: None,
                     })
                 },
             )
@@ -4519,9 +4713,10 @@ fn join_remote_session(
     let (mut reader, mut writer) =
         remote_client::attach_remote_session(remote_link, session_selector.clone(), link_timeout)
             .map_err(DialError::Unreachable)?;
-    let hello_response =
+    let forwarded_hello_answer =
         remote_client::read_forwarded_hello_answer(&mut reader, server_address, session_selector)?;
-    talk::parse_session_hello_answer(hello_response).map_err(DialError::Refused)?;
+    talk::parse_session_hello_answer(forwarded_hello_answer.hello_response)
+        .map_err(DialError::Refused)?;
     writer
         .send(&build_attach_prepare_request(
             resume_client_id,
@@ -4575,6 +4770,7 @@ fn join_remote_session(
         writer,
         connection_token,
         attach_answer,
+        transfer_ticket: forwarded_hello_answer.transfer_ticket,
     })
 }
 
@@ -4967,64 +5163,77 @@ enum LinkRecovery {
 }
 
 impl LinkRecovery {
-    /// Hold `held_input` for a restarted session, oldest first. A redial drops
-    /// it, and so does a rejoin while pane placement mode, the move chooser, or
-    /// floating pane move mode is on for `client`. An
-    /// input past [`MAX_HELD_INPUT_COUNT`] keys, fired bindings and pastes, or
-    /// past [`MAX_FRAME_BYTE_COUNT`] bytes of paste text, drops everything
-    /// held, and everything typed after it during this rejoin.
-    ///
-    /// A held [`HeldInput::LockCommand`] also switches `client` to its lock
-    /// mode, as [`Client::apply_lock_command`] says. A lock command that is
-    /// dropped switches nothing, and a drop of everything held puts back the
-    /// lock mode and the pending lock command that `client` had before the
-    /// first lock command this hold took.
+    /// Hold `held_input` for a restarted session, oldest first, through
+    /// [`hold_input_in`]. A redial drops it, and so does a rejoin while pane
+    /// placement mode, the move chooser, or floating pane move mode is on for
+    /// `client`. A dropped [`HeldInput::LockCommand`] puts back the lock mode
+    /// it changed ([`roll_back_held_lock_commands`]).
     fn hold_input(&mut self, client: &mut Client, held_input: HeldInput) {
-        let LinkRecovery::RestartRejoin { input_hold } = self else {
-            return;
-        };
-        if client.find_viewer_local_input_mode().is_some() {
-            return;
-        }
-        let Some(holding_input_hold) = input_hold else {
-            return;
-        };
-        let held_lock_command = match &held_input {
-            HeldInput::LockCommand {
-                lock_command_id,
-                lock_mode,
-                ..
-            } => Some((*lock_command_id, *lock_mode)),
-            HeldInput::Keyboard { .. }
-            | HeldInput::FiredBinding { .. }
-            | HeldInput::Paste { .. } => None,
-        };
-        if !holding_input_hold.hold_input(held_input) {
-            tracing::warn!(
-                "more input arrived while the session restarted than this client holds; \
-                 everything typed during the restart is dropped"
-            );
-            if let Some((lock_mode, pending_lock_command_id)) =
-                holding_input_hold.lock_state_before_first_lock_command
+        match self {
+            LinkRecovery::RestartRejoin { input_hold }
+                if client.find_viewer_local_input_mode().is_none() =>
             {
-                client.set_lock_mode(lock_mode);
-                client.set_pending_lock_command_id(pending_lock_command_id);
+                hold_input_in(input_hold, client, held_input);
             }
-            *input_hold = None;
-            return;
+            LinkRecovery::RestartRejoin { .. } | LinkRecovery::Redial(_) => {
+                roll_back_held_lock_commands(client, std::slice::from_ref(&held_input));
+            }
         }
-        let Some((lock_command_id, lock_mode)) = held_lock_command else {
-            return;
-        };
-        holding_input_hold
-            .lock_state_before_first_lock_command
-            .get_or_insert((client.get_lock_mode(), client.get_pending_lock_command_id()));
-        client.apply_lock_command(lock_command_id, lock_mode);
     }
 }
 
-/// The keys, fired bindings and pastes a restart rejoin holds, in the order
-/// they were typed.
+/// Hold `held_input` in `input_hold_slot`, oldest first, and return `true`.
+/// An input past [`MAX_HELD_INPUT_COUNT`] keys, fired bindings and pastes, or
+/// past [`MAX_FRAME_BYTE_COUNT`] bytes of paste text, drops everything held,
+/// leaves `None` in the slot, and returns `false`. A slot that holds `None`
+/// drops every input and returns `false`. Each dropped
+/// [`HeldInput::LockCommand`] puts back the lock mode it changed
+/// ([`roll_back_held_lock_commands`]).
+fn hold_input_in(
+    input_hold_slot: &mut Option<InputHold>,
+    client: &mut Client,
+    held_input: HeldInput,
+) -> bool {
+    let Some(input_hold) = input_hold_slot else {
+        roll_back_held_lock_commands(client, std::slice::from_ref(&held_input));
+        return false;
+    };
+    let Err(refused_input) = input_hold.hold_input(held_input) else {
+        return true;
+    };
+    tracing::warn!("more input arrived than this client holds; everything held is dropped");
+    let mut dropped_inputs = std::mem::take(&mut input_hold.held_inputs);
+    dropped_inputs.push(refused_input);
+    roll_back_held_lock_commands(client, &dropped_inputs);
+    *input_hold_slot = None;
+    false
+}
+
+/// Put back the lock mode and the pending lock command that `client` had
+/// before the first [`HeldInput::LockCommand`] of `dropped_inputs` switched
+/// it. Changes nothing when `dropped_inputs` holds no lock command.
+fn roll_back_held_lock_commands(client: &mut Client, dropped_inputs: &[HeldInput]) {
+    let Some((lock_mode, pending_lock_command_id)) =
+        dropped_inputs
+            .iter()
+            .find_map(|dropped_input| match dropped_input {
+                HeldInput::LockCommand {
+                    lock_state_before_command,
+                    ..
+                } => Some(*lock_state_before_command),
+                HeldInput::Keyboard { .. }
+                | HeldInput::FiredBinding { .. }
+                | HeldInput::Paste { .. } => None,
+            })
+    else {
+        return;
+    };
+    client.set_lock_mode(lock_mode);
+    client.set_pending_lock_command_id(pending_lock_command_id);
+}
+
+/// The keys, fired bindings and pastes a restart rejoin or a paste upload
+/// holds, in the order they were typed.
 #[derive(Debug, Default)]
 struct InputHold {
     /// The held input, oldest first.
@@ -5036,19 +5245,15 @@ struct InputHold {
     /// The bytes of paste text in `held_inputs`. At most
     /// [`MAX_FRAME_BYTE_COUNT`].
     held_paste_byte_count: usize,
-    /// The viewer's lock mode and pending lock command id from before the
-    /// first [`HeldInput::LockCommand`] this hold took, or `None` while it
-    /// took none.
-    lock_state_before_first_lock_command: Option<(LockMode, Option<CommandId>)>,
 }
 
 impl InputHold {
-    /// Add `held_input` after the inputs already held and return `true`.
-    /// Returns `false`, holding nothing more, when the hold would then carry
-    /// more than [`MAX_HELD_INPUT_COUNT`] keys, fired bindings and pastes, or
-    /// more than [`MAX_FRAME_BYTE_COUNT`] bytes of paste text. A
-    /// [`HeldInput::Keyboard`] of 2 keys added to 1023 held inputs is refused.
-    fn hold_input(&mut self, held_input: HeldInput) -> bool {
+    /// Add `held_input` after the inputs already held. Gives `held_input` back,
+    /// holding nothing more, when the hold would then carry more than
+    /// [`MAX_HELD_INPUT_COUNT`] keys, fired bindings and pastes, or more than
+    /// [`MAX_FRAME_BYTE_COUNT`] bytes of paste text. A [`HeldInput::Keyboard`]
+    /// of 2 keys added to 1023 held inputs is refused.
+    fn hold_input(&mut self, held_input: HeldInput) -> Result<(), HeldInput> {
         let (added_input_count, paste_byte_count) = match &held_input {
             HeldInput::Keyboard { key_inputs, .. } => (key_inputs.len(), 0),
             HeldInput::Paste { pasted_text, .. } => (1, pasted_text.len()),
@@ -5059,12 +5264,12 @@ impl InputHold {
         if held_input_count > MAX_HELD_INPUT_COUNT
             || held_paste_byte_count > MAX_FRAME_BYTE_COUNT as usize
         {
-            return false;
+            return Err(held_input);
         }
         self.held_input_count = held_input_count;
         self.held_paste_byte_count = held_paste_byte_count;
         self.held_inputs.push(held_input);
-        true
+        Ok(())
     }
 }
 
@@ -5098,6 +5303,9 @@ enum HeldInput {
         lock_mode: LockMode,
         /// The action the binding fired, with its move count.
         fired_action: FiredAction,
+        /// The viewer's lock mode and pending lock command id from before the
+        /// binding set `lock_mode`, which a drop of this input puts back.
+        lock_state_before_command: (LockMode, Option<CommandId>),
     },
     /// Pasted text. Sent as [`IpcRequestKind::Paste`].
     Paste {
@@ -5122,7 +5330,12 @@ enum HeldInput {
 /// until the earliest of: the next tag change or due dial, the open key
 /// sequence's ambiguity deadline, and the screen's image or animation wakeup.
 ///
-/// Keys resolve against the base keymap, never the pane placement keymap. The
+/// Keys resolve against the base keymap, never the pane placement keymap; under
+/// a file upload card, the keys the card's keymap binds resolve there. A paste
+/// upload keeps running: its worker events and its deadlines are handled, the
+/// card's actions run at once ([`is_run_while_input_is_held`]), and every other
+/// key, binding and paste goes to its hold while it holds input
+/// ([`Uplink::hold_upload_input`]). The
 /// quit binding, including one an ambiguity deadline fires, returns
 /// [`AttachmentEnding::LeftWhileReconnecting`] at once. A join that is still on
 /// the channel then sends `Leaving { is_returning: true }` when the channel is
@@ -5140,7 +5353,11 @@ enum HeldInput {
 /// `<C-y>` binds `core:new-tab` and opens `<C-y> a`, and a paste is read 600 ms
 /// after `<C-y>` with a 500 ms chord timeout: the held `NewTab` comes before
 /// the held paste. A frame from the connection that ended is dropped. A resize
-/// and a mouse event are dropped and not recorded. A cell-size reply is taken
+/// is dropped and not recorded. A mouse event goes to the file upload card
+/// against `last_mouse_frame`, the frame this terminal last painted
+/// ([`Client::handle_file_upload_card_mouse`]): a left click on `[Stop]` stops
+/// the upload, as it does while the link is up. Every other mouse event is
+/// dropped and not recorded. A cell-size reply is taken
 /// by `cell_size_query` and not sent. A terminal focus report goes to
 /// [`Client::handle_outer_terminal_focus_change`], the same as while the link
 /// is up, and is not sent: the next connection sends the last report.
@@ -5157,18 +5374,21 @@ enum HeldInput {
 /// [`AttachmentEnding::Restarting`] for an unreachable answer to a restart
 /// rejoin.
 #[allow(clippy::too_many_arguments)]
-fn run_without_link<B: Backend>(
+fn run_without_link<B: Backend, W: Write>(
     mut link_recovery: LinkRecovery,
     leftover_events: Vec<Incoming>,
     attempt_rejoin: &Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
     client: &mut Client,
     screen: &mut Screen<B>,
-    active_tab_id: Option<TabId>,
-    uplink: &Uplink,
+    last_mouse_frame: Option<&MouseFrame>,
+    uplink: &mut Uplink,
+    terminal_writer: &mut W,
     cell_size_query: &mut terminal::CellSizeQuery,
     incoming_sender: &mpsc::SyncSender<Incoming>,
     incoming_receiver: &mpsc::Receiver<Incoming>,
 ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
+    let active_tab_id =
+        last_mouse_frame.map(|mouse_frame| mouse_frame.client_snapshot.active_tab_id);
     if let LinkRecovery::RestartRejoin { .. } = link_recovery {
         spawn_rejoin_attempt(Arc::clone(attempt_rejoin), incoming_sender.clone());
     }
@@ -5185,6 +5405,7 @@ fn run_without_link<B: Backend>(
             LinkRecovery::RestartRejoin { .. } => LinkStatus::AwaitingRestartedSession,
         };
         client.set_link_status(link_status);
+        uplink.expire_paste_upload_timers(client, current_time);
         let input_judge_time = client.get_input_read_clock().find_input_judge_time();
         if let Some(fired_action) = input_judge_time
             .and_then(|input_judge_time| client.expire_key_sequence(input_judge_time))
@@ -5194,6 +5415,7 @@ fn run_without_link<B: Backend>(
             }
         }
         screen.refresh(client, active_tab_id);
+        write_host_reply_bytes(uplink, terminal_writer);
         let incoming_event = match leftover_events.next() {
             Some(leftover_event) => leftover_event,
             None => {
@@ -5206,8 +5428,11 @@ fn run_without_link<B: Backend>(
                 };
                 let next_wakeup_duration = select_earliest_duration(
                     select_earliest_duration(
-                        tag_wakeup_duration,
-                        client.compute_next_key_wakeup(wakeup_computed_at),
+                        select_earliest_duration(
+                            tag_wakeup_duration,
+                            client.compute_next_key_wakeup(wakeup_computed_at),
+                        ),
+                        uplink.paste_upload.compute_next_wakeup(wakeup_computed_at),
                     ),
                     select_earliest_duration(
                         select_earliest_duration(
@@ -5242,6 +5467,12 @@ fn run_without_link<B: Backend>(
             Incoming::Frame { .. } | Incoming::Painted { .. } | Incoming::ImageChunk { .. } => {}
             // The next iteration starts with the refresh that paints the result.
             Incoming::ImageOutputReady => {}
+            Incoming::PasteUpload(paste_upload_event) => {
+                uplink.handle_paste_upload_event(client, paste_upload_event);
+            }
+            Incoming::DownloadAttemptEnded(ended_download_attempt) => {
+                uplink.handle_ended_download_attempt(client, *ended_download_attempt);
+            }
             Incoming::RejoinAnswer(rejoin_answer) => match rejoin_answer {
                 RejoinAnswer::Joined(joined_session_guard) => {
                     break Ok(joined_session_guard.release_joined_session())
@@ -5289,6 +5520,7 @@ fn run_without_link<B: Backend>(
                         hold_pane_key_inputs(
                             &mut link_recovery,
                             client,
+                            uplink,
                             &mut pane_key_inputs,
                             read_stamp,
                         );
@@ -5312,6 +5544,7 @@ fn run_without_link<B: Backend>(
                                     hold_pane_key_inputs(
                                         &mut link_recovery,
                                         client,
+                                        uplink,
                                         &mut pane_key_inputs,
                                         read_stamp,
                                     );
@@ -5333,6 +5566,7 @@ fn run_without_link<B: Backend>(
                                     hold_pane_key_inputs(
                                         &mut link_recovery,
                                         client,
+                                        uplink,
                                         &mut pane_key_inputs,
                                         read_stamp,
                                     );
@@ -5343,8 +5577,10 @@ fn run_without_link<B: Backend>(
                             if client.close_keybinding_hint_popup() {
                                 continue;
                             }
-                            link_recovery.hold_input(
+                            hold_unlinked_input(
+                                &mut link_recovery,
                                 client,
+                                uplink,
                                 HeldInput::Paste {
                                     pasted_text,
                                     painted_input_pane_moved_by_others_count: read_stamp
@@ -5352,6 +5588,16 @@ fn run_without_link<B: Backend>(
                                 },
                             );
                         }
+                        RuntimeEvent::HostDragAndDrop {
+                            drag_and_drop_message,
+                            ..
+                        } => handle_host_drag_and_drop(
+                            client,
+                            uplink,
+                            drag_and_drop_message,
+                            read_stamp,
+                            last_mouse_frame,
+                        ),
                         RuntimeEvent::CellSize { cell_size, .. } => {
                             let _ = cell_size_query.accept_cell_size_reply(cell_size);
                         }
@@ -5361,15 +5607,33 @@ fn run_without_link<B: Backend>(
                         } => {
                             client.handle_outer_terminal_focus_change(is_terminal_focused);
                         }
-                        RuntimeEvent::MouseInput { .. } => {
+                        RuntimeEvent::MouseInput { mouse_input, .. } => {
                             client.close_tooltip();
+                            let Some(mouse_frame) = last_mouse_frame else {
+                                continue;
+                            };
+                            if let Some(card_input_action) =
+                                client.handle_file_upload_card_mouse(mouse_input, mouse_frame)
+                            {
+                                uplink.submit_placement_input_action(
+                                    client,
+                                    card_input_action,
+                                    None,
+                                );
+                            }
                         }
                         // A resize is dropped and not recorded; the new link
                         // reads the terminal's size itself.
                         _ => {}
                     }
                 }
-                hold_pane_key_inputs(&mut link_recovery, client, &mut pane_key_inputs, read_stamp);
+                hold_pane_key_inputs(
+                    &mut link_recovery,
+                    client,
+                    uplink,
+                    &mut pane_key_inputs,
+                    read_stamp,
+                );
             }
         }
     };
@@ -5435,19 +5699,22 @@ fn build_redial_answer(dial_result: Result<JoinedSession, DialError>) -> RejoinA
 
 /// Hold `pane_key_inputs`, the keys of the read `read_stamp` stamped that go
 /// to the pane, as one [`HeldInput::Keyboard`] carrying the move count of
-/// `read_stamp`, through [`LinkRecovery::hold_input`], and leave it empty.
-/// Holds nothing when it has no key.
+/// `read_stamp`, through [`hold_unlinked_input`], and leave it empty. Holds
+/// nothing when it has no key.
 fn hold_pane_key_inputs(
     link_recovery: &mut LinkRecovery,
     client: &mut Client,
+    uplink: &mut Uplink,
     pane_key_inputs: &mut Vec<KeyInput>,
     read_stamp: InputReadStamp,
 ) {
     if pane_key_inputs.is_empty() {
         return;
     }
-    link_recovery.hold_input(
+    hold_unlinked_input(
+        link_recovery,
         client,
+        uplink,
         HeldInput::Keyboard {
             key_inputs: take(pane_key_inputs),
             painted_input_pane_moved_by_others_count: read_stamp
@@ -5460,18 +5727,18 @@ fn hold_pane_key_inputs(
 /// action table. Returns [`ControlFlow::Break`] for the quit binding, holding
 /// nothing, and [`ControlFlow::Continue`] for every other binding.
 ///
-/// A lock binding is held as [`HeldInput::LockCommand`] for the lock mode it
-/// sets from `client`'s lock mode, under a new command id. A keybinding hint
-/// popup action ([`ClientActionKind::is_keybinding_hint_popup_action`]) runs
-/// on `client` at once with no painted frame ([`Client::apply_client_action`]).
-/// Every other binding is held as its [`HeldInput::FiredBinding`]. Both
-/// held kinds go through [`LinkRecovery::hold_input`]. A binding that
-/// [`refuse_stale_fired_action`] refuses, and an action the table refuses,
-/// are held as nothing.
+/// An action that runs while input is held ([`is_run_while_input_is_held`])
+/// runs on `client` at once with no painted frame
+/// ([`Client::apply_client_action`]), and what it asks goes through
+/// [`Uplink::submit_placement_input_action`]. Every other binding is held as
+/// [`build_held_binding`] builds it, in the paste upload's hold while one
+/// holds input ([`Uplink::hold_upload_input`]), and else through
+/// [`LinkRecovery::hold_input`]. A binding that [`refuse_stale_fired_action`]
+/// refuses, and an action the table refuses, are held as nothing.
 fn hold_fired_binding(
     link_recovery: &mut LinkRecovery,
     client: &mut Client,
-    uplink: &Uplink,
+    uplink: &mut Uplink,
     fired_action: FiredAction,
 ) -> ControlFlow<()> {
     if refuse_stale_fired_action(client, &fired_action) {
@@ -5485,31 +5752,86 @@ fn hold_fired_binding(
         return ControlFlow::Break(());
     }
     if let DispatchPlan::ClientAction(client_action_kind) = dispatch_plan {
-        if client_action_kind.is_keybinding_hint_popup_action() {
-            client.apply_client_action(client_action_kind, None);
+        if is_run_while_input_is_held(client_action_kind) {
+            let placement_input_action = client.apply_client_action(client_action_kind, None);
+            uplink.submit_placement_input_action(
+                client,
+                placement_input_action,
+                Some(&fired_action),
+            );
             return ControlFlow::Continue(());
         }
     }
-    let held_input = match find_lock_mode_set_by(&dispatch_plan, client.get_lock_mode()) {
-        Some(lock_mode) => HeldInput::LockCommand {
-            lock_command_id: CommandId::new(),
-            lock_mode,
-            fired_action,
-        },
-        None => HeldInput::FiredBinding {
-            dispatch_plan,
-            fired_action,
-        },
-    };
-    link_recovery.hold_input(client, held_input);
+    let held_input = build_held_binding(client, dispatch_plan, fired_action);
+    hold_unlinked_input(link_recovery, client, uplink, held_input);
     ControlFlow::Continue(())
 }
 
-/// Send what a restart rejoin held up a new connection, oldest first: the keys
-/// of one read as one [`IpcRequestKind::Keyboard`], a binding's plan through
+/// Hold `held_input`, typed with no link, in the paste upload's hold while one
+/// holds input ([`Uplink::hold_upload_input`]), and else through
+/// [`LinkRecovery::hold_input`].
+fn hold_unlinked_input(
+    link_recovery: &mut LinkRecovery,
+    client: &mut Client,
+    uplink: &mut Uplink,
+    held_input: HeldInput,
+) {
+    if uplink.paste_upload.is_holding_input() {
+        uplink.hold_upload_input(client, held_input);
+    } else {
+        link_recovery.hold_input(client, held_input);
+    }
+}
+
+/// Whether `client_action_kind` runs at once while input is held: a
+/// keybinding hint popup action
+/// ([`ClientActionKind::is_keybinding_hint_popup_action`]), and the file upload
+/// card's actions `core:upload-pasted-files`, `core:paste-pasted-text` and
+/// `core:stop-file-upload`.
+fn is_run_while_input_is_held(client_action_kind: ClientActionKind) -> bool {
+    client_action_kind.is_keybinding_hint_popup_action()
+        || matches!(
+            client_action_kind,
+            ClientActionKind::UploadPastedFiles
+                | ClientActionKind::PastePastedText
+                | ClientActionKind::StopFileUpload
+        )
+}
+
+/// The held input of the binding `fired_action` whose plan is
+/// `dispatch_plan`: a lock binding is a [`HeldInput::LockCommand`] for the
+/// lock mode it sets from `client`'s lock mode, under a new command id, and
+/// switches `client` to that mode at once, as [`Client::apply_lock_command`]
+/// says. Every other binding is its [`HeldInput::FiredBinding`].
+fn build_held_binding(
+    client: &mut Client,
+    dispatch_plan: DispatchPlan,
+    fired_action: FiredAction,
+) -> HeldInput {
+    let Some(lock_mode) = find_lock_mode_set_by(&dispatch_plan, client.get_lock_mode()) else {
+        return HeldInput::FiredBinding {
+            dispatch_plan,
+            fired_action,
+        };
+    };
+    let lock_command_id = CommandId::new();
+    let lock_state_before_command = (client.get_lock_mode(), client.get_pending_lock_command_id());
+    client.apply_lock_command(lock_command_id, lock_mode);
+    HeldInput::LockCommand {
+        lock_command_id,
+        lock_mode,
+        fired_action,
+        lock_state_before_command,
+    }
+}
+
+/// Send what a restart rejoin held up a new connection, oldest first, each
+/// input as [`Uplink::send_held_input`] sends it: the keys of one read as one
+/// [`IpcRequestKind::Keyboard`], a binding's plan through
 /// [`Uplink::run_dispatch_plan`] with no painted frame, a lock command as
 /// `SetLockMode` under its own command id, each naming the action its binding
-/// fired, and a paste as [`IpcRequestKind::Paste`].
+/// fired, and a paste through [`Uplink::submit_paste`]. A paste that starts a
+/// paste upload holds every input after it in that upload's hold.
 ///
 /// `client` stops waiting for a lock command sent on the connection that
 /// ended, and waits for the last held lock command sent here, as
@@ -5519,45 +5841,7 @@ fn hold_fired_binding(
 fn send_held_inputs(client: &mut Client, uplink: &mut Uplink, held_inputs: Vec<HeldInput>) {
     client.set_pending_lock_command_id(None);
     for held_input in held_inputs {
-        match held_input {
-            HeldInput::Keyboard {
-                key_inputs,
-                painted_input_pane_moved_by_others_count,
-            } => {
-                uplink.send_request(IpcRequestKind::Keyboard {
-                    key_inputs,
-                    painted_input_pane_moved_by_others_count,
-                });
-            }
-            HeldInput::FiredBinding {
-                dispatch_plan,
-                fired_action,
-            } => {
-                uplink.run_dispatch_plan(client, dispatch_plan, None, &fired_action);
-            }
-            HeldInput::LockCommand {
-                lock_command_id,
-                lock_mode,
-                fired_action,
-            } => {
-                uplink.submit_key_binding_command(
-                    client,
-                    lock_command_id,
-                    build_set_lock_mode_command(lock_mode),
-                    Some(&fired_action),
-                );
-                client.set_pending_lock_command_id(Some(lock_command_id));
-            }
-            HeldInput::Paste {
-                pasted_text,
-                painted_input_pane_moved_by_others_count,
-            } => {
-                uplink.send_request(IpcRequestKind::Paste {
-                    pasted_text,
-                    painted_input_pane_moved_by_others_count,
-                });
-            }
-        }
+        uplink.send_held_input(client, held_input);
     }
 }
 
@@ -6150,6 +6434,7 @@ fn rejoin_session(
             writer,
             connection_token: endpoint.connection_token,
             attach_answer,
+            transfer_ticket: None,
         });
     }
 }
@@ -6654,10 +6939,13 @@ fn build_input_channel() -> (
 /// ([`send_pane_key_inputs`]): a fired binding, a key a sequence holds, and a
 /// discarded key. The caller sends `pane_key_inputs` before any other event,
 /// and at the end of the read. A resize records the viewport and
-/// pane area and sends both to the session. Pasted text goes up whole and ends
-/// the gesture too; the session writes it into the pane, bracketing it when
-/// that pane asked for bracketed paste. A paste of more text than one frame
-/// carries never leaves this terminal.
+/// pane area and sends both to the session. Pasted text ends the gesture too,
+/// and goes through [`Uplink::submit_paste`]: up whole, or into a paste
+/// upload. The session writes it into the pane, bracketing it when that pane
+/// asked for bracketed paste. A paste of more text than one frame carries
+/// never leaves this terminal. While the paste upload holds input, every key
+/// that goes to the pane, a key that only carries text included, every fired
+/// binding and every paste goes into its hold, also under a local input mode.
 ///
 /// [`RuntimeEvent::Quit`] never reaches here: the loop reads it as
 /// [`AttachmentEnding::TerminalGone`] and stops. An input thread runs only for a terminal
@@ -6707,14 +6995,16 @@ fn process_runtime_input_with_cell_size(
                 {
                     return ControlFlow::Continue(());
                 }
-                if client.find_viewer_local_input_mode().is_none() {
+                if client.find_viewer_local_input_mode().is_none()
+                    || uplink.paste_upload.is_holding_input()
+                {
                     pane_key_inputs.push(key_input);
                 }
                 return ControlFlow::Continue(());
             };
             match client.resolve_key(chord, read_stamp) {
                 KeyOutcome::Fire(fired_action) => {
-                    send_pane_key_inputs(uplink, pane_key_inputs, read_stamp);
+                    send_pane_key_inputs(client, uplink, pane_key_inputs, read_stamp);
                     return uplink.submit_bound_action(client, fired_action, mouse_frame);
                 }
                 KeyOutcome::PassThrough(_) => {
@@ -6731,7 +7021,7 @@ fn process_runtime_input_with_cell_size(
                 // floating pane is drawn where the frame places it. Any other
                 // discard draws nothing.
                 KeyOutcome::Pending | KeyOutcome::Discard => {
-                    send_pane_key_inputs(uplink, pane_key_inputs, read_stamp);
+                    send_pane_key_inputs(client, uplink, pane_key_inputs, read_stamp);
                 }
             }
         }
@@ -6760,21 +7050,76 @@ fn process_runtime_input_with_cell_size(
             if client.close_keybinding_hint_popup() {
                 return ControlFlow::Continue(());
             }
-            if client.find_viewer_local_input_mode().is_some() {
+            if client.find_viewer_local_input_mode().is_some()
+                && !uplink.paste_upload.is_holding_input()
+            {
                 return ControlFlow::Continue(());
             }
             // The text belongs to the program in the pane, so a selection
             // gesture over it is over.
             client.end_mouse_selection();
-            uplink.send_request(IpcRequestKind::Paste {
+            uplink.submit_paste(
+                client,
                 pasted_text,
-                painted_input_pane_moved_by_others_count: read_stamp
-                    .painted_input_pane_moved_by_others_count,
-            });
+                read_stamp.painted_input_pane_moved_by_others_count,
+                mouse_frame,
+            );
         }
+        RuntimeEvent::HostDragAndDrop {
+            drag_and_drop_message,
+            ..
+        } => handle_host_drag_and_drop(
+            client,
+            uplink,
+            drag_and_drop_message,
+            read_stamp,
+            mouse_frame,
+        ),
         _ => {}
     }
     ControlFlow::Continue(())
+}
+
+/// Answer `drag_and_drop_message` from the outer terminal, read at
+/// `read_stamp`, against `mouse_frame`, the frame this terminal last painted
+/// ([`Uplink::handle_terminal_drop_message`]). A drop (`t=M`) over the open
+/// keybinding hint popup closes the popup, and a drop while a local input mode
+/// owns the keyboard and no flow holds input, such as pane placement mode,
+/// reaches no pane: both end the drop with `t=r:o=0`, as a paste there reaches
+/// no pane.
+fn handle_host_drag_and_drop(
+    client: &mut Client,
+    uplink: &mut Uplink,
+    drag_and_drop_message: koshi_input::host::DragAndDropMessage,
+    read_stamp: InputReadStamp,
+    mouse_frame: Option<&MouseFrame>,
+) {
+    if drag_and_drop_message.message_type == b'M'
+        && (client.close_keybinding_hint_popup()
+            || (client.find_viewer_local_input_mode().is_some()
+                && !uplink.paste_upload.is_holding_input()))
+    {
+        uplink.paste_upload.refuse_terminal_drop();
+        return;
+    }
+    uplink.handle_terminal_drop_message(
+        client,
+        drag_and_drop_message,
+        read_stamp.painted_input_pane_moved_by_others_count,
+        mouse_frame,
+    );
+}
+
+/// Write the drag-and-drop messages that `uplink`'s paste upload queued to
+/// `terminal_writer`, the outer terminal, oldest first. A write that fails
+/// drops them.
+fn write_host_reply_bytes<W: Write>(uplink: &mut Uplink, terminal_writer: &mut W) {
+    let host_reply_bytes = uplink.paste_upload.take_host_reply_bytes();
+    if host_reply_bytes.is_empty() {
+        return;
+    }
+    let _ = terminal_writer.write_all(&host_reply_bytes);
+    let _ = terminal_writer.flush();
 }
 
 /// Run the viewer's input timers that are due at `judge_time`, in this order:
@@ -6847,6 +7192,11 @@ fn expire_input_timers(
 ///
 /// Each event, in turn:
 ///
+/// - A mouse event that the keybinding hint popup takes
+///   ([`Client::handle_keybinding_hint_popup_mouse`]) adds the actions it
+///   decided to `pending_mouse_actions`. While the file upload card shows, it
+///   takes every other mouse event ([`Client::handle_file_upload_card_mouse`]):
+///   the held mouse actions go up as one round, then what a card button asks.
 /// - A mouse event that the toast's close control takes
 ///   ([`Client::handle_notification_toast_mouse`]), then the floating pane
 ///   tray ([`Client::handle_floating_pane_tray_mouse`]), then the notification
@@ -6908,16 +7258,24 @@ fn handle_terminal_input_event(
     let mut pane_key_inputs = Vec::new();
     for runtime_event in runtime_events {
         if !matches!(runtime_event, RuntimeEvent::KeyInput { .. }) {
-            send_pane_key_inputs(uplink, &mut pane_key_inputs, read_stamp);
+            send_pane_key_inputs(client, uplink, &mut pane_key_inputs, read_stamp);
         }
         match runtime_event {
             RuntimeEvent::MouseInput { mouse_input, .. } => {
                 let Some(mouse_frame) = mouse_frame else {
                     continue;
                 };
-                if let Some(mouse_actions) = client
-                    .handle_keybinding_hint_popup_mouse(mouse_input, mouse_frame)
-                    .or_else(|| client.handle_notification_toast_mouse(mouse_input, mouse_frame))
+                if let Some(mouse_actions) =
+                    client.handle_keybinding_hint_popup_mouse(mouse_input, mouse_frame)
+                {
+                    queue_mouse_actions(pending_mouse_actions, mouse_actions);
+                } else if let Some(card_input_action) =
+                    client.handle_file_upload_card_mouse(mouse_input, mouse_frame)
+                {
+                    flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
+                    uplink.submit_placement_input_action(client, card_input_action, None);
+                } else if let Some(mouse_actions) = client
+                    .handle_notification_toast_mouse(mouse_input, mouse_frame)
                     .or_else(|| client.handle_floating_pane_tray_mouse(mouse_input, mouse_frame))
                     .or_else(|| client.handle_notification_center_mouse(mouse_input, mouse_frame))
                 {
@@ -6964,14 +7322,17 @@ fn handle_terminal_input_event(
             }
         }
     }
-    send_pane_key_inputs(uplink, &mut pane_key_inputs, read_stamp);
+    send_pane_key_inputs(client, uplink, &mut pane_key_inputs, read_stamp);
     ControlFlow::Continue(())
 }
 
 /// Send `pane_key_inputs`, keys of the read `read_stamp` stamped that go to
 /// the pane, as one [`IpcRequestKind::Keyboard`] request tagged with the
-/// move count of `read_stamp`, and leave it empty. Sends nothing when it has no key.
+/// move count of `read_stamp`, and leave it empty. While the paste upload
+/// holds input, the keys go into its hold as one [`HeldInput::Keyboard`]
+/// ([`Uplink::hold_upload_input`]) instead. Sends nothing when it has no key.
 fn send_pane_key_inputs(
+    client: &mut Client,
     uplink: &mut Uplink,
     pane_key_inputs: &mut Vec<KeyInput>,
     read_stamp: InputReadStamp,
@@ -6979,10 +7340,22 @@ fn send_pane_key_inputs(
     if pane_key_inputs.is_empty() {
         return;
     }
+    let key_inputs = take(pane_key_inputs);
+    let painted_input_pane_moved_by_others_count =
+        read_stamp.painted_input_pane_moved_by_others_count;
+    if uplink.paste_upload.is_holding_input() {
+        uplink.hold_upload_input(
+            client,
+            HeldInput::Keyboard {
+                key_inputs,
+                painted_input_pane_moved_by_others_count,
+            },
+        );
+        return;
+    }
     uplink.send_request(IpcRequestKind::Keyboard {
-        key_inputs: take(pane_key_inputs),
-        painted_input_pane_moved_by_others_count: read_stamp
-            .painted_input_pane_moved_by_others_count,
+        key_inputs,
+        painted_input_pane_moved_by_others_count,
     });
 }
 

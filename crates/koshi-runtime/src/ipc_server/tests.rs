@@ -26,8 +26,12 @@ use koshi_image::{AnimationFrame, FrameDelay, LoopPolicy};
 use koshi_ipc::image_chunk::IMAGE_CHUNK_FRAME_HEAD_BYTE_COUNT;
 use koshi_ipc::layout::SessionLayout;
 use koshi_ipc::protocol::{
-    FiredAction, GraphicsCapabilities, IpcRequest, PaintedInputView, WireMouseAction,
+    FiredAction, GraphicsCapabilities, IpcRequest, PaintedInputView, RemoteCaller, WireMouseAction,
     MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+};
+use koshi_ipc::transfer::{
+    build_transfer_chunk_frame_head, Sha256Digest, TransferEntry, TransferEntryKind, TransferId,
+    TransferReceiverFrame, TransferSenderFrame,
 };
 use koshi_ipc::transport::ReceivedFrame;
 use koshi_layout::mode::LayoutMode;
@@ -635,6 +639,7 @@ fn read_frames_of_ending_session(
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start serving");
     let mut connection = attach_test_client(&runtime_directory, session_id, client_id);
@@ -1102,6 +1107,7 @@ fn a_dropped_frame_wakes_the_dispatcher_for_its_client_after_the_next_read() {
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start serving");
     let mut connection = attach_test_client(&runtime_directory, session_id, client_id);
@@ -1200,6 +1206,7 @@ fn the_writing_thread_tells_the_dispatcher_once_when_it_takes_the_frame_the_disp
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -1332,6 +1339,7 @@ fn a_host_write_after_the_writing_thread_ended_with_its_wake_unread_is_not_taken
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start serving");
     let mut connection = attach_test_client(&runtime_directory, session_id, client_id);
@@ -1392,6 +1400,7 @@ fn start_attachable_test_server(
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -1510,6 +1519,7 @@ fn an_attach_forwards_its_initial_cell_measurement_and_painted_input_view_before
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start serving");
     let mut connection = connect_to_session_socket(&runtime_directory, session_id);
@@ -1610,6 +1620,7 @@ fn a_resize_over_the_viewport_cell_limit_is_dropped_and_the_next_resize_crosses(
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -1757,6 +1768,7 @@ impl AttachedFrameStream {
             session_id,
             inbox_sender,
             Arc::default(),
+            None,
             None,
             None,
         )
@@ -2933,6 +2945,7 @@ fn start_test_server(
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start serving");
     (ipc_server, session_id, runtime_directory, dispatcher_thread)
@@ -2960,6 +2973,7 @@ fn start_shared_test_server(
             shared_directory: shared_directory.clone(),
             is_enabled: Arc::new(move || is_other_user_access_enabled),
         }),
+        None,
         None,
     )
     .expect("start serving");
@@ -3022,6 +3036,7 @@ fn start_reporting_test_server(
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -3106,8 +3121,7 @@ fn build_hello_request(runtime_directory: &Path, session_id: SessionId) -> IpcRe
             maximum_protocol_version: PROTOCOL_VERSION,
             connection_token: load_test_endpoint_file(runtime_directory, session_id)
                 .connection_token,
-            is_remote: false,
-            granted_identity: None,
+            remote_caller: None,
         },
     }
 }
@@ -3164,6 +3178,7 @@ fn start_layout_test_server(
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -3457,8 +3472,7 @@ fn a_caller_speaking_a_wider_range_settles_on_this_builds_highest() {
                 minimum_protocol_version: MIN_PROTOCOL_VERSION,
                 maximum_protocol_version: PROTOCOL_VERSION + 5,
                 connection_token: endpoint_file.connection_token,
-                is_remote: false,
-                granted_identity: None,
+                remote_caller: None,
             },
         })
         .expect("send a hello reaching above this build");
@@ -3512,8 +3526,7 @@ fn a_caller_sharing_no_version_is_refused_and_serves_nothing() {
                 minimum_protocol_version: caller_minimum_protocol_version,
                 maximum_protocol_version: caller_minimum_protocol_version + 2,
                 connection_token: endpoint_file.connection_token,
-                is_remote: false,
-                granted_identity: None,
+                remote_caller: None,
             },
         })
         .expect("send a hello sharing no version");
@@ -3571,8 +3584,7 @@ fn a_peer_speaking_the_previous_protocol_is_refused_and_the_session_keeps_servin
                 minimum_protocol_version: previous_release_protocol_version,
                 maximum_protocol_version: previous_release_protocol_version,
                 connection_token: endpoint_file.connection_token,
-                is_remote: false,
-                granted_identity: None,
+                remote_caller: None,
             },
         })
         .expect("send a hello from the protocol before this one");
@@ -3730,8 +3742,7 @@ fn a_wrong_token_is_refused_as_bad_token() {
                 minimum_protocol_version: MIN_PROTOCOL_VERSION,
                 maximum_protocol_version: PROTOCOL_VERSION,
                 connection_token: ConnectionToken::from_secret("not-the-secret"),
-                is_remote: false,
-                granted_identity: None,
+                remote_caller: None,
             },
         })
         .expect("send hello");
@@ -3765,6 +3776,7 @@ fn a_restart_advertises_a_fresh_token_and_refuses_the_old_one() {
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start serving again");
     let restarted_endpoint_file = load_test_endpoint_file(&runtime_directory, session_id);
@@ -3781,8 +3793,7 @@ fn a_restart_advertises_a_fresh_token_and_refuses_the_old_one() {
                 minimum_protocol_version: MIN_PROTOCOL_VERSION,
                 maximum_protocol_version: PROTOCOL_VERSION,
                 connection_token: initial_endpoint_file.connection_token,
-                is_remote: false,
-                granted_identity: None,
+                remote_caller: None,
             },
         })
         .expect("send hello with the token from before the restart");
@@ -4308,6 +4319,7 @@ fn a_recent_events_request_answers_from_the_ring_without_asking_the_dispatcher()
         Arc::clone(&recent_event_ring),
         None,
         None,
+        None,
     )
     .expect("start serving");
     let mut connection = connect_to_session_socket(&runtime_directory, session_id);
@@ -4488,6 +4500,7 @@ fn a_gone_dispatcher_closes_the_connection_instead_of_answering() {
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start serving");
     let mut connection = connect_greeted_connection(&runtime_directory, session_id);
@@ -4609,6 +4622,7 @@ fn a_leftover_socket_file_is_reclaimed_at_start() {
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start reclaims the leftover and serves");
 
@@ -4627,6 +4641,7 @@ fn a_second_start_on_the_same_session_is_refused_while_serving() {
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     ) else {
@@ -4655,6 +4670,7 @@ fn a_runtime_directory_that_cannot_be_created_refuses_to_start() {
         SessionId::new(),
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     ) else {
@@ -4690,6 +4706,7 @@ fn a_start_whose_endpoint_file_cannot_be_written_leaves_nothing_listening() {
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -4806,6 +4823,7 @@ fn the_user_who_started_the_session_attaches_over_the_shared_socket_with_the_tok
             is_enabled: Arc::new(|| true),
         }),
         None,
+        None,
     )
     .expect("start serving");
 
@@ -4869,6 +4887,7 @@ fn serve_other_user(
             &served_connection,
             None,
             &RecentEventRing::default(),
+            None,
         );
     });
     let caller_connection = Connection::connect(&socket_address).expect("connect");
@@ -4884,8 +4903,7 @@ fn build_other_user_hello() -> IpcRequest {
             minimum_protocol_version: MIN_PROTOCOL_VERSION,
             maximum_protocol_version: PROTOCOL_VERSION,
             connection_token: ConnectionToken::from_secret(""),
-            is_remote: false,
-            granted_identity: None,
+            remote_caller: None,
         },
     }
 }
@@ -5258,6 +5276,7 @@ fn start_restartable_test_server(
         Arc::default(),
         None,
         Some(image_replacement),
+        None,
     )
     .expect("start serving");
     (ipc_server, session_id, runtime_directory, dispatcher_thread)
@@ -5309,6 +5328,7 @@ fn a_restart_to_a_session_that_cannot_replace_its_image_is_refused_without_the_d
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -5846,8 +5866,7 @@ fn a_rotated_token_is_advertised_and_the_one_before_it_is_refused() {
                 minimum_protocol_version: MIN_PROTOCOL_VERSION,
                 maximum_protocol_version: PROTOCOL_VERSION,
                 connection_token: initial_endpoint_file.connection_token,
-                is_remote: false,
-                granted_identity: None,
+                remote_caller: None,
             },
         })
         .expect("send hello with the token from before the rotation");
@@ -5946,8 +5965,7 @@ fn a_rotation_that_cannot_advertise_the_fresh_token_refuses_the_one_before_it() 
                 minimum_protocol_version: MIN_PROTOCOL_VERSION,
                 maximum_protocol_version: PROTOCOL_VERSION,
                 connection_token: initial_endpoint_file.connection_token,
-                is_remote: false,
-                granted_identity: None,
+                remote_caller: None,
             },
         })
         .expect("send hello with the token from before the rotation");
@@ -6022,6 +6040,7 @@ fn start_inbox_test_server(
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start serving");
     (ipc_server, session_id, runtime_directory, inbox_receiver)
@@ -6067,6 +6086,7 @@ fn a_key_a_client_sends_while_requests_are_refused_never_reaches_the_dispatcher(
         session_id,
         inbox_sender.clone(),
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -6506,16 +6526,27 @@ fn spawn_origin_reporting_dispatcher(
     (dispatcher_thread, attach_origin_receiver)
 }
 
-/// Opens a connection, sends a Hello with `is_remote` and `granted_identity`,
-/// attaches on it, checks both replies, and sends the attach answer receipt
+/// The caller on another machine the router names for a grant handed to
+/// `granted_identity` that reaches one session.
+fn build_test_remote_caller(granted_identity: &str) -> RemoteCaller {
+    RemoteCaller {
+        granted_identity: granted_identity.to_string(),
+        grant_token_hash: "a".repeat(64),
+        has_whole_machine_grant: false,
+        transfer_ticket: Some(ConnectionToken::from_secret("ticket")),
+        grant_expires_at: None,
+    }
+}
+
+/// Opens a connection, sends a Hello carrying `remote_caller`, attaches on
+/// it, checks both replies, and sends the attach answer receipt
 /// ([`send_attach_answer_received`]). The connection comes back carrying
 /// `client_id`'s stream.
 fn attach_saying_remote(
     runtime_directory: &Path,
     session_id: SessionId,
     client_id: ClientId,
-    is_remote: bool,
-    granted_identity: Option<&str>,
+    remote_caller: Option<RemoteCaller>,
 ) -> Connection {
     let endpoint_file = load_test_endpoint_file(runtime_directory, session_id);
     let mut connection = connect_to_session_socket(runtime_directory, session_id);
@@ -6526,8 +6557,7 @@ fn attach_saying_remote(
                 minimum_protocol_version: MIN_PROTOCOL_VERSION,
                 maximum_protocol_version: PROTOCOL_VERSION,
                 connection_token: endpoint_file.connection_token,
-                is_remote,
-                granted_identity: granted_identity.map(str::to_string),
+                remote_caller,
             },
         })
         .expect("send hello");
@@ -6553,10 +6583,10 @@ fn attach_saying_remote(
     connection
 }
 
-/// The attach the dispatcher is asked for is remote, carrying the Hello's
-/// grant identity, exactly when the token-checked Hello that opened the
-/// connection named another machine. Every other attach is local to this
-/// machine's own user and carries no identity.
+/// The attach the dispatcher is asked for is remote, carrying the grant
+/// identity of the Hello's `remote_caller`, exactly when the token-checked
+/// Hello that opened the connection carried one. Every other attach is local
+/// to this machine's own user and carries no identity.
 #[test]
 fn an_attach_is_marked_remote_exactly_when_its_hello_named_another_machine() {
     let client_id = ClientId::new();
@@ -6572,27 +6602,31 @@ fn an_attach_is_marked_remote_exactly_when_its_hello_named_another_machine() {
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start serving");
 
-    let local_connection = attach_saying_remote(
-        &runtime_directory,
-        session_id,
-        client_id,
-        false,
-        Some("alice"),
-    );
+    let local_connection = attach_saying_remote(&runtime_directory, session_id, client_id, None);
     assert_eq!(
         received_attach_origins.recv_timeout(Duration::from_secs(5)),
         Ok((ClientOrigin::Local { is_same_user: true }, None)),
         "a hello naming no other machine leaves the attach it carries local, with no identity",
     );
 
-    let remote_connection =
-        attach_saying_remote(&runtime_directory, session_id, client_id, true, Some("bob"));
+    let remote_connection = attach_saying_remote(
+        &runtime_directory,
+        session_id,
+        client_id,
+        Some(build_test_remote_caller("bob")),
+    );
     assert_eq!(
         received_attach_origins.recv_timeout(Duration::from_secs(5)),
-        Ok((ClientOrigin::Remote, Some("bob".to_string()))),
+        Ok((
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false
+            },
+            Some("bob".to_string())
+        )),
         "a hello naming another machine marks the attach it carries remote, with its identity",
     );
 
@@ -6658,6 +6692,7 @@ fn start_watched_test_server(
             program_path.clone(),
             build_restart_check_answering(Ok(())),
         )),
+        None,
     )
     .expect("start serving");
     let replacement_path = write_printing_program(
@@ -6728,8 +6763,7 @@ fn send_hello_sharing_no_version(
                 maximum_protocol_version: PROTOCOL_VERSION + 2,
                 connection_token: load_test_endpoint_file(runtime_directory, session_id)
                     .connection_token,
-                is_remote: false,
-                granted_identity: None,
+                remote_caller: None,
             },
         })
         .expect("send a hello sharing no version");
@@ -6762,6 +6796,7 @@ fn a_hello_refused_for_its_version_reads_the_program_file_the_session_started_fr
             program_path,
             build_restart_check_answering(Ok(())),
         )),
+        None,
     )
     .expect("start serving");
     let mut connection = connect_to_session_socket(&runtime_directory, session_id);
@@ -6885,6 +6920,7 @@ fn a_session_without_an_executable_watch_writes_no_program_file() {
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start serving");
 
@@ -6930,6 +6966,7 @@ fn a_start_whose_program_file_cannot_be_written_leaves_no_endpoint_file_and_noth
             program_path,
             build_restart_check_answering(Ok(())),
         )),
+        None,
     )
     else {
         panic!("a program file that cannot be written must refuse the start");
@@ -7198,6 +7235,7 @@ fn start_clipboard_test_server(
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -7477,8 +7515,7 @@ fn a_clipboard_request_from_another_machine_is_refused_and_the_connection_keeps_
             minimum_protocol_version: MIN_PROTOCOL_VERSION,
             maximum_protocol_version: PROTOCOL_VERSION,
             connection_token: endpoint_file.connection_token,
-            is_remote: true,
-            granted_identity: None,
+            remote_caller: Some(build_test_remote_caller("bob")),
         },
     );
     assert_eq!(hello_response.answer_result, build_accepted_hello_result());
@@ -7564,6 +7601,7 @@ fn a_clipboard_request_with_no_dispatcher_closes_the_connection() {
             Arc::default(),
             None,
             None,
+            None,
         )
         .expect("start serving");
         let mut connection = connect_greeted_connection(&runtime_directory, session_id);
@@ -7610,7 +7648,8 @@ fn attach_test_client_over_link(
     connection
 }
 
-/// Open a connection whose Hello carries `is_remote`, attach on it with the
+/// Open a connection whose Hello carries the caller [`build_test_remote_caller`]
+/// builds for `bob` when `is_remote`, and no caller otherwise, attach on it with the
 /// request [`build_attach_request`] gives for `resume_client_id` and
 /// `link_timeout_ms`, and read both replies back. The connection comes back
 /// carrying `client_id`'s stream. The client never sends the attach answer
@@ -7632,8 +7671,7 @@ fn open_attached_connection_over_link(
                 maximum_protocol_version: PROTOCOL_VERSION,
                 connection_token: load_test_endpoint_file(runtime_directory, session_id)
                     .connection_token,
-                is_remote,
-                granted_identity: None,
+                remote_caller: is_remote.then(|| build_test_remote_caller("bob")),
             },
         })
         .expect("send hello");
@@ -7696,6 +7734,7 @@ fn a_ping_on_an_attached_stream_crosses_nothing_and_gets_no_answer() {
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -7789,6 +7828,7 @@ fn an_attach_answer_receipt_on_an_attached_stream_is_handed_over_and_gets_no_ans
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -7959,6 +7999,7 @@ fn a_frame_that_goes_out_puts_off_the_next_pong_by_a_whole_heartbeat_interval() 
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -8386,6 +8427,7 @@ fn an_attach_whose_answer_cannot_be_written_reports_its_client_returning_only_wh
             Arc::default(),
             None,
             None,
+            None,
         )
         .expect("start serving");
         let mut connection = connect_greeted_connection(&runtime_directory, session_id);
@@ -8456,6 +8498,7 @@ fn a_stream_the_session_closed_hands_over_one_detach_when_the_client_closes() {
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start serving");
     let mut connection = attach_test_client(&runtime_directory, session_id, client_id);
@@ -8515,6 +8558,7 @@ fn a_failed_write_detaches_a_client_whose_connection_stays_open() {
         Arc::default(),
         None,
         None,
+        None,
     )
     .expect("start serving");
     let connection = attach_test_client(&runtime_directory, session_id, client_id);
@@ -8572,6 +8616,7 @@ fn a_resynced_client_reads_the_resync_then_the_frame_it_resumes_from() {
             Box::new(render_snapshot.clone()),
             Box::new(notification_queue.clone()),
             Vec::new(),
+            Vec::new(),
         ),
         Some(1)
     );
@@ -8593,6 +8638,7 @@ fn a_resynced_client_reads_the_resync_then_the_frame_it_resumes_from() {
                 notification_queue,
                 held_command_rejections: Vec::new(),
                 dropped_command_rejection_count: 0,
+                download_offers: Vec::new(),
             }),
             SessionFrame::Painted(Box::new(build_first_received_painted_frame(
                 &render_snapshot,
@@ -8817,6 +8863,7 @@ fn every_held_kind_without_prepare_a_kind_that_cannot_be_held_and_a_bare_commit_
         session_id,
         inbox_sender,
         Arc::default(),
+        None,
         None,
         None,
     )
@@ -9054,8 +9101,7 @@ fn a_held_clipboard_copy_is_refused_at_its_commit_once_a_second_hello_marks_the_
             maximum_protocol_version: PROTOCOL_VERSION,
             connection_token: load_test_endpoint_file(&runtime_directory, session_id)
                 .connection_token,
-            is_remote: true,
-            granted_identity: None,
+            remote_caller: Some(build_test_remote_caller("bob")),
         },
     );
     assert_eq!(
@@ -9127,4 +9173,396 @@ fn a_prepare_or_a_commit_on_an_attached_connection_detaches_its_client_and_runs_
         drop(connection);
         stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
     }
+}
+
+/// The secret of the transfer ticket that the stand-in dispatcher of the
+/// upload tests binds to the attached client `client-1`.
+const BOUND_TRANSFER_TICKET_SECRET: &str = "ticket";
+
+/// A stand-in dispatcher that answers each `IpcFindTicketClient` with
+/// `client-1` for the ticket [`BOUND_TRANSFER_TICKET_SECRET`] and `None` for
+/// any other, and each `IpcPrepare` probe ([`answer_prepare_probe`]). Exits
+/// when every inbox sender is gone.
+fn spawn_ticket_answering_dispatcher(inbox_receiver: Receiver<RuntimeEvent>) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        for runtime_event in inbox_receiver.iter().filter_map(answer_prepare_probe) {
+            if let RuntimeEvent::IpcFindTicketClient {
+                transfer_ticket,
+                response_sender,
+            } = runtime_event
+            {
+                let is_bound_ticket =
+                    transfer_ticket == ConnectionToken::from_secret(BOUND_TRANSFER_TICKET_SECRET);
+                let _ = response_sender.send(is_bound_ticket.then(|| "client-1".to_string()));
+            }
+        }
+    })
+}
+
+/// A served socket in a fresh runtime directory whose uploads land in
+/// `uploads_directory`, with [`spawn_ticket_answering_dispatcher`] as its
+/// dispatcher. Returns the server, its session id, the runtime directory, and
+/// the dispatcher thread.
+fn start_upload_test_server(
+    directory_tag: &str,
+    uploads_directory: Option<PathBuf>,
+) -> (IpcServer, SessionId, PathBuf, JoinHandle<()>) {
+    let runtime_directory = build_test_runtime_directory(directory_tag);
+    let session_id = SessionId::new();
+    let (inbox_sender, inbox_receiver) = mpsc::channel();
+    let dispatcher_thread = spawn_ticket_answering_dispatcher(inbox_receiver);
+    let ipc_server = IpcServer::start(
+        &runtime_directory,
+        session_id,
+        inbox_sender,
+        Arc::default(),
+        None,
+        None,
+        uploads_directory,
+    )
+    .expect("start serving");
+    (ipc_server, session_id, runtime_directory, dispatcher_thread)
+}
+
+/// Open a connection and send a Hello carrying `remote_caller`, checking that
+/// it is accepted.
+fn open_hello_connection(
+    runtime_directory: &Path,
+    session_id: SessionId,
+    remote_caller: Option<RemoteCaller>,
+) -> Connection {
+    let mut connection = connect_to_session_socket(runtime_directory, session_id);
+    let mut hello_request = build_hello_request(runtime_directory, session_id);
+    if let IpcRequestKind::Hello {
+        remote_caller: hello_remote_caller,
+        ..
+    } = &mut hello_request.request_kind
+    {
+        *hello_remote_caller = remote_caller;
+    }
+    connection.send(&hello_request).expect("send hello");
+    let hello_reply: IpcResponse = connection.recv().expect("hello reply");
+    assert_eq!(hello_reply.answer_result, build_accepted_hello_result());
+    connection
+}
+
+/// The caller on another machine of the grant whose token hash is 64 times
+/// `grant_token_hash_character`, reaching the whole machine when
+/// `has_whole_machine_grant` is set, presenting the transfer ticket of
+/// `transfer_ticket_secret`.
+fn build_upload_test_remote_caller(
+    has_whole_machine_grant: bool,
+    transfer_ticket_secret: Option<&str>,
+    grant_token_hash_character: char,
+) -> RemoteCaller {
+    RemoteCaller {
+        granted_identity: "bob".to_string(),
+        grant_token_hash: grant_token_hash_character.to_string().repeat(64),
+        has_whole_machine_grant,
+        transfer_ticket: transfer_ticket_secret.map(ConnectionToken::from_secret),
+        grant_expires_at: None,
+    }
+}
+
+/// The entry list of every upload test: the file `a.txt` of 1 byte.
+fn build_upload_test_entries() -> Vec<TransferEntry> {
+    vec![TransferEntry {
+        relative_path: "a.txt".to_string(),
+        entry_kind: TransferEntryKind::File,
+        byte_count: 1,
+        is_owner_executable: false,
+        modified_unix_ms: None,
+    }]
+}
+
+/// Send an `OpenUpload` of [`build_upload_test_entries`] under the id of 32
+/// bytes `upload_id_byte`, and hand back its answer.
+fn send_open_upload(connection: &mut Connection, upload_id_byte: u8) -> IpcResult {
+    connection
+        .send(&IpcRequest {
+            request_id: 2,
+            request_kind: IpcRequestKind::OpenUpload {
+                upload_id: TransferId::from_bytes([upload_id_byte; 32]),
+                transfer_entries: build_upload_test_entries(),
+                total_byte_count: 1,
+            },
+        })
+        .expect("send the upload request");
+    let upload_reply: IpcResponse = connection.recv().expect("the upload request is answered");
+    assert_eq!(upload_reply.request_id, Some(2));
+    upload_reply.answer_result
+}
+
+/// The answer to a fresh upload of [`build_upload_test_entries`].
+fn build_fresh_upload_opened() -> IpcResult {
+    IpcResult::UploadOpened {
+        held_byte_count_by_entry: vec![0],
+    }
+}
+
+#[test]
+fn a_one_session_grant_whose_ticket_names_an_attached_client_may_upload() {
+    let uploads_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread) = start_upload_test_server(
+        "upload-bound-ticket",
+        Some(uploads_root.path().join("uploads")),
+    );
+    let mut connection = open_hello_connection(
+        &runtime_directory,
+        session_id,
+        Some(build_upload_test_remote_caller(
+            false,
+            Some(BOUND_TRANSFER_TICKET_SECRET),
+            'a',
+        )),
+    );
+
+    assert_eq!(
+        send_open_upload(&mut connection, 1),
+        build_fresh_upload_opened()
+    );
+
+    drop(connection);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+}
+
+#[test]
+fn a_one_session_grant_whose_ticket_names_no_attached_client_is_refused_and_keeps_serving() {
+    let uploads_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread) = start_upload_test_server(
+        "upload-unbound-ticket",
+        Some(uploads_root.path().join("uploads")),
+    );
+    let mut connection = open_hello_connection(
+        &runtime_directory,
+        session_id,
+        Some(build_upload_test_remote_caller(false, Some("other"), 'a')),
+    );
+    let refused_answer = IpcResult::UploadRefused {
+        upload_refusal: UploadRefusal::NotAllowed,
+    };
+
+    assert_eq!(send_open_upload(&mut connection, 1), refused_answer);
+    assert_eq!(send_open_upload(&mut connection, 1), refused_answer);
+    assert!(!uploads_root.path().join("uploads").exists());
+
+    drop(connection);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+}
+
+#[test]
+fn a_one_session_grant_with_no_ticket_is_refused() {
+    let uploads_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread) = start_upload_test_server(
+        "upload-no-ticket",
+        Some(uploads_root.path().join("uploads")),
+    );
+    let mut connection = open_hello_connection(
+        &runtime_directory,
+        session_id,
+        Some(build_upload_test_remote_caller(false, None, 'a')),
+    );
+
+    assert_eq!(
+        send_open_upload(&mut connection, 1),
+        IpcResult::UploadRefused {
+            upload_refusal: UploadRefusal::NotAllowed,
+        }
+    );
+
+    drop(connection);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+}
+
+#[test]
+fn a_whole_machine_grant_with_no_ticket_may_upload() {
+    let uploads_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread) = start_upload_test_server(
+        "upload-whole-machine",
+        Some(uploads_root.path().join("uploads")),
+    );
+    let mut connection = open_hello_connection(
+        &runtime_directory,
+        session_id,
+        Some(build_upload_test_remote_caller(true, None, 'a')),
+    );
+
+    assert_eq!(
+        send_open_upload(&mut connection, 1),
+        build_fresh_upload_opened()
+    );
+
+    drop(connection);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+}
+
+#[test]
+fn a_session_with_no_uploads_folder_refuses_an_upload() {
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread) =
+        start_upload_test_server("upload-no-folder", None);
+    let mut connection = open_hello_connection(&runtime_directory, session_id, None);
+
+    assert_eq!(
+        send_open_upload(&mut connection, 1),
+        IpcResult::UploadRefused {
+            upload_refusal: UploadRefusal::UploadsFolderUnavailable {
+                error_detail: "this session has no uploads folder".to_string(),
+            },
+        }
+    );
+
+    drop(connection);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+}
+
+#[test]
+fn an_upload_resumed_under_another_grant_is_refused() {
+    let uploads_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread) = start_upload_test_server(
+        "upload-other-grant",
+        Some(uploads_root.path().join("uploads")),
+    );
+    let mut first_connection = open_hello_connection(
+        &runtime_directory,
+        session_id,
+        Some(build_upload_test_remote_caller(true, None, 'a')),
+    );
+    assert_eq!(
+        send_open_upload(&mut first_connection, 1),
+        build_fresh_upload_opened()
+    );
+    drop(first_connection);
+    let mut second_connection = open_hello_connection(
+        &runtime_directory,
+        session_id,
+        Some(build_upload_test_remote_caller(true, None, 'b')),
+    );
+
+    let mut resume_answer = send_open_upload(&mut second_connection, 1);
+    assert!(wait_until(Duration::from_secs(5), || {
+        if resume_answer
+            != (IpcResult::UploadRefused {
+                upload_refusal: UploadRefusal::AlreadyRunning,
+            })
+        {
+            return true;
+        }
+        resume_answer = send_open_upload(&mut second_connection, 1);
+        false
+    }));
+    assert_eq!(
+        resume_answer,
+        IpcResult::UploadRefused {
+            upload_refusal: UploadRefusal::CredentialMismatch,
+        }
+    );
+
+    drop(second_connection);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+}
+
+#[test]
+fn an_account_of_this_machine_holds_at_most_four_live_uploads() {
+    let uploads_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread) = start_upload_test_server(
+        "upload-local-limit",
+        Some(uploads_root.path().join("uploads")),
+    );
+    let mut uploading_connections: Vec<Connection> = (1..=4)
+        .map(|upload_id_byte| {
+            let mut connection = open_hello_connection(&runtime_directory, session_id, None);
+            assert_eq!(
+                send_open_upload(&mut connection, upload_id_byte),
+                build_fresh_upload_opened()
+            );
+            connection
+        })
+        .collect();
+    let mut fifth_connection = open_hello_connection(&runtime_directory, session_id, None);
+
+    assert_eq!(
+        send_open_upload(&mut fifth_connection, 5),
+        IpcResult::UploadRefused {
+            upload_refusal: UploadRefusal::TooManyTransfers {
+                live_transfer_connection_count: 4,
+            },
+        }
+    );
+    drop(uploading_connections.remove(0));
+    assert!(wait_until(Duration::from_secs(5), || {
+        send_open_upload(&mut fifth_connection, 5) == build_fresh_upload_opened()
+    }));
+
+    drop(fifth_connection);
+    drop(uploading_connections);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+}
+
+#[test]
+fn an_upload_over_the_session_connection_finishes_and_names_its_final_path() {
+    let uploads_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let uploads_directory = uploads_root.path().join("uploads");
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread) =
+        start_upload_test_server("upload-finishes", Some(uploads_directory.clone()));
+    let mut connection = open_hello_connection(
+        &runtime_directory,
+        session_id,
+        Some(build_upload_test_remote_caller(true, None, 'a')),
+    );
+    assert_eq!(
+        send_open_upload(&mut connection, 1),
+        build_fresh_upload_opened()
+    );
+    let (mut frame_reader, mut frame_writer) = connection.split();
+
+    frame_writer
+        .send_binary_with_head(&build_transfer_chunk_frame_head(0, 0, true), b"x")
+        .expect("send the chunk");
+    assert_eq!(
+        frame_reader
+            .recv::<TransferReceiverFrame>()
+            .expect("read the answer"),
+        TransferReceiverFrame::ChunkTaken {
+            entry_index: 0,
+            held_byte_count: 1,
+        }
+    );
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut hasher, b"x");
+    frame_writer
+        .send(&TransferSenderFrame::EntryDone {
+            entry_index: 0,
+            sha256: Sha256Digest::from_hasher(hasher),
+        })
+        .expect("send the entry end");
+    let finished_answer = frame_reader
+        .recv::<TransferReceiverFrame>()
+        .expect("read the answer");
+
+    let finished_names: Vec<String> = std::fs::read_dir(&uploads_directory)
+        .expect("read the uploads folder")
+        .map(|directory_entry| {
+            directory_entry
+                .expect("read a folder entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(finished_names.len(), 1, "{finished_names:?}");
+    let finished_path = uploads_directory.join(&finished_names[0]).join("a.txt");
+    assert_eq!(
+        finished_answer,
+        TransferReceiverFrame::UploadFinished {
+            remote_paths: vec![finished_path.to_string_lossy().into_owned()],
+        }
+    );
+    assert_eq!(
+        std::fs::read(&finished_path).expect("read the uploaded file"),
+        b"x"
+    );
+
+    drop(frame_reader);
+    drop(frame_writer);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
 }

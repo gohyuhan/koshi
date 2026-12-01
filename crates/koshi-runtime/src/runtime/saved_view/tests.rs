@@ -3,8 +3,8 @@
 //! standing, what happens past the record count, what a second save for one
 //! client files, what `forget` leaves behind, how an untouched view
 //! round-trips, which saved view records a save drops, which attached
-//! client a token finds, and what a presented token finds and takes back
-//! while it stands.
+//! client a token finds, what a presented token finds and takes back
+//! while it stands, and when the view a client left stops standing.
 
 use koshi_core::geometry::{FloatingPanePosition, Point, Size, DEFAULT_FLOATING_PANE_SIZE};
 use koshi_core::ids::SessionId;
@@ -344,6 +344,7 @@ fn a_client_that_touched_nothing_takes_back_its_tab_and_an_empty_view() {
     assert_eq!(
         saved_view_store.take_saved_view(&resume_token, build_system_time_at_seconds(101)),
         Some(SavedView {
+            client_id: client.get_client_id(),
             color_index: 1,
             label: "C-calm-otter".to_string(),
             active_tab_id: tab_id,
@@ -572,5 +573,60 @@ fn a_view_saved_after_its_minted_token_is_forgotten_files_under_the_presented_to
             .take_saved_view(&presented_token, build_system_time_at_seconds(101))
             .map(|saved_view| saved_view.active_tab_id),
         Some(client.get_active_tab_id())
+    );
+}
+
+#[test]
+fn the_view_a_client_left_stops_standing_24_hours_after_it_was_filed() {
+    let client = build_client(ClientId::new(), TabId::new());
+    let other_client_id = ClientId::new();
+    let mut saved_view_store = SavedViewStore::default();
+    saved_view_store.mint_resume_token(client.get_client_id());
+    saved_view_store.save_client_view(&client, build_system_time_at_seconds(100));
+    let expires_at = build_system_time_at_seconds(100 + 24 * 60 * 60);
+
+    assert_eq!(
+        saved_view_store.find_view_expiry_by_client_id(
+            client.get_client_id(),
+            build_system_time_at_seconds(100)
+        ),
+        Some(expires_at)
+    );
+    assert_eq!(
+        saved_view_store.find_view_expiry_by_client_id(
+            client.get_client_id(),
+            expires_at - Duration::from_secs(1)
+        ),
+        Some(expires_at)
+    );
+    assert_eq!(
+        saved_view_store.find_view_expiry_by_client_id(client.get_client_id(), expires_at),
+        None
+    );
+    assert_eq!(
+        saved_view_store
+            .find_view_expiry_by_client_id(other_client_id, build_system_time_at_seconds(100)),
+        None
+    );
+}
+
+#[test]
+fn a_view_taken_back_no_longer_stands_for_the_client_that_left_it() {
+    let client = build_client(ClientId::new(), TabId::new());
+    let mut saved_view_store = SavedViewStore::default();
+    let resume_token = saved_view_store.mint_resume_token(client.get_client_id());
+    saved_view_store.save_client_view(&client, build_system_time_at_seconds(100));
+
+    let saved_view = saved_view_store
+        .take_saved_view(&resume_token, build_system_time_at_seconds(101))
+        .expect("the filed view comes back");
+
+    assert_eq!(saved_view.client_id, client.get_client_id());
+    assert_eq!(
+        saved_view_store.find_view_expiry_by_client_id(
+            client.get_client_id(),
+            build_system_time_at_seconds(101)
+        ),
+        None
     );
 }

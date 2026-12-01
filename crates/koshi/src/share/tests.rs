@@ -1583,7 +1583,12 @@ fn a_pane_of_a_remotely_watched_session_refuses_share() {
         session_id,
         vec![
             build_client_discovery(ClientId::new(), ClientOrigin::Local { is_same_user: true }),
-            build_client_discovery(ClientId::new(), ClientOrigin::Remote),
+            build_client_discovery(
+                ClientId::new(),
+                ClientOrigin::Remote {
+                    has_whole_machine_grant: false,
+                },
+            ),
         ],
     );
 

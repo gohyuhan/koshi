@@ -6,6 +6,13 @@ use std::net::Ipv6Addr;
 
 use crate::types::{ClientConfig, LoggingConfig, NotificationConfig};
 
+/// An absolute folder on the OS the test runs on, for `download-folder`.
+#[cfg(unix)]
+const TEST_DOWNLOAD_FOLDER: &str = "/home/user/Downloads";
+/// An absolute folder on the OS the test runs on, for `download-folder`.
+#[cfg(windows)]
+const TEST_DOWNLOAD_FOLDER: &str = "C:/Users/user/Downloads";
+
 /// Parses `config_source_text` as `koshi.kdl`, panicking on error, and drops
 /// warnings.
 fn parse_config(config_source_text: &str) -> PartialKoshiConfig {
@@ -2357,5 +2364,116 @@ fn a_file_without_the_notifications_section_reads_the_defaults() {
             toast_position: ToastPosition::TopRight,
             toast_duration_ms: 3_000,
         }
+    );
+}
+
+#[test]
+fn the_file_transfer_section_records_each_key() {
+    let (app_config_layer, parse_warnings) = parse_with_warnings(&format!(
+        "file-transfer {{\n    ask-before-upload #true\n    ask-before-download #false\n    \
+         download-folder \"{TEST_DOWNLOAD_FOLDER}\"\n    upload-cleanup-days 36500\n}}"
+    ));
+    assert_eq!(
+        app_config_layer.file_transfer,
+        Some(PartialFileTransferConfig {
+            should_ask_before_upload: Some(true),
+            should_ask_before_download: Some(false),
+            download_directory: Some(PathBuf::from(TEST_DOWNLOAD_FOLDER)),
+            upload_cleanup_days: Some(Some(36500)),
+        })
+    );
+    assert_eq!(parse_warnings, Vec::<String>::new());
+}
+
+#[test]
+fn an_absent_file_transfer_section_sets_no_layer() {
+    assert_eq!(parse_config("").file_transfer, None);
+}
+
+#[test]
+fn upload_cleanup_days_false_keeps_every_upload_and_one_is_the_least_count() {
+    assert_eq!(
+        parse_config("file-transfer {\n    upload-cleanup-days #false\n}").file_transfer,
+        Some(PartialFileTransferConfig {
+            upload_cleanup_days: Some(None),
+            ..PartialFileTransferConfig::default()
+        })
+    );
+    assert_eq!(
+        parse_config("file-transfer {\n    upload-cleanup-days 1\n}").file_transfer,
+        Some(PartialFileTransferConfig {
+            upload_cleanup_days: Some(Some(1)),
+            ..PartialFileTransferConfig::default()
+        })
+    );
+}
+
+#[test]
+fn an_upload_cleanup_days_outside_its_range_or_of_another_kind_is_skipped_with_a_warning() {
+    for refused_value in ["0", "36501", "-1", "#true", "\"30\"", "1.5"] {
+        let (app_config_layer, parse_warnings) = parse_with_warnings(&format!(
+            "file-transfer {{\n    upload-cleanup-days {refused_value}\n}}"
+        ));
+        assert_eq!(
+            app_config_layer.file_transfer,
+            Some(PartialFileTransferConfig::default()),
+            "{refused_value}"
+        );
+        assert_eq!(
+            parse_warnings,
+            vec![
+                "line 3, column 5: ignored `file-transfer.upload-cleanup-days`: expected an \
+                 integer from 1 to 36500, or #false"
+                    .to_string()
+            ],
+            "{refused_value}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_or_relative_download_folder_is_skipped_with_a_warning_naming_the_key() {
+    let (app_config_layer, parse_warnings) = parse_with_warnings(
+        "file-transfer {\n    download-folder \"\"\n    download-folder \"Downloads\"\n    \
+         download-folder \"~/Downloads\"\n}",
+    );
+    assert_eq!(
+        app_config_layer.file_transfer,
+        Some(PartialFileTransferConfig::default())
+    );
+    assert_eq!(
+        parse_warnings,
+        vec![
+            "line 3, column 5: ignored `file-transfer.download-folder`: must not be empty"
+                .to_string(),
+            "line 4, column 5: ignored `file-transfer.download-folder`: `Downloads` is not an \
+             absolute path"
+                .to_string(),
+            "line 5, column 5: ignored `file-transfer.download-folder`: `~/Downloads` is not an \
+             absolute path"
+                .to_string(),
+        ]
+    );
+}
+
+#[test]
+fn a_non_boolean_or_unknown_file_transfer_entry_is_skipped_with_a_warning() {
+    let (app_config_layer, parse_warnings) = parse_with_warnings(
+        "file-transfer {\n    ask-before-upload \"yes\"\n    ask-before-downloads #true\n}",
+    );
+    assert_eq!(
+        app_config_layer.file_transfer,
+        Some(PartialFileTransferConfig::default())
+    );
+    assert_eq!(
+        parse_warnings,
+        vec![
+            "line 3, column 5: ignored `file-transfer.ask-before-upload`: expected a boolean \
+             (#true or #false)"
+                .to_string(),
+            "line 4, column 5: ignored unknown key `file-transfer.ask-before-downloads`; did you \
+             mean `file-transfer.ask-before-download`?"
+                .to_string(),
+        ]
     );
 }

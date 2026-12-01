@@ -57,6 +57,16 @@ pub const LOWEST_TOAST_DURATION_MS: u32 = 1_000;
 /// 60000.
 pub const HIGHEST_TOAST_DURATION_MS: u32 = 60_000;
 
+/// The least `file-transfer.upload-cleanup-days` that `koshi.kdl` takes: 1.
+pub const LOWEST_UPLOAD_CLEANUP_DAYS: u32 = 1;
+
+/// The greatest `file-transfer.upload-cleanup-days` that `koshi.kdl` takes:
+/// 36500.
+pub const HIGHEST_UPLOAD_CLEANUP_DAYS: u32 = 36_500;
+
+/// The `file-transfer.upload-cleanup-days` of a `koshi.kdl` that sets none: 30.
+pub const DEFAULT_UPLOAD_CLEANUP_DAYS: u32 = 30;
+
 /// The least `logging.max-log-file-size-in-mb` that `koshi.kdl` takes: 1.
 pub const LOWEST_MAX_LOG_FILE_SIZE_IN_MB: u32 = 1;
 
@@ -105,6 +115,11 @@ pub struct ServerConfig {
     pub pane_clipboard_writes: PaneClipboardWriteConfig,
     /// Which program signals make a pane wait for a person.
     pub attention: AttentionConfig,
+    /// The days a finished upload stays in the uploads folder of this machine
+    /// before the router deletes it, from [`LOWEST_UPLOAD_CLEANUP_DAYS`] to
+    /// [`HIGHEST_UPLOAD_CLEANUP_DAYS`]: the `file-transfer.upload-cleanup-days`
+    /// key. `None` keeps every upload: `upload-cleanup-days #false`.
+    pub upload_cleanup_days: Option<u32>,
 }
 
 impl Default for ServerConfig {
@@ -122,6 +137,7 @@ impl Default for ServerConfig {
             should_auto_close_session: false,
             pane_clipboard_writes: PaneClipboardWriteConfig::default(),
             attention: AttentionConfig::default(),
+            upload_cleanup_days: Some(DEFAULT_UPLOAD_CLEANUP_DAYS),
         }
     }
 }
@@ -292,6 +308,9 @@ pub struct ClientConfig {
     /// slides step once per the same interval. Example: `60` sends at most one
     /// frame per 16666667 nanoseconds.
     pub max_frames_per_second: u16,
+    /// Whether this viewer asks before it uploads, and where its downloads
+    /// land.
+    pub file_transfer: FileTransferConfig,
 }
 
 impl Default for ClientConfig {
@@ -313,6 +332,32 @@ impl Default for ClientConfig {
             should_reconnect_remote_session: true,
             remote_link_timeout_ms: 30_000,
             max_frames_per_second: DEFAULT_MAX_FRAMES_PER_SECOND,
+            file_transfer: FileTransferConfig::default(),
+        }
+    }
+}
+
+/// The viewer's keys of the `file-transfer` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTransferConfig {
+    /// Whether a drop or a clipboard image asks before it uploads to a session
+    /// on another machine: the `ask-before-upload` key. `false` by default.
+    pub should_ask_before_upload: bool,
+    /// Whether a download that a pane offers asks before it lands on this
+    /// machine: the `ask-before-download` key. `true` by default.
+    pub should_ask_before_download: bool,
+    /// The absolute folder a download lands in: the `download-folder` key.
+    /// `None` takes the download folder of the OS, such as
+    /// `/home/user/Downloads`.
+    pub download_directory: Option<PathBuf>,
+}
+
+impl Default for FileTransferConfig {
+    fn default() -> Self {
+        Self {
+            should_ask_before_upload: false,
+            should_ask_before_download: true,
+            download_directory: None,
         }
     }
 }
@@ -565,8 +610,9 @@ pub struct ModeBindings {
 /// the `pane-placement` mode, the chooser actions in the `pane-move-choice`
 /// mode, the floating pane move actions in the `floating-pane-move` mode, the
 /// tray actions in the `floating-pane-tray` mode, the notification center
-/// actions in the `notification-center` mode, and the keybinding hint popup
-/// actions in the `keybinding-hint-popup` mode. Every mode binds `<A-/>` to
+/// actions in the `notification-center` mode, the file upload card actions in
+/// the `file-upload-question` and `file-upload-progress` modes, and the
+/// keybinding hint popup actions in the `keybinding-hint-popup` mode. Every mode binds `<A-/>` to
 /// `core:toggle-keybinding-hint-popup`.
 ///
 /// Sequences written with `<leader>` resolve against `leader`: rebinding the
@@ -773,6 +819,12 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             parse_default_key_sequence("<A-/>"),
             build_bound_action("toggle-keybinding-hint-popup"),
         ),
+        // `Alt+v` uploads the clipboard image of this machine and pastes its
+        // path.
+        (
+            parse_default_key_sequence("<A-v>"),
+            build_bound_action("upload-clipboard-image"),
+        ),
     ]
     .into_iter()
     .collect();
@@ -797,6 +849,12 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
         (
             parse_default_key_sequence("<A-/>"),
             build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+        // `Alt+v` uploads the clipboard image of this machine and pastes its
+        // path.
+        (
+            parse_default_key_sequence("<A-v>"),
+            build_bound_action("upload-clipboard-image"),
         ),
     ]
     .into_iter()
@@ -1002,6 +1060,14 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             build_bound_action("dismiss-selected-notification"),
         ),
         (
+            parse_default_key_sequence("<CR>"),
+            build_bound_action("save-selected-download"),
+        ),
+        (
+            parse_default_key_sequence("<Del>"),
+            build_bound_action("decline-selected-download"),
+        ),
+        (
             parse_default_key_sequence("c"),
             build_bound_action("clear-notifications"),
         ),
@@ -1014,6 +1080,40 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             build_bound_action("toggle-notification-center"),
         ),
         // `Alt+/` opens the keybinding hint popup over this mode, and closes it.
+        (
+            parse_default_key_sequence("<A-/>"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    // The file upload question card takes Enter to upload and Esc to paste the
+    // text as it was pasted. Every other key is held for the pane.
+    let file_upload_question_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
+        (
+            parse_default_key_sequence("<CR>"),
+            build_bound_action("upload-pasted-files"),
+        ),
+        (
+            parse_default_key_sequence("<Esc>"),
+            build_bound_action("paste-pasted-text"),
+        ),
+        (
+            parse_default_key_sequence("<A-/>"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    // The file upload progress card takes Esc to stop the upload. Every other
+    // key is held for the pane.
+    let file_upload_progress_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
+        (
+            parse_default_key_sequence("<Esc>"),
+            build_bound_action("stop-file-upload"),
+        ),
         (
             parse_default_key_sequence("<A-/>"),
             build_bound_action("toggle-keybinding-hint-popup"),
@@ -1100,6 +1200,20 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             ModeName::from_text(LockMode::NotificationCenter.get_keymap_name()),
             ModeBindings {
                 bound_action_by_key_sequence: notification_center_mode_bindings,
+                removed_key_sequences: BTreeSet::new(),
+            },
+        ),
+        (
+            ModeName::from_text(LockMode::FileUploadQuestion.get_keymap_name()),
+            ModeBindings {
+                bound_action_by_key_sequence: file_upload_question_mode_bindings,
+                removed_key_sequences: BTreeSet::new(),
+            },
+        ),
+        (
+            ModeName::from_text(LockMode::FileUploadProgress.get_keymap_name()),
+            ModeBindings {
+                bound_action_by_key_sequence: file_upload_progress_mode_bindings,
                 removed_key_sequences: BTreeSet::new(),
             },
         ),

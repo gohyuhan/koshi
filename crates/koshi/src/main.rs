@@ -11,6 +11,7 @@ use koshi::cli::{
 };
 use koshi::config_command;
 use koshi::doctor;
+use koshi::file_transfer;
 use koshi::keymap::{self, KeymapView};
 use koshi::output;
 use koshi::remote_cmd;
@@ -141,19 +142,22 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     // the socket is built after routing resolves the targets.
     let is_action_verb = cli.command.as_ref().is_some_and(CliCommand::is_action_verb);
 
-    // `--remote` runs with `attach`, with `list-sessions`, and with an action
-    // verb. Every other verb, `--headless`, and a bare `koshi --remote
-    // <server>` are refused.
+    // `--remote` runs with `attach`, with `list-sessions`, with `download`,
+    // with `upload`, and with an action verb. Every other verb, `--headless`,
+    // and a bare `koshi --remote <server>` are refused.
     if cli.remote_server_reference.is_some()
         && !is_action_verb
         && !matches!(
             cli.command,
-            Some(CliCommand::Attach { .. }) | Some(CliCommand::ListSessions { .. })
+            Some(CliCommand::Attach { .. })
+                | Some(CliCommand::ListSessions { .. })
+                | Some(CliCommand::Download { .. })
+                | Some(CliCommand::Upload { .. })
         )
     {
         return Err(CliError::InvalidArgs {
-            detail: "--remote works with `attach`, `list-sessions`, and the action verbs, \
-                     such as `koshi attach --remote <server>`"
+            detail: "--remote works with `attach`, `list-sessions`, `download`, `upload`, \
+                     and the action verbs, such as `koshi attach --remote <server>`"
                 .to_string(),
         });
     }
@@ -233,6 +237,49 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         // Every remote verb reads or writes the saved-server store on this
         // machine. It opens no connection and asks no running koshi.
         return remote_cmd::run_remote_command(command);
+    }
+
+    if let Some(CliCommand::Download {
+        paths,
+        client_id,
+        destination_directory,
+        should_replace,
+    }) = &cli.command
+    {
+        // A download in a pane offers this machine's files to a terminal of
+        // the pane's session. A download with `--remote` copies the server's
+        // files to this machine over a new connection.
+        return match cli.remote_server_reference.as_deref() {
+            Some(server_reference) => file_transfer::run_remote_download(
+                server_reference,
+                cli.certificate_fingerprint_text.as_deref(),
+                paths,
+                destination_directory.as_deref(),
+                *should_replace,
+                loaded_app_config.find_app_config_layer(),
+            ),
+            None => file_transfer::run_pane_download(
+                InSessionContext::from_env()?.as_ref(),
+                paths,
+                *client_id,
+            ),
+        };
+    }
+
+    if let Some(CliCommand::Upload { local_paths }) = &cli.command {
+        let Some(server_reference) = cli.remote_server_reference.as_deref() else {
+            return Err(CliError::InvalidArgs {
+                detail: "koshi upload needs --remote; to send a file into a pane, drop it on the \
+                         window"
+                    .to_string(),
+            });
+        };
+        return file_transfer::run_remote_upload(
+            server_reference,
+            cli.certificate_fingerprint_text.as_deref(),
+            local_paths,
+            loaded_app_config.find_app_config_layer(),
+        );
     }
 
     if let Some(CliCommand::Doctor { output_format }) = &cli.command {

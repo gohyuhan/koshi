@@ -121,9 +121,22 @@ pub struct Surface {
 ///   it fails to decode. Its `Local` arm carries `is_same_user`: whether the
 ///   client runs as the user who started the session. 5 wrote `Local` with no
 ///   field.
-/// - The Hello carries `granted_identity`: the grant identity the router sets
-///   for a caller on another machine. A Hello without it reads as `None`, and
-///   a session of 5 reads a Hello with it.
+/// - The Hello carries `remote_caller`: the caller on another machine the
+///   router opened the connection for, with `granted_identity`,
+///   `grant_token_hash`, `has_whole_machine_grant` and `transfer_ticket`, or
+///   `null`. A Hello without it fails to decode. 5 carried `is_remote` and no
+///   such field.
+/// - The `Remote` origin of a `Discovery` client carries
+///   `has_whole_machine_grant`. 5 wrote `Remote` with no field.
+/// - The `OpenUpload`, `OfferDownload`, `OpenDownload`, `RequestDownload`
+///   and `DeclineDownload` requests, their answers, the transfer frames that
+///   follow an opened transfer, and binary frames of kind 3 move file bytes.
+///   5 has none of them.
+/// - The session's event stream carries `DownloadOffered` and
+///   `DownloadOfferWithdrawn`. 5 has neither event.
+/// - The `Resync` event carries `download_offers`: every pane download
+///   offered to the client that has not ended. A `Resync` without it fails
+///   to decode. 5 has no such field.
 /// - The `Keyboard` and `Paste` requests carry
 ///   `painted_input_pane_moved_by_others_count`: the move count of the newest
 ///   frame the client wrote before it read the input. 5 has no such field.
@@ -252,9 +265,22 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// The remote protocol: what a client on another machine and this machine's
 /// TLS listener speak before any session is reached.
 ///
-/// `v0.4.0` speaks 1. `v0.5.0` speaks 2. The floor is 2. Its two ends are
-/// different machines. The session protocol the two ends settle after the
-/// Welcome is a separate surface, [`SESSION_PROTOCOL`].
+/// `v0.4.0` speaks 1. `v0.5.0` and `v0.6.0` speak 2. This build speaks 3. The
+/// floor is 3: a peer that speaks 2 is refused with the sentence naming both
+/// version ranges. Its two ends are different machines. The session protocol
+/// the two ends settle after the Welcome is a separate surface,
+/// [`SESSION_PROTOCOL`].
+///
+/// The following frames are in 3 and not in 2:
+///
+/// - `Bridged` comes once before the session's own frames, and carries the
+///   transfer ticket of an admitted `Attach`, or no ticket after an admitted
+///   `OpenTransfer`.
+/// - `TransferHello` opens a transfer connection with that ticket, in place of
+///   a `Hello`.
+/// - `OpenTransfer` opens a transfer connection to one session with no attach.
+/// - `TransferWaiting` tells a transfer connection that it waits for a free
+///   place among its grant's transfer connections.
 ///
 /// An `Attach` may carry `link_timeout_ms`, and a value below `1000` is
 /// refused. A listener that does not know the field ignores it, and an
@@ -271,9 +297,28 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// both sentences the same way.
 pub const REMOTE_PROTOCOL: Surface = Surface {
     surface_name: "remote protocol",
-    minimum_version: 2,
-    maximum_version: 2,
+    minimum_version: 3,
+    maximum_version: 3,
     released_version: Some(2),
+};
+
+/// The uploads folder: the folder names and the staging layout under
+/// `<state directory>/uploads` on the session machine.
+///
+/// This build writes 1. A finished upload is the folder
+/// `<UTC basic ISO 8601 stamp>-<first 8 hex characters of the upload id>`,
+/// such as `20261127T100000Z-3f9a0c1d`, holding the uploaded entries. An
+/// upload in progress is the folder `.staging-<64 hex upload id>`, holding the
+/// entries as far as they arrived, beside its record file
+/// `.staging-<64 hex upload id>.record`. The record is JSON with the fields
+/// `upload_credential`, `transfer_entries` and `staged_relative_paths`. The
+/// router's cleanup reads the stamp and deletes only names of these three
+/// shapes.
+pub const UPLOAD_FOLDER_FORMAT: Surface = Surface {
+    surface_name: "uploads folder format",
+    minimum_version: 1,
+    maximum_version: 1,
+    released_version: None,
 };
 
 /// The saved server file: the servers a dialling machine has saved, with the
@@ -334,7 +379,10 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// takes `0` and a generated `C-<adjective>-<noun>` label. A client's
 /// `Local` origin carries `is_same_user`, and a format 5 client whose origin
 /// is `Local` takes `is_same_user: false` until its connection comes back and
-/// sets the value it reports. Each queued notification entry holds
+/// sets the value it reports. A client's `Remote` origin carries
+/// `has_whole_machine_grant`, and a format 5 client whose origin is `Remote`
+/// takes `has_whole_machine_grant: false` until its connection comes back and
+/// sets the value its grant holds. Each queued notification entry holds
 /// `subject`, the client a join or leave notice reports on or the pane an
 /// attention raise reports on, and a format 5 entry takes `null`. Each client and each saved view holds
 /// `unannounced_arrival`, the arrival notice the session has not posted for
@@ -433,6 +481,7 @@ pub const SURFACES: &[Surface] = &[
     SUPERVISOR_PROTOCOL,
     TOKEN_STORE_FORMAT,
     REMOTE_PROTOCOL,
+    UPLOAD_FOLDER_FORMAT,
     SAVED_SERVER_FORMAT,
     REMOTE_CERTIFICATE_FORMAT,
     REMOTE_ACCESS_RECORD_FORMAT,

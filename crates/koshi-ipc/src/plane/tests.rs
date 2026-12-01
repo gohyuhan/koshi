@@ -434,8 +434,7 @@ fn a_hello_naming_a_version_range_this_build_does_not_share_is_refused_here() {
                     minimum_protocol_version: unsupported_protocol_version,
                     maximum_protocol_version: unsupported_protocol_version,
                     connection_token,
-                    is_remote: false,
-                    granted_identity: None,
+                    remote_caller: None,
                 },
             })
             .expect("send a hello from the future");
