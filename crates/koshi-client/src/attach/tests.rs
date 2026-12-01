@@ -3346,6 +3346,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         is_linked: true,
         link_serial: 0,
         transfer_ticket: None,
+        remote_link_timeout_ms: 30_000,
         paste_upload: build_test_paste_upload(),
         pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
     }
@@ -3374,6 +3375,7 @@ fn build_test_control_socket() -> TestControlSocket {
             is_linked: true,
             link_serial: 0,
             transfer_ticket: None,
+            remote_link_timeout_ms: 30_000,
             paste_upload: build_test_paste_upload(),
             pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
         },
@@ -12290,6 +12292,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         is_linked: true,
         link_serial: 0,
         transfer_ticket: None,
+        remote_link_timeout_ms: 30_000,
         paste_upload: build_test_paste_upload(),
         pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
     };

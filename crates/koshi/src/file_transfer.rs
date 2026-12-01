@@ -280,7 +280,7 @@ pub fn run_remote_download(
     let mut progress_line = ProgressLine::for_standard_error();
     let mut redial_schedule: Option<RedialSchedule> = None;
     loop {
-        let (mut frame_reader, mut frame_writer) = match open_remote_attempt(
+        let (mut frame_reader, frame_writer) = match open_remote_attempt(
             server_reference,
             certificate_fingerprint_text,
             "download",
@@ -296,10 +296,11 @@ pub fn run_remote_download(
         progress_line.restart_rate();
         let receive_result = receive_requested_download(
             &mut frame_reader,
-            &mut frame_writer,
+            frame_writer,
             download_id,
             remote_paths,
             &mut download_receiving,
+            Some(client_config.remote_link_timeout_ms),
             |held_byte_count| {
                 attempt_progress.record_held_byte_count(held_byte_count);
                 progress_line.update_progress(&download_subject, held_byte_count, 0);
@@ -377,7 +378,7 @@ pub fn run_remote_upload(
     let mut progress_line = ProgressLine::for_standard_error();
     let mut redial_schedule: Option<RedialSchedule> = None;
     loop {
-        let (mut frame_reader, mut frame_writer) = match open_remote_attempt(
+        let (mut frame_reader, frame_writer) = match open_remote_attempt(
             server_reference,
             certificate_fingerprint_text,
             "upload",
@@ -393,9 +394,10 @@ pub fn run_remote_upload(
         progress_line.restart_rate();
         let send_result = send_upload(
             &mut frame_reader,
-            &mut frame_writer,
+            frame_writer,
             upload_id,
             &upload_inventory,
+            Some(client_config.remote_link_timeout_ms),
             &should_stop,
             |held_byte_count| {
                 attempt_progress.record_held_byte_count(held_byte_count);

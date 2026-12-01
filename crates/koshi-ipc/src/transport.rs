@@ -21,6 +21,13 @@
 //!
 //! Example — the payload `01 02 03` travels as `80 00 00 03 01 02 03`.
 //!
+//! A binary frame with an empty payload, `80 00 00 00`, is a keepalive frame.
+//! [`FrameWriter::start_keepalive`](crate::transport::FrameWriter::start_keepalive)
+//! writes one whenever the writer is silent for the interval it names, and a
+//! [`FrameReader`](crate::transport::FrameReader) that
+//! [`FrameReader::skip_keepalive_frames`](crate::transport::FrameReader::skip_keepalive_frames)
+//! set up reads past each one. Every other reader takes it as a binary frame.
+//!
 //! [`Connection::is_peer_same_user`](crate::transport::Connection::is_peer_same_user)
 //! reports whether a connected peer runs as the same OS user this process
 //! does.
@@ -67,9 +74,10 @@ use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 #[cfg(windows)]
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::Condvar;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket as socket;
@@ -632,7 +640,7 @@ impl Connection {
         if self.is_read_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_message(&mut self.build_frame_source())
+        read_message(&mut self.build_frame_source(), false)
     }
 
     /// Read one frame and parse it as an [`Answer`] carrying `Response`, as
@@ -644,7 +652,7 @@ impl Connection {
         if self.is_read_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_answer(&mut self.build_frame_source())
+        read_answer(&mut self.build_frame_source(), false)
     }
 
     /// Read one frame: a JSON frame parsed as `Message`, or a binary frame's
@@ -656,7 +664,7 @@ impl Connection {
         if self.is_read_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_message_or_binary(&mut self.build_frame_source())
+        read_message_or_binary(&mut self.build_frame_source(), false)
     }
 
     /// The reader this connection's frames are read through: the socket on
@@ -809,12 +817,9 @@ impl Connection {
                     self.pipe_read_watch,
                 )),
                 is_closed: self.is_read_closed,
+                is_keepalive_skipped: false,
             },
-            FrameWriter {
-                writer_half: Box::new(LocalSocketWriter::from_send_half(writer_half)),
-                last_frame_written_at: Instant::now(),
-                written_byte_count: 0,
-            },
+            FrameWriter::from_writer_half(Box::new(LocalSocketWriter::from_send_half(writer_half))),
         )
     }
 
@@ -1571,12 +1576,9 @@ pub fn build_frame_halves(
         FrameReader {
             reader_half,
             is_closed: Arc::new(AtomicBool::new(false)),
+            is_keepalive_skipped: false,
         },
-        FrameWriter {
-            writer_half,
-            last_frame_written_at: Instant::now(),
-            written_byte_count: 0,
-        },
+        FrameWriter::from_writer_half(writer_half),
     )
 }
 
@@ -1586,6 +1588,9 @@ pub struct FrameReader {
     /// Set by [`ReadCloser::close`]. Every read after it reports
     /// [`IpcError::Disconnected`] without touching the socket.
     is_closed: Arc<AtomicBool>,
+    /// Set by [`FrameReader::skip_keepalive_frames`]. Every read after it
+    /// reads past each keepalive frame.
+    is_keepalive_skipped: bool,
 }
 
 impl FrameReader {
@@ -1611,6 +1616,18 @@ impl FrameReader {
     pub fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
         self.reader_half.set_idle_timeout(idle_timeout);
     }
+
+    /// Read past every keepalive frame from here on: a binary frame with an
+    /// empty payload, `80 00 00 00`, which [`FrameWriter::start_keepalive`]
+    /// writes. Each read then gives the first other frame. Each keepalive
+    /// frame's bytes count as bytes for the idle timeout.
+    ///
+    /// Example: the peer writes a keepalive frame, then `"hi"`.
+    /// [`recv`](Self::recv) gives `"hi"`. Without this call it gives
+    /// [`IpcError::UnexpectedBinaryFrame`].
+    pub fn skip_keepalive_frames(&mut self) {
+        self.is_keepalive_skipped = true;
+    }
 }
 
 impl std::fmt::Debug for FrameReader {
@@ -1630,7 +1647,7 @@ impl FrameReader {
         if self.is_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_message(&mut self.reader_half)
+        read_message(&mut self.reader_half, self.is_keepalive_skipped)
     }
 
     /// Read one frame and parse it as an [`Answer`] carrying `Response`, as
@@ -1643,7 +1660,7 @@ impl FrameReader {
         if self.is_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_answer(&mut self.reader_half)
+        read_answer(&mut self.reader_half, self.is_keepalive_skipped)
     }
 
     /// Read one frame: a JSON frame parsed as `Message`, or a binary frame's
@@ -1656,7 +1673,7 @@ impl FrameReader {
         if self.is_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_message_or_binary(&mut self.reader_half)
+        read_message_or_binary(&mut self.reader_half, self.is_keepalive_skipped)
     }
 }
 
@@ -1715,20 +1732,213 @@ fn duplicate_unix_socket(socket_stream: &socket::Stream) -> Result<UnixStream, I
 
 /// The writing half of a split [`Connection`]. Reads nothing.
 pub struct FrameWriter {
+    /// The half the frames go to, alone or shared with a keepalive thread.
+    frame_sink_hold: FrameSinkHold,
+}
+
+/// The socket half a [`FrameWriter`] writes frames to, and what it counts.
+struct FrameSink {
+    /// The socket half.
     writer_half: Box<dyn DeadlinedWrite>,
-    /// When the last frame this half wrote went out whole, or when this half
-    /// was built while none has.
+    /// When the last frame written to the half went out whole, or when the
+    /// half was built while none has.
     last_frame_written_at: Instant,
-    /// The bytes of every frame this half wrote whole, each frame's 4-byte
-    /// length prefix included.
+    /// The bytes of every frame written to the half whole, each frame's
+    /// 4-byte length prefix included.
     written_byte_count: u64,
 }
 
+/// How a [`FrameWriter`] holds its [`FrameSink`].
+enum FrameSinkHold {
+    /// The writer alone holds the sink.
+    Owned(FrameSink),
+    /// The writer shares the sink with the thread
+    /// [`FrameWriter::start_keepalive`] started. Each frame locks it.
+    KeptAlive {
+        /// The thread, held for its drop. It drops first: its drop ends the
+        /// thread and waits for it.
+        _keepalive_thread: KeepaliveThread,
+        /// The sink.
+        shared_frame_sink: Arc<Mutex<FrameSink>>,
+    },
+}
+
+/// The thread that writes a writer's keepalive frames
+/// ([`write_keepalive_frames`]).
+struct KeepaliveThread {
+    /// A send on it ends the thread's wait.
+    stop_sender: mpsc::Sender<()>,
+    /// The thread's handle. `None` once the drop joined it.
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for KeepaliveThread {
+    /// Stop the thread and wait for it to return. A thread blocked in a
+    /// keepalive write returns once that write ends.
+    fn drop(&mut self) {
+        let _ = self.stop_sender.send(());
+        if let Some(join_handle) = self.join_handle.take() {
+            let _ = join_handle.join();
+        }
+    }
+}
+
+impl FrameSink {
+    /// Write `message` as one JSON frame, as [`FrameWriter::send`] states.
+    fn send<Message: Serialize>(&mut self, message: &Message) -> Result<(), IpcError> {
+        let frame_byte_count = write_message(&mut self.writer_half, message)?;
+        self.record_frame_written(frame_byte_count);
+        Ok(())
+    }
+
+    /// Write one binary frame, as [`FrameWriter::send_binary_with_head`]
+    /// states.
+    fn send_binary_with_head(
+        &mut self,
+        frame_head: &[u8],
+        frame_body: &[u8],
+    ) -> Result<(), IpcError> {
+        let frame_byte_count = write_binary_frame(&mut self.writer_half, frame_head, frame_body)?;
+        self.record_frame_written(frame_byte_count);
+        Ok(())
+    }
+
+    /// Set `last_frame_written_at` to now and add `frame_byte_count` to
+    /// `written_byte_count`.
+    fn record_frame_written(&mut self, frame_byte_count: usize) {
+        self.last_frame_written_at = Instant::now();
+        self.written_byte_count += frame_byte_count as u64;
+    }
+}
+
+/// Lock `shared_frame_sink`. A lock that a panicking thread held still gives
+/// the sink.
+fn lock_frame_sink(shared_frame_sink: &Mutex<FrameSink>) -> MutexGuard<'_, FrameSink> {
+    shared_frame_sink
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Write a keepalive frame, `80 00 00 00`, to `shared_frame_sink` each time
+/// no frame went out for `keepalive_interval`, until `stop_receiver` gets a
+/// stop or loses its sender, or a keepalive frame cannot be written.
+///
+/// Example: with a 10-second interval, a writer that sends a frame at 0 and
+/// at 4 seconds, then nothing, gets keepalive frames at 14, 24 and 34
+/// seconds.
+fn write_keepalive_frames(
+    shared_frame_sink: &Mutex<FrameSink>,
+    keepalive_interval: Duration,
+    stop_receiver: &mpsc::Receiver<()>,
+) {
+    loop {
+        let keepalive_due_at =
+            lock_frame_sink(shared_frame_sink).last_frame_written_at + keepalive_interval;
+        let wait_duration = keepalive_due_at.saturating_duration_since(Instant::now());
+        if stop_receiver.recv_timeout(wait_duration) != Err(mpsc::RecvTimeoutError::Timeout) {
+            return;
+        }
+        let mut frame_sink = lock_frame_sink(shared_frame_sink);
+        if frame_sink.last_frame_written_at + keepalive_interval > Instant::now() {
+            continue;
+        }
+        if frame_sink.send_binary_with_head(&[], &[]).is_err() {
+            return;
+        }
+    }
+}
+
 impl FrameWriter {
+    /// A writer that holds `writer_half` alone, built now.
+    fn from_writer_half(writer_half: Box<dyn DeadlinedWrite>) -> FrameWriter {
+        FrameWriter {
+            frame_sink_hold: FrameSinkHold::Owned(FrameSink {
+                writer_half,
+                last_frame_written_at: Instant::now(),
+                written_byte_count: 0,
+            }),
+        }
+    }
+
+    /// Run `use_frame_sink` on this writer's sink, locked when a keepalive
+    /// thread shares it.
+    fn with_frame_sink<Outcome>(
+        &mut self,
+        use_frame_sink: impl FnOnce(&mut FrameSink) -> Outcome,
+    ) -> Outcome {
+        match &mut self.frame_sink_hold {
+            FrameSinkHold::Owned(frame_sink) => use_frame_sink(frame_sink),
+            FrameSinkHold::KeptAlive {
+                shared_frame_sink, ..
+            } => use_frame_sink(&mut lock_frame_sink(shared_frame_sink)),
+        }
+    }
+
+    /// Run `read_frame_sink` on this writer's sink, locked when a keepalive
+    /// thread shares it.
+    fn read_frame_sink<Outcome>(
+        &self,
+        read_frame_sink: impl FnOnce(&FrameSink) -> Outcome,
+    ) -> Outcome {
+        match &self.frame_sink_hold {
+            FrameSinkHold::Owned(frame_sink) => read_frame_sink(frame_sink),
+            FrameSinkHold::KeptAlive {
+                shared_frame_sink, ..
+            } => read_frame_sink(&lock_frame_sink(shared_frame_sink)),
+        }
+    }
+
+    /// Hand back this writer with a thread, named `koshi-keepalive`, that
+    /// writes a keepalive frame, `80 00 00 00`, each time the writer wrote no
+    /// frame for `keepalive_interval`. Each keepalive frame counts as a
+    /// frame: it sets [`get_last_frame_written_at`](Self::get_last_frame_written_at)
+    /// and adds 4 to [`get_written_byte_count`](Self::get_written_byte_count).
+    /// A frame and a keepalive frame never interleave their bytes.
+    ///
+    /// Dropping the writer stops the thread and waits for it, then closes the
+    /// half. A keepalive frame that cannot be written ends the thread, and
+    /// the writer's next frame meets the same failure. A writer whose
+    /// keepalive already runs comes back unchanged.
+    ///
+    /// Example: with an interval of 10 seconds, a writer silent for 25
+    /// seconds writes two keepalive frames, at 10 and 20 seconds.
+    ///
+    /// # Errors
+    /// [`IpcError::Transport`] when the thread cannot start. The writer is
+    /// dropped, and its half closes.
+    pub fn start_keepalive(self, keepalive_interval: Duration) -> Result<FrameWriter, IpcError> {
+        let frame_sink = match self.frame_sink_hold {
+            FrameSinkHold::Owned(frame_sink) => frame_sink,
+            kept_alive_hold @ FrameSinkHold::KeptAlive { .. } => {
+                return Ok(FrameWriter {
+                    frame_sink_hold: kept_alive_hold,
+                })
+            }
+        };
+        let shared_frame_sink = Arc::new(Mutex::new(frame_sink));
+        let thread_frame_sink = Arc::clone(&shared_frame_sink);
+        let (stop_sender, stop_receiver) = mpsc::channel();
+        let join_handle = std::thread::Builder::new()
+            .name("koshi-keepalive".to_string())
+            .spawn(move || {
+                write_keepalive_frames(&thread_frame_sink, keepalive_interval, &stop_receiver);
+            })
+            .map_err(convert_io_error)?;
+        Ok(FrameWriter {
+            frame_sink_hold: FrameSinkHold::KeptAlive {
+                _keepalive_thread: KeepaliveThread {
+                    stop_sender,
+                    join_handle: Some(join_handle),
+                },
+                shared_frame_sink,
+            },
+        })
+    }
+
     /// Give this half a deadline, or `None` to take its deadline away. The
     /// same rule [`FrameReader::set_deadline`] states.
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
-        self.writer_half.set_deadline(deadline);
+        self.with_frame_sink(|frame_sink| frame_sink.writer_half.set_deadline(deadline));
     }
 
     /// Give each socket write of this half at most `idle_timeout` for the
@@ -1743,7 +1953,7 @@ impl FrameWriter {
     /// takes 10 seconds apart goes out whole, and a peer that takes no byte for
     /// 30 seconds ends the send.
     pub fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
-        self.writer_half.set_idle_timeout(idle_timeout);
+        self.with_frame_sink(|frame_sink| frame_sink.writer_half.set_idle_timeout(idle_timeout));
     }
 }
 
@@ -1760,10 +1970,7 @@ impl FrameWriter {
     /// whole sets [`get_last_frame_written_at`](Self::get_last_frame_written_at)
     /// to the time it finished; a failed send leaves it as it was.
     pub fn send<Message: Serialize>(&mut self, message: &Message) -> Result<(), IpcError> {
-        let frame_byte_count = write_message(&mut self.writer_half, message)?;
-        self.last_frame_written_at = Instant::now();
-        self.written_byte_count += frame_byte_count as u64;
-        Ok(())
+        self.with_frame_sink(|frame_sink| frame_sink.send(message))
     }
 
     /// Send `payload_bytes` as one binary frame, under the same deadline, idle
@@ -1786,10 +1993,7 @@ impl FrameWriter {
         frame_head: &[u8],
         frame_body: &[u8],
     ) -> Result<(), IpcError> {
-        let frame_byte_count = write_binary_frame(&mut self.writer_half, frame_head, frame_body)?;
-        self.last_frame_written_at = Instant::now();
-        self.written_byte_count += frame_byte_count as u64;
-        Ok(())
+        self.with_frame_sink(|frame_sink| frame_sink.send_binary_with_head(frame_head, frame_body))
     }
 
     /// When the last frame [`send`](Self::send),
@@ -1798,7 +2002,7 @@ impl FrameWriter {
     /// whole, or when this half was built while none has.
     #[must_use]
     pub fn get_last_frame_written_at(&self) -> Instant {
-        self.last_frame_written_at
+        self.read_frame_sink(|frame_sink| frame_sink.last_frame_written_at)
     }
 
     /// The bytes of every frame [`send`](Self::send),
@@ -1811,7 +2015,7 @@ impl FrameWriter {
     /// `(4 + 4) + (4 + 3)`, 15.
     #[must_use]
     pub fn get_written_byte_count(&self) -> u64 {
-        self.written_byte_count
+        self.read_frame_sink(|frame_sink| frame_sink.written_byte_count)
     }
 }
 
@@ -1950,20 +2154,25 @@ pub(crate) fn write_binary_frame(
 
 /// Read one JSON frame and parse its payload as `Message`. The length prefix is
 /// checked against [`MAX_FRAME_BYTE_COUNT`] before the payload buffer is allocated.
+/// `is_keepalive_skipped` reads past each keepalive frame first
+/// ([`read_frame_header`]).
 pub(crate) fn read_message<Message: DeserializeOwned>(
     reader: &mut impl Read,
+    is_keepalive_skipped: bool,
 ) -> Result<Message, IpcError> {
-    let payload_bytes = read_json_frame_payload(reader)?;
+    let payload_bytes = read_json_frame_payload(reader, is_keepalive_skipped)?;
     parse_message(&payload_bytes)
 }
 
 /// Read one frame: a JSON frame parsed as `Message`, or a binary frame's
 /// payload. The length prefix is checked against [`MAX_FRAME_BYTE_COUNT`]
-/// before the payload buffer is allocated.
+/// before the payload buffer is allocated. `is_keepalive_skipped` reads past
+/// each keepalive frame first ([`read_frame_header`]).
 pub(crate) fn read_message_or_binary<Message: DeserializeOwned>(
     reader: &mut impl Read,
+    is_keepalive_skipped: bool,
 ) -> Result<ReceivedFrame<Message>, IpcError> {
-    let frame_header = read_frame_header(reader)?;
+    let frame_header = read_frame_header(reader, is_keepalive_skipped)?;
     let payload_bytes = read_frame_payload(reader, frame_header.payload_byte_count)?;
     if frame_header.is_binary_frame {
         return Ok(ReceivedFrame::Binary(payload_bytes));
@@ -1972,10 +2181,13 @@ pub(crate) fn read_message_or_binary<Message: DeserializeOwned>(
 }
 
 /// Read one JSON frame and parse its payload as [`parse_answer`] does.
+/// `is_keepalive_skipped` reads past each keepalive frame first
+/// ([`read_frame_header`]).
 pub(crate) fn read_answer<Response: DeserializeOwned>(
     reader: &mut impl Read,
+    is_keepalive_skipped: bool,
 ) -> Result<Answer<Response>, IpcError> {
-    let payload_bytes = read_json_frame_payload(reader)?;
+    let payload_bytes = read_json_frame_payload(reader, is_keepalive_skipped)?;
     parse_answer(&payload_bytes)
 }
 
@@ -2020,24 +2232,34 @@ struct FrameHeader {
 
 /// Read one frame's 4-byte length prefix. A byte count past
 /// [`MAX_FRAME_BYTE_COUNT`] is [`IpcError::FrameTooLarge`], with the payload
-/// left unread.
-fn read_frame_header(reader: &mut impl Read) -> Result<FrameHeader, IpcError> {
-    let mut length_prefix_bytes = [0u8; 4];
-    reader
-        .read_exact(&mut length_prefix_bytes)
-        .map_err(convert_io_error)?;
-    let length_prefix = u32::from_be_bytes(length_prefix_bytes);
-    let payload_byte_count = length_prefix & !BINARY_FRAME_FLAG;
-    if payload_byte_count > MAX_FRAME_BYTE_COUNT {
-        return Err(IpcError::FrameTooLarge {
-            frame_byte_count: u64::from(payload_byte_count),
-            maximum_frame_byte_count: MAX_FRAME_BYTE_COUNT,
+/// left unread. With `is_keepalive_skipped`, each keepalive frame,
+/// `80 00 00 00`, is read and passed over, and the next length prefix is
+/// read in its place.
+fn read_frame_header(
+    reader: &mut impl Read,
+    is_keepalive_skipped: bool,
+) -> Result<FrameHeader, IpcError> {
+    loop {
+        let mut length_prefix_bytes = [0u8; 4];
+        reader
+            .read_exact(&mut length_prefix_bytes)
+            .map_err(convert_io_error)?;
+        let length_prefix = u32::from_be_bytes(length_prefix_bytes);
+        if is_keepalive_skipped && length_prefix == BINARY_FRAME_FLAG {
+            continue;
+        }
+        let payload_byte_count = length_prefix & !BINARY_FRAME_FLAG;
+        if payload_byte_count > MAX_FRAME_BYTE_COUNT {
+            return Err(IpcError::FrameTooLarge {
+                frame_byte_count: u64::from(payload_byte_count),
+                maximum_frame_byte_count: MAX_FRAME_BYTE_COUNT,
+            });
+        }
+        return Ok(FrameHeader {
+            is_binary_frame: length_prefix & BINARY_FRAME_FLAG != 0,
+            payload_byte_count,
         });
     }
-    Ok(FrameHeader {
-        is_binary_frame: length_prefix & BINARY_FRAME_FLAG != 0,
-        payload_byte_count,
-    })
 }
 
 /// Read the `payload_byte_count` bytes of one frame's payload.
@@ -2054,8 +2276,13 @@ fn read_frame_payload(
 
 /// Read one JSON frame's payload. A binary frame is
 /// [`IpcError::UnexpectedBinaryFrame`], with its payload left unread.
-fn read_json_frame_payload(reader: &mut impl Read) -> Result<Vec<u8>, IpcError> {
-    let frame_header = read_frame_header(reader)?;
+/// `is_keepalive_skipped` reads past each keepalive frame first
+/// ([`read_frame_header`]).
+fn read_json_frame_payload(
+    reader: &mut impl Read,
+    is_keepalive_skipped: bool,
+) -> Result<Vec<u8>, IpcError> {
+    let frame_header = read_frame_header(reader, is_keepalive_skipped)?;
     if frame_header.is_binary_frame {
         return Err(IpcError::UnexpectedBinaryFrame);
     }

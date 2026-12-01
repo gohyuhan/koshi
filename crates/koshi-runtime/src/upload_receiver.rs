@@ -33,7 +33,7 @@ use koshi_ipc::transfer::{
     validate_transfer_entries, OsFamily, TransferEntry, TransferEntryKind, TransferFailure,
     TransferId, TransferReceiverFrame, UploadRefusal,
 };
-use koshi_ipc::transport::Connection;
+use koshi_ipc::transport::{FrameReader, FrameWriter};
 use serde::{Deserialize, Serialize};
 
 use crate::transfer_receiver::{
@@ -203,8 +203,9 @@ impl OpenedUpload {
 }
 
 /// Receive the bytes of the upload `upload_request` names, whose staging
-/// folder `opened_upload` holds open inside `uploads_directory`, on
-/// `connection`, after the caller wrote the `UploadOpened` answer.
+/// folder `opened_upload` holds open inside `uploads_directory`, on the
+/// halves `frame_reader` and `frame_writer`, after the caller wrote the
+/// `UploadOpened` answer.
 ///
 /// 1. Every staged file is opened at its held count, and the chunks and
 ///    `EntryDone` frames are read until every file matched
@@ -220,12 +221,12 @@ impl OpenedUpload {
 /// and a connection that ends are answered with nothing. Each one leaves the
 /// staging folder for a resume.
 pub(crate) fn receive_upload(
-    connection: Connection,
+    mut frame_reader: FrameReader,
+    mut frame_writer: FrameWriter,
     upload_request: &UploadRequest,
     uploads_directory: &Path,
     opened_upload: OpenedUpload,
 ) -> UploadOutcome {
-    let (mut frame_reader, mut frame_writer) = connection.split();
     let mut receiving_file_by_entry_index = match open_receiving_files(&opened_upload) {
         Ok(receiving_file_by_entry_index) => receiving_file_by_entry_index,
         Err(transfer_failure) => {

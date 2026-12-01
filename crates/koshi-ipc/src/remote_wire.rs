@@ -342,7 +342,7 @@ pub fn open_remote_connection(
         transfer_stop.register_attempt_socket(attempt_socket);
     }
     write_message(&mut tls_writer, hello_frame)?;
-    let server_response = read_message::<RemoteServerFrame>(&mut tls_reader)?;
+    let server_response = read_message::<RemoteServerFrame>(&mut tls_reader, false)?;
     let reply_deadline = reply_timeout.map(|reply_timeout| Instant::now() + reply_timeout);
     tls_reader.set_deadline(reply_deadline);
     tls_writer.set_deadline(reply_deadline);

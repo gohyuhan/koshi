@@ -9285,6 +9285,7 @@ fn send_open_upload(connection: &mut Connection, upload_id_byte: u8) -> IpcResul
                 upload_id: TransferId::from_bytes([upload_id_byte; 32]),
                 transfer_entries: build_upload_test_entries(),
                 total_byte_count: 1,
+                link_timeout_ms: None,
             },
         })
         .expect("send the upload request");
@@ -9298,6 +9299,70 @@ fn build_fresh_upload_opened() -> IpcResult {
     IpcResult::UploadOpened {
         held_byte_count_by_entry: vec![0],
     }
+}
+
+#[test]
+fn a_transfer_request_with_a_link_timeout_below_the_minimum_is_refused_and_the_connection_keeps_serving(
+) {
+    let uploads_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread) = start_upload_test_server(
+        "transfer-link-timeout-minimum",
+        Some(uploads_root.path().join("uploads")),
+    );
+    let mut connection = open_hello_connection(
+        &runtime_directory,
+        session_id,
+        Some(build_upload_test_remote_caller(true, None, 'a')),
+    );
+    let build_open_upload = |link_timeout_ms: u32| IpcRequestKind::OpenUpload {
+        upload_id: TransferId::from_bytes([1; 32]),
+        transfer_entries: build_upload_test_entries(),
+        total_byte_count: 1,
+        link_timeout_ms: Some(link_timeout_ms),
+    };
+    let below_minimum_requests = [
+        build_open_upload(MIN_LINK_TIMEOUT_MS - 1),
+        IpcRequestKind::OpenDownload {
+            download_id: TransferId::from_bytes([2; 32]),
+            held_byte_count_by_entry: Vec::new(),
+            link_timeout_ms: Some(MIN_LINK_TIMEOUT_MS - 1),
+        },
+        IpcRequestKind::RequestDownload {
+            download_id: TransferId::from_bytes([3; 32]),
+            remote_paths: vec!["a.txt".to_string()],
+            link_timeout_ms: Some(MIN_LINK_TIMEOUT_MS - 1),
+        },
+    ];
+
+    for (request_id, request_kind) in (2..).zip(below_minimum_requests) {
+        connection
+            .send(&IpcRequest {
+                request_id,
+                request_kind,
+            })
+            .expect("send the transfer request");
+        let refusal: IpcResponse = connection.recv().expect("the refusal");
+        assert_eq!(refusal.request_id, Some(request_id));
+        assert_eq!(
+            refusal.answer_result,
+            IpcResult::Error(IpcErrorPayload {
+                code: IpcErrorCode::RequestFailed,
+                message: "a link timeout of 999 ms is below the minimum of 1000 ms".to_owned(),
+            })
+        );
+    }
+    connection
+        .send(&IpcRequest {
+            request_id: 5,
+            request_kind: build_open_upload(MIN_LINK_TIMEOUT_MS),
+        })
+        .expect("send the upload request");
+    let opened_reply: IpcResponse = connection.recv().expect("the upload is answered");
+    assert_eq!(opened_reply.request_id, Some(5));
+    assert_eq!(opened_reply.answer_result, build_fresh_upload_opened());
+
+    drop(connection);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
 }
 
 #[test]
@@ -9327,7 +9392,8 @@ fn a_one_session_grant_whose_ticket_names_an_attached_client_may_upload() {
 }
 
 #[test]
-fn a_one_session_grant_whose_ticket_names_no_attached_client_is_refused_and_keeps_serving() {
+fn a_one_session_grant_whose_ticket_names_no_attached_client_is_refused_and_the_connection_closes()
+{
     let uploads_root = tempfile::TempDir::new().expect("make a temporary folder");
     let (ipc_server, session_id, runtime_directory, dispatcher_thread) = start_upload_test_server(
         "upload-unbound-ticket",
@@ -9343,7 +9409,11 @@ fn a_one_session_grant_whose_ticket_names_no_attached_client_is_refused_and_keep
     };
 
     assert_eq!(send_open_upload(&mut connection, 1), refused_answer);
-    assert_eq!(send_open_upload(&mut connection, 1), refused_answer);
+    let read_after_refusal = connection.recv::<IpcResponse>();
+    assert!(
+        matches!(read_after_refusal, Err(IpcError::Disconnected)),
+        "{read_after_refusal:?}"
+    );
     assert!(!uploads_root.path().join("uploads").exists());
 
     drop(connection);
@@ -9518,12 +9588,17 @@ fn an_account_of_this_machine_holds_at_most_four_live_uploads() {
             },
         }
     );
+    drop(fifth_connection);
     drop(uploading_connections.remove(0));
+    let mut retried_connections: Vec<Connection> = Vec::new();
     assert!(wait_until(Duration::from_secs(5), || {
-        send_open_upload(&mut fifth_connection, 5) == build_fresh_upload_opened()
+        let mut retried_connection = open_hello_connection(&runtime_directory, session_id, None);
+        let is_opened = send_open_upload(&mut retried_connection, 5) == build_fresh_upload_opened();
+        retried_connections.push(retried_connection);
+        is_opened
     }));
 
-    drop(fifth_connection);
+    drop(retried_connections);
     drop(uploading_connections);
     stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
 }
@@ -9604,9 +9679,10 @@ fn an_upload_over_the_session_connection_finishes_and_names_its_final_path() {
         send_open_upload(&mut retry_connection, 1),
         finished_again_answer
     );
-    assert_eq!(
-        send_open_upload(&mut retry_connection, 1),
-        finished_again_answer
+    let read_after_finished = retry_connection.recv::<IpcResponse>();
+    assert!(
+        matches!(read_after_finished, Err(IpcError::Disconnected)),
+        "{read_after_finished:?}"
     );
 
     drop(retry_connection);

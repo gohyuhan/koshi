@@ -23,6 +23,18 @@
 //!
 //! Example — the second 1 MiB chunk of entry 2: `03`, `00 00 00 02`,
 //! `00 00 00 00 00 10 00 00`, `00`, then 1048576 bytes.
+//!
+//! # Keepalive frames
+//!
+//! From the transfer request on, both sides read past every keepalive frame,
+//! `80 00 00 00`. When the request names a link timeout, each side writes one
+//! whenever it has written nothing for a third of it
+//! ([`start_transfer_keepalives`](crate::transfer::start_transfer_keepalives)).
+//! A side that hashes, syncs or walks files for longer than the link timeout
+//! keeps the link up this way.
+//!
+//! Example — with a link timeout of 30000 ms, a session that hashes 20 GiB
+//! of held bytes for 90 seconds writes a keepalive frame every 10 seconds.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -30,10 +42,12 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use koshi_core::constant::compute_heartbeat_interval;
 use koshi_core::text::is_refused_character;
 
 use crate::bytes::format_hex;
-use crate::transport::MAX_FRAME_BYTE_COUNT;
+use crate::error::IpcError;
+use crate::transport::{FrameReader, FrameWriter, MAX_FRAME_BYTE_COUNT};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The kind byte of a binary frame that holds one transfer chunk.
@@ -769,7 +783,8 @@ pub enum DownloadRefusal {
         /// The labels of the terminals that can receive, in attach order.
         client_labels: Vec<String>,
     },
-    /// The receiving client's queue is full, and the client was desynced.
+    /// The receiving client has no remote attachment record, no subscriber,
+    /// or a subscriber whose receiver is gone, so the offer cannot reach it.
     #[error("client {client_id} is not reading the session; nothing was sent")]
     ClientNotReading {
         /// The receiving client's id.
@@ -781,7 +796,8 @@ pub enum DownloadRefusal {
     /// The offer was made to another terminal.
     #[error("this download was offered to another terminal")]
     OfferForAnotherClient,
-    /// Another connection is moving this download's bytes.
+    /// Another `koshi download` connection is bound to the offer of this
+    /// download id.
     #[error("this download is already running on another connection")]
     AlreadyRunning,
 }
@@ -1211,6 +1227,37 @@ impl TransferStop {
         self.attempt_socket
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Set up the halves of a transfer connection whose transfer request named
+/// `link_timeout_ms`. Each side calls it once the request crosses: the caller
+/// after it wrote the request, and the session after it read it.
+///
+/// `frame_reader` reads past every keepalive frame from here on
+/// ([`FrameReader::skip_keepalive_frames`]). With `link_timeout_ms`, the
+/// writer that comes back writes a keepalive frame whenever it has written
+/// nothing for a third of it ([`compute_heartbeat_interval`],
+/// [`FrameWriter::start_keepalive`]). With `None`, `frame_writer` comes back
+/// as it was.
+///
+/// Example: `Some(30000)` gives a writer that writes `80 00 00 00` after each
+/// 10 seconds without a frame.
+///
+/// # Errors
+/// [`IpcError::Transport`] when the keepalive thread cannot start. The
+/// writer is dropped.
+pub fn start_transfer_keepalives(
+    frame_reader: &mut FrameReader,
+    frame_writer: FrameWriter,
+    link_timeout_ms: Option<u32>,
+) -> Result<FrameWriter, IpcError> {
+    frame_reader.skip_keepalive_frames();
+    match link_timeout_ms {
+        Some(link_timeout_ms) => {
+            frame_writer.start_keepalive(compute_heartbeat_interval(link_timeout_ms))
+        }
+        None => Ok(frame_writer),
     }
 }
 

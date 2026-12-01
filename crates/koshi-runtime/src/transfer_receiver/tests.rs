@@ -1,5 +1,5 @@
-//! Tests for the names a received entry takes, and for the modification time
-//! a received file gets.
+//! Tests for the names a received entry takes, the modification time a
+//! received file gets, and the check of a resumed file's held bytes.
 
 use koshi_ipc::transfer::{
     build_transfer_chunk_frame_head, validate_transfer_entries, TransferEntryKind,
@@ -258,6 +258,168 @@ fn a_wrong_hash_restarts_the_file_once_and_a_second_wrong_hash_fails() {
             vec![0, 2, 0, 2]
         )
     );
+}
+
+/// A receiving of the 6-byte file `report.log` whose receiving resumed from
+/// its first 3 bytes `abc`, after the disk bytes became `disk_bytes`, on a
+/// thread of its own. Hands back the folder, the file's path, the sender's
+/// halves and the receiving thread.
+fn start_resumed_receive(
+    disk_bytes: &[u8],
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    FrameReader,
+    FrameWriter,
+    std::thread::JoinHandle<Result<(), TransferReceiveEnd>>,
+) {
+    let temporary_directory = tempfile::tempdir().expect("a temporary folder");
+    let file_path = temporary_directory.path().join("report.log");
+    std::fs::write(&file_path, b"abc").expect("the held bytes");
+    let mut receiving_file_by_entry_index = HashMap::from([(
+        0,
+        ReceivingFile::from_path(file_path.clone(), 3).expect("a resumed file"),
+    )]);
+    std::fs::write(&file_path, disk_bytes).expect("the disk bytes");
+    let (sender_connection, receiver_connection) = connect_test_socket_pair();
+    let (sender_reader, sender_writer) = sender_connection.split();
+    let receiving_thread = std::thread::spawn(move || {
+        let (mut frame_reader, mut frame_writer) = receiver_connection.split();
+        receive_transfer_files(
+            &mut frame_reader,
+            &mut frame_writer,
+            &[build_file_entry("report.log", 6)],
+            &mut receiving_file_by_entry_index,
+            |_| {},
+        )
+    });
+    (
+        temporary_directory,
+        file_path,
+        sender_reader,
+        sender_writer,
+        receiving_thread,
+    )
+}
+
+/// Send `chunk_bytes` from `byte_offset` as the last chunk of entry `0`,
+/// and check that the receiver holds 6 bytes.
+fn send_last_chunk(
+    sender_reader: &mut FrameReader,
+    sender_writer: &mut FrameWriter,
+    byte_offset: u64,
+    chunk_bytes: &[u8],
+) {
+    sender_writer
+        .send_binary_with_head(
+            &build_transfer_chunk_frame_head(0, byte_offset, true),
+            chunk_bytes,
+        )
+        .expect("a chunk");
+    assert_eq!(
+        sender_reader
+            .recv::<TransferReceiverFrame>()
+            .expect("the chunk's answer"),
+        TransferReceiverFrame::ChunkTaken {
+            entry_index: 0,
+            held_byte_count: 6
+        }
+    );
+}
+
+/// Send the `EntryDone` of entry `0` holding `abcdef`.
+fn send_entry_done(sender_writer: &mut FrameWriter) {
+    sender_writer
+        .send(&TransferSenderFrame::EntryDone {
+            entry_index: 0,
+            sha256: Sha256Digest::from_hasher(sha2::Sha256::new().chain_update(b"abcdef")),
+        })
+        .expect("the entry end");
+}
+
+/// Send `chunk_bytes` from `byte_offset` as the last chunk of entry `0`,
+/// check that the receiver holds 6 bytes, and send the `EntryDone` of
+/// `abcdef`.
+fn send_last_chunk_and_entry_done(
+    sender_reader: &mut FrameReader,
+    sender_writer: &mut FrameWriter,
+    byte_offset: u64,
+    chunk_bytes: &[u8],
+) {
+    send_last_chunk(sender_reader, sender_writer, byte_offset, chunk_bytes);
+    send_entry_done(sender_writer);
+}
+
+#[test]
+fn a_resumed_prefix_whose_disk_bytes_changed_or_shrank_restarts_the_file() {
+    for disk_bytes in [&b"xyz"[..], &b"ab"[..]] {
+        let (
+            _temporary_directory,
+            file_path,
+            mut sender_reader,
+            mut sender_writer,
+            receiving_thread,
+        ) = start_resumed_receive(disk_bytes);
+
+        send_last_chunk_and_entry_done(&mut sender_reader, &mut sender_writer, 3, b"def");
+        let first_entry_end = sender_reader
+            .recv::<TransferReceiverFrame>()
+            .expect("the entry's answer");
+        send_last_chunk_and_entry_done(&mut sender_reader, &mut sender_writer, 0, b"abcdef");
+
+        assert_eq!(
+            first_entry_end,
+            TransferReceiverFrame::EntryRestarted { entry_index: 0 },
+            "{disk_bytes:?}"
+        );
+        assert_eq!(
+            receiving_thread.join().expect("the receiver ends"),
+            Ok(()),
+            "{disk_bytes:?}"
+        );
+        assert_eq!(
+            std::fs::read(&file_path).expect("the file"),
+            b"abcdef",
+            "{disk_bytes:?}"
+        );
+    }
+}
+
+#[test]
+fn a_resumed_file_cut_shorter_than_its_prefix_before_its_entry_done_restarts() {
+    let (_temporary_directory, file_path, mut sender_reader, mut sender_writer, receiving_thread) =
+        start_resumed_receive(b"abc");
+
+    send_last_chunk(&mut sender_reader, &mut sender_writer, 3, b"def");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file_path)
+        .expect("the file")
+        .set_len(2)
+        .expect("the file is cut short");
+    send_entry_done(&mut sender_writer);
+    let first_entry_end = sender_reader
+        .recv::<TransferReceiverFrame>()
+        .expect("the entry's answer");
+    send_last_chunk_and_entry_done(&mut sender_reader, &mut sender_writer, 0, b"abcdef");
+
+    assert_eq!(
+        first_entry_end,
+        TransferReceiverFrame::EntryRestarted { entry_index: 0 }
+    );
+    assert_eq!(receiving_thread.join().expect("the receiver ends"), Ok(()));
+    assert_eq!(std::fs::read(&file_path).expect("the file"), b"abcdef");
+}
+
+#[test]
+fn a_resumed_prefix_whose_disk_bytes_are_unchanged_finishes_without_a_restart() {
+    let (_temporary_directory, file_path, mut sender_reader, mut sender_writer, receiving_thread) =
+        start_resumed_receive(b"abcd");
+
+    send_last_chunk_and_entry_done(&mut sender_reader, &mut sender_writer, 3, b"def");
+
+    assert_eq!(receiving_thread.join().expect("the receiver ends"), Ok(()));
+    assert_eq!(std::fs::read(&file_path).expect("the file"), b"abcdef");
 }
 
 proptest! {

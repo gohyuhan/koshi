@@ -18,6 +18,15 @@ use koshi_ipc::transfer::{
 use koshi_ipc::transport::{FrameReader, FrameWriter, ReceivedFrame};
 use sha2::Digest;
 
+/// The bytes a file held when its receiving started or resumed: their count
+/// and their SHA-256.
+struct ResumedPrefix {
+    /// How many bytes the file held, above `0`.
+    byte_count: u64,
+    /// The SHA-256 of those bytes as the receiving read them.
+    sha256: Sha256Digest,
+}
+
 /// The receiving state of one file entry while its bytes arrive. The file is
 /// open only while its bytes arrive: from its first chunk, or the emptying of
 /// a restart, until its `EntryDone` matches.
@@ -34,6 +43,10 @@ pub struct ReceivingFile {
     has_restarted: bool,
     /// Whether the file's `EntryDone` matched.
     is_done: bool,
+    /// The bytes the file held when its receiving started or last resumed,
+    /// read back from the disk at its `EntryDone`, or `None` for a file
+    /// that held no byte then.
+    resumed_prefix: Option<ResumedPrefix>,
 }
 
 impl ReceivingFile {
@@ -53,14 +66,11 @@ impl ReceivingFile {
             let mut held_file = open_received_file(&file_path)?;
             hash_file_start(&mut held_file, held_byte_count)?
         };
-        Ok(ReceivingFile {
+        Ok(ReceivingFile::from_held_bytes(
             file_path,
-            open_file: None,
             held_byte_count,
             hasher,
-            has_restarted: false,
-            is_done: false,
-        })
+        ))
     }
 
     /// The receiving state of the regular file at `file_path` holding every
@@ -74,14 +84,41 @@ impl ReceivingFile {
         let mut held_file = open_received_file(&file_path)?;
         let held_byte_count = held_file.metadata()?.len();
         let hasher = hash_file_start(&mut held_file, held_byte_count)?;
-        Ok(ReceivingFile {
+        Ok(ReceivingFile::from_held_bytes(
+            file_path,
+            held_byte_count,
+            hasher,
+        ))
+    }
+
+    /// The receiving state of the file at `file_path` whose first
+    /// `held_byte_count` bytes `hasher` hashed, with those bytes as its
+    /// resumed prefix.
+    fn from_held_bytes(
+        file_path: PathBuf,
+        held_byte_count: u64,
+        hasher: sha2::Sha256,
+    ) -> ReceivingFile {
+        let mut receiving_file = ReceivingFile {
             file_path,
             open_file: None,
             held_byte_count,
             hasher,
             has_restarted: false,
             is_done: false,
-        })
+            resumed_prefix: None,
+        };
+        receiving_file.record_resumed_prefix();
+        receiving_file
+    }
+
+    /// Record the bytes the file holds now as its resumed prefix, or none
+    /// when it holds no byte.
+    fn record_resumed_prefix(&mut self) {
+        self.resumed_prefix = (self.held_byte_count > 0).then(|| ResumedPrefix {
+            byte_count: self.held_byte_count,
+            sha256: Sha256Digest::from_hasher(self.hasher.clone()),
+        });
     }
 
     /// The bytes the file holds.
@@ -98,8 +135,9 @@ impl ReceivingFile {
 
     /// Ready the file for a transfer that opened again and named
     /// `resumed_byte_count` held bytes. A count equal to the bytes the file
-    /// holds keeps them, and `0` empties the file. Either way the file waits
-    /// for its `EntryDone` again and may restart once more.
+    /// holds keeps them as its resumed prefix, and `0` empties the file.
+    /// Either way the file waits for its `EntryDone` again and may restart
+    /// once more.
     ///
     /// Example: a file holds 6 bytes. `6` keeps them, `0` empties the file,
     /// and `3` is an error.
@@ -115,6 +153,7 @@ impl ReceivingFile {
             }
             self.empty_file()?;
         }
+        self.record_resumed_prefix();
         self.has_restarted = false;
         self.is_done = false;
         Ok(())
@@ -137,7 +176,7 @@ impl ReceivingFile {
         Ok(self.open_file.insert(open_file))
     }
 
-    /// Empty the file, its held count and its SHA-256.
+    /// Empty the file, its held count, its SHA-256 and its resumed prefix.
     ///
     /// # Errors
     /// The open's, the truncation's or the seek's error.
@@ -147,7 +186,32 @@ impl ReceivingFile {
         open_file.seek(SeekFrom::Start(0))?;
         self.held_byte_count = 0;
         self.hasher = sha2::Sha256::new();
+        self.resumed_prefix = None;
         Ok(())
+    }
+
+    /// Whether the file's first bytes on the disk still equal its resumed
+    /// prefix: `true` with no resumed prefix, `false` for a file now
+    /// shorter than the prefix or whose first bytes differ.
+    ///
+    /// Example: the receiving resumed from `abc`, wrote `def`, and the disk
+    /// now holds `xyzdef`. The answer is `false`.
+    ///
+    /// # Errors
+    /// The open's, the seek's or the read's error.
+    fn is_resumed_prefix_unchanged(&mut self) -> io::Result<bool> {
+        let Some(resumed_prefix) = &self.resumed_prefix else {
+            return Ok(true);
+        };
+        let prefix_byte_count = resumed_prefix.byte_count;
+        let prefix_sha256 = resumed_prefix.sha256;
+        let open_file = self.open_for_writing()?;
+        if open_file.metadata()?.len() < prefix_byte_count {
+            return Ok(false);
+        }
+        open_file.seek(SeekFrom::Start(0))?;
+        let disk_hasher = hash_file_start(open_file, prefix_byte_count)?;
+        Ok(Sha256Digest::from_hasher(disk_hasher) == prefix_sha256)
     }
 }
 
@@ -471,19 +535,20 @@ fn take_transfer_chunk(
     }))
 }
 
-/// Check one `EntryDone` against the file's running SHA-256.
+/// Check one `EntryDone` against the file's running SHA-256, and the file's
+/// resumed prefix against the disk ([`ReceivingFile::is_resumed_prefix_unchanged`]).
 ///
-/// A match syncs the file, sets its mode (`0700` for an entry the owner may
-/// run, else `0600`, on Unix) and its modification time, closes it, marks it
-/// done, and answers nothing. A first mismatch empties the file and answers
-/// [`TransferReceiverFrame::EntryRestarted`].
+/// A match of both syncs the file, sets its mode (`0700` for an entry the
+/// owner may run, else `0600`, on Unix) and its modification time, closes
+/// it, marks it done, and answers nothing. A first mismatch of either
+/// empties the file and answers [`TransferReceiverFrame::EntryRestarted`].
 ///
 /// # Errors
 /// [`TransferFailure::InvalidEntryIndex`] for an entry that is not a file or
 /// is done; [`TransferFailure::EntryIncomplete`] for a file that holds fewer
 /// bytes than its size; [`TransferFailure::HashMismatch`] for a second
-/// mismatch; [`TransferFailure::WriteFailed`] when the sync or the emptying
-/// fails.
+/// mismatch; [`TransferFailure::WriteFailed`] when the read of the resumed
+/// prefix, the sync or the emptying fails.
 fn check_entry_done(
     entry_index: u32,
     sha256: Sha256Digest,
@@ -506,7 +571,11 @@ fn check_entry_done(
         error_detail: format_io_error_detail(&io_error),
     };
     let held_sha256 = Sha256Digest::from_hasher(receiving_file.hasher.clone());
-    if held_sha256 != sha256 {
+    let is_match = held_sha256 == sha256
+        && receiving_file
+            .is_resumed_prefix_unchanged()
+            .map_err(fail_write)?;
+    if !is_match {
         if receiving_file.has_restarted {
             return Err(TransferFailure::HashMismatch { entry_index });
         }

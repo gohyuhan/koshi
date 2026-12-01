@@ -4,10 +4,11 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use koshi_ipc::protocol::{IncomingRequest, IpcResponse};
 use koshi_ipc::transfer::build_transfer_chunk_frame_head;
-use koshi_ipc::transport::Connection;
+use koshi_ipc::transport::{Connection, ReceivedFrame};
 use koshi_ipc::wire::MaybeKnown;
 use koshi_runtime::transfer_inventory::build_transfer_inventory;
 use koshi_runtime::transfer_sender::{
@@ -176,15 +177,16 @@ fn run_offered_download(
 ) -> (Result<Vec<String>, DownloadReceiveError>, SessionSide) {
     let (viewer_connection, session_connection) = connect_test_socket_pair();
     let session_thread = spawn_fake_session(session_connection, source_paths, refusal_answer);
-    let (mut frame_reader, mut frame_writer) = viewer_connection.split();
+    let (mut frame_reader, frame_writer) = viewer_connection.split();
     let receive_result = receive_offered_download(
         &mut frame_reader,
-        &mut frame_writer,
+        frame_writer,
         build_download_id(),
         download_receiving,
+        None,
         |_| {},
     );
-    drop((frame_reader, frame_writer));
+    drop(frame_reader);
     (
         receive_result,
         session_thread.join().expect("the session ends"),
@@ -200,16 +202,17 @@ fn run_requested_download(
 ) -> (Result<Vec<String>, DownloadReceiveError>, SessionSide) {
     let (viewer_connection, session_connection) = connect_test_socket_pair();
     let session_thread = spawn_fake_session(session_connection, source_paths, None);
-    let (mut frame_reader, mut frame_writer) = viewer_connection.split();
+    let (mut frame_reader, frame_writer) = viewer_connection.split();
     let receive_result = receive_requested_download(
         &mut frame_reader,
-        &mut frame_writer,
+        frame_writer,
         build_download_id(),
         remote_paths,
         download_receiving,
+        None,
         |_| {},
     );
-    drop((frame_reader, frame_writer));
+    drop(frame_reader);
     (
         receive_result,
         session_thread.join().expect("the session ends"),
@@ -249,6 +252,7 @@ fn an_offered_file_takes_the_first_free_name_and_leaves_no_partial_file() {
         IpcRequestKind::OpenDownload {
             download_id: build_download_id(),
             held_byte_count_by_entry: Vec::new(),
+            link_timeout_ms: None,
         }
     );
     assert_eq!(
@@ -338,17 +342,18 @@ fn an_offered_download_resumes_from_the_bytes_an_ended_connection_left() {
             }
         );
     });
-    let (mut frame_reader, mut frame_writer) = viewer_connection.split();
+    let (mut frame_reader, frame_writer) = viewer_connection.split();
     let mut reported_byte_counts = Vec::new();
     let first_result = receive_offered_download(
         &mut frame_reader,
-        &mut frame_writer,
+        frame_writer,
         build_download_id(),
         &mut download_receiving,
+        None,
         |held_byte_count| reported_byte_counts.push(held_byte_count),
     );
     session_thread.join().expect("the first session ends");
-    drop((frame_reader, frame_writer));
+    drop(frame_reader);
     assert_eq!(first_result, Err(DownloadReceiveError::LinkEnded));
     assert_eq!(reported_byte_counts, [0, 3]);
     assert_eq!(download_receiving.list_held_byte_counts(), [3]);
@@ -362,6 +367,7 @@ fn an_offered_download_resumes_from_the_bytes_an_ended_connection_left() {
         IpcRequestKind::OpenDownload {
             download_id: build_download_id(),
             held_byte_count_by_entry: vec![3],
+            link_timeout_ms: None,
         }
     );
     assert_eq!(
@@ -399,12 +405,13 @@ fn deleting_the_partial_files_after_an_ended_connection_empties_the_download_fol
             })
             .expect("answer");
     });
-    let (mut frame_reader, mut frame_writer) = viewer_connection.split();
+    let (mut frame_reader, frame_writer) = viewer_connection.split();
     let receive_result = receive_offered_download(
         &mut frame_reader,
-        &mut frame_writer,
+        frame_writer,
         build_download_id(),
         &mut download_receiving,
+        None,
         |_| {},
     );
     session_thread.join().expect("the session ends");
@@ -988,7 +995,8 @@ fn a_requested_download_resumes_the_partial_files_of_two_entries_of_one_name() {
 }
 
 #[test]
-fn a_retried_requested_download_names_the_held_bytes_its_first_attempt_hashed() {
+fn a_retried_requested_download_restarts_a_partial_file_whose_bytes_changed_after_its_first_attempt(
+) {
     let (_session_directory, report_path) = create_session_report(b"abcdef");
     let download_directory = tempfile::tempdir().expect("a download folder");
     let partial_path = download_directory.path().join(".report.pdf.koshi-partial");
@@ -1020,18 +1028,19 @@ fn a_retried_requested_download_names_the_held_bytes_its_first_attempt_hashed() 
             session_connection.recv().expect("the held prefixes");
         held_prefixes_frame
     });
-    let (mut frame_reader, mut frame_writer) = viewer_connection.split();
+    let (mut frame_reader, frame_writer) = viewer_connection.split();
     let first_result = receive_requested_download(
         &mut frame_reader,
-        &mut frame_writer,
+        frame_writer,
         build_download_id(),
         &remote_paths,
         &mut download_receiving,
+        None,
         |_| {},
     );
     let first_held_prefixes_frame = session_thread.join().expect("the first session ends");
-    drop((frame_reader, frame_writer));
-    std::fs::write(&partial_path, b"abcd").expect("the partial file grows");
+    drop(frame_reader);
+    std::fs::write(&partial_path, b"xyz").expect("the partial file changes");
 
     let (second_result, session_side) =
         run_requested_download(&mut download_receiving, &remote_paths, vec![report_path]);
@@ -1078,4 +1087,116 @@ fn a_requested_download_that_fails_its_check_sends_no_held_prefixes() {
         })
     );
     assert_eq!(session_side.held_prefixes, None);
+}
+
+#[test]
+fn a_requested_download_naming_a_link_timeout_writes_keepalive_frames_after_its_request_and_reads_past_the_sessions(
+) {
+    let (_session_folder, report_path) = create_session_report(b"report");
+    let download_directory = tempfile::tempdir().expect("a download folder");
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        false,
+        name_lock_file,
+    );
+    let (viewer_connection, session_connection) = connect_test_socket_pair();
+    let session_report_path = report_path.clone();
+    let session_thread = std::thread::spawn(move || {
+        let (mut session_reader, mut session_writer) = session_connection.split();
+        session_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+        let download_request: IncomingRequest = session_reader.recv().expect("read the request");
+        let viewer_frame_while_waiting = session_reader
+            .recv_message_or_binary::<TransferReceiverFrame>()
+            .expect("read the viewer's next frame");
+        session_reader.skip_keepalive_frames();
+        let transfer_inventory =
+            build_transfer_inventory(&[session_report_path], &AtomicBool::new(false))
+                .expect("the files walk");
+        session_writer
+            .send_binary(&[])
+            .expect("send a keepalive frame");
+        session_writer
+            .send(&IpcResponse {
+                request_id: Some(2),
+                answer_result: IpcResult::DownloadListed {
+                    transfer_entries: transfer_inventory.list_transfer_entries().to_vec(),
+                },
+            })
+            .expect("answer the request");
+        let held_prefixes_frame: TransferReceiverFrame =
+            session_reader.recv().expect("read the held prefixes");
+        session_writer
+            .send_binary(&[])
+            .expect("send a keepalive frame");
+        session_writer
+            .send(&TransferSenderFrame::HeldBytesAccepted {
+                held_byte_count_by_entry: vec![0],
+            })
+            .expect("accept the held bytes");
+        session_writer
+            .send_binary(&[])
+            .expect("send a keepalive frame");
+        let send_result = send_transfer_files(
+            &mut session_reader,
+            &mut session_writer,
+            &transfer_inventory,
+            vec![0],
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        (
+            download_request,
+            viewer_frame_while_waiting,
+            held_prefixes_frame,
+            send_result,
+        )
+    });
+    let (mut frame_reader, frame_writer) = viewer_connection.split();
+
+    let receive_result = receive_requested_download(
+        &mut frame_reader,
+        frame_writer,
+        build_download_id(),
+        &[report_path.display().to_string()],
+        &mut download_receiving,
+        Some(1000),
+        |_| {},
+    );
+    drop(frame_reader);
+    let (download_request, viewer_frame_while_waiting, held_prefixes_frame, send_result) =
+        session_thread.join().expect("the session ends");
+
+    assert_eq!(receive_result, Ok(vec!["report.pdf".to_string()]));
+    let MaybeKnown::Known(request_kind) = download_request.request_kind else {
+        panic!("a known request");
+    };
+    assert_eq!(
+        request_kind,
+        IpcRequestKind::RequestDownload {
+            download_id: build_download_id(),
+            remote_paths: vec![report_path.display().to_string()],
+            link_timeout_ms: Some(1000),
+        }
+    );
+    assert_eq!(
+        viewer_frame_while_waiting,
+        ReceivedFrame::Binary(Vec::new())
+    );
+    assert_eq!(
+        held_prefixes_frame,
+        TransferReceiverFrame::HeldPrefixes {
+            held_prefixes: Vec::new(),
+        }
+    );
+    assert_eq!(
+        send_result,
+        Ok(FinishedTransfer::Download {
+            saved_names: vec!["report.pdf".to_string()],
+        })
+    );
+    assert_eq!(
+        std::fs::read(download_directory.path().join("report.pdf")).expect("the saved file"),
+        b"report"
+    );
 }

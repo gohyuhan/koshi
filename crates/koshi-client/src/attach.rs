@@ -2392,6 +2392,10 @@ struct Uplink {
     /// `None` when the server handed none. Every transfer connection to a
     /// session on a server presents it.
     transfer_ticket: Option<ConnectionToken>,
+    /// The `remote-link-timeout-ms` read when the attachment started. Every
+    /// Attach of the attachment and every transfer connection to a session on
+    /// a server names it.
+    remote_link_timeout_ms: u32,
     /// The paste upload, which holds every input from a paste of files until
     /// that paste goes up. It lives across links.
     paste_upload: PasteUpload,
@@ -3626,6 +3630,7 @@ fn attach_once(
         is_linked: true,
         link_serial: 0,
         transfer_ticket,
+        remote_link_timeout_ms: client_config.remote_link_timeout_ms,
         paste_upload: PasteUpload::from_destination(upload_destination, incoming_sender.clone()),
         pane_download: PaneDownload::from_remote_session(remote_session, incoming_sender.clone()),
     };
@@ -3837,7 +3842,7 @@ fn run_attachment<B: Backend, W: Write>(
     let mut held_host_write_bytes: Vec<u8> = Vec::new();
     // A remote home sends a `Ping` at once, then every third of the link
     // timeout on whichever link the loop holds; a local home sends none.
-    let remote_link_timeout_ms = client.get_client_config().remote_link_timeout_ms;
+    let remote_link_timeout_ms = uplink.remote_link_timeout_ms;
     let ping_interval = compute_heartbeat_interval(remote_link_timeout_ms);
     // A placement preview animation and every slide step once per frame
     // interval.

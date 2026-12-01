@@ -842,11 +842,19 @@ ends the session, also with `auto-close-session` on.
 A paste keeps the link for as long as its bytes keep moving, also when it takes
 longer than this time to send.
 
+Each connection that moves files, for a paste upload, a pane download,
+`koshi upload --remote` or `koshi download --remote`, names this value too.
+Each side of that connection sends a keepalive frame whenever it has sent
+nothing for a third of this time. A side that checks or saves held bytes for
+longer than this time keeps the connection this way.
+
 Example: with `remote-link-timeout-ms 30000`, the terminal sends a ping every
 10 seconds. A laptop that loses its network shows `RECONNECTING` at most 30
 seconds after the last byte arrived. The serving machine closes the laptop's
 connection at most 30 seconds after the last byte from the laptop arrived. A
-paste that takes two minutes to send over a slow link keeps the link.
+paste that takes two minutes to send over a slow link keeps the link. A resumed
+download whose 20 GB of held bytes take 90 seconds to check keeps its
+connection, with a keepalive frame from each side every 10 seconds.
 
 The value is in milliseconds, from `1000` to `4294967295`. A value under `1000`
 is ignored with the warning `must be at least 1000`. A value under one and a

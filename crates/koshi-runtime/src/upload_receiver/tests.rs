@@ -122,8 +122,10 @@ fn start_receiving_upload(
     let thread_upload_request = upload_request.clone();
     let thread_uploads_directory = uploads_directory.to_path_buf();
     let receiving_thread = std::thread::spawn(move || {
+        let (receiver_reader, receiver_writer) = receiver_connection.split();
         receive_upload(
-            receiver_connection,
+            receiver_reader,
+            receiver_writer,
             &thread_upload_request,
             &thread_uploads_directory,
             opened_upload,

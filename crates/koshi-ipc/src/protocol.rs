@@ -857,7 +857,8 @@ pub enum IpcRequestKind {
     /// and [`TransferSenderFrame`](crate::transfer::TransferSenderFrame)s from
     /// the caller, and
     /// [`TransferReceiverFrame`](crate::transfer::TransferReceiverFrame)s from the
-    /// session.
+    /// session. After `UploadAlreadyFinished` or `UploadRefused`, the session
+    /// closes the connection.
     ///
     /// The session takes it from a caller on this machine, from a caller on
     /// another machine whose grant reaches the whole machine, and from a
@@ -874,6 +875,15 @@ pub enum IpcRequestKind {
         transfer_entries: Vec<TransferEntry>,
         /// The sum of the entries' byte counts.
         total_byte_count: u64,
+        /// The caller's link timeout in milliseconds: its `remote-link-timeout-ms`
+        /// on a connection to another machine, and `None` on this machine. After
+        /// this request, both sides read past every keepalive frame on the
+        /// connection, and with a value each side writes one whenever it has
+        /// written nothing for a third of it
+        /// ([`FrameWriter::start_keepalive`](crate::transport::FrameWriter::start_keepalive)).
+        /// A value below `1000` is refused with [`IpcErrorCode::RequestFailed`].
+        #[serde(deserialize_with = "Option::deserialize")]
+        link_timeout_ms: Option<u32>,
     },
     /// Offer the files and folders at `source_paths` to one attached
     /// terminal of this session, for the pane `pane_id`. It travels inside a
@@ -913,13 +923,23 @@ pub enum IpcRequestKind {
     /// frames and [`TransferSenderFrame`](crate::transfer::TransferSenderFrame)s
     /// from the session, and
     /// [`TransferReceiverFrame`](crate::transfer::TransferReceiverFrame)s from
-    /// the caller.
+    /// the caller. After `DownloadRefused` or an error answer, the session
+    /// closes the connection.
     OpenDownload {
         /// The id of the offer.
         download_id: TransferId,
         /// The bytes the caller holds of each entry, in entry order, or empty
         /// for a download that starts from byte `0`.
         held_byte_count_by_entry: Vec<u64>,
+        /// The caller's link timeout in milliseconds: its `remote-link-timeout-ms`
+        /// on a connection to another machine, and `None` on this machine. After
+        /// this request, both sides read past every keepalive frame on the
+        /// connection, and with a value each side writes one whenever it has
+        /// written nothing for a third of it
+        /// ([`FrameWriter::start_keepalive`](crate::transport::FrameWriter::start_keepalive)).
+        /// A value below `1000` is refused with [`IpcErrorCode::RequestFailed`].
+        #[serde(deserialize_with = "Option::deserialize")]
+        link_timeout_ms: Option<u32>,
     },
     /// Decline the offer `download_id`, on the attached connection of the
     /// terminal it was made to. The session ends the offer, and nothing
@@ -945,12 +965,23 @@ pub enum IpcRequestKind {
     /// 3. The session writes
     ///    [`TransferSenderFrame::HeldBytesAccepted`](crate::transfer::TransferSenderFrame::HeldBytesAccepted),
     ///    then sends the bytes as for `OpenDownload`.
+    ///
+    /// After `DownloadRefused`, the session closes the connection.
     RequestDownload {
         /// The id the caller made for this download: 256 random bits.
         download_id: TransferId,
         /// The paths of the files and folders to download, in the order the
         /// caller named them.
         remote_paths: Vec<String>,
+        /// The caller's link timeout in milliseconds: its `remote-link-timeout-ms`
+        /// on a connection to another machine, and `None` on this machine. After
+        /// this request, both sides read past every keepalive frame on the
+        /// connection, and with a value each side writes one whenever it has
+        /// written nothing for a third of it
+        /// ([`FrameWriter::start_keepalive`](crate::transport::FrameWriter::start_keepalive)).
+        /// A value below `1000` is refused with [`IpcErrorCode::RequestFailed`].
+        #[serde(deserialize_with = "Option::deserialize")]
+        link_timeout_ms: Option<u32>,
     },
     /// Run the request that [`Prepare`](Self::Prepare) handed the session on
     /// this connection. The answer is the held request's own answer, under
@@ -1292,7 +1323,7 @@ pub enum IpcResult {
         held_byte_count_by_entry: Vec<u64>,
     },
     /// Answers [`IpcRequestKind::OpenUpload`]: the upload is refused, and
-    /// nothing was written for it. The connection keeps serving.
+    /// nothing was written for it. The session then closes the connection.
     UploadRefused {
         /// Why it was refused.
         upload_refusal: UploadRefusal,
@@ -1335,7 +1366,8 @@ pub enum IpcResult {
     /// Answers [`IpcRequestKind::OfferDownload`],
     /// [`IpcRequestKind::OpenDownload`] and
     /// [`IpcRequestKind::RequestDownload`]: the request is refused, and
-    /// nothing was sent for it. The connection keeps serving.
+    /// nothing was sent for it. After an `OfferDownload` the connection keeps
+    /// serving, and after the other two the session closes it.
     DownloadRefused {
         /// Why it was refused.
         download_refusal: DownloadRefusal,

@@ -24,7 +24,7 @@ use koshi_ipc::transfer::{
     DownloadOfferUpdate, DownloadRefusal, TransferEntryKind, TransferFailure, TransferId,
     TransferReceiverFrame, TransferSenderFrame,
 };
-use koshi_ipc::transport::Connection;
+use koshi_ipc::transport::{Connection, FrameReader, FrameWriter};
 use serde::de::IgnoredAny;
 
 use super::{request_dispatcher_response, Intake, ServedConnection};
@@ -44,7 +44,8 @@ static NEXT_OFFER_BINDING_ID: AtomicU64 = AtomicU64::new(1);
 
 /// What the opening step of a download request left the connection with.
 pub(super) enum DownloadOpening<Opened> {
-    /// The answer to write. The connection keeps serving.
+    /// The answer to write. An `OfferDownload` connection keeps serving after
+    /// it, and a transfer connection closes.
     Answered(IpcResponse),
     /// The request opened: the connection carries it alone from here.
     Opened(Opened),
@@ -330,7 +331,8 @@ pub(super) fn stream_download_offer_updates(
     }
 }
 
-/// Open the `OpenDownload` read as `request_id` on `connection`.
+/// Open the `OpenDownload` read as `request_id` on the connection that
+/// `frame_writer` writes.
 ///
 /// 1. A caller that is not on another machine, whose grant does not reach
 ///    the whole machine, or whose Hello carried no transfer ticket, is
@@ -352,7 +354,7 @@ pub(super) fn stream_download_offer_updates(
 /// Every step after 2 that does not open the download tells the dispatcher
 /// the transfer ended.
 pub(super) fn open_offered_download(
-    connection: &mut Connection,
+    frame_writer: &mut FrameWriter,
     request_id: Option<u64>,
     download_id: TransferId,
     held_byte_count_by_entry: Vec<u64>,
@@ -375,7 +377,7 @@ pub(super) fn open_offered_download(
     let dispatch_response = request_dispatcher_response(
         connection_intake,
         inbox_sender,
-        connection,
+        frame_writer,
         request_id,
         |response_sender| RuntimeEvent::IpcOpenDownload {
             download_id,
@@ -440,7 +442,7 @@ pub(super) fn open_offered_download(
         transfer_stop: opened_download.transfer_stop,
         offer_binding: Some(opened_download.offer_binding),
     };
-    if write_download_opened(connection, request_id, &opened_transfer).is_err() {
+    if write_download_opened(frame_writer, request_id, &opened_transfer).is_err() {
         report_transfer_end(DownloadTransferEnd::LinkEnded);
         return DownloadOpening::ConnectionEnds;
     }
@@ -468,7 +470,8 @@ fn validate_held_byte_counts(
     is_each_count_valid.then_some(held_byte_count_by_entry)
 }
 
-/// List the `RequestDownload` read as `request_id` on `connection`.
+/// List the `RequestDownload` read as `request_id` on the connection that
+/// `frame_writer` writes.
 ///
 /// 1. A caller that is not on another machine, or whose grant does not
 ///    reach the whole machine, is answered [`DownloadRefusal::NotAllowed`].
@@ -481,7 +484,7 @@ fn validate_held_byte_counts(
 /// 4. The `DownloadListed` answer is written here
 ///    ([`open_listed_download`] reads the caller's next frame).
 pub(super) fn list_requested_download(
-    connection: &mut Connection,
+    frame_writer: &mut FrameWriter,
     request_id: Option<u64>,
     download_id: TransferId,
     remote_paths: &[String],
@@ -534,7 +537,7 @@ pub(super) fn list_requested_download(
             transfer_entries: transfer_inventory.list_transfer_entries().to_vec(),
         },
     };
-    if connection.send(&listed_answer).is_err() {
+    if frame_writer.send(&listed_answer).is_err() {
         return DownloadOpening::ConnectionEnds;
     }
     DownloadOpening::Opened(ListedDownload {
@@ -544,23 +547,24 @@ pub(super) fn list_requested_download(
 }
 
 /// Read what the caller of `listed_download` holds of each file
-/// (`HeldPrefixes`), keep the bytes whose first bytes match
-/// ([`compute_held_byte_count_by_entry`]), and write `HeldBytesAccepted`
-/// with the kept counts.
+/// (`HeldPrefixes`) on `frame_reader`, keep the bytes whose first bytes
+/// match ([`compute_held_byte_count_by_entry`]), and write
+/// `HeldBytesAccepted` with the kept counts on `frame_writer`.
 ///
 /// `None` when the caller's frame is any other frame, such as
 /// `TransferFailed`, or the read or the write fails. The connection then
 /// ends.
 pub(super) fn open_listed_download(
-    connection: &mut Connection,
+    frame_reader: &mut FrameReader,
+    frame_writer: &mut FrameWriter,
     listed_download: ListedDownload,
 ) -> Option<OpenedTransfer> {
-    let Ok(TransferReceiverFrame::HeldPrefixes { held_prefixes }) = connection.recv() else {
+    let Ok(TransferReceiverFrame::HeldPrefixes { held_prefixes }) = frame_reader.recv() else {
         return None;
     };
     let held_byte_count_by_entry =
         compute_held_byte_count_by_entry(&listed_download.transfer_inventory, &held_prefixes);
-    connection
+    frame_writer
         .send(&TransferSenderFrame::HeldBytesAccepted {
             held_byte_count_by_entry: held_byte_count_by_entry.clone(),
         })
@@ -574,16 +578,17 @@ pub(super) fn open_listed_download(
     })
 }
 
-/// Write the `DownloadOpened` answer to `request_id` for `opened_transfer`.
+/// Write the `DownloadOpened` answer to `request_id` for `opened_transfer`
+/// on `frame_writer`.
 ///
 /// # Errors
 /// The write's [`IpcError`](koshi_ipc::error::IpcError).
 fn write_download_opened(
-    connection: &mut Connection,
+    frame_writer: &mut FrameWriter,
     request_id: Option<u64>,
     opened_transfer: &OpenedTransfer,
 ) -> Result<(), koshi_ipc::error::IpcError> {
-    connection.send(&IpcResponse {
+    frame_writer.send(&IpcResponse {
         request_id,
         answer_result: IpcResult::DownloadOpened {
             transfer_entries: opened_transfer
@@ -595,16 +600,17 @@ fn write_download_opened(
     })
 }
 
-/// Send the bytes of `opened_transfer` on `connection`
-/// ([`send_transfer_files`]), and log its start and its end with
-/// `direction = "download"`.
+/// Send the bytes of `opened_transfer` on the halves `frame_reader` and
+/// `frame_writer` ([`send_transfer_files`]), and log its start and its end
+/// with `direction = "download"`.
 ///
 /// For an offer, each `ChunkTaken` goes to the offer's `koshi download`
 /// connection as `Progress`, and the dispatcher reads how the transfer of
 /// `served_connection` ended
 /// ([`RuntimeEvent::IpcDownloadTransferEnded`]).
 pub(super) fn send_download(
-    connection: Connection,
+    mut frame_reader: FrameReader,
+    mut frame_writer: FrameWriter,
     served_connection: &ServedConnection,
     opened_transfer: OpenedTransfer,
     granted_identity: Option<&str>,
@@ -624,7 +630,6 @@ pub(super) fn send_download(
         byte_count,
         "a file transfer started"
     );
-    let (mut frame_reader, mut frame_writer) = connection.split();
     let offer_binding = opened_transfer.offer_binding.clone();
     let send_result = send_transfer_files(
         &mut frame_reader,

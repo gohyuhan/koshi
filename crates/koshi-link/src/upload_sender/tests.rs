@@ -222,17 +222,17 @@ fn run_upload_against_fake_receiver(
 ) {
     let (sender_connection, receiver_connection) = connect_test_socket_pair();
     let receiver_thread = spawn_fake_receiver(receiver_connection, receiver_script);
-    let (mut frame_reader, mut frame_writer) = sender_connection.split();
+    let (mut frame_reader, frame_writer) = sender_connection.split();
     let mut reported_held_byte_counts = Vec::new();
     let send_result = send_upload(
         &mut frame_reader,
-        &mut frame_writer,
+        frame_writer,
         TransferId::from_bytes([7; 32]),
         upload_inventory,
+        None,
         should_stop,
         |held_byte_count| reported_held_byte_counts.push(held_byte_count),
     );
-    drop(frame_writer);
     drop(frame_reader);
     let received_upload = receiver_thread.join().expect("the receiver thread ends");
     (send_result, reported_held_byte_counts, received_upload)

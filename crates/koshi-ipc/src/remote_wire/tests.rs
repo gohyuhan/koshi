@@ -66,7 +66,7 @@ fn read_one_remote_client_frame(
     framed_input_bytes: Vec<u8>,
 ) -> (Result<RemoteClientFrame, IpcError>, u64) {
     let mut frame_cursor = Cursor::new(framed_input_bytes);
-    let frame_read_result = read_message::<RemoteClientFrame>(&mut frame_cursor);
+    let frame_read_result = read_message::<RemoteClientFrame>(&mut frame_cursor, false);
     let consumed_byte_count = frame_cursor.position();
     (frame_read_result, consumed_byte_count)
 }
@@ -190,7 +190,7 @@ fn a_corrupted_payload_leaves_the_stream_on_a_frame_boundary() {
         mutated_hello_frame_bytes.extend_from_slice(&valid_hello_frame_bytes);
 
         let mut frame_cursor = Cursor::new(mutated_hello_frame_bytes);
-        match read_message::<RemoteClientFrame>(&mut frame_cursor) {
+        match read_message::<RemoteClientFrame>(&mut frame_cursor, false) {
             // A flip that happens to land on a byte the frame does not care
             // about still decodes; the stream is on a boundary either way.
             Ok(_) => {}
@@ -206,7 +206,7 @@ fn a_corrupted_payload_leaves_the_stream_on_a_frame_boundary() {
             valid_hello_frame_bytes.len() as u64,
             "the corrupted frame was consumed whole"
         );
-        let following_frame = read_message::<RemoteClientFrame>(&mut frame_cursor)
+        let following_frame = read_message::<RemoteClientFrame>(&mut frame_cursor, false)
             .expect("the frame after a corrupted one still reads");
         assert_eq!(following_frame, build_hello_frame());
     }

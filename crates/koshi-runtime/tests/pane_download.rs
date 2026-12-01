@@ -27,7 +27,7 @@ use koshi_ipc::transfer::{
     DownloadOfferUpdate, DownloadRefusal, HeldPrefix, Sha256Digest, TransferEntry,
     TransferEntryKind, TransferFailure, TransferId, TransferReceiverFrame, TransferSenderFrame,
 };
-use koshi_ipc::transport::Connection;
+use koshi_ipc::transport::{Connection, ReceivedFrame};
 use koshi_runtime::runtime::painted_update::SessionFrame;
 use koshi_runtime::transfer_receiver::{receive_transfer_files, ReceivingFile};
 use koshi_test_support::fixtures::send_committed_request;
@@ -270,6 +270,7 @@ fn a_pane_download_reaches_the_named_terminal_and_the_caller_reads_each_step() {
             IpcRequestKind::OpenDownload {
                 download_id: build_download_id(),
                 held_byte_count_by_entry: Vec::new(),
+                link_timeout_ms: None,
             },
         ));
         assert_eq!(held_byte_count_by_entry, vec![0]);
@@ -327,6 +328,7 @@ fn a_second_transfer_connection_of_the_terminal_takes_over_the_download() {
         let open_request = || IpcRequestKind::OpenDownload {
             download_id: build_download_id(),
             held_byte_count_by_entry: Vec::new(),
+            link_timeout_ms: None,
         };
         let mut first_transfer_connection = open_session_connection_as(
             &runtime_directory,
@@ -535,6 +537,7 @@ fn an_open_from_a_one_session_grant_or_another_terminal_is_refused() {
         let open_request = || IpcRequestKind::OpenDownload {
             download_id: build_download_id(),
             held_byte_count_by_entry: Vec::new(),
+            link_timeout_ms: None,
         };
 
         let mut one_session_connection = open_session_connection_as(
@@ -578,6 +581,7 @@ fn a_script_download_resumes_a_held_prefix_whose_bytes_match() {
         let request_download = || IpcRequestKind::RequestDownload {
             download_id: build_download_id(),
             remote_paths: vec![report_path.clone()],
+            link_timeout_ms: None,
         };
 
         let mut one_session_connection = open_session_connection_as(
@@ -640,5 +644,71 @@ fn a_script_download_resumes_a_held_prefix_whose_bytes_match() {
             b"report"
         );
         (vec![changed_prefix_connection], ())
+    });
+}
+
+#[test]
+fn a_requested_download_naming_a_link_timeout_writes_keepalive_frames_while_the_caller_is_silent_and_reads_past_the_callers(
+) {
+    let (_, _, ()) = serve_test_session("pd-keepalive", |runtime_directory, session_id, _| {
+        let (_report_folder, report_path) = create_report_folder();
+        let script_connection = open_session_connection_as(
+            &runtime_directory,
+            session_id,
+            Some(build_remote_caller("alice", true, None)),
+        );
+        let (mut frame_reader, mut frame_writer) = script_connection.split();
+        frame_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+        frame_writer
+            .send(&IpcRequest {
+                request_id: 2,
+                request_kind: IpcRequestKind::RequestDownload {
+                    download_id: build_download_id(),
+                    remote_paths: vec![report_path],
+                    link_timeout_ms: Some(1000),
+                },
+            })
+            .expect("send the request");
+        let listed_answer = loop {
+            match frame_reader
+                .recv_message_or_binary::<IpcResponse>()
+                .expect("read the listing")
+            {
+                ReceivedFrame::Message(listed_answer) => break listed_answer,
+                ReceivedFrame::Binary(keepalive_bytes) => {
+                    assert_eq!(keepalive_bytes, Vec::<u8>::new())
+                }
+            }
+        };
+        take_listed_report(listed_answer.answer_result);
+
+        for keepalive_number in 1..=2 {
+            assert_eq!(
+                frame_reader
+                    .recv_message_or_binary::<TransferSenderFrame>()
+                    .unwrap_or_else(|read_error| {
+                        panic!("keepalive frame {keepalive_number}: {read_error}")
+                    }),
+                ReceivedFrame::Binary(Vec::new())
+            );
+        }
+        frame_writer
+            .send_binary(&[])
+            .expect("send a keepalive frame");
+        frame_writer
+            .send(&TransferReceiverFrame::HeldPrefixes {
+                held_prefixes: Vec::new(),
+            })
+            .expect("send the held prefixes");
+        frame_reader.skip_keepalive_frames();
+        assert_eq!(
+            frame_reader
+                .recv::<TransferSenderFrame>()
+                .expect("read the accepted counts"),
+            TransferSenderFrame::HeldBytesAccepted {
+                held_byte_count_by_entry: vec![0],
+            }
+        );
+        (Vec::new(), ())
     });
 }

@@ -34,9 +34,9 @@ use std::path::{Path, PathBuf};
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::protocol::{IncomingResponse, IpcRequest, IpcRequestKind, IpcResult};
 use koshi_ipc::transfer::{
-    format_numbered_name, validate_transfer_entries, DownloadRefusal, HeldPrefix, OsFamily,
-    TransferEntry, TransferEntryKind, TransferFailure, TransferId, TransferReceiverFrame,
-    TransferSenderFrame,
+    format_numbered_name, start_transfer_keepalives, validate_transfer_entries, DownloadRefusal,
+    HeldPrefix, OsFamily, TransferEntry, TransferEntryKind, TransferFailure, TransferId,
+    TransferReceiverFrame, TransferSenderFrame,
 };
 use koshi_ipc::transport::{FrameReader, FrameWriter};
 use koshi_paths::name_lock::NameLockFile;
@@ -699,7 +699,7 @@ impl DownloadReceiving {
     /// 4. A file an earlier run left, as [`Self::collect_held_prefixes`]
     ///    opened it, keeps its bytes when its accepted count equals them, and
     ///    is emptied when the count is `0`. A missing file is created empty
-    ///    with create-new and locked.
+    ///    with create-new ([`create_partial_file`]).
     ///
     /// # Errors
     /// [`TransferFailure::MalformedFrame`] for an accepted count that fits no
@@ -951,8 +951,10 @@ impl DownloadReceiving {
 /// session accepted, write its files into partial files, move each
 /// top-level entry to its first free name, and hand back the saved names.
 ///
-/// 1. `OpenDownload` names the bytes this side holds of each entry: none on
-///    the first attempt. `DownloadOpened` must accept them as sent.
+/// 1. `OpenDownload` names the bytes this side holds of each entry, none on
+///    the first attempt, and `link_timeout_ms`. The halves then carry
+///    keepalive frames ([`start_transfer_keepalives`]). `DownloadOpened`
+///    must accept the held bytes as sent.
 /// 2. The entries are checked: the rules of a file list, the download
 ///    folder, and the names they take there.
 /// 3. The partial files open: each is created on the first attempt, and
@@ -969,20 +971,24 @@ impl DownloadReceiving {
 /// also after the entries are saved and before `DownloadFinished` went out.
 pub fn receive_offered_download(
     frame_reader: &mut FrameReader,
-    frame_writer: &mut FrameWriter,
+    frame_writer: FrameWriter,
     download_id: TransferId,
     download_receiving: &mut DownloadReceiving,
+    link_timeout_ms: Option<u32>,
     report_held_byte_count: impl FnMut(u64),
 ) -> Result<Vec<String>, DownloadReceiveError> {
     let held_byte_count_by_entry = download_receiving.list_held_byte_counts();
-    let download_answer = exchange_download_request(
+    let mut frame_writer = send_download_request(
         frame_reader,
         frame_writer,
         IpcRequestKind::OpenDownload {
             download_id,
             held_byte_count_by_entry: held_byte_count_by_entry.clone(),
+            link_timeout_ms,
         },
+        link_timeout_ms,
     )?;
+    let download_answer = read_download_answer(frame_reader)?;
     let IpcResult::DownloadOpened {
         transfer_entries,
         held_byte_count_by_entry: accepted_byte_count_by_entry,
@@ -994,19 +1000,19 @@ pub fn receive_offered_download(
         || accepted_byte_count_by_entry == held_byte_count_by_entry;
     if !is_accepted_as_sent {
         return Err(fail_transfer(
-            frame_writer,
+            &mut frame_writer,
             build_malformed_failure("the session named held byte counts this side did not send"),
         ));
     }
-    let checked_listing = download_receiving.check_listing(frame_writer, transfer_entries)?;
+    let checked_listing = download_receiving.check_listing(&mut frame_writer, transfer_entries)?;
     download_receiving.open_partial_files(
-        frame_writer,
+        &mut frame_writer,
         checked_listing,
         &accepted_byte_count_by_entry,
     )?;
     let saved_names = download_receiving.receive_and_save_files(
         frame_reader,
-        frame_writer,
+        &mut frame_writer,
         report_held_byte_count,
     )?;
     frame_writer
@@ -1022,8 +1028,9 @@ pub fn receive_offered_download(
 /// partial files, move each top-level entry to its own name, and hand back
 /// the saved names.
 ///
-/// 1. `RequestDownload` names the paths, and `DownloadListed` names their
-///    entries.
+/// 1. `RequestDownload` names the paths and `link_timeout_ms`, and
+///    `DownloadListed` names their entries. The halves carry keepalive frames
+///    from the request on ([`start_transfer_keepalives`]).
 /// 2. The entries are checked: the rules of a file list, the download
 ///    folder, and the names they take there.
 /// 3. `HeldPrefixes` names the bytes and the SHA-256 that the partial copy
@@ -1046,24 +1053,28 @@ pub fn receive_offered_download(
 /// with [`TransferFailure::MalformedFrame`].
 pub fn receive_requested_download(
     frame_reader: &mut FrameReader,
-    frame_writer: &mut FrameWriter,
+    frame_writer: FrameWriter,
     download_id: TransferId,
     remote_paths: &[String],
     download_receiving: &mut DownloadReceiving,
+    link_timeout_ms: Option<u32>,
     report_held_byte_count: impl FnMut(u64),
 ) -> Result<Vec<String>, DownloadReceiveError> {
-    let download_answer = exchange_download_request(
+    let mut frame_writer = send_download_request(
         frame_reader,
         frame_writer,
         IpcRequestKind::RequestDownload {
             download_id,
             remote_paths: remote_paths.to_vec(),
+            link_timeout_ms,
         },
+        link_timeout_ms,
     )?;
+    let download_answer = read_download_answer(frame_reader)?;
     let IpcResult::DownloadListed { transfer_entries } = download_answer else {
         return Err(build_unexpected_answer_error(&download_answer));
     };
-    let checked_listing = download_receiving.check_listing(frame_writer, transfer_entries)?;
+    let checked_listing = download_receiving.check_listing(&mut frame_writer, transfer_entries)?;
     let held_prefixes = download_receiving.collect_held_prefixes(&checked_listing)?;
     frame_writer
         .send(&TransferReceiverFrame::HeldPrefixes { held_prefixes })
@@ -1074,7 +1085,7 @@ pub fn receive_requested_download(
         }) => held_byte_count_by_entry,
         Ok(_) => {
             return Err(fail_transfer(
-                frame_writer,
+                &mut frame_writer,
                 build_malformed_failure(
                     "the session sent another frame before the held bytes it accepts",
                 ),
@@ -1083,13 +1094,13 @@ pub fn receive_requested_download(
         Err(_) => return Err(DownloadReceiveError::LinkEnded),
     };
     download_receiving.open_partial_files(
-        frame_writer,
+        &mut frame_writer,
         checked_listing,
         &accepted_byte_count_by_entry,
     )?;
     let saved_names = download_receiving.receive_and_save_files(
         frame_reader,
-        frame_writer,
+        &mut frame_writer,
         report_held_byte_count,
     )?;
     let _ = frame_writer.send(&TransferReceiverFrame::DownloadFinished {
@@ -1098,23 +1109,36 @@ pub fn receive_requested_download(
     Ok(saved_names)
 }
 
-/// Send `request_kind` and read its answer.
+/// Send `request_kind`, which names `link_timeout_ms`, and hand back the
+/// writer with the halves set up for keepalive frames
+/// ([`start_transfer_keepalives`]).
 ///
 /// # Errors
-/// [`DownloadReceiveError::Refused`] for `DownloadRefused`,
-/// [`DownloadReceiveError::SessionRefused`] for an error, and
-/// [`DownloadReceiveError::LinkEnded`] when the connection ends.
-fn exchange_download_request(
+/// [`DownloadReceiveError::LinkEnded`] when the request cannot be written or
+/// the keepalive thread cannot start.
+fn send_download_request(
     frame_reader: &mut FrameReader,
-    frame_writer: &mut FrameWriter,
+    mut frame_writer: FrameWriter,
     request_kind: IpcRequestKind,
-) -> Result<IpcResult, DownloadReceiveError> {
+    link_timeout_ms: Option<u32>,
+) -> Result<FrameWriter, DownloadReceiveError> {
     frame_writer
         .send(&IpcRequest {
             request_id: DOWNLOAD_REQUEST_ID,
             request_kind,
         })
         .map_err(|_| DownloadReceiveError::LinkEnded)?;
+    start_transfer_keepalives(frame_reader, frame_writer, link_timeout_ms)
+        .map_err(|_| DownloadReceiveError::LinkEnded)
+}
+
+/// Read the answer to the download request.
+///
+/// # Errors
+/// [`DownloadReceiveError::Refused`] for `DownloadRefused`,
+/// [`DownloadReceiveError::SessionRefused`] for an error, and
+/// [`DownloadReceiveError::LinkEnded`] when the connection ends.
+fn read_download_answer(frame_reader: &mut FrameReader) -> Result<IpcResult, DownloadReceiveError> {
     let incoming_response: IncomingResponse = frame_reader
         .recv_answer()
         .map_err(|_| DownloadReceiveError::LinkEnded)?;

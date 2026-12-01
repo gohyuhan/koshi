@@ -687,6 +687,7 @@ fn the_widest_list_inside_the_budget_and_every_held_prefix_each_fit_one_frame() 
             upload_id: TransferId::from_bytes([0xff; 32]),
             transfer_entries,
             total_byte_count: u64::MAX,
+            link_timeout_ms: Some(u32::MAX),
         },
     };
     let held_prefixes = TransferReceiverFrame::HeldPrefixes {

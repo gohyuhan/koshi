@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::protocol::{IncomingResponse, IpcRequest, IpcRequestKind, IpcResult};
-use koshi_ipc::transfer::{TransferFailure, TransferId, UploadRefusal};
+use koshi_ipc::transfer::{start_transfer_keepalives, TransferFailure, TransferId, UploadRefusal};
 use koshi_ipc::transport::{FrameReader, FrameWriter};
 use koshi_runtime::transfer_inventory::TransferInventory;
 use koshi_runtime::transfer_sender::{send_transfer_files, FinishedTransfer, TransferSendError};
@@ -43,8 +43,9 @@ pub enum UploadSendError {
 /// connection whose Hello the session accepted, send every byte the session
 /// does not hold, and hand back the final path of each top-level entry.
 ///
-/// 1. `OpenUpload` goes out. `UploadOpened` names the bytes the session
-///    holds for each entry. `UploadAlreadyFinished` names the final paths of
+/// 1. `OpenUpload` goes out, naming `link_timeout_ms`, and the halves then
+///    carry keepalive frames ([`start_transfer_keepalives`]). `UploadOpened`
+///    names the bytes the session holds for each entry. `UploadAlreadyFinished` names the final paths of
 ///    an upload that finished on an earlier connection: no byte goes out,
 ///    `report_held_byte_count` gets the upload's total, and its paths are
 ///    handed back.
@@ -60,26 +61,39 @@ pub enum UploadSendError {
 /// every error of [`send_transfer_files`].
 pub fn send_upload(
     frame_reader: &mut FrameReader,
-    frame_writer: &mut FrameWriter,
+    mut frame_writer: FrameWriter,
     upload_id: TransferId,
     transfer_inventory: &TransferInventory,
+    link_timeout_ms: Option<u32>,
     should_stop: &AtomicBool,
     mut report_held_byte_count: impl FnMut(u64),
 ) -> Result<Vec<String>, UploadSendError> {
-    let held_byte_count_by_entry =
-        match open_upload_on_connection(frame_reader, frame_writer, upload_id, transfer_inventory)?
-        {
-            UploadOpenAnswer::Opened {
-                held_byte_count_by_entry,
-            } => held_byte_count_by_entry,
-            UploadOpenAnswer::AlreadyFinished { remote_paths } => {
-                report_held_byte_count(transfer_inventory.get_total_byte_count());
-                return Ok(remote_paths);
-            }
-        };
+    frame_writer
+        .send(&IpcRequest {
+            request_id: OPEN_UPLOAD_REQUEST_ID,
+            request_kind: IpcRequestKind::OpenUpload {
+                upload_id,
+                transfer_entries: transfer_inventory.list_transfer_entries().to_vec(),
+                total_byte_count: transfer_inventory.get_total_byte_count(),
+                link_timeout_ms,
+            },
+        })
+        .map_err(build_link_ended)?;
+    let mut frame_writer = start_transfer_keepalives(frame_reader, frame_writer, link_timeout_ms)
+        .map_err(build_link_ended)?;
+    let held_byte_count_by_entry = match read_upload_open_answer(frame_reader, transfer_inventory)?
+    {
+        UploadOpenAnswer::Opened {
+            held_byte_count_by_entry,
+        } => held_byte_count_by_entry,
+        UploadOpenAnswer::AlreadyFinished { remote_paths } => {
+            report_held_byte_count(transfer_inventory.get_total_byte_count());
+            return Ok(remote_paths);
+        }
+    };
     let finished_transfer = send_transfer_files(
         frame_reader,
-        frame_writer,
+        &mut frame_writer,
         transfer_inventory,
         held_byte_count_by_entry,
         should_stop,
@@ -108,7 +122,7 @@ enum UploadOpenAnswer {
     },
 }
 
-/// Send the `OpenUpload` of `transfer_inventory` under `upload_id` and read
+/// Read the session's answer to the `OpenUpload` of `transfer_inventory`:
 /// the bytes the session holds for each entry, or the final paths of an
 /// upload that finished before.
 ///
@@ -118,22 +132,10 @@ enum UploadOpenAnswer {
 /// [`UploadSendError::Sending`] with [`TransferSendError::Failed`] for held
 /// counts that do not fit the entries, and with
 /// [`TransferSendError::LinkEnded`] when the connection ends.
-fn open_upload_on_connection(
+fn read_upload_open_answer(
     frame_reader: &mut FrameReader,
-    frame_writer: &mut FrameWriter,
-    upload_id: TransferId,
     transfer_inventory: &TransferInventory,
 ) -> Result<UploadOpenAnswer, UploadSendError> {
-    frame_writer
-        .send(&IpcRequest {
-            request_id: OPEN_UPLOAD_REQUEST_ID,
-            request_kind: IpcRequestKind::OpenUpload {
-                upload_id,
-                transfer_entries: transfer_inventory.list_transfer_entries().to_vec(),
-                total_byte_count: transfer_inventory.get_total_byte_count(),
-            },
-        })
-        .map_err(build_link_ended)?;
     let incoming_response: IncomingResponse =
         frame_reader.recv_answer().map_err(build_link_ended)?;
     let upload_answer = talk::SESSION_PEER_WORDS

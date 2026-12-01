@@ -1072,8 +1072,7 @@ impl Uplink {
     ) {
         let is_linked = self.is_linked;
         let is_link_newer = attempt_link_serial != self.link_serial;
-        let link_timeout =
-            Duration::from_millis(u64::from(client.get_client_config().remote_link_timeout_ms));
+        let link_timeout = Duration::from_millis(u64::from(self.remote_link_timeout_ms));
         let Some(upload_flow) = self.paste_upload.upload_flow.as_mut() else {
             return;
         };
@@ -1195,8 +1194,7 @@ impl Uplink {
         let is_linked = self.is_linked;
         let upload_destination = self.paste_upload.upload_destination.clone();
         let incoming_sender = self.paste_upload.incoming_sender.clone();
-        let link_timeout =
-            Duration::from_millis(u64::from(client.get_client_config().remote_link_timeout_ms));
+        let remote_link_timeout_ms = self.remote_link_timeout_ms;
         let Some(upload_flow) = self.paste_upload.upload_flow.as_mut() else {
             return;
         };
@@ -1241,10 +1239,14 @@ impl Uplink {
         let spawn_result = std::thread::Builder::new()
             .name("koshi-upload".to_string())
             .spawn(move || {
+                let upload_link_timeout_ms = match upload_destination {
+                    UploadDestination::Remote(_) => Some(remote_link_timeout_ms),
+                    UploadDestination::OtherAccount { .. } => None,
+                };
                 let attempt_result = open_upload_connection(
                     &upload_destination,
                     transfer_ticket.as_ref(),
-                    link_timeout,
+                    remote_link_timeout_ms,
                     &transfer_stop,
                     upload_serial,
                     &incoming_sender,
@@ -1254,6 +1256,7 @@ impl Uplink {
                         transfer_halves,
                         upload_id,
                         &upload_inventory,
+                        upload_link_timeout_ms,
                         transfer_stop.get_stop_flag(),
                         upload_serial,
                         &incoming_sender,
@@ -1827,8 +1830,8 @@ fn read_clipboard_image(
 /// Open a transfer connection to `upload_destination`. A session on a server
 /// gets `transfer_ticket`, and every wait the server names is reported on
 /// `incoming_sender` under `upload_serial`. A remote connection's reads and
-/// writes end after `link_timeout` of silence, and `transfer_stop` keeps a
-/// handle on its socket, which a stop shuts down.
+/// writes end after `remote_link_timeout_ms` of silence, and `transfer_stop`
+/// keeps a handle on its socket, which a stop shuts down.
 ///
 /// # Errors
 /// [`UploadAttemptError::ConnectionLost`] for a connection that could not be
@@ -1837,7 +1840,7 @@ fn read_clipboard_image(
 fn open_upload_connection(
     upload_destination: &UploadDestination,
     transfer_ticket: Option<&ConnectionToken>,
-    link_timeout: Duration,
+    remote_link_timeout_ms: u32,
     transfer_stop: &TransferStop,
     upload_serial: u64,
     incoming_sender: &mpsc::SyncSender<Incoming>,
@@ -1853,7 +1856,7 @@ fn open_upload_connection(
                 &remote_session.server_address,
                 &SessionSelector::SessionId(remote_session.session_id),
                 transfer_ticket,
-                link_timeout,
+                Duration::from_millis(u64::from(remote_link_timeout_ms)),
                 Some(transfer_stop),
                 |running_transfer_count| {
                     let _ = incoming_sender.send(Incoming::PasteUpload(
@@ -1883,7 +1886,8 @@ fn open_upload_connection(
 
 /// Send every byte of the upload `upload_id` of `upload_inventory` that the
 /// session does not hold, on the connection [`open_upload_connection`] opened,
-/// with [`send_upload`]. The bytes the session holds
+/// with [`send_upload`], naming `link_timeout_ms` in the `OpenUpload`. The
+/// bytes the session holds
 /// are reported on `incoming_sender` under `upload_serial` at most once every
 /// [`UPLOAD_PROGRESS_REPORT_INTERVAL_DURATION`], and once all of them are held.
 ///
@@ -1892,9 +1896,10 @@ fn open_upload_connection(
 /// [`UploadAttemptError::Stopped`] once `should_stop` is set, and
 /// [`UploadAttemptError::Failed`] for every other end.
 fn send_upload_bytes(
-    (mut frame_reader, mut frame_writer): (FrameReader, FrameWriter),
+    (mut frame_reader, frame_writer): (FrameReader, FrameWriter),
     upload_id: TransferId,
     upload_inventory: &TransferInventory,
+    link_timeout_ms: Option<u32>,
     should_stop: &AtomicBool,
     upload_serial: u64,
     incoming_sender: &mpsc::SyncSender<Incoming>,
@@ -1903,9 +1908,10 @@ fn send_upload_bytes(
     let mut attempt_progress = AttemptProgress::default();
     let send_result = send_upload(
         &mut frame_reader,
-        &mut frame_writer,
+        frame_writer,
         upload_id,
         upload_inventory,
+        link_timeout_ms,
         should_stop,
         |held_byte_count| {
             attempt_progress.record_held_byte_count(held_byte_count);

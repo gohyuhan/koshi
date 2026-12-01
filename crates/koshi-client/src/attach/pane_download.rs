@@ -429,9 +429,7 @@ impl Uplink {
                     self.start_download_attempt(client, download_id, download_receiving);
                     return;
                 }
-                let link_timeout = Duration::from_millis(u64::from(
-                    client.get_client_config().remote_link_timeout_ms,
-                ));
+                let link_timeout = Duration::from_millis(u64::from(self.remote_link_timeout_ms));
                 let give_up_at = self.is_linked.then(|| Instant::now() + link_timeout);
                 if let Some(offered_download) = self
                     .pane_download
@@ -614,8 +612,7 @@ impl Uplink {
             );
             return;
         };
-        let link_timeout =
-            Duration::from_millis(u64::from(client.get_client_config().remote_link_timeout_ms));
+        let remote_link_timeout_ms = self.remote_link_timeout_ms;
         let incoming_sender = self.pane_download.incoming_sender.clone();
         let link_serial = self.link_serial;
         let (receiving_sender, receiving_receiver) =
@@ -631,7 +628,7 @@ impl Uplink {
                     &transfer_ticket,
                     download_id,
                     &mut download_receiving,
-                    link_timeout,
+                    remote_link_timeout_ms,
                 );
                 let _ = incoming_sender.send(Incoming::DownloadAttemptEnded(Box::new(
                     EndedDownloadAttempt {
@@ -724,7 +721,8 @@ fn format_download_subject(first_entry_name: &str, top_level_entry_count: u32) -
 /// open a transfer connection to `remote_session` that presents
 /// `transfer_ticket`, then receive every byte the partial files do not hold
 /// ([`receive_offered_download`]). The connection's reads and writes end
-/// after `link_timeout` of silence.
+/// after `remote_link_timeout_ms` of silence, and each side writes a
+/// keepalive frame after a third of it.
 ///
 /// # Errors
 /// [`DownloadAttemptError::ConnectionLost`] for a connection that could not
@@ -735,13 +733,13 @@ fn run_download_attempt(
     transfer_ticket: &ConnectionToken,
     download_id: TransferId,
     download_receiving: &mut DownloadReceiving,
-    link_timeout: Duration,
+    remote_link_timeout_ms: u32,
 ) -> Result<Vec<String>, DownloadAttemptError> {
-    let (mut frame_reader, mut frame_writer) = open_ticket_transfer_connection(
+    let (mut frame_reader, frame_writer) = open_ticket_transfer_connection(
         &remote_session.server_address,
         &SessionSelector::SessionId(remote_session.session_id),
         transfer_ticket,
-        link_timeout,
+        Duration::from_millis(u64::from(remote_link_timeout_ms)),
         None,
         |_| {},
     )
@@ -749,9 +747,10 @@ fn run_download_attempt(
     let mut attempt_progress = AttemptProgress::default();
     let receive_result = receive_offered_download(
         &mut frame_reader,
-        &mut frame_writer,
+        frame_writer,
         download_id,
         download_receiving,
+        Some(remote_link_timeout_ms),
         |held_byte_count| attempt_progress.record_held_byte_count(held_byte_count),
     );
     receive_result.map_err(|receive_error| {

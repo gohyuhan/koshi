@@ -377,6 +377,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
                 modified_unix_ms: None,
             }],
             total_byte_count: 3,
+            link_timeout_ms: Some(30_000),
         },
         IpcRequestKind::OfferDownload {
             download_id: crate::transfer::TransferId::from_bytes([8; 32]),
@@ -387,6 +388,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         IpcRequestKind::OpenDownload {
             download_id: crate::transfer::TransferId::from_bytes([8; 32]),
             held_byte_count_by_entry: vec![1024],
+            link_timeout_ms: None,
         },
         IpcRequestKind::DeclineDownload {
             download_id: crate::transfer::TransferId::from_bytes([8; 32]),
@@ -395,6 +397,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         IpcRequestKind::RequestDownload {
             download_id: crate::transfer::TransferId::from_bytes([9; 32]),
             remote_paths: vec!["report.pdf".to_string()],
+            link_timeout_ms: Some(30_000),
         },
         IpcRequestKind::Commit,
         IpcRequestKind::EndRemoteGrants {

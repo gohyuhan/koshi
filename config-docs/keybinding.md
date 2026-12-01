@@ -925,8 +925,10 @@ While the progress card shows, the `file-upload-progress` keymap applies.
 Escape (`core:stop-file-upload`) and a click on `[Stop]` stop the upload, and
 nothing is pasted. While the link to the session is lost, the card reads
 `waiting for the link`, and the upload continues when the link comes back.
-If the link stays up and the upload makes no progress for
-`remote-link-timeout-ms`, the upload fails.
+If the link stays up and no byte from the session arrives for
+`remote-link-timeout-ms`, the upload fails. While the session checks the bytes
+it already holds, it sends a keepalive frame every third of that time, and the
+upload waits.
 
 When the upload ends, the card closes, and one notification reports the
 result:
