@@ -366,7 +366,7 @@ fn a_chunk_of_exactly_the_largest_size_reads() {
 fn a_transfer_client_frame_encodes_with_its_variant_name() {
     let client_frame = TransferSenderFrame::EntryDone {
         entry_index: 1,
-        sha256: Sha256Digest::from_bytes([0xab; 32]),
+        sha256: serde_json::from_value(serde_json::json!("ab".repeat(32))).expect("a digest"),
     };
 
     assert_eq!(
@@ -515,4 +515,86 @@ fn format_numbered_name_puts_the_number_before_the_extension() {
     );
     assert_eq!(format_numbered_name(".bashrc", 2), ".bashrc (2)");
     assert_eq!(format_numbered_name("photos", 1), "photos (1)");
+}
+
+/// A connected pair of TCP sockets on the loopback address: the dialing end
+/// and the accepted end.
+fn connect_loopback_socket_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    let dialing_socket =
+        std::net::TcpStream::connect(listener.local_addr().expect("read the bound address"))
+            .expect("dial the loopback port");
+    let (accepted_socket, _) = listener.accept().expect("accept the dial");
+    (dialing_socket, accepted_socket)
+}
+
+#[test]
+fn a_stop_ends_a_read_that_waits_on_the_registered_socket() {
+    let (dialing_socket, mut accepted_socket) = connect_loopback_socket_pair();
+    let transfer_stop = std::sync::Arc::new(TransferStop::default());
+    transfer_stop.register_attempt_socket(dialing_socket.try_clone().expect("clone the socket"));
+    let mut waiting_socket = dialing_socket;
+    waiting_socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("bound the read");
+    let waiting_thread = std::thread::spawn(move || {
+        let mut read_buffer = [0u8; 1];
+        std::io::Read::read(&mut waiting_socket, &mut read_buffer)
+    });
+
+    transfer_stop.stop();
+
+    let read_result = waiting_thread.join().expect("the waiting thread ends");
+    assert!(
+        !matches!(&read_result, Err(read_error) if matches!(read_error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+        "{read_result:?}"
+    );
+    assert!(transfer_stop.get_stop_flag().load(Ordering::SeqCst));
+    let mut peer_buffer = [0u8; 1];
+    accepted_socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("bound the read");
+    assert_eq!(
+        std::io::Read::read(&mut accepted_socket, &mut peer_buffer).expect("read the end"),
+        0
+    );
+}
+
+#[test]
+fn a_socket_registered_after_a_stop_is_shut_down_at_once() {
+    let (dialing_socket, mut accepted_socket) = connect_loopback_socket_pair();
+    let transfer_stop = TransferStop::default();
+    transfer_stop.stop();
+
+    transfer_stop.register_attempt_socket(dialing_socket.try_clone().expect("clone the socket"));
+
+    accepted_socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("bound the read");
+    let mut peer_buffer = [0u8; 1];
+    assert_eq!(
+        std::io::Read::read(&mut accepted_socket, &mut peer_buffer).expect("read the end"),
+        0
+    );
+    drop(dialing_socket);
+}
+
+#[test]
+fn a_cleared_handle_lets_the_socket_close_with_the_attempt() {
+    let (dialing_socket, mut accepted_socket) = connect_loopback_socket_pair();
+    let transfer_stop = TransferStop::default();
+    transfer_stop.register_attempt_socket(dialing_socket.try_clone().expect("clone the socket"));
+
+    transfer_stop.clear_attempt_socket();
+    drop(dialing_socket);
+
+    accepted_socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("bound the read");
+    let mut peer_buffer = [0u8; 1];
+    assert_eq!(
+        std::io::Read::read(&mut accepted_socket, &mut peer_buffer).expect("read the end"),
+        0
+    );
+    assert!(!transfer_stop.get_stop_flag().load(Ordering::SeqCst));
 }

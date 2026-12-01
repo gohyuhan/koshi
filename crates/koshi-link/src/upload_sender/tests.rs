@@ -239,7 +239,7 @@ fn run_upload_against_fake_receiver(
 fn build_single_file_inventory(drop_root: &Path, file_bytes: &[u8]) -> TransferInventory {
     let file_path = drop_root.join("shot.png");
     std::fs::write(&file_path, file_bytes).expect("write shot.png");
-    build_transfer_inventory(&[file_path]).expect("the drop is listed")
+    build_transfer_inventory(&[file_path], &AtomicBool::new(false)).expect("the drop is listed")
 }
 
 #[test]
@@ -252,7 +252,8 @@ fn a_fresh_upload_sends_every_byte_in_chunks_and_hands_back_the_final_paths() {
     let big_path = drop_root.path().join("big.bin");
     std::fs::write(&big_path, &big_bytes).expect("write big.bin");
     let upload_inventory =
-        build_transfer_inventory(&[big_path, docs_folder]).expect("the drop is listed");
+        build_transfer_inventory(&[big_path, docs_folder], &AtomicBool::new(false))
+            .expect("the drop is listed");
 
     let (send_result, reported_held_byte_counts, received_upload) =
         run_upload_against_fake_receiver(
@@ -446,7 +447,7 @@ fn a_refused_upload_hands_back_the_refusal() {
     let upload_inventory = build_single_file_inventory(drop_root.path(), b"x");
     let mut receiver_script = build_fresh_receiver_script(1);
     receiver_script.open_answer = IpcResult::UploadRefused {
-        upload_refusal: UploadRefusal::AlreadyRunning,
+        upload_refusal: UploadRefusal::EntriesChanged,
     };
 
     let (send_result, reported_held_byte_counts, received_upload) =
@@ -459,11 +460,36 @@ fn a_refused_upload_hands_back_the_refusal() {
     assert_eq!(
         send_result,
         Err(UploadSendError::Refused {
-            upload_refusal: UploadRefusal::AlreadyRunning,
+            upload_refusal: UploadRefusal::EntriesChanged,
         })
     );
     assert_eq!(reported_held_byte_counts, Vec::<u64>::new());
     assert_eq!(received_upload.chunk_rows, Vec::new());
+}
+
+#[test]
+fn an_upload_that_finished_before_hands_back_its_paths_and_sends_no_byte() {
+    let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let upload_inventory = build_single_file_inventory(drop_root.path(), b"abc");
+    let mut receiver_script = build_fresh_receiver_script(1);
+    receiver_script.open_answer = IpcResult::UploadAlreadyFinished {
+        remote_paths: vec!["/home/user/uploads/y/shot.png".to_string()],
+    };
+
+    let (send_result, reported_held_byte_counts, received_upload) =
+        run_upload_against_fake_receiver(
+            &upload_inventory,
+            receiver_script,
+            &AtomicBool::new(false),
+        );
+
+    assert_eq!(
+        send_result,
+        Ok(vec!["/home/user/uploads/y/shot.png".to_string()])
+    );
+    assert_eq!(reported_held_byte_counts, vec![3]);
+    assert_eq!(received_upload.chunk_rows, Vec::new());
+    assert_eq!(received_upload.entry_done_rows, Vec::new());
 }
 
 #[test]
@@ -578,7 +604,8 @@ fn a_file_inside_a_dropped_folder_that_vanished_cannot_be_read() {
     std::fs::create_dir(&docs_folder).expect("make docs");
     std::fs::write(docs_folder.join("a.txt"), b"a").expect("write a.txt");
     let upload_inventory =
-        build_transfer_inventory(std::slice::from_ref(&docs_folder)).expect("the drop is listed");
+        build_transfer_inventory(std::slice::from_ref(&docs_folder), &AtomicBool::new(false))
+            .expect("the drop is listed");
     std::fs::remove_file(docs_folder.join("a.txt")).expect("delete a.txt");
 
     let (send_result, _, received_upload) = run_upload_against_fake_receiver(

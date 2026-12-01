@@ -17,6 +17,7 @@
 //! holds another koshi version. [`upload_receiver`] writes the files a client
 //! uploads into the uploads folder.
 
+pub mod attempt_progress;
 pub mod executable_watch;
 pub mod ipc_server;
 pub mod resume;

@@ -1291,3 +1291,22 @@ fn the_reservation_move_keeps_an_entry_that_is_already_there_and_moves_to_a_free
     assert!(!partial_file.exists());
     assert!(!partial_folder.exists());
 }
+
+#[test]
+fn an_open_file_reports_deleted_once_its_path_is_removed_and_a_new_file_takes_the_path() {
+    let test_directory = tempfile::tempdir().expect("tempdir");
+    let record_path = test_directory.path().join("record");
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.read(true).write(true).create_new(true);
+    let held_file = open_options.open(&record_path).expect("create the file");
+    assert!(!is_file_deleted(&held_file).expect("read the held file"));
+
+    std::fs::remove_file(&record_path).expect("remove the path while the file is open");
+    assert!(is_file_deleted(&held_file).expect("read the removed file"));
+
+    let new_file = open_options
+        .open(&record_path)
+        .expect("a new file takes the path while the removed one is open");
+    assert!(!is_file_deleted(&new_file).expect("read the new file"));
+    assert!(is_file_deleted(&held_file).expect("read the removed file again"));
+}

@@ -101,8 +101,9 @@ fn parse_osascript_png_data(osascript_output: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(unix)]
-mod platform {
+pub(super) mod platform {
     use std::io::Read;
+    use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::time::Instant;
@@ -113,14 +114,11 @@ mod platform {
     use super::ClipboardReadError;
 
     /// Run `tool_name`, found by [`find_real_clipboard_tool`] on this
-    /// process's `PATH`, with `tool_arguments`, and hand back what it printed.
-    /// A tool still running at `deadline` is killed.
+    /// process's `PATH`, with `tool_arguments` ([`run_tool_by_deadline`]).
     ///
     /// # Errors
-    /// [`ClipboardReadError::NoReader`] when the tool is not found,
-    /// [`ClipboardReadError::TimedOut`] at the deadline, and
-    /// [`ClipboardReadError::ReadFailed`] when it cannot start or exits with a
-    /// failure.
+    /// [`ClipboardReadError::NoReader`] when the tool is not found, and what
+    /// [`run_tool_by_deadline`] gives.
     fn run_clipboard_tool(
         tool_name: &str,
         tool_arguments: &[&str],
@@ -129,7 +127,26 @@ mod platform {
         let path_entries = std::env::var_os("PATH");
         let tool_path = find_real_clipboard_tool(tool_name, path_entries.as_deref())
             .ok_or(ClipboardReadError::NoReader)?;
-        let mut tool_process = Command::new(&tool_path)
+        run_tool_by_deadline(&tool_path, tool_name, tool_arguments, deadline)
+    }
+
+    /// Run the program at `tool_path`, named `tool_name` in errors, with
+    /// `tool_arguments`, and hand back what it printed once it exited. A
+    /// thread reads its output to the end, then waits for its exit without
+    /// reaping it. A program that has not printed its output and exited at
+    /// `deadline` is killed and reaped.
+    ///
+    /// # Errors
+    /// [`ClipboardReadError::TimedOut`] at the deadline, and
+    /// [`ClipboardReadError::ReadFailed`] when it cannot start, its output
+    /// cannot be read, or it exits with a failure.
+    pub(super) fn run_tool_by_deadline(
+        tool_path: &Path,
+        tool_name: &str,
+        tool_arguments: &[&str],
+        deadline: Instant,
+    ) -> Result<Vec<u8>, ClipboardReadError> {
+        let mut tool_process = Command::new(tool_path)
             .args(tool_arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -148,25 +165,31 @@ mod platform {
                 error_detail: format!("{tool_name} gave no output pipe"),
             });
         };
+        let tool_process_id = tool_process.id();
+        let thread_tool_name = tool_name.to_string();
         let (output_sender, output_receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let mut output_bytes = Vec::new();
-            let read_result = tool_output
-                .read_to_end(&mut output_bytes)
-                .map(|_| output_bytes);
-            let _ = output_sender.send(read_result);
+            let output_result = match tool_output.read_to_end(&mut output_bytes) {
+                Ok(_) => wait_for_exit_without_reaping(tool_process_id)
+                    .map(|()| output_bytes)
+                    .map_err(|wait_error| {
+                        format!("{thread_tool_name} cannot be waited for: {wait_error}")
+                    }),
+                Err(read_error) => Err(format!(
+                    "{thread_tool_name} output cannot be read: {read_error}"
+                )),
+            };
+            let _ = output_sender.send(output_result);
         });
         let remaining_duration = deadline.saturating_duration_since(Instant::now());
         let output_bytes = match output_receiver.recv_timeout(remaining_duration) {
             Ok(Ok(output_bytes)) => output_bytes,
-            Ok(Err(read_error)) => {
+            Ok(Err(error_detail)) => {
                 let _ = tool_process.kill();
                 let _ = tool_process.wait();
                 return Err(ClipboardReadError::ReadFailed {
-                    error_detail: format!(
-                        "{tool_name} output cannot be read: {}",
-                        sanitize_reported_text(&read_error.to_string())
-                    ),
+                    error_detail: sanitize_reported_text(&error_detail),
                 });
             }
             Err(_) => {
@@ -187,6 +210,37 @@ mod platform {
             });
         }
         Ok(output_bytes)
+    }
+
+    /// Block until the child `process_id` exits, and leave it unreaped, so
+    /// its id stays its own until its `Child` waits for it
+    /// (`waitid` with `WEXITED | WNOWAIT`). An interrupted wait waits again.
+    ///
+    /// # Errors
+    /// The error `waitid` gives for anything but `EINTR`.
+    fn wait_for_exit_without_reaping(process_id: u32) -> std::io::Result<()> {
+        // SAFETY: `siginfo_t` is a plain C struct, and all zero bytes is a
+        // valid value of it.
+        let mut exit_info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: `exit_info` is a writable `siginfo_t` that outlives the
+            // call, and `WNOWAIT` leaves the child for its `Child` to reap.
+            let wait_status = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    process_id as libc::id_t,
+                    &mut exit_info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if wait_status == 0 {
+                return Ok(());
+            }
+            let wait_error = std::io::Error::last_os_error();
+            if wait_error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(wait_error);
+            }
+        }
     }
 
     /// Whether the variable `variable_name` holds something other than the

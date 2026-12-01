@@ -284,6 +284,8 @@ pub enum RuntimeEvent {
         download_id: TransferId,
         /// The transfer ticket the connection's Hello carried.
         transfer_ticket: ConnectionToken,
+        /// The number the session's IPC server filed the connection under.
+        connection_number: u64,
         /// Where the dispatcher sends what the connection sends, or why it
         /// sends nothing.
         response_sender: Sender<Result<OpenedDownload, DownloadRefusal>>,
@@ -293,6 +295,8 @@ pub enum RuntimeEvent {
     IpcDownloadTransferEnded {
         /// The id of the offer.
         download_id: TransferId,
+        /// The number the session's IPC server filed the connection under.
+        connection_number: u64,
         /// How the sending ended.
         download_transfer_end: DownloadTransferEnd,
     },

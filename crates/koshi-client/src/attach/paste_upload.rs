@@ -32,7 +32,7 @@
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -43,7 +43,7 @@ use koshi_core::text::sanitize_reported_text;
 use koshi_core::utc_time::format_utc_basic_stamp;
 use koshi_ipc::protocol::{ConnectionToken, IncomingResponse, IpcRequest, IpcRequestKind};
 use koshi_ipc::router::SessionSelector;
-use koshi_ipc::transfer::{OsFamily, TransferEntryKind, TransferId};
+use koshi_ipc::transfer::{OsFamily, TransferEntryKind, TransferId, TransferStop};
 use koshi_ipc::transport::{FrameReader, FrameWriter};
 use koshi_link::error::CliError;
 use koshi_link::ipc_client;
@@ -52,6 +52,7 @@ use koshi_link::talk;
 use koshi_link::upload_sender::{send_upload, UploadSendError};
 use koshi_renderer::file_upload_card::FileUploadCardKind;
 use koshi_renderer::snapshot::MouseFrame;
+use koshi_runtime::attempt_progress::AttemptProgress;
 use koshi_runtime::transfer_inventory::{
     build_held_bytes_inventory, build_transfer_inventory, TransferInventory, TransferInventoryError,
 };
@@ -59,7 +60,8 @@ use koshi_runtime::transfer_sender::TransferSendError;
 
 use crate::clipboard_reader::{read_clipboard_png, read_clipboard_text};
 use crate::paste_classifier::{
-    find_pasted_paths, find_path_os_family, format_quoted_path, is_paste_the_clipboard_text,
+    find_pasted_paths, find_path_os_family, format_quoted_path,
+    has_windows_shell_expanded_character, is_paste_the_clipboard_text,
     rewrite_paste_with_remote_paths, PastedPath, WordQuoting,
 };
 use crate::{Client, FileUploadAction};
@@ -288,8 +290,9 @@ struct UploadFlow {
     upload_id: Option<TransferId>,
     /// The bytes the session holds, as the last report said.
     held_byte_count: u64,
-    /// Set to stop every worker of the flow.
-    should_stop: Arc<AtomicBool>,
+    /// Stops every worker of the flow, and shuts down the socket of the
+    /// attempt that runs.
+    transfer_stop: Arc<TransferStop>,
     /// The input held since the paste, oldest first, or `None` once more was
     /// typed than [`InputHold`] holds.
     input_hold: Option<InputHold>,
@@ -362,6 +365,9 @@ pub(super) enum UploadAttemptError {
     ConnectionLost {
         /// What ended it.
         error_detail: String,
+        /// Whether the attempt moved bytes before it ended
+        /// ([`AttemptProgress`]).
+        has_moved_bytes: bool,
     },
     /// The upload cannot go on.
     Failed {
@@ -449,7 +455,7 @@ impl Drop for PasteUpload {
     /// Stop the workers of the flow that runs.
     fn drop(&mut self) {
         if let Some(upload_flow) = &self.upload_flow {
-            upload_flow.should_stop.store(true, Ordering::SeqCst);
+            upload_flow.transfer_stop.stop();
         }
     }
 }
@@ -662,7 +668,7 @@ impl Uplink {
         self.note_session_name(mouse_frame);
         let upload_serial = self.paste_upload.next_upload_serial;
         self.paste_upload.next_upload_serial += 1;
-        let should_stop = Arc::new(AtomicBool::new(false));
+        let transfer_stop = Arc::new(TransferStop::default());
         let classify_deadline = Instant::now() + PASTE_CLASSIFY_DURATION;
         let incoming_sender = self.paste_upload.incoming_sender.clone();
         let (upload_subject, spawn_result) = match &paste_source {
@@ -688,6 +694,7 @@ impl Uplink {
                         .collect::<Vec<String>>(),
                 );
                 let pasted_text = pasted_text.clone();
+                let classify_transfer_stop = Arc::clone(&transfer_stop);
                 let spawn_result = std::thread::Builder::new()
                     .name("koshi-paste-classify".to_string())
                     .spawn(move || {
@@ -697,6 +704,7 @@ impl Uplink {
                             &local_paths,
                             should_compare_clipboard,
                             classify_deadline,
+                            classify_transfer_stop.get_stop_flag(),
                             &incoming_sender,
                         );
                     });
@@ -726,7 +734,7 @@ impl Uplink {
             upload_inventory: None,
             upload_id: None,
             held_byte_count: 0,
-            should_stop,
+            transfer_stop,
             input_hold: Some(InputHold::default()),
             typed_input_count: 0,
         });
@@ -775,7 +783,7 @@ impl Uplink {
         let Some(upload_flow) = self.paste_upload.upload_flow.take() else {
             return;
         };
-        upload_flow.should_stop.store(true, Ordering::SeqCst);
+        upload_flow.transfer_stop.stop();
         client.clear_file_upload_card();
         self.paste_upload
             .finish_terminal_drop(&upload_flow.paste_source, DropOperation::Copied);
@@ -797,7 +805,7 @@ impl Uplink {
         let Some(upload_flow) = self.paste_upload.upload_flow.as_mut() else {
             return;
         };
-        upload_flow.should_stop.store(true, Ordering::SeqCst);
+        upload_flow.transfer_stop.stop();
         upload_flow.upload_step = UploadStep::WaitingToPaste { flow_ending };
         self.update_file_upload_card(client);
     }
@@ -824,7 +832,7 @@ impl Uplink {
         let Some(upload_flow) = self.paste_upload.upload_flow.take() else {
             return;
         };
-        upload_flow.should_stop.store(true, Ordering::SeqCst);
+        upload_flow.transfer_stop.stop();
         client.clear_file_upload_card();
         self.paste_upload
             .finish_terminal_drop(&upload_flow.paste_source, DropOperation::Cancelled);
@@ -1060,11 +1068,7 @@ impl Uplink {
             return;
         };
         let UploadStep::Uploading {
-            upload_attempt:
-                UploadAttempt::Running {
-                    attempt_start_held_byte_count,
-                    ..
-                },
+            upload_attempt: UploadAttempt::Running { .. },
         } = upload_flow.upload_step
         else {
             return;
@@ -1075,8 +1079,11 @@ impl Uplink {
             Err(UploadAttemptError::Failed { error_detail }) => {
                 self.drop_upload_flow(client, Some(&error_detail));
             }
-            Err(UploadAttemptError::ConnectionLost { error_detail }) => {
-                if is_linked && upload_flow.held_byte_count > attempt_start_held_byte_count {
+            Err(UploadAttemptError::ConnectionLost {
+                error_detail,
+                has_moved_bytes,
+            }) => {
+                if is_linked && has_moved_bytes {
                     self.start_upload_attempt(client);
                     return;
                 }
@@ -1219,7 +1226,7 @@ impl Uplink {
             return;
         }
         let upload_serial = upload_flow.upload_serial;
-        let should_stop = Arc::clone(&upload_flow.should_stop);
+        let transfer_stop = Arc::clone(&upload_flow.transfer_stop);
         let spawn_result = std::thread::Builder::new()
             .name("koshi-upload".to_string())
             .spawn(move || {
@@ -1227,6 +1234,7 @@ impl Uplink {
                     &upload_destination,
                     transfer_ticket.as_ref(),
                     link_timeout,
+                    &transfer_stop,
                     upload_serial,
                     &incoming_sender,
                 )
@@ -1235,11 +1243,12 @@ impl Uplink {
                         transfer_halves,
                         upload_id,
                         &upload_inventory,
-                        &should_stop,
+                        transfer_stop.get_stop_flag(),
                         upload_serial,
                         &incoming_sender,
                     )
                 });
+                transfer_stop.clear_attempt_socket();
                 let _ =
                     incoming_sender.send(Incoming::PasteUpload(PasteUploadEvent::AttemptEnded {
                         upload_serial,
@@ -1270,7 +1279,10 @@ impl Uplink {
     ///
     /// A frame painted since the paste with a higher move count pastes nothing,
     /// and posts the `Warning` `Uploaded shot.png, but your view changed, so
-    /// nothing was pasted: <path>`. A path count that differs from the
+    /// nothing was pasted: <path>`. A Windows path that holds `%`, `$` or
+    /// `` ` `` ([`has_windows_shell_expanded_character`]) pastes nothing, and
+    /// posts the `Warning` `Uploaded 50%off.txt, but a path holds characters a
+    /// Windows shell expands, so nothing was pasted: <path>`. A path count that differs from the
     /// upload's top-level entries fails the upload. With no link, the flow
     /// waits to paste until the next link.
     fn paste_remote_paths(&mut self, client: &mut Client, remote_paths: Vec<String>) {
@@ -1332,11 +1344,25 @@ impl Uplink {
             .get_input_read_clock()
             .get_painted_input_pane_moved_by_others_count()
             > painted_input_pane_moved_by_others_count;
+        let has_expanded_character = remote_paths
+            .iter()
+            .any(|remote_path| has_windows_shell_expanded_character(remote_path));
         if is_view_changed {
             client.post_core_notification(
                 NotificationSeverity::Warning,
                 &format!(
                     "Uploaded {}, but your view changed, so nothing was pasted: {shown_remote_path}",
+                    upload_flow.upload_subject
+                ),
+                NonZeroU32::MIN,
+                SystemTime::now(),
+            );
+        } else if has_expanded_character {
+            client.post_core_notification(
+                NotificationSeverity::Warning,
+                &format!(
+                    "Uploaded {}, but a path holds characters a Windows shell expands, so \
+                     nothing was pasted: {shown_remote_path}",
                     upload_flow.upload_subject
                 ),
                 NonZeroU32::MIN,
@@ -1693,13 +1719,14 @@ fn format_dropped_upload_notice(
 ///    ([`is_paste_the_clipboard_text`]) reports `Text`, another text `Drop`, and
 ///    a read that fails `Unknown`. Without it, the paths report `Drop`.
 /// 3. After `Drop` or `Unknown`, the count ([`build_transfer_inventory`]) reports
-///    `Counted`.
+///    `Counted`. The count stops at the next entry once `should_stop` is set.
 fn classify_pasted_paths(
     upload_serial: u64,
     pasted_text: &str,
     local_paths: &[PathBuf],
     should_compare_clipboard: bool,
     classify_deadline: Instant,
+    should_stop: &AtomicBool,
     incoming_sender: &mpsc::SyncSender<Incoming>,
 ) {
     let report_paste_class = |paste_class: PasteClass| {
@@ -1736,7 +1763,7 @@ fn classify_pasted_paths(
     }
     let _ = incoming_sender.send(Incoming::PasteUpload(PasteUploadEvent::Counted {
         upload_serial,
-        inventory_result: build_transfer_inventory(local_paths),
+        inventory_result: build_transfer_inventory(local_paths, should_stop),
     }));
 }
 
@@ -1777,7 +1804,8 @@ fn read_clipboard_image(
 /// Open a transfer connection to `upload_destination`. A session on a server
 /// gets `transfer_ticket`, and every wait the server names is reported on
 /// `incoming_sender` under `upload_serial`. A remote connection's reads and
-/// writes end after `link_timeout` of silence.
+/// writes end after `link_timeout` of silence, and `transfer_stop` keeps a
+/// handle on its socket, which a stop shuts down.
 ///
 /// # Errors
 /// [`UploadAttemptError::ConnectionLost`] for a connection that could not be
@@ -1787,6 +1815,7 @@ fn open_upload_connection(
     upload_destination: &UploadDestination,
     transfer_ticket: Option<&ConnectionToken>,
     link_timeout: Duration,
+    transfer_stop: &TransferStop,
     upload_serial: u64,
     incoming_sender: &mpsc::SyncSender<Incoming>,
 ) -> Result<(FrameReader, FrameWriter), UploadAttemptError> {
@@ -1802,6 +1831,7 @@ fn open_upload_connection(
                 &SessionSelector::SessionId(remote_session.session_id),
                 transfer_ticket,
                 link_timeout,
+                Some(transfer_stop),
                 |running_transfer_count| {
                     let _ = incoming_sender.send(Incoming::PasteUpload(
                         PasteUploadEvent::TransferWaiting {
@@ -1847,13 +1877,15 @@ fn send_upload_bytes(
     incoming_sender: &mpsc::SyncSender<Incoming>,
 ) -> Result<Vec<String>, UploadAttemptError> {
     let mut last_report_at: Option<Instant> = None;
-    send_upload(
+    let mut attempt_progress = AttemptProgress::default();
+    let send_result = send_upload(
         &mut frame_reader,
         &mut frame_writer,
         upload_id,
         upload_inventory,
         should_stop,
         |held_byte_count| {
+            attempt_progress.record_held_byte_count(held_byte_count);
             let current_time = Instant::now();
             let is_report_due = last_report_at.is_none_or(|last_report_at| {
                 current_time.duration_since(last_report_at)
@@ -1868,8 +1900,9 @@ fn send_upload_bytes(
                 held_byte_count,
             }));
         },
-    )
-    .map_err(classify_send_error)
+    );
+    send_result
+        .map_err(|send_error| classify_send_error(send_error, attempt_progress.has_moved_bytes()))
 }
 
 /// Open a transfer connection to the session `session_id` that the account
@@ -1918,6 +1951,7 @@ fn open_other_account_transfer_connection(
         CliError::IpcUnavailable { .. } | CliError::SessionAnswerTimedOut => {
             UploadAttemptError::ConnectionLost {
                 error_detail: session_error.to_string(),
+                has_moved_bytes: false,
             }
         }
         session_error => UploadAttemptError::Failed {
@@ -1933,6 +1967,7 @@ fn classify_dial_error(dial_error: DialError) -> UploadAttemptError {
         DialError::Unreachable(dial_failure) | DialError::Restarting(dial_failure) => {
             UploadAttemptError::ConnectionLost {
                 error_detail: dial_failure.to_string(),
+                has_moved_bytes: false,
             }
         }
         DialError::Refused(refusal) => UploadAttemptError::Failed {
@@ -1941,12 +1976,15 @@ fn classify_dial_error(dial_error: DialError) -> UploadAttemptError {
     }
 }
 
-/// The attempt error of `send_error`: an ended connection loses it, a stop
-/// stops, and every other end fails the upload.
-fn classify_send_error(send_error: UploadSendError) -> UploadAttemptError {
+/// The attempt error of `send_error`: an ended connection loses it, carrying
+/// `has_moved_bytes`, a stop stops, and every other end fails the upload.
+fn classify_send_error(send_error: UploadSendError, has_moved_bytes: bool) -> UploadAttemptError {
     match send_error {
         UploadSendError::Sending(TransferSendError::LinkEnded { error_detail }) => {
-            UploadAttemptError::ConnectionLost { error_detail }
+            UploadAttemptError::ConnectionLost {
+                error_detail,
+                has_moved_bytes,
+            }
         }
         UploadSendError::Sending(TransferSendError::Stopped) => UploadAttemptError::Stopped,
         send_error => UploadAttemptError::Failed {

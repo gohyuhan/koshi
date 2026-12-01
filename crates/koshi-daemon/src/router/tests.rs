@@ -7211,6 +7211,7 @@ fn an_expiry_past_the_latest_clock_second_is_refused_and_leaves_the_store_alone(
         rewrite_token_store_with_spacing(&token_store_path);
 
     let refused_grant_result = grant_token(
+        build_test_runtime_directory().path(),
         Some(&token_store_path),
         &mut build_no_remote_state(),
         "ada".to_string(),
@@ -7230,6 +7231,7 @@ fn an_expiry_past_the_latest_clock_second_is_refused_and_leaves_the_store_alone(
     );
 
     let zero_lifetime_grant_result = grant_token(
+        build_test_runtime_directory().path(),
         Some(&token_store_path),
         &mut build_no_remote_state(),
         "grace".to_string(),
@@ -8072,6 +8074,7 @@ fn a_grant_cuts_only_the_standing_connection_of_its_identity_and_scope() {
     }
 
     let grant_result = grant_token(
+        build_test_runtime_directory().path(),
         Some(&token_store_path),
         &mut remote_state,
         "alice".to_string(),
@@ -8529,6 +8532,7 @@ fn a_caller_speaking_no_remote_protocol_version_this_build_has_is_told_both_rang
             &hello_frame,
             DIAL_TIMEOUT_DURATION,
             None,
+            None,
         )
         .expect("the server answers the opening frame");
 
@@ -8616,6 +8620,7 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
             &certificate_fingerprint,
             &hello_frame,
             DIAL_TIMEOUT_DURATION,
+            None,
             None,
         )
         .expect("the server answers the opening frame");

@@ -25,9 +25,9 @@ use koshi_ipc::transfer::{
 use koshi_ipc::transport::Connection;
 use serde::de::IgnoredAny;
 
-use super::{request_dispatcher_response, Intake};
+use super::{request_dispatcher_response, Intake, ServedConnection};
 use crate::runtime::command::download_offer::{
-    DownloadOfferRequest, DownloadTransferEnd, SharedOfferBinding,
+    DownloadOfferRequest, DownloadTransferEnd, PendingOfferProgress, SharedOfferBinding,
 };
 use crate::runtime::event::RuntimeEvent;
 use crate::transfer_inventory::{
@@ -59,6 +59,8 @@ pub(super) struct BoundOffer {
     offer_binding_id: u64,
     /// Where the offer's updates arrive.
     update_receiver: Receiver<DownloadOfferUpdate>,
+    /// The latest held byte count this connection has not written yet.
+    pending_progress: PendingOfferProgress,
 }
 
 /// A download whose `DownloadOpened` answer is written.
@@ -134,7 +136,8 @@ impl DownloadPathsError {
             }) => relative_path,
             DownloadPathsError::Walk(
                 TransferInventoryError::TooManyEntries
-                | TransferInventoryError::InvalidEntries { .. },
+                | TransferInventoryError::InvalidEntries { .. }
+                | TransferInventoryError::Stopped,
             ) => first_source_path(),
         };
         TransferFailure::SourceChanged { relative_path }
@@ -160,8 +163,8 @@ pub(super) fn walk_offered_paths(
         }
         local_paths.push(local_path);
     }
-    let transfer_inventory =
-        build_transfer_inventory(&local_paths).map_err(DownloadPathsError::Walk)?;
+    let transfer_inventory = build_transfer_inventory(&local_paths, &AtomicBool::new(false))
+        .map_err(DownloadPathsError::Walk)?;
     let first_entry = transfer_inventory
         .list_transfer_entries()
         .first()
@@ -206,6 +209,7 @@ pub(super) fn open_download_offer(
         }
     };
     let (update_sender, update_receiver) = mpsc::channel();
+    let pending_progress = PendingOfferProgress::default();
     let offer_binding_id = NEXT_OFFER_BINDING_ID.fetch_add(1, Ordering::Relaxed);
     let dispatch_response = request_dispatcher_response(
         connection_intake,
@@ -222,6 +226,7 @@ pub(super) fn open_download_offer(
                 offer_summary,
                 offer_binding_id,
                 update_sender,
+                pending_progress: pending_progress.clone(),
                 response_sender,
             }),
         },
@@ -253,6 +258,7 @@ pub(super) fn open_download_offer(
         download_id,
         offer_binding_id,
         update_receiver,
+        pending_progress,
     })
 }
 
@@ -263,7 +269,8 @@ pub(super) fn open_download_offer(
 /// ([`RuntimeEvent::IpcWithdrawDownloadOffer`]). This thread writes each
 /// update the offer sends, and returns after `Saved`, `Failed`,
 /// `Declined` or `ReceiverLeft`, after a write that fails, and once the
-/// offer is gone.
+/// offer is gone. A `Progress` is written with the count it takes from the
+/// offer's [`PendingOfferProgress`], else with its own count.
 pub(super) fn stream_download_offer_updates(
     connection: Connection,
     bound_offer: BoundOffer,
@@ -277,6 +284,7 @@ pub(super) fn stream_download_offer_updates(
         download_id,
         offer_binding_id,
         update_receiver,
+        pending_progress,
     } = bound_offer;
     std::thread::spawn(move || {
         let _ = frame_reader.recv::<IgnoredAny>();
@@ -289,6 +297,14 @@ pub(super) fn stream_download_offer_updates(
         );
     });
     for download_offer_update in update_receiver {
+        let download_offer_update = match download_offer_update {
+            DownloadOfferUpdate::Progress { held_byte_count } => DownloadOfferUpdate::Progress {
+                held_byte_count: pending_progress
+                    .take_held_byte_count()
+                    .unwrap_or(held_byte_count),
+            },
+            download_offer_update => download_offer_update,
+        };
         let is_last_update = !matches!(
             download_offer_update,
             DownloadOfferUpdate::Accepted
@@ -307,9 +323,10 @@ pub(super) fn stream_download_offer_updates(
 /// 1. A caller that is not on another machine, whose grant does not reach
 ///    the whole machine, or whose Hello carried no transfer ticket, is
 ///    answered [`DownloadRefusal::NotAllowed`].
-/// 2. The dispatcher opens the offer
+/// 2. The dispatcher opens the offer for `served_connection`
 ///    ([`Server::open_download`](crate::server::Server::open_download)). Its
-///    refusal is the answer to write.
+///    refusal is the answer to write. A transfer connection this one takes
+///    over has its read direction closed ([`Intake::close_read_direction`]).
 /// 3. An offer a restart kept, that no `koshi download` bound to since, has
 ///    its paths walked here. A walk that fails answers
 ///    [`DownloadRefusal::PathsRefused`] and ends the offer with the failure
@@ -328,9 +345,11 @@ pub(super) fn open_offered_download(
     download_id: TransferId,
     held_byte_count_by_entry: Vec<u64>,
     handshake: &Handshake,
-    connection_intake: &Intake,
+    served_connection: &ServedConnection,
     inbox_sender: &Sender<RuntimeEvent>,
 ) -> DownloadOpening<OpenedTransfer> {
+    let connection_intake = &served_connection.intake;
+    let connection_number = served_connection.connection_number;
     let Some(transfer_ticket) = handshake
         .get_remote_caller()
         .filter(|remote_caller| remote_caller.has_whole_machine_grant)
@@ -349,6 +368,7 @@ pub(super) fn open_offered_download(
         |response_sender| RuntimeEvent::IpcOpenDownload {
             download_id,
             transfer_ticket,
+            connection_number,
             response_sender,
         },
     );
@@ -359,11 +379,15 @@ pub(super) fn open_offered_download(
         }
         Some(Ok(opened_download)) => opened_download,
     };
+    if let Some(replaced_connection_number) = opened_download.replaced_connection_number {
+        connection_intake.close_read_direction(replaced_connection_number);
+    }
     let report_transfer_end = |download_transfer_end: DownloadTransferEnd| {
         let _ = connection_intake.hand_over_event(
             inbox_sender,
             RuntimeEvent::IpcDownloadTransferEnded {
                 download_id,
+                connection_number,
                 download_transfer_end,
             },
         );
@@ -535,13 +559,14 @@ fn write_download_opened(
 /// `direction = "download"`.
 ///
 /// For an offer, each `ChunkTaken` goes to the offer's `koshi download`
-/// connection as `Progress`, and the dispatcher reads how the transfer ended
+/// connection as `Progress`, and the dispatcher reads how the transfer of
+/// `served_connection` ended
 /// ([`RuntimeEvent::IpcDownloadTransferEnded`]).
 pub(super) fn send_download(
     connection: Connection,
+    served_connection: &ServedConnection,
     opened_transfer: OpenedTransfer,
     granted_identity: Option<&str>,
-    connection_intake: &Intake,
     inbox_sender: &Sender<RuntimeEvent>,
 ) {
     let entry_count = opened_transfer
@@ -583,10 +608,11 @@ pub(super) fn send_download(
         "a file transfer ended"
     );
     if is_offered {
-        let _ = connection_intake.hand_over_event(
+        let _ = served_connection.intake.hand_over_event(
             inbox_sender,
             RuntimeEvent::IpcDownloadTransferEnded {
                 download_id: opened_transfer.download_id,
+                connection_number: served_connection.connection_number,
                 download_transfer_end,
             },
         );

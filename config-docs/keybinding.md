@@ -930,6 +930,10 @@ result:
   koshi pastes the new paths into the pane that the paste went to.
 - `Uploaded shot.png, but your view changed, so nothing was pasted: <path>`.
   The pane that the paste went to moved under another client's action.
+- `Uploaded 50%off.txt, but a path holds characters a Windows shell expands,
+  so nothing was pasted: <path>`. The session runs on Windows, and a new path
+  holds `%`, `$` or `` ` ``, which `cmd.exe` or PowerShell expand inside
+  double quotes.
 - `Stopped uploading shot.png. Nothing was pasted.`
 - `Could not upload shot.png to desk: <reason>. Nothing was pasted.`
 
@@ -941,7 +945,9 @@ notification counts them: `Stopped uploading shot.png. Nothing was pasted, and
 the 4 keys typed after the paste were dropped.` `<C-q>` (`core:quit`) and
 `<A-/>` are not held. A paste typed during an upload starts its own upload
 after the first one ends. Mouse events other than a left click on a button do
-nothing while a card shows.
+nothing while a card shows, and every mouse event does nothing while koshi
+reads the paste before the card shows, so your input stays in the pane that
+the paste went to.
 
 The card belongs to this client only. While it shows, the session hears only
 that this client keeps its keys in koshi.

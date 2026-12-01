@@ -63,6 +63,7 @@ use koshi_ipc::remote_wire::{
 };
 use koshi_ipc::router::{SessionSelector, ROUTER_RESTARTING_MESSAGE};
 use koshi_ipc::tls::{format_certificate_fingerprint, CERTIFICATE_FINGERPRINT_PREFIX};
+use koshi_ipc::transfer::TransferStop;
 use koshi_ipc::transport::{parse_answer, FrameReader, FrameWriter};
 use koshi_ipc::wire::WireName;
 use serde_json::value::RawValue;
@@ -1099,6 +1100,7 @@ pub fn connect_remote_server(
         &remote_hello,
         dial_timeout,
         reply_timeout,
+        None,
     )
     .map_err(|ipc_error| classify_dial_failure(ipc_error, saved_server_label))?;
     validate_remote_server_answer(server_address, saved_server_label, &remote_server_answer)?;
@@ -1455,35 +1457,41 @@ fn dial_saved_server(
 /// holds them, each name carrying the bytes the server sent.
 ///
 /// # Errors
-/// [`CliError::Runtime`] when the server refused the request, carrying the
-/// server's own sentence filtered by [`sanitize_reported_text`], and
-/// [`CliError::IpcUnavailable`] when the exchange failed or the server
-/// answered something else.
+/// [`DialError::Unreachable`] carrying [`CliError::IpcUnavailable`] when the
+/// request could not be written or the answer could not be read.
+/// [`DialError::Refused`] carrying [`CliError::Runtime`] when the server
+/// refused the request, with the server's own sentence filtered by
+/// [`sanitize_reported_text`], and carrying [`CliError::IpcUnavailable`]
+/// when the server answered something else.
 pub fn list_remote_sessions(
     remote_link: &mut RemoteLink,
-) -> Result<Vec<RemoteSessionRow>, CliError> {
+) -> Result<Vec<RemoteSessionRow>, DialError> {
+    let build_link_failure =
+        |ipc_error| DialError::Unreachable(build_ipc_unavailable_error(ipc_error));
     remote_link
         .frame_writer
         .send(&RemoteClientFrame::List)
-        .map_err(build_ipc_unavailable_error)?;
+        .map_err(build_link_failure)?;
     match remote_link
         .frame_reader
         .recv::<RemoteServerFrame>()
-        .map_err(build_ipc_unavailable_error)?
+        .map_err(build_link_failure)?
     {
         RemoteServerFrame::Sessions { session_rows } => Ok(session_rows),
-        RemoteServerFrame::Refused { message, .. } => Err(CliError::Runtime {
+        RemoteServerFrame::Refused { message, .. } => Err(DialError::Refused(CliError::Runtime {
             detail: sanitize_reported_text(&message),
-        }),
-        RemoteServerFrame::Welcome { .. } => Err(CliError::IpcUnavailable {
+        })),
+        RemoteServerFrame::Welcome { .. } => Err(DialError::Refused(CliError::IpcUnavailable {
             detail: format_unexpected_remote_answer("the server", "Welcome"),
-        }),
-        RemoteServerFrame::Bridged { .. } => Err(CliError::IpcUnavailable {
+        })),
+        RemoteServerFrame::Bridged { .. } => Err(DialError::Refused(CliError::IpcUnavailable {
             detail: format_unexpected_remote_answer("the server", "Bridged"),
-        }),
-        RemoteServerFrame::TransferWaiting { .. } => Err(CliError::IpcUnavailable {
-            detail: format_unexpected_remote_answer("the server", "TransferWaiting"),
-        }),
+        })),
+        RemoteServerFrame::TransferWaiting { .. } => {
+            Err(DialError::Refused(CliError::IpcUnavailable {
+                detail: format_unexpected_remote_answer("the server", "TransferWaiting"),
+            }))
+        }
     }
 }
 
@@ -1711,7 +1719,9 @@ pub fn read_forwarded_hello_answer(
 ///    Hello answer after it is read under [`JOIN_TIMEOUT_DURATION`].
 ///
 /// The halves come back with no deadline, each socket read and write waiting
-/// at most `link_timeout` for a byte.
+/// at most `link_timeout` for a byte. `transfer_stop`, when given, keeps a
+/// handle on the connection's socket, so a stop ends the wait for a free
+/// place at once ([`TransferStop::stop`]).
 ///
 /// # Errors
 /// [`DialError::Unreachable`] when the connection could not be opened.
@@ -1725,6 +1735,7 @@ pub fn open_ticket_transfer_connection(
     session_selector: &SessionSelector,
     transfer_ticket: &ConnectionToken,
     link_timeout: Duration,
+    transfer_stop: Option<&TransferStop>,
     report_transfer_wait: impl FnMut(u32),
 ) -> Result<(FrameReader, FrameWriter), DialError> {
     let saved_server = find_saved_server_at_address(server_address).map_err(|lookup_error| {
@@ -1753,6 +1764,7 @@ pub fn open_ticket_transfer_connection(
             &transfer_hello,
             JOIN_TIMEOUT_DURATION,
             None,
+            transfer_stop,
         )
         .map_err(|ipc_error| classify_dial_failure(ipc_error, Some(&saved_server_label)))?;
     read_transfer_connection_answers(
@@ -2374,8 +2386,8 @@ fn probe_saved_server(saved_server_record: &SavedServer, reach_deadline: Instant
         remaining_wait_duration,
         Some(remaining_wait_duration),
     )
-    .map_err(CliError::from)
-    .and_then(|mut remote_link| list_remote_sessions(&mut remote_link));
+    .and_then(|mut remote_link| list_remote_sessions(&mut remote_link))
+    .map_err(CliError::from);
     match listing_result {
         Ok(session_rows) => Reach::Reached {
             server_label,

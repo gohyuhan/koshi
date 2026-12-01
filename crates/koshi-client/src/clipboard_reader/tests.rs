@@ -1,5 +1,6 @@
 //! Tests for the parts of the clipboard reader that read bytes: the hex of
-//! `osascript`, and the BMP file a `CF_DIB` bitmap is wrapped in.
+//! `osascript`, the BMP file a `CF_DIB` bitmap is wrapped in, and the
+//! deadline of a reader tool on Unix.
 
 use super::*;
 
@@ -80,4 +81,47 @@ fn a_bitmap_file_points_past_the_header_the_masks_and_the_color_table() {
 fn a_bitmap_shorter_than_its_header_gives_no_file() {
     assert_eq!(build_bitmap_file_bytes(&[40, 0, 0]), None);
     assert_eq!(build_bitmap_file_bytes(&12u32.to_le_bytes()), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reader_tool_that_prints_and_exits_gives_its_output() {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+
+    assert_eq!(
+        platform::run_tool_by_deadline(
+            std::path::Path::new("/bin/sh"),
+            "sh",
+            &["-c", "printf abc"],
+            deadline
+        ),
+        Ok(b"abc".to_vec())
+    );
+    assert_eq!(
+        platform::run_tool_by_deadline(
+            std::path::Path::new("/bin/sh"),
+            "sh",
+            &["-c", "printf abc; exit 3"],
+            deadline
+        ),
+        Err(ClipboardReadError::ReadFailed {
+            error_detail: "sh ended with exit status: 3".to_string()
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reader_tool_that_closes_its_output_and_does_not_exit_is_killed_at_the_deadline() {
+    let started_at = Instant::now();
+
+    let read_result = platform::run_tool_by_deadline(
+        std::path::Path::new("/bin/sh"),
+        "sh",
+        &["-c", "printf abc; exec >&-; sleep 30"],
+        started_at + std::time::Duration::from_millis(300),
+    );
+
+    assert_eq!(read_result, Err(ClipboardReadError::TimedOut));
+    assert!(started_at.elapsed() < std::time::Duration::from_secs(10));
 }

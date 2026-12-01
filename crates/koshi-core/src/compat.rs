@@ -280,7 +280,8 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 ///   a `Hello`.
 /// - `OpenTransfer` opens a transfer connection to one session with no attach.
 /// - `TransferWaiting` tells a transfer connection that it waits for a free
-///   place among its grant's transfer connections.
+///   place among its grant's transfer connections. A client that closes the
+///   connection, or sends a byte, while it waits is dropped.
 ///
 /// An `Attach` may carry `link_timeout_ms`, and a value below `1000` is
 /// refused. A listener that does not know the field ignores it, and an
@@ -310,10 +311,13 @@ pub const REMOTE_PROTOCOL: Surface = Surface {
 /// such as `20261127T100000Z-3f9a0c1d`, holding the uploaded entries. An
 /// upload in progress is the folder `.staging-<64 hex upload id>`, holding the
 /// entries as far as they arrived, beside its record file
-/// `.staging-<64 hex upload id>.record`. The record is JSON with the fields
-/// `upload_credential`, `transfer_entries` and `staged_relative_paths`. The
-/// router's cleanup reads the stamp and deletes only names of these three
-/// shapes.
+/// `.staging-<64 hex upload id>.record`. The record is JSON. While the bytes
+/// arrive it is `{"Staging": {...}}` with the fields `upload_credential`,
+/// `transfer_entries` and `staged_relative_paths`. Once the upload finished
+/// it is `{"Finished": {...}}` with the fields `upload_credential`,
+/// `transfer_entries`, `finished_folder_name` and `remote_paths`, and it
+/// stays until its finished folder is gone. The router's cleanup reads the
+/// stamp and the record, and deletes only names of these three shapes.
 pub const UPLOAD_FOLDER_FORMAT: Surface = Surface {
     surface_name: "uploads folder format",
     minimum_version: 1,

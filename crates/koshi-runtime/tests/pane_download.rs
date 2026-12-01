@@ -1,6 +1,8 @@
 //! Pane downloads over the control socket, against the real dispatcher: an
 //! offer reaches the terminal it names, the terminal opens it on a transfer
-//! connection and saves it, and the caller reads each step. Also the decline,
+//! connection and saves it, and the caller reads each step. Also a second
+//! transfer connection of that terminal that takes the download over, the
+//! decline,
 //! the withdrawal, the refusals, and the script download that resumes a held
 //! prefix.
 
@@ -8,6 +10,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use common::{
     attach_test_client, get_seeded_tab_and_pane_ids, open_session_connection,
@@ -15,13 +18,14 @@ use common::{
 };
 use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::ids::{ClientId, PaneId, SessionId};
+use koshi_ipc::error::IpcError;
 use koshi_ipc::event::SessionEvent;
 use koshi_ipc::protocol::{
     ConnectionToken, IpcRequest, IpcRequestKind, IpcResponse, IpcResult, RemoteCaller,
 };
 use koshi_ipc::transfer::{
     DownloadOfferUpdate, DownloadRefusal, HeldPrefix, Sha256Digest, TransferEntry,
-    TransferEntryKind, TransferId, TransferReceiverFrame,
+    TransferEntryKind, TransferId, TransferReceiverFrame, TransferSenderFrame,
 };
 use koshi_ipc::transport::Connection;
 use koshi_runtime::runtime::painted_update::SessionFrame;
@@ -171,14 +175,10 @@ fn receive_report(
     held_bytes: &[u8],
 ) {
     std::fs::write(saved_path, held_bytes).expect("write the held bytes");
-    let saved_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(saved_path)
-        .expect("open the saved file");
     let mut receiving_file_by_entry_index = HashMap::from([(
         0,
-        ReceivingFile::from_file(saved_file, held_bytes.len() as u64).expect("a receiving file"),
+        ReceivingFile::from_path(saved_path.to_path_buf(), held_bytes.len() as u64)
+            .expect("a receiving file"),
     )]);
     let (mut frame_reader, mut frame_writer) = transfer_connection.split();
     assert_eq!(
@@ -237,19 +237,112 @@ fn a_pane_download_reaches_the_named_terminal_and_the_caller_reads_each_step() {
         let saved_path = save_folder.path().join("report.pdf");
         receive_report(transfer_connection, report_entry, &saved_path, b"");
 
-        let offer_updates: Vec<DownloadOfferUpdate> = (0..4)
-            .map(|_| cli_connection.recv().expect("an offer update"))
-            .collect();
+        let mut offer_updates: Vec<DownloadOfferUpdate> = Vec::new();
+        while !matches!(
+            offer_updates.last(),
+            Some(DownloadOfferUpdate::Saved { .. })
+        ) {
+            offer_updates.push(cli_connection.recv().expect("an offer update"));
+        }
+        let saved_update = DownloadOfferUpdate::Saved {
+            saved_names: vec!["report.pdf".to_string()],
+        };
+        let each_count_written = vec![
+            DownloadOfferUpdate::Accepted,
+            DownloadOfferUpdate::Progress { held_byte_count: 0 },
+            DownloadOfferUpdate::Progress { held_byte_count: 6 },
+            saved_update.clone(),
+        ];
+        let last_count_written = vec![
+            DownloadOfferUpdate::Accepted,
+            DownloadOfferUpdate::Progress { held_byte_count: 6 },
+            saved_update,
+        ];
+        assert!(
+            offer_updates == each_count_written || offer_updates == last_count_written,
+            "{offer_updates:?}"
+        );
         assert_eq!(
-            offer_updates,
-            vec![
-                DownloadOfferUpdate::Accepted,
-                DownloadOfferUpdate::Progress { held_byte_count: 0 },
-                DownloadOfferUpdate::Progress { held_byte_count: 6 },
-                DownloadOfferUpdate::Saved {
-                    saved_names: vec!["report.pdf".to_string()],
-                },
-            ]
+            std::fs::read(&saved_path).expect("the saved file"),
+            b"report"
+        );
+        (vec![laptop_connection, cli_connection], ())
+    });
+}
+
+#[test]
+fn a_second_transfer_connection_of_the_terminal_takes_over_the_download() {
+    let (_, _, ()) = serve_test_session("pd-take-over", |runtime_directory, session_id, _| {
+        let (_, pane_id) = get_seeded_tab_and_pane_ids(&runtime_directory, session_id);
+        let (_report_folder, report_path) = create_report_folder();
+        let save_folder = tempfile::tempdir().expect("a temporary folder");
+        let (laptop_connection, laptop_client_id) = attach_laptop(&runtime_directory, session_id);
+        let (mut cli_connection, _) = send_offer(
+            &runtime_directory,
+            session_id,
+            pane_id,
+            vec![report_path],
+            Some(laptop_client_id),
+        );
+        let laptop_connection = read_offer_frame(laptop_connection);
+        let open_request = || IpcRequestKind::OpenDownload {
+            download_id: build_download_id(),
+            held_byte_count_by_entry: Vec::new(),
+        };
+        let mut first_transfer_connection = open_session_connection_as(
+            &runtime_directory,
+            session_id,
+            Some(build_remote_caller("alice", true, Some("laptop-ticket"))),
+        );
+        let _ = take_opened_report(exchange_request(
+            &mut first_transfer_connection,
+            open_request(),
+        ));
+
+        let mut second_transfer_connection = open_session_connection_as(
+            &runtime_directory,
+            session_id,
+            Some(build_remote_caller("alice", true, Some("laptop-ticket"))),
+        );
+        let (report_entry, held_byte_count_by_entry) = take_opened_report(exchange_request(
+            &mut second_transfer_connection,
+            open_request(),
+        ));
+        assert_eq!(held_byte_count_by_entry, vec![0]);
+        let (mut first_frame_reader, _first_frame_writer) = first_transfer_connection.split();
+        first_frame_reader.set_deadline(Some(Instant::now() + Duration::from_secs(5)));
+        let mut first_frame_count = 0;
+        let first_end = loop {
+            match first_frame_reader.recv_message_or_binary::<TransferSenderFrame>() {
+                Ok(_) => first_frame_count += 1,
+                Err(receive_error) => break receive_error,
+            }
+        };
+        assert!(matches!(first_end, IpcError::Disconnected), "{first_end:?}");
+        assert!(first_frame_count <= 2, "{first_frame_count}");
+        let saved_path = save_folder.path().join("report.pdf");
+        receive_report(second_transfer_connection, report_entry, &saved_path, b"");
+
+        let mut offer_updates: Vec<DownloadOfferUpdate> = Vec::new();
+        while !matches!(
+            offer_updates.last(),
+            Some(DownloadOfferUpdate::Saved { .. })
+        ) {
+            offer_updates.push(cli_connection.recv().expect("an offer update"));
+        }
+        assert_eq!(
+            offer_updates
+                .iter()
+                .filter(|offer_update| **offer_update == DownloadOfferUpdate::Accepted)
+                .count(),
+            2,
+            "{offer_updates:?}"
+        );
+        assert_eq!(
+            offer_updates.last(),
+            Some(&DownloadOfferUpdate::Saved {
+                saved_names: vec!["report.pdf".to_string()],
+            })
         );
         assert_eq!(
             std::fs::read(&saved_path).expect("the saved file"),

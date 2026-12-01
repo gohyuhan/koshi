@@ -29,7 +29,9 @@ use koshi_ipc::router::{RouterRequestKind, RouterResult};
 use koshi_ipc::tls::connect_tls_stream;
 use koshi_ipc::transfer::{DownloadOfferUpdate, TransferId};
 use koshi_ipc::transport::Connection;
-use koshi_link::download_offer_client::{open_download_offer, DownloadOfferAnswer};
+use koshi_link::download_offer_client::{
+    open_download_offer, DownloadOfferAnswer, DownloadOfferConnection,
+};
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client::fetch_session_overview_from_endpoint;
 
@@ -512,8 +514,10 @@ fn an_unknown_transfer_ticket_and_an_unknown_secret_get_byte_equal_refusals() {
     assert_eq!(ticket_refusal_bytes, expected_refusal_bytes);
 }
 
-#[test]
-fn a_revoke_ends_the_pane_download_offered_to_a_terminal_whose_link_dropped() {
+/// A shared session whose router granted `viewer` a whole-machine token, and
+/// the `koshi download` connection of an offer to the terminal of that grant
+/// whose link dropped, after it read `ReceiverAway`.
+fn offer_download_to_a_terminal_whose_link_dropped() -> (SharedSession, DownloadOfferConnection) {
     let mut shared_session = start_shared_session();
     let connection_token = grant_token(&mut shared_session.router_connection, TokenScope::HostWide);
     let runtime_directory =
@@ -571,6 +575,12 @@ fn a_revoke_ends_the_pane_download_offered_to_a_terminal_whose_link_dropped() {
 
     let (offer_connection, offer_update) = read_offer_update_within_wait(offer_connection);
     assert_eq!(offer_update, DownloadOfferUpdate::ReceiverAway);
+    (shared_session, offer_connection)
+}
+
+#[test]
+fn a_revoke_ends_the_pane_download_offered_to_a_terminal_whose_link_dropped() {
+    let (mut shared_session, offer_connection) = offer_download_to_a_terminal_whose_link_dropped();
 
     let RouterResult::Revoked(revoked_scopes) = send_router_request(
         &mut shared_session.router_connection,
@@ -582,6 +592,17 @@ fn a_revoke_ends_the_pane_download_offered_to_a_terminal_whose_link_dropped() {
         panic!("the revoke is answered Revoked");
     };
     assert_eq!(revoked_scopes, vec![TokenScope::HostWide]);
+
+    let (_, offer_update) = read_offer_update_within_wait(offer_connection);
+    assert_eq!(offer_update, DownloadOfferUpdate::ReceiverLeft);
+}
+
+#[test]
+fn a_grant_that_replaces_the_token_ends_the_pane_download_offered_to_a_terminal_whose_link_dropped()
+{
+    let (mut shared_session, offer_connection) = offer_download_to_a_terminal_whose_link_dropped();
+
+    grant_token(&mut shared_session.router_connection, TokenScope::HostWide);
 
     let (_, offer_update) = read_offer_update_within_wait(offer_connection);
     assert_eq!(offer_update, DownloadOfferUpdate::ReceiverLeft);

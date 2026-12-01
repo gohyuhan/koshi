@@ -120,7 +120,6 @@ fn list_notice_texts(client: &Client) -> Vec<String> {
 /// The end of an attempt of the test offer into
 /// `/home/user/Downloads`.
 fn build_ended_attempt(
-    has_moved_bytes: bool,
     attempt_result: Result<Vec<String>, DownloadAttemptError>,
 ) -> EndedDownloadAttempt {
     EndedDownloadAttempt {
@@ -129,7 +128,6 @@ fn build_ended_attempt(
             Some(PathBuf::from("/home/user/Downloads")),
             test_download_id(),
         )),
-        has_moved_bytes,
         attempt_result,
     }
 }
@@ -425,7 +423,7 @@ fn a_saved_attempt_posts_the_saved_names_and_the_download_folder() {
 
     test_pane_download.uplink.handle_ended_download_attempt(
         &mut client,
-        build_ended_attempt(true, Ok(vec!["report (1).pdf".to_string()])),
+        build_ended_attempt(Ok(vec!["report (1).pdf".to_string()])),
     );
 
     assert_eq!(
@@ -444,12 +442,9 @@ fn a_failed_attempt_posts_the_failure_and_declines_with_it() {
 
     test_pane_download.uplink.handle_ended_download_attempt(
         &mut client,
-        build_ended_attempt(
-            true,
-            Err(DownloadAttemptError::Failed {
-                transfer_failure: TransferFailure::HashMismatch { entry_index: 0 },
-            }),
-        ),
+        build_ended_attempt(Err(DownloadAttemptError::Failed {
+            transfer_failure: TransferFailure::HashMismatch { entry_index: 0 },
+        })),
     );
 
     assert_eq!(
@@ -472,12 +467,10 @@ fn a_lost_connection_that_moved_bytes_starts_the_next_attempt_at_once() {
 
     test_pane_download.uplink.handle_ended_download_attempt(
         &mut client,
-        build_ended_attempt(
-            true,
-            Err(DownloadAttemptError::ConnectionLost {
-                error_detail: "the connection to the session ended".to_string(),
-            }),
-        ),
+        build_ended_attempt(Err(DownloadAttemptError::ConnectionLost {
+            error_detail: "the connection to the session ended".to_string(),
+            has_moved_bytes: true,
+        })),
     );
 
     assert_eq!(
@@ -495,12 +488,10 @@ fn a_lost_connection_that_moved_no_bytes_fails_once_the_link_timeout_passes() {
 
     test_pane_download.uplink.handle_ended_download_attempt(
         &mut client,
-        build_ended_attempt(
-            false,
-            Err(DownloadAttemptError::ConnectionLost {
-                error_detail: "the connection to the session ended".to_string(),
-            }),
-        ),
+        build_ended_attempt(Err(DownloadAttemptError::ConnectionLost {
+            error_detail: "the connection to the session ended".to_string(),
+            has_moved_bytes: false,
+        })),
     );
     let next_wakeup = test_pane_download
         .uplink
@@ -543,12 +534,10 @@ fn a_lost_link_clears_the_give_up_moment() {
     test_pane_download.hold_receiving_offer();
     test_pane_download.uplink.handle_ended_download_attempt(
         &mut client,
-        build_ended_attempt(
-            false,
-            Err(DownloadAttemptError::ConnectionLost {
-                error_detail: "the connection to the session ended".to_string(),
-            }),
-        ),
+        build_ended_attempt(Err(DownloadAttemptError::ConnectionLost {
+            error_detail: "the connection to the session ended".to_string(),
+            has_moved_bytes: false,
+        })),
     );
 
     test_pane_download.uplink.note_link_lost(&mut client);
@@ -571,12 +560,9 @@ fn a_failure_with_no_link_holds_its_decline_until_the_link_comes_back() {
 
     test_pane_download.uplink.handle_ended_download_attempt(
         &mut client,
-        build_ended_attempt(
-            true,
-            Err(DownloadAttemptError::Failed {
-                transfer_failure: TransferFailure::HashMismatch { entry_index: 0 },
-            }),
-        ),
+        build_ended_attempt(Err(DownloadAttemptError::Failed {
+            transfer_failure: TransferFailure::HashMismatch { entry_index: 0 },
+        })),
     );
     let sent_with_no_link = test_pane_download.take_sent_request_kinds();
     test_pane_download
@@ -622,7 +608,7 @@ fn the_end_of_an_attempt_for_an_offer_no_longer_held_posts_and_sends_nothing() {
 
     test_pane_download.uplink.handle_ended_download_attempt(
         &mut client,
-        build_ended_attempt(true, Ok(vec!["report.pdf".to_string()])),
+        build_ended_attempt(Ok(vec!["report.pdf".to_string()])),
     );
 
     assert_eq!(list_notice_texts(&client), Vec::<String>::new());

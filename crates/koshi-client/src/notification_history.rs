@@ -1315,9 +1315,6 @@ impl NotificationHistory {
     }
 }
 
-/// `received_entry` with its text stripped of every character
-/// [`sanitize_text_to_byte_count`] removes and cut to
-/// [`MAX_NOTIFICATION_TEXT_BYTE_COUNT`] bytes.
 /// The download offer `notification_entry` asks about, or `None` for an
 /// entry about anything else.
 fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<TransferId> {
@@ -1329,6 +1326,9 @@ fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<Tr
     }
 }
 
+/// `received_entry` with its text stripped of every character
+/// [`sanitize_text_to_byte_count`] removes and cut to
+/// [`MAX_NOTIFICATION_TEXT_BYTE_COUNT`] bytes.
 fn sanitize_received_entry(mut received_entry: NotificationEntry) -> NotificationEntry {
     received_entry.text =
         sanitize_text_to_byte_count(&received_entry.text, MAX_NOTIFICATION_TEXT_BYTE_COUNT);

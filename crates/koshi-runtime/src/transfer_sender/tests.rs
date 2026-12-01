@@ -44,7 +44,8 @@ fn a_folder_or_a_file_that_shrank_after_the_walk_holds_nothing() {
     std::fs::create_dir(&docs_folder).expect("make docs");
     std::fs::write(docs_folder.join("a.txt"), b"abcdef").expect("write a.txt");
     let transfer_inventory =
-        build_transfer_inventory(std::slice::from_ref(&docs_folder)).expect("an inventory");
+        build_transfer_inventory(std::slice::from_ref(&docs_folder), &AtomicBool::new(false))
+            .expect("an inventory");
     std::fs::write(docs_folder.join("a.txt"), b"ab").expect("shrink a.txt");
 
     assert_eq!(

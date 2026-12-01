@@ -67,7 +67,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -956,7 +956,13 @@ fn serve_transfer_hello(
         remote_caller,
         transfer_place_wait,
     } = remote_session_opening;
-    let is_place_held = wait_for_transfer_place(&mut writer, transfer_place_wait);
+    let is_place_held = wait_for_transfer_place(
+        &mut writer,
+        transfer_place_wait,
+        &control_stream,
+        dispatcher_events_sender,
+        remote_connection_id,
+    );
     if !is_place_held
         || send_remote_frame(
             &mut writer,
@@ -991,13 +997,24 @@ fn serve_transfer_hello(
 /// [`RemoteServerFrame::TransferWaiting`] to `writer`, then block until the
 /// dispatcher hands the place over.
 ///
+/// While the connection waits, a thread peeks at `control_stream` with no
+/// read timeout. The end of the stream, a read error, or a byte the client
+/// sends before the wait ends reports the connection numbered
+/// `remote_connection_id` ended, and the dispatcher drops it, which ends the
+/// wait. After the wait ends, that thread reports nothing and ends at the
+/// next byte or at the end of the stream.
+///
 /// `true` once the connection holds its place: at once for `None`, and when
-/// the receiver yields. `false` when the frame cannot be written or the
-/// dispatcher dropped the connection while it waited: a revoke, or the end of
-/// the attach whose ticket opened it.
+/// the receiver yields. `false` when the frame cannot be written, the
+/// peeking thread cannot start, or the dispatcher dropped the connection
+/// while it waited: a revoke, the end of the attach whose ticket opened it,
+/// or a client that left.
 fn wait_for_transfer_place(
     writer: &mut impl Write,
     transfer_place_wait: Option<Receiver<()>>,
+    control_stream: &TcpStream,
+    dispatcher_events_sender: &Sender<RouterEvent>,
+    remote_connection_id: u64,
 ) -> bool {
     let Some(transfer_place_receiver) = transfer_place_wait else {
         return true;
@@ -1012,7 +1029,28 @@ fn wait_for_transfer_place(
     {
         return false;
     }
-    transfer_place_receiver.recv().is_ok()
+    let Ok(watched_stream) = control_stream.try_clone() else {
+        return false;
+    };
+    let is_wait_over = Arc::new(AtomicBool::new(false));
+    let watcher_wait_over = Arc::clone(&is_wait_over);
+    let watcher_events_sender = dispatcher_events_sender.clone();
+    let spawn_result = std::thread::Builder::new()
+        .name("koshi-transfer-wait".to_string())
+        .spawn(move || {
+            let _ = watched_stream.set_read_timeout(None);
+            let mut peeked_byte = [0u8; 1];
+            let _ = watched_stream.peek(&mut peeked_byte);
+            if !watcher_wait_over.load(Ordering::SeqCst) {
+                report_remote_connection_ended(&watcher_events_sender, remote_connection_id);
+            }
+        });
+    if spawn_result.is_err() {
+        return false;
+    }
+    let is_place_held = transfer_place_receiver.recv().is_ok();
+    is_wait_over.store(true, Ordering::SeqCst);
+    is_place_held
 }
 
 /// Serve an admitted connection: list the sessions its secret reaches, as
@@ -1053,7 +1091,13 @@ fn serve_admitted_remote_connection(
         remote_caller,
         transfer_place_wait,
     } = remote_session_opening;
-    if !wait_for_transfer_place(&mut writer, transfer_place_wait) {
+    if !wait_for_transfer_place(
+        &mut writer,
+        transfer_place_wait,
+        &control_stream,
+        dispatcher_events_sender,
+        admitted_connection.remote_connection_id,
+    ) {
         report_remote_connection_ended(
             dispatcher_events_sender,
             admitted_connection.remote_connection_id,

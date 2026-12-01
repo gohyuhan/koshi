@@ -398,7 +398,8 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
             held_prefixes: vec![crate::transfer::HeldPrefix {
                 relative_path: "report.pdf".to_string(),
                 held_byte_count: 1024,
-                prefix_sha256: crate::transfer::Sha256Digest::from_bytes([3; 32]),
+                prefix_sha256: serde_json::from_value(serde_json::json!("03".repeat(32)))
+                    .expect("a digest"),
             }],
         },
         IpcRequestKind::Commit,
@@ -540,6 +541,9 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
         },
         IpcResult::UploadRefused {
             upload_refusal: crate::transfer::UploadRefusal::NotAllowed,
+        },
+        IpcResult::UploadAlreadyFinished {
+            remote_paths: vec!["/home/user/uploads/x/shot.png".to_string()],
         },
         IpcResult::DownloadOffered {
             receiving_client_label: "alice (laptop)".to_string(),

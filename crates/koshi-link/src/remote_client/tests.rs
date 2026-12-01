@@ -1407,7 +1407,7 @@ fn a_refused_listing_carries_the_sentence_the_server_sent() {
 
     let refusal = list_remote_sessions(&mut remote_link).expect_err("the listing is refused");
 
-    let CliError::Runtime { detail } = refusal else {
+    let DialError::Refused(CliError::Runtime { detail }) = refusal else {
         panic!("a refusal the server sent is a runtime failure, not a transport one");
     };
     assert_eq!(detail, "the session is gone");
@@ -1421,8 +1421,8 @@ fn a_welcome_where_a_listing_belongs_is_refused() {
 
     let refusal = list_remote_sessions(&mut remote_link).expect_err("a welcome is not a listing");
 
-    let CliError::IpcUnavailable { detail } = refusal else {
-        panic!("a frame this request cannot use is a transport failure, not a runtime one");
+    let DialError::Refused(CliError::IpcUnavailable { detail }) = refusal else {
+        panic!("a frame this request cannot use is a refused transport failure");
     };
     assert_eq!(
         detail,
@@ -1436,8 +1436,8 @@ fn a_server_that_hangs_up_before_it_answers_reports_the_peer_disconnected() {
 
     let refusal = list_remote_sessions(&mut remote_link).expect_err("nothing answers");
 
-    let CliError::IpcUnavailable { detail } = refusal else {
-        panic!("a link that ended is a transport failure");
+    let DialError::Unreachable(CliError::IpcUnavailable { detail }) = refusal else {
+        panic!("a link that ended is a transport failure a new dial can get past");
     };
     assert_eq!(detail, "ipc peer disconnected");
 }
@@ -1811,7 +1811,7 @@ fn a_refused_listing_loses_what_a_terminal_would_act_on() {
 
     let refusal = list_remote_sessions(&mut remote_link).expect_err("the listing is refused");
 
-    let CliError::Runtime { detail } = refusal else {
+    let DialError::Refused(CliError::Runtime { detail }) = refusal else {
         panic!("a refusal the server sent is a runtime failure, not a transport one");
     };
     assert_eq!(detail, "[2Jthe session is gone");

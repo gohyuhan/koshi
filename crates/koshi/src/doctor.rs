@@ -249,8 +249,9 @@ pub struct DoctorContext {
     /// or a file could not be read. `None` when this machine reports no home
     /// directory.
     pub finished_uploads: Option<Result<FinishedUploads, String>>,
-    /// `koshi.kdl`'s `file-transfer.upload-cleanup-days`: `None` keeps every
-    /// upload.
+    /// `koshi.kdl`'s `file-transfer.upload-cleanup-days` as the router's
+    /// cleaner reads it ([`koshi_link::config::resolve_upload_cleanup_days`]):
+    /// `None` keeps every upload.
     pub upload_cleanup_days: Option<u32>,
 }
 
@@ -284,6 +285,8 @@ impl DoctorContext {
             Some(data_directory) => load_standing_grant_count(&data_directory, SystemTime::now()),
             None => Err("this machine reports no home directory".to_string()),
         };
+        let upload_cleanup_days =
+            koshi_link::config::resolve_upload_cleanup_days(&loaded_app_config);
         let router_remote_status = match runtime_directory.as_deref() {
             Some(runtime_directory) => query_running_router_remote_status(
                 runtime_directory,
@@ -353,7 +356,7 @@ impl DoctorContext {
                 measure_finished_uploads(&uploads_directory)
                     .map_err(|measure_error| measure_error.to_string())
             }),
-            upload_cleanup_days: server_config.upload_cleanup_days,
+            upload_cleanup_days,
         }
     }
 }
@@ -1062,10 +1065,6 @@ fn format_single_line(message_text: String) -> String {
     message_text.replace(['\n', '\r'], " ")
 }
 
-/// The answer a check gives when this machine reports no home directory, so
-/// the directory it is about has no location at all. `"config"` gives the
-/// reason `"this machine reports no home directory, so koshi finds no config
-/// directory"`.
 /// The uploads check: how many finished uploads this machine holds, their
 /// size, and how long each stays.
 ///
@@ -1098,6 +1097,10 @@ fn check_uploads(doctor_context: &DoctorContext) -> DoctorOutcome {
     ))
 }
 
+/// The answer a check gives when this machine reports no home directory, so
+/// the directory it is about has no location at all. `"config"` gives the
+/// reason `"this machine reports no home directory, so koshi finds no config
+/// directory"`.
 fn build_no_home_directory_outcome(directory_kind: &str) -> DoctorOutcome {
     DoctorOutcome::build_failure_outcome(
         format!(

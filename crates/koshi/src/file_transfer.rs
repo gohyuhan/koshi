@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use koshi_client::attach::RedialSchedule;
 use koshi_config::layer::PartialKoshiConfig;
 use koshi_core::byte_count::format_byte_count;
 use koshi_core::ids::ClientId;
@@ -35,8 +36,10 @@ use koshi_link::download_receiver::{
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client;
-use koshi_link::remote_client::{self, REPLY_TIMEOUT_DURATION};
+use koshi_link::remote_client::{self, DialError, REPLY_TIMEOUT_DURATION};
 use koshi_link::upload_sender::{send_upload, UploadSendError};
+use koshi_paths::name_lock::NameLockFile;
+use koshi_runtime::attempt_progress::AttemptProgress;
 use koshi_runtime::transfer_inventory::build_transfer_inventory;
 use koshi_runtime::transfer_sender::TransferSendError;
 
@@ -45,6 +48,10 @@ mod tests;
 
 /// The least time between two progress lines on standard error: 250 ms.
 const PROGRESS_LINE_INTERVAL_DURATION: Duration = Duration::from_millis(250);
+
+/// The file in this user's koshi state folder whose bytes stand for the names
+/// that running `koshi download --remote` commands save.
+const DOWNLOAD_NAME_LOCK_FILE_NAME: &str = "download-names.lock";
 
 /// Offer `local_paths`, files and folders of this machine, to one terminal
 /// attached to the session of the pane `in_session_context` names: the
@@ -130,7 +137,7 @@ pub fn run_pane_download(
             match offer_update {
                 DownloadOfferUpdate::Accepted => {
                     has_accepted = true;
-                    progress_line.start_rate(0);
+                    progress_line.restart_rate();
                 }
                 DownloadOfferUpdate::ReceiverAway => {
                     progress_line.clear();
@@ -193,6 +200,29 @@ pub fn run_pane_download(
     }
 }
 
+/// Open `download-names.lock` in this user's koshi state folder, creating
+/// the folder when it is missing ([`NameLockFile`]).
+///
+/// # Errors
+/// [`CliError::Runtime`] when this machine reports no home folder, or the
+/// folder or the file cannot be made or opened.
+fn open_download_name_lock_file() -> Result<NameLockFile, CliError> {
+    let Some(state_directory) = koshi_paths::resolve_state_directory() else {
+        return Err(CliError::Runtime {
+            detail: "this machine reports no home directory, so koshi has no state folder for the lock of its downloads".to_string(),
+        });
+    };
+    let build_lock_error = |lock_error: std::io::Error| CliError::Runtime {
+        detail: format!(
+            "the download lock file in {} cannot be opened: {lock_error}",
+            state_directory.display()
+        ),
+    };
+    std::fs::create_dir_all(&state_directory).map_err(build_lock_error)?;
+    NameLockFile::open(&state_directory.join(DOWNLOAD_NAME_LOCK_FILE_NAME))
+        .map_err(build_lock_error)
+}
+
 /// Copy `remote_paths`, files and folders of the server `server_reference`
 /// names, into `destination_directory`, else `download-folder` of
 /// `app_config_layer`, else the download folder of the OS. A relative path
@@ -202,16 +232,24 @@ pub fn run_pane_download(
 /// Each attempt dials the server, lists the sessions its token reaches, and
 /// opens a transfer connection to the first one.
 /// The files arrive in `.<name>.koshi-partial` beside their destination
-/// ([`receive_requested_download`]). A connection that ends after the
-/// attempt received bytes starts the next attempt at once, which resumes
-/// from the held bytes. Each saved path prints on standard output.
+/// ([`receive_requested_download`]). The run holds a lock for each
+/// top-level name it saves, in `download-names.lock` in this user's koshi
+/// state folder. A connection that ends starts the next attempt after a
+/// pause, as `config-docs/cli.md` states: 1 second, then 2, 4, 8 and 8 for
+/// each attempt after it that moves no byte, inside 120 seconds. That attempt
+/// resumes from the held bytes. Each saved path prints on standard
+/// output.
 ///
 /// # Errors
 /// [`CliError::InvalidArgs`] when no download folder is known.
-/// [`CliError::Runtime`] for a token that reaches one session
+/// [`CliError::Runtime`] for a lock file that cannot be opened, a token that
+/// reaches one session
 /// (`this token reaches one session; koshi download --remote needs a token
 /// for the whole machine`), a server that runs no session the token
-/// reaches, a refusal, and a failure. What the dial gives.
+/// reaches, a refusal, and a failure. A refused dial, a first dial that cannot
+/// reach the server, and an attempt that still fails when its next pause
+/// would end 120 seconds or more after the drop end the run with their
+/// error.
 pub fn run_remote_download(
     server_reference: &str,
     certificate_fingerprint_text: Option<&str>,
@@ -233,18 +271,29 @@ pub fn run_remote_download(
     let link_timeout = Duration::from_millis(u64::from(client_config.remote_link_timeout_ms));
     let download_subject = format_transfer_subject(&list_path_names(remote_paths));
     let download_id = generate_transfer_id()?;
-    let mut download_receiving =
-        DownloadReceiving::for_requested_download(download_directory, should_replace);
+    let name_lock_file = open_download_name_lock_file()?;
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory,
+        should_replace,
+        name_lock_file,
+    );
     let mut progress_line = ProgressLine::for_standard_error();
+    let mut redial_schedule: Option<RedialSchedule> = None;
     loop {
-        let (mut frame_reader, mut frame_writer) = open_remote_attempt(
+        let (mut frame_reader, mut frame_writer) = match open_remote_attempt(
             server_reference,
             certificate_fingerprint_text,
             "download",
             link_timeout,
-        )?;
-        let mut has_moved_bytes = false;
-        progress_line.start_rate(0);
+        ) {
+            Ok(transfer_halves) => transfer_halves,
+            Err(dial_error) => {
+                wait_after_dial_failure(&mut redial_schedule, "download", dial_error)?;
+                continue;
+            }
+        };
+        let mut attempt_progress = AttemptProgress::default();
+        progress_line.restart_rate();
         let receive_result = receive_requested_download(
             &mut frame_reader,
             &mut frame_writer,
@@ -252,7 +301,7 @@ pub fn run_remote_download(
             remote_paths,
             &mut download_receiving,
             |held_byte_count| {
-                has_moved_bytes = true;
+                attempt_progress.record_held_byte_count(held_byte_count);
                 progress_line.update_progress(&download_subject, held_byte_count, 0);
             },
         );
@@ -264,7 +313,16 @@ pub fn run_remote_download(
                 }
                 return Ok(());
             }
-            Err(DownloadReceiveError::LinkEnded) if has_moved_bytes => {}
+            Err(link_ended @ DownloadReceiveError::LinkEnded) => {
+                wait_for_redial(
+                    &mut redial_schedule,
+                    attempt_progress.has_moved_bytes(),
+                    "download",
+                    CliError::Runtime {
+                        detail: link_ended.to_string(),
+                    },
+                )?;
+            }
             Err(DownloadReceiveError::Refused {
                 download_refusal: DownloadRefusal::NotAllowed,
             }) => return Err(build_one_session_token_refusal("download")),
@@ -284,14 +342,16 @@ pub fn run_remote_download(
 /// The paths are walked once ([`build_transfer_inventory`]). Each attempt
 /// opens a transfer connection as [`run_remote_download`] does and sends the
 /// bytes the server does not hold ([`send_upload`]). A connection that ends
-/// after the attempt moved bytes starts the next attempt at once. The final
-/// path of each top-level entry on the server prints on standard output.
+/// starts the next attempt after the pauses [`run_remote_download`] names. The final path of
+/// each top-level entry on the server prints on standard output.
 ///
 /// # Errors
 /// [`CliError::InvalidArgs`] for a path that cannot be walked.
 /// [`CliError::Runtime`] for a token that reaches one session, a server
-/// that runs no session the token reaches, a refusal, and a failure. What
-/// the dial gives.
+/// that runs no session the token reaches, a refusal, and a failure. A
+/// refused dial, a first dial that cannot reach the server, and an attempt
+/// that still fails when its next pause would end 120 seconds or more after
+/// the drop end the run with their error.
 pub fn run_remote_upload(
     server_reference: &str,
     certificate_fingerprint_text: Option<&str>,
@@ -300,9 +360,12 @@ pub fn run_remote_upload(
 ) -> Result<(), CliError> {
     let client_config = resolve_client_config(app_config_layer.cloned());
     let link_timeout = Duration::from_millis(u64::from(client_config.remote_link_timeout_ms));
+    let should_stop = AtomicBool::new(false);
     let upload_inventory =
-        build_transfer_inventory(local_paths).map_err(|inventory_error| CliError::InvalidArgs {
-            detail: inventory_error.to_string(),
+        build_transfer_inventory(local_paths, &should_stop).map_err(|inventory_error| {
+            CliError::InvalidArgs {
+                detail: inventory_error.to_string(),
+            }
         })?;
     let upload_subject = format_transfer_subject(
         &local_paths
@@ -311,17 +374,23 @@ pub fn run_remote_upload(
             .collect::<Vec<String>>(),
     );
     let upload_id = generate_transfer_id()?;
-    let should_stop = AtomicBool::new(false);
     let mut progress_line = ProgressLine::for_standard_error();
+    let mut redial_schedule: Option<RedialSchedule> = None;
     loop {
-        let (mut frame_reader, mut frame_writer) = open_remote_attempt(
+        let (mut frame_reader, mut frame_writer) = match open_remote_attempt(
             server_reference,
             certificate_fingerprint_text,
             "upload",
             link_timeout,
-        )?;
-        let mut has_moved_bytes = false;
-        progress_line.start_rate(0);
+        ) {
+            Ok(transfer_halves) => transfer_halves,
+            Err(dial_error) => {
+                wait_after_dial_failure(&mut redial_schedule, "upload", dial_error)?;
+                continue;
+            }
+        };
+        let mut attempt_progress = AttemptProgress::default();
+        progress_line.restart_rate();
         let send_result = send_upload(
             &mut frame_reader,
             &mut frame_writer,
@@ -329,7 +398,7 @@ pub fn run_remote_upload(
             &upload_inventory,
             &should_stop,
             |held_byte_count| {
-                has_moved_bytes = true;
+                attempt_progress.record_held_byte_count(held_byte_count);
                 progress_line.update_progress(
                     &upload_subject,
                     held_byte_count,
@@ -345,8 +414,16 @@ pub fn run_remote_upload(
                 }
                 return Ok(());
             }
-            Err(UploadSendError::Sending(TransferSendError::LinkEnded { .. }))
-                if has_moved_bytes => {}
+            Err(link_ended @ UploadSendError::Sending(TransferSendError::LinkEnded { .. })) => {
+                wait_for_redial(
+                    &mut redial_schedule,
+                    attempt_progress.has_moved_bytes(),
+                    "upload",
+                    CliError::Runtime {
+                        detail: link_ended.to_string(),
+                    },
+                )?;
+            }
             Err(UploadSendError::Refused {
                 upload_refusal: UploadRefusal::NotAllowed,
             }) => return Err(build_one_session_token_refusal("upload")),
@@ -366,29 +443,33 @@ pub fn run_remote_upload(
 /// `verb_name` is `download` or `upload`.
 ///
 /// # Errors
-/// [`CliError::Runtime`] reading `desk runs no session that this token
-/// reaches; start one there` for a server that lists no session. What the
-/// dial gives.
+/// [`DialError::Refused`] carrying what [`remote_client::resolve_server`]
+/// gives, and carrying [`CliError::Runtime`] reading `desk runs no session
+/// that this token reaches; start one there` for a server that lists no
+/// session. What [`remote_client::connect_saved_server`],
+/// [`remote_client::list_remote_sessions`] and
+/// [`remote_client::open_remote_transfer`] give.
 fn open_remote_attempt(
     server_reference: &str,
     certificate_fingerprint_text: Option<&str>,
     verb_name: &str,
     link_timeout: Duration,
-) -> Result<(FrameReader, FrameWriter), CliError> {
+) -> Result<(FrameReader, FrameWriter), DialError> {
     let resolved_server =
-        remote_client::resolve_server(server_reference, certificate_fingerprint_text)?;
+        remote_client::resolve_server(server_reference, certificate_fingerprint_text)
+            .map_err(DialError::Refused)?;
     let (mut remote_link, saved_server_record) =
         remote_client::connect_saved_server(&resolved_server, None, Some(REPLY_TIMEOUT_DURATION))?;
     let remote_session_rows = remote_client::list_remote_sessions(&mut remote_link)?;
     let Some(first_session_row) = remote_session_rows.first() else {
-        return Err(CliError::Runtime {
+        return Err(DialError::Refused(CliError::Runtime {
             detail: format!(
                 "{} runs no session that this token reaches; start one there",
                 remote_client::format_saved_server_label(&saved_server_record)
             ),
-        });
+        }));
     };
-    let transfer_halves = remote_client::open_remote_transfer(
+    remote_client::open_remote_transfer(
         remote_link,
         &saved_server_record.server_address,
         &SessionSelector::SessionId(first_session_row.session_id),
@@ -399,8 +480,73 @@ fn open_remote_attempt(
                  run; waiting for one to end"
             );
         },
-    )?;
-    Ok(transfer_halves)
+    )
+}
+
+/// Wait for the next dial of a `koshi <verb_name> --remote` run whose dial
+/// failed with `dial_error`, as [`wait_for_redial`] says for an attempt that
+/// moved no bytes.
+///
+/// # Errors
+/// At once, the error [`DialError::Refused`] carries, and the error
+/// [`DialError::Unreachable`] carries while `redial_schedule` is `None`:
+/// no transfer connection of the run has ended yet. What [`wait_for_redial`]
+/// gives.
+fn wait_after_dial_failure(
+    redial_schedule: &mut Option<RedialSchedule>,
+    verb_name: &str,
+    dial_error: DialError,
+) -> Result<(), CliError> {
+    match dial_error {
+        DialError::Refused(dial_refusal) => Err(dial_refusal),
+        DialError::Unreachable(dial_failure) if redial_schedule.is_none() => Err(dial_failure),
+        DialError::Unreachable(dial_failure) | DialError::Restarting(dial_failure) => {
+            wait_for_redial(redial_schedule, false, verb_name, dial_failure)
+        }
+    }
+}
+
+/// Schedule the next dial of a `koshi <verb_name> --remote` run whose
+/// attempt ended with `attempt_error`, then wait until that dial is due.
+///
+/// While `redial_schedule` is `None`, and after an attempt that moved bytes
+/// (`has_moved_bytes`), a new [`RedialSchedule`] starts at the end: its
+/// dial is due 1 second later. Every other end widens the pause of
+/// `redial_schedule` ([`RedialSchedule::schedule_next_dial`]): 2 seconds,
+/// 4, 8, then 8, inside 120 seconds of the schedule's start. Standard error
+/// gets `koshi download: the connection to the session ended; dialing
+/// again`.
+///
+/// # Errors
+/// `attempt_error`, with no wait, when the widened pause would end 120
+/// seconds or more after the schedule's start.
+fn wait_for_redial(
+    redial_schedule: &mut Option<RedialSchedule>,
+    has_moved_bytes: bool,
+    verb_name: &str,
+    attempt_error: CliError,
+) -> Result<(), CliError> {
+    let ended_at = Instant::now();
+    let mut next_redial_schedule = match *redial_schedule {
+        Some(mut current_redial_schedule) if !has_moved_bytes => {
+            if !current_redial_schedule.schedule_next_dial(ended_at) {
+                return Err(attempt_error);
+            }
+            current_redial_schedule
+        }
+        _ => RedialSchedule::from_link_drop_at(ended_at),
+    };
+    eprintln!("koshi {verb_name}: {attempt_error}; dialing again");
+    let mut current_time = ended_at;
+    while !next_redial_schedule.start_due_dial(current_time) {
+        let Some(wakeup_duration) = next_redial_schedule.compute_next_wakeup(current_time) else {
+            break;
+        };
+        std::thread::sleep(wakeup_duration);
+        current_time = Instant::now();
+    }
+    *redial_schedule = Some(next_redial_schedule);
+    Ok(())
 }
 
 /// The refusal a token that reaches one session gets from `koshi <verb_name>
@@ -535,9 +681,10 @@ impl ProgressLine {
         eprintln!("{line_text}");
     }
 
-    /// Count the rate from now, with `held_byte_count` bytes held.
-    fn start_rate(&mut self, held_byte_count: u64) {
-        self.rate_start = Some((Instant::now(), held_byte_count));
+    /// Count the rate from the next progress line on, with the bytes held
+    /// that the next progress line names.
+    fn restart_rate(&mut self) {
+        self.rate_start = None;
     }
 
     /// Write the progress of `progress_label` in place of the last one

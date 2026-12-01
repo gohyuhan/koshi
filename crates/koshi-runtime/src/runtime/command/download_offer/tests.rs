@@ -109,6 +109,8 @@ fn attach_test_client(
 struct OfferCaller {
     /// The updates the offer sends.
     update_receiver: Receiver<DownloadOfferUpdate>,
+    /// The held byte count the offer's connection has not written yet.
+    pending_progress: PendingOfferProgress,
     /// The answer to the offer.
     response_receiver: Receiver<IpcResult>,
 }
@@ -148,6 +150,7 @@ fn offer_report(
 ) -> OfferCaller {
     let (update_sender, update_receiver) = mpsc::channel();
     let (response_sender, response_receiver) = mpsc::channel();
+    let pending_progress = PendingOfferProgress::default();
     runtime.offer_download(DownloadOfferRequest {
         download_id,
         pane_id,
@@ -159,10 +162,12 @@ fn offer_report(
         offer_summary: build_report_summary(),
         offer_binding_id,
         update_sender,
+        pending_progress: pending_progress.clone(),
         response_sender,
     });
     OfferCaller {
         update_receiver,
+        pending_progress,
         response_receiver,
     }
 }
@@ -747,7 +752,7 @@ fn a_decline_from_the_offered_terminal_ends_the_offer_with_declined() {
 }
 
 #[test]
-fn an_open_checks_the_ticket_the_offer_and_a_running_transfer() {
+fn an_open_checks_the_ticket_and_the_offer_and_takes_over_a_running_transfer() {
     let (mut runtime, laptop_client_id, _laptop_queue, _pane_id, offer_caller) =
         build_runtime_with_laptop_offer();
     let (desk_client_id, _desk_queue) = attach_test_client(
@@ -763,26 +768,28 @@ fn an_open_checks_the_ticket_the_offer_and_a_running_transfer() {
         runtime
             .open_download(
                 build_download_id(1),
-                &ConnectionToken::from_secret("unknown-ticket")
+                &ConnectionToken::from_secret("unknown-ticket"),
+                7
             )
             .map(|_| ()),
         Err(DownloadRefusal::NotAllowed)
     );
     assert_eq!(
         runtime
-            .open_download(build_download_id(2), &laptop_ticket)
+            .open_download(build_download_id(2), &laptop_ticket, 7)
             .map(|_| ()),
         Err(DownloadRefusal::OfferNotFound)
     );
     assert_eq!(
         runtime
-            .open_download(build_download_id(1), &desk_ticket)
+            .open_download(build_download_id(1), &desk_ticket, 7)
             .map(|_| ()),
         Err(DownloadRefusal::OfferForAnotherClient)
     );
     let opened_download = runtime
-        .open_download(build_download_id(1), &laptop_ticket)
+        .open_download(build_download_id(1), &laptop_ticket, 7)
         .expect("the laptop opens its offer");
+    assert_eq!(opened_download.replaced_connection_number, None);
     assert_eq!(
         opened_download.source_paths,
         vec!["/home/user/report.pdf".to_string()]
@@ -798,17 +805,33 @@ fn an_open_checks_the_ticket_the_offer_and_a_running_transfer() {
         offer_caller.update_receiver.try_recv(),
         Ok(DownloadOfferUpdate::Accepted)
     );
+    let taken_over_download = runtime
+        .open_download(build_download_id(1), &laptop_ticket, 8)
+        .expect("a second connection of the laptop takes over");
+    assert_eq!(taken_over_download.replaced_connection_number, Some(7));
+    assert!(opened_download.transfer_stop.load(Ordering::SeqCst));
+    assert!(!taken_over_download.transfer_stop.load(Ordering::SeqCst));
     assert_eq!(
-        runtime
-            .open_download(build_download_id(1), &laptop_ticket)
-            .map(|_| ()),
-        Err(DownloadRefusal::AlreadyRunning)
+        offer_caller.update_receiver.try_recv(),
+        Ok(DownloadOfferUpdate::Accepted)
     );
 
-    runtime.end_download_transfer(build_download_id(1), DownloadTransferEnd::LinkEnded);
+    runtime.end_download_transfer(
+        build_download_id(1),
+        7,
+        DownloadTransferEnd::Saved {
+            saved_names: vec!["report.pdf".to_string()],
+        },
+    );
+    assert_eq!(
+        offer_caller.update_receiver.try_recv(),
+        Err(TryRecvError::Empty)
+    );
+    runtime.end_download_transfer(build_download_id(1), 8, DownloadTransferEnd::LinkEnded);
     let reopened_download = runtime
-        .open_download(build_download_id(1), &laptop_ticket)
+        .open_download(build_download_id(1), &laptop_ticket, 9)
         .expect("an ended connection lets the laptop open the offer again");
+    assert_eq!(reopened_download.replaced_connection_number, None);
     reopened_download
         .offer_binding
         .send_update(DownloadOfferUpdate::Progress { held_byte_count: 3 });
@@ -819,6 +842,27 @@ fn an_open_checks_the_ticket_the_offer_and_a_running_transfer() {
     assert_eq!(
         offer_caller.update_receiver.try_recv(),
         Ok(DownloadOfferUpdate::Progress { held_byte_count: 3 })
+    );
+
+    for held_byte_count in [4, 5] {
+        reopened_download
+            .offer_binding
+            .send_update(DownloadOfferUpdate::Progress { held_byte_count });
+    }
+    assert_eq!(
+        offer_caller.update_receiver.try_recv(),
+        Err(TryRecvError::Empty)
+    );
+    assert_eq!(
+        offer_caller.pending_progress.take_held_byte_count(),
+        Some(5)
+    );
+    reopened_download
+        .offer_binding
+        .send_update(DownloadOfferUpdate::Progress { held_byte_count: 6 });
+    assert_eq!(
+        offer_caller.update_receiver.try_recv(),
+        Ok(DownloadOfferUpdate::Progress { held_byte_count: 6 })
     );
 }
 
@@ -851,10 +895,11 @@ fn a_saved_or_failed_transfer_ends_the_offer_and_tells_the_caller() {
             .open_download(
                 build_download_id(1),
                 &ConnectionToken::from_secret("laptop-ticket"),
+                7,
             )
             .expect("the laptop opens its offer");
 
-        runtime.end_download_transfer(build_download_id(1), download_transfer_end);
+        runtime.end_download_transfer(build_download_id(1), 7, download_transfer_end);
 
         assert_eq!(
             offer_caller.update_receiver.try_recv(),
@@ -871,7 +916,7 @@ fn a_stopped_transfer_changes_nothing() {
     let (mut runtime, _laptop_client_id, _laptop_queue, _pane_id, offer_caller) =
         build_runtime_with_laptop_offer();
 
-    runtime.end_download_transfer(build_download_id(1), DownloadTransferEnd::Stopped);
+    runtime.end_download_transfer(build_download_id(1), 7, DownloadTransferEnd::Stopped);
 
     assert_eq!(
         offer_caller.update_receiver.try_recv(),
@@ -888,6 +933,7 @@ fn a_departing_terminal_ends_its_offers_with_receiver_left_and_stops_their_trans
         .open_download(
             build_download_id(1),
             &ConnectionToken::from_secret("laptop-ticket"),
+            7,
         )
         .expect("the laptop opens its offer");
 
@@ -963,7 +1009,7 @@ fn a_rebind_takes_the_restored_offer_without_offering_it_again() {
         build_runtime_with_restored_offer(Instant::now());
     let laptop_ticket = file_transfer_ticket(&mut runtime, laptop_client_id, "laptop-ticket");
     let opened_before_rebind = runtime
-        .open_download(build_download_id(1), &laptop_ticket)
+        .open_download(build_download_id(1), &laptop_ticket, 7)
         .expect("the laptop opens the restored offer");
     assert_eq!(opened_before_rebind.transfer_inventory.map(|_| ()), None);
 
@@ -1201,7 +1247,8 @@ fn a_terminal_that_comes_back_before_the_session_saw_its_link_drop_takes_the_off
     assert!(runtime
         .open_download(
             build_download_id(1),
-            &ConnectionToken::from_secret("returned-ticket")
+            &ConnectionToken::from_secret("returned-ticket"),
+            7
         )
         .is_ok());
     assert_eq!(

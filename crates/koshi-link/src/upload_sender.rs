@@ -44,7 +44,10 @@ pub enum UploadSendError {
 /// does not hold, and hand back the final path of each top-level entry.
 ///
 /// 1. `OpenUpload` goes out. `UploadOpened` names the bytes the session
-///    holds for each entry.
+///    holds for each entry. `UploadAlreadyFinished` names the final paths of
+///    an upload that finished on an earlier connection: no byte goes out,
+///    `report_held_byte_count` gets the upload's total, and its paths are
+///    handed back.
 /// 2. The bytes go out as [`send_transfer_files`] states, and
 ///    `report_held_byte_count` gets the bytes the session holds.
 /// 3. `UploadFinished` names the final paths.
@@ -61,10 +64,19 @@ pub fn send_upload(
     upload_id: TransferId,
     transfer_inventory: &TransferInventory,
     should_stop: &AtomicBool,
-    report_held_byte_count: impl FnMut(u64),
+    mut report_held_byte_count: impl FnMut(u64),
 ) -> Result<Vec<String>, UploadSendError> {
     let held_byte_count_by_entry =
-        open_upload_on_connection(frame_reader, frame_writer, upload_id, transfer_inventory)?;
+        match open_upload_on_connection(frame_reader, frame_writer, upload_id, transfer_inventory)?
+        {
+            UploadOpenAnswer::Opened {
+                held_byte_count_by_entry,
+            } => held_byte_count_by_entry,
+            UploadOpenAnswer::AlreadyFinished { remote_paths } => {
+                report_held_byte_count(transfer_inventory.get_total_byte_count());
+                return Ok(remote_paths);
+            }
+        };
     let finished_transfer = send_transfer_files(
         frame_reader,
         frame_writer,
@@ -82,8 +94,23 @@ pub fn send_upload(
     }
 }
 
-/// Send the `OpenUpload` of `transfer_inventory` under `upload_id` and read the
-/// bytes the session holds for each entry.
+/// What the session answered an `OpenUpload` with.
+enum UploadOpenAnswer {
+    /// The upload is open.
+    Opened {
+        /// The bytes the session holds for each entry, in entry order.
+        held_byte_count_by_entry: Vec<u64>,
+    },
+    /// The upload finished on an earlier connection.
+    AlreadyFinished {
+        /// The final path of each top-level entry, in entry order.
+        remote_paths: Vec<String>,
+    },
+}
+
+/// Send the `OpenUpload` of `transfer_inventory` under `upload_id` and read
+/// the bytes the session holds for each entry, or the final paths of an
+/// upload that finished before.
 ///
 /// # Errors
 /// [`UploadSendError::Refused`] for `UploadRefused`,
@@ -96,7 +123,7 @@ fn open_upload_on_connection(
     frame_writer: &mut FrameWriter,
     upload_id: TransferId,
     transfer_inventory: &TransferInventory,
-) -> Result<Vec<u64>, UploadSendError> {
+) -> Result<UploadOpenAnswer, UploadSendError> {
     frame_writer
         .send(&IpcRequest {
             request_id: OPEN_UPLOAD_REQUEST_ID,
@@ -116,6 +143,9 @@ fn open_upload_on_connection(
         IpcResult::UploadOpened {
             held_byte_count_by_entry,
         } => held_byte_count_by_entry,
+        IpcResult::UploadAlreadyFinished { remote_paths } => {
+            return Ok(UploadOpenAnswer::AlreadyFinished { remote_paths })
+        }
         IpcResult::UploadRefused { upload_refusal } => {
             return Err(UploadSendError::Refused { upload_refusal })
         }
@@ -139,7 +169,9 @@ fn open_upload_on_connection(
             "the session named held byte counts that do not fit the file list",
         ));
     }
-    Ok(held_byte_count_by_entry)
+    Ok(UploadOpenAnswer::Opened {
+        held_byte_count_by_entry,
+    })
 }
 
 /// The [`UploadSendError::Sending`] with [`TransferSendError::LinkEnded`]

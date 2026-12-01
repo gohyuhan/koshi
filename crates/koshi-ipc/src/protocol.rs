@@ -852,7 +852,9 @@ pub enum IpcRequestKind {
     /// Open an upload, or resume one, on this connection: the session makes
     /// the staging folder for `upload_id`, checks the names and the free
     /// space, and answers [`IpcResult::UploadOpened`] with the bytes each
-    /// entry already holds, or [`IpcResult::UploadRefused`]. After
+    /// entry already holds, [`IpcResult::UploadAlreadyFinished`] for an upload
+    /// that finished on an earlier connection, or
+    /// [`IpcResult::UploadRefused`]. After
     /// `UploadOpened`, the connection carries this upload alone: chunk frames
     /// and [`TransferSenderFrame`](crate::transfer::TransferSenderFrame)s from
     /// the caller, and
@@ -1293,6 +1295,14 @@ pub enum IpcResult {
         /// Why it was refused.
         upload_refusal: UploadRefusal,
     },
+    /// Answers [`IpcRequestKind::OpenUpload`]: the upload finished on an
+    /// earlier connection, and no byte is sent again. The connection keeps
+    /// serving.
+    UploadAlreadyFinished {
+        /// The final path of each top-level entry, in entry order, as the
+        /// `UploadFinished` frame of that connection named them.
+        remote_paths: Vec<String>,
+    },
     /// Answers [`IpcRequestKind::OfferDownload`]: the offer waits on the queue
     /// of the terminal `receiving_client_label` names.
     DownloadOffered {
@@ -1470,6 +1480,7 @@ impl WireVariants for IpcResult {
         "Prepared",
         "UploadOpened",
         "UploadRefused",
+        "UploadAlreadyFinished",
         "DownloadOffered",
         "DownloadAlreadyHere",
         "DownloadOpened",
@@ -1494,6 +1505,7 @@ impl WireName for IpcResult {
             IpcResult::Prepared => "Prepared",
             IpcResult::UploadOpened { .. } => "UploadOpened",
             IpcResult::UploadRefused { .. } => "UploadRefused",
+            IpcResult::UploadAlreadyFinished { .. } => "UploadAlreadyFinished",
             IpcResult::DownloadOffered { .. } => "DownloadOffered",
             IpcResult::DownloadAlreadyHere => "DownloadAlreadyHere",
             IpcResult::DownloadOpened { .. } => "DownloadOpened",

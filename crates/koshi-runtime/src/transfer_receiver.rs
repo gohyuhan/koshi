@@ -4,8 +4,9 @@
 //! and the viewer receives a download's bytes.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use koshi_core::text::sanitize_reported_text;
@@ -17,10 +18,14 @@ use koshi_ipc::transfer::{
 use koshi_ipc::transport::{FrameReader, FrameWriter, ReceivedFrame};
 use sha2::Digest;
 
-/// The receiving state of one file entry while its bytes arrive.
+/// The receiving state of one file entry while its bytes arrive. The file is
+/// open only while its bytes arrive: from its first chunk, or the emptying of
+/// a restart, until its `EntryDone` matches.
 pub struct ReceivingFile {
-    /// The file, open for writing at its held count.
-    received_file: File,
+    /// The file's path.
+    file_path: PathBuf,
+    /// The file, open for writing at its held count, while its bytes arrive.
+    open_file: Option<File>,
     /// The bytes the file holds.
     held_byte_count: u64,
     /// The SHA-256 of the held bytes.
@@ -32,18 +37,46 @@ pub struct ReceivingFile {
 }
 
 impl ReceivingFile {
-    /// The receiving state of `received_file`, open for reading and writing
-    /// at its start, whose first `held_byte_count` bytes arrived before: it
-    /// hashes those bytes and leaves the file positioned after them.
+    /// The receiving state of the regular file at `file_path`, whose first
+    /// `held_byte_count` bytes arrived before. A count above `0` opens the
+    /// file without following a symbolic link
+    /// ([`koshi_paths::open_regular_file_without_following`]), hashes those
+    /// bytes and closes it.
     ///
     /// # Errors
-    /// The read's or the seek's error, or an error when the file ends before
+    /// The open's or the read's error, or an error when the file ends before
     /// `held_byte_count` bytes.
-    pub fn from_file(mut received_file: File, held_byte_count: u64) -> io::Result<ReceivingFile> {
-        let hasher = hash_file_start(&mut received_file, held_byte_count)?;
-        received_file.seek(SeekFrom::Start(held_byte_count))?;
+    pub fn from_path(file_path: PathBuf, held_byte_count: u64) -> io::Result<ReceivingFile> {
+        let hasher = if held_byte_count == 0 {
+            sha2::Sha256::new()
+        } else {
+            let mut held_file = open_received_file(&file_path)?;
+            hash_file_start(&mut held_file, held_byte_count)?
+        };
         Ok(ReceivingFile {
-            received_file,
+            file_path,
+            open_file: None,
+            held_byte_count,
+            hasher,
+            has_restarted: false,
+            is_done: false,
+        })
+    }
+
+    /// The receiving state of the regular file at `file_path` holding every
+    /// byte it has: the file is opened without following a symbolic link
+    /// ([`koshi_paths::open_regular_file_without_following`]), its size read,
+    /// its bytes hashed, and closed.
+    ///
+    /// # Errors
+    /// The open's or the read's error.
+    pub fn from_held_file(file_path: PathBuf) -> io::Result<ReceivingFile> {
+        let mut held_file = open_received_file(&file_path)?;
+        let held_byte_count = held_file.metadata()?.len();
+        let hasher = hash_file_start(&mut held_file, held_byte_count)?;
+        Ok(ReceivingFile {
+            file_path,
+            open_file: None,
             held_byte_count,
             hasher,
             has_restarted: false,
@@ -80,15 +113,54 @@ impl ReceivingFile {
                     "a resumed held count fits no held bytes of a received file",
                 ));
             }
-            self.received_file.set_len(0)?;
-            self.received_file.seek(SeekFrom::Start(0))?;
-            self.held_byte_count = 0;
-            self.hasher = sha2::Sha256::new();
+            self.empty_file()?;
         }
         self.has_restarted = false;
         self.is_done = false;
         Ok(())
     }
+
+    /// The file, open at its held count. The first call opens it
+    /// ([`open_received_file`]); it stays open until the file is closed.
+    ///
+    /// # Errors
+    /// The open's or the seek's error.
+    fn open_for_writing(&mut self) -> io::Result<&mut File> {
+        let open_file = match self.open_file.take() {
+            Some(open_file) => open_file,
+            None => {
+                let mut opened_file = open_received_file(&self.file_path)?;
+                opened_file.seek(SeekFrom::Start(self.held_byte_count))?;
+                opened_file
+            }
+        };
+        Ok(self.open_file.insert(open_file))
+    }
+
+    /// Empty the file, its held count and its SHA-256.
+    ///
+    /// # Errors
+    /// The open's, the truncation's or the seek's error.
+    fn empty_file(&mut self) -> io::Result<()> {
+        let open_file = self.open_for_writing()?;
+        open_file.set_len(0)?;
+        open_file.seek(SeekFrom::Start(0))?;
+        self.held_byte_count = 0;
+        self.hasher = sha2::Sha256::new();
+        Ok(())
+    }
+}
+
+/// Open the regular file at `file_path` for reading and writing without
+/// following a symbolic link
+/// ([`koshi_paths::open_regular_file_without_following`]).
+///
+/// # Errors
+/// The open's error.
+fn open_received_file(file_path: &Path) -> io::Result<File> {
+    let mut file_options = OpenOptions::new();
+    file_options.read(true).write(true);
+    koshi_paths::open_regular_file_without_following(file_path, file_options)
 }
 
 /// Why the receiving of a transfer's files ended before every file matched.
@@ -115,8 +187,8 @@ pub enum TransferReceiveEnd {
 ///    [`TransferReceiverFrame::EntryRestarted`], and a second mismatch fails
 ///    the transfer.
 ///
-/// `report_held_byte_count` gets the bytes every file holds, summed, after
-/// each chunk and each restart.
+/// `report_held_byte_count` gets the bytes every file holds, summed, once
+/// before the first frame is read, then after each chunk and each restart.
 ///
 /// The caller then closes the files, saves them under their final names, and
 /// writes the finish frame.
@@ -144,10 +216,12 @@ pub fn receive_transfer_files(
             held_byte_count_sum += receiving_file.held_byte_count;
         }
     }
-    while !receiving_file_by_entry_index
+    report_held_byte_count(held_byte_count_sum);
+    let mut remaining_file_count = receiving_file_by_entry_index
         .values()
-        .all(|receiving_file| receiving_file.is_done)
-    {
+        .filter(|receiving_file| !receiving_file.is_done)
+        .count();
+    while remaining_file_count > 0 {
         let received_frame = match frame_reader.recv_message_or_binary::<TransferSenderFrame>() {
             Ok(received_frame) => received_frame,
             Err(IpcError::MalformedFrame { error_detail }) => {
@@ -169,12 +243,18 @@ pub fn receive_transfer_files(
             ReceivedFrame::Message(TransferSenderFrame::EntryDone {
                 entry_index,
                 sha256,
-            }) => check_entry_done(
-                entry_index,
-                sha256,
-                transfer_entries,
-                receiving_file_by_entry_index,
-            ),
+            }) => {
+                let entry_answer = check_entry_done(
+                    entry_index,
+                    sha256,
+                    transfer_entries,
+                    receiving_file_by_entry_index,
+                );
+                if matches!(entry_answer, Ok(None)) {
+                    remaining_file_count -= 1;
+                }
+                entry_answer
+            }
             ReceivedFrame::Message(TransferSenderFrame::SendFailed { transfer_failure }) => {
                 return Err(TransferReceiveEnd::SenderFailed(transfer_failure));
             }
@@ -372,8 +452,8 @@ fn take_transfer_chunk(
         });
     }
     receiving_file
-        .received_file
-        .write_all(chunk_bytes)
+        .open_for_writing()
+        .and_then(|open_file| open_file.write_all(chunk_bytes))
         .map_err(|write_error| TransferFailure::WriteFailed {
             error_detail: format_io_error_detail(&write_error),
         })?;
@@ -388,8 +468,8 @@ fn take_transfer_chunk(
 /// Check one `EntryDone` against the file's running SHA-256.
 ///
 /// A match syncs the file, sets its mode (`0700` for an entry the owner may
-/// run, else `0600`, on Unix) and its modification time, marks it done, and
-/// answers nothing. A first mismatch empties the file and answers
+/// run, else `0600`, on Unix) and its modification time, closes it, marks it
+/// done, and answers nothing. A first mismatch empties the file and answers
 /// [`TransferReceiverFrame::EntryRestarted`].
 ///
 /// # Errors
@@ -424,23 +504,12 @@ fn check_entry_done(
         if receiving_file.has_restarted {
             return Err(TransferFailure::HashMismatch { entry_index });
         }
-        receiving_file
-            .received_file
-            .set_len(0)
-            .map_err(fail_write)?;
-        receiving_file
-            .received_file
-            .seek(SeekFrom::Start(0))
-            .map_err(fail_write)?;
-        receiving_file.held_byte_count = 0;
-        receiving_file.hasher = sha2::Sha256::new();
+        receiving_file.empty_file().map_err(fail_write)?;
         receiving_file.has_restarted = true;
         return Ok(Some(TransferReceiverFrame::EntryRestarted { entry_index }));
     }
-    receiving_file
-        .received_file
-        .sync_all()
-        .map_err(fail_write)?;
+    let open_file = receiving_file.open_for_writing().map_err(fail_write)?;
+    open_file.sync_all().map_err(fail_write)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -450,20 +519,20 @@ fn check_entry_done(
         } else {
             0o600
         };
-        receiving_file
-            .received_file
+        open_file
             .set_permissions(std::fs::Permissions::from_mode(file_mode))
             .map_err(fail_write)?;
     }
     if let Some(modified_unix_ms) = transfer_entry.modified_unix_ms {
         let modified_at = compute_modified_time(modified_unix_ms);
-        if let Err(modified_error) = receiving_file.received_file.set_modified(modified_at) {
+        if let Err(modified_error) = open_file.set_modified(modified_at) {
             tracing::warn!(
                 %modified_error,
                 "a received file keeps the time it was written, not its own modification time"
             );
         }
     }
+    receiving_file.open_file = None;
     receiving_file.is_done = true;
     Ok(None)
 }

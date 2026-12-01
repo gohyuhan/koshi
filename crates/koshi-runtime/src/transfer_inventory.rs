@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use koshi_core::text::sanitize_reported_text;
@@ -109,6 +110,9 @@ pub enum TransferInventoryError {
         /// The rule the list breaks.
         entry_error: TransferEntryError,
     },
+    /// The stop flag was set before the walk ended.
+    #[error("the count of the files was stopped")]
+    Stopped,
 }
 
 /// The inventory of one file named `file_name` whose bytes are
@@ -162,14 +166,18 @@ pub fn build_held_bytes_inventory(
 ///   named `/a/x.png` and `/b/x.png` become `x.png` and `x (2).png`.
 /// - The owner's execute bit and the modification time come from each file's
 ///   metadata.
+/// - `should_stop` is read before each named path and before each entry
+///   inside a folder.
 ///
 /// # Errors
 /// [`TransferInventoryError`]: a named path that cannot be read, is neither a
 /// file nor a folder, or ends in no name; a folder that cannot be listed;
-/// more than [`MAX_TRANSFER_ENTRY_COUNT`] entries; and an entry list that
-/// [`validate_transfer_entries`] refuses.
+/// more than [`MAX_TRANSFER_ENTRY_COUNT`] entries; an entry list that
+/// [`validate_transfer_entries`] refuses; and
+/// [`TransferInventoryError::Stopped`] once `should_stop` reads `true`.
 pub fn build_transfer_inventory(
     local_paths: &[PathBuf],
+    should_stop: &AtomicBool,
 ) -> Result<TransferInventory, TransferInventoryError> {
     let mut transfer_inventory = TransferInventory {
         transfer_entries: Vec::new(),
@@ -179,6 +187,9 @@ pub fn build_transfer_inventory(
     };
     let mut taken_lowercase_names = HashSet::new();
     for local_path in local_paths {
+        if should_stop.load(Ordering::SeqCst) {
+            return Err(TransferInventoryError::Stopped);
+        }
         let Some(file_name) = local_path.file_name() else {
             return Err(TransferInventoryError::NoName {
                 local_path: format_local_path(local_path),
@@ -193,7 +204,13 @@ pub fn build_transfer_inventory(
             .map_err(|io_error| build_unreadable(local_path, &io_error))?;
         if path_metadata.is_dir() {
             push_folder_entry(&mut transfer_inventory, relative_path.clone())?;
-            add_folder_contents(&mut transfer_inventory, local_path, &relative_path, 1)?;
+            add_folder_contents(
+                &mut transfer_inventory,
+                local_path,
+                &relative_path,
+                1,
+                should_stop,
+            )?;
             continue;
         }
         if !path_metadata.is_file() {
@@ -233,14 +250,16 @@ pub fn build_transfer_inventory(
 
 /// Add every file and folder inside `folder_path`, whose path in the transfer
 /// is `folder_relative_path` with `folder_component_count` components, as
-/// [`build_transfer_inventory`] states. A folder whose entries would hold more
-/// than [`MAX_RELATIVE_PATH_COMPONENT_COUNT`] components is listed, and not
+/// [`build_transfer_inventory`] states, reading `should_stop` before each
+/// entry. A folder whose entries would hold more than
+/// [`MAX_RELATIVE_PATH_COMPONENT_COUNT`] components is listed, and not
 /// walked.
 fn add_folder_contents(
     transfer_inventory: &mut TransferInventory,
     folder_path: &Path,
     folder_relative_path: &str,
     folder_component_count: usize,
+    should_stop: &AtomicBool,
 ) -> Result<(), TransferInventoryError> {
     let mut child_paths = Vec::new();
     for directory_entry in std::fs::read_dir(folder_path)
@@ -253,6 +272,9 @@ fn add_folder_contents(
     child_paths.sort();
     let mut taken_lowercase_names = HashSet::new();
     for child_path in child_paths {
+        if should_stop.load(Ordering::SeqCst) {
+            return Err(TransferInventoryError::Stopped);
+        }
         let child_metadata = std::fs::symlink_metadata(&child_path)
             .map_err(|io_error| build_unreadable(&child_path, &io_error))?;
         if !child_metadata.is_dir() && !child_metadata.is_file() {
@@ -286,6 +308,7 @@ fn add_folder_contents(
                 &child_path,
                 &child_relative_path,
                 folder_component_count + 1,
+                should_stop,
             )?;
         }
     }

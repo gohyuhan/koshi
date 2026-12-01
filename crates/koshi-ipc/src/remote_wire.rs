@@ -60,6 +60,7 @@ use crate::error::IpcError;
 use crate::protocol::ConnectionToken;
 use crate::router::SessionSelector;
 use crate::tls;
+use crate::transfer::TransferStop;
 use crate::transport::{build_frame_halves, read_message, write_message, FrameReader, FrameWriter};
 
 /// The highest remote protocol version this build speaks, and the one it uses
@@ -273,7 +274,8 @@ pub enum RemoteServerFrame {
     /// held [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] transfer connections,
     /// before the `Welcome` that answers a `TransferHello` or the `Bridged`
     /// that answers an `OpenTransfer`. The connection waits until one of them
-    /// ends, then goes on as it would have.
+    /// ends, then goes on as it would have. A client that closes the
+    /// connection, or sends a byte, while it waits is dropped.
     TransferWaiting {
         /// How many transfer connections the grant holds: `4`.
         live_transfer_connection_count: u32,
@@ -296,6 +298,10 @@ pub enum RemoteServerFrame {
 /// - `Some(wait)` — every read and write on them finishes inside `wait`,
 ///   counted from when the answer arrives.
 ///
+/// `transfer_stop`, when given, keeps a handle on the stream's socket from
+/// the moment the TLS handshake ends
+/// ([`TransferStop::register_attempt_socket`]).
+///
 /// Returns the two framed halves and the answer.
 ///
 /// # Errors
@@ -306,8 +312,8 @@ pub enum RemoteServerFrame {
 /// fails for another reason, and
 /// [`IpcError::CertificateMismatch`] when the presented certificate does not
 /// have `expected_certificate_fingerprint`. [`IpcError::Transport`] naming what failed
-/// for the lookup, the stream split, and a Hello or answer that ran out of
-/// time. [`IpcError::Disconnected`] when the server hung up,
+/// for the lookup, the stream split, the handle on the socket, and a Hello or
+/// answer that ran out of time. [`IpcError::Disconnected`] when the server hung up,
 /// [`IpcError::FrameTooLarge`] when its answer's length prefix is past
 /// [`MAX_FRAME_BYTE_COUNT`](crate::transport::MAX_FRAME_BYTE_COUNT), and
 /// [`IpcError::MalformedFrame`] when its answer does not decode.
@@ -317,12 +323,24 @@ pub fn open_remote_connection(
     hello_frame: &RemoteClientFrame,
     connection_timeout: Duration,
     reply_timeout: Option<Duration>,
+    transfer_stop: Option<&TransferStop>,
 ) -> Result<(FrameReader, FrameWriter, RemoteServerFrame), IpcError> {
     let (mut tls_reader, mut tls_writer) = tls::connect_tls_stream(
         server_address,
         expected_certificate_fingerprint,
         connection_timeout,
     )?;
+    if let Some(transfer_stop) = transfer_stop {
+        let attempt_socket =
+            tls_reader
+                .try_clone_socket()
+                .map_err(|clone_error| IpcError::Transport {
+                    error_detail: format!(
+                        "the socket to {server_address} could not be duplicated: {clone_error}"
+                    ),
+                })?;
+        transfer_stop.register_attempt_socket(attempt_socket);
+    }
     write_message(&mut tls_writer, hello_frame)?;
     let server_response = read_message::<RemoteServerFrame>(&mut tls_reader)?;
     let reply_deadline = reply_timeout.map(|reply_timeout| Instant::now() + reply_timeout);

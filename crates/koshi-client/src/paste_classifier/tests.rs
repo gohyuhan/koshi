@@ -210,6 +210,28 @@ fn format_quoted_path_writes_each_quoting_of_each_family() {
         format_quoted_path("C:\\ab\\x.txt", WordQuoting::Bare, OsFamily::Windows),
         "C:\\ab\\x.txt"
     );
+    for special_path in [
+        "C:\\ab\\report&whoami&x.txt",
+        "C:\\ab\\a(1).txt",
+        "C:\\ab\\a;b.txt",
+        "C:\\ab\\it's.txt",
+        "C:\\ab\\50%off.txt",
+        "C:\\ab\\a^b|c<d>e.txt",
+    ] {
+        assert_eq!(
+            format_quoted_path(special_path, WordQuoting::Bare, OsFamily::Windows),
+            format!("\"{special_path}\""),
+            "{special_path:?}"
+        );
+    }
+    assert_eq!(
+        format_quoted_path(
+            "C:\\ab\\日本-1_x~.txt",
+            WordQuoting::Bare,
+            OsFamily::Windows
+        ),
+        "C:\\ab\\日本-1_x~.txt"
+    );
     assert_eq!(
         format_quoted_path(
             "C:\\ab\\x.txt",
@@ -288,4 +310,31 @@ fn a_rewritten_path_holding_the_end_of_a_bracketed_paste_cannot_end_it() {
 
     assert_eq!(rewritten_text, "/home/user/x_\\[201\\~");
     assert!(!rewritten_text.contains('\u{1b}'));
+}
+
+#[test]
+fn a_windows_path_holding_a_shell_expanded_character_is_found_and_a_posix_one_is_not() {
+    for expanded_path in [
+        "C:\\up\\50%off.txt",
+        "C:\\up\\a%PATH%b.txt",
+        "C:\\up\\$(x).txt",
+        "C:\\up\\a`b.txt",
+        "\\\\server\\share\\$x.txt",
+    ] {
+        assert!(
+            has_windows_shell_expanded_character(expanded_path),
+            "{expanded_path:?}"
+        );
+    }
+    for plain_path in [
+        "C:\\up\\report&whoami.txt",
+        "C:\\up\\a b.txt",
+        "/home/user/50%off.txt",
+        "/home/user/$x.txt",
+    ] {
+        assert!(
+            !has_windows_shell_expanded_character(plain_path),
+            "{plain_path:?}"
+        );
+    }
 }

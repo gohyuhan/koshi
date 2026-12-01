@@ -77,6 +77,22 @@ fn open_upload_refusal(
     }
 }
 
+/// The staging folder `open_upload` opens, panicking when it refuses the
+/// upload or reports it finished.
+fn open_staging_upload(
+    upload_request: &UploadRequest,
+    upload_credential: &str,
+    uploads_directory: &Path,
+) -> OpenedUpload {
+    match open_upload(upload_request, upload_credential, uploads_directory) {
+        Ok(UploadOpening::Opened(opened_upload)) => opened_upload,
+        Ok(UploadOpening::AlreadyFinished { remote_paths }) => {
+            panic!("the upload finished before: {remote_paths:?}")
+        }
+        Err(upload_refusal) => panic!("the upload was refused: {upload_refusal:?}"),
+    }
+}
+
 /// The names in `directory`, sorted.
 fn list_directory_names(directory: &Path) -> Vec<String> {
     let mut directory_names: Vec<String> = std::fs::read_dir(directory)
@@ -100,8 +116,8 @@ fn start_receiving_upload(
     upload_request: &UploadRequest,
     uploads_directory: &Path,
 ) -> (FrameReader, FrameWriter, JoinHandle<UploadOutcome>) {
-    let opened_upload = open_upload(upload_request, TEST_UPLOAD_CREDENTIAL, uploads_directory)
-        .expect("the upload opens");
+    let opened_upload =
+        open_staging_upload(upload_request, TEST_UPLOAD_CREDENTIAL, uploads_directory);
     let (sender_connection, receiver_connection) = connect_test_socket_pair();
     let thread_upload_request = upload_request.clone();
     let thread_uploads_directory = uploads_directory.to_path_buf();
@@ -183,11 +199,16 @@ fn expect_upload_failure(
 }
 
 /// The one finished upload folder in `uploads_directory`, after a check that
-/// its name is `<arrival stamp>-07070707` and that nothing else is there.
+/// its name is `<arrival stamp>-07070707` and that only the record of the
+/// upload of id 32 bytes `7` sits beside it.
 fn find_finished_upload_directory(uploads_directory: &Path) -> PathBuf {
     let directory_names = list_directory_names(uploads_directory);
-    assert_eq!(directory_names.len(), 1, "{directory_names:?}");
-    let finished_name = &directory_names[0];
+    assert_eq!(directory_names.len(), 2, "{directory_names:?}");
+    assert_eq!(
+        directory_names[0],
+        format_staging_record_name(TransferId::from_bytes([7; 32]))
+    );
+    let finished_name = &directory_names[1];
     assert_eq!(finished_name.len(), 25, "{finished_name}");
     assert!(
         parse_utc_basic_stamp(&finished_name[..16]).is_some(),
@@ -297,8 +318,8 @@ fn a_resumed_upload_hands_back_the_bytes_each_file_holds_and_finishes_from_there
         UploadOutcome::Disconnected
     );
 
-    let reopened_upload = open_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory)
-        .expect("the upload resumes");
+    let reopened_upload =
+        open_staging_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory);
     assert_eq!(reopened_upload.list_held_byte_counts(), &[2]);
     drop(reopened_upload);
     let (mut frame_reader, mut frame_writer, receiving_thread) =
@@ -338,17 +359,18 @@ fn a_resume_empties_a_staged_file_longer_than_its_entry() {
     let uploads_root = TempDir::new().expect("make a temporary folder");
     let uploads_directory = uploads_root.path().join("uploads");
     let upload_request = build_upload_request(vec![build_file_entry("a.txt", 2)]);
-    drop(
-        open_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory)
-            .expect("the upload opens"),
-    );
+    drop(open_staging_upload(
+        &upload_request,
+        TEST_UPLOAD_CREDENTIAL,
+        &uploads_directory,
+    ));
     let staged_path = uploads_directory
         .join(format!(".staging-{}", upload_request.upload_id))
         .join("a.txt");
     std::fs::write(&staged_path, b"too long").expect("write the staged file");
 
-    let reopened_upload = open_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory)
-        .expect("the upload resumes");
+    let reopened_upload =
+        open_staging_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory);
 
     assert_eq!(reopened_upload.list_held_byte_counts(), &[0]);
     assert_eq!(
@@ -362,10 +384,11 @@ fn a_record_that_does_not_read_starts_the_upload_again() {
     let uploads_root = TempDir::new().expect("make a temporary folder");
     let uploads_directory = uploads_root.path().join("uploads");
     let upload_request = build_upload_request(vec![build_file_entry("a.txt", 2)]);
-    drop(
-        open_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory)
-            .expect("the upload opens"),
-    );
+    drop(open_staging_upload(
+        &upload_request,
+        TEST_UPLOAD_CREDENTIAL,
+        &uploads_directory,
+    ));
     let staging_name = format!(".staging-{}", upload_request.upload_id);
     std::fs::write(uploads_directory.join(&staging_name).join("a.txt"), b"x")
         .expect("write the staged file");
@@ -375,8 +398,8 @@ fn a_record_that_does_not_read_starts_the_upload_again() {
     )
     .expect("damage the record");
 
-    let reopened_upload = open_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory)
-        .expect("the upload opens again");
+    let reopened_upload =
+        open_staging_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory);
 
     assert_eq!(reopened_upload.list_held_byte_counts(), &[0]);
     assert_eq!(
@@ -391,10 +414,11 @@ fn an_upload_resumed_by_another_credential_is_refused() {
     let uploads_root = TempDir::new().expect("make a temporary folder");
     let uploads_directory = uploads_root.path().join("uploads");
     let upload_request = build_upload_request(vec![build_file_entry("a.txt", 2)]);
-    drop(
-        open_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory)
-            .expect("the upload opens"),
-    );
+    drop(open_staging_upload(
+        &upload_request,
+        TEST_UPLOAD_CREDENTIAL,
+        &uploads_directory,
+    ));
 
     assert_eq!(
         open_upload_refusal(&upload_request, "uid:5001", &uploads_directory),
@@ -407,10 +431,11 @@ fn an_upload_resumed_with_another_entry_list_is_refused() {
     let uploads_root = TempDir::new().expect("make a temporary folder");
     let uploads_directory = uploads_root.path().join("uploads");
     let upload_request = build_upload_request(vec![build_file_entry("a.txt", 2)]);
-    drop(
-        open_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory)
-            .expect("the upload opens"),
-    );
+    drop(open_staging_upload(
+        &upload_request,
+        TEST_UPLOAD_CREDENTIAL,
+        &uploads_directory,
+    ));
     let changed_request = build_upload_request(vec![build_file_entry("a.txt", 3)]);
 
     assert_eq!(
@@ -420,18 +445,207 @@ fn an_upload_resumed_with_another_entry_list_is_refused() {
 }
 
 #[test]
-fn an_upload_another_connection_holds_open_is_refused_as_already_running() {
+fn a_second_open_waits_for_the_connection_that_holds_the_upload_then_resumes_it() {
     let uploads_root = TempDir::new().expect("make a temporary folder");
     let uploads_directory = uploads_root.path().join("uploads");
     let upload_request = build_upload_request(vec![build_file_entry("a.txt", 2)]);
-    let held_upload = open_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory)
-        .expect("the upload opens");
+    let held_upload =
+        open_staging_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory);
+    let (opened_sender, opened_receiver) = std::sync::mpsc::channel();
+    let thread_upload_request = upload_request.clone();
+    let thread_uploads_directory = uploads_directory.clone();
+    let waiting_thread = std::thread::spawn(move || {
+        let held_byte_counts = open_staging_upload(
+            &thread_upload_request,
+            TEST_UPLOAD_CREDENTIAL,
+            &thread_uploads_directory,
+        )
+        .list_held_byte_counts()
+        .to_vec();
+        opened_sender
+            .send(held_byte_counts)
+            .expect("report the open");
+    });
 
     assert_eq!(
-        open_upload_refusal(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory),
-        UploadRefusal::AlreadyRunning
+        opened_receiver.recv_timeout(Duration::from_millis(200)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
     );
     drop(held_upload);
+    assert_eq!(
+        opened_receiver.recv().expect("the second open returns"),
+        vec![0]
+    );
+    waiting_thread.join().expect("the waiting thread ends");
+}
+
+#[test]
+fn an_open_that_waited_for_a_record_deleted_meanwhile_opens_a_new_record() {
+    let uploads_root = TempDir::new().expect("make a temporary folder");
+    let uploads_directory = uploads_root.path().join("uploads");
+    std::fs::create_dir(&uploads_directory).expect("make the uploads folder");
+    let upload_request = build_upload_request(vec![build_file_entry("a.txt", 2)]);
+    let record_path = uploads_directory.join(format_staging_record_name(upload_request.upload_id));
+    let mut deleted_record = lock_upload_record(&record_path).expect("lock the record");
+    let other_staging_record = UploadRecord::Staging(StagingRecord {
+        upload_credential: "uid:5001".to_string(),
+        transfer_entries: upload_request.transfer_entries.clone(),
+        staged_relative_paths: vec!["a.txt".to_string()],
+    });
+    write_upload_record(&mut deleted_record, &other_staging_record).expect("write the record");
+    let thread_upload_request = upload_request.clone();
+    let thread_uploads_directory = uploads_directory.clone();
+    let waiting_thread = std::thread::spawn(move || {
+        open_staging_upload(
+            &thread_upload_request,
+            TEST_UPLOAD_CREDENTIAL,
+            &thread_uploads_directory,
+        )
+        .list_held_byte_counts()
+        .to_vec()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+
+    delete_upload_record(deleted_record, &record_path).expect("delete the record");
+
+    assert_eq!(
+        waiting_thread.join().expect("the waiting thread ends"),
+        vec![0]
+    );
+    let record_bytes = std::fs::read(&record_path).expect("read the new record");
+    let Some(UploadRecord::Staging(staging_record)) = parse_upload_record(&record_bytes) else {
+        panic!("{}", String::from_utf8_lossy(&record_bytes));
+    };
+    assert_eq!(staging_record.upload_credential, TEST_UPLOAD_CREDENTIAL);
+}
+
+#[test]
+fn a_finished_upload_opened_again_hands_back_its_final_paths() {
+    let uploads_root = TempDir::new().expect("make a temporary folder");
+    let uploads_directory = uploads_root.path().join("uploads");
+    let upload_request = build_upload_request(vec![build_file_entry("a.txt", 2)]);
+    let (mut frame_reader, mut frame_writer, receiving_thread) =
+        start_receiving_upload(&upload_request, &uploads_directory);
+    send_whole_test_file(&mut frame_reader, &mut frame_writer, 0, b"hi");
+    let finished_frame = frame_reader
+        .recv::<TransferReceiverFrame>()
+        .expect("read the answer");
+    assert_eq!(
+        receiving_thread.join().expect("the receiving thread ends"),
+        UploadOutcome::Finished
+    );
+    let finished_directory = find_finished_upload_directory(&uploads_directory);
+    let finished_paths = vec![finished_directory
+        .join("a.txt")
+        .to_string_lossy()
+        .into_owned()];
+    assert_eq!(
+        finished_frame,
+        TransferReceiverFrame::UploadFinished {
+            remote_paths: finished_paths.clone(),
+        }
+    );
+
+    let Ok(UploadOpening::AlreadyFinished { remote_paths }) =
+        open_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory)
+    else {
+        panic!("the finished upload opened as another state");
+    };
+    assert_eq!(remote_paths, finished_paths);
+    assert_eq!(
+        open_upload_refusal(&upload_request, "uid:5001", &uploads_directory),
+        UploadRefusal::CredentialMismatch
+    );
+    let changed_request = build_upload_request(vec![build_file_entry("a.txt", 3)]);
+    assert_eq!(
+        open_upload_refusal(&changed_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory),
+        UploadRefusal::EntriesChanged
+    );
+    assert_eq!(
+        find_finished_folder_name(
+            &std::fs::read(
+                uploads_directory.join(format_staging_record_name(upload_request.upload_id))
+            )
+            .expect("read the record")
+        ),
+        finished_directory
+            .file_name()
+            .map(|finished_name| finished_name.to_string_lossy().into_owned())
+    );
+}
+
+#[test]
+fn a_finished_record_whose_folder_keeps_the_staging_name_moves_it_and_reports_it_finished() {
+    let uploads_root = TempDir::new().expect("make a temporary folder");
+    let uploads_directory = uploads_root.path().join("uploads");
+    let upload_request = build_upload_request(vec![build_file_entry("a.txt", 2)]);
+    drop(open_staging_upload(
+        &upload_request,
+        TEST_UPLOAD_CREDENTIAL,
+        &uploads_directory,
+    ));
+    let staging_directory =
+        uploads_directory.join(format_staging_folder_name(upload_request.upload_id));
+    std::fs::write(staging_directory.join("a.txt"), b"hi").expect("write the staged file");
+    let finished_directory = uploads_directory.join("20261127T100000Z-07070707");
+    let finished_paths = vec![finished_directory
+        .join("a.txt")
+        .to_string_lossy()
+        .into_owned()];
+    let record_path = uploads_directory.join(format_staging_record_name(upload_request.upload_id));
+    let mut record_file = lock_upload_record(&record_path).expect("lock the record");
+    write_upload_record(
+        &mut record_file,
+        &UploadRecord::Finished(FinishedRecord {
+            upload_credential: TEST_UPLOAD_CREDENTIAL.to_string(),
+            transfer_entries: upload_request.transfer_entries.clone(),
+            finished_folder_name: "20261127T100000Z-07070707".to_string(),
+            remote_paths: finished_paths.clone(),
+        }),
+    )
+    .expect("write the finished record");
+    drop(record_file);
+
+    let Ok(UploadOpening::AlreadyFinished { remote_paths }) =
+        open_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory)
+    else {
+        panic!("the finished upload opened as another state");
+    };
+
+    assert_eq!(remote_paths, finished_paths);
+    assert_eq!(
+        std::fs::read(finished_directory.join("a.txt")).expect("read a.txt"),
+        b"hi"
+    );
+    assert!(staging_directory.symlink_metadata().is_err());
+}
+
+#[test]
+fn a_finish_whose_move_fails_writes_the_staging_record_back() {
+    let uploads_root = TempDir::new().expect("make a temporary folder");
+    let uploads_directory = uploads_root.path().join("uploads");
+    let upload_request = build_upload_request(vec![build_file_entry("a.txt", 2)]);
+    let opened_upload =
+        open_staging_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory);
+    let staging_record = opened_upload.staging_record.clone();
+    std::fs::remove_dir_all(
+        uploads_directory.join(format_staging_folder_name(upload_request.upload_id)),
+    )
+    .expect("remove the staging folder");
+
+    let finish_result = finish_upload(&upload_request, &uploads_directory, opened_upload);
+
+    assert!(
+        matches!(finish_result, Err(TransferFailure::WriteFailed { .. })),
+        "{finish_result:?}"
+    );
+    let record_bytes =
+        std::fs::read(uploads_directory.join(format_staging_record_name(upload_request.upload_id)))
+            .expect("read the record");
+    assert_eq!(
+        parse_upload_record(&record_bytes),
+        Some(UploadRecord::Staging(staging_record))
+    );
 }
 
 #[test]

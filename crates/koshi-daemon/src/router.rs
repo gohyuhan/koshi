@@ -1310,7 +1310,7 @@ pub fn run_router(
         app_config_layer.into_iter().collect(),
     );
     let upload_cleaner = koshi_paths::resolve_uploads_directory().and_then(|uploads_directory| {
-        UploadCleaner::start(uploads_directory, startup_server_config.upload_cleanup_days)
+        UploadCleaner::start(uploads_directory, config_directory.map(Path::to_path_buf))
     });
     let (router_events_sender, router_events_receiver) = mpsc::channel();
     let mut router_sessions = create_router_sessions(
@@ -2196,6 +2196,7 @@ fn serve_router_request(
             scope,
             expires_in,
         } => grant_token(
+            runtime_directory,
             token_store_path,
             remote_state,
             identity,
@@ -2639,8 +2640,11 @@ fn load_locked_token_store(
 ///
 /// A grant takes the place of whatever `identity` held on `scope`. Every
 /// connection the replaced secret admitted ends once the new record is
-/// written. The replaced hashes are read before the replace.
+/// written. The replaced hashes are read before the replace. Every session of
+/// this user's in `runtime_directory` is then told the replaced hashes
+/// ([`start_remote_grant_end_notice`]).
 fn grant_token(
+    runtime_directory: &Path,
     token_store_path: Option<&Path>,
     remote_state: &mut RemoteState,
     identity: String,
@@ -2688,6 +2692,9 @@ fn grant_token(
         return build_refused_result(token_store_write_error.to_string());
     }
     remote_state.close_connections_for_token_hashes(&replaced_token_hashes);
+    if !replaced_token_hashes.is_empty() {
+        start_remote_grant_end_notice(runtime_directory, replaced_token_hashes);
+    }
     RouterResult::Granted {
         connection_token,
         has_replaced_active_grant,
@@ -2739,13 +2746,14 @@ fn revoke_token(
 
 /// On a thread of its own, tell every session of this user's in
 /// `runtime_directory` ([`list_own_sessions`](ipc_client::list_own_sessions))
-/// that the grants whose secrets hash to `revoked_token_hashes` were revoked
+/// that the grants whose secrets hash to `ended_token_hashes` were revoked or
+/// replaced
 /// ([`end_remote_grants_in_session`](ipc_client::end_remote_grants_in_session)).
 /// Each session is told in turn, and each exchange ends
 /// [`SESSION_DISCOVERY_TIMEOUT_DURATION`] after it starts. A session that
 /// does not answer, and a runtime directory that cannot be listed, are logged
 /// and skipped. A thread that cannot start is logged, and no session is told.
-fn start_remote_grant_end_notice(runtime_directory: &Path, revoked_token_hashes: Vec<String>) {
+fn start_remote_grant_end_notice(runtime_directory: &Path, ended_token_hashes: Vec<String>) {
     let notice_runtime_directory = runtime_directory.to_path_buf();
     let notice_thread = std::thread::Builder::new()
         .name("koshi-router-grant-end".to_string())
@@ -2755,7 +2763,7 @@ fn start_remote_grant_end_notice(runtime_directory: &Path, revoked_token_hashes:
                 Err(unread_path) => {
                     tracing::warn!(
                         %unread_path,
-                        "the sessions could not be listed to tell them a grant was revoked"
+                        "the sessions could not be listed to tell them a grant ended"
                     );
                     return;
                 }
@@ -2764,13 +2772,13 @@ fn start_remote_grant_end_notice(runtime_directory: &Path, revoked_token_hashes:
                 if let Err(notice_error) = ipc_client::end_remote_grants_in_session(
                     &notice_runtime_directory,
                     session_id,
-                    &revoked_token_hashes,
+                    &ended_token_hashes,
                     Instant::now() + SESSION_DISCOVERY_TIMEOUT_DURATION,
                 ) {
                     tracing::warn!(
                         %session_id,
                         %notice_error,
-                        "a session could not be told that a grant was revoked"
+                        "a session could not be told that a grant ended"
                     );
                 }
             }
@@ -2778,7 +2786,7 @@ fn start_remote_grant_end_notice(runtime_directory: &Path, revoked_token_hashes:
     if let Err(thread_start_error) = notice_thread {
         tracing::warn!(
             %thread_start_error,
-            "the router could not start a thread to tell the sessions a grant was revoked"
+            "the router could not start a thread to tell the sessions a grant ended"
         );
     }
 }

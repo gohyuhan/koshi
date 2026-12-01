@@ -2,13 +2,14 @@
 //! flow holds and the order it goes up in, each answer of the classify and the
 //! count, the question card and the progress card with their texts, a stop, a
 //! failure, a finish that pastes remote paths, a view that changed, a flow
-//! that ends with no link, and the deadlines.
+//! that ends with no link, the deadlines, and a count that a stop ends.
 
 use super::*;
 
+use std::ops::ControlFlow;
 use std::time::Duration;
 
-use koshi_core::ids::SessionId;
+use koshi_core::ids::{PaneId, SessionId};
 use koshi_core::lock::LockMode;
 use koshi_ipc::protocol::PaintedInputView;
 
@@ -17,13 +18,15 @@ use crate::attach::tests::{
     build_key_inputs_for_text, build_quit_chord, build_test_uplink, TestViewerWithoutLink,
 };
 use crate::attach::{
-    build_held_binding, build_incoming_channel, AttachmentEnding, DispatchPlan, LinkRecovery,
-    RedialSchedule,
+    build_held_binding, build_incoming_channel, handle_terminal_input_event, AttachmentEnding,
+    DispatchPlan, LinkRecovery, RedialSchedule,
 };
+use crate::mouse::MouseAction;
+use crate::terminal::TerminalInput;
 use crate::tests::{build_core_fired_action, build_test_client};
 use koshi_core::geometry::Point;
 use koshi_core::key::BindingModifierFlags;
-use koshi_core::mouse::{MouseButton, MouseInput, MouseKind};
+use koshi_core::mouse::{MouseButton, MouseInput, MouseKind, ScrollDirection};
 use koshi_renderer::file_upload_card::FileUploadCardButton;
 use koshi_renderer::{resolve_hit_region, HitRegion};
 use koshi_runtime::runtime::event::RuntimeEvent;
@@ -84,7 +87,7 @@ impl TestPasteUpload {
             upload_inventory: upload_inventory.map(Arc::new),
             upload_id: None,
             held_byte_count: 0,
-            should_stop: Arc::new(AtomicBool::new(false)),
+            transfer_stop: Arc::new(TransferStop::default()),
             input_hold: Some(InputHold::default()),
             typed_input_count: 0,
         });
@@ -820,6 +823,7 @@ fn a_lost_connection_with_the_link_up_fails_the_upload_once_the_link_timeout_pas
             upload_serial,
             attempt_result: Err(UploadAttemptError::ConnectionLost {
                 error_detail: "the connection reset".to_string(),
+                has_moved_bytes: false,
             }),
         },
     );
@@ -855,6 +859,44 @@ fn a_lost_connection_with_the_link_up_fails_the_upload_once_the_link_timeout_pas
 }
 
 #[test]
+fn a_lost_connection_that_moved_bytes_starts_the_next_attempt_at_once() {
+    let mut client = build_test_client();
+    let mut test_paste_upload = TestPasteUpload::new();
+    let upload_serial = test_paste_upload.install_flow(
+        build_two_path_paste_source(),
+        "a.png and 1 more",
+        UploadStep::Uploading {
+            upload_attempt: UploadAttempt::Running {
+                attempt_started_at: Instant::now(),
+                attempt_start_held_byte_count: 0,
+                running_transfer_count: None,
+            },
+        },
+        Some(build_one_file_inventory("a.png", 4)),
+    );
+
+    test_paste_upload.uplink.handle_paste_upload_event(
+        &mut client,
+        PasteUploadEvent::AttemptEnded {
+            upload_serial,
+            attempt_result: Err(UploadAttemptError::ConnectionLost {
+                error_detail: "the connection reset".to_string(),
+                has_moved_bytes: true,
+            }),
+        },
+    );
+
+    assert_eq!(
+        list_notice_texts(&client),
+        vec![
+            "Could not upload a.png and 1 more to desk: the server handed this attach no \
+             transfer ticket. Nothing was pasted."
+                .to_string()
+        ]
+    );
+}
+
+#[test]
 fn a_lost_connection_with_no_link_waits_with_no_deadline() {
     let mut client = build_test_client();
     let mut test_paste_upload = TestPasteUpload::new();
@@ -878,6 +920,7 @@ fn a_lost_connection_with_no_link_waits_with_no_deadline() {
             upload_serial,
             attempt_result: Err(UploadAttemptError::ConnectionLost {
                 error_detail: "the connection reset".to_string(),
+                has_moved_bytes: false,
             }),
         },
     );
@@ -1104,7 +1147,7 @@ fn a_paste_held_during_a_flow_is_classified_again_when_the_hold_goes_up() {
             .map(|input_hold| input_hold.held_inputs.clone()),
         Some(vec![build_held_keys("e")])
     );
-    next_flow.should_stop.store(true, Ordering::SeqCst);
+    next_flow.transfer_stop.stop();
 }
 
 #[test]
@@ -1157,7 +1200,8 @@ fn the_question_card_names_the_size_the_files_and_what_was_skipped() {
     std::fs::create_dir_all(docs_folder.join("notes")).expect("the folders");
     std::fs::write(docs_folder.join("a.txt"), vec![1; 1500]).expect("a file");
     std::fs::write(docs_folder.join("notes").join("b.txt"), vec![1; 500]).expect("a file");
-    let folder_inventory = build_transfer_inventory(&[docs_folder]).expect("the inventory");
+    let folder_inventory =
+        build_transfer_inventory(&[docs_folder], &AtomicBool::new(false)).expect("the inventory");
 
     assert_eq!(
         format_question_card_text("My Docs", "desk", Some(&folder_inventory), false),
@@ -1192,7 +1236,8 @@ fn the_question_card_counts_the_links_a_folder_skipped() {
     std::fs::write(docs_folder.join("a.txt"), b"x").expect("a file");
     std::os::unix::fs::symlink("a.txt", docs_folder.join("link-1")).expect("a link");
     std::os::unix::fs::symlink("a.txt", docs_folder.join("link-2")).expect("a link");
-    let folder_inventory = build_transfer_inventory(&[docs_folder]).expect("the inventory");
+    let folder_inventory =
+        build_transfer_inventory(&[docs_folder], &AtomicBool::new(false)).expect("the inventory");
 
     assert_eq!(
         format_question_card_text("docs", "desk", Some(&folder_inventory), false),
@@ -1326,5 +1371,144 @@ fn build_two_file_inventory(
     let second_path = test_directory.path().join("b.log");
     std::fs::write(&first_path, vec![1; first_byte_count]).expect("a file");
     std::fs::write(&second_path, vec![1; second_byte_count]).expect("a file");
-    build_transfer_inventory(&[first_path, second_path]).expect("the inventory")
+    build_transfer_inventory(&[first_path, second_path], &AtomicBool::new(false))
+        .expect("the inventory")
+}
+
+#[test]
+fn a_count_whose_stop_flag_is_set_reports_the_stopped_count() {
+    let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let docs_folder = drop_root.path().join("docs");
+    std::fs::create_dir_all(&docs_folder).expect("make the folder");
+    std::fs::write(docs_folder.join("a.txt"), b"a").expect("write a.txt");
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+
+    classify_pasted_paths(
+        7,
+        "/home/user/docs",
+        &[docs_folder],
+        false,
+        Instant::now() + Duration::from_secs(2),
+        &AtomicBool::new(true),
+        &incoming_sender,
+    );
+
+    let Ok(Incoming::PasteUpload(PasteUploadEvent::Classified {
+        upload_serial: 7,
+        paste_class: PasteClass::Drop,
+    })) = incoming_receiver.try_recv()
+    else {
+        panic!("the paths classify as a drop");
+    };
+    let Ok(Incoming::PasteUpload(PasteUploadEvent::Counted {
+        upload_serial: 7,
+        inventory_result: Err(TransferInventoryError::Stopped),
+    })) = incoming_receiver.try_recv()
+    else {
+        panic!("the count stops at the set flag");
+    };
+}
+
+#[test]
+fn a_finish_with_a_windows_path_a_shell_expands_pastes_nothing_and_sends_the_hold() {
+    let mut client = build_test_client();
+    let mut test_paste_upload = TestPasteUpload::new();
+    let upload_serial = test_paste_upload.install_flow(
+        PasteSource::ClipboardImageAction {
+            painted_input_pane_moved_by_others_count: 0,
+        },
+        "50%off.png",
+        UploadStep::Uploading {
+            upload_attempt: UploadAttempt::Running {
+                attempt_started_at: Instant::now(),
+                attempt_start_held_byte_count: 0,
+                running_transfer_count: None,
+            },
+        },
+        Some(build_one_file_inventory("50%off.png", 5)),
+    );
+    test_paste_upload
+        .uplink
+        .hold_upload_input(&mut client, build_held_keys("k"));
+
+    test_paste_upload.uplink.handle_paste_upload_event(
+        &mut client,
+        PasteUploadEvent::AttemptEnded {
+            upload_serial,
+            attempt_result: Ok(vec!["C:\\up\\x\\50%off.png".to_string()]),
+        },
+    );
+
+    assert_eq!(
+        test_paste_upload.take_sent_request_kinds(),
+        vec![build_keyboard_request_kind("k")]
+    );
+    assert_eq!(
+        list_notice_texts(&client),
+        vec![
+            "Uploaded 50%off.png, but a path holds characters a Windows shell expands, so \
+             nothing was pasted: C:\\up\\x\\50%off.png"
+                .to_string()
+        ]
+    );
+}
+
+#[test]
+fn a_mouse_event_while_the_paste_classifies_changes_nothing() {
+    let pane_id = PaneId::new();
+    let mouse_frame = crate::mouse::tests::build_mouse_frame(
+        &[crate::mouse::tests::build_plain_mouse_pane(pane_id)],
+        Some(pane_id),
+    );
+    let wheel_event = RuntimeEvent::MouseInput {
+        client_id: build_test_client().get_client_id(),
+        mouse_input: MouseInput {
+            mouse_kind: MouseKind::Scroll(ScrollDirection::Up),
+            position: crate::mouse::tests::get_content_cell(&mouse_frame, 0),
+            modifier_flags: BindingModifierFlags::NONE,
+        },
+    };
+    let list_wheel_actions = |test_paste_upload: &mut TestPasteUpload| {
+        let mut client = build_test_client();
+        let mut pending_mouse_actions = Vec::new();
+        let mut cell_size_query =
+            crate::terminal::CellSizeQuery::from_current_measurement(None, false, false);
+        let control_flow = handle_terminal_input_event(
+            &mut client,
+            &mut test_paste_upload.uplink,
+            &mut cell_size_query,
+            Some(&mouse_frame),
+            TerminalInput {
+                runtime_events: vec![wheel_event.clone()],
+                read_stamp: crate::tests::build_input_read_stamp(Instant::now()),
+            },
+            &mut Vec::new(),
+            &mut pending_mouse_actions,
+        );
+        assert_eq!(control_flow, ControlFlow::Continue(()));
+        pending_mouse_actions
+    };
+    let mut idle_paste_upload = TestPasteUpload::new();
+    let mut classifying_paste_upload = TestPasteUpload::new();
+    classifying_paste_upload.install_flow(
+        build_two_path_paste_source(),
+        "a.png and 1 more",
+        UploadStep::Classifying {
+            classify_deadline: Instant::now() + Duration::from_secs(2),
+        },
+        None,
+    );
+
+    assert_eq!(
+        list_wheel_actions(&mut idle_paste_upload),
+        vec![MouseAction::Scroll {
+            pane_id,
+            is_scrolling_up: true,
+            scroll_line_count: 3,
+        }]
+    );
+    assert_eq!(
+        list_wheel_actions(&mut classifying_paste_upload),
+        Vec::new()
+    );
 }

@@ -17,16 +17,17 @@
 //! ```
 //!
 //! Each file is created with create-new, or, when a requested download
-//! resumes an earlier run, opened without following a symbolic link. Each
-//! file holds an `fs4` lock while this process writes it. A finished
+//! resumes an earlier run, opened without following a symbolic link. A file
+//! is open only while its bytes arrive ([`ReceivingFile`]). A requested
+//! download holds a lock for each top-level name it saves, in one lock file
+//! of this user's ([`NameLockFile`]), until the run ends. A finished
 //! top-level entry moves to its saved name ([`SaveRule`]).
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, FileType, OpenOptions};
+use std::fs::{FileType, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use fs4::{FileExt, TryLockError};
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::protocol::{IncomingResponse, IpcRequest, IpcRequestKind, IpcResult};
 use koshi_ipc::transfer::{
@@ -35,10 +36,12 @@ use koshi_ipc::transfer::{
     TransferReceiverFrame,
 };
 use koshi_ipc::transport::{FrameReader, FrameWriter};
+use koshi_paths::name_lock::NameLockFile;
 use koshi_runtime::transfer_receiver::{
     compute_received_relative_paths, receive_transfer_files, send_transfer_failure, ReceivingFile,
     TransferReceiveEnd,
 };
+use sha2::Digest;
 
 use crate::talk::{self, build_peer_refusal_error};
 
@@ -92,11 +95,25 @@ pub enum DownloadReceiveError {
         /// The taken path, filtered by [`sanitize_reported_text`].
         destination_path: String,
     },
-    /// Another process holds the lock of a partial file.
+    /// Another `koshi download` saves the same top-level name into the same
+    /// folder.
     #[error("{partial_path} is being written by another koshi download")]
     PartialLocked {
         /// The partial file, filtered by [`sanitize_reported_text`].
         partial_path: String,
+    },
+    /// A top-level entry has the partial name or the replaced name of
+    /// another top-level entry of the same run.
+    #[error(
+        "{entry_name} is the name koshi gives the copy of {owner_name} while it downloads; download them in two runs"
+    )]
+    NameOfPartialEntry {
+        /// The entry whose name is taken, filtered by
+        /// [`sanitize_reported_text`].
+        entry_name: String,
+        /// The entry the name belongs to, filtered by
+        /// [`sanitize_reported_text`].
+        owner_name: String,
     },
     /// This side or the session failed the transfer.
     #[error("{transfer_failure}")]
@@ -131,6 +148,12 @@ pub struct DownloadReceiving {
     /// The saved name of each top-level entry, in entry order, once every
     /// entry moved to its saved name.
     saved_names: Option<Vec<String>>,
+    /// The lock file whose name bytes a requested download holds for each
+    /// top-level name it saves, or `None` for an offered download.
+    name_lock_file: Option<NameLockFile>,
+    /// The name bytes this run holds in `name_lock_file`
+    /// ([`compute_name_lock_offset`]).
+    locked_name_offsets: HashSet<u64>,
 }
 
 impl DownloadReceiving {
@@ -149,22 +172,29 @@ impl DownloadReceiving {
                 download_id.format_short_hex()
             ),
             SaveRule::FirstFreeName,
+            None,
         )
     }
 
     /// The receiving of a requested download into `download_directory`:
     /// partial names end in [`REQUESTED_PARTIAL_NAME_SUFFIX`], and each entry
     /// keeps its own name, replacing an entry already there when
-    /// `should_replace` is set.
+    /// `should_replace` is set. The run holds the byte of each top-level name
+    /// it saves in `name_lock_file` until it ends: the byte the SHA-256 of
+    /// the folder's path and the name picks. A second run that saves one of
+    /// those names into the same folder is refused with
+    /// [`DownloadReceiveError::PartialLocked`].
     #[must_use]
     pub fn for_requested_download(
         download_directory: PathBuf,
         should_replace: bool,
+        name_lock_file: NameLockFile,
     ) -> DownloadReceiving {
         DownloadReceiving::from_save_rule(
             Some(download_directory),
             REQUESTED_PARTIAL_NAME_SUFFIX.to_string(),
             SaveRule::OwnName { should_replace },
+            Some(name_lock_file),
         )
     }
 
@@ -173,6 +203,7 @@ impl DownloadReceiving {
         download_directory: Option<PathBuf>,
         partial_name_suffix: String,
         save_rule: SaveRule,
+        name_lock_file: Option<NameLockFile>,
     ) -> DownloadReceiving {
         DownloadReceiving {
             download_directory,
@@ -182,7 +213,49 @@ impl DownloadReceiving {
             received_relative_paths: Vec::new(),
             receiving_file_by_entry_index: HashMap::new(),
             saved_names: None,
+            name_lock_file,
+            locked_name_offsets: HashSet::new(),
         }
+    }
+
+    /// Hold the name byte of each of `saved_names` in `download_directory`
+    /// that this run does not hold yet ([`compute_name_lock_offset`]). An
+    /// offered download holds none.
+    ///
+    /// # Errors
+    /// [`DownloadReceiveError::PartialLocked`], naming the partial path of
+    /// the name, when another process holds its byte, and
+    /// [`DownloadReceiveError::Failed`] with [`TransferFailure::WriteFailed`]
+    /// when the folder has no canonical path or the lock call fails.
+    fn lock_saved_names<'name>(
+        &mut self,
+        download_directory: &Path,
+        saved_names: impl IntoIterator<Item = &'name str>,
+    ) -> Result<(), DownloadReceiveError> {
+        let Some(name_lock_file) = &self.name_lock_file else {
+            return Ok(());
+        };
+        let canonical_directory = download_directory
+            .canonicalize()
+            .map_err(|canonical_error| build_failed(build_write_failure(&canonical_error)))?;
+        for saved_name in saved_names {
+            let name_offset = compute_name_lock_offset(&canonical_directory, saved_name);
+            if self.locked_name_offsets.contains(&name_offset) {
+                continue;
+            }
+            let is_locked = name_lock_file
+                .try_lock_name_byte(name_offset)
+                .map_err(|lock_error| build_failed(build_write_failure(&lock_error)))?;
+            if !is_locked {
+                let partial_path =
+                    build_partial_path(download_directory, saved_name, &self.partial_name_suffix);
+                return Err(DownloadReceiveError::PartialLocked {
+                    partial_path: sanitize_reported_text(&partial_path.display().to_string()),
+                });
+            }
+            self.locked_name_offsets.insert(name_offset);
+        }
+        Ok(())
     }
 
     /// The folder the download saves into, or `None` when the receiving
@@ -258,18 +331,22 @@ impl DownloadReceiving {
     /// What this side holds for a `RequestDownload`, and the partial files
     /// an earlier run left, keyed by path.
     ///
-    /// On every attempt after the first in this run, each file's held bytes come from its
-    /// open partial file. On the first attempt, each named path's last
-    /// component names a partial entry ([`find_remote_path_name`]). Each
-    /// regular file in it is opened without following a link, locked and
-    /// hashed. A file that holds no byte names no prefix.
+    /// On every attempt after the first in this run, each file's held bytes
+    /// come from its receiving state. On the first attempt, each named path's
+    /// last component names a partial entry ([`find_remote_path_name`]). The
+    /// run first holds the byte of each of those names
+    /// ([`Self::lock_saved_names`]). Each regular file in a partial entry is
+    /// then opened without following a link and hashed. A file that holds no
+    /// byte names no prefix. A download folder that does not exist holds
+    /// nothing.
     ///
     /// # Errors
-    /// [`DownloadReceiveError::PartialLocked`] for a partial file another
-    /// process locks, and [`DownloadReceiveError::Failed`] with
-    /// [`TransferFailure::WriteFailed`] for one that cannot be opened or read.
+    /// [`DownloadReceiveError::PartialLocked`] for a name another process
+    /// holds, and [`DownloadReceiveError::Failed`] with
+    /// [`TransferFailure::WriteFailed`] for a lock call that fails and a
+    /// partial file that cannot be opened or read.
     fn collect_held_prefixes(
-        &self,
+        &mut self,
         remote_paths: &[String],
     ) -> Result<(Vec<HeldPrefix>, HashMap<PathBuf, ReceivingFile>), DownloadReceiveError> {
         if !self.transfer_entries.is_empty() {
@@ -288,19 +365,33 @@ impl DownloadReceiving {
         }
         let mut held_prefixes = Vec::new();
         let mut prior_file_by_partial_path = HashMap::new();
-        let Some(download_directory) = &self.download_directory else {
+        let Some(download_directory) = self.download_directory.clone() else {
             return Ok((held_prefixes, prior_file_by_partial_path));
         };
+        if !download_directory.is_dir() {
+            return Ok((held_prefixes, prior_file_by_partial_path));
+        }
+        let named_entries: Vec<(&str, String)> = remote_paths
+            .iter()
+            .filter_map(|remote_path| find_remote_path_name(remote_path))
+            .map(|entry_name| {
+                (
+                    entry_name,
+                    sanitize_received_name(entry_name, OsFamily::get_own()),
+                )
+            })
+            .collect();
+        self.lock_saved_names(
+            &download_directory,
+            named_entries
+                .iter()
+                .map(|(_, saved_name)| saved_name.as_str()),
+        )?;
         let mut partial_root_paths = HashSet::new();
-        for remote_path in remote_paths {
-            let Some(entry_name) = find_remote_path_name(remote_path) else {
-                continue;
-            };
-            let partial_root_path = build_partial_path(
-                download_directory,
-                &sanitize_received_name(entry_name, OsFamily::get_own()),
-                &self.partial_name_suffix,
-            );
+        for (entry_name, saved_name) in &named_entries {
+            let entry_name = *entry_name;
+            let partial_root_path =
+                build_partial_path(&download_directory, saved_name, &self.partial_name_suffix);
             if !partial_root_paths.insert(partial_root_path.clone()) {
                 continue;
             }
@@ -339,10 +430,14 @@ impl DownloadReceiving {
     /// 1. The entries pass [`validate_transfer_entries`], and each accepted
     ///    count is at most its file's size and `0` for a folder.
     /// 2. The download folder exists.
-    /// 3. With [`SaveRule::OwnName`] and no replace, no top-level entry's
+    /// 3. The run holds the byte of each top-level name
+    ///    ([`Self::lock_saved_names`]).
+    /// 4. With [`SaveRule::OwnName`], no top-level name is the partial name
+    ///    or the replaced name of another ([`find_name_of_partial_entry`]).
+    /// 5. With [`SaveRule::OwnName`] and no replace, no top-level entry's
     ///    saved name is taken.
-    /// 4. The folder's disk holds the bytes the download still needs.
-    /// 5. The partial entries are made ([`Self::create_partial_files`]).
+    /// 6. The folder's disk holds the bytes the download still needs.
+    /// 7. The partial entries are made ([`Self::create_partial_files`]).
     ///
     /// Every attempt after the first in the same run checks that the entries are the same
     /// and readies each open file ([`ReceivingFile::reset_for_resume`]). Once
@@ -350,8 +445,10 @@ impl DownloadReceiving {
     /// whole size.
     ///
     /// # Errors
-    /// [`DownloadReceiveError::DestinationExists`] for step 3, with nothing
-    /// written. Every other refusal goes to the session as `TransferFailed`
+    /// [`DownloadReceiveError::PartialLocked`] for step 3,
+    /// [`DownloadReceiveError::NameOfPartialEntry`] for step 4 and
+    /// [`DownloadReceiveError::DestinationExists`] for step 5, each with
+    /// nothing written. Every other refusal goes to the session as `TransferFailed`
     /// and returns as [`DownloadReceiveError::Failed`]:
     /// [`TransferFailure::MalformedFrame`] for entries or counts that break a
     /// rule, [`TransferFailure::NoDownloadFolder`],
@@ -423,6 +520,32 @@ impl DownloadReceiving {
         }
         let received_relative_paths =
             compute_received_relative_paths(&transfer_entries, OsFamily::get_own());
+        let top_level_received_names = transfer_entries
+            .iter()
+            .zip(&received_relative_paths)
+            .filter(|(transfer_entry, _)| !transfer_entry.relative_path.contains('/'))
+            .map(|(_, received_relative_path)| received_relative_path.as_str());
+        let top_level_received_names: Vec<&str> = top_level_received_names.collect();
+        match self.lock_saved_names(
+            &download_directory,
+            top_level_received_names.iter().copied(),
+        ) {
+            Ok(()) => {}
+            Err(DownloadReceiveError::Failed { transfer_failure }) => {
+                return Err(fail_transfer(frame_writer, transfer_failure));
+            }
+            Err(lock_refusal) => return Err(lock_refusal),
+        }
+        if let SaveRule::OwnName { .. } = self.save_rule {
+            if let Some((entry_name, owner_name)) =
+                find_name_of_partial_entry(&top_level_received_names, &self.partial_name_suffix)
+            {
+                return Err(DownloadReceiveError::NameOfPartialEntry {
+                    entry_name: sanitize_reported_text(entry_name),
+                    owner_name: sanitize_reported_text(owner_name),
+                });
+            }
+        }
         if self.save_rule
             == (SaveRule::OwnName {
                 should_replace: false,
@@ -554,7 +677,7 @@ impl DownloadReceiving {
                     ));
                 }
                 None => create_partial_file(partial_path)
-                    .and_then(|partial_file| ReceivingFile::from_file(partial_file, 0))
+                    .and_then(|()| ReceivingFile::from_path(partial_path.clone(), 0))
                     .map_err(|create_error| build_write_failure(&create_error))?,
             };
             self.receiving_file_by_entry_index
@@ -624,14 +747,8 @@ impl DownloadReceiving {
                 received_relative_path,
                 &saved_name_by_received_name,
             );
-            let mut write_options = OpenOptions::new();
-            write_options.read(true).write(true);
-            let receiving_file =
-                koshi_paths::open_regular_file_without_following(&saved_path, write_options)
-                    .and_then(|saved_file| {
-                        ReceivingFile::from_file(saved_file, transfer_entry.byte_count)
-                    })
-                    .map_err(|open_error| build_write_failure(&open_error))?;
+            let receiving_file = ReceivingFile::from_path(saved_path, transfer_entry.byte_count)
+                .map_err(|open_error| build_write_failure(&open_error))?;
             self.receiving_file_by_entry_index
                 .insert(entry_index as u32, receiving_file);
         }
@@ -725,7 +842,8 @@ impl DownloadReceiving {
 /// 2. The partial files open: each is created on the first attempt, and
 ///    reopened with its held bytes on each attempt after it.
 /// 3. The chunks arrive ([`receive_transfer_files`]), and
-///    `report_held_byte_count` gets the bytes held after each one.
+///    `report_held_byte_count` gets the bytes held before the first one and
+///    after each one.
 /// 4. Each top-level entry moves to its saved name, and `DownloadFinished`
 ///    names them.
 ///
@@ -787,7 +905,8 @@ pub fn receive_offered_download(
 /// 2. The partial files open: each is created when this side holds none of
 ///    its bytes, and reopened with its held bytes otherwise.
 /// 3. The chunks arrive ([`receive_transfer_files`]), and
-///    `report_held_byte_count` gets the bytes held after each one.
+///    `report_held_byte_count` gets the bytes held before the first one and
+///    after each one.
 /// 4. Each top-level entry moves to its own name, and `DownloadFinished`
 ///    names them. A `DownloadFinished` that cannot be written does not undo
 ///    the save.
@@ -1028,59 +1147,68 @@ fn remove_partial_entry(entry_path: &Path, file_type: FileType) -> io::Result<()
     std::fs::remove_file(entry_path)
 }
 
-/// Open the partial file `partial_path` an earlier run left, without
-/// following a link, lock it, and hash its bytes.
+/// The receiving state of the partial file `partial_path` an earlier run
+/// left, holding every byte it has ([`ReceivingFile::from_held_file`]).
 ///
 /// # Errors
-/// [`DownloadReceiveError::PartialLocked`] when another process holds its
-/// lock, and [`DownloadReceiveError::Failed`] with
-/// [`TransferFailure::WriteFailed`] when it cannot be opened or read.
+/// [`DownloadReceiveError::Failed`] with [`TransferFailure::WriteFailed`]
+/// when it cannot be opened or read.
 fn open_prior_partial_file(partial_path: &Path) -> Result<ReceivingFile, DownloadReceiveError> {
-    let mut write_options = OpenOptions::new();
-    write_options.read(true).write(true);
-    let open_result = koshi_paths::open_regular_file_without_following(partial_path, write_options)
-        .and_then(|partial_file| {
-            lock_partial_file(&partial_file)?;
-            let held_byte_count = partial_file.metadata()?.len();
-            ReceivingFile::from_file(partial_file, held_byte_count)
-        });
-    open_result.map_err(|open_error| {
-        if open_error.kind() == io::ErrorKind::WouldBlock {
-            DownloadReceiveError::PartialLocked {
-                partial_path: sanitize_reported_text(&partial_path.display().to_string()),
-            }
-        } else {
-            build_failed(build_write_failure(&open_error))
-        }
+    ReceivingFile::from_held_file(partial_path.to_path_buf())
+        .map_err(|open_error| build_failed(build_write_failure(&open_error)))
+}
+
+/// The first of `top_level_names` that equals, without regard to case, the
+/// partial name (`.<name><partial_name_suffix>`) or the replaced name
+/// (`.<name>.koshi-replaced`) of another of them, with that other name.
+///
+/// Example: `[".a.koshi-partial", "a"]` with `.koshi-partial` gives
+/// `(".a.koshi-partial", "a")`, and `["a", "b"]` gives `None`.
+fn find_name_of_partial_entry<'name>(
+    top_level_names: &[&'name str],
+    partial_name_suffix: &str,
+) -> Option<(&'name str, &'name str)> {
+    let owner_name_by_copy_name: HashMap<String, &str> = top_level_names
+        .iter()
+        .flat_map(|owner_name| {
+            [
+                format!(".{owner_name}{partial_name_suffix}"),
+                format!(".{owner_name}{REPLACED_NAME_SUFFIX}"),
+            ]
+            .map(|copy_name| (copy_name.to_lowercase(), *owner_name))
+        })
+        .collect();
+    top_level_names.iter().find_map(|entry_name| {
+        owner_name_by_copy_name
+            .get(&entry_name.to_lowercase())
+            .map(|owner_name| (*entry_name, *owner_name))
     })
 }
 
-/// Create the empty partial file `partial_path` with create-new and lock it.
-/// On Unix the file starts with mode `0600`.
-fn create_partial_file(partial_path: &Path) -> io::Result<File> {
-    let mut file_options = OpenOptions::new();
-    file_options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut file_options, 0o600);
-    let partial_file = file_options.open(partial_path)?;
-    lock_partial_file(&partial_file)?;
-    Ok(partial_file)
+/// The byte of the download lock file that stands for `saved_name` in the
+/// folder `canonical_directory`: the first 8 bytes of the SHA-256 of the
+/// folder's path, a NUL byte and the name, read as a big-endian number and
+/// shifted right by one bit, so it stays below `2^63`. On macOS and Windows
+/// the path and the name are lowercased first.
+fn compute_name_lock_offset(canonical_directory: &Path, saved_name: &str) -> u64 {
+    let lock_key = format!("{}\0{saved_name}", canonical_directory.display());
+    #[cfg(any(target_os = "macos", windows))]
+    let lock_key = lock_key.to_lowercase();
+    let key_sha256 = sha2::Sha256::digest(lock_key.as_bytes());
+    let mut offset_bytes = [0u8; 8];
+    offset_bytes.copy_from_slice(&key_sha256[..8]);
+    u64::from_be_bytes(offset_bytes) >> 1
 }
 
-/// Take the `fs4` lock of `partial_file` without waiting.
-///
-/// # Errors
-/// [`io::ErrorKind::WouldBlock`] when another process holds it, and the
-/// lock's own error.
-fn lock_partial_file(partial_file: &File) -> io::Result<()> {
-    match FileExt::try_lock(partial_file) {
-        Ok(()) => Ok(()),
-        Err(TryLockError::WouldBlock) => Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "the partial file is being written by another koshi download",
-        )),
-        Err(TryLockError::Error(lock_error)) => Err(lock_error),
-    }
+/// Create the empty partial file `partial_path` with create-new. On Unix the
+/// file starts with mode `0600`.
+fn create_partial_file(partial_path: &Path) -> io::Result<()> {
+    let mut file_options = OpenOptions::new();
+    file_options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut file_options, 0o600);
+    file_options.open(partial_path)?;
+    Ok(())
 }
 
 /// Move `partial_path` to the first free name of `received_name` in

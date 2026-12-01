@@ -26,6 +26,9 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use koshi_core::text::is_refused_character;
 
@@ -138,12 +141,6 @@ impl<'de> Deserialize<'de> for TransferId {
 pub struct Sha256Digest([u8; DIGEST_BYTE_COUNT]);
 
 impl Sha256Digest {
-    /// The digest holding `digest_bytes`.
-    #[must_use]
-    pub fn from_bytes(digest_bytes: [u8; DIGEST_BYTE_COUNT]) -> Sha256Digest {
-        Sha256Digest(digest_bytes)
-    }
-
     /// The SHA-256 a finished `sha2::Sha256` hasher holds.
     #[must_use]
     pub fn from_hasher(hasher: sha2::Sha256) -> Sha256Digest {
@@ -648,9 +645,6 @@ pub enum UploadRefusal {
     /// The upload id names an upload whose file list differs from this one.
     #[error("this upload was started with another file list")]
     EntriesChanged,
-    /// Another connection is moving this upload's bytes.
-    #[error("this upload is already running on another connection")]
-    AlreadyRunning,
     /// The caller's account holds as many live transfer connections to this
     /// session as it may.
     #[error("{live_transfer_connection_count} transfers from this account are running")]
@@ -1105,6 +1099,63 @@ pub fn decode_transfer_chunk_frame(
         is_last_chunk,
         frame_payload,
     })
+}
+
+/// The stop of one transfer flow: the flag its sending and counting loops
+/// read, and the socket of the remote connection its running attempt holds.
+///
+/// [`TransferStop::stop`] sets the flag and shuts that socket down in both
+/// directions, so a read or a write that waits on it ends at once, such as
+/// the wait for a free place among the grant's transfer connections.
+#[derive(Debug, Default)]
+pub struct TransferStop {
+    /// Set by [`TransferStop::stop`].
+    is_stopped: AtomicBool,
+    /// A handle on the socket of the running attempt's remote connection, or
+    /// `None` while no attempt holds one.
+    attempt_socket: Mutex<Option<TcpStream>>,
+}
+
+impl TransferStop {
+    /// Set the stop flag, then shut down the socket an attempt registered, in
+    /// both directions.
+    pub fn stop(&self) {
+        self.is_stopped.store(true, Ordering::SeqCst);
+        if let Some(attempt_socket) = &*self.lock_attempt_socket() {
+            let _ = attempt_socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// The stop flag that [`TransferStop::stop`] sets.
+    #[must_use]
+    pub fn get_stop_flag(&self) -> &AtomicBool {
+        &self.is_stopped
+    }
+
+    /// Keep `attempt_socket`, a handle on the socket of an attempt's remote
+    /// connection, in place of the handle kept before. After a stop, the
+    /// socket is shut down at once.
+    pub fn register_attempt_socket(&self, attempt_socket: TcpStream) {
+        let mut kept_socket = self.lock_attempt_socket();
+        if self.is_stopped.load(Ordering::SeqCst) {
+            let _ = attempt_socket.shutdown(Shutdown::Both);
+        }
+        *kept_socket = Some(attempt_socket);
+    }
+
+    /// Close the kept handle of the attempt that ended. The socket closes
+    /// once the attempt's own handles are gone too.
+    pub fn clear_attempt_socket(&self) {
+        self.lock_attempt_socket().take();
+    }
+
+    /// The kept handle, locked. A poisoned lock still hands the handle back:
+    /// no write to it can stop half done.
+    fn lock_attempt_socket(&self) -> MutexGuard<'_, Option<TcpStream>> {
+        self.attempt_socket
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[cfg(test)]

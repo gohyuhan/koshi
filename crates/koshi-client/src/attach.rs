@@ -5054,15 +5054,15 @@ fn compute_next_redial_wait(current_wait_duration: Duration) -> Duration {
 }
 
 /// When a remote viewer whose link dropped dials its server again, and what its
-/// tag reads at each moment.
+/// tag reads at each moment. `koshi download --remote` and
+/// `koshi upload --remote` dial again on the same schedule.
 ///
-/// The first dial goes out [`FIRST_REDIAL_WAIT_DURATION`] after the link
-/// dropped, and each failed dial widens the pause before the next as
-/// [`compute_next_redial_wait`] says: 1 second, 2, 4, 8, then 8. A pause that
-/// would end on or past [`REDIAL_WINDOW_DURATION`] from the drop is not taken.
+/// The first dial goes out 1 second after the link dropped, and each failed
+/// dial widens the pause before the next: 1 second, 2, 4, 8, then 8. A pause
+/// that would end on or past 120 seconds from the drop is not taken.
 /// The countdown is read from the next dial's deadline at each moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RedialSchedule {
+pub struct RedialSchedule {
     /// When the link dropped. The redial window counts from here.
     started_at: Instant,
     /// The dial that runs or comes next, counting from 1.
@@ -5075,8 +5075,8 @@ struct RedialSchedule {
 
 impl RedialSchedule {
     /// The schedule of a link that dropped at `link_dropped_at`: attempt 1,
-    /// going out [`FIRST_REDIAL_WAIT_DURATION`] after the drop.
-    fn from_link_drop_at(link_dropped_at: Instant) -> Self {
+    /// going out 1 second after the drop.
+    pub fn from_link_drop_at(link_dropped_at: Instant) -> Self {
         RedialSchedule {
             started_at: link_dropped_at,
             attempt: 1,
@@ -5104,7 +5104,7 @@ impl RedialSchedule {
     /// or the next dial is due, whichever comes first. `None` while a dial
     /// runs. 2.3 seconds left wakes after 0.3 seconds, and 2 seconds left
     /// wakes after 1 second.
-    fn compute_next_wakeup(&self, current_time: Instant) -> Option<Duration> {
+    pub fn compute_next_wakeup(&self, current_time: Instant) -> Option<Duration> {
         let remaining_duration = self.next_dial_at?.saturating_duration_since(current_time);
         let fractional_second = Duration::from_nanos(u64::from(remaining_duration.subsec_nanos()));
         if fractional_second.is_zero() {
@@ -5117,7 +5117,7 @@ impl RedialSchedule {
     /// Mark the dial due at `current_time` as running and return `true`.
     /// Returns `false`, changing nothing, while a dial runs or before the next
     /// one is due.
-    fn start_due_dial(&mut self, current_time: Instant) -> bool {
+    pub fn start_due_dial(&mut self, current_time: Instant) -> bool {
         let is_dial_due = self
             .next_dial_at
             .is_some_and(|next_dial_at| next_dial_at <= current_time);
@@ -5128,11 +5128,12 @@ impl RedialSchedule {
     }
 
     /// Schedule the next dial after the running one failed at
-    /// `dial_failed_at`: the pause widens as [`compute_next_redial_wait`] says,
-    /// and the attempt counts up. Returns `false`, changing nothing, when that
-    /// pause does not end inside [`REDIAL_WINDOW_DURATION`] from `started_at`,
-    /// as [`can_redial_pause_fit`] says.
-    fn schedule_next_dial(&mut self, dial_failed_at: Instant) -> bool {
+    /// `dial_failed_at`: the pause widens to the next of 1 second, 2, 4, 8,
+    /// then 8, and the attempt counts up. Returns `false`, changing nothing,
+    /// when that pause does not end before 120 seconds from `started_at`.
+    /// Example: a failure 112 seconds after the drop with an 8-second pause
+    /// ends at 120, and returns `false`.
+    pub fn schedule_next_dial(&mut self, dial_failed_at: Instant) -> bool {
         let retry_wait = compute_next_redial_wait(self.retry_wait);
         if !can_redial_pause_fit(
             dial_failed_at.saturating_duration_since(self.started_at),
@@ -7197,6 +7198,8 @@ fn expire_input_timers(
 ///   decided to `pending_mouse_actions`. While the file upload card shows, it
 ///   takes every other mouse event ([`Client::handle_file_upload_card_mouse`]):
 ///   the held mouse actions go up as one round, then what a card button asks.
+///   While a paste upload holds input and shows no card, as it does while it
+///   classifies the paste, every other mouse event changes nothing.
 /// - A mouse event that the toast's close control takes
 ///   ([`Client::handle_notification_toast_mouse`]), then the floating pane
 ///   tray ([`Client::handle_floating_pane_tray_mouse`]), then the notification
@@ -7274,6 +7277,9 @@ fn handle_terminal_input_event(
                 {
                     flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
                     uplink.submit_placement_input_action(client, card_input_action, None);
+                } else if uplink.paste_upload.is_holding_input() {
+                    // The paste upload classifies the paste, and the event
+                    // changes nothing.
                 } else if let Some(mouse_actions) = client
                     .handle_notification_toast_mouse(mouse_input, mouse_frame)
                     .or_else(|| client.handle_floating_pane_tray_mouse(mouse_input, mouse_frame))

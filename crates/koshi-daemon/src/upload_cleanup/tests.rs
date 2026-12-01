@@ -55,6 +55,40 @@ fn create_staged_upload(
     (staging_directory, record_path)
 }
 
+/// Write the finished record of the upload of 32 bytes `upload_id_byte`,
+/// naming the finished folder `finished_folder_name`, written at
+/// `written_at`. Hands back the record's path.
+fn create_finished_record(
+    uploads_directory: &Path,
+    upload_id_byte: u8,
+    finished_folder_name: &str,
+    written_at: SystemTime,
+) -> PathBuf {
+    let record_path = uploads_directory.join(format_staging_record_name(TransferId::from_bytes(
+        [upload_id_byte; 32],
+    )));
+    let record_text = format!(
+        r#"{{"Finished":{{"upload_credential":"uid:5000","transfer_entries":[],"finished_folder_name":"{finished_folder_name}","remote_paths":[]}}}}"#
+    );
+    std::fs::write(&record_path, record_text).expect("write the record");
+    OpenOptions::new()
+        .write(true)
+        .open(&record_path)
+        .expect("open the record")
+        .set_modified(written_at)
+        .expect("set the record's modification time");
+    record_path
+}
+
+/// The name of the folder at `folder_path`.
+fn read_folder_name(folder_path: &Path) -> String {
+    folder_path
+        .file_name()
+        .expect("a folder name")
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// The names in `directory`, sorted.
 fn list_directory_names(directory: &Path) -> Vec<String> {
     let mut directory_names: Vec<String> = std::fs::read_dir(directory)
@@ -290,4 +324,65 @@ fn a_symbolic_link_with_the_name_of_an_old_upload_is_removed_and_its_target_kept
 
     assert!(link_path.symlink_metadata().is_err());
     assert!(target_directory.join("keep.txt").exists());
+}
+
+#[test]
+fn a_finished_record_stays_while_its_folder_stays_and_goes_in_the_pass_that_deletes_the_folder() {
+    let uploads_root = TempDir::new().expect("make a temporary folder");
+    let uploads_directory = uploads_root.path();
+    let current_time = build_test_current_time();
+    let old_upload = create_finished_upload(
+        uploads_directory,
+        current_time - build_day_duration(31.0),
+        "0b0b0b0b",
+    );
+    let old_record_path = create_finished_record(
+        uploads_directory,
+        11,
+        &read_folder_name(&old_upload),
+        current_time - build_day_duration(31.0),
+    );
+    let young_upload = create_finished_upload(uploads_directory, current_time, "0c0c0c0c");
+    let young_record_path = create_finished_record(
+        uploads_directory,
+        12,
+        &read_folder_name(&young_upload),
+        current_time - build_day_duration(3.0),
+    );
+
+    run_upload_cleanup_pass(uploads_directory, Some(30), current_time);
+
+    assert!(!old_upload.exists());
+    assert!(!old_record_path.exists());
+    assert!(young_upload.join("shot.png").exists());
+    assert!(young_record_path.exists());
+}
+
+#[test]
+fn a_finished_record_whose_folder_keeps_the_staging_name_moves_the_folder_to_its_name() {
+    let uploads_root = TempDir::new().expect("make a temporary folder");
+    let uploads_directory = uploads_root.path();
+    let current_time = build_test_current_time();
+    let (staging_directory, _) = create_staged_upload(
+        uploads_directory,
+        13,
+        current_time - build_day_duration(3.0),
+    );
+    let finished_folder_name = format!("{}-0d0d0d0d", format_utc_basic_stamp(current_time));
+    let record_path = create_finished_record(
+        uploads_directory,
+        13,
+        &finished_folder_name,
+        current_time - build_day_duration(3.0),
+    );
+
+    run_upload_cleanup_pass(uploads_directory, Some(30), current_time);
+
+    assert!(!staging_directory.exists());
+    assert_eq!(
+        std::fs::read(uploads_directory.join(&finished_folder_name).join("a.txt"))
+            .expect("read the moved file"),
+        b"a"
+    );
+    assert!(record_path.exists());
 }

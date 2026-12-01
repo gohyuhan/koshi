@@ -380,6 +380,23 @@ pub(crate) fn rewrite_paste_with_remote_paths(
     rewritten_text
 }
 
+/// Whether `remote_path` is a Windows path, as [`find_path_os_family`] reads
+/// it, that holds `%`, `$` or `` ` ``: characters that `cmd.exe` or
+/// PowerShell expand inside double quotes. `C:\up\50%off.txt` gives `true`,
+/// and `/home/user/50%off.txt` gives `false`.
+pub(crate) fn has_windows_shell_expanded_character(remote_path: &str) -> bool {
+    find_path_os_family(remote_path) == OsFamily::Windows && remote_path.contains(['%', '$', '`'])
+}
+
+/// Whether `path_character` stays a plain character of a bare word in
+/// `cmd.exe` and in PowerShell: a letter or a digit of any script, or one of
+/// `\ / : . _ - ~`. Every other character, such as a space, `&`, `(`, `;`,
+/// `'` or `%`, makes a Windows path go inside double quotes.
+fn is_plain_windows_path_character(path_character: char) -> bool {
+    path_character.is_alphanumeric()
+        || matches!(path_character, '\\' | '/' | ':' | '.' | '_' | '-' | '~')
+}
+
 /// `remote_path` written as a word quoted by `word_quoting` under the rules of
 /// `session_os_family`:
 ///
@@ -388,7 +405,7 @@ pub(crate) fn rewrite_paste_with_remote_paths(
 /// | POSIX | bare | `/a\ b/it\'s.txt` |
 /// | POSIX | single quotes | `'/a b/it'\''s.txt'` |
 /// | POSIX | double quotes | `"/a b/it's.txt"`, with `\` before `$`, backquote, `"` and `\` |
-/// | Windows | bare | `"C:\a b\x.txt"` for a path holding a space or a tab, else as it is |
+/// | Windows | bare | `"C:\a b\x.txt"` for a path holding a character [`is_plain_windows_path_character`] rejects, else as it is |
 /// | Windows | double quotes | `"C:\a b\x.txt"` |
 /// | either | `file://` URL | `file:///a%20b/it%27s.txt` or `file:///C:/a%20b/x.txt` |
 pub(crate) fn format_quoted_path(
@@ -399,10 +416,10 @@ pub(crate) fn format_quoted_path(
     match (word_quoting, session_os_family) {
         (WordQuoting::FileUrl, _) => format_file_url(remote_path, session_os_family),
         (WordQuoting::Bare | WordQuoting::SingleQuotes, OsFamily::Windows) => {
-            if remote_path.contains([' ', '\t']) {
-                format!("\"{remote_path}\"")
-            } else {
+            if remote_path.chars().all(is_plain_windows_path_character) {
                 remote_path.to_string()
+            } else {
+                format!("\"{remote_path}\"")
             }
         }
         (WordQuoting::DoubleQuotes, OsFamily::Windows) => format!("\"{remote_path}\""),

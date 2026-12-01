@@ -256,14 +256,20 @@ impl Server {
             RuntimeEvent::IpcOpenDownload {
                 download_id,
                 transfer_ticket,
+                connection_number,
                 response_sender,
             } => {
-                let _ = response_sender.send(self.open_download(download_id, &transfer_ticket));
+                let _ = response_sender.send(self.open_download(
+                    download_id,
+                    &transfer_ticket,
+                    connection_number,
+                ));
             }
             RuntimeEvent::IpcDownloadTransferEnded {
                 download_id,
+                connection_number,
                 download_transfer_end,
-            } => self.end_download_transfer(download_id, download_transfer_end),
+            } => self.end_download_transfer(download_id, connection_number, download_transfer_end),
             // A raw mouse event is the viewer's to read: only the frame it
             // painted says which pane the pointer is over and which gesture is
             // under way. One arriving here belongs to no attached viewer, and

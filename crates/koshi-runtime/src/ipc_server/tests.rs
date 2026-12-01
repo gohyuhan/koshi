@@ -9438,25 +9438,55 @@ fn an_upload_resumed_under_another_grant_is_refused() {
         Some(build_upload_test_remote_caller(true, None, 'b')),
     );
 
-    let mut resume_answer = send_open_upload(&mut second_connection, 1);
-    assert!(wait_until(Duration::from_secs(5), || {
-        if resume_answer
-            != (IpcResult::UploadRefused {
-                upload_refusal: UploadRefusal::AlreadyRunning,
-            })
-        {
-            return true;
-        }
-        resume_answer = send_open_upload(&mut second_connection, 1);
-        false
-    }));
     assert_eq!(
-        resume_answer,
+        send_open_upload(&mut second_connection, 1),
         IpcResult::UploadRefused {
             upload_refusal: UploadRefusal::CredentialMismatch,
         }
     );
 
+    drop(second_connection);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+}
+
+#[test]
+fn a_second_connection_of_the_same_grant_takes_over_a_running_upload() {
+    let uploads_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread) = start_upload_test_server(
+        "upload-take-over",
+        Some(uploads_root.path().join("uploads")),
+    );
+    let mut first_connection = open_hello_connection(
+        &runtime_directory,
+        session_id,
+        Some(build_upload_test_remote_caller(true, None, 'a')),
+    );
+    assert_eq!(
+        send_open_upload(&mut first_connection, 1),
+        build_fresh_upload_opened()
+    );
+    let mut second_connection = open_hello_connection(
+        &runtime_directory,
+        session_id,
+        Some(build_upload_test_remote_caller(true, None, 'a')),
+    );
+    let (opened_sender, opened_receiver) = std::sync::mpsc::channel();
+    let second_open_thread = std::thread::spawn(move || {
+        let _ = opened_sender.send(send_open_upload(&mut second_connection, 1));
+        second_connection
+    });
+
+    assert_eq!(
+        opened_receiver.recv_timeout(Duration::from_secs(5)),
+        Ok(build_fresh_upload_opened())
+    );
+    assert!(matches!(
+        first_connection.recv::<TransferReceiverFrame>(),
+        Err(IpcError::Disconnected)
+    ));
+    let second_connection = second_open_thread.join().expect("the second open ends");
+
+    drop(first_connection);
     drop(second_connection);
     stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
 }
@@ -9548,6 +9578,7 @@ fn an_upload_over_the_session_connection_finishes_and_names_its_final_path() {
                 .to_string_lossy()
                 .into_owned()
         })
+        .filter(|entry_name| !entry_name.starts_with('.'))
         .collect();
     assert_eq!(finished_names.len(), 1, "{finished_names:?}");
     let finished_path = uploads_directory.join(&finished_names[0]).join("a.txt");
@@ -9561,7 +9592,24 @@ fn an_upload_over_the_session_connection_finishes_and_names_its_final_path() {
         std::fs::read(&finished_path).expect("read the uploaded file"),
         b"x"
     );
+    let mut retry_connection = open_hello_connection(
+        &runtime_directory,
+        session_id,
+        Some(build_upload_test_remote_caller(true, None, 'a')),
+    );
+    let finished_again_answer = IpcResult::UploadAlreadyFinished {
+        remote_paths: vec![finished_path.to_string_lossy().into_owned()],
+    };
+    assert_eq!(
+        send_open_upload(&mut retry_connection, 1),
+        finished_again_answer
+    );
+    assert_eq!(
+        send_open_upload(&mut retry_connection, 1),
+        finished_again_answer
+    );
 
+    drop(retry_connection);
     drop(frame_reader);
     drop(frame_writer);
     stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);

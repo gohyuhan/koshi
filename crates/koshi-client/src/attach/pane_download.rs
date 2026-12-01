@@ -43,6 +43,7 @@ use koshi_link::download_receiver::{
     receive_offered_download, DownloadReceiveError, DownloadReceiving,
 };
 use koshi_link::remote_client::{open_ticket_transfer_connection, DialError};
+use koshi_runtime::attempt_progress::AttemptProgress;
 
 use crate::{Client, DownloadAnswer};
 
@@ -109,8 +110,6 @@ pub(super) struct EndedDownloadAttempt {
     download_id: TransferId,
     /// The partial files, as the attempt left them.
     download_receiving: Box<DownloadReceiving>,
-    /// Whether the session sent the attempt at least one chunk.
-    has_moved_bytes: bool,
     /// The saved name of each top-level entry, or why the attempt ended.
     attempt_result: Result<Vec<String>, DownloadAttemptError>,
 }
@@ -123,6 +122,9 @@ enum DownloadAttemptError {
     ConnectionLost {
         /// What ended it.
         error_detail: String,
+        /// Whether the attempt moved bytes before it ended
+        /// ([`AttemptProgress`]).
+        has_moved_bytes: bool,
     },
     /// The download cannot go on.
     Failed {
@@ -388,7 +390,6 @@ impl Uplink {
         let EndedDownloadAttempt {
             download_id,
             mut download_receiving,
-            has_moved_bytes,
             attempt_result,
         } = ended_download_attempt;
         let is_receiving = self
@@ -435,7 +436,10 @@ impl Uplink {
             Err(DownloadAttemptError::Failed { transfer_failure }) => {
                 self.fail_download(client, download_id, *download_receiving, transfer_failure);
             }
-            Err(DownloadAttemptError::ConnectionLost { error_detail }) => {
+            Err(DownloadAttemptError::ConnectionLost {
+                error_detail,
+                has_moved_bytes,
+            }) => {
                 if self.is_linked && has_moved_bytes {
                     self.start_download_attempt(client, download_id, download_receiving);
                     return;
@@ -636,20 +640,17 @@ impl Uplink {
                 let Ok(mut download_receiving) = receiving_receiver.recv() else {
                     return;
                 };
-                let mut has_moved_bytes = false;
                 let attempt_result = run_download_attempt(
                     &remote_session,
                     &transfer_ticket,
                     download_id,
                     &mut download_receiving,
                     link_timeout,
-                    &mut has_moved_bytes,
                 );
                 let _ = incoming_sender.send(Incoming::DownloadAttemptEnded(Box::new(
                     EndedDownloadAttempt {
                         download_id,
                         download_receiving,
-                        has_moved_bytes,
                         attempt_result,
                     },
                 )));
@@ -735,9 +736,8 @@ fn format_download_subject(first_entry_name: &str, top_level_entry_count: u32) -
 /// Run one attempt of the offer `download_id` into `download_receiving`:
 /// open a transfer connection to `remote_session` that presents
 /// `transfer_ticket`, then receive every byte the partial files do not hold
-/// ([`receive_offered_download`]). `has_moved_bytes` turns `true` once
-/// the session sends a chunk. The connection's reads and writes end after
-/// `link_timeout` of silence.
+/// ([`receive_offered_download`]). The connection's reads and writes end
+/// after `link_timeout` of silence.
 ///
 /// # Errors
 /// [`DownloadAttemptError::ConnectionLost`] for a connection that could not
@@ -749,24 +749,27 @@ fn run_download_attempt(
     download_id: TransferId,
     download_receiving: &mut DownloadReceiving,
     link_timeout: Duration,
-    has_moved_bytes: &mut bool,
 ) -> Result<Vec<String>, DownloadAttemptError> {
     let (mut frame_reader, mut frame_writer) = open_ticket_transfer_connection(
         &remote_session.server_address,
         &SessionSelector::SessionId(remote_session.session_id),
         transfer_ticket,
         link_timeout,
+        None,
         |_| {},
     )
     .map_err(classify_download_dial_error)?;
-    receive_offered_download(
+    let mut attempt_progress = AttemptProgress::default();
+    let receive_result = receive_offered_download(
         &mut frame_reader,
         &mut frame_writer,
         download_id,
         download_receiving,
-        |_| *has_moved_bytes = true,
-    )
-    .map_err(classify_download_receive_error)
+        |held_byte_count| attempt_progress.record_held_byte_count(held_byte_count),
+    );
+    receive_result.map_err(|receive_error| {
+        classify_download_receive_error(receive_error, attempt_progress.has_moved_bytes())
+    })
 }
 
 /// The attempt error of `dial_error`: a path that failed and a restarting
@@ -777,6 +780,7 @@ fn classify_download_dial_error(dial_error: DialError) -> DownloadAttemptError {
         DialError::Unreachable(dial_failure) | DialError::Restarting(dial_failure) => {
             DownloadAttemptError::ConnectionLost {
                 error_detail: dial_failure.to_string(),
+                has_moved_bytes: false,
             }
         }
         DialError::Refused(refusal) => DownloadAttemptError::Failed {
@@ -787,13 +791,18 @@ fn classify_download_dial_error(dial_error: DialError) -> DownloadAttemptError {
     }
 }
 
-/// The attempt error of `receive_error`: an ended connection loses it, a
-/// transfer failure fails the download with that failure, and every other
-/// end fails it with [`TransferFailure::ReceiverStopped`].
-fn classify_download_receive_error(receive_error: DownloadReceiveError) -> DownloadAttemptError {
+/// The attempt error of `receive_error`: an ended connection loses it,
+/// carrying `has_moved_bytes`, a transfer failure fails the download with
+/// that failure, and every other end fails it with
+/// [`TransferFailure::ReceiverStopped`].
+fn classify_download_receive_error(
+    receive_error: DownloadReceiveError,
+    has_moved_bytes: bool,
+) -> DownloadAttemptError {
     match receive_error {
         DownloadReceiveError::LinkEnded => DownloadAttemptError::ConnectionLost {
             error_detail: receive_error.to_string(),
+            has_moved_bytes,
         },
         DownloadReceiveError::Failed { transfer_failure } => {
             DownloadAttemptError::Failed { transfer_failure }

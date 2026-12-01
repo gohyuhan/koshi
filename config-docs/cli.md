@@ -1810,7 +1810,14 @@ download folder, or into `--to`. It runs in any shell.
 3. Each file arrives in `.<name>.koshi-partial` beside its destination. If a
    run stops, the next run of the same command sends the bytes it holds, and
    the copy continues from there when those bytes match the server's file.
-4. The verb prints the path of each saved entry, one per line.
+4. A run holds each top-level name it saves until it ends. A second run that
+   saves one of those names into the same folder is refused:
+   `/home/user/Downloads/.db.dump.koshi-partial is being written by another
+   koshi download`.
+5. Two entries where one has the partial name of the other are refused
+   before the first byte: `.a.koshi-partial is the name koshi gives the copy
+   of a while it downloads; download them in two runs`.
+6. The verb prints the path of each saved entry, one per line.
 
 `koshi upload --remote <server> <local path>...` copies files and folders of
 this machine into the uploads folder of the server, and prints the path of
@@ -1823,9 +1830,25 @@ Both `--remote` verbs need a token that reaches every session of the server.
 A token for one session is refused:
 `this token reaches one session; koshi download --remote needs a token for
 the whole machine`. A server that runs no session the token reaches is
-refused: `desk runs no session that this token reaches; start one there`. If
-the connection drops after bytes moved, the verb connects again in the same
-run and continues the copy.
+refused: `desk runs no session that this token reaches; start one there`.
+
+If the connection drops, the verb prints `koshi download: the connection to
+the session ended; dialing again` on standard error, and connects again in the
+same run to continue the copy. The first new dial goes out 1 second after the
+drop. Each dial that fails, and each connection that drops again before a new
+byte moved, doubles the pause before the next dial, up to 8 seconds: 1, 2, 4,
+8, then 8 seconds. A dial that cannot reach the server, or finds it restarting,
+counts as a failed dial. When the next pause would end 120 seconds or more
+after the drop, the verb stops and exits 1 with the last failure. A connection
+that moved new bytes before it dropped starts the count again. A refusal ends
+the verb at once, and so does a first dial that cannot reach the server.
+
+A new connection takes the copy over from the connection that dropped, also
+when the session has not seen that drop yet: the session stops the dropped
+connection, and the copy continues from the bytes the destination holds. If
+an upload finished on the session before the drop reached `koshi upload`, the
+new connection sends no byte, and the verb prints the paths that upload
+created.
 
 Progress goes to standard error only when standard error is a terminal:
 `report.pdf → alice (laptop): 45% · 2.1 MB/s`. Standard output gets only the

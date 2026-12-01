@@ -40,6 +40,8 @@ use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 
+pub mod name_lock;
+
 /// The environment variable naming [`resolve_runtime_directory`]. Its value is used only
 /// when it is an absolute path.
 const RUNTIME_DIRECTORY_ENVIRONMENT_VARIABLE: &str = "KOSHI_RUNTIME_DIR";
@@ -626,6 +628,49 @@ pub fn open_regular_file_without_following(
         return Err(build_not_regular_file_error());
     }
     Ok(opened_file)
+}
+
+/// Report whether `opened_file` has no name left in its folder: on Unix its
+/// link count is `0`, and on Windows its link count is `0` or a delete of
+/// it waits for its last handle to close.
+///
+/// Example: a file whose path another process removed while this process
+/// holds it open reports `true`.
+///
+/// # Errors
+/// The error of reading the file's information.
+pub fn is_file_deleted(opened_file: &std::fs::File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        Ok(opened_file.metadata()?.nlink() == 0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+        };
+
+        let mut standard_info = FILE_STANDARD_INFO::default();
+        // SAFETY: the handle is open for as long as `opened_file` lives, and
+        // `standard_info` is a writable `FILE_STANDARD_INFO` of the size the
+        // call is given.
+        let is_read = unsafe {
+            GetFileInformationByHandleEx(
+                opened_file.as_raw_handle(),
+                FileStandardInfo,
+                (&raw mut standard_info).cast(),
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        };
+        if is_read == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(standard_info.NumberOfLinks == 0 || standard_info.DeletePending)
+    }
 }
 
 #[cfg(test)]

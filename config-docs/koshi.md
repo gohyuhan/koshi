@@ -342,6 +342,12 @@ old. `#false` keeps every upload. Any other value is ignored with the warning
 ``ignored `file-transfer.upload-cleanup-days`: expected an integer from 1 to
 36500, or #false``.
 
+The router reads `upload-cleanup-days` again before each cleanup pass, and a
+pass runs at least once a day, so a change needs no restart. A longer value
+or `#false` applies before the next deletion. A shorter value applies at the
+next pass, within one day. If `koshi.kdl` cannot be read or does not
+parse when a pass runs, that pass deletes no finished upload.
+
 | Key | Value / type | Default | Since |
 |---|---|---|---|
 | `ask-before-upload` | boolean — ask before a drop or a clipboard image uploads to a session that another machine or another account runs ([keybinding.md](keybinding.md#file-upload-card)) | `#false` | ≥ 0.7.0 |

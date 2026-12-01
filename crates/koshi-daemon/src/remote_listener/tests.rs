@@ -745,6 +745,92 @@ impl Write for BrokenWriter {
     }
 }
 
+/// A connected pair of TCP sockets on the loopback address: the client's
+/// end and the served end.
+fn connect_waiting_socket_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    let client_stream = TcpStream::connect(listener.local_addr().expect("read the bound address"))
+        .expect("dial the loopback port");
+    let (served_stream, _) = listener.accept().expect("accept the dial");
+    (client_stream, served_stream)
+}
+
+/// Run [`wait_for_transfer_place`] for the connection numbered `7` on a
+/// thread, over `served_stream`, with `transfer_place_receiver`. Hands back
+/// the thread, which yields the result and the bytes written, and the
+/// receiver of what the wait reports to the dispatcher.
+fn start_transfer_place_wait(
+    served_stream: TcpStream,
+    transfer_place_receiver: Receiver<()>,
+) -> (
+    std::thread::JoinHandle<(bool, Vec<u8>)>,
+    Receiver<RouterEvent>,
+) {
+    let (dispatcher_events_sender, dispatcher_events_receiver) = mpsc::channel();
+    let waiting_thread = std::thread::spawn(move || {
+        let mut written_bytes = Vec::new();
+        let is_place_held = wait_for_transfer_place(
+            &mut written_bytes,
+            Some(transfer_place_receiver),
+            &served_stream,
+            &dispatcher_events_sender,
+            7,
+        );
+        (is_place_held, written_bytes)
+    });
+    (waiting_thread, dispatcher_events_receiver)
+}
+
+#[test]
+fn a_client_that_closes_while_it_waits_for_a_place_is_reported_ended() {
+    let (client_stream, served_stream) = connect_waiting_socket_pair();
+    let (transfer_place_sender, transfer_place_receiver) = mpsc::channel();
+    let (waiting_thread, dispatcher_events_receiver) =
+        start_transfer_place_wait(served_stream, transfer_place_receiver);
+
+    drop(client_stream);
+
+    let reported_event = dispatcher_events_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the wait reports the connection ended");
+    assert!(matches!(
+        reported_event,
+        RouterEvent::Admission(AdmissionAsk::RemoveConnection {
+            remote_connection_id: 7
+        })
+    ));
+    drop(transfer_place_sender);
+    let (is_place_held, written_bytes) = waiting_thread.join().expect("the wait ends");
+    assert!(!is_place_held);
+    let mut expected_bytes = Vec::new();
+    send_remote_frame(
+        &mut expected_bytes,
+        &RemoteServerFrame::TransferWaiting {
+            live_transfer_connection_count: MAX_LIVE_TRANSFER_CONNECTION_COUNT,
+        },
+    )
+    .expect("encode the waiting frame");
+    assert_eq!(written_bytes, expected_bytes);
+}
+
+#[test]
+fn a_place_handed_over_ends_the_wait_and_a_later_close_reports_nothing() {
+    let (client_stream, served_stream) = connect_waiting_socket_pair();
+    let (transfer_place_sender, transfer_place_receiver) = mpsc::channel();
+    let (waiting_thread, dispatcher_events_receiver) =
+        start_transfer_place_wait(served_stream, transfer_place_receiver);
+
+    transfer_place_sender.send(()).expect("hand the place over");
+
+    let (is_place_held, _) = waiting_thread.join().expect("the wait ends");
+    assert!(is_place_held);
+    drop(client_stream);
+    assert!(matches!(
+        dispatcher_events_receiver.recv_timeout(Duration::from_millis(500)),
+        Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected)
+    ));
+}
+
 #[test]
 fn send_remote_frame_writes_every_byte_to_a_one_byte_writer() {
     // Every byte of the frame goes out, however little the socket takes per
@@ -1559,6 +1645,7 @@ mod admission_answers {
             opening_frame,
             REMOTE_DIAL_TIMEOUT_DURATION,
             None,
+            None,
         )
         .expect("the listener answers the opening frame");
         response_frame
@@ -1809,6 +1896,7 @@ mod admission_answers {
             &test_remote_listener.certificate_fingerprint,
             &wrong_secret_hello,
             REMOTE_DIAL_TIMEOUT_DURATION,
+            None,
             None,
         );
 
@@ -2372,6 +2460,7 @@ mod bridge_round_trip {
                     transfer_ticket: ConnectionToken::from_secret("ticket"),
                 },
                 Duration::from_secs(10),
+                None,
                 None,
             )
             .expect("the listener answers the TransferHello");

@@ -128,11 +128,13 @@ struct DownloadOffer {
     /// connection that sends the offer's bytes holds it too, and reports
     /// progress through it.
     offer_binding: SharedOfferBinding,
-    /// Set once the offer ends: the transfer connection that sends its bytes
-    /// stops before its next chunk.
+    /// Set once the offer ends, or once another transfer connection takes
+    /// over: the transfer connection that sends its bytes stops before its
+    /// next chunk. Each transfer connection that takes over gets a new one.
     transfer_stop: Arc<AtomicBool>,
-    /// Whether a transfer connection sends the offer's bytes.
-    is_transfer_running: bool,
+    /// The number of the transfer connection that sends the offer's bytes,
+    /// or `None` while none sends them.
+    transfer_connection_number: Option<u64>,
 }
 
 /// An offer that a restart kept and that ended while no `koshi download` was
@@ -159,6 +161,8 @@ pub enum OfferBinding {
         offer_binding_id: u64,
         /// Where the offer's updates go to the connection.
         update_sender: Sender<DownloadOfferUpdate>,
+        /// The latest held byte count the connection has not written yet.
+        pending_progress: PendingOfferProgress,
     },
     /// A restart kept the offer, and no `koshi download` bound to it since.
     /// The offer ends at `rebind_deadline` unless one binds.
@@ -188,10 +192,27 @@ impl SharedOfferBinding {
     /// Send `download_offer_update` to the bound `koshi download`
     /// connection. An offer that awaits a rebind sends nothing, and a
     /// connection that is gone dropped its receiver.
+    ///
+    /// A `Progress` becomes the binding's pending count
+    /// ([`PendingOfferProgress`]), and goes on the channel only when no count
+    /// was pending. Example: `Progress 3` then `Progress 5`, sent before the
+    /// connection takes the pending count, put one `Progress 3` on the
+    /// channel, and leave `5` pending.
     pub fn send_update(&self, download_offer_update: DownloadOfferUpdate) {
-        if let OfferBinding::Bound { update_sender, .. } = &*self.lock_binding() {
-            let _ = update_sender.send(download_offer_update);
+        let OfferBinding::Bound {
+            update_sender,
+            pending_progress,
+            ..
+        } = &*self.lock_binding()
+        else {
+            return;
+        };
+        if let DownloadOfferUpdate::Progress { held_byte_count } = download_offer_update {
+            if !pending_progress.replace_held_byte_count(held_byte_count) {
+                return;
+            }
         }
+        let _ = update_sender.send(download_offer_update);
     }
 
     /// The rebind deadline of an offer that awaits a rebind, or `None`.
@@ -200,6 +221,33 @@ impl SharedOfferBinding {
             OfferBinding::Bound { .. } => None,
             OfferBinding::AwaitingRebind { rebind_deadline } => Some(*rebind_deadline),
         }
+    }
+}
+
+/// The latest held byte count of an offer that its `koshi download`
+/// connection has not written yet, shared by the offer's binding and that
+/// connection.
+#[derive(Debug, Clone, Default)]
+pub struct PendingOfferProgress(Arc<Mutex<Option<u64>>>);
+
+impl PendingOfferProgress {
+    /// The pending count, locked. A poisoned lock still hands the count back:
+    /// no write to it can stop half done.
+    fn lock_held_byte_count(&self) -> MutexGuard<'_, Option<u64>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Make `held_byte_count` the pending count. Returns `true` when no count
+    /// was pending.
+    fn replace_held_byte_count(&self, held_byte_count: u64) -> bool {
+        self.lock_held_byte_count()
+            .replace(held_byte_count)
+            .is_none()
+    }
+
+    /// Take the pending count, leaving none, or `None` when none is pending.
+    pub fn take_held_byte_count(&self) -> Option<u64> {
+        self.lock_held_byte_count().take()
     }
 }
 
@@ -224,6 +272,8 @@ pub struct DownloadOfferRequest {
     pub offer_binding_id: u64,
     /// Where the offer's updates go.
     pub update_sender: Sender<DownloadOfferUpdate>,
+    /// The latest held byte count the connection has not written yet.
+    pub pending_progress: PendingOfferProgress,
     /// Where the answer goes: `DownloadOffered`, `DownloadAlreadyHere`,
     /// `DownloadRefused`, or the refusal of a session that restarts or ends.
     pub response_sender: Sender<IpcResult>,
@@ -240,8 +290,13 @@ pub struct OpenedDownload {
     pub transfer_inventory: Option<Arc<TransferInventory>>,
     /// Where progress goes to the `koshi download` connection.
     pub offer_binding: SharedOfferBinding,
-    /// Set once the offer ends.
+    /// Set once the offer ends, or once another transfer connection takes
+    /// over.
     pub transfer_stop: Arc<AtomicBool>,
+    /// The number of the transfer connection that sent the offer's bytes
+    /// until this one took over, or `None`. The caller closes that
+    /// connection's read direction.
+    pub replaced_connection_number: Option<u64>,
 }
 
 /// How one transfer connection's sending of an offer's bytes ended.
@@ -436,9 +491,10 @@ impl Server {
                 offer_binding: SharedOfferBinding::from_binding(OfferBinding::Bound {
                     offer_binding_id: download_offer_request.offer_binding_id,
                     update_sender: download_offer_request.update_sender,
+                    pending_progress: download_offer_request.pending_progress,
                 }),
                 transfer_stop: Arc::new(AtomicBool::new(false)),
-                is_transfer_running: false,
+                transfer_connection_number: None,
             },
         );
         IpcResult::DownloadOffered {
@@ -489,6 +545,7 @@ impl Server {
         *offer_binding = OfferBinding::Bound {
             offer_binding_id: download_offer_request.offer_binding_id,
             update_sender: download_offer_request.update_sender.clone(),
+            pending_progress: download_offer_request.pending_progress.clone(),
         };
         drop(offer_binding);
         if is_receiver_away {
@@ -496,7 +553,7 @@ impl Server {
                 .offer_binding
                 .send_update(DownloadOfferUpdate::ReceiverAway);
         }
-        if download_offer.is_transfer_running {
+        if download_offer.transfer_connection_number.is_some() {
             download_offer
                 .offer_binding
                 .send_update(DownloadOfferUpdate::Accepted);
@@ -697,20 +754,25 @@ impl Server {
         self.end_download_offer(download_id, last_update);
     }
 
-    /// Open the offer `download_id` for the transfer connection whose ticket
-    /// is `transfer_ticket`. The offer's `koshi download` connection reads
-    /// `Accepted`.
+    /// Open the offer `download_id` for the transfer connection numbered
+    /// `connection_number`, whose ticket is `transfer_ticket`. The offer's
+    /// `koshi download` connection reads `Accepted`.
+    ///
+    /// While another transfer connection sends the offer's bytes, this one
+    /// takes over: the other one's stop flag is set, and
+    /// [`OpenedDownload::replaced_connection_number`] names it. Its end
+    /// report then changes nothing ([`Self::end_download_transfer`]).
     ///
     /// # Errors
     /// [`DownloadRefusal::NotAllowed`] for a ticket no attached client holds,
-    /// [`DownloadRefusal::OfferNotFound`] for an id no live offer holds,
+    /// [`DownloadRefusal::OfferNotFound`] for an id no live offer holds, and
     /// [`DownloadRefusal::OfferForAnotherClient`] for an offer made to
-    /// another terminal, and [`DownloadRefusal::AlreadyRunning`] while
-    /// another transfer connection sends the offer's bytes.
+    /// another terminal.
     pub(crate) fn open_download(
         &mut self,
         download_id: TransferId,
         transfer_ticket: &ConnectionToken,
+        connection_number: u64,
     ) -> Result<OpenedDownload, DownloadRefusal> {
         let ticket_client_id = self
             .remote_attachment_by_client_id
@@ -728,10 +790,13 @@ impl Server {
         if download_offer.receiving_client_id != ticket_client_id {
             return Err(DownloadRefusal::OfferForAnotherClient);
         }
-        if download_offer.is_transfer_running {
-            return Err(DownloadRefusal::AlreadyRunning);
+        let replaced_connection_number = download_offer
+            .transfer_connection_number
+            .replace(connection_number);
+        if replaced_connection_number.is_some() {
+            download_offer.transfer_stop.store(true, Ordering::SeqCst);
+            download_offer.transfer_stop = Arc::new(AtomicBool::new(false));
         }
-        download_offer.is_transfer_running = true;
         download_offer
             .offer_binding
             .send_update(DownloadOfferUpdate::Accepted);
@@ -740,18 +805,32 @@ impl Server {
             transfer_inventory: download_offer.transfer_inventory.clone(),
             offer_binding: download_offer.offer_binding.clone(),
             transfer_stop: Arc::clone(&download_offer.transfer_stop),
+            replaced_connection_number,
         })
     }
 
-    /// Apply how the transfer of the offer `download_id` ended. A save or a
-    /// failure ends the offer with `Saved` or `Failed`. An ended connection
-    /// keeps the offer for the next `OpenDownload`. A stop changes nothing:
-    /// the offer already ended.
+    /// Apply how the transfer connection numbered `connection_number` ended
+    /// its sending of the offer `download_id`. A save or a failure ends the
+    /// offer with `Saved` or `Failed`. An ended connection keeps the offer
+    /// for the next `OpenDownload`. A stop changes nothing: the offer
+    /// already ended, or another connection took over. A report from a
+    /// connection that no longer sends the offer's bytes changes nothing.
     pub(crate) fn end_download_transfer(
         &mut self,
         download_id: TransferId,
+        connection_number: u64,
         download_transfer_end: DownloadTransferEnd,
     ) {
+        let is_sending_connection = self
+            .download_offers
+            .offer_by_download_id
+            .get(&download_id)
+            .is_some_and(|download_offer| {
+                download_offer.transfer_connection_number == Some(connection_number)
+            });
+        if !is_sending_connection {
+            return;
+        }
         match download_transfer_end {
             DownloadTransferEnd::Saved { saved_names } => {
                 self.end_download_offer(download_id, DownloadOfferUpdate::Saved { saved_names });
@@ -768,7 +847,7 @@ impl Server {
                     .offer_by_download_id
                     .get_mut(&download_id)
                 {
-                    download_offer.is_transfer_running = false;
+                    download_offer.transfer_connection_number = None;
                 }
             }
             DownloadTransferEnd::Stopped => {}
@@ -1043,7 +1122,7 @@ impl Server {
                         rebind_deadline: resumed_at + RESTART_WINDOW_DURATION,
                     }),
                     transfer_stop: Arc::new(AtomicBool::new(false)),
-                    is_transfer_running: false,
+                    transfer_connection_number: None,
                 },
             );
         }

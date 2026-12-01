@@ -95,7 +95,7 @@ use koshi_ipc::protocol::{
     IpcRequestKind, IpcResponse, IpcResult, SessionPlane,
 };
 use koshi_ipc::remote_wire::MAX_LIVE_TRANSFER_CONNECTION_COUNT;
-use koshi_ipc::transfer::{DownloadRefusal, UploadRefusal};
+use koshi_ipc::transfer::{DownloadRefusal, TransferId, UploadRefusal};
 use koshi_ipc::transport::{self, Connection, FrameWriter, Listener, ReadCloser};
 #[cfg(unix)]
 use koshi_ipc::validate::validate_shared_socket_address;
@@ -117,7 +117,7 @@ use crate::runtime::frame::{
 };
 use crate::runtime::painted_update::PaintedUpdateSender;
 use crate::server::{RestartCheck, RestartRefusal};
-use crate::upload_receiver::{open_upload, receive_upload, OpenedUpload, UploadRequest};
+use crate::upload_receiver::{open_upload, receive_upload, UploadOpening, UploadRequest};
 
 mod download;
 mod paint_window;
@@ -210,6 +210,19 @@ struct IntakeState {
     /// holds, by the account id [`Connection::read_peer_account_id`] gives.
     /// An account holding none has no entry.
     live_transfer_count_by_account_id: HashMap<String, u32>,
+    /// The connection that opens or receives each upload, by upload id. The
+    /// [`RunningUploadEntry`] its thread holds removes the entry when that
+    /// thread ends, unless another connection took the upload over.
+    running_upload_by_upload_id: HashMap<TransferId, RunningUpload>,
+}
+
+/// The connection that opens or receives one upload.
+#[derive(Debug)]
+struct RunningUpload {
+    /// The number the connection is filed under.
+    connection_number: u64,
+    /// The credential the connection uploads under.
+    upload_credential: String,
 }
 
 /// Why an event handed to an [`Intake`] did not reach the dispatcher, or why
@@ -336,6 +349,47 @@ impl Intake {
         })
     }
 
+    /// File the upload `upload_id` under the connection numbered
+    /// `connection_number`, which uploads under `upload_credential`, and hand
+    /// back the entry its serving thread holds. A connection that held the
+    /// upload before has its read direction closed, as [`ReadCloser::close`]
+    /// states.
+    ///
+    /// # Errors
+    /// [`UploadRefusal::CredentialMismatch`] while a connection of another
+    /// credential holds the upload.
+    fn enter_running_upload(
+        self: &Arc<Self>,
+        upload_id: TransferId,
+        upload_credential: &str,
+        connection_number: u64,
+    ) -> Result<RunningUploadEntry, UploadRefusal> {
+        let mut intake_state = self.intake_state.write().expect("intake");
+        if let Some(running_upload) = intake_state.running_upload_by_upload_id.get(&upload_id) {
+            if running_upload.upload_credential != upload_credential {
+                return Err(UploadRefusal::CredentialMismatch);
+            }
+            if let Some(reader) = intake_state
+                .reader_by_connection_number
+                .get(&running_upload.connection_number)
+            {
+                reader.close();
+            }
+        }
+        intake_state.running_upload_by_upload_id.insert(
+            upload_id,
+            RunningUpload {
+                connection_number,
+                upload_credential: upload_credential.to_string(),
+            },
+        );
+        Ok(RunningUploadEntry {
+            intake: Arc::clone(self),
+            upload_id,
+            connection_number,
+        })
+    }
+
     /// Close the read direction of the connection filed under
     /// `connection_number`, as [`ReadCloser::close`] states. A number that no
     /// served connection is filed under changes nothing.
@@ -370,6 +424,36 @@ impl Drop for LocalTransferSlot {
             if *live_transfer_count == 0 {
                 live_transfer_counts.remove(&self.account_id);
             }
+        }
+    }
+}
+
+/// One upload filed in its [`Intake`] under the connection that opens or
+/// receives it, while that connection's serving thread holds this. Dropping
+/// it removes the entry, unless another connection took the upload over.
+#[derive(Debug)]
+struct RunningUploadEntry {
+    /// The intake the upload is filed in.
+    intake: Arc<Intake>,
+    /// The upload.
+    upload_id: TransferId,
+    /// The number of the connection this entry belongs to.
+    connection_number: u64,
+}
+
+impl Drop for RunningUploadEntry {
+    fn drop(&mut self) {
+        let mut intake_state = self.intake.intake_state.write().expect("intake");
+        let is_own_entry = intake_state
+            .running_upload_by_upload_id
+            .get(&self.upload_id)
+            .is_some_and(|running_upload| {
+                running_upload.connection_number == self.connection_number
+            });
+        if is_own_entry {
+            intake_state
+                .running_upload_by_upload_id
+                .remove(&self.upload_id);
         }
     }
 }
@@ -1472,7 +1556,7 @@ fn serve_connection(
                     download_id,
                     held_byte_count_by_entry,
                     &handshake,
-                    &served_connection.intake,
+                    served_connection,
                     inbox_sender,
                 );
                 match download_opening {
@@ -1482,9 +1566,9 @@ fn serve_connection(
                         drop(unanswered_request);
                         download::send_download(
                             connection,
+                            served_connection,
                             opened_transfer,
                             handshake.get_granted_identity(),
-                            &served_connection.intake,
                             inbox_sender,
                         );
                         return;
@@ -1512,9 +1596,9 @@ fn serve_connection(
                         drop(unanswered_request);
                         download::send_download(
                             connection,
+                            served_connection,
                             opened_transfer,
                             handshake.get_granted_identity(),
-                            &served_connection.intake,
                             inbox_sender,
                         );
                         return;
@@ -1536,15 +1620,16 @@ fn serve_connection(
                     &mut connection,
                     request_id,
                     &handshake,
-                    &served_connection.intake,
+                    served_connection,
                     inbox_sender,
                     uploads_directory,
                 );
                 let OpenedConnectionUpload {
-                    opened_upload,
+                    upload_opening,
                     uploads_directory,
                     upload_client_label,
                     local_transfer_slot,
+                    running_upload_entry,
                 } = match upload_opening {
                     Ok(opened_connection_upload) => opened_connection_upload,
                     Err(UploadNotOpened::Refused(upload_refusal)) => {
@@ -1558,6 +1643,19 @@ fn serve_connection(
                         continue;
                     }
                     Err(UploadNotOpened::ConnectionEnds) => return,
+                };
+                let opened_upload = match upload_opening {
+                    UploadOpening::Opened(opened_upload) => opened_upload,
+                    UploadOpening::AlreadyFinished { remote_paths } => {
+                        let finished_answer = IpcResponse {
+                            request_id,
+                            answer_result: IpcResult::UploadAlreadyFinished { remote_paths },
+                        };
+                        if connection.send(&finished_answer).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                 };
                 let opened_answer = IpcResponse {
                     request_id,
@@ -1594,6 +1692,7 @@ fn serve_connection(
                     "a file transfer ended"
                 );
                 drop(local_transfer_slot);
+                drop(running_upload_entry);
                 return;
             }
             IpcRequestKind::Discovery => {
@@ -3206,11 +3305,11 @@ fn request_dispatcher_answer<DispatcherResponse>(
         .map_err(|_| DispatchFailure::DispatcherGone)
 }
 
-/// An `OpenUpload` whose staging folder is open and locked for one
-/// connection.
+/// An `OpenUpload` that one connection opened.
 struct OpenedConnectionUpload<'uploads> {
-    /// The open staging folder.
-    opened_upload: OpenedUpload,
+    /// The open staging folder, or the final paths of an upload that
+    /// finished before.
+    upload_opening: UploadOpening,
     /// The uploads folder the staging folder sits in.
     uploads_directory: &'uploads Path,
     /// The label of the attached client whose transfer ticket the connection
@@ -3219,6 +3318,8 @@ struct OpenedConnectionUpload<'uploads> {
     /// The connection's place among its account's live transfer connections,
     /// for a caller on this machine.
     local_transfer_slot: Option<LocalTransferSlot>,
+    /// The upload's entry in the intake, under this connection.
+    running_upload_entry: RunningUploadEntry,
 }
 
 /// Why an `OpenUpload` on one connection opened no staging folder.
@@ -3230,9 +3331,11 @@ enum UploadNotOpened {
     ConnectionEnds,
 }
 
-/// Decide whether the caller on `connection` may upload, then open the
-/// staging folder of `upload_request` in `uploads_directory`
-/// ([`open_upload`]).
+/// Decide whether the caller on `connection` may upload, file the upload
+/// under `served_connection` ([`Intake::enter_running_upload`]), then open the staging folder of
+/// `upload_request` in `uploads_directory` ([`open_upload`]). A connection
+/// that held the upload has its read direction closed, and the open waits
+/// for that connection to release the record's lock.
 ///
 /// # Errors
 /// [`UploadNotOpened::Refused`] for each refusal below, and
@@ -3250,8 +3353,10 @@ enum UploadNotOpened {
 ///
 /// A connection whose caller may not upload is refused with
 /// [`UploadRefusal::NotAllowed`], an account over its count with
-/// [`UploadRefusal::TooManyTransfers`], and a session with no uploads folder
-/// with [`UploadRefusal::UploadsFolderUnavailable`]. The ticket lookup answers
+/// [`UploadRefusal::TooManyTransfers`], an upload that a connection of
+/// another credential holds with [`UploadRefusal::CredentialMismatch`], and
+/// a session with no uploads folder with
+/// [`UploadRefusal::UploadsFolderUnavailable`]. The ticket lookup answers
 /// the request `request_id` as [`request_dispatcher_response`] states when
 /// the dispatcher does not take it.
 fn open_connection_upload<'uploads>(
@@ -3259,10 +3364,11 @@ fn open_connection_upload<'uploads>(
     connection: &mut Connection,
     request_id: Option<u64>,
     handshake: &Handshake,
-    connection_intake: &Arc<Intake>,
+    served_connection: &ServedConnection,
     inbox_sender: &Sender<RuntimeEvent>,
     uploads_directory: Option<&'uploads Path>,
 ) -> Result<OpenedConnectionUpload<'uploads>, UploadNotOpened> {
+    let connection_intake = &served_connection.intake;
     let Some(uploads_directory) = uploads_directory else {
         return Err(UploadNotOpened::Refused(
             UploadRefusal::UploadsFolderUnavailable {
@@ -3315,13 +3421,21 @@ fn open_connection_upload<'uploads>(
                 (peer_account_id, None, Some(local_transfer_slot))
             }
         };
-    let opened_upload = open_upload(upload_request, &upload_credential, uploads_directory)
+    let running_upload_entry = connection_intake
+        .enter_running_upload(
+            upload_request.upload_id,
+            &upload_credential,
+            served_connection.connection_number,
+        )
+        .map_err(UploadNotOpened::Refused)?;
+    let upload_opening = open_upload(upload_request, &upload_credential, uploads_directory)
         .map_err(UploadNotOpened::Refused)?;
     Ok(OpenedConnectionUpload {
-        opened_upload,
+        upload_opening,
         uploads_directory,
         upload_client_label,
         local_transfer_slot,
+        running_upload_entry,
     })
 }
 

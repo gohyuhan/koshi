@@ -22,6 +22,15 @@ fn build_download_id() -> TransferId {
     TransferId::from_bytes([0x3f; 32])
 }
 
+/// A lock file for the names of a requested download, in a temporary
+/// folder of its own that the caller keeps until the run ends.
+fn open_test_name_lock_file() -> (tempfile::TempDir, NameLockFile) {
+    let lock_directory = tempfile::tempdir().expect("a lock folder");
+    let name_lock_file = NameLockFile::open(&lock_directory.path().join("download-names.lock"))
+        .expect("the lock file");
+    (lock_directory, name_lock_file)
+}
+
 /// What the stand-in session saw, and how its sending ended.
 #[derive(Debug)]
 struct SessionSide {
@@ -57,7 +66,8 @@ fn spawn_fake_session(
                 send_result: None,
             };
         }
-        let transfer_inventory = build_transfer_inventory(&source_paths).expect("the files walk");
+        let transfer_inventory = build_transfer_inventory(&source_paths, &AtomicBool::new(false))
+            .expect("the files walk");
         let entry_count = transfer_inventory.list_transfer_entries().len();
         let held_byte_count_by_entry = match &request_kind {
             IpcRequestKind::OpenDownload {
@@ -256,10 +266,11 @@ fn an_offered_download_resumes_from_the_bytes_an_ended_connection_left() {
         build_download_id(),
     );
     let (viewer_connection, mut session_connection) = connect_test_socket_pair();
-    let report_entries = build_transfer_inventory(std::slice::from_ref(&report_path))
-        .expect("the report walks")
-        .list_transfer_entries()
-        .to_vec();
+    let report_entries =
+        build_transfer_inventory(std::slice::from_ref(&report_path), &AtomicBool::new(false))
+            .expect("the report walks")
+            .list_transfer_entries()
+            .to_vec();
     let session_thread = std::thread::spawn(move || {
         let _: IncomingRequest = session_connection.recv().expect("read the OpenDownload");
         session_connection
@@ -296,7 +307,7 @@ fn an_offered_download_resumes_from_the_bytes_an_ended_connection_left() {
     session_thread.join().expect("the first session ends");
     drop((frame_reader, frame_writer));
     assert_eq!(first_result, Err(DownloadReceiveError::LinkEnded));
-    assert_eq!(reported_byte_counts, [3]);
+    assert_eq!(reported_byte_counts, [0, 3]);
     assert_eq!(download_receiving.list_held_byte_counts(), [3]);
 
     let (second_result, session_side) =
@@ -329,7 +340,7 @@ fn deleting_the_partial_files_after_an_ended_connection_empties_the_download_fol
         build_download_id(),
     );
     let (viewer_connection, mut session_connection) = connect_test_socket_pair();
-    let report_entries = build_transfer_inventory(&[report_path])
+    let report_entries = build_transfer_inventory(&[report_path], &AtomicBool::new(false))
         .expect("the report walks")
         .list_transfer_entries()
         .to_vec();
@@ -455,8 +466,12 @@ fn a_requested_download_refuses_a_taken_name_before_writing_anything() {
     let download_directory = tempfile::tempdir().expect("a download folder");
     let taken_path = download_directory.path().join("report.pdf");
     std::fs::write(&taken_path, b"old").expect("a taken name");
-    let mut download_receiving =
-        DownloadReceiving::for_requested_download(download_directory.path().to_path_buf(), false);
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        false,
+        name_lock_file,
+    );
 
     let (receive_result, _) = run_requested_download(
         &mut download_receiving,
@@ -497,8 +512,12 @@ fn a_requested_download_with_replace_replaces_a_file_and_a_folder() {
     std::fs::write(download_directory.path().join("report.pdf"), b"old").expect("an old file");
     std::fs::create_dir(download_directory.path().join("logs")).expect("an old folder");
     std::fs::write(download_directory.path().join("logs/old.log"), b"o").expect("an old log");
-    let mut download_receiving =
-        DownloadReceiving::for_requested_download(download_directory.path().to_path_buf(), true);
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        true,
+        name_lock_file,
+    );
 
     let (receive_result, _) = run_requested_download(
         &mut download_receiving,
@@ -537,8 +556,12 @@ fn replace_over_a_symbolic_link_replaces_the_link_and_never_its_target() {
     std::fs::write(&target_path, b"kept").expect("the target");
     let link_path = download_directory.path().join("report.pdf");
     std::os::unix::fs::symlink(&target_path, &link_path).expect("a link");
-    let mut download_receiving =
-        DownloadReceiving::for_requested_download(download_directory.path().to_path_buf(), true);
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        true,
+        name_lock_file,
+    );
 
     let (receive_result, _) = run_requested_download(
         &mut download_receiving,
@@ -561,8 +584,12 @@ fn a_requested_download_resumes_a_partial_file_whose_bytes_match() {
     let download_directory = tempfile::tempdir().expect("a download folder");
     let partial_path = download_directory.path().join(".report.pdf.koshi-partial");
     std::fs::write(&partial_path, b"abc").expect("a partial file");
-    let mut download_receiving =
-        DownloadReceiving::for_requested_download(download_directory.path().to_path_buf(), false);
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        false,
+        name_lock_file,
+    );
 
     let (receive_result, session_side) = run_requested_download(
         &mut download_receiving,
@@ -603,8 +630,12 @@ fn a_requested_download_restarts_a_partial_file_whose_bytes_differ() {
         b"xyz",
     )
     .expect("a partial file");
-    let mut download_receiving =
-        DownloadReceiving::for_requested_download(download_directory.path().to_path_buf(), false);
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        false,
+        name_lock_file,
+    );
 
     let (receive_result, _) = run_requested_download(
         &mut download_receiving,
@@ -619,22 +650,79 @@ fn a_requested_download_restarts_a_partial_file_whose_bytes_differ() {
     );
 }
 
+/// The variable that names the lock file the helper process locks in.
+const LOCK_PATH_VARIABLE: &str = "KOSHI_TEST_DOWNLOAD_LOCK_PATH";
+
+/// The variable that names the download folder of the helper process.
+const DOWNLOAD_DIRECTORY_VARIABLE: &str = "KOSHI_TEST_DOWNLOAD_DIRECTORY";
+
+/// The text the helper process prints once it holds the name. The test
+/// harness may print the test's name before it on the same line.
+const LOCKED_MARKER: &str = "download name locked";
+
+/// Run in a child process by
+/// `a_requested_download_refuses_a_name_another_run_holds_until_that_run_ends`:
+/// hold `report.pdf` in the folder and the lock file the variables name,
+/// print [`LOCKED_MARKER`], and keep the lock until standard input closes.
 #[test]
-fn a_requested_download_refuses_a_partial_file_another_process_locks() {
+#[ignore = "runs only as the child process of another test"]
+fn hold_the_report_name_for_the_parent_process() {
+    let lock_path = std::env::var_os(LOCK_PATH_VARIABLE).expect("the lock path variable");
+    let download_directory =
+        PathBuf::from(std::env::var_os(DOWNLOAD_DIRECTORY_VARIABLE).expect("the folder variable"));
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.clone(),
+        false,
+        NameLockFile::open(Path::new(&lock_path)).expect("the lock file"),
+    );
+    download_receiving
+        .lock_saved_names(&download_directory, ["report.pdf"])
+        .expect("the name lock");
+    println!("{LOCKED_MARKER}");
+    let mut standard_input_bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::stdin(), &mut standard_input_bytes)
+        .expect("read standard input");
+}
+
+#[test]
+fn a_requested_download_refuses_a_name_another_run_holds_until_that_run_ends() {
     let download_directory = tempfile::tempdir().expect("a download folder");
     let partial_path = download_directory.path().join(".report.pdf.koshi-partial");
     std::fs::write(&partial_path, b"abc").expect("a partial file");
-    let locking_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&partial_path)
-        .expect("a second handle");
-    FileExt::try_lock(&locking_file).expect("the lock");
-    let download_receiving =
-        DownloadReceiving::for_requested_download(download_directory.path().to_path_buf(), false);
+    let lock_directory = tempfile::tempdir().expect("a lock folder");
+    let lock_path = lock_directory.path().join("download-names.lock");
+    let mut holder_process =
+        std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--ignored",
+                "--exact",
+                "download_receiver::tests::hold_the_report_name_for_the_parent_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(LOCK_PATH_VARIABLE, &lock_path)
+            .env(DOWNLOAD_DIRECTORY_VARIABLE, download_directory.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start the holder process");
+    let holder_output =
+        std::io::BufReader::new(holder_process.stdout.take().expect("the output pipe"));
+    let mut holder_lines = std::io::BufRead::lines(holder_output);
+    while !holder_lines
+        .next()
+        .expect("the holder prints its marker")
+        .expect("a line")
+        .ends_with(LOCKED_MARKER)
+    {}
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        false,
+        NameLockFile::open(&lock_path).expect("the lock file"),
+    );
 
     let Err(refusal) = download_receiving.collect_held_prefixes(&["report.pdf".to_string()]) else {
-        panic!("the partial file is locked");
+        panic!("another run holds report.pdf");
     };
 
     assert_eq!(
@@ -650,6 +738,79 @@ fn a_requested_download_refuses_a_partial_file_another_process_locks() {
             partial_path.display()
         )
     );
+    drop(holder_process.stdin.take());
+    assert!(holder_process.wait().expect("the holder ends").success());
+    let (held_prefixes, _) = download_receiving
+        .collect_held_prefixes(&["report.pdf".to_string()])
+        .expect("the name is free once the other run ended");
+    assert_eq!(
+        held_prefixes
+            .iter()
+            .map(|held_prefix| (
+                held_prefix.relative_path.as_str(),
+                held_prefix.held_byte_count
+            ))
+            .collect::<Vec<_>>(),
+        vec![("report.pdf", 3)]
+    );
+}
+
+#[test]
+fn a_requested_download_refuses_an_entry_named_like_the_partial_copy_of_another() {
+    let session_directory = tempfile::tempdir().expect("a session folder");
+    let partial_named_path = session_directory.path().join(".a.koshi-partial");
+    let plain_path = session_directory.path().join("a");
+    std::fs::write(&partial_named_path, b"one").expect("a file");
+    std::fs::write(&plain_path, b"two").expect("a file");
+    let download_directory = tempfile::tempdir().expect("a download folder");
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        true,
+        name_lock_file,
+    );
+
+    let (receive_result, _) = run_requested_download(
+        &mut download_receiving,
+        &[".a.koshi-partial".to_string(), "a".to_string()],
+        vec![partial_named_path, plain_path],
+    );
+
+    let refusal = DownloadReceiveError::NameOfPartialEntry {
+        entry_name: ".a.koshi-partial".to_string(),
+        owner_name: "a".to_string(),
+    };
+    assert_eq!(receive_result, Err(refusal.clone()));
+    assert_eq!(
+        refusal.to_string(),
+        ".a.koshi-partial is the name koshi gives the copy of a while it downloads; download them in two runs"
+    );
+    assert_eq!(
+        std::fs::read_dir(download_directory.path())
+            .expect("the folder")
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn find_name_of_partial_entry_matches_partial_and_replaced_names_without_regard_to_case() {
+    assert_eq!(
+        find_name_of_partial_entry(&[".A.KOSHI-PARTIAL", "a"], ".koshi-partial"),
+        Some((".A.KOSHI-PARTIAL", "a"))
+    );
+    assert_eq!(
+        find_name_of_partial_entry(&["b", ".b.koshi-replaced"], ".koshi-partial"),
+        Some((".b.koshi-replaced", "b"))
+    );
+    assert_eq!(
+        find_name_of_partial_entry(&["a", "b"], ".koshi-partial"),
+        None
+    );
+    assert_eq!(
+        find_name_of_partial_entry(&[".a.koshi-partial"], ".koshi-partial"),
+        None
+    );
 }
 
 #[test]
@@ -663,8 +824,12 @@ fn a_resumed_partial_folder_drops_what_the_download_does_not_name() {
     std::fs::create_dir_all(partial_root.join("gone")).expect("a stale folder");
     std::fs::write(partial_root.join("a.txt"), b"aa").expect("a matching prefix");
     std::fs::write(partial_root.join("stale.txt"), b"s").expect("a stale file");
-    let mut download_receiving =
-        DownloadReceiving::for_requested_download(download_directory.path().to_path_buf(), false);
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        false,
+        name_lock_file,
+    );
 
     let (receive_result, session_side) = run_requested_download(
         &mut download_receiving,
