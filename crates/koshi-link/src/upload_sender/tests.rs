@@ -187,6 +187,9 @@ fn spawn_fake_receiver(
                             .expect("finish the upload");
                     }
                 }
+                ReceivedFrame::Message(TransferSenderFrame::HeldBytesAccepted { .. }) => {
+                    panic!("an uploader writes no HeldBytesAccepted");
+                }
             }
         }
     })

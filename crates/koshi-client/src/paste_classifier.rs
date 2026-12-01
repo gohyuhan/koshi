@@ -402,7 +402,7 @@ fn is_plain_windows_path_character(path_character: char) -> bool {
 ///
 /// | Family | Quoting | `/a b/it's.txt` or `C:\a b\x.txt` |
 /// |---|---|---|
-/// | POSIX | bare | `/a\ b/it\'s.txt` |
+/// | POSIX | bare | `/a\ b/it\'s.txt`, or the single-quoted word for a path holding a newline |
 /// | POSIX | single quotes | `'/a b/it'\''s.txt'` |
 /// | POSIX | double quotes | `"/a b/it's.txt"`, with `\` before `$`, backquote, `"` and `\` |
 /// | Windows | bare | `"C:\a b\x.txt"` for a path holding a character [`is_plain_windows_path_character`] rejects, else as it is |
@@ -423,6 +423,9 @@ pub(crate) fn format_quoted_path(
             }
         }
         (WordQuoting::DoubleQuotes, OsFamily::Windows) => format!("\"{remote_path}\""),
+        (WordQuoting::Bare, OsFamily::Posix) if remote_path.contains('\n') => {
+            format_quoted_path(remote_path, WordQuoting::SingleQuotes, OsFamily::Posix)
+        }
         (WordQuoting::Bare, OsFamily::Posix) => {
             let mut quoted_path = String::with_capacity(remote_path.len());
             for path_character in remote_path.chars() {

@@ -33,6 +33,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use koshi_core::text::is_refused_character;
 
 use crate::bytes::format_hex;
+use crate::transport::MAX_FRAME_BYTE_COUNT;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The kind byte of a binary frame that holds one transfer chunk.
@@ -53,6 +54,13 @@ pub const MAX_RELATIVE_PATH_COMPONENT_COUNT: usize = 64;
 
 /// The most bytes one relative path holds: 4096.
 pub const MAX_RELATIVE_PATH_BYTE_COUNT: usize = 4096;
+
+/// The most bytes the JSON of one transfer's entry list takes: 15,396,864.
+/// That is [`MAX_FRAME_BYTE_COUNT`] less 21 bytes for each of up to
+/// [`MAX_TRANSFER_ENTRY_COUNT`] held byte counts and 4,096 bytes for the other
+/// fields of the `OpenUpload` or `DownloadOpened` frame that carries the list.
+pub const MAX_TRANSFER_LIST_BYTE_COUNT: usize =
+    MAX_FRAME_BYTE_COUNT as usize - MAX_TRANSFER_ENTRY_COUNT * 21 - 4096;
 
 /// The number of bytes in a [`TransferId`] and in a [`Sha256Digest`]: 32.
 const DIGEST_BYTE_COUNT: usize = 32;
@@ -421,6 +429,37 @@ pub fn validate_transfer_entries(
     Ok(total_byte_count)
 }
 
+/// The bytes of the JSON that encodes `transfer_entry` inside a frame,
+/// counted as they are written, with nothing kept. A list of entries takes
+/// 1 byte, plus each entry's count plus 1: its brackets and its commas.
+///
+/// Example: `File "a"` of 1 byte with no modification time counts the 108
+/// bytes of `{"relative_path":"a","entry_kind":"File","byte_count":1,...}`.
+#[must_use]
+pub fn compute_transfer_entry_byte_count(transfer_entry: &TransferEntry) -> usize {
+    let mut byte_counter = ByteCounter { byte_count: 0 };
+    serde_json::to_writer(&mut byte_counter, transfer_entry)
+        .expect("a transfer entry encodes to JSON");
+    byte_counter.byte_count
+}
+
+/// A writer that keeps nothing and counts the bytes written to it.
+struct ByteCounter {
+    /// The bytes written so far.
+    byte_count: usize,
+}
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, written_bytes: &[u8]) -> std::io::Result<usize> {
+        self.byte_count += written_bytes.len();
+        Ok(written_bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The path, quoting and naming rules of a machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsFamily {
@@ -751,8 +790,8 @@ pub enum DownloadRefusal {
 /// of a partial file left by an earlier run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldPrefix {
-    /// The file's path inside the download, its components joined with `/`.
-    pub relative_path: String,
+    /// The file's index in the entry list `DownloadListed` named.
+    pub entry_index: u32,
     /// How many bytes the partial file holds.
     pub held_byte_count: u64,
     /// The SHA-256 of those bytes.
@@ -907,9 +946,19 @@ pub enum TransferFailure {
 
 /// A frame the side that sends a transfer's bytes writes after the transfer
 /// opened, beside its chunk frames: the caller after `UploadOpened`, and the
-/// session after `DownloadOpened`.
+/// session after `DownloadOpened` or `DownloadListed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferSenderFrame {
+    /// The session's answer to [`TransferReceiverFrame::HeldPrefixes`], and
+    /// the first frame after `DownloadListed`: the bytes the caller holds of
+    /// each entry, as the session accepts them, in entry order. A file keeps
+    /// its held bytes when the SHA-256 of the same first bytes of the
+    /// session's file matches, and holds `0` otherwise. The session sends
+    /// each file from its count.
+    HeldBytesAccepted {
+        /// The accepted bytes of each entry, `0` for a folder.
+        held_byte_count_by_entry: Vec<u64>,
+    },
     /// Every byte of the file entry `entry_index` went out, and `sha256` is
     /// the SHA-256 of those bytes as the sender read them.
     EntryDone {
@@ -928,9 +977,16 @@ pub enum TransferSenderFrame {
 }
 
 /// A frame the side that receives a transfer's bytes writes after the
-/// transfer opened: the session for an upload, and the viewer for a download.
+/// transfer opened: the session for an upload, and the viewer for a download,
+/// after `DownloadOpened` or `DownloadListed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferReceiverFrame {
+    /// The viewer's first frame after `DownloadListed`: what it holds of
+    /// each file from an earlier run, one row per file that holds a byte.
+    HeldPrefixes {
+        /// The held bytes of each such file.
+        held_prefixes: Vec<HeldPrefix>,
+    },
     /// A chunk of the file entry `entry_index` is written, and the entry now
     /// holds `held_byte_count` bytes.
     ChunkTaken {

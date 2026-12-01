@@ -124,13 +124,14 @@ pub struct Surface {
 /// - The Hello carries `remote_caller`: the caller on another machine the
 ///   router opened the connection for, with `granted_identity`,
 ///   `grant_token_hash`, `has_whole_machine_grant` and `transfer_ticket`, or
-///   `null`. A Hello without it fails to decode. 5 carried `is_remote` and no
-///   such field.
+///   `null`. A Hello without it reads as `null`, so a Hello of 5 still
+///   reaches the version check. 5 carried `is_remote` and no such field.
 /// - The `Remote` origin of a `Discovery` client carries
 ///   `has_whole_machine_grant`. 5 wrote `Remote` with no field.
 /// - The `OpenUpload`, `OfferDownload`, `OpenDownload`, `RequestDownload`
 ///   and `DeclineDownload` requests, their answers, the transfer frames that
-///   follow an opened transfer, and binary frames of kind 3 move file bytes.
+///   follow an opened transfer or a `DownloadListed` answer, and binary
+///   frames of kind 3 move file bytes.
 ///   5 has none of them.
 /// - The session's event stream carries `DownloadOffered` and
 ///   `DownloadOfferWithdrawn`. 5 has neither event.

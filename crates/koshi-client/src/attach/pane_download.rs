@@ -108,6 +108,8 @@ enum DownloadStep {
 pub(super) struct EndedDownloadAttempt {
     /// The offer the attempt received.
     download_id: TransferId,
+    /// The link serial the attempt started under ([`Uplink::link_serial`]).
+    link_serial: u64,
     /// The partial files, as the attempt left them.
     download_receiving: Box<DownloadReceiving>,
     /// The saved name of each top-level entry, or why the attempt ended.
@@ -171,7 +173,11 @@ impl Uplink {
     ///
     /// With `ask-before-download #true`, the offer's entry asks
     /// `desk sends report.pdf (2.1 MB) to your Downloads folder`. With
-    /// `#false`, the save starts at once. A viewer of a session on its own
+    /// `#false`, the save starts at once. While 256 entries already ask
+    /// ([`Client::has_room_for_download_question`]), the offer fails with
+    /// `the receiving terminal stopped: 256 download questions wait in this
+    /// terminal` and asks nothing
+    /// ([`fail_download`](Self::fail_download)). A viewer of a session on its own
     /// machine declines the offer with
     /// `the receiving terminal stopped: this terminal views a session on its
     /// own machine`.
@@ -227,11 +233,22 @@ impl Uplink {
                 download_step: DownloadStep::Asking,
             },
         );
-        if should_ask_before_download {
-            client.post_download_offer_notification(&question_text, download_id, SystemTime::now());
+        if !should_ask_before_download {
+            self.save_download(client, download_id);
             return;
         }
-        self.save_download(client, download_id);
+        if !client.has_room_for_download_question() {
+            self.fail_download(
+                client,
+                download_id,
+                DownloadReceiving::for_offered_download(None, download_id),
+                TransferFailure::ReceiverStopped {
+                    error_detail: "256 download questions wait in this terminal".to_string(),
+                },
+            );
+            return;
+        }
+        client.post_download_offer_notification(&question_text, download_id, SystemTime::now());
     }
 
     /// End the offer `download_id`, which the session withdrew: the
@@ -305,18 +322,12 @@ impl Uplink {
         }
     }
 
-    /// Fail every offer that asks whose question entry the history evicted
-    /// for room ([`Client::take_evicted_download_ids`]), as
-    /// [`fail_evicted_download_question`](Self::fail_evicted_download_question)
-    /// states. Then apply every answer this viewer gave to an offer since the
-    /// last call, oldest first ([`Client::take_download_answers`]): `Save` starts the
+    /// Apply every answer this viewer gave to an offer since the last call,
+    /// oldest first ([`Client::take_download_answers`]): `Save` starts the
     /// save of an offer that asks, and `Decline` sends a `DeclineDownload`
     /// with no failure and ends the offer. An answer to an offer that does
     /// not ask changes nothing.
     pub(super) fn apply_download_answers(&mut self, client: &mut Client) {
-        for download_id in client.take_evicted_download_ids() {
-            self.fail_evicted_download_question(client, download_id);
-        }
         for (download_id, download_answer) in client.take_download_answers() {
             let is_asking = self
                 .pane_download
@@ -343,42 +354,15 @@ impl Uplink {
         }
     }
 
-    /// Fail the offer `download_id`, which asks and whose question entry the
-    /// history evicted for room: every one of the 256 entries the history
-    /// holds asks about a download. The offer posts `report.pdf was not
-    /// saved: the receiving terminal stopped: 256 download questions wait in
-    /// this terminal` and declines with that failure. Any other offer changes
-    /// nothing.
-    fn fail_evicted_download_question(&mut self, client: &mut Client, download_id: TransferId) {
-        let Some(offered_download) = self
-            .pane_download
-            .offered_download_by_id
-            .get_mut(&download_id)
-        else {
-            return;
-        };
-        if !matches!(offered_download.download_step, DownloadStep::Asking) {
-            return;
-        }
-        offered_download.download_step = DownloadStep::Receiving;
-        self.fail_download(
-            client,
-            download_id,
-            DownloadReceiving::for_offered_download(None, download_id),
-            TransferFailure::ReceiverStopped {
-                error_detail: "256 download questions wait in this terminal".to_string(),
-            },
-        );
-    }
-
     /// Apply the end of a download attempt, `ended_download_attempt`:
     ///
     /// - saved: the offer ends, and posts `Saved report.pdf (2.1 MB) to
     ///   /home/user/Downloads`;
     /// - failed: the download fails ([`fail_download`](Self::fail_download));
-    /// - a lost connection: with a link, an attempt that moved bytes starts
-    ///   the next attempt at once, and any other attempt waits for the link
-    ///   until the link timeout passes. With no link, it waits for the link.
+    /// - a lost connection: with a link, an attempt that moved bytes, or that
+    ///   started under an earlier link ([`Uplink::link_serial`]), starts the
+    ///   next attempt at once, and any other attempt waits for the link until
+    ///   the link timeout passes. With no link, it waits for the link.
     ///
     /// The end of an attempt for an offer that this viewer no longer holds
     /// deletes the attempt's partial files.
@@ -389,6 +373,7 @@ impl Uplink {
     ) {
         let EndedDownloadAttempt {
             download_id,
+            link_serial,
             mut download_receiving,
             attempt_result,
         } = ended_download_attempt;
@@ -440,7 +425,7 @@ impl Uplink {
                 error_detail,
                 has_moved_bytes,
             }) => {
-                if self.is_linked && has_moved_bytes {
+                if self.is_linked && (has_moved_bytes || link_serial != self.link_serial) {
                     self.start_download_attempt(client, download_id, download_receiving);
                     return;
                 }
@@ -632,6 +617,7 @@ impl Uplink {
         let link_timeout =
             Duration::from_millis(u64::from(client.get_client_config().remote_link_timeout_ms));
         let incoming_sender = self.pane_download.incoming_sender.clone();
+        let link_serial = self.link_serial;
         let (receiving_sender, receiving_receiver) =
             mpsc::sync_channel::<Box<DownloadReceiving>>(1);
         let spawn_result = std::thread::Builder::new()
@@ -650,6 +636,7 @@ impl Uplink {
                 let _ = incoming_sender.send(Incoming::DownloadAttemptEnded(Box::new(
                     EndedDownloadAttempt {
                         download_id,
+                        link_serial,
                         download_receiving,
                         attempt_result,
                     },

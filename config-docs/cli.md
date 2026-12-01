@@ -1071,6 +1071,13 @@ to it runs it:
   `core:select-pane-target-left runs only in pane-placement mode; the client
   is in normal mode`, and exits 1.
   An action that closes a mode that is not open exits 0 and changes nothing.
+- `core:upload-clipboard-image`, `core:upload-pasted-files` and
+  `core:save-selected-download` read or write files on the client's machine.
+  The client refuses them from `actions run` in every mode, and only its own
+  keys and clicks run them: `koshi actions run upload-clipboard-image` prints
+  `command not permitted`, then `core:upload-clipboard-image reads or writes
+  files on this machine; it runs only from this terminal's own keys`, and
+  exits 1.
 - An action whose command needs arguments exits 2 and names the verb that
   takes them: `koshi actions run focus-tab` prints `koshi: invalid arguments:
   core:focus-tab takes arguments; run koshi focus-tab`.
@@ -1807,9 +1814,12 @@ download folder, or into `--to`. It runs in any shell.
 2. An entry of the same name in the destination folder is refused before the
    first byte: `/home/user/Downloads/db.dump exists; add --replace to replace
    it`. `--replace` replaces it. A folder is replaced whole.
-3. Each file arrives in `.<name>.koshi-partial` beside its destination. If a
-   run stops, the next run of the same command sends the bytes it holds, and
-   the copy continues from there when those bytes match the server's file.
+3. Each file arrives in `.<name>.koshi-partial` beside its destination, under
+   the name the server lists for it: of two files named `report.pdf`, the
+   second arrives as `report (2).pdf`. If a run stops, the next run of the
+   same command reads the list first, finds the partial copy of each listed
+   file, and sends the bytes it holds. The copy continues from there when
+   those bytes match the server's file.
 4. A run holds each top-level name it saves until it ends. A second run that
    saves one of those names into the same folder is refused:
    `/home/user/Downloads/.db.dump.koshi-partial is being written by another
@@ -1849,6 +1859,12 @@ connection, and the copy continues from the bytes the destination holds. If
 an upload finished on the session before the drop reached `koshi upload`, the
 new connection sends no byte, and the verb prints the paths that upload
 created.
+
+One copy holds at most 65,536 files and folders, and the list of their names
+takes at most 15,396,864 bytes of JSON. A larger copy is refused before the
+first byte: `the list of the files and folders takes more than 15396864 bytes,
+the most one transfer sends; send fewer files, or files with shorter names`.
+The same limits apply to a paste or a drop of files on the window.
 
 Progress goes to standard error only when standard error is a terminal:
 `report.pdf → alice (laptop): 45% · 2.1 MB/s`. Standard output gets only the

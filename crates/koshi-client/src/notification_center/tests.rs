@@ -1959,19 +1959,24 @@ fn a_full_history_evicts_its_oldest_entry_that_asks_about_no_download() {
         "desk sends a.pdf (1.5 kB) to your Downloads folder"
     );
     assert_eq!(entry_texts[1], "notice 1");
-    assert_eq!(client.take_evicted_download_ids(), Vec::new());
 }
 
 #[test]
-fn a_history_full_of_download_offers_evicts_the_oldest_and_names_its_offer() {
+fn a_history_full_of_download_offers_keeps_them_and_drops_the_arrival() {
     let mut client = build_test_client();
-    for download_id_byte in 0..=255 {
+    for download_id_byte in 0..=254 {
         client.post_download_offer_notification(
             "desk sends a.pdf (1.5 kB) to your Downloads folder",
             TransferId::from_bytes([download_id_byte; 32]),
             SystemTime::UNIX_EPOCH,
         );
     }
+    assert!(client.has_room_for_download_question());
+    client.post_download_offer_notification(
+        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        TransferId::from_bytes([255; 32]),
+        SystemTime::UNIX_EPOCH,
+    );
 
     client.post_core_notification(
         NotificationSeverity::Info,
@@ -1980,11 +1985,20 @@ fn a_history_full_of_download_offers_evicts_the_oldest_and_names_its_offer() {
         SystemTime::UNIX_EPOCH,
     );
 
+    assert!(!client.has_room_for_download_question());
     assert_eq!(
-        client.take_evicted_download_ids(),
-        vec![TransferId::from_bytes([0; 32])]
+        list_test_download_offer_ids(&client),
+        (0..=255)
+            .map(|download_id_byte| TransferId::from_bytes([download_id_byte; 32]))
+            .collect::<Vec<_>>()
     );
-    assert_eq!(client.take_evicted_download_ids(), Vec::new());
+    assert_eq!(
+        client
+            .get_notification_history()
+            .build_notification_view()
+            .dropped_entry_count,
+        1
+    );
 }
 
 /// The text of every entry `client` holds, oldest first.

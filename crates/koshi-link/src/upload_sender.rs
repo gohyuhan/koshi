@@ -158,13 +158,13 @@ fn open_upload_on_connection(
             ))
         }
     };
-    let do_held_counts_fit = held_byte_count_by_entry.len()
+    let is_each_held_count_valid = held_byte_count_by_entry.len()
         == transfer_inventory.list_transfer_entries().len()
         && held_byte_count_by_entry
             .iter()
             .zip(transfer_inventory.list_transfer_entries())
             .all(|(held_byte_count, transfer_entry)| *held_byte_count <= transfer_entry.byte_count);
-    if !do_held_counts_fit {
+    if !is_each_held_count_valid {
         return Err(build_malformed_answer(
             "the session named held byte counts that do not fit the file list",
         ));

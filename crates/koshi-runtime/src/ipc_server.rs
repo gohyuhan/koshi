@@ -1578,22 +1578,25 @@ fn serve_connection(
             IpcRequestKind::RequestDownload {
                 download_id,
                 remote_paths,
-                held_prefixes,
             } => {
-                let download_opening = download::open_requested_download(
+                let download_opening = download::list_requested_download(
                     &mut connection,
                     request_id,
                     download_id,
                     &remote_paths,
-                    &held_prefixes,
                     &handshake,
                     std::env::home_dir().as_deref(),
                 );
                 match download_opening {
                     DownloadOpening::Answered(refused_answer) => refused_answer,
                     DownloadOpening::ConnectionEnds => return,
-                    DownloadOpening::Opened(opened_transfer) => {
+                    DownloadOpening::Opened(listed_download) => {
                         drop(unanswered_request);
+                        let Some(opened_transfer) =
+                            download::open_listed_download(&mut connection, listed_download)
+                        else {
+                            return;
+                        };
                         download::send_download(
                             connection,
                             served_connection,

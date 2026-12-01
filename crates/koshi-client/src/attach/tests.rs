@@ -3344,6 +3344,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         sent_is_terminal_focused: None,
         session_name: SessionId::new().to_string(),
         is_linked: true,
+        link_serial: 0,
         transfer_ticket: None,
         paste_upload: build_test_paste_upload(),
         pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
@@ -3371,6 +3372,7 @@ fn build_test_control_socket() -> TestControlSocket {
             sent_is_terminal_focused: None,
             session_name: SessionId::new().to_string(),
             is_linked: true,
+            link_serial: 0,
             transfer_ticket: None,
             paste_upload: build_test_paste_upload(),
             pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
@@ -12286,6 +12288,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         sent_is_terminal_focused: None,
         session_name: SessionId::new().to_string(),
         is_linked: true,
+        link_serial: 0,
         transfer_ticket: None,
         paste_upload: build_test_paste_upload(),
         pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
@@ -18101,6 +18104,33 @@ fn a_requested_action_that_builds_a_session_command_is_refused_and_sends_nothing
                 .to_string(),
         })
     );
+    assert_eq!(
+        request_receiver.try_recv().err(),
+        Some(mpsc::TryRecvError::Empty)
+    );
+}
+
+#[test]
+fn a_requested_clipboard_upload_is_unauthorized_and_starts_no_upload() {
+    let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
+    let mut client = build_client_viewing(&mouse_frame);
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+
+    assert_eq!(
+        uplink.run_requested_client_action(
+            &mut client,
+            &ActionReference::from_core_action_name("upload-clipboard-image").expect("valid name"),
+            Some(&mouse_frame),
+        ),
+        Some(ClientActionRefusal {
+            reject_reason: RejectReason::Unauthorized,
+            help: "core:upload-clipboard-image reads or writes files on this machine; it runs \
+                   only from this terminal's own keys"
+                .to_string(),
+        })
+    );
+    assert!(!uplink.paste_upload.is_holding_input());
     assert_eq!(
         request_receiver.try_recv().err(),
         Some(mpsc::TryRecvError::Empty)

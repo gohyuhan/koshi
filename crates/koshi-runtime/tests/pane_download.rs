@@ -25,7 +25,7 @@ use koshi_ipc::protocol::{
 };
 use koshi_ipc::transfer::{
     DownloadOfferUpdate, DownloadRefusal, HeldPrefix, Sha256Digest, TransferEntry,
-    TransferEntryKind, TransferId, TransferReceiverFrame, TransferSenderFrame,
+    TransferEntryKind, TransferFailure, TransferId, TransferReceiverFrame, TransferSenderFrame,
 };
 use koshi_ipc::transport::Connection;
 use koshi_runtime::runtime::painted_update::SessionFrame;
@@ -146,6 +146,17 @@ fn exchange_request(connection: &mut Connection, request_kind: IpcRequestKind) -
     response.answer_result
 }
 
+/// The single entry of `transfer_entries`, the 6-byte file `report.pdf`.
+fn take_report_entry(transfer_entries: &[TransferEntry]) -> TransferEntry {
+    let [report_entry] = transfer_entries else {
+        panic!("expected one entry, got {transfer_entries:?}");
+    };
+    assert_eq!(report_entry.relative_path, "report.pdf");
+    assert_eq!(report_entry.entry_kind, TransferEntryKind::File);
+    assert_eq!(report_entry.byte_count, 6);
+    report_entry.clone()
+}
+
 /// The single file entry of an answer that opened `report.pdf`, with its
 /// held byte counts.
 fn take_opened_report(answer_result: IpcResult) -> (TransferEntry, Vec<u64>) {
@@ -156,13 +167,41 @@ fn take_opened_report(answer_result: IpcResult) -> (TransferEntry, Vec<u64>) {
     else {
         panic!("expected DownloadOpened, got {answer_result:?}");
     };
-    let [report_entry] = transfer_entries.as_slice() else {
-        panic!("expected one entry, got {transfer_entries:?}");
+    (
+        take_report_entry(&transfer_entries),
+        held_byte_count_by_entry,
+    )
+}
+
+/// The single file entry of an answer that listed `report.pdf`.
+fn take_listed_report(answer_result: IpcResult) -> TransferEntry {
+    let IpcResult::DownloadListed { transfer_entries } = answer_result else {
+        panic!("expected DownloadListed, got {answer_result:?}");
     };
-    assert_eq!(report_entry.relative_path, "report.pdf");
-    assert_eq!(report_entry.entry_kind, TransferEntryKind::File);
-    assert_eq!(report_entry.byte_count, 6);
-    (report_entry.clone(), held_byte_count_by_entry)
+    take_report_entry(&transfer_entries)
+}
+
+/// Send `request_kind`, a `RequestDownload` of `report.pdf`, on
+/// `connection`, write `held_prefixes` after its `DownloadListed`, and hand
+/// back the listed entry with the held byte counts `HeldBytesAccepted`
+/// names.
+fn exchange_held_prefixes(
+    connection: &mut Connection,
+    request_kind: IpcRequestKind,
+    held_prefixes: Vec<HeldPrefix>,
+) -> (TransferEntry, Vec<u64>) {
+    let report_entry = take_listed_report(exchange_request(connection, request_kind));
+    connection
+        .send(&TransferReceiverFrame::HeldPrefixes { held_prefixes })
+        .expect("send the held prefixes");
+    let accepted_frame: TransferSenderFrame = connection.recv().expect("the accepted counts");
+    let TransferSenderFrame::HeldBytesAccepted {
+        held_byte_count_by_entry,
+    } = accepted_frame
+    else {
+        panic!("expected HeldBytesAccepted, got {accepted_frame:?}");
+    };
+    (report_entry, held_byte_count_by_entry)
 }
 
 /// Receive the bytes of `report_entry` on `transfer_connection` into
@@ -530,16 +569,15 @@ fn a_script_download_resumes_a_held_prefix_whose_bytes_match() {
         let (_report_folder, report_path) = create_report_folder();
         let save_folder = tempfile::tempdir().expect("a temporary folder");
         let held_prefix = |prefix_bytes: &[u8]| HeldPrefix {
-            relative_path: "report.pdf".to_string(),
+            entry_index: 0,
             held_byte_count: prefix_bytes.len() as u64,
             prefix_sha256: Sha256Digest::from_hasher(
                 sha2::Sha256::new().chain_update(prefix_bytes),
             ),
         };
-        let request_download = |held_prefixes: Vec<HeldPrefix>| IpcRequestKind::RequestDownload {
+        let request_download = || IpcRequestKind::RequestDownload {
             download_id: build_download_id(),
             remote_paths: vec![report_path.clone()],
-            held_prefixes,
         };
 
         let mut one_session_connection = open_session_connection_as(
@@ -548,7 +586,7 @@ fn a_script_download_resumes_a_held_prefix_whose_bytes_match() {
             Some(build_remote_caller("alice", false, None)),
         );
         assert_eq!(
-            exchange_request(&mut one_session_connection, request_download(Vec::new())),
+            exchange_request(&mut one_session_connection, request_download()),
             IpcResult::DownloadRefused {
                 download_refusal: DownloadRefusal::NotAllowed,
             }
@@ -558,20 +596,41 @@ fn a_script_download_resumes_a_held_prefix_whose_bytes_match() {
             session_id,
             Some(build_remote_caller("alice", true, None)),
         );
-        let (_, changed_held_byte_counts) = take_opened_report(exchange_request(
+        let (_, changed_held_byte_counts) = exchange_held_prefixes(
             &mut changed_prefix_connection,
-            request_download(vec![held_prefix(b"xyz")]),
-        ));
+            request_download(),
+            vec![held_prefix(b"xyz")],
+        );
         assert_eq!(changed_held_byte_counts, vec![0]);
+        let mut failing_viewer_connection = open_session_connection_as(
+            &runtime_directory,
+            session_id,
+            Some(build_remote_caller("alice", true, None)),
+        );
+        take_listed_report(exchange_request(
+            &mut failing_viewer_connection,
+            request_download(),
+        ));
+        failing_viewer_connection
+            .send(&TransferReceiverFrame::TransferFailed {
+                transfer_failure: TransferFailure::NoDownloadFolder,
+            })
+            .expect("send the failure");
+        let failing_viewer_end = failing_viewer_connection.recv::<TransferSenderFrame>();
+        assert!(
+            matches!(failing_viewer_end, Err(IpcError::Disconnected)),
+            "{failing_viewer_end:?}"
+        );
         let mut script_connection = open_session_connection_as(
             &runtime_directory,
             session_id,
             Some(build_remote_caller("alice", true, None)),
         );
-        let (report_entry, held_byte_count_by_entry) = take_opened_report(exchange_request(
+        let (report_entry, held_byte_count_by_entry) = exchange_held_prefixes(
             &mut script_connection,
-            request_download(vec![held_prefix(b"rep")]),
-        ));
+            request_download(),
+            vec![held_prefix(b"rep")],
+        );
         assert_eq!(held_byte_count_by_entry, vec![3]);
         let saved_path = save_folder.path().join("report.pdf");
         receive_report(script_connection, report_entry, &saved_path, b"rep");

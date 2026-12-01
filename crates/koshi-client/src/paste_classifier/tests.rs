@@ -338,3 +338,20 @@ fn a_windows_path_holding_a_shell_expanded_character_is_found_and_a_posix_one_is
         );
     }
 }
+
+#[test]
+fn a_bare_posix_path_holding_a_newline_is_single_quoted_and_reads_back_whole() {
+    let newline_path = "/tmp/a\nb";
+
+    let quoted_path = format_quoted_path(newline_path, WordQuoting::Bare, OsFamily::Posix);
+
+    assert_eq!(quoted_path, "'/tmp/a\nb'");
+    let pasted_paths = find_pasted_paths(&quoted_path, OsFamily::Posix).expect("one word");
+    assert_eq!(
+        pasted_paths
+            .iter()
+            .map(|pasted_path| pasted_path.local_path.clone())
+            .collect::<Vec<_>>(),
+        vec![std::path::PathBuf::from(newline_path)]
+    );
+}

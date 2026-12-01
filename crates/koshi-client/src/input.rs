@@ -80,6 +80,15 @@ pub(crate) enum RequestedClientActionFit {
     /// The action ends a mode that is off: it changes nothing, and the viewer
     /// answers that it ran.
     HasItsResult,
+    /// The action reads or writes files on the viewer's machine
+    /// ([`ClientActionKind::is_file_moving_action`]), and the viewer refuses
+    /// it from every request.
+    RunsOnlyFromOwnInput {
+        /// The sentence the refusal carries, such as
+        /// `core:upload-clipboard-image reads or writes files on this machine;
+        /// it runs only from this terminal's own keys`.
+        refusal_help: String,
+    },
     /// The action does not apply in the mode that owns the viewer's keyboard,
     /// and the viewer refuses it.
     RunsOnlyIn {
@@ -428,6 +437,10 @@ impl Client {
     /// action `action_reference` names, when `koshi actions run` asks it to
     /// run the action ([`find_requested_client_action_modes`]):
     ///
+    /// - an action that reads or writes files on this machine
+    ///   ([`ClientActionKind::is_file_moving_action`]) is refused in every
+    ///   mode: `core:upload-clipboard-image reads or writes files on this
+    ///   machine; it runs only from this terminal's own keys`;
     /// - an action that runs in listed modes runs when one of them owns the
     ///   keyboard: the mode that owns it with the keybinding hint popup
     ///   closed for an action that is no popup action
@@ -448,6 +461,14 @@ impl Client {
         client_action_kind: ClientActionKind,
         action_reference: &ActionReference,
     ) -> RequestedClientActionFit {
+        if client_action_kind.is_file_moving_action() {
+            return RequestedClientActionFit::RunsOnlyFromOwnInput {
+                refusal_help: format!(
+                    "{action_reference} reads or writes files on this machine; it runs only \
+                     from this terminal's own keys"
+                ),
+            };
+        }
         let action_input_mode = if client_action_kind.is_keybinding_hint_popup_action() {
             self.get_active_input_mode()
         } else {

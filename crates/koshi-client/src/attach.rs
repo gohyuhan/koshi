@@ -2383,6 +2383,11 @@ struct Uplink {
     session_name: String,
     /// Whether the attachment holds a link to the session.
     is_linked: bool,
+    /// How many times the attachment's link to the session came back. Each
+    /// transfer attempt reports the serial it started under, and a lost
+    /// transfer connection of an older serial starts its next attempt at
+    /// once.
+    link_serial: u64,
     /// The ticket the server handed the attach that holds the link now, or
     /// `None` when the server handed none. Every transfer connection to a
     /// session on a server presents it.
@@ -2507,14 +2512,15 @@ impl Uplink {
     }
 
     /// Note that the attachment holds a link again, on an attach that the
-    /// server handed `transfer_ticket`, and apply it to the paste upload and
-    /// the pane downloads.
+    /// server handed `transfer_ticket`, add 1 to the link serial, and apply it
+    /// to the paste upload and the pane downloads.
     fn note_link_restored(
         &mut self,
         client: &mut Client,
         transfer_ticket: Option<ConnectionToken>,
     ) {
         self.is_linked = true;
+        self.link_serial += 1;
         self.transfer_ticket = transfer_ticket;
         self.note_upload_link_restored(client);
         self.note_download_link_restored(client);
@@ -2678,6 +2684,9 @@ impl Uplink {
     /// - an action that builds a session command:
     ///   [`RejectReason::InvalidState`] `core:new-tab builds a session
     ///   command; a viewer runs only viewer-local actions`;
+    /// - an action that reads or writes files on this machine
+    ///   ([`Client::find_requested_client_action_fit`]):
+    ///   [`RejectReason::Unauthorized`] with the fit's sentence;
     /// - an action that does not apply in the viewer's mode
     ///   ([`Client::find_requested_client_action_fit`]):
     ///   [`RejectReason::InvalidState`] with the fit's sentence.
@@ -2722,6 +2731,12 @@ impl Uplink {
                 None
             }
             RequestedClientActionFit::HasItsResult => None,
+            RequestedClientActionFit::RunsOnlyFromOwnInput { refusal_help } => {
+                Some(ClientActionRefusal {
+                    reject_reason: RejectReason::Unauthorized,
+                    help: refusal_help,
+                })
+            }
             RequestedClientActionFit::RunsOnlyIn { refusal_help } => Some(ClientActionRefusal {
                 reject_reason: RejectReason::InvalidState,
                 help: refusal_help,
@@ -3609,6 +3624,7 @@ fn attach_once(
         sent_is_terminal_focused: None,
         session_name: session_id.to_string(),
         is_linked: true,
+        link_serial: 0,
         transfer_ticket,
         paste_upload: PasteUpload::from_destination(upload_destination, incoming_sender.clone()),
         pane_download: PaneDownload::from_remote_session(remote_session, incoming_sender.clone()),

@@ -395,12 +395,6 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         IpcRequestKind::RequestDownload {
             download_id: crate::transfer::TransferId::from_bytes([9; 32]),
             remote_paths: vec!["report.pdf".to_string()],
-            held_prefixes: vec![crate::transfer::HeldPrefix {
-                relative_path: "report.pdf".to_string(),
-                held_byte_count: 1024,
-                prefix_sha256: serde_json::from_value(serde_json::json!("03".repeat(32)))
-                    .expect("a digest"),
-            }],
         },
         IpcRequestKind::Commit,
         IpcRequestKind::EndRemoteGrants {
@@ -559,6 +553,15 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
                 modified_unix_ms: Some(0),
             }],
             held_byte_count_by_entry: vec![1024],
+        },
+        IpcResult::DownloadListed {
+            transfer_entries: vec![crate::transfer::TransferEntry {
+                relative_path: "report.pdf".to_string(),
+                entry_kind: crate::transfer::TransferEntryKind::File,
+                byte_count: 2048,
+                is_owner_executable: false,
+                modified_unix_ms: Some(0),
+            }],
         },
         IpcResult::DownloadRefused {
             download_refusal: crate::transfer::DownloadRefusal::SeveralClientsCanReceive {

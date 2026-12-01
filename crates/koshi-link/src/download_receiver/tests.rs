@@ -22,6 +22,18 @@ fn build_download_id() -> TransferId {
     TransferId::from_bytes([0x3f; 32])
 }
 
+/// The held prefix of the entry `entry_index` whose bytes are
+/// `prefix_bytes`.
+fn build_test_held_prefix(entry_index: u32, prefix_bytes: &[u8]) -> HeldPrefix {
+    let mut prefix_hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut prefix_hasher, prefix_bytes);
+    HeldPrefix {
+        entry_index,
+        held_byte_count: prefix_bytes.len() as u64,
+        prefix_sha256: koshi_ipc::transfer::Sha256Digest::from_hasher(prefix_hasher),
+    }
+}
+
 /// A lock file for the names of a requested download, in a temporary
 /// folder of its own that the caller keeps until the run ends.
 fn open_test_name_lock_file() -> (tempfile::TempDir, NameLockFile) {
@@ -36,13 +48,18 @@ fn open_test_name_lock_file() -> (tempfile::TempDir, NameLockFile) {
 struct SessionSide {
     /// The request the viewer sent.
     request_kind: IpcRequestKind,
+    /// What the viewer's `HeldPrefixes` frame named, or `None` for an
+    /// offered download and a viewer that wrote no such frame.
+    held_prefixes: Option<Vec<HeldPrefix>>,
     /// How the sending ended, or `None` when the session refused.
     send_result: Option<Result<FinishedTransfer, TransferSendError>>,
 }
 
 /// Run a stand-in session on `connection`: read one download request, answer
-/// `refusal_answer` when one is given, else walk `source_paths`, answer
-/// `DownloadOpened` with the counts the session accepts, and send the files.
+/// `refusal_answer` when one is given, else walk `source_paths` and send the
+/// files. An `OpenDownload` is answered `DownloadOpened` with the counts the
+/// session accepts. A `RequestDownload` is answered `DownloadListed`, and
+/// the viewer's `HeldPrefixes` frame `HeldBytesAccepted`.
 fn spawn_fake_session(
     mut connection: Connection,
     source_paths: Vec<PathBuf>,
@@ -63,35 +80,60 @@ fn spawn_fake_session(
                 .expect("answer the request");
             return SessionSide {
                 request_kind,
+                held_prefixes: None,
                 send_result: None,
             };
         }
         let transfer_inventory = build_transfer_inventory(&source_paths, &AtomicBool::new(false))
             .expect("the files walk");
-        let entry_count = transfer_inventory.list_transfer_entries().len();
-        let held_byte_count_by_entry = match &request_kind {
+        let transfer_entries = transfer_inventory.list_transfer_entries().to_vec();
+        let (held_byte_count_by_entry, held_prefixes) = match &request_kind {
             IpcRequestKind::OpenDownload {
                 held_byte_count_by_entry,
                 ..
-            } if held_byte_count_by_entry.is_empty() => vec![0; entry_count],
-            IpcRequestKind::OpenDownload {
-                held_byte_count_by_entry,
-                ..
-            } => held_byte_count_by_entry.clone(),
-            IpcRequestKind::RequestDownload { held_prefixes, .. } => {
-                compute_held_byte_count_by_entry(&transfer_inventory, held_prefixes)
+            } => {
+                let held_byte_count_by_entry = if held_byte_count_by_entry.is_empty() {
+                    vec![0; transfer_entries.len()]
+                } else {
+                    held_byte_count_by_entry.clone()
+                };
+                connection
+                    .send(&IpcResponse {
+                        request_id: Some(2),
+                        answer_result: IpcResult::DownloadOpened {
+                            transfer_entries,
+                            held_byte_count_by_entry: held_byte_count_by_entry.clone(),
+                        },
+                    })
+                    .expect("answer the request");
+                (held_byte_count_by_entry, None)
+            }
+            IpcRequestKind::RequestDownload { .. } => {
+                connection
+                    .send(&IpcResponse {
+                        request_id: Some(2),
+                        answer_result: IpcResult::DownloadListed { transfer_entries },
+                    })
+                    .expect("answer the request");
+                let Ok(TransferReceiverFrame::HeldPrefixes { held_prefixes }) = connection.recv()
+                else {
+                    return SessionSide {
+                        request_kind,
+                        held_prefixes: None,
+                        send_result: None,
+                    };
+                };
+                let held_byte_count_by_entry =
+                    compute_held_byte_count_by_entry(&transfer_inventory, &held_prefixes);
+                connection
+                    .send(&TransferSenderFrame::HeldBytesAccepted {
+                        held_byte_count_by_entry: held_byte_count_by_entry.clone(),
+                    })
+                    .expect("accept the held bytes");
+                (held_byte_count_by_entry, Some(held_prefixes))
             }
             _ => panic!("a download request"),
         };
-        connection
-            .send(&IpcResponse {
-                request_id: Some(2),
-                answer_result: IpcResult::DownloadOpened {
-                    transfer_entries: transfer_inventory.list_transfer_entries().to_vec(),
-                    held_byte_count_by_entry: held_byte_count_by_entry.clone(),
-                },
-            })
-            .expect("answer the request");
         let (mut frame_reader, mut frame_writer) = connection.split();
         let send_result = send_transfer_files(
             &mut frame_reader,
@@ -103,6 +145,7 @@ fn spawn_fake_session(
         );
         SessionSide {
             request_kind,
+            held_prefixes,
             send_result: Some(send_result),
         }
     })
@@ -366,9 +409,14 @@ fn deleting_the_partial_files_after_an_ended_connection_empties_the_download_fol
     );
     session_thread.join().expect("the session ends");
     assert_eq!(receive_result, Err(DownloadReceiveError::LinkEnded));
+    let offer_folder_name = format!(".koshi-partial-{}", "3f".repeat(32));
     assert_eq!(
         list_directory_names(download_directory.path()),
-        [".report.pdf.koshi-partial-3f3f3f3f"]
+        [offer_folder_name.as_str()]
+    );
+    assert_eq!(
+        list_directory_names(&download_directory.path().join(offer_folder_name)),
+        ["report.pdf"]
     );
 
     download_receiving.delete_partial_files();
@@ -376,6 +424,39 @@ fn deleting_the_partial_files_after_an_ended_connection_empties_the_download_fol
     assert_eq!(
         list_directory_names(download_directory.path()),
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn an_offer_whose_folder_exists_fails_and_leaves_that_folder_and_its_files() {
+    let (_session_directory, report_path) = create_session_report(b"abc");
+    let download_directory = tempfile::tempdir().expect("a download folder");
+    let offer_folder = download_directory
+        .path()
+        .join(format!(".koshi-partial-{}", "3f".repeat(32)));
+    std::fs::create_dir(&offer_folder).expect("another offer's folder");
+    std::fs::write(offer_folder.join("report.pdf"), b"another offer").expect("its file");
+    let create_error = std::fs::create_dir(&offer_folder).expect_err("the folder exists");
+    let mut download_receiving = DownloadReceiving::for_offered_download(
+        Some(download_directory.path().to_path_buf()),
+        build_download_id(),
+    );
+
+    let (receive_result, _) =
+        run_offered_download(&mut download_receiving, vec![report_path], None);
+    download_receiving.delete_partial_files();
+
+    assert_eq!(
+        receive_result,
+        Err(DownloadReceiveError::Failed {
+            transfer_failure: TransferFailure::WriteFailed {
+                error_detail: sanitize_reported_text(&create_error.to_string()),
+            }
+        })
+    );
+    assert_eq!(
+        std::fs::read(offer_folder.join("report.pdf")).expect("the other offer's file"),
+        b"another offer"
     );
 }
 
@@ -598,18 +679,9 @@ fn a_requested_download_resumes_a_partial_file_whose_bytes_match() {
     );
 
     assert_eq!(receive_result, Ok(vec!["report.pdf".to_string()]));
-    let IpcRequestKind::RequestDownload { held_prefixes, .. } = session_side.request_kind else {
-        panic!("a RequestDownload");
-    };
-    let mut prefix_hasher = <sha2::Sha256 as sha2::Digest>::new();
-    sha2::Digest::update(&mut prefix_hasher, b"abc");
     assert_eq!(
-        held_prefixes,
-        [HeldPrefix {
-            relative_path: "report.pdf".to_string(),
-            held_byte_count: 3,
-            prefix_sha256: koshi_ipc::transfer::Sha256Digest::from_hasher(prefix_hasher),
-        }]
+        session_side.held_prefixes,
+        Some(vec![build_test_held_prefix(0, b"abc")])
     );
     assert_eq!(
         std::fs::read(download_directory.path().join("report.pdf")).expect("the copy"),
@@ -721,10 +793,16 @@ fn a_requested_download_refuses_a_name_another_run_holds_until_that_run_ends() {
         NameLockFile::open(&lock_path).expect("the lock file"),
     );
 
-    let Err(refusal) = download_receiving.collect_held_prefixes(&["report.pdf".to_string()]) else {
-        panic!("another run holds report.pdf");
-    };
+    let (_session_directory, report_path) = create_session_report(b"abcdef");
+    let remote_paths = [report_path.display().to_string()];
 
+    let (receive_result, _) = run_requested_download(
+        &mut download_receiving,
+        &remote_paths,
+        vec![report_path.clone()],
+    );
+
+    let refusal = receive_result.expect_err("another run holds report.pdf");
     assert_eq!(
         refusal,
         DownloadReceiveError::PartialLocked {
@@ -740,18 +818,12 @@ fn a_requested_download_refuses_a_name_another_run_holds_until_that_run_ends() {
     );
     drop(holder_process.stdin.take());
     assert!(holder_process.wait().expect("the holder ends").success());
-    let (held_prefixes, _) = download_receiving
-        .collect_held_prefixes(&["report.pdf".to_string()])
-        .expect("the name is free once the other run ended");
+    let (receive_result, session_side) =
+        run_requested_download(&mut download_receiving, &remote_paths, vec![report_path]);
+    assert_eq!(receive_result, Ok(vec!["report.pdf".to_string()]));
     assert_eq!(
-        held_prefixes
-            .iter()
-            .map(|held_prefix| (
-                held_prefix.relative_path.as_str(),
-                held_prefix.held_byte_count
-            ))
-            .collect::<Vec<_>>(),
-        vec![("report.pdf", 3)]
+        session_side.held_prefixes,
+        Some(vec![build_test_held_prefix(0, b"abc")])
     );
 }
 
@@ -796,21 +868,15 @@ fn a_requested_download_refuses_an_entry_named_like_the_partial_copy_of_another(
 #[test]
 fn find_name_of_partial_entry_matches_partial_and_replaced_names_without_regard_to_case() {
     assert_eq!(
-        find_name_of_partial_entry(&[".A.KOSHI-PARTIAL", "a"], ".koshi-partial"),
+        find_name_of_partial_entry(&[".A.KOSHI-PARTIAL", "a"]),
         Some((".A.KOSHI-PARTIAL", "a"))
     );
     assert_eq!(
-        find_name_of_partial_entry(&["b", ".b.koshi-replaced"], ".koshi-partial"),
+        find_name_of_partial_entry(&["b", ".b.koshi-replaced"]),
         Some((".b.koshi-replaced", "b"))
     );
-    assert_eq!(
-        find_name_of_partial_entry(&["a", "b"], ".koshi-partial"),
-        None
-    );
-    assert_eq!(
-        find_name_of_partial_entry(&[".a.koshi-partial"], ".koshi-partial"),
-        None
-    );
+    assert_eq!(find_name_of_partial_entry(&["a", "b"]), None);
+    assert_eq!(find_name_of_partial_entry(&[".a.koshi-partial"]), None);
 }
 
 #[test]
@@ -838,20 +904,9 @@ fn a_resumed_partial_folder_drops_what_the_download_does_not_name() {
     );
 
     assert_eq!(receive_result, Ok(vec!["photos".to_string()]));
-    let IpcRequestKind::RequestDownload { held_prefixes, .. } = session_side.request_kind else {
-        panic!("a RequestDownload");
-    };
-    let mut held_rows: Vec<(String, u64)> = held_prefixes
-        .into_iter()
-        .map(|held_prefix| (held_prefix.relative_path, held_prefix.held_byte_count))
-        .collect();
-    held_rows.sort();
     assert_eq!(
-        held_rows,
-        [
-            ("photos/a.txt".to_string(), 2),
-            ("photos/stale.txt".to_string(), 1)
-        ]
+        session_side.held_prefixes,
+        Some(vec![build_test_held_prefix(1, b"aa")])
     );
     let saved_folder = download_directory.path().join("photos");
     assert_eq!(list_directory_names(&saved_folder), ["a.txt"]);
@@ -863,11 +918,164 @@ fn a_resumed_partial_folder_drops_what_the_download_does_not_name() {
 }
 
 #[test]
-fn find_remote_path_name_takes_the_last_named_component() {
-    assert_eq!(find_remote_path_name("~/db.dump"), Some("db.dump"));
-    assert_eq!(find_remote_path_name("C:\\logs\\"), Some("logs"));
-    assert_eq!(find_remote_path_name("photos/"), Some("photos"));
-    assert_eq!(find_remote_path_name("/srv/.."), None);
-    assert_eq!(find_remote_path_name("."), None);
-    assert_eq!(find_remote_path_name("/"), None);
+fn a_requested_download_resumes_the_partial_files_of_two_entries_of_one_name() {
+    let session_directory = tempfile::tempdir().expect("a session folder");
+    std::fs::create_dir_all(session_directory.path().join("a")).expect("folder a");
+    std::fs::create_dir_all(session_directory.path().join("b")).expect("folder b");
+    let first_path = session_directory.path().join("a/report.pdf");
+    let second_path = session_directory.path().join("b/report.pdf");
+    std::fs::write(&first_path, b"abcdef").expect("the first report");
+    std::fs::write(&second_path, b"uvwxyz").expect("the second report");
+    let source_paths = vec![first_path, second_path];
+    let listed_names: Vec<String> =
+        build_transfer_inventory(&source_paths, &AtomicBool::new(false))
+            .expect("the reports walk")
+            .list_transfer_entries()
+            .iter()
+            .map(|transfer_entry| transfer_entry.relative_path.clone())
+            .collect();
+    assert_eq!(listed_names, ["report.pdf", "report (2).pdf"]);
+    let download_directory = tempfile::tempdir().expect("a download folder");
+    std::fs::write(
+        download_directory.path().join(".report.pdf.koshi-partial"),
+        b"ab",
+    )
+    .expect("the first partial file");
+    std::fs::write(
+        download_directory
+            .path()
+            .join(".report (2).pdf.koshi-partial"),
+        b"uvw",
+    )
+    .expect("the second partial file");
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        false,
+        name_lock_file,
+    );
+    let remote_paths: Vec<String> = source_paths
+        .iter()
+        .map(|source_path| source_path.display().to_string())
+        .collect();
+
+    let (receive_result, session_side) =
+        run_requested_download(&mut download_receiving, &remote_paths, source_paths);
+
+    assert_eq!(
+        receive_result,
+        Ok(vec!["report.pdf".to_string(), "report (2).pdf".to_string()])
+    );
+    assert_eq!(
+        session_side.held_prefixes,
+        Some(vec![
+            build_test_held_prefix(0, b"ab"),
+            build_test_held_prefix(1, b"uvw")
+        ])
+    );
+    assert_eq!(
+        std::fs::read(download_directory.path().join("report.pdf")).expect("the first copy"),
+        b"abcdef"
+    );
+    assert_eq!(
+        std::fs::read(download_directory.path().join("report (2).pdf")).expect("the second copy"),
+        b"uvwxyz"
+    );
+    assert_eq!(
+        list_directory_names(download_directory.path()),
+        ["report (2).pdf", "report.pdf"]
+    );
+}
+
+#[test]
+fn a_retried_requested_download_names_the_held_bytes_its_first_attempt_hashed() {
+    let (_session_directory, report_path) = create_session_report(b"abcdef");
+    let download_directory = tempfile::tempdir().expect("a download folder");
+    let partial_path = download_directory.path().join(".report.pdf.koshi-partial");
+    std::fs::write(&partial_path, b"abc").expect("a partial file");
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        false,
+        name_lock_file,
+    );
+    let remote_paths = [report_path.display().to_string()];
+    let report_entries =
+        build_transfer_inventory(std::slice::from_ref(&report_path), &AtomicBool::new(false))
+            .expect("the report walks")
+            .list_transfer_entries()
+            .to_vec();
+    let (viewer_connection, mut session_connection) = connect_test_socket_pair();
+    let session_thread = std::thread::spawn(move || {
+        let _: IncomingRequest = session_connection.recv().expect("read the RequestDownload");
+        session_connection
+            .send(&IpcResponse {
+                request_id: Some(2),
+                answer_result: IpcResult::DownloadListed {
+                    transfer_entries: report_entries,
+                },
+            })
+            .expect("answer");
+        let held_prefixes_frame: TransferReceiverFrame =
+            session_connection.recv().expect("the held prefixes");
+        held_prefixes_frame
+    });
+    let (mut frame_reader, mut frame_writer) = viewer_connection.split();
+    let first_result = receive_requested_download(
+        &mut frame_reader,
+        &mut frame_writer,
+        build_download_id(),
+        &remote_paths,
+        &mut download_receiving,
+        |_| {},
+    );
+    let first_held_prefixes_frame = session_thread.join().expect("the first session ends");
+    drop((frame_reader, frame_writer));
+    std::fs::write(&partial_path, b"abcd").expect("the partial file grows");
+
+    let (second_result, session_side) =
+        run_requested_download(&mut download_receiving, &remote_paths, vec![report_path]);
+
+    assert_eq!(first_result, Err(DownloadReceiveError::LinkEnded));
+    assert_eq!(
+        first_held_prefixes_frame,
+        TransferReceiverFrame::HeldPrefixes {
+            held_prefixes: vec![build_test_held_prefix(0, b"abc")]
+        }
+    );
+    assert_eq!(second_result, Ok(vec!["report.pdf".to_string()]));
+    assert_eq!(
+        session_side.held_prefixes,
+        Some(vec![build_test_held_prefix(0, b"abc")])
+    );
+    assert_eq!(
+        std::fs::read(download_directory.path().join("report.pdf")).expect("the copy"),
+        b"abcdef"
+    );
+}
+
+#[test]
+fn a_requested_download_that_fails_its_check_sends_no_held_prefixes() {
+    let (_session_directory, report_path) = create_session_report(b"abc");
+    let parent_directory = tempfile::tempdir().expect("a parent folder");
+    let missing_directory = parent_directory.path().join("usb");
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving =
+        DownloadReceiving::for_requested_download(missing_directory.clone(), false, name_lock_file);
+
+    let (receive_result, session_side) = run_requested_download(
+        &mut download_receiving,
+        &[report_path.display().to_string()],
+        vec![report_path],
+    );
+
+    assert_eq!(
+        receive_result,
+        Err(DownloadReceiveError::Failed {
+            transfer_failure: TransferFailure::DownloadFolderMissing {
+                folder_path: missing_directory.display().to_string(),
+            }
+        })
+    );
+    assert_eq!(session_side.held_prefixes, None);
 }

@@ -280,11 +280,11 @@ impl Client {
         std::mem::take(&mut self.queued_download_answers)
     }
 
-    /// Take the download offers whose question entries the history evicted
-    /// for room since the last take, oldest first
-    /// ([`NotificationHistory::take_evicted_download_ids`](crate::notification_history::NotificationHistory::take_evicted_download_ids)).
-    pub(crate) fn take_evicted_download_ids(&mut self) -> Vec<TransferId> {
-        self.notification_history.take_evicted_download_ids()
+    /// Whether the history can take one more question about a download offer
+    /// ([`NotificationHistory::has_room_for_download_question`](crate::notification_history::NotificationHistory::has_room_for_download_question)).
+    #[must_use]
+    pub(crate) fn has_room_for_download_question(&self) -> bool {
+        self.notification_history.has_room_for_download_question()
     }
 
     /// Queue `download_answer` for the download offer the entry

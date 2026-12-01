@@ -748,7 +748,12 @@ ends the wait, as any other click does. A toast that asks about a download
 shows ` Save` and ` Decline` left of ` ✕ `. A click on either answers the
 download and removes its notification. A click on ` ✕ ` hides the toast, and
 the question stays in the center. The toast takes no key, so a key typed
-for the pane never answers it. Opening the
+for the pane never answers it. A question stays in the center until it is
+answered or its sender stops. The center holds 256 notifications, and a full
+center removes its oldest notification that asks no question. While 256
+questions wait, a new download is declined with `256 download questions wait
+in this terminal`, and any other new notification only adds 1 to the
+dropped count. Opening the
 center removes every toast. A notification that arrives while the center is
 open shows no toast.
 
@@ -940,9 +945,11 @@ result:
 While a card shows, a key that its keymap binds acts on the card. Every other
 key resolves in the base mode, and koshi holds it. The keys, the bindings and
 the pastes that you type after the paste go to the session after the pasted
-paths, in the order you typed them. A stop or a failure drops them, and the
-notification counts them: `Stopped uploading shot.png. Nothing was pasted, and
-the 4 keys typed after the paste were dropped.` `<C-q>` (`core:quit`) and
+paths, in the order you typed them. A stop, a failure, or an upload whose
+paths are not pasted drops them, and the notification counts them: `Stopped
+uploading shot.png. Nothing was pasted, and the 4 keys typed after the paste
+were dropped.`, or `Uploaded shot.png, but your view changed, so nothing was
+pasted, and the 4 keys typed after the paste were dropped: <path>`. `<C-q>` (`core:quit`) and
 `<A-/>` are not held. A paste typed during an upload starts its own upload
 after the first one ends. Mouse events other than a left click on a button do
 nothing while a card shows, and every mouse event does nothing while koshi

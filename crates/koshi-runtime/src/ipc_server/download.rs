@@ -6,7 +6,9 @@
 //! - `OpenDownload`: the terminal an offer was made to opens it on a transfer
 //!   connection, and the connection then carries the offer's bytes.
 //! - `RequestDownload`: a caller on another machine whose grant reaches the
-//!   whole machine names paths, and the connection then carries their bytes.
+//!   whole machine names paths, the session lists their entries, the caller
+//!   names what it holds of each file, and the connection then carries their
+//!   bytes.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,8 +21,8 @@ use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::handshake::Handshake;
 use koshi_ipc::protocol::{IpcErrorCode, IpcErrorPayload, IpcResponse, IpcResult};
 use koshi_ipc::transfer::{
-    DownloadOfferUpdate, DownloadRefusal, HeldPrefix, TransferEntryKind, TransferFailure,
-    TransferId,
+    DownloadOfferUpdate, DownloadRefusal, TransferEntryKind, TransferFailure, TransferId,
+    TransferReceiverFrame, TransferSenderFrame,
 };
 use koshi_ipc::transport::Connection;
 use serde::de::IgnoredAny;
@@ -63,7 +65,16 @@ pub(super) struct BoundOffer {
     pending_progress: PendingOfferProgress,
 }
 
-/// A download whose `DownloadOpened` answer is written.
+/// A requested download whose `DownloadListed` answer is written.
+pub(super) struct ListedDownload {
+    /// The id of the download.
+    download_id: TransferId,
+    /// The files the answer listed.
+    transfer_inventory: TransferInventory,
+}
+
+/// A download whose `DownloadOpened` answer or `HeldBytesAccepted` frame
+/// is written.
 pub(super) struct OpenedTransfer {
     /// The id of the download.
     download_id: TransferId,
@@ -137,6 +148,7 @@ impl DownloadPathsError {
             DownloadPathsError::Walk(
                 TransferInventoryError::TooManyEntries
                 | TransferInventoryError::InvalidEntries { .. }
+                | TransferInventoryError::ListTooLarge
                 | TransferInventoryError::Stopped,
             ) => first_source_path(),
         };
@@ -456,7 +468,7 @@ fn validate_held_byte_counts(
     is_each_count_valid.then_some(held_byte_count_by_entry)
 }
 
-/// Open the `RequestDownload` read as `request_id` on `connection`.
+/// List the `RequestDownload` read as `request_id` on `connection`.
 ///
 /// 1. A caller that is not on another machine, or whose grant does not
 ///    reach the whole machine, is answered [`DownloadRefusal::NotAllowed`].
@@ -466,18 +478,16 @@ fn validate_held_byte_counts(
 ///    `<path> is relative, and this account has no home folder`.
 /// 3. The paths are walked ([`walk_offered_paths`]). A walk that fails
 ///    answers [`DownloadRefusal::PathsRefused`].
-/// 4. Each file keeps the bytes `held_prefixes` names when its own first
-///    bytes match ([`compute_held_byte_count_by_entry`]).
-/// 5. The `DownloadOpened` answer is written here.
-pub(super) fn open_requested_download(
+/// 4. The `DownloadListed` answer is written here
+///    ([`open_listed_download`] reads the caller's next frame).
+pub(super) fn list_requested_download(
     connection: &mut Connection,
     request_id: Option<u64>,
     download_id: TransferId,
     remote_paths: &[String],
-    held_prefixes: &[HeldPrefix],
     handshake: &Handshake,
     home_directory: Option<&Path>,
-) -> DownloadOpening<OpenedTransfer> {
+) -> DownloadOpening<ListedDownload> {
     let has_whole_machine_grant = handshake
         .get_remote_caller()
         .is_some_and(|remote_caller| remote_caller.has_whole_machine_grant);
@@ -518,19 +528,50 @@ pub(super) fn open_requested_download(
             ))
         }
     };
-    let held_byte_count_by_entry =
-        compute_held_byte_count_by_entry(&transfer_inventory, held_prefixes);
-    let opened_transfer = OpenedTransfer {
+    let listed_answer = IpcResponse {
+        request_id,
+        answer_result: IpcResult::DownloadListed {
+            transfer_entries: transfer_inventory.list_transfer_entries().to_vec(),
+        },
+    };
+    if connection.send(&listed_answer).is_err() {
+        return DownloadOpening::ConnectionEnds;
+    }
+    DownloadOpening::Opened(ListedDownload {
         download_id,
-        transfer_inventory: Arc::new(transfer_inventory),
+        transfer_inventory,
+    })
+}
+
+/// Read what the caller of `listed_download` holds of each file
+/// (`HeldPrefixes`), keep the bytes whose first bytes match
+/// ([`compute_held_byte_count_by_entry`]), and write `HeldBytesAccepted`
+/// with the kept counts.
+///
+/// `None` when the caller's frame is any other frame, such as
+/// `TransferFailed`, or the read or the write fails. The connection then
+/// ends.
+pub(super) fn open_listed_download(
+    connection: &mut Connection,
+    listed_download: ListedDownload,
+) -> Option<OpenedTransfer> {
+    let Ok(TransferReceiverFrame::HeldPrefixes { held_prefixes }) = connection.recv() else {
+        return None;
+    };
+    let held_byte_count_by_entry =
+        compute_held_byte_count_by_entry(&listed_download.transfer_inventory, &held_prefixes);
+    connection
+        .send(&TransferSenderFrame::HeldBytesAccepted {
+            held_byte_count_by_entry: held_byte_count_by_entry.clone(),
+        })
+        .ok()?;
+    Some(OpenedTransfer {
+        download_id: listed_download.download_id,
+        transfer_inventory: Arc::new(listed_download.transfer_inventory),
         held_byte_count_by_entry,
         transfer_stop: Arc::new(AtomicBool::new(false)),
         offer_binding: None,
-    };
-    if write_download_opened(connection, request_id, &opened_transfer).is_err() {
-        return DownloadOpening::ConnectionEnds;
-    }
-    DownloadOpening::Opened(opened_transfer)
+    })
 }
 
 /// Write the `DownloadOpened` answer to `request_id` for `opened_transfer`.

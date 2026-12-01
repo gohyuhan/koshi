@@ -4,8 +4,9 @@
 //! read back. The viewer sends an upload's bytes, and the session sends a
 //! download's bytes.
 
-use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use koshi_core::text::sanitize_reported_text;
@@ -365,6 +366,9 @@ impl TransferSending<'_> {
             TransferReceiverFrame::TransferFailed { transfer_failure } => {
                 Err(TransferSendError::Failed { transfer_failure })
             }
+            TransferReceiverFrame::HeldPrefixes { .. } => Err(build_malformed_answer(
+                "the receiver named held bytes after the transfer opened",
+            )),
         }
     }
 
@@ -408,19 +412,19 @@ fn compute_chunk_byte_count(remaining_byte_count: u64) -> usize {
 }
 
 /// A reader at byte `0` of the file entry whose source is `entry_source`, or
-/// `None` for a folder. A file inside a named folder is opened without
-/// following a symbolic link
+/// `None` for a folder. A file named at the top level is read through its
+/// held handle at explicit offsets ([`OpenedFileReader`]). A file inside a
+/// named folder is opened without following a symbolic link
 /// ([`koshi_paths::open_regular_file_without_following`]).
 ///
 /// # Errors
-/// The OS error of an open, or of a seek back to byte `0`.
+/// The OS error of an open.
 fn open_entry_source(entry_source: &EntrySource) -> io::Result<Option<Box<dyn Read + '_>>> {
     match entry_source {
-        EntrySource::OpenedFile(opened_file) => {
-            let mut opened_file_reader = opened_file;
-            opened_file_reader.seek(SeekFrom::Start(0))?;
-            Ok(Some(Box::new(opened_file_reader)))
-        }
+        EntrySource::OpenedFile(opened_file) => Ok(Some(Box::new(OpenedFileReader {
+            opened_file,
+            byte_offset: 0,
+        }))),
         EntrySource::FolderFile(local_path) => {
             let mut read_options = std::fs::OpenOptions::new();
             read_options.read(true);
@@ -433,49 +437,78 @@ fn open_entry_source(entry_source: &EntrySource) -> io::Result<Option<Box<dyn Re
     }
 }
 
+/// A reader of `opened_file` from `byte_offset` on. Each read names its own
+/// offset (`pread` on Unix, `ReadFile` with an offset on Windows), and the
+/// handle's own position is never read. Two readers of one handle on two
+/// threads each read their own bytes.
+///
+/// Example: reader A reads 2 bytes of `abcdef`, reader B reads 3, and A reads
+/// 2 more: A gets `ab` then `cd`, and B gets `abc`.
+struct OpenedFileReader<'file> {
+    /// The handle the inventory holds.
+    opened_file: &'file File,
+    /// The offset the next read starts at.
+    byte_offset: u64,
+}
+
+impl Read for OpenedFileReader<'_> {
+    fn read(&mut self, read_bytes: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        let read_byte_count =
+            std::os::unix::fs::FileExt::read_at(self.opened_file, read_bytes, self.byte_offset)?;
+        #[cfg(windows)]
+        let read_byte_count = std::os::windows::fs::FileExt::seek_read(
+            self.opened_file,
+            read_bytes,
+            self.byte_offset,
+        )?;
+        self.byte_offset += read_byte_count as u64;
+        Ok(read_byte_count)
+    }
+}
+
 /// The bytes the receiver holds of each entry of `transfer_inventory`, in
 /// entry order, from what it says it holds (`held_prefixes`).
 ///
-/// A file keeps a held prefix when the prefix names its relative path, is at
+/// A file keeps a held prefix when the prefix names its entry index, is at
 /// most its size, and the SHA-256 of the file's own first
-/// `held_byte_count` bytes equals `prefix_sha256`. Every other entry holds
-/// `0` bytes: a folder, a file no prefix names, and a file whose bytes
-/// differ, are shorter, or cannot be read.
+/// `held_byte_count` bytes equals `prefix_sha256`. Only the first prefix
+/// that names an entry is read. Every other entry holds `0` bytes: a
+/// folder, a file no prefix names, and a file whose bytes differ, are
+/// shorter, or cannot be read. A prefix whose index names no entry is
+/// skipped.
 ///
-/// Example: the receiver holds 1 MiB of `report.pdf` from an earlier run.
-/// The file's first 1 MiB is unchanged, so the sender starts at byte
-/// 1048576.
+/// Example: the receiver holds 1 MiB of `report.pdf`, entry `0`, from an
+/// earlier run. The file's first 1 MiB is unchanged, so the sender starts at
+/// byte 1048576.
 pub fn compute_held_byte_count_by_entry(
     transfer_inventory: &TransferInventory,
     held_prefixes: &[HeldPrefix],
 ) -> Vec<u64> {
-    let held_prefix_by_relative_path: HashMap<&str, &HeldPrefix> = held_prefixes
-        .iter()
-        .map(|held_prefix| (held_prefix.relative_path.as_str(), held_prefix))
-        .collect();
-    transfer_inventory
-        .transfer_entries
-        .iter()
-        .zip(&transfer_inventory.entry_sources)
-        .map(|(transfer_entry, entry_source)| {
-            let Some(held_prefix) =
-                held_prefix_by_relative_path.get(transfer_entry.relative_path.as_str())
-            else {
-                return 0;
-            };
-            let is_prefix_match = transfer_entry.entry_kind == TransferEntryKind::File
-                && held_prefix.held_byte_count <= transfer_entry.byte_count
-                && compute_source_prefix_sha256(entry_source, held_prefix.held_byte_count)
-                    .is_ok_and(|source_prefix_sha256| {
-                        source_prefix_sha256 == held_prefix.prefix_sha256
-                    });
-            if is_prefix_match {
-                held_prefix.held_byte_count
-            } else {
-                0
-            }
-        })
-        .collect()
+    let transfer_entries = &transfer_inventory.transfer_entries;
+    let mut held_byte_count_by_entry = vec![0; transfer_entries.len()];
+    let mut is_read_by_entry = vec![false; transfer_entries.len()];
+    for held_prefix in held_prefixes {
+        let entry_index = held_prefix.entry_index as usize;
+        let Some(transfer_entry) = transfer_entries.get(entry_index) else {
+            continue;
+        };
+        if is_read_by_entry[entry_index] {
+            continue;
+        }
+        is_read_by_entry[entry_index] = true;
+        let is_prefix_match = transfer_entry.entry_kind == TransferEntryKind::File
+            && held_prefix.held_byte_count <= transfer_entry.byte_count
+            && compute_source_prefix_sha256(
+                &transfer_inventory.entry_sources[entry_index],
+                held_prefix.held_byte_count,
+            )
+            .is_ok_and(|source_prefix_sha256| source_prefix_sha256 == held_prefix.prefix_sha256);
+        if is_prefix_match {
+            held_byte_count_by_entry[entry_index] = held_prefix.held_byte_count;
+        }
+    }
+    held_byte_count_by_entry
 }
 
 /// The SHA-256 of the first `prefix_byte_count` bytes of the file whose

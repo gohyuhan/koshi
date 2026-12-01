@@ -124,6 +124,7 @@ fn build_ended_attempt(
 ) -> EndedDownloadAttempt {
     EndedDownloadAttempt {
         download_id: test_download_id(),
+        link_serial: 0,
         download_receiving: Box::new(DownloadReceiving::for_offered_download(
             Some(PathBuf::from("/home/user/Downloads")),
             test_download_id(),
@@ -480,6 +481,31 @@ fn a_lost_connection_that_moved_bytes_starts_the_next_attempt_at_once() {
 }
 
 #[test]
+fn a_lost_connection_of_an_attempt_from_before_a_rejoin_starts_the_next_attempt_at_once() {
+    let mut client = build_download_client(true);
+    let mut test_pane_download = TestPaneDownload::new(true);
+    test_pane_download.hold_receiving_offer();
+    test_pane_download.uplink.note_link_lost(&mut client);
+    test_pane_download
+        .uplink
+        .note_link_restored(&mut client, None);
+    assert_eq!(test_pane_download.take_sent_request_kinds(), Vec::new());
+
+    test_pane_download.uplink.handle_ended_download_attempt(
+        &mut client,
+        build_ended_attempt(Err(DownloadAttemptError::ConnectionLost {
+            error_detail: "the connection to the session ended".to_string(),
+            has_moved_bytes: false,
+        })),
+    );
+
+    assert_eq!(
+        test_pane_download.take_sent_request_kinds(),
+        vec![build_decline_request_kind(Some(build_no_ticket_failure()))]
+    );
+}
+
+#[test]
 fn a_lost_connection_that_moved_no_bytes_fails_once_the_link_timeout_passes() {
     let mut client = build_download_client(true);
     let mut test_pane_download = TestPaneDownload::new(true);
@@ -616,14 +642,9 @@ fn the_end_of_an_attempt_for_an_offer_no_longer_held_posts_and_sends_nothing() {
 }
 
 #[test]
-fn an_asking_offer_whose_entry_was_evicted_fails_and_declines() {
+fn an_offer_that_arrives_while_256_questions_wait_is_declined_and_asks_nothing() {
     let mut client = build_download_client(true);
     let mut test_pane_download = TestPaneDownload::new(true);
-    test_pane_download.uplink.take_download_offer(
-        &mut client,
-        test_download_id(),
-        &build_offer_summary(1),
-    );
     for download_id_byte in 0..=255 {
         client.post_download_offer_notification(
             "desk sends other.pdf (1.5 kB) to your Downloads folder",
@@ -632,9 +653,11 @@ fn an_asking_offer_whose_entry_was_evicted_fails_and_declines() {
         );
     }
 
-    test_pane_download
-        .uplink
-        .apply_download_answers(&mut client);
+    test_pane_download.uplink.take_download_offer(
+        &mut client,
+        test_download_id(),
+        &build_offer_summary(1),
+    );
 
     assert_eq!(
         test_pane_download.take_sent_request_kinds(),
@@ -645,6 +668,12 @@ fn an_asking_offer_whose_entry_was_evicted_fails_and_declines() {
         ))]
     );
     assert!(!test_pane_download.is_offer_held());
+    assert_eq!(
+        crate::notification_center::tests::list_test_download_offer_ids(&client),
+        (0..=255)
+            .map(|download_id_byte| TransferId::from_bytes([download_id_byte; 32]))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

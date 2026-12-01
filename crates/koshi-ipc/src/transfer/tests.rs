@@ -375,6 +375,32 @@ fn a_transfer_client_frame_encodes_with_its_variant_name() {
     );
 }
 
+#[test]
+fn the_held_bytes_frames_encode_with_their_variant_names() {
+    let held_prefixes_frame = TransferReceiverFrame::HeldPrefixes {
+        held_prefixes: vec![HeldPrefix {
+            entry_index: 2,
+            held_byte_count: 1024,
+            prefix_sha256: serde_json::from_value(serde_json::json!("03".repeat(32)))
+                .expect("a digest"),
+        }],
+    };
+    let accepted_frame = TransferSenderFrame::HeldBytesAccepted {
+        held_byte_count_by_entry: vec![0, 0, 1024],
+    };
+
+    assert_eq!(
+        serde_json::to_value(&held_prefixes_frame).expect("the frame encodes"),
+        serde_json::json!({"HeldPrefixes": {"held_prefixes": [
+            {"entry_index": 2, "held_byte_count": 1024, "prefix_sha256": "03".repeat(32)}
+        ]}})
+    );
+    assert_eq!(
+        serde_json::to_value(&accepted_frame).expect("the frame encodes"),
+        serde_json::json!({"HeldBytesAccepted": {"held_byte_count_by_entry": [0, 0, 1024]}})
+    );
+}
+
 proptest! {
     #[test]
     fn every_chunk_head_and_body_reads_back_unchanged(
@@ -597,4 +623,100 @@ fn a_cleared_handle_lets_the_socket_close_with_the_attempt() {
         0
     );
     assert!(!transfer_stop.get_stop_flag().load(Ordering::SeqCst));
+}
+
+/// A file entry at `relative_path` of `u64::MAX` bytes with the latest
+/// modification time.
+fn build_widest_file_entry(relative_path: String) -> TransferEntry {
+    TransferEntry {
+        relative_path,
+        entry_kind: TransferEntryKind::File,
+        byte_count: u64::MAX,
+        is_owner_executable: true,
+        modified_unix_ms: Some(i64::MIN),
+    }
+}
+
+#[test]
+fn an_entry_list_counts_one_byte_plus_each_entry_and_its_separator() {
+    let first_entry = TransferEntry {
+        relative_path: "a".to_string(),
+        entry_kind: TransferEntryKind::File,
+        byte_count: 1,
+        is_owner_executable: false,
+        modified_unix_ms: None,
+    };
+    let second_entry = build_widest_file_entry("b \"quoted\" name".to_string());
+
+    assert_eq!(compute_transfer_entry_byte_count(&first_entry), 108);
+    assert_eq!(
+        1 + compute_transfer_entry_byte_count(&first_entry)
+            + 1
+            + compute_transfer_entry_byte_count(&second_entry)
+            + 1,
+        serde_json::to_vec(&vec![first_entry, second_entry])
+            .expect("the list encodes")
+            .len()
+    );
+}
+
+#[test]
+fn the_widest_list_inside_the_budget_and_every_held_prefix_each_fit_one_frame() {
+    let entry_overhead_byte_count =
+        compute_transfer_entry_byte_count(&build_widest_file_entry(String::new()));
+    let path_byte_count = (MAX_TRANSFER_LIST_BYTE_COUNT - 1) / MAX_TRANSFER_ENTRY_COUNT
+        - 1
+        - entry_overhead_byte_count;
+    let transfer_entries: Vec<TransferEntry> = (0..MAX_TRANSFER_ENTRY_COUNT)
+        .map(|_| build_widest_file_entry("x".repeat(path_byte_count)))
+        .collect();
+    let list_byte_count: usize = 1 + transfer_entries
+        .iter()
+        .map(|transfer_entry| compute_transfer_entry_byte_count(transfer_entry) + 1)
+        .sum::<usize>();
+    let download_opened = crate::protocol::IpcResponse {
+        request_id: Some(u64::MAX),
+        answer_result: crate::protocol::IpcResult::DownloadOpened {
+            transfer_entries: transfer_entries.clone(),
+            held_byte_count_by_entry: vec![u64::MAX; MAX_TRANSFER_ENTRY_COUNT],
+        },
+    };
+    let open_upload = crate::protocol::IpcRequest {
+        request_id: u64::MAX,
+        request_kind: crate::protocol::IpcRequestKind::OpenUpload {
+            upload_id: TransferId::from_bytes([0xff; 32]),
+            transfer_entries,
+            total_byte_count: u64::MAX,
+        },
+    };
+    let held_prefixes = TransferReceiverFrame::HeldPrefixes {
+        held_prefixes: (0..MAX_TRANSFER_ENTRY_COUNT)
+            .map(|_| HeldPrefix {
+                entry_index: u32::MAX,
+                held_byte_count: u64::MAX,
+                prefix_sha256: serde_json::from_value(serde_json::json!("ff".repeat(32)))
+                    .expect("a digest"),
+            })
+            .collect(),
+    };
+
+    assert_eq!(MAX_TRANSFER_LIST_BYTE_COUNT, 15_396_864);
+    assert!(list_byte_count <= MAX_TRANSFER_LIST_BYTE_COUNT);
+    assert!(list_byte_count > MAX_TRANSFER_LIST_BYTE_COUNT - MAX_TRANSFER_ENTRY_COUNT);
+    for frame_json_byte_count in [
+        serde_json::to_vec(&download_opened)
+            .expect("the answer encodes")
+            .len(),
+        serde_json::to_vec(&open_upload)
+            .expect("the request encodes")
+            .len(),
+        serde_json::to_vec(&held_prefixes)
+            .expect("the frame encodes")
+            .len(),
+    ] {
+        assert!(
+            frame_json_byte_count <= MAX_FRAME_BYTE_COUNT as usize,
+            "{frame_json_byte_count}"
+        );
+    }
 }

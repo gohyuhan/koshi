@@ -19,9 +19,7 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
-use crate::transfer::{
-    DownloadRefusal, HeldPrefix, TransferEntry, TransferFailure, TransferId, UploadRefusal,
-};
+use crate::transfer::{DownloadRefusal, TransferEntry, TransferFailure, TransferId, UploadRefusal};
 use koshi_core::action::ActionReference;
 use koshi_core::attention::HeldPane;
 use koshi_core::command::{
@@ -937,19 +935,22 @@ pub enum IpcRequestKind {
     /// Download the files and folders at `remote_paths` on this connection: a
     /// connection the router bridged for a caller whose grant reaches the
     /// whole machine. A relative path starts at the home folder of the
-    /// account that runs the session. The session answers
-    /// [`IpcResult::DownloadOpened`] or [`IpcResult::DownloadRefused`], then
-    /// sends the bytes as for `OpenDownload`.
+    /// account that runs the session.
+    ///
+    /// 1. The session answers [`IpcResult::DownloadListed`] or
+    ///    [`IpcResult::DownloadRefused`].
+    /// 2. After `DownloadListed`, the caller writes
+    ///    [`TransferReceiverFrame::HeldPrefixes`](crate::transfer::TransferReceiverFrame::HeldPrefixes):
+    ///    what it holds of each file from an earlier run.
+    /// 3. The session writes
+    ///    [`TransferSenderFrame::HeldBytesAccepted`](crate::transfer::TransferSenderFrame::HeldBytesAccepted),
+    ///    then sends the bytes as for `OpenDownload`.
     RequestDownload {
         /// The id the caller made for this download: 256 random bits.
         download_id: TransferId,
         /// The paths of the files and folders to download, in the order the
         /// caller named them.
         remote_paths: Vec<String>,
-        /// What the caller holds of each file from an earlier run. The session
-        /// sends a file from its held count when the SHA-256 of the same
-        /// first bytes of its own file matches, and from byte `0` otherwise.
-        held_prefixes: Vec<HeldPrefix>,
     },
     /// Run the request that [`Prepare`](Self::Prepare) handed the session on
     /// this connection. The answer is the held request's own answer, under
@@ -1060,6 +1061,7 @@ pub struct RemoteCaller {
     /// that ticket carry the same value. `None` on a connection a
     /// [`RemoteClientFrame::OpenTransfer`](crate::remote_wire::RemoteClientFrame::OpenTransfer)
     /// opened: that connection holds no attach and no ticket.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub transfer_ticket: Option<ConnectionToken>,
     /// When the grant stops working on its own, or `None` when it never
     /// does. A revoke can end the grant before it.
@@ -1315,8 +1317,7 @@ pub enum IpcResult {
     /// as the account that runs the session, on this machine, and reads the
     /// files where they are. Nothing was offered.
     DownloadAlreadyHere,
-    /// Answers [`IpcRequestKind::OpenDownload`] and
-    /// [`IpcRequestKind::RequestDownload`]: the download is open on this
+    /// Answers [`IpcRequestKind::OpenDownload`]: the download is open on this
     /// connection.
     DownloadOpened {
         /// The files and folders, parents before their children.
@@ -1324,6 +1325,12 @@ pub enum IpcResult {
         /// The bytes the caller holds of each entry, as the session accepts
         /// them, in entry order. The session sends each file from its count.
         held_byte_count_by_entry: Vec<u64>,
+    },
+    /// Answers [`IpcRequestKind::RequestDownload`]: the session walked the
+    /// paths, and waits for what the caller holds of each file.
+    DownloadListed {
+        /// The files and folders, parents before their children.
+        transfer_entries: Vec<TransferEntry>,
     },
     /// Answers [`IpcRequestKind::OfferDownload`],
     /// [`IpcRequestKind::OpenDownload`] and
@@ -1484,6 +1491,7 @@ impl WireVariants for IpcResult {
         "DownloadOffered",
         "DownloadAlreadyHere",
         "DownloadOpened",
+        "DownloadListed",
         "DownloadRefused",
         "RemoteGrantsEnded",
     ];
@@ -1509,6 +1517,7 @@ impl WireName for IpcResult {
             IpcResult::DownloadOffered { .. } => "DownloadOffered",
             IpcResult::DownloadAlreadyHere => "DownloadAlreadyHere",
             IpcResult::DownloadOpened { .. } => "DownloadOpened",
+            IpcResult::DownloadListed { .. } => "DownloadListed",
             IpcResult::DownloadRefused { .. } => "DownloadRefused",
             IpcResult::RemoteGrantsEnded => "RemoteGrantsEnded",
         }

@@ -446,7 +446,7 @@ pub fn resolve_download_directory() -> Option<PathBuf> {
 /// the removal of `source_path`, and a folder moves through an empty folder
 /// created at `destination_path` and a rename over it.
 ///
-/// Example: `report.pdf` exists, and moving `.report.pdf.koshi-partial-3f9a0c1d`
+/// Example: `report.pdf` exists, and moving `.report.pdf.koshi-partial`
 /// to `report.pdf` returns `AlreadyExists` and changes neither file.
 ///
 /// # Errors

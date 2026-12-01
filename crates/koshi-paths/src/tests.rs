@@ -1175,12 +1175,8 @@ fn open_regular_file_without_following_refuses_a_link_and_a_fifo() {
 #[test]
 fn rename_without_replacing_moves_a_file_and_a_folder_to_a_free_name() {
     let temporary_directory = tempfile::tempdir().expect("a temporary folder");
-    let partial_file = temporary_directory
-        .path()
-        .join(".report.pdf.koshi-partial-3f9a0c1d");
-    let partial_folder = temporary_directory
-        .path()
-        .join(".docs.koshi-partial-3f9a0c1d");
+    let partial_file = temporary_directory.path().join(".report.pdf.koshi-partial");
+    let partial_folder = temporary_directory.path().join(".docs.koshi-partial");
     std::fs::write(&partial_file, b"report").expect("write the partial file");
     std::fs::create_dir(&partial_folder).expect("make the partial folder");
     std::fs::write(partial_folder.join("a.txt"), b"a").expect("write a.txt");
@@ -1208,9 +1204,7 @@ fn rename_without_replacing_moves_a_file_and_a_folder_to_a_free_name() {
 #[test]
 fn rename_without_replacing_leaves_an_entry_that_is_already_there() {
     let temporary_directory = tempfile::tempdir().expect("a temporary folder");
-    let partial_file = temporary_directory
-        .path()
-        .join(".report.pdf.koshi-partial-3f9a0c1d");
+    let partial_file = temporary_directory.path().join(".report.pdf.koshi-partial");
     let taken_file = temporary_directory.path().join("report.pdf");
     let taken_folder = temporary_directory.path().join("docs");
     std::fs::write(&partial_file, b"new").expect("write the partial file");
@@ -1238,12 +1232,8 @@ fn rename_without_replacing_leaves_an_entry_that_is_already_there() {
 #[test]
 fn the_reservation_move_keeps_an_entry_that_is_already_there_and_moves_to_a_free_name() {
     let temporary_directory = tempfile::tempdir().expect("a temporary folder");
-    let partial_file = temporary_directory
-        .path()
-        .join(".report.pdf.koshi-partial-3f9a0c1d");
-    let partial_folder = temporary_directory
-        .path()
-        .join(".docs.koshi-partial-3f9a0c1d");
+    let partial_file = temporary_directory.path().join(".report.pdf.koshi-partial");
+    let partial_folder = temporary_directory.path().join(".docs.koshi-partial");
     let taken_file = temporary_directory.path().join("report.pdf");
     let taken_folder = temporary_directory.path().join("docs");
     std::fs::write(&partial_file, b"new").expect("write the partial file");

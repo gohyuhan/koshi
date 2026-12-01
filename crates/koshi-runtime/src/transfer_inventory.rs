@@ -11,9 +11,10 @@ use std::time::SystemTime;
 
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::transfer::{
-    convert_file_name_to_wire_text, pick_free_name, validate_transfer_entries, RelativePathError,
-    TransferEntry, TransferEntryError, TransferEntryKind, MAX_RELATIVE_PATH_COMPONENT_COUNT,
-    MAX_TRANSFER_ENTRY_COUNT,
+    compute_transfer_entry_byte_count, convert_file_name_to_wire_text, pick_free_name,
+    validate_transfer_entries, RelativePathError, TransferEntry, TransferEntryError,
+    TransferEntryKind, MAX_RELATIVE_PATH_COMPONENT_COUNT, MAX_TRANSFER_ENTRY_COUNT,
+    MAX_TRANSFER_LIST_BYTE_COUNT,
 };
 
 /// Where the bytes of one entry are read from.
@@ -43,6 +44,9 @@ pub struct TransferInventory {
     /// The symbolic links, devices, FIFOs and sockets inside the named
     /// folders that the inventory left out.
     skipped_entry_count: u64,
+    /// The bytes of the JSON that encodes `transfer_entries` as a frame
+    /// carries them ([`compute_transfer_entry_byte_count`]).
+    list_byte_count: usize,
 }
 
 impl TransferInventory {
@@ -110,6 +114,13 @@ pub enum TransferInventoryError {
         /// The rule the list breaks.
         entry_error: TransferEntryError,
     },
+    /// The entry list takes more than [`MAX_TRANSFER_LIST_BYTE_COUNT`] bytes
+    /// on the wire.
+    #[error(
+        "the list of the files and folders takes more than {MAX_TRANSFER_LIST_BYTE_COUNT} bytes, \
+         the most one transfer sends; send fewer files, or files with shorter names"
+    )]
+    ListTooLarge,
     /// The stop flag was set before the walk ended.
     #[error("the count of the files was stopped")]
     Stopped,
@@ -137,12 +148,14 @@ pub fn build_held_bytes_inventory(
         is_owner_executable: false,
         modified_unix_ms: None,
     }];
+    let list_byte_count = compute_transfer_entry_byte_count(&transfer_entries[0]) + 2;
     match validate_transfer_entries(&transfer_entries) {
         Ok(total_byte_count) => Ok(TransferInventory {
             transfer_entries,
             entry_sources: vec![EntrySource::HeldBytes(file_bytes)],
             total_byte_count,
             skipped_entry_count: 0,
+            list_byte_count,
         }),
         Err(TransferEntryError::InvalidPath { path_error, .. }) => {
             Err(TransferInventoryError::PathRefused {
@@ -172,8 +185,9 @@ pub fn build_held_bytes_inventory(
 /// # Errors
 /// [`TransferInventoryError`]: a named path that cannot be read, is neither a
 /// file nor a folder, or ends in no name; a folder that cannot be listed;
-/// more than [`MAX_TRANSFER_ENTRY_COUNT`] entries; an entry list that
-/// [`validate_transfer_entries`] refuses; and
+/// more than [`MAX_TRANSFER_ENTRY_COUNT`] entries; an entry list past
+/// [`MAX_TRANSFER_LIST_BYTE_COUNT`] bytes, refused at the entry that passes it; an
+/// entry list that [`validate_transfer_entries`] refuses; and
 /// [`TransferInventoryError::Stopped`] once `should_stop` reads `true`.
 pub fn build_transfer_inventory(
     local_paths: &[PathBuf],
@@ -184,6 +198,7 @@ pub fn build_transfer_inventory(
         entry_sources: Vec::new(),
         total_byte_count: 0,
         skipped_entry_count: 0,
+        list_byte_count: 1,
     };
     let mut taken_lowercase_names = HashSet::new();
     for local_path in local_paths {
@@ -251,7 +266,11 @@ pub fn build_transfer_inventory(
 /// Add every file and folder inside `folder_path`, whose path in the transfer
 /// is `folder_relative_path` with `folder_component_count` components, as
 /// [`build_transfer_inventory`] states, reading `should_stop` before each
-/// entry. A folder whose entries would hold more than
+/// entry, also while the folder is read. A symbolic link, a device, a FIFO
+/// and a socket count as skipped as the folder is read. The read stops with
+/// [`TransferInventoryError::TooManyEntries`] at the first file or folder
+/// past [`MAX_TRANSFER_ENTRY_COUNT`], before the folder's entries are
+/// sorted. A folder whose entries would hold more than
 /// [`MAX_RELATIVE_PATH_COMPONENT_COUNT`] components is listed, and not
 /// walked.
 fn add_folder_contents(
@@ -265,8 +284,22 @@ fn add_folder_contents(
     for directory_entry in std::fs::read_dir(folder_path)
         .map_err(|io_error| build_unreadable(folder_path, &io_error))?
     {
+        if should_stop.load(Ordering::SeqCst) {
+            return Err(TransferInventoryError::Stopped);
+        }
         let directory_entry =
             directory_entry.map_err(|io_error| build_unreadable(folder_path, &io_error))?;
+        let entry_file_type = directory_entry
+            .file_type()
+            .map_err(|io_error| build_unreadable(&directory_entry.path(), &io_error))?;
+        if !entry_file_type.is_dir() && !entry_file_type.is_file() {
+            transfer_inventory.skipped_entry_count += 1;
+            continue;
+        }
+        if transfer_inventory.transfer_entries.len() + child_paths.len() == MAX_TRANSFER_ENTRY_COUNT
+        {
+            return Err(TransferInventoryError::TooManyEntries);
+        }
         child_paths.push(directory_entry.path());
     }
     child_paths.sort();
@@ -365,11 +398,14 @@ fn push_file_entry(
     )
 }
 
-/// Add `transfer_entry` read from `entry_source`.
+/// Add `transfer_entry` read from `entry_source`, and add its encoded bytes
+/// to the list's byte count.
 ///
 /// # Errors
 /// [`TransferInventoryError::TooManyEntries`] when the inventory already holds
-/// [`MAX_TRANSFER_ENTRY_COUNT`] entries.
+/// [`MAX_TRANSFER_ENTRY_COUNT`] entries, and
+/// [`TransferInventoryError::ListTooLarge`] when the list would take more
+/// than [`MAX_TRANSFER_LIST_BYTE_COUNT`] bytes.
 fn push_entry(
     transfer_inventory: &mut TransferInventory,
     transfer_entry: TransferEntry,
@@ -378,6 +414,12 @@ fn push_entry(
     if transfer_inventory.transfer_entries.len() == MAX_TRANSFER_ENTRY_COUNT {
         return Err(TransferInventoryError::TooManyEntries);
     }
+    let list_byte_count =
+        transfer_inventory.list_byte_count + compute_transfer_entry_byte_count(&transfer_entry) + 1;
+    if list_byte_count > MAX_TRANSFER_LIST_BYTE_COUNT {
+        return Err(TransferInventoryError::ListTooLarge);
+    }
+    transfer_inventory.list_byte_count = list_byte_count;
     transfer_inventory.transfer_entries.push(transfer_entry);
     transfer_inventory.entry_sources.push(entry_source);
     Ok(())

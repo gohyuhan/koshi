@@ -218,6 +218,7 @@ fn a_set_stop_flag_stops_the_walk_before_a_named_path_and_before_an_entry_inside
         entry_sources: Vec::new(),
         total_byte_count: 0,
         skipped_entry_count: 0,
+        list_byte_count: 1,
     };
 
     let named_path_refusal = build_transfer_inventory(&[docs_folder.join("a.txt")], &should_stop)
@@ -228,4 +229,118 @@ fn a_set_stop_flag_stops_the_walk_before_a_named_path_and_before_an_entry_inside
     assert_eq!(named_path_refusal, TransferInventoryError::Stopped);
     assert_eq!(folder_result, Err(TransferInventoryError::Stopped));
     assert_eq!(list_entry_rows(&folder_inventory), Vec::new());
+}
+
+#[test]
+fn a_folder_read_past_the_entry_limit_stops_before_it_adds_an_entry() {
+    let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let docs_folder = drop_root.path().join("docs");
+    std::fs::create_dir_all(&docs_folder).expect("make the folder");
+    std::fs::write(docs_folder.join("a.txt"), b"a").expect("write a.txt");
+    let build_nearly_full_inventory = || TransferInventory {
+        transfer_entries: (0..MAX_TRANSFER_ENTRY_COUNT - 1)
+            .map(|entry_index| TransferEntry {
+                relative_path: format!("f{entry_index}"),
+                entry_kind: TransferEntryKind::Folder,
+                byte_count: 0,
+                is_owner_executable: false,
+                modified_unix_ms: None,
+            })
+            .collect(),
+        entry_sources: (0..MAX_TRANSFER_ENTRY_COUNT - 1)
+            .map(|_| EntrySource::Folder)
+            .collect(),
+        total_byte_count: 0,
+        skipped_entry_count: 0,
+        list_byte_count: 1,
+    };
+    let mut one_free_inventory = build_nearly_full_inventory();
+
+    let one_file_result = add_folder_contents(
+        &mut one_free_inventory,
+        &docs_folder,
+        "docs",
+        1,
+        &AtomicBool::new(false),
+    );
+    std::fs::write(docs_folder.join("b.txt"), b"b").expect("write b.txt");
+    let mut refused_inventory = build_nearly_full_inventory();
+    let two_file_result = add_folder_contents(
+        &mut refused_inventory,
+        &docs_folder,
+        "docs",
+        1,
+        &AtomicBool::new(false),
+    );
+
+    assert_eq!(one_file_result, Ok(()));
+    assert_eq!(
+        one_free_inventory.transfer_entries.len(),
+        MAX_TRANSFER_ENTRY_COUNT
+    );
+    assert_eq!(two_file_result, Err(TransferInventoryError::TooManyEntries));
+    assert_eq!(
+        refused_inventory.transfer_entries.len(),
+        MAX_TRANSFER_ENTRY_COUNT - 1
+    );
+}
+
+#[test]
+fn an_entry_that_takes_the_list_past_its_byte_budget_is_refused_and_not_added() {
+    let added_entry = TransferEntry {
+        relative_path: "a.txt".to_string(),
+        entry_kind: TransferEntryKind::File,
+        byte_count: 1,
+        is_owner_executable: false,
+        modified_unix_ms: None,
+    };
+    let added_byte_count = compute_transfer_entry_byte_count(&added_entry) + 1;
+    let mut full_inventory = TransferInventory {
+        transfer_entries: Vec::new(),
+        entry_sources: Vec::new(),
+        total_byte_count: 0,
+        skipped_entry_count: 0,
+        list_byte_count: MAX_TRANSFER_LIST_BYTE_COUNT - added_byte_count + 1,
+    };
+    let mut fitting_inventory = TransferInventory {
+        transfer_entries: Vec::new(),
+        entry_sources: Vec::new(),
+        total_byte_count: 0,
+        skipped_entry_count: 0,
+        list_byte_count: MAX_TRANSFER_LIST_BYTE_COUNT - added_byte_count,
+    };
+
+    let refused_result = push_entry(
+        &mut full_inventory,
+        added_entry.clone(),
+        EntrySource::Folder,
+    );
+    let fitting_result = push_entry(&mut fitting_inventory, added_entry, EntrySource::Folder);
+
+    assert_eq!(refused_result, Err(TransferInventoryError::ListTooLarge));
+    assert_eq!(full_inventory.transfer_entries.len(), 0);
+    assert_eq!(fitting_result, Ok(()));
+    assert_eq!(
+        fitting_inventory.list_byte_count,
+        MAX_TRANSFER_LIST_BYTE_COUNT
+    );
+}
+
+#[test]
+fn a_walked_inventory_counts_the_bytes_of_its_encoded_list() {
+    let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let docs_folder = drop_root.path().join("docs");
+    std::fs::create_dir_all(&docs_folder).expect("make the folder");
+    std::fs::write(docs_folder.join("a.txt"), b"a").expect("write a.txt");
+
+    let transfer_inventory =
+        build_transfer_inventory(std::slice::from_ref(&docs_folder), &AtomicBool::new(false))
+            .expect("the inventory");
+
+    assert_eq!(
+        transfer_inventory.list_byte_count,
+        serde_json::to_vec(&transfer_inventory.transfer_entries)
+            .expect("the list encodes")
+            .len()
+    );
 }

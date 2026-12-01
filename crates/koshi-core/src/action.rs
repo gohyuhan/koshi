@@ -393,6 +393,16 @@ impl ClientActionKind {
                 | Self::ScrollKeybindingHintPopup(_)
         )
     }
+
+    /// Whether this action reads or writes files on the viewer's machine:
+    /// `UploadClipboardImage`, `UploadPastedFiles` and `SaveSelectedDownload`.
+    #[must_use]
+    pub fn is_file_moving_action(self) -> bool {
+        matches!(
+            self,
+            Self::UploadClipboardImage | Self::UploadPastedFiles | Self::SaveSelectedDownload
+        )
+    }
 }
 
 /// How far one scroll of the keybinding hint popup moves the rows it shows.

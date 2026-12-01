@@ -258,6 +258,12 @@ pub fn receive_transfer_files(
             ReceivedFrame::Message(TransferSenderFrame::SendFailed { transfer_failure }) => {
                 return Err(TransferReceiveEnd::SenderFailed(transfer_failure));
             }
+            ReceivedFrame::Message(TransferSenderFrame::HeldBytesAccepted { .. }) => {
+                Err(TransferFailure::MalformedFrame {
+                    error_detail: "the sender named held bytes after the transfer opened"
+                        .to_string(),
+                })
+            }
         };
         match frame_answer {
             Ok(Some(receiver_frame)) => {

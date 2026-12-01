@@ -6,10 +6,10 @@ use sha2::Digest;
 use super::*;
 use crate::transfer_inventory::{build_held_bytes_inventory, build_transfer_inventory};
 
-/// The prefix of `relative_path` whose bytes are `prefix_bytes`.
-fn build_held_prefix(relative_path: &str, prefix_bytes: &[u8]) -> HeldPrefix {
+/// The prefix of the entry `entry_index` whose bytes are `prefix_bytes`.
+fn build_held_prefix(entry_index: u32, prefix_bytes: &[u8]) -> HeldPrefix {
     HeldPrefix {
-        relative_path: relative_path.to_string(),
+        entry_index,
         held_byte_count: prefix_bytes.len() as u64,
         prefix_sha256: Sha256Digest::from_hasher(sha2::Sha256::new().chain_update(prefix_bytes)),
     }
@@ -20,13 +20,21 @@ fn a_held_prefix_counts_only_when_its_bytes_match_the_file() {
     let transfer_inventory =
         build_held_bytes_inventory("report.pdf", b"report".to_vec()).expect("an inventory");
 
-    let cases: [(Vec<HeldPrefix>, Vec<u64>); 6] = [
-        (vec![build_held_prefix("report.pdf", b"rep")], vec![3]),
-        (vec![build_held_prefix("report.pdf", b"report")], vec![6]),
-        (vec![build_held_prefix("report.pdf", b"")], vec![0]),
-        (vec![build_held_prefix("report.pdf", b"xyz")], vec![0]),
-        (vec![build_held_prefix("report.pdf", b"report!")], vec![0]),
-        (vec![build_held_prefix("other.pdf", b"rep")], vec![0]),
+    let cases: [(Vec<HeldPrefix>, Vec<u64>); 8] = [
+        (vec![build_held_prefix(0, b"rep")], vec![3]),
+        (vec![build_held_prefix(0, b"report")], vec![6]),
+        (vec![build_held_prefix(0, b"")], vec![0]),
+        (vec![build_held_prefix(0, b"xyz")], vec![0]),
+        (vec![build_held_prefix(0, b"report!")], vec![0]),
+        (vec![build_held_prefix(1, b"rep")], vec![0]),
+        (
+            vec![build_held_prefix(0, b"xyz"), build_held_prefix(0, b"rep")],
+            vec![0],
+        ),
+        (
+            vec![build_held_prefix(1, b"rep"), build_held_prefix(0, b"rep")],
+            vec![3],
+        ),
     ];
     for (held_prefixes, expected_held_byte_counts) in cases {
         assert_eq!(
@@ -51,19 +59,13 @@ fn a_folder_or_a_file_that_shrank_after_the_walk_holds_nothing() {
     assert_eq!(
         compute_held_byte_count_by_entry(
             &transfer_inventory,
-            &[
-                build_held_prefix("docs", b""),
-                build_held_prefix("docs/a.txt", b"abc"),
-            ],
+            &[build_held_prefix(0, b""), build_held_prefix(1, b"abc"),],
         ),
         vec![0, 0]
     );
     std::fs::write(docs_folder.join("a.txt"), b"abcdef").expect("restore a.txt");
     assert_eq!(
-        compute_held_byte_count_by_entry(
-            &transfer_inventory,
-            &[build_held_prefix("docs/a.txt", b"abc")],
-        ),
+        compute_held_byte_count_by_entry(&transfer_inventory, &[build_held_prefix(1, b"abc")],),
         vec![0, 3]
     );
 }
@@ -97,4 +99,37 @@ fn a_receiver_that_failed_and_closed_before_the_chunk_gives_its_failure_not_a_li
             transfer_failure: TransferFailure::NoDownloadFolder
         })
     );
+}
+
+#[test]
+fn two_readers_of_one_held_file_each_read_their_own_bytes() {
+    let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let file_path = drop_root.path().join("report.log");
+    std::fs::write(&file_path, b"abcdef").expect("write the file");
+    let transfer_inventory =
+        build_transfer_inventory(std::slice::from_ref(&file_path), &AtomicBool::new(false))
+            .expect("the inventory");
+    let mut first_reader = open_entry_source(&transfer_inventory.entry_sources[0])
+        .expect("the first reader")
+        .expect("a file");
+    let mut second_reader = open_entry_source(&transfer_inventory.entry_sources[0])
+        .expect("the second reader")
+        .expect("a file");
+    let mut first_bytes = [0; 2];
+    let mut second_bytes = [0; 3];
+    let mut next_first_bytes = [0; 2];
+
+    first_reader
+        .read_exact(&mut first_bytes)
+        .expect("read 2 bytes");
+    second_reader
+        .read_exact(&mut second_bytes)
+        .expect("read 3 bytes");
+    first_reader
+        .read_exact(&mut next_first_bytes)
+        .expect("read 2 more bytes");
+
+    assert_eq!(&first_bytes, b"ab");
+    assert_eq!(&second_bytes, b"abc");
+    assert_eq!(&next_first_bytes, b"cd");
 }

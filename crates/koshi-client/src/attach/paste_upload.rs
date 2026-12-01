@@ -337,6 +337,9 @@ pub(super) enum PasteUploadEvent {
     AttemptEnded {
         /// The flow's serial.
         upload_serial: u64,
+        /// The link serial the attempt started under
+        /// ([`Uplink::link_serial`]).
+        link_serial: u64,
         /// The final paths, or why the attempt ended.
         attempt_result: Result<Vec<String>, UploadAttemptError>,
     },
@@ -512,9 +515,9 @@ impl Uplink {
             return;
         };
         upload_flow.typed_input_count += count_held_inputs(&held_input);
-        let was_holding = upload_flow.input_hold.is_some();
+        let has_prior_input_hold = upload_flow.input_hold.is_some();
         hold_input_in(&mut upload_flow.input_hold, client, held_input);
-        if was_holding && upload_flow.input_hold.is_none() {
+        if has_prior_input_hold && upload_flow.input_hold.is_none() {
             client.post_core_notification(
                 NotificationSeverity::Warning,
                 "More was typed during the upload than koshi holds; everything typed after the \
@@ -887,8 +890,9 @@ impl Uplink {
     /// - `BytesHeld` and `TransferWaiting` update the progress card.
     /// - `AttemptEnded`: final paths paste
     ///   ([`paste_remote_paths`](Self::paste_remote_paths)). A lost transfer connection waits for a new link,
-    ///   and with a link, tries again at once after an attempt that moved bytes,
-    ///   and else fails the upload once the link timeout passes with the link
+    ///   and with a link, tries again at once after an attempt that moved bytes
+    ///   or that started under an earlier link ([`Uplink::link_serial`]), and
+    ///   else fails the upload once the link timeout passes with the link
     ///   still up. A failure drops the flow.
     pub(super) fn handle_paste_upload_event(
         &mut self,
@@ -980,8 +984,12 @@ impl Uplink {
                 }
                 self.update_file_upload_card(client);
             }
-            PasteUploadEvent::AttemptEnded { attempt_result, .. } => {
-                self.apply_attempt_result(client, attempt_result);
+            PasteUploadEvent::AttemptEnded {
+                link_serial,
+                attempt_result,
+                ..
+            } => {
+                self.apply_attempt_result(client, link_serial, attempt_result);
             }
         }
     }
@@ -1059,9 +1067,11 @@ impl Uplink {
     fn apply_attempt_result(
         &mut self,
         client: &mut Client,
+        attempt_link_serial: u64,
         attempt_result: Result<Vec<String>, UploadAttemptError>,
     ) {
         let is_linked = self.is_linked;
+        let is_link_newer = attempt_link_serial != self.link_serial;
         let link_timeout =
             Duration::from_millis(u64::from(client.get_client_config().remote_link_timeout_ms));
         let Some(upload_flow) = self.paste_upload.upload_flow.as_mut() else {
@@ -1083,7 +1093,7 @@ impl Uplink {
                 error_detail,
                 has_moved_bytes,
             }) => {
-                if is_linked && has_moved_bytes {
+                if is_linked && (has_moved_bytes || is_link_newer) {
                     self.start_upload_attempt(client);
                     return;
                 }
@@ -1226,6 +1236,7 @@ impl Uplink {
             return;
         }
         let upload_serial = upload_flow.upload_serial;
+        let link_serial = self.link_serial;
         let transfer_stop = Arc::clone(&upload_flow.transfer_stop);
         let spawn_result = std::thread::Builder::new()
             .name("koshi-upload".to_string())
@@ -1252,6 +1263,7 @@ impl Uplink {
                 let _ =
                     incoming_sender.send(Incoming::PasteUpload(PasteUploadEvent::AttemptEnded {
                         upload_serial,
+                        link_serial,
                         attempt_result,
                     }));
             });
@@ -1282,9 +1294,13 @@ impl Uplink {
     /// nothing was pasted: <path>`. A Windows path that holds `%`, `$` or
     /// `` ` `` ([`has_windows_shell_expanded_character`]) pastes nothing, and
     /// posts the `Warning` `Uploaded 50%off.txt, but a path holds characters a
-    /// Windows shell expands, so nothing was pasted: <path>`. A path count that differs from the
-    /// upload's top-level entries fails the upload. With no link, the flow
-    /// waits to paste until the next link.
+    /// Windows shell expands, so nothing was pasted: <path>`. A paste that is
+    /// not sent drops the held input, puts back the lock mode its first held
+    /// lock command changed, and names the dropped keys in the notice:
+    /// `…so nothing was pasted, and the 1 key typed after the paste was
+    /// dropped: <path>` ([`format_dropped_input_clause`]). A path count that
+    /// differs from the upload's top-level entries fails the upload. With no
+    /// link, the flow waits to paste until the next link.
     fn paste_remote_paths(&mut self, client: &mut Client, remote_paths: Vec<String>) {
         if !self.is_linked {
             self.wait_to_paste(client, FlowEnding::RemotePaths { remote_paths });
@@ -1347,48 +1363,49 @@ impl Uplink {
         let has_expanded_character = remote_paths
             .iter()
             .any(|remote_path| has_windows_shell_expanded_character(remote_path));
-        if is_view_changed {
-            client.post_core_notification(
-                NotificationSeverity::Warning,
-                &format!(
-                    "Uploaded {}, but your view changed, so nothing was pasted: {shown_remote_path}",
-                    upload_flow.upload_subject
-                ),
-                NonZeroU32::MIN,
-                SystemTime::now(),
-            );
+        let refusal_reason = if is_view_changed {
+            Some("your view changed")
         } else if has_expanded_character {
+            Some("a path holds characters a Windows shell expands")
+        } else {
+            None
+        };
+        if let Some(refusal_reason) = refusal_reason {
+            if let Some(input_hold) = &upload_flow.input_hold {
+                roll_back_held_lock_commands(client, &input_hold.held_inputs);
+            }
             client.post_core_notification(
                 NotificationSeverity::Warning,
                 &format!(
-                    "Uploaded {}, but a path holds characters a Windows shell expands, so \
-                     nothing was pasted: {shown_remote_path}",
-                    upload_flow.upload_subject
-                ),
-                NonZeroU32::MIN,
-                SystemTime::now(),
-            );
-        } else {
-            self.send_request(IpcRequestKind::Paste {
-                pasted_text,
-                painted_input_pane_moved_by_others_count,
-            });
-            let total_byte_count = upload_flow
-                .upload_inventory
-                .as_deref()
-                .map_or(0, TransferInventory::get_total_byte_count);
-            client.post_core_notification(
-                NotificationSeverity::Info,
-                &format!(
-                    "Uploaded {} ({}) to {}: {shown_remote_path}",
+                    "Uploaded {}, but {refusal_reason}, so nothing was pasted{}: \
+                     {shown_remote_path}",
                     upload_flow.upload_subject,
-                    format_byte_count(total_byte_count),
-                    self.session_name
+                    format_dropped_input_clause(upload_flow.typed_input_count)
                 ),
                 NonZeroU32::MIN,
                 SystemTime::now(),
             );
+            return;
         }
+        self.send_request(IpcRequestKind::Paste {
+            pasted_text,
+            painted_input_pane_moved_by_others_count,
+        });
+        let total_byte_count = upload_flow
+            .upload_inventory
+            .as_deref()
+            .map_or(0, TransferInventory::get_total_byte_count);
+        client.post_core_notification(
+            NotificationSeverity::Info,
+            &format!(
+                "Uploaded {} ({}) to {}: {shown_remote_path}",
+                upload_flow.upload_subject,
+                format_byte_count(total_byte_count),
+                self.session_name
+            ),
+            NonZeroU32::MIN,
+            SystemTime::now(),
+        );
         self.release_input_hold(client, upload_flow.input_hold);
     }
 
@@ -1697,15 +1714,21 @@ fn format_dropped_upload_notice(
         ),
         None => format!("Stopped uploading {upload_subject}."),
     };
+    format!(
+        "{notice_head} Nothing was pasted{}.",
+        format_dropped_input_clause(typed_input_count)
+    )
+}
+
+/// The clause that names the input dropped after a paste that was not sent:
+/// empty for `typed_input_count` `0`, `, and the 1 key typed after the paste
+/// was dropped` for `1`, and `, and the 12 keys typed after the paste were
+/// dropped` for `12`.
+fn format_dropped_input_clause(typed_input_count: usize) -> String {
     match typed_input_count {
-        0 => format!("{notice_head} Nothing was pasted."),
-        1 => format!(
-            "{notice_head} Nothing was pasted, and the 1 key typed after the paste was dropped."
-        ),
-        _ => format!(
-            "{notice_head} Nothing was pasted, and the {typed_input_count} keys typed after the \
-             paste were dropped."
-        ),
+        0 => String::new(),
+        1 => ", and the 1 key typed after the paste was dropped".to_string(),
+        _ => format!(", and the {typed_input_count} keys typed after the paste were dropped"),
     }
 }
 

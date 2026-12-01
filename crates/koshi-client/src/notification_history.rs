@@ -235,12 +235,10 @@ pub(crate) struct NotificationHistory {
     /// asked for. No two share an id.
     merged_entries: NotificationCenterEntries,
     /// How many entries the viewer can no longer show since the history last
-    /// cleared: each entry the history evicted for room, and each entry a
-    /// session queue evicted before this viewer took it.
+    /// cleared: each entry the history evicted for room, each entry dropped on
+    /// arrival while every entry asks about a download offer, and each entry
+    /// a session queue evicted before this viewer took it.
     dropped_entry_count: u64,
-    /// The download offers whose entries the history evicted for room since
-    /// the last take, oldest first.
-    evicted_download_ids: Vec<TransferId>,
     /// How many of the newest entries arrived since the center last opened,
     /// at most the entries the history holds. `0` while the center is open.
     unread_entry_count: usize,
@@ -275,7 +273,6 @@ impl NotificationHistory {
             session_queue_mark: None,
             merged_entries: NotificationCenterEntries::default(),
             dropped_entry_count: 0,
-            evicted_download_ids: Vec::new(),
             unread_entry_count: 0,
             is_session_local: false,
             notification_center: None,
@@ -1026,10 +1023,15 @@ impl NotificationHistory {
         self.find_entry_download_id(shown_entry.notification_id)
     }
 
-    /// Take the download offers whose entries were evicted since the last
-    /// take, oldest first ([`evict_oldest_entry`](Self::evict_oldest_entry)).
-    pub(crate) fn take_evicted_download_ids(&mut self) -> Vec<TransferId> {
-        std::mem::take(&mut self.evicted_download_ids)
+    /// Whether the history can take one more entry that asks about a download
+    /// offer: fewer than [`MAX_MERGED_NOTIFICATION_COUNT`] of its entries ask
+    /// about one.
+    #[must_use]
+    pub(crate) fn has_room_for_download_question(&self) -> bool {
+        self.list_merged_entries()
+            .filter(|merged_entry| find_subject_download_id(merged_entry).is_some())
+            .count()
+            < MAX_MERGED_NOTIFICATION_COUNT
     }
 
     /// Remove the entry that asks about the download offer `download_id`
@@ -1132,8 +1134,11 @@ impl NotificationHistory {
     /// first removes every entry of the viewer's own queue from koshi with its
     /// severity and text, and their toast previews show `arrived_entry`
     /// ([`NotificationToastQueue::repoint_previews`]). A history then holding
-    /// [`MAX_MERGED_NOTIFICATION_COUNT`] entries evicts its oldest
-    /// ([`evict_oldest_entry`](Self::evict_oldest_entry)).
+    /// [`MAX_MERGED_NOTIFICATION_COUNT`] entries evicts its oldest entry that
+    /// asks about no download offer
+    /// ([`evict_oldest_entry`](Self::evict_oldest_entry)). When every entry
+    /// asks about one, `arrived_entry` is dropped: the dropped count adds 1,
+    /// and no entry and no preview changes.
     ///
     /// With `should_preview` and the center closed, `arrived_entry` queues a
     /// toast preview ([`NotificationToastQueue::queue_preview`]). Otherwise a
@@ -1167,8 +1172,12 @@ impl NotificationHistory {
                     .repoint_previews(&replaced_ids, &arrived_entry);
             }
         }
-        if self.merged_entries.count_center_entries() == MAX_MERGED_NOTIFICATION_COUNT {
-            self.evict_oldest_entry();
+        if self.merged_entries.count_center_entries() == MAX_MERGED_NOTIFICATION_COUNT
+            && !self.evict_oldest_entry()
+        {
+            self.dropped_entry_count += 1;
+            self.revision += 1;
+            return;
         }
         let is_center_open = self.is_notification_center_open();
         if should_preview && !is_center_open {
@@ -1201,27 +1210,24 @@ impl NotificationHistory {
         self.revision += 1;
     }
 
-    /// Evict the oldest entry that does not ask about a download offer, or the
-    /// oldest entry when every entry asks about one: the dropped count adds 1,
-    /// and its toast previews go
-    /// ([`NotificationToastQueue::remove_previews`]). An evicted entry that
-    /// asks about a download offer queues that offer's id
-    /// ([`take_evicted_download_ids`](Self::take_evicted_download_ids)).
-    fn evict_oldest_entry(&mut self) {
-        let evicted_entry_index = self
+    /// Evict the oldest entry that does not ask about a download offer: the
+    /// dropped count adds 1, and its toast previews go
+    /// ([`NotificationToastQueue::remove_previews`]). Returns `false`, and
+    /// evicts nothing, when every entry asks about a download offer.
+    fn evict_oldest_entry(&mut self) -> bool {
+        let Some(evicted_entry_index) = self
             .list_merged_entries()
             .position(|merged_entry| find_subject_download_id(merged_entry).is_none())
-            .unwrap_or(0);
-        let Some(evicted_entry) = self.remove_merged_entry_at(evicted_entry_index) else {
-            return;
+        else {
+            return false;
         };
-        if let Some(download_id) = find_subject_download_id(evicted_entry.get_notification_entry())
-        {
-            self.evicted_download_ids.push(download_id);
-        }
+        let Some(evicted_entry) = self.remove_merged_entry_at(evicted_entry_index) else {
+            return false;
+        };
         self.dropped_entry_count += 1;
         self.notification_toast
             .remove_previews(evicted_entry.get_notification_entry().notification_id);
+        true
     }
 
     /// Remove the entry at `merged_entry_index` and return it, or `None` past

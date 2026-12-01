@@ -593,6 +593,7 @@ fn a_finished_upload_pastes_the_remote_paths_under_the_paste_count_then_the_hold
         &mut client,
         PasteUploadEvent::AttemptEnded {
             upload_serial,
+            link_serial: 0,
             attempt_result: Ok(vec![
                 "/srv/up/20261127T100000Z-3f9a0c1d/a.png".to_string(),
                 "/srv/up/20261127T100000Z-3f9a0c1d/b.log".to_string(),
@@ -619,7 +620,7 @@ fn a_finished_upload_pastes_the_remote_paths_under_the_paste_count_then_the_hold
 }
 
 #[test]
-fn a_finish_after_the_view_changed_pastes_nothing_and_sends_the_hold() {
+fn a_finish_after_the_view_changed_pastes_nothing_drops_the_hold_and_puts_back_the_lock_mode() {
     let mut client = build_test_client();
     client.record_painted_input_view(
         PaintedInputView {
@@ -647,27 +648,36 @@ fn a_finish_after_the_view_changed_pastes_nothing_and_sends_the_hold() {
             5,
         )),
     );
+    let held_lock_input = build_held_binding(
+        &mut client,
+        DispatchPlan::Command(Box::new(build_expected_lock_command(true))),
+        build_core_fired_action("lock"),
+    );
+    test_paste_upload
+        .uplink
+        .hold_upload_input(&mut client, held_lock_input);
     test_paste_upload
         .uplink
         .hold_upload_input(&mut client, build_held_keys("k"));
+    assert_eq!(client.get_lock_mode(), LockMode::Locked);
 
     test_paste_upload.uplink.handle_paste_upload_event(
         &mut client,
         PasteUploadEvent::AttemptEnded {
             upload_serial,
+            link_serial: 0,
             attempt_result: Ok(vec!["/srv/up/x/clipboard-20261127T100000Z.png".to_string()]),
         },
     );
 
-    assert_eq!(
-        test_paste_upload.take_sent_request_kinds(),
-        vec![build_keyboard_request_kind("k")]
-    );
+    assert_eq!(test_paste_upload.take_sent_request_kinds(), Vec::new());
+    assert_eq!(client.get_lock_mode(), LockMode::Normal);
     assert_eq!(
         list_notice_texts(&client),
         vec![
             "Uploaded clipboard-20261127T100000Z.png, but your view changed, so nothing was \
-             pasted: /srv/up/x/clipboard-20261127T100000Z.png"
+             pasted, and the 2 keys typed after the paste were dropped: \
+             /srv/up/x/clipboard-20261127T100000Z.png"
                 .to_string()
         ]
     );
@@ -694,6 +704,7 @@ fn a_path_count_that_differs_from_the_dropped_entries_fails_the_upload() {
         &mut client,
         PasteUploadEvent::AttemptEnded {
             upload_serial,
+            link_serial: 0,
             attempt_result: Ok(vec!["/srv/a.png".to_string()]),
         },
     );
@@ -736,6 +747,7 @@ fn an_upload_that_ends_with_no_link_pastes_on_the_next_link() {
         &mut client,
         PasteUploadEvent::AttemptEnded {
             upload_serial,
+            link_serial: 0,
             attempt_result: Ok(vec!["/srv/up/my shot.png".to_string()]),
         },
     );
@@ -821,6 +833,7 @@ fn a_lost_connection_with_the_link_up_fails_the_upload_once_the_link_timeout_pas
         &mut client,
         PasteUploadEvent::AttemptEnded {
             upload_serial,
+            link_serial: 0,
             attempt_result: Err(UploadAttemptError::ConnectionLost {
                 error_detail: "the connection reset".to_string(),
                 has_moved_bytes: false,
@@ -879,9 +892,54 @@ fn a_lost_connection_that_moved_bytes_starts_the_next_attempt_at_once() {
         &mut client,
         PasteUploadEvent::AttemptEnded {
             upload_serial,
+            link_serial: 0,
             attempt_result: Err(UploadAttemptError::ConnectionLost {
                 error_detail: "the connection reset".to_string(),
                 has_moved_bytes: true,
+            }),
+        },
+    );
+
+    assert_eq!(
+        list_notice_texts(&client),
+        vec![
+            "Could not upload a.png and 1 more to desk: the server handed this attach no \
+             transfer ticket. Nothing was pasted."
+                .to_string()
+        ]
+    );
+}
+
+#[test]
+fn a_lost_connection_of_an_attempt_from_before_a_rejoin_starts_the_next_attempt_at_once() {
+    let mut client = build_test_client();
+    let mut test_paste_upload = TestPasteUpload::new();
+    let upload_serial = test_paste_upload.install_flow(
+        build_two_path_paste_source(),
+        "a.png and 1 more",
+        UploadStep::Uploading {
+            upload_attempt: UploadAttempt::Running {
+                attempt_started_at: Instant::now(),
+                attempt_start_held_byte_count: 0,
+                running_transfer_count: None,
+            },
+        },
+        Some(build_one_file_inventory("a.png", 4)),
+    );
+    test_paste_upload.uplink.note_link_lost(&mut client);
+    test_paste_upload
+        .uplink
+        .note_link_restored(&mut client, None);
+    assert_eq!(list_notice_texts(&client), Vec::<String>::new());
+
+    test_paste_upload.uplink.handle_paste_upload_event(
+        &mut client,
+        PasteUploadEvent::AttemptEnded {
+            upload_serial,
+            link_serial: 0,
+            attempt_result: Err(UploadAttemptError::ConnectionLost {
+                error_detail: "the connection reset".to_string(),
+                has_moved_bytes: false,
             }),
         },
     );
@@ -918,6 +976,7 @@ fn a_lost_connection_with_no_link_waits_with_no_deadline() {
         &mut client,
         PasteUploadEvent::AttemptEnded {
             upload_serial,
+            link_serial: 0,
             attempt_result: Err(UploadAttemptError::ConnectionLost {
                 error_detail: "the connection reset".to_string(),
                 has_moved_bytes: false,
@@ -1410,7 +1469,7 @@ fn a_count_whose_stop_flag_is_set_reports_the_stopped_count() {
 }
 
 #[test]
-fn a_finish_with_a_windows_path_a_shell_expands_pastes_nothing_and_sends_the_hold() {
+fn a_finish_with_a_windows_path_a_shell_expands_pastes_nothing_and_drops_the_hold() {
     let mut client = build_test_client();
     let mut test_paste_upload = TestPasteUpload::new();
     let upload_serial = test_paste_upload.install_flow(
@@ -1435,19 +1494,18 @@ fn a_finish_with_a_windows_path_a_shell_expands_pastes_nothing_and_sends_the_hol
         &mut client,
         PasteUploadEvent::AttemptEnded {
             upload_serial,
+            link_serial: 0,
             attempt_result: Ok(vec!["C:\\up\\x\\50%off.png".to_string()]),
         },
     );
 
-    assert_eq!(
-        test_paste_upload.take_sent_request_kinds(),
-        vec![build_keyboard_request_kind("k")]
-    );
+    assert_eq!(test_paste_upload.take_sent_request_kinds(), Vec::new());
     assert_eq!(
         list_notice_texts(&client),
         vec![
             "Uploaded 50%off.png, but a path holds characters a Windows shell expands, so \
-             nothing was pasted: C:\\up\\x\\50%off.png"
+             nothing was pasted, and the 1 key typed after the paste was dropped: \
+             C:\\up\\x\\50%off.png"
                 .to_string()
         ]
     );
