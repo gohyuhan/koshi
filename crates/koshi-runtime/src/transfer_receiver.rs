@@ -275,13 +275,13 @@ pub enum TransferReceiveEnd {
 ///    [`TransferReceiverFrame::ChunkTaken`].
 /// 2. Each `EntryDone` is checked against the running SHA-256: a match
 ///    closes the file and leaves it for the settle pass, a first mismatch
-///    empties it and answers [`TransferReceiverFrame::EntryRestarted`], and
-///    a second mismatch fails the transfer.
-/// 3. Once no file waits for its bytes, the settle pass runs
-///    as `settle_received_files` states. No frame is read or answered during it.
-///    Each file it restarts is then answered with
-///    [`TransferReceiverFrame::EntryRestarted`], in entry order, and the
-///    reading of step 1 starts again.
+///    empties it and answers [`TransferReceiverFrame::EntriesRestarted`]
+///    naming it, and a second mismatch fails the transfer.
+/// 3. Once no file waits for its bytes, the settle pass runs as
+///    `settle_received_files` states. No frame is read or answered during
+///    it. One [`TransferReceiverFrame::EntriesRestarted`] then names every
+///    file it restarted, in entry order, and the reading of step 1 starts
+///    again.
 ///
 /// `report_held_byte_count` gets the bytes every file holds, summed, once
 /// before the first frame is read, then after each chunk and each restart.
@@ -378,13 +378,19 @@ pub fn receive_transfer_files(
             };
             match frame_answer {
                 Ok(Some(receiver_frame)) => {
-                    if let TransferReceiverFrame::ChunkTaken { entry_index, .. }
-                    | TransferReceiverFrame::EntryRestarted { entry_index } = receiver_frame
-                    {
-                        report_entry_held_byte_count(
-                            entry_index,
-                            receiving_file_by_entry_index[&entry_index].held_byte_count,
-                        );
+                    match &receiver_frame {
+                        TransferReceiverFrame::ChunkTaken { entry_index, .. } => {
+                            report_entry_held_byte_count(
+                                *entry_index,
+                                receiving_file_by_entry_index[entry_index].held_byte_count,
+                            );
+                        }
+                        TransferReceiverFrame::EntriesRestarted { entry_indexes } => {
+                            for entry_index in entry_indexes {
+                                report_entry_held_byte_count(*entry_index, 0);
+                            }
+                        }
+                        _ => {}
                     }
                     if frame_writer.send(&receiver_frame).is_err() {
                         return Err(read_sender_failure(frame_reader));
@@ -405,15 +411,15 @@ pub fn receive_transfer_files(
         if restarted_entry_indexes.is_empty() {
             return Ok(());
         }
-        for entry_index in restarted_entry_indexes {
-            report_entry_held_byte_count(entry_index, 0);
-            if frame_writer
-                .send(&TransferReceiverFrame::EntryRestarted { entry_index })
-                .is_err()
-            {
-                return Err(read_sender_failure(frame_reader));
-            }
-            awaiting_bytes_count += 1;
+        for entry_index in &restarted_entry_indexes {
+            report_entry_held_byte_count(*entry_index, 0);
+        }
+        awaiting_bytes_count += restarted_entry_indexes.len();
+        let restarted_frame = TransferReceiverFrame::EntriesRestarted {
+            entry_indexes: restarted_entry_indexes,
+        };
+        if frame_writer.send(&restarted_frame).is_err() {
+            return Err(read_sender_failure(frame_reader));
         }
     }
 }
@@ -609,7 +615,8 @@ fn take_transfer_chunk(
 ///
 /// A match closes the file and leaves it for the settle pass
 /// ([`settle_received_files`]), and answers nothing. A first mismatch
-/// empties the file and answers [`TransferReceiverFrame::EntryRestarted`].
+/// empties and closes the file ([`restart_received_file`]) and answers
+/// [`TransferReceiverFrame::EntriesRestarted`] naming it.
 ///
 /// # Errors
 /// [`TransferFailure::InvalidEntryIndex`] for an entry that is not a file or
@@ -638,16 +645,18 @@ fn check_entry_done(
         });
     }
     if Sha256Digest::from_hasher(receiving_file.hasher.clone()) != sha256 {
-        return restart_received_file(entry_index, receiving_file).map(Some);
+        restart_received_file(entry_index, receiving_file)?;
+        return Ok(Some(TransferReceiverFrame::EntriesRestarted {
+            entry_indexes: vec![entry_index],
+        }));
     }
     receiving_file.open_file = None;
     receiving_file.receiving_stage = ReceivingStage::AwaitingSettle;
     Ok(None)
 }
 
-/// Empty the file of entry `entry_index` after a mismatch, set it waiting
-/// for its bytes again, and give the [`TransferReceiverFrame::EntryRestarted`]
-/// that answers it.
+/// Empty and close the file of entry `entry_index` after a mismatch, and set
+/// it waiting for its bytes again. Its next chunk opens it again.
 ///
 /// # Errors
 /// [`TransferFailure::HashMismatch`] when the file restarted before, and
@@ -655,7 +664,7 @@ fn check_entry_done(
 fn restart_received_file(
     entry_index: u32,
     receiving_file: &mut ReceivingFile,
-) -> Result<TransferReceiverFrame, TransferFailure> {
+) -> Result<(), TransferFailure> {
     if receiving_file.has_restarted {
         return Err(TransferFailure::HashMismatch { entry_index });
     }
@@ -664,9 +673,10 @@ fn restart_received_file(
         .map_err(|io_error| TransferFailure::WriteFailed {
             error_detail: format_io_error_detail(&io_error),
         })?;
+    receiving_file.open_file = None;
     receiving_file.has_restarted = true;
     receiving_file.receiving_stage = ReceivingStage::AwaitingBytes;
-    Ok(TransferReceiverFrame::EntryRestarted { entry_index })
+    Ok(())
 }
 
 /// Settle every file of `receiving_file_by_entry_index` whose `EntryDone`
@@ -677,11 +687,14 @@ fn restart_received_file(
 ///
 /// 1. The file opens again, and its resumed prefix is checked against the
 ///    disk ([`ReceivingFile::is_resumed_prefix_unchanged`]). A first
-///    mismatch empties the file and restarts it
+///    mismatch empties and closes the file and restarts it
 ///    ([`restart_received_file`]); the caller answers it.
 /// 2. Otherwise the file is synced, gets its mode (`0700` for an entry the
 ///    owner may run, else `0600`, on Unix) and its modification time, and
-///    closes. `work_progress` gets a step.
+///    closes. `work_progress` gets a step. A modification time this system
+///    cannot hold ([`compute_modified_time`]), or one the file system
+///    refuses, leaves the file with the time it was written, and a warning
+///    names it.
 ///
 /// Example: entries `0` and `1` wait. The disk bytes of entry `0`'s resumed
 /// prefix changed, so entry `0` is emptied, entry `1` is synced and closed,
@@ -737,8 +750,13 @@ fn settle_received_files(
                 .map_err(fail_write)?;
         }
         if let Some(modified_unix_ms) = transfer_entry.modified_unix_ms {
-            let modified_at = compute_modified_time(modified_unix_ms);
-            if let Err(modified_error) = open_file.set_modified(modified_at) {
+            let modified_result = match compute_modified_time(modified_unix_ms) {
+                Some(modified_at) => open_file.set_modified(modified_at),
+                None => Err(io::Error::other(format!(
+                    "{modified_unix_ms} ms from 1970 is outside the times this system holds"
+                ))),
+            };
+            if let Err(modified_error) = modified_result {
                 tracing::warn!(
                     %modified_error,
                     "a received file keeps the time it was written, not its own modification time"
@@ -753,13 +771,17 @@ fn settle_received_files(
 }
 
 /// The moment `modified_unix_ms` milliseconds after the Unix epoch, before
-/// it for a negative count.
-fn compute_modified_time(modified_unix_ms: i64) -> SystemTime {
+/// it for a negative count, or `None` when this system's time type cannot
+/// hold it.
+///
+/// Example: `1500` gives the epoch plus 1.5 seconds. On Windows, whose times
+/// start in 1601, `i64::MIN` gives `None`.
+fn compute_modified_time(modified_unix_ms: i64) -> Option<SystemTime> {
     let offset_duration = Duration::from_millis(modified_unix_ms.unsigned_abs());
     if modified_unix_ms >= 0 {
-        SystemTime::UNIX_EPOCH + offset_duration
+        SystemTime::UNIX_EPOCH.checked_add(offset_duration)
     } else {
-        SystemTime::UNIX_EPOCH - offset_duration
+        SystemTime::UNIX_EPOCH.checked_sub(offset_duration)
     }
 }
 

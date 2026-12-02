@@ -19,8 +19,9 @@
 //!
 //! An offer deletes only the folder it created. Each file is created with
 //! create-new, or, when a requested download resumes an earlier run, opened
-//! without following a symbolic link. A file
-//! is open only while its bytes arrive ([`ReceivingFile`]). A requested
+//! without following a symbolic link. A file is open only while its bytes
+//! arrive, and again while the settle pass checks and syncs it once every
+//! file arrived ([`ReceivingFile`]). A requested
 //! download holds a lock for each top-level name it saves, in one lock file
 //! of this user's ([`NameLockFile`]), until the run ends. A finished
 //! top-level entry moves to its saved name ([`SaveRule`]).
@@ -711,8 +712,8 @@ impl DownloadReceiving {
     /// # Errors
     /// [`TransferFailure::MalformedFrame`] for an accepted count that fits no
     /// partial file, and [`TransferFailure::WriteFailed`] for an offer's
-    /// folder that exists and for an entry that cannot be deleted, made,
-    /// locked or read.
+    /// folder that exists and for an entry that cannot be deleted, made or
+    /// read.
     fn create_partial_files(
         &mut self,
         download_directory: &Path,

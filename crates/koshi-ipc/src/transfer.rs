@@ -1014,12 +1014,17 @@ pub enum TransferReceiverFrame {
         /// The bytes the entry holds.
         held_byte_count: u64,
     },
-    /// The bytes of the file entry `entry_index` did not match its SHA-256.
-    /// The receiver emptied the file, and the sender sends it again from byte
-    /// `0`.
-    EntryRestarted {
-        /// The file entry to send again.
-        entry_index: u32,
+    /// The bytes of each file entry of `entry_indexes` did not match: its
+    /// SHA-256 at its `EntryDone`, or its held bytes on disk in the
+    /// receiver's settle pass. The receiver emptied each file, and the sender
+    /// sends each one again from byte `0`, in list order. One frame names
+    /// every file one settle pass restarted, in entry order.
+    ///
+    /// Example: the settle pass finds the held bytes of entries `3` and `7`
+    /// changed and writes `EntriesRestarted { entry_indexes: [3, 7] }`.
+    EntriesRestarted {
+        /// The file entries to send again.
+        entry_indexes: Vec<u32>,
     },
     /// Every file of an upload is written and moved under its final name.
     /// `remote_paths` holds the final path of each top-level entry, in entry

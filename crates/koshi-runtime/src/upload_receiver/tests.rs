@@ -946,7 +946,9 @@ fn a_first_hash_mismatch_restarts_the_file_and_the_resend_finishes() {
         frame_reader
             .recv::<TransferReceiverFrame>()
             .expect("read the answer"),
-        TransferReceiverFrame::EntryRestarted { entry_index: 0 }
+        TransferReceiverFrame::EntriesRestarted {
+            entry_indexes: vec![0]
+        }
     );
     send_whole_test_file(&mut frame_reader, &mut frame_writer, 0, b"ok");
     let _finished_answer = frame_reader
@@ -986,7 +988,9 @@ fn a_second_hash_mismatch_fails_the_upload_and_keeps_the_staging_folder() {
                 frame_reader
                     .recv::<TransferReceiverFrame>()
                     .expect("read the answer"),
-                TransferReceiverFrame::EntryRestarted { entry_index: 0 }
+                TransferReceiverFrame::EntriesRestarted {
+                    entry_indexes: vec![0]
+                }
             );
         }
     }

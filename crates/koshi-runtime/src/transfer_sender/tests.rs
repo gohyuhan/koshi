@@ -1,6 +1,11 @@
-//! Tests for the held prefixes a resumed download keeps, and for the
-//! receiver failure a sender reads after a write fails.
+//! Tests for the held prefixes a resumed download keeps, for the restart
+//! frame that names several files, and for the receiver failure a sender
+//! reads after a write fails.
 
+use std::time::Duration;
+
+use koshi_ipc::transfer::decode_transfer_chunk_frame;
+use koshi_ipc::transport::ReceivedFrame;
 use sha2::Digest;
 
 use super::*;
@@ -124,6 +129,121 @@ fn the_check_and_the_send_of_held_bytes_record_a_step_for_each_block_read() {
         })
     );
     assert_eq!(send_progress.get_finished_step_count(), 3);
+}
+
+/// Run [`send_transfer_files`] for the files `a.log` (`ab`) and `b.log`
+/// (`cd`) against a receiver that answers each chunk and, once both
+/// `EntryDone` frames arrived, writes `restarted_frame`, then answers each
+/// chunk again and writes `UploadFinished`. Hands back the send result and
+/// the entry index of every chunk the receiver read, in order.
+fn run_send_with_restart(
+    restarted_frame: TransferReceiverFrame,
+) -> (Result<FinishedTransfer, TransferSendError>, Vec<u32>) {
+    let source_folder = tempfile::tempdir().expect("a temporary folder");
+    let first_path = source_folder.path().join("a.log");
+    let second_path = source_folder.path().join("b.log");
+    std::fs::write(&first_path, b"ab").expect("write a.log");
+    std::fs::write(&second_path, b"cd").expect("write b.log");
+    let transfer_inventory = build_transfer_inventory(
+        &[first_path, second_path],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("an inventory");
+    let (receiver_connection, sender_connection) =
+        koshi_test_support::fixtures::connect_test_socket_pair();
+    let receiving_thread = std::thread::spawn(move || {
+        let (mut receiver_reader, mut receiver_writer) = receiver_connection.split();
+        receiver_reader.set_deadline(Some(std::time::Instant::now() + Duration::from_secs(10)));
+        let mut chunk_entry_indexes = Vec::new();
+        let mut entry_done_count = 0;
+        let mut is_restart_sent = false;
+        loop {
+            let Ok(sender_frame) = receiver_reader.recv_message_or_binary::<TransferSenderFrame>()
+            else {
+                return chunk_entry_indexes;
+            };
+            match sender_frame {
+                ReceivedFrame::Binary(frame_payload) => {
+                    let chunk_frame =
+                        decode_transfer_chunk_frame(frame_payload).expect("a chunk frame");
+                    chunk_entry_indexes.push(chunk_frame.get_entry_index());
+                    receiver_writer
+                        .send(&TransferReceiverFrame::ChunkTaken {
+                            entry_index: chunk_frame.get_entry_index(),
+                            held_byte_count: 2,
+                        })
+                        .expect("answer the chunk");
+                }
+                ReceivedFrame::Message(TransferSenderFrame::EntryDone { .. }) => {
+                    entry_done_count += 1;
+                    if entry_done_count == 2 && !is_restart_sent {
+                        is_restart_sent = true;
+                        entry_done_count = 0;
+                        receiver_writer
+                            .send(&restarted_frame)
+                            .expect("write the restart");
+                    } else if entry_done_count == 2 {
+                        let _ = receiver_writer.send(&TransferReceiverFrame::UploadFinished {
+                            remote_paths: vec!["/home/user/a.log".to_string()],
+                        });
+                    }
+                }
+                ReceivedFrame::Message(_) => return chunk_entry_indexes,
+            }
+        }
+    });
+    let (mut frame_reader, mut frame_writer) = sender_connection.split();
+
+    let send_result = send_transfer_files(
+        &mut frame_reader,
+        &mut frame_writer,
+        &transfer_inventory,
+        vec![0, 0],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+        |_| {},
+    );
+    drop(frame_writer);
+    drop(frame_reader);
+    (
+        send_result,
+        receiving_thread.join().expect("the receiver ends"),
+    )
+}
+
+#[test]
+fn a_restart_frame_naming_two_files_sends_both_again_in_list_order() {
+    let (send_result, chunk_entry_indexes) =
+        run_send_with_restart(TransferReceiverFrame::EntriesRestarted {
+            entry_indexes: vec![1, 0],
+        });
+
+    assert_eq!(
+        send_result,
+        Ok(FinishedTransfer::Upload {
+            remote_paths: vec!["/home/user/a.log".to_string()]
+        })
+    );
+    assert_eq!(chunk_entry_indexes, vec![0, 1, 1, 0]);
+}
+
+#[test]
+fn a_restart_frame_naming_one_file_twice_fails_as_a_malformed_answer() {
+    let (send_result, chunk_entry_indexes) =
+        run_send_with_restart(TransferReceiverFrame::EntriesRestarted {
+            entry_indexes: vec![0, 0],
+        });
+
+    assert_eq!(
+        send_result,
+        Err(TransferSendError::Failed {
+            transfer_failure: TransferFailure::MalformedFrame {
+                error_detail: "the receiver restarted a file that it cannot restart".to_string(),
+            }
+        })
+    );
+    assert_eq!(chunk_entry_indexes, vec![0, 1]);
 }
 
 #[test]

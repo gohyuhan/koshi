@@ -1332,8 +1332,8 @@ pub enum IpcResult {
         upload_refusal: UploadRefusal,
     },
     /// Answers [`IpcRequestKind::OpenUpload`]: the upload finished on an
-    /// earlier connection, and no byte is sent again. The connection keeps
-    /// serving.
+    /// earlier connection, and no byte is sent again. The session then
+    /// closes the connection.
     UploadAlreadyFinished {
         /// The final path of each top-level entry, in entry order, as the
         /// `UploadFinished` frame of that connection named them.

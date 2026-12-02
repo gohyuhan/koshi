@@ -44,7 +44,7 @@ fn compute_sha256(file_bytes: &[u8]) -> Sha256Digest {
 struct ReceiverScript {
     /// The answer to the `OpenUpload`.
     open_answer: IpcResult,
-    /// The entry whose first `EntryDone` is answered `EntryRestarted`.
+    /// The entry whose first `EntryDone` is answered `EntriesRestarted`.
     restarted_entry_index: Option<u32>,
     /// The number of chunks taken, unanswered, before `TransferFailed` goes out.
     failing_after_chunk_count: Option<usize>,
@@ -154,7 +154,9 @@ fn spawn_fake_receiver(
                         has_restarted = true;
                         received_upload.received_bytes_by_entry.remove(&entry_index);
                         connection
-                            .send(&TransferReceiverFrame::EntryRestarted { entry_index })
+                            .send(&TransferReceiverFrame::EntriesRestarted {
+                                entry_indexes: vec![entry_index],
+                            })
                             .expect("restart the entry");
                         continue;
                     }

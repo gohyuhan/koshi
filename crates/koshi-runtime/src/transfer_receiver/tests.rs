@@ -69,12 +69,32 @@ fn compute_received_relative_paths_replaces_the_characters_windows_refuses() {
 fn compute_modified_time_counts_back_from_the_epoch_for_a_negative_count() {
     assert_eq!(
         compute_modified_time(1_500),
-        SystemTime::UNIX_EPOCH + Duration::from_millis(1_500)
+        Some(SystemTime::UNIX_EPOCH + Duration::from_millis(1_500))
     );
     assert_eq!(
         compute_modified_time(-1_500),
-        SystemTime::UNIX_EPOCH - Duration::from_millis(1_500)
+        Some(SystemTime::UNIX_EPOCH - Duration::from_millis(1_500))
     );
+}
+
+#[test]
+fn compute_modified_time_gives_none_for_a_time_this_system_cannot_hold_and_never_panics() {
+    let far_before = compute_modified_time(i64::MIN);
+    let far_after = compute_modified_time(i64::MAX);
+
+    if cfg!(windows) {
+        assert_eq!(far_before, None);
+        assert_eq!(far_after, None);
+    } else {
+        assert_eq!(
+            far_before,
+            SystemTime::UNIX_EPOCH.checked_sub(Duration::from_millis(i64::MIN.unsigned_abs()))
+        );
+        assert_eq!(
+            far_after,
+            SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(i64::MAX.unsigned_abs()))
+        );
+    }
 }
 
 /// A receiving state for entry `0` over a fresh empty file in
@@ -222,7 +242,9 @@ fn a_wrong_hash_restarts_the_file_once_and_a_second_wrong_hash_fails() {
     });
 
     let expected_entry_ends = [
-        TransferReceiverFrame::EntryRestarted { entry_index: 0 },
+        TransferReceiverFrame::EntriesRestarted {
+            entry_indexes: vec![0],
+        },
         TransferReceiverFrame::TransferFailed {
             transfer_failure: TransferFailure::HashMismatch { entry_index: 0 },
         },
@@ -375,7 +397,9 @@ fn a_resumed_prefix_whose_disk_bytes_changed_or_shrank_restarts_the_file() {
 
         assert_eq!(
             first_entry_end,
-            TransferReceiverFrame::EntryRestarted { entry_index: 0 },
+            TransferReceiverFrame::EntriesRestarted {
+                entry_indexes: vec![0]
+            },
             "{disk_bytes:?}"
         );
         assert_eq!(
@@ -411,7 +435,9 @@ fn a_resumed_file_cut_shorter_than_its_prefix_before_its_entry_done_restarts() {
 
     assert_eq!(
         first_entry_end,
-        TransferReceiverFrame::EntryRestarted { entry_index: 0 }
+        TransferReceiverFrame::EntriesRestarted {
+            entry_indexes: vec![0]
+        }
     );
     assert_eq!(receiving_thread.join().expect("the receiver ends"), Ok(()));
     assert_eq!(std::fs::read(&file_path).expect("the file"), b"abcdef");
@@ -668,7 +694,9 @@ fn the_check_of_a_resumed_prefix_waits_until_every_entry_done_arrived_and_its_re
                 entry_index: 1,
                 held_byte_count: 2
             },
-            TransferReceiverFrame::EntryRestarted { entry_index: 0 },
+            TransferReceiverFrame::EntriesRestarted {
+                entry_indexes: vec![0]
+            },
             TransferReceiverFrame::ChunkTaken {
                 entry_index: 0,
                 held_byte_count: 6
@@ -679,4 +707,177 @@ fn the_check_of_a_resumed_prefix_waits_until_every_entry_done_arrived_and_its_re
     assert_eq!(std::fs::read(&first_path).expect("the file"), b"abcdef");
     assert_eq!(std::fs::read(&second_path).expect("the file"), b"gh");
     assert_eq!(settle_progress.get_finished_step_count(), 3);
+}
+
+#[test]
+fn a_file_whose_modification_time_is_out_of_range_is_saved_with_its_write_time() {
+    for modified_unix_ms in [i64::MAX, i64::MIN] {
+        let temporary_directory = tempfile::tempdir().expect("a temporary folder");
+        let mut receiving_file_by_entry_index = build_receiving_files(&temporary_directory);
+        let (sender_connection, receiver_connection) = connect_test_socket_pair();
+        let (_sender_reader, mut sender_writer) = sender_connection.split();
+        sender_writer
+            .send_binary_with_head(&build_transfer_chunk_frame_head(0, 0, true), b"ab")
+            .expect("a chunk");
+        sender_writer
+            .send(&TransferSenderFrame::EntryDone {
+                entry_index: 0,
+                sha256: Sha256Digest::from_hasher(sha2::Sha256::new().chain_update(b"ab")),
+            })
+            .expect("the entry done");
+        let (mut frame_reader, mut frame_writer) = receiver_connection.split();
+        frame_reader.set_deadline(Some(std::time::Instant::now() + Duration::from_secs(5)));
+        let mut report_entry = build_file_entry("report.log", 2);
+        report_entry.modified_unix_ms = Some(modified_unix_ms);
+
+        let receive_result = receive_transfer_files(
+            &mut frame_reader,
+            &mut frame_writer,
+            &[report_entry],
+            &mut receiving_file_by_entry_index,
+            &WorkProgress::default(),
+            |_| {},
+        );
+
+        assert_eq!(receive_result, Ok(()), "{modified_unix_ms}");
+        assert_eq!(
+            std::fs::read(temporary_directory.path().join("report.log")).expect("the file"),
+            b"ab",
+            "{modified_unix_ms}"
+        );
+        assert_eq!(
+            receiving_file_by_entry_index[&0].receiving_stage,
+            ReceivingStage::Settled,
+            "{modified_unix_ms}"
+        );
+    }
+}
+
+#[test]
+fn a_settle_pass_empties_and_closes_every_file_whose_held_bytes_changed() {
+    let temporary_directory = tempfile::tempdir().expect("a temporary folder");
+    let mut receiving_file_by_entry_index = HashMap::new();
+    let mut transfer_entries = Vec::new();
+    for (entry_index, file_name) in [(0u32, "a.log"), (1, "b.log"), (2, "c.log")] {
+        let file_path = temporary_directory.path().join(file_name);
+        std::fs::write(&file_path, b"abc").expect("the held bytes");
+        let mut receiving_file =
+            ReceivingFile::from_path(file_path.clone(), 3, &WorkProgress::default())
+                .expect("a resumed file");
+        receiving_file.receiving_stage = ReceivingStage::AwaitingSettle;
+        receiving_file_by_entry_index.insert(entry_index, receiving_file);
+        transfer_entries.push(build_file_entry(file_name, 3));
+    }
+    std::fs::write(temporary_directory.path().join("a.log"), b"xyz").expect("a changes");
+    std::fs::write(temporary_directory.path().join("c.log"), b"ab").expect("c shrinks");
+
+    let restarted_entry_indexes = settle_received_files(
+        &transfer_entries,
+        &mut receiving_file_by_entry_index,
+        &WorkProgress::default(),
+    );
+
+    assert_eq!(restarted_entry_indexes, Ok(vec![0, 2]));
+    for (entry_index, expected_stage, expected_bytes) in [
+        (0u32, ReceivingStage::AwaitingBytes, &b""[..]),
+        (1, ReceivingStage::Settled, &b"abc"[..]),
+        (2, ReceivingStage::AwaitingBytes, &b""[..]),
+    ] {
+        let receiving_file = &receiving_file_by_entry_index[&entry_index];
+        assert_eq!(
+            receiving_file.receiving_stage, expected_stage,
+            "{entry_index}"
+        );
+        assert!(receiving_file.open_file.is_none(), "{entry_index}");
+        assert_eq!(
+            std::fs::read(&receiving_file.file_path).expect("the file"),
+            expected_bytes,
+            "{entry_index}"
+        );
+    }
+}
+
+#[test]
+fn every_file_one_settle_pass_restarts_is_named_in_one_frame_after_the_pass() {
+    let temporary_directory = tempfile::tempdir().expect("a temporary folder");
+    let mut receiving_file_by_entry_index = HashMap::new();
+    for (entry_index, file_name) in [(0u32, "a.log"), (1, "b.log")] {
+        let file_path = temporary_directory.path().join(file_name);
+        std::fs::write(&file_path, b"abc").expect("the held bytes");
+        receiving_file_by_entry_index.insert(
+            entry_index,
+            ReceivingFile::from_path(file_path.clone(), 3, &WorkProgress::default())
+                .expect("a resumed file"),
+        );
+        std::fs::write(&file_path, b"xyz").expect("the disk bytes change");
+    }
+    let (sender_connection, receiver_connection) = connect_test_socket_pair();
+    let (mut sender_reader, mut sender_writer) = sender_connection.split();
+    sender_reader.set_deadline(Some(std::time::Instant::now() + Duration::from_secs(10)));
+    let receiving_thread = std::thread::spawn(move || {
+        let (mut frame_reader, mut frame_writer) = receiver_connection.split();
+        receive_transfer_files(
+            &mut frame_reader,
+            &mut frame_writer,
+            &[build_file_entry("a.log", 6), build_file_entry("b.log", 6)],
+            &mut receiving_file_by_entry_index,
+            &WorkProgress::default(),
+            |_| {},
+        )
+    });
+    let send_entry = |sender_writer: &mut FrameWriter,
+                      entry_index: u32,
+                      byte_offset: u64,
+                      chunk_bytes: &[u8]| {
+        sender_writer
+            .send_binary_with_head(
+                &build_transfer_chunk_frame_head(entry_index, byte_offset, true),
+                chunk_bytes,
+            )
+            .expect("a chunk");
+        sender_writer
+            .send(&TransferSenderFrame::EntryDone {
+                entry_index,
+                sha256: Sha256Digest::from_hasher(sha2::Sha256::new().chain_update(b"abcdef")),
+            })
+            .expect("the entry done");
+    };
+
+    send_entry(&mut sender_writer, 0, 3, b"def");
+    send_entry(&mut sender_writer, 1, 3, b"def");
+    let mut receiver_frames = Vec::new();
+    for _ in 0..3 {
+        receiver_frames.push(
+            sender_reader
+                .recv::<TransferReceiverFrame>()
+                .expect("a receiver frame"),
+        );
+    }
+    send_entry(&mut sender_writer, 0, 0, b"abcdef");
+    send_entry(&mut sender_writer, 1, 0, b"abcdef");
+
+    assert_eq!(
+        receiver_frames,
+        vec![
+            TransferReceiverFrame::ChunkTaken {
+                entry_index: 0,
+                held_byte_count: 6
+            },
+            TransferReceiverFrame::ChunkTaken {
+                entry_index: 1,
+                held_byte_count: 6
+            },
+            TransferReceiverFrame::EntriesRestarted {
+                entry_indexes: vec![0, 1]
+            },
+        ]
+    );
+    assert_eq!(receiving_thread.join().expect("the receiver ends"), Ok(()));
+    for file_name in ["a.log", "b.log"] {
+        assert_eq!(
+            std::fs::read(temporary_directory.path().join(file_name)).expect("the file"),
+            b"abcdef",
+            "{file_name}"
+        );
+    }
 }

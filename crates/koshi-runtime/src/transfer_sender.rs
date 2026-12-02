@@ -95,7 +95,7 @@ struct TransferSending<'transfer> {
     /// Chunks sent whose `ChunkTaken` has not arrived.
     unanswered_chunk_count: usize,
     /// For each entry, whether its `EntryDone` went out and no
-    /// `EntryRestarted` answered it.
+    /// `EntriesRestarted` named it since.
     is_entry_done_sent_by_entry: Vec<bool>,
     /// For each entry, whether the receiver restarted it once.
     has_restarted_by_entry: Vec<bool>,
@@ -124,7 +124,8 @@ struct TransferSending<'transfer> {
 /// 3. Once [`MAX_UNANSWERED_CHUNK_COUNT`] chunks are unanswered, the next
 ///    frame is read before the next chunk. Each `ChunkTaken` calls
 ///    `report_held_byte_count` with the bytes the receiver holds. Each
-///    `EntryRestarted` sends that file again from byte `0`.
+///    `EntriesRestarted` sends each file it names again from byte `0`, in
+///    list order.
 /// 4. `UploadFinished` or `DownloadFinished` after every file's `EntryDone`
 ///    ends the transfer.
 ///
@@ -343,22 +344,24 @@ impl TransferSending<'_> {
                 report_held_byte_count(self.held_byte_count);
                 Ok(None)
             }
-            TransferReceiverFrame::EntryRestarted { entry_index } => {
-                let entry_index = entry_index as usize;
-                let is_restartable = self.is_entry_done_sent_by_entry.get(entry_index)
-                    == Some(&true)
-                    && transfer_entries[entry_index].entry_kind == TransferEntryKind::File
-                    && !self.has_restarted_by_entry[entry_index];
-                if !is_restartable {
-                    return Err(build_malformed_answer(
-                        "the receiver restarted a file that it cannot restart",
-                    ));
+            TransferReceiverFrame::EntriesRestarted { entry_indexes } => {
+                for entry_index in entry_indexes {
+                    let entry_index = entry_index as usize;
+                    let is_restartable = self.is_entry_done_sent_by_entry.get(entry_index)
+                        == Some(&true)
+                        && transfer_entries[entry_index].entry_kind == TransferEntryKind::File
+                        && !self.has_restarted_by_entry[entry_index];
+                    if !is_restartable {
+                        return Err(build_malformed_answer(
+                            "the receiver restarted a file that it cannot restart",
+                        ));
+                    }
+                    self.is_entry_done_sent_by_entry[entry_index] = false;
+                    self.has_restarted_by_entry[entry_index] = true;
+                    self.update_held_byte_count(entry_index, 0);
+                    self.restarted_entry_indexes.push_back(entry_index);
                 }
-                self.is_entry_done_sent_by_entry[entry_index] = false;
-                self.has_restarted_by_entry[entry_index] = true;
-                self.update_held_byte_count(entry_index, 0);
                 report_held_byte_count(self.held_byte_count);
-                self.restarted_entry_indexes.push_back(entry_index);
                 Ok(None)
             }
             TransferReceiverFrame::UploadFinished { remote_paths } => {
