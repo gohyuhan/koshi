@@ -2153,6 +2153,17 @@ fn a_swap_that_cannot_write_its_state_leaves_the_session_serving_with_live_reade
     ))
     .expect("a directory takes the resume file's place");
 
+    #[cfg(unix)]
+    let endpoint_inode_before_restart = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(EndpointFile::resolve_endpoint_file_path(
+            runtime_directory.path(),
+            session_id,
+        ))
+        .expect("read the endpoint file's metadata")
+        .ino()
+    };
+
     assert_eq!(
         send_session_request(&mut control_connection, 3, IpcRequestKind::Restart),
         IpcResult::Restarting
@@ -2162,7 +2173,44 @@ fn a_swap_that_cannot_write_its_state_leaves_the_session_serving_with_live_reade
 
     // The session put itself back on its feet in the process it was already in,
     // on a socket carrying a fresh token — the same thing a client watches for
-    // after a swap that did work.
+    // after a swap that did work. A read of a file on tmpfs sets its access
+    // time to now, so both checks read the endpoint file's metadata only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let endpoint_file_path =
+            EndpointFile::resolve_endpoint_file_path(runtime_directory.path(), session_id);
+        let wait_deadline = Instant::now() + WAIT_DURATION;
+        loop {
+            let endpoint_file_metadata =
+                std::fs::metadata(&endpoint_file_path).expect("read the endpoint file's metadata");
+            if endpoint_file_metadata.ino() != endpoint_inode_before_restart {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "the session never wrote its endpoint file again"
+            );
+            std::thread::sleep(RESTART_POLL_INTERVAL_DURATION);
+        }
+        // The endpoint file written again under the fresh token gets an access
+        // time at least 29 days ahead of the clock.
+        let earliest_access_time =
+            std::time::SystemTime::now() + common::EARLIEST_ACCESS_TIME_LEAD_DURATION;
+        let wait_deadline = Instant::now() + WAIT_DURATION;
+        while std::fs::metadata(&endpoint_file_path)
+            .and_then(|endpoint_file_metadata| endpoint_file_metadata.accessed())
+            .expect("read the endpoint file's access time")
+            < earliest_access_time
+        {
+            assert!(
+                Instant::now() < wait_deadline,
+                "the session never set the access time of its rewritten endpoint file ahead"
+            );
+            std::thread::sleep(RESTART_POLL_INTERVAL_DURATION);
+        }
+    }
+
     let restarted_endpoint = wait_for_restarted_session_endpoint(
         runtime_directory.path(),
         session_id,
@@ -2179,27 +2227,6 @@ fn a_swap_that_cannot_write_its_state_leaves_the_session_serving_with_live_reade
         restarted_endpoint.process_id,
         endpoint_before_restart.process_id
     );
-    // The endpoint file written again under the fresh token gets an access
-    // time at least 29 days ahead of the clock.
-    #[cfg(unix)]
-    {
-        let endpoint_file_path =
-            EndpointFile::resolve_endpoint_file_path(runtime_directory.path(), session_id);
-        let earliest_access_time =
-            std::time::SystemTime::now() + common::EARLIEST_ACCESS_TIME_LEAD_DURATION;
-        let wait_deadline = Instant::now() + WAIT_DURATION;
-        while std::fs::metadata(&endpoint_file_path)
-            .and_then(|endpoint_file_metadata| endpoint_file_metadata.accessed())
-            .expect("read the endpoint file's access time")
-            < earliest_access_time
-        {
-            assert!(
-                Instant::now() < wait_deadline,
-                "the session never set the access time of its rewritten endpoint file ahead"
-            );
-            std::thread::sleep(RESTART_POLL_INTERVAL_DURATION);
-        }
-    }
 
     let (attached_client_stream, _) = AttachedClientStream::attach_test_client(
         runtime_directory.path(),

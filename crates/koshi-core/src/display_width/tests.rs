@@ -44,7 +44,7 @@ fn every_other_character_takes_the_columns_unicode_width_gives_it() {
 }
 
 #[test]
-fn text_takes_one_more_column_for_each_halfwidth_sound_mark() {
+fn text_with_halfwidth_sound_marks_takes_the_columns_unicode_width_gives_it() {
     assert_eq!(compute_text_display_width("\u{FF76}\u{FF9E}"), 2); // ｶﾞ
     assert_eq!(compute_text_display_width("\u{FF8A}\u{FF9F}"), 2); // ﾊﾟ
     assert_eq!(

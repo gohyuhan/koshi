@@ -467,13 +467,13 @@ impl Waker {
         target_os = "dragonfly"
     ))]
     fn new() -> Option<Self> {
-        use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
+        use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
 
         let event_queue = Kqueue::new().ok()?;
         let add_event = KEvent::new(
             0,
             EventFilter::EVFILT_USER,
-            EventFlag::EV_ADD | EventFlag::EV_CLEAR,
+            EvFlags::EV_ADD | EvFlags::EV_CLEAR,
             FilterFlag::empty(),
             0,
             0,
@@ -531,12 +531,12 @@ impl Waker {
         target_os = "dragonfly"
     ))]
     fn wake_reader(&self) {
-        use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent};
+        use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent};
 
         let trigger_event = KEvent::new(
             0,
             EventFilter::EVFILT_USER,
-            EventFlag::empty(),
+            EvFlags::empty(),
             FilterFlag::NOTE_TRIGGER,
             0,
             0,
@@ -559,12 +559,12 @@ impl Waker {
         target_os = "dragonfly"
     ))]
     fn drain_wake_signal(&self) {
-        use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent};
+        use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent};
 
         let mut fetched_events = [KEvent::new(
             0,
             EventFilter::EVFILT_USER,
-            EventFlag::empty(),
+            EvFlags::empty(),
             FilterFlag::empty(),
             0,
             0,

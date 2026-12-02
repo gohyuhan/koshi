@@ -669,7 +669,7 @@ pub fn is_file_deleted(opened_file: &std::fs::File) -> io::Result<bool> {
         if is_read == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(standard_info.NumberOfLinks == 0 || standard_info.DeletePending)
+        Ok(standard_info.NumberOfLinks == 0 || standard_info.DeletePending != 0)
     }
 }
 

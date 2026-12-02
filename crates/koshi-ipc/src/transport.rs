@@ -70,7 +70,7 @@
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::net::Shutdown;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(windows)]
@@ -86,13 +86,13 @@ use interprocess::local_socket as socket;
 #[cfg(unix)]
 use interprocess::local_socket::traits::Listener as _;
 #[cfg(unix)]
-use interprocess::local_socket::traits::{RecvHalf as _, SendHalf as _};
-use interprocess::local_socket::traits::{Stream as _, StreamCommon as _};
+use interprocess::local_socket::traits::Stream as _;
+use interprocess::local_socket::traits::StreamCommon as _;
 #[cfg(unix)]
 use interprocess::local_socket::{ConnectOptions, ListenerOptions};
 #[cfg(windows)]
 use interprocess::os::windows::named_pipe::{
-    local_socket as pipe_socket, pipe_mode, DuplexPipeStream, SendPipeStream,
+    local_socket as pipe_socket, pipe_mode, DuplexPipeStream,
 };
 #[cfg(windows)]
 use interprocess::os::windows::security_descriptor::{AsSecurityDescriptor, SecurityDescriptor};
@@ -304,7 +304,7 @@ impl NamedPipeListener {
         let next_instance = match create_pipe_instance(&self.pipe_path, &self.access, false) {
             Ok(next_instance) => next_instance,
             Err(create_error) => {
-                socket_stream.mark_written_bytes_flushed();
+                mark_written_bytes_flushed(&socket_stream);
                 return Err(create_error);
             }
         };
@@ -516,7 +516,7 @@ pub const CONNECT_WAIT_DURATION: std::time::Duration = std::time::Duration::from
 /// from [`Connection::connect`], the server's from [`Listener::accept`].
 #[derive(Debug)]
 pub struct Connection {
-    socket_stream: WritableSocketEnd<socket::Stream>,
+    socket_stream: WritableSocketEnd,
     /// Set by [`ReadCloser::close`]. Every read after it reports
     /// [`IpcError::Disconnected`] without touching the socket.
     is_read_closed: Arc<AtomicBool>,
@@ -536,7 +536,7 @@ impl Connection {
             pipe_stream.inner().as_handle().as_raw_handle(),
         )));
         Connection {
-            socket_stream: WritableSocketEnd::from_socket_end(socket_stream),
+            socket_stream: WritableSocketEnd::from_socket_stream(socket_stream),
             is_read_closed: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             pipe_read_watch,
@@ -675,7 +675,7 @@ impl Connection {
     fn build_frame_source(&mut self) -> impl Read + '_ {
         #[cfg(unix)]
         {
-            &mut *self.socket_stream
+            &*self.socket_stream
         }
         #[cfg(windows)]
         {
@@ -813,7 +813,7 @@ impl Connection {
         let (reader_half, writer_half) = self.socket_stream.split();
         (
             FrameReader {
-                reader_half: Box::new(LocalSocketReader::from_recv_half(
+                reader_half: Box::new(LocalSocketReader::from_socket_stream(
                     reader_half,
                     #[cfg(windows)]
                     self.pipe_read_watch,
@@ -822,7 +822,9 @@ impl Connection {
                 is_keepalive_skipped: false,
                 work_progress: None,
             },
-            FrameWriter::from_writer_half(Box::new(LocalSocketWriter::from_send_half(writer_half))),
+            FrameWriter::from_writer_half(Box::new(LocalSocketWriter::from_socket_stream(
+                writer_half,
+            ))),
         )
     }
 
@@ -836,7 +838,7 @@ impl Connection {
         let (reader_half, writer_half) = self.socket_stream.split();
         (
             RawReader {
-                recv_half: reader_half,
+                socket_stream: reader_half,
                 #[cfg(windows)]
                 pipe_read_watch: self.pipe_read_watch,
             },
@@ -845,94 +847,65 @@ impl Connection {
     }
 }
 
-/// A local socket end that [`WritableSocketEnd`] holds: a whole socket, or
-/// the writing half of a split one.
-trait LocalSocketEnd {
-    /// Mark every byte written to this named pipe end as flushed. Dropping
-    /// the end then closes the pipe at once.
-    #[cfg(windows)]
-    fn mark_written_bytes_flushed(&self);
-}
-
-impl LocalSocketEnd for socket::Stream {
-    #[cfg(windows)]
-    fn mark_written_bytes_flushed(&self) {
-        let socket::Stream::NamedPipe(pipe_stream) = self;
-        pipe_stream.inner().assume_flushed();
-    }
-}
-
-impl LocalSocketEnd for socket::SendHalf {
-    #[cfg(windows)]
-    fn mark_written_bytes_flushed(&self) {
-        let socket::SendHalf::NamedPipe(pipe_half) = self;
-        let send_pipe_stream: &SendPipeStream<pipe_mode::Bytes> = pipe_half.as_ref();
-        send_pipe_stream.assume_flushed();
-    }
-}
-
 /// A local socket end this process writes to: a whole [`Connection`]'s
-/// socket, or the writing half of a split one.
+/// socket, or one half of a split one.
 ///
-/// Dropping the end closes it at once. On Windows the drop first marks the
-/// bytes written to the named pipe end as flushed
-/// (`LocalSocketEnd::mark_written_bytes_flushed`), and `interprocess` then
-/// closes the pipe with no wait. The peer still reads every byte written
-/// before the close, then the end of the stream.
+/// The socket is held in an [`Arc`], so the reading half and the writing half
+/// use the same socket. Dropping the end closes it at once, unless the other
+/// half still holds it. On Windows the drop first marks the bytes written to
+/// the named pipe end as flushed
+/// ([`mark_written_bytes_flushed`]), and `interprocess` then closes the pipe
+/// with no wait. The peer still reads every byte written before the close,
+/// then the end of the stream.
 ///
 /// Example: a session drops its end of a client's connection right after it
 /// writes `Detached`. The drop returns before the client reads anything, and
 /// the client still reads `Detached`, then the end of the stream.
 #[derive(Debug)]
-struct WritableSocketEnd<SocketEnd: LocalSocketEnd> {
-    /// The socket end. `None` only once [`split`](Self::split) took it.
-    socket_end: Option<SocketEnd>,
+struct WritableSocketEnd {
+    /// The socket. `None` only once [`split`](Self::split) took it.
+    socket_stream: Option<Arc<socket::Stream>>,
 }
 
-impl<SocketEnd: LocalSocketEnd> WritableSocketEnd<SocketEnd> {
-    /// Hold `socket_end`.
-    fn from_socket_end(socket_end: SocketEnd) -> Self {
+impl WritableSocketEnd {
+    /// Hold `socket_stream`.
+    fn from_socket_stream(socket_stream: socket::Stream) -> Self {
         WritableSocketEnd {
-            socket_end: Some(socket_end),
+            socket_stream: Some(Arc::new(socket_stream)),
         }
     }
-}
 
-impl WritableSocketEnd<socket::Stream> {
-    /// Split the socket into its reading half and its writing half.
-    fn split(mut self) -> (socket::RecvHalf, WritableSocketEnd<socket::SendHalf>) {
+    /// Share the socket with a reading half, and keep this end for writing.
+    fn split(mut self) -> (Arc<socket::Stream>, WritableSocketEnd) {
         let socket_stream = self
-            .socket_end
+            .socket_stream
             .take()
-            .expect("the socket end is held until the end is split");
-        let (recv_half, send_half) = socket_stream.split();
-        (recv_half, WritableSocketEnd::from_socket_end(send_half))
+            .expect("the socket is held until the end is split");
+        let recv_stream = Arc::clone(&socket_stream);
+        (
+            recv_stream,
+            WritableSocketEnd {
+                socket_stream: Some(socket_stream),
+            },
+        )
     }
 }
 
-impl<SocketEnd: LocalSocketEnd> Deref for WritableSocketEnd<SocketEnd> {
-    type Target = SocketEnd;
+impl Deref for WritableSocketEnd {
+    type Target = socket::Stream;
 
-    fn deref(&self) -> &SocketEnd {
-        self.socket_end
+    fn deref(&self) -> &socket::Stream {
+        self.socket_stream
             .as_ref()
-            .expect("the socket end is held until the end is split")
+            .expect("the socket is held until the end is split")
     }
 }
 
-impl<SocketEnd: LocalSocketEnd> DerefMut for WritableSocketEnd<SocketEnd> {
-    fn deref_mut(&mut self) -> &mut SocketEnd {
-        self.socket_end
-            .as_mut()
-            .expect("the socket end is held until the end is split")
-    }
-}
-
-impl<SocketEnd: LocalSocketEnd + Write> Write for WritableSocketEnd<SocketEnd> {
-    /// Write `write_bytes` to the socket end.
+impl Write for WritableSocketEnd {
+    /// Write `write_bytes` to the socket.
     fn write(&mut self, write_bytes: &[u8]) -> io::Result<usize> {
-        let socket_end: &mut SocketEnd = self;
-        socket_end.write(write_bytes)
+        let mut socket_stream: &socket::Stream = self;
+        socket_stream.write(write_bytes)
     }
 
     /// Return `Ok` at once: a write hands its bytes to the OS, and this end
@@ -942,14 +915,11 @@ impl<SocketEnd: LocalSocketEnd + Write> Write for WritableSocketEnd<SocketEnd> {
     }
 }
 
-impl<SocketEnd: LocalSocketEnd> Write for &WritableSocketEnd<SocketEnd>
-where
-    for<'socket_end> &'socket_end SocketEnd: Write,
-{
-    /// Write `write_bytes` to the socket end.
+impl Write for &WritableSocketEnd {
+    /// Write `write_bytes` to the socket.
     fn write(&mut self, write_bytes: &[u8]) -> io::Result<usize> {
-        let mut socket_end: &SocketEnd = self;
-        socket_end.write(write_bytes)
+        let mut socket_stream: &socket::Stream = self;
+        socket_stream.write(write_bytes)
     }
 
     /// Return `Ok` at once: a write hands its bytes to the OS, and this end
@@ -960,14 +930,22 @@ where
 }
 
 #[cfg(windows)]
-impl<SocketEnd: LocalSocketEnd> Drop for WritableSocketEnd<SocketEnd> {
+impl Drop for WritableSocketEnd {
     /// Mark the bytes written to the end as flushed. The end then closes with
     /// no wait.
     fn drop(&mut self) {
-        if let Some(socket_end) = &self.socket_end {
-            socket_end.mark_written_bytes_flushed();
+        if let Some(socket_stream) = &self.socket_stream {
+            mark_written_bytes_flushed(socket_stream);
         }
     }
+}
+
+/// Mark every byte written to `socket_stream`'s named pipe end as flushed.
+/// Dropping the pipe then closes it at once.
+#[cfg(windows)]
+fn mark_written_bytes_flushed(socket_stream: &socket::Stream) {
+    let socket::Stream::NamedPipe(pipe_stream) = socket_stream;
+    pipe_stream.inner().assume_flushed();
 }
 
 /// A stream half that can be told when its reads and writes must give up.
@@ -1036,15 +1014,15 @@ pub fn compute_step_deadline(
 /// A read that runs out of time is [`io::ErrorKind::TimedOut`] with the text
 /// `this step ran out of time`.
 struct LocalSocketReader {
-    /// Dropped before `recv_half`: its thread stops before the pipe closes.
+    /// Dropped before `socket_stream`: its thread stops before the pipe closes.
     #[cfg(windows)]
     pipe_step_canceller: PipeStepCanceller,
     /// The pipe's read direction, shared with the connection's
     /// [`ReadCloser`]s.
     #[cfg(windows)]
     pipe_read_watch: Arc<PipeReadWatch>,
-    /// The socket's own reading half.
-    recv_half: socket::RecvHalf,
+    /// The socket, shared with the connection's writing half.
+    socket_stream: Arc<socket::Stream>,
     /// When every read must be finished by, or `None` for no limit.
     deadline: Option<Instant>,
     /// The longest one read waits for a byte, or `None` for no limit.
@@ -1052,11 +1030,11 @@ struct LocalSocketReader {
 }
 
 impl LocalSocketReader {
-    /// A reader over `recv_half` with no deadline and no idle timeout. On
+    /// A reader over `socket_stream` with no deadline and no idle timeout. On
     /// Windows each read runs through `pipe_read_watch`, the read direction of
-    /// the pipe `recv_half` reads.
-    fn from_recv_half(
-        recv_half: socket::RecvHalf,
+    /// the pipe `socket_stream` reads.
+    fn from_socket_stream(
+        socket_stream: Arc<socket::Stream>,
         #[cfg(windows)] pipe_read_watch: Arc<PipeReadWatch>,
     ) -> LocalSocketReader {
         LocalSocketReader {
@@ -1064,7 +1042,7 @@ impl LocalSocketReader {
             pipe_step_canceller: PipeStepCanceller::from_pipe_handle(pipe_read_watch.pipe_handle),
             #[cfg(windows)]
             pipe_read_watch,
-            recv_half,
+            socket_stream,
             deadline: None,
             idle_timeout: None,
         }
@@ -1078,7 +1056,7 @@ impl Deadlined for LocalSocketReader {
         self.deadline = deadline;
         #[cfg(unix)]
         if deadline.is_none() {
-            let _ = self.recv_half.set_timeout(None);
+            let _ = self.socket_stream.set_recv_timeout(None);
         }
     }
 
@@ -1088,7 +1066,7 @@ impl Deadlined for LocalSocketReader {
         self.idle_timeout = idle_timeout;
         #[cfg(unix)]
         if idle_timeout.is_none() {
-            let _ = self.recv_half.set_timeout(None);
+            let _ = self.socket_stream.set_recv_timeout(None);
         }
     }
 }
@@ -1110,21 +1088,25 @@ impl Read for LocalSocketReader {
     fn read(&mut self, read_buffer: &mut [u8]) -> io::Result<usize> {
         let Some(step_deadline) = compute_step_deadline(self.deadline, self.idle_timeout) else {
             #[cfg(unix)]
-            return self.recv_half.read(read_buffer);
+            {
+                let mut socket_stream = &*self.socket_stream;
+                return socket_stream.read(read_buffer);
+            }
             #[cfg(windows)]
-            return self
-                .pipe_read_watch
-                .run_pipe_read(|| self.recv_half.read(read_buffer));
+            return self.pipe_read_watch.run_pipe_read(|| {
+                let mut socket_stream = &*self.socket_stream;
+                socket_stream.read(read_buffer)
+            });
         };
-        let recv_half = &self.recv_half;
+        let socket_stream = &*self.socket_stream;
         #[cfg(unix)]
         {
             run_socket_step_until(
                 step_deadline,
-                |remaining_duration| recv_half.set_timeout(Some(remaining_duration)),
+                |remaining_duration| socket_stream.set_recv_timeout(Some(remaining_duration)),
                 || {
-                    let mut recv_half_reference = recv_half;
-                    recv_half_reference.read(read_buffer)
+                    let mut socket_stream_reference = socket_stream;
+                    socket_stream_reference.read(read_buffer)
                 },
             )
         }
@@ -1134,8 +1116,8 @@ impl Read for LocalSocketReader {
             self.pipe_step_canceller
                 .run_pipe_step_until(step_deadline, || {
                     pipe_read_watch.run_pipe_read(|| {
-                        let mut recv_half_reference = recv_half;
-                        recv_half_reference.read(read_buffer)
+                        let mut socket_stream_reference = socket_stream;
+                        socket_stream_reference.read(read_buffer)
                     })
                 })
         }
@@ -1150,11 +1132,11 @@ impl Read for LocalSocketReader {
 /// A write that runs out of time is [`io::ErrorKind::TimedOut`] with the text
 /// `this step ran out of time`.
 struct LocalSocketWriter {
-    /// Dropped before `send_half`: its thread stops before the pipe closes.
+    /// Dropped before `socket_stream`: its thread stops before the pipe closes.
     #[cfg(windows)]
     pipe_step_canceller: PipeStepCanceller,
-    /// The socket's own writing half.
-    send_half: WritableSocketEnd<socket::SendHalf>,
+    /// The socket, shared with the connection's reading half.
+    socket_stream: WritableSocketEnd,
     /// When every write must be finished by, or `None` for no limit.
     deadline: Option<Instant>,
     /// The longest one write waits for the socket to take a byte, or `None`
@@ -1163,16 +1145,16 @@ struct LocalSocketWriter {
 }
 
 impl LocalSocketWriter {
-    /// A writer over `send_half` with no deadline and no idle timeout.
-    fn from_send_half(send_half: WritableSocketEnd<socket::SendHalf>) -> LocalSocketWriter {
+    /// A writer over `socket_stream` with no deadline and no idle timeout.
+    fn from_socket_stream(socket_stream: WritableSocketEnd) -> LocalSocketWriter {
         #[cfg(windows)]
-        let socket::SendHalf::NamedPipe(pipe_half) = &*send_half;
+        let socket::Stream::NamedPipe(pipe_stream) = &*socket_stream;
         LocalSocketWriter {
             #[cfg(windows)]
             pipe_step_canceller: PipeStepCanceller::from_pipe_handle(PipeHandle(
-                pipe_half.as_handle().as_raw_handle(),
+                pipe_stream.inner().as_handle().as_raw_handle(),
             )),
-            send_half,
+            socket_stream,
             deadline: None,
             idle_timeout: None,
         }
@@ -1186,7 +1168,7 @@ impl Deadlined for LocalSocketWriter {
         self.deadline = deadline;
         #[cfg(unix)]
         if deadline.is_none() {
-            let _ = self.send_half.set_timeout(None);
+            let _ = self.socket_stream.set_send_timeout(None);
         }
     }
 
@@ -1196,7 +1178,7 @@ impl Deadlined for LocalSocketWriter {
         self.idle_timeout = idle_timeout;
         #[cfg(unix)]
         if idle_timeout.is_none() {
-            let _ = self.send_half.set_timeout(None);
+            let _ = self.socket_stream.set_send_timeout(None);
         }
     }
 }
@@ -1211,17 +1193,17 @@ impl Write for LocalSocketWriter {
     /// once that instant is reached; otherwise the write's own failure.
     fn write(&mut self, write_bytes: &[u8]) -> io::Result<usize> {
         let Some(step_deadline) = compute_step_deadline(self.deadline, self.idle_timeout) else {
-            return self.send_half.write(write_bytes);
+            return self.socket_stream.write(write_bytes);
         };
-        let send_half = &self.send_half;
+        let socket_stream = &self.socket_stream;
         #[cfg(unix)]
         {
             run_socket_step_until(
                 step_deadline,
-                |remaining_duration| send_half.set_timeout(Some(remaining_duration)),
+                |remaining_duration| socket_stream.set_send_timeout(Some(remaining_duration)),
                 || {
-                    let mut send_half_reference = send_half;
-                    send_half_reference.write(write_bytes)
+                    let mut socket_stream_reference = socket_stream;
+                    socket_stream_reference.write(write_bytes)
                 },
             )
         }
@@ -1229,15 +1211,15 @@ impl Write for LocalSocketWriter {
         {
             self.pipe_step_canceller
                 .run_pipe_step_until(step_deadline, || {
-                    let mut send_half_reference = send_half;
-                    send_half_reference.write(write_bytes)
+                    let mut socket_stream_reference = socket_stream;
+                    socket_stream_reference.write(write_bytes)
                 })
         }
     }
 
     /// Return `Ok` at once, as [`WritableSocketEnd`]'s flush does.
     fn flush(&mut self) -> io::Result<()> {
-        self.send_half.flush()
+        self.socket_stream.flush()
     }
 }
 
@@ -1536,7 +1518,7 @@ impl PipeReadWatch {
 #[cfg(windows)]
 struct WatchedPipeReader<'connection> {
     /// The connection's pipe.
-    socket_stream: &'connection mut socket::Stream,
+    socket_stream: &'connection socket::Stream,
     /// The connection's read direction.
     pipe_read_watch: &'connection PipeReadWatch,
 }
@@ -1545,8 +1527,10 @@ struct WatchedPipeReader<'connection> {
 impl Read for WatchedPipeReader<'_> {
     /// Read from the pipe, as [`PipeReadWatch::run_pipe_read`] states.
     fn read(&mut self, read_buffer: &mut [u8]) -> io::Result<usize> {
-        self.pipe_read_watch
-            .run_pipe_read(|| self.socket_stream.read(read_buffer))
+        self.pipe_read_watch.run_pipe_read(|| {
+            let mut socket_stream = self.socket_stream;
+            socket_stream.read(read_buffer)
+        })
     }
 }
 
@@ -2142,8 +2126,8 @@ impl FrameWriter {
 /// with no frame shape read off them.
 #[derive(Debug)]
 pub struct RawReader {
-    /// The socket's own reading half.
-    recv_half: socket::RecvHalf,
+    /// The socket, shared with the connection's writing half.
+    socket_stream: Arc<socket::Stream>,
     /// The pipe's read direction, shared with the connection's
     /// [`ReadCloser`]s.
     #[cfg(windows)]
@@ -2157,12 +2141,15 @@ impl Read for RawReader {
     fn read(&mut self, raw_buffer: &mut [u8]) -> io::Result<usize> {
         #[cfg(unix)]
         {
-            self.recv_half.read(raw_buffer)
+            let mut socket_stream = &*self.socket_stream;
+            socket_stream.read(raw_buffer)
         }
         #[cfg(windows)]
         {
-            self.pipe_read_watch
-                .run_pipe_read(|| self.recv_half.read(raw_buffer))
+            self.pipe_read_watch.run_pipe_read(|| {
+                let mut socket_stream = &*self.socket_stream;
+                socket_stream.read(raw_buffer)
+            })
         }
     }
 }
@@ -2170,7 +2157,7 @@ impl Read for RawReader {
 /// The writing half of a [`Connection::split_raw`]: the bytes go out as
 /// given, with no frame shape written around them.
 #[derive(Debug)]
-pub struct RawWriter(WritableSocketEnd<socket::SendHalf>);
+pub struct RawWriter(WritableSocketEnd);
 
 impl Write for RawWriter {
     fn write(&mut self, raw_bytes: &[u8]) -> io::Result<usize> {
