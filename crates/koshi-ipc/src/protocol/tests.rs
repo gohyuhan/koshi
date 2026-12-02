@@ -9,7 +9,7 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
-use koshi_core::client::ClientOrigin;
+use koshi_core::client::{ClientOrigin, TerminalFocus};
 
 use crate::layout::{ClientFocus, SolvedPane, SolvedTab, TabLayout};
 use crate::plane::Plane;
@@ -245,6 +245,7 @@ fn build_populated_test_session_overview() -> SessionOverview {
             lock_mode: LockMode::Normal,
             origin: ClientOrigin::Local { is_same_user: true },
             pane_area: None,
+            terminal_focus: TerminalFocus::Unreported,
         }],
     }
 }
@@ -773,7 +774,8 @@ fn the_overview_wire_shape_belongs_to_this_protocol_version() {
                 "focused_pane_id": "00000000-0000-0000-0000-000000000001",
                 "lock_mode": "Normal",
                 "origin": { "Local": { "is_same_user": true } },
-                "pane_area": null
+                "pane_area": null,
+                "terminal_focus": "Unreported"
             }]
         })
     );

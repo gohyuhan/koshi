@@ -19,7 +19,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::attention::AttentionReasonKind;
-use crate::client::ClientOrigin;
+use crate::client::{ClientOrigin, TerminalFocus};
 use crate::geometry::{PaneArea, Size};
 use crate::ids::{ClientId, LayoutAreaId, PaneId, SessionId, TabId};
 use crate::lock::LockMode;
@@ -169,6 +169,9 @@ pub struct ClientDiscovery {
     /// The pane region the client reported, exactly as it arrived, or `None`
     /// from a client that reported none.
     pub pane_area: Option<PaneArea>,
+    /// What the client's terminal last reported about its keyboard focus: [`TerminalFocus::Unreported`]
+    /// until its first `CSI I` or `CSI O` since it attached.
+    pub terminal_focus: TerminalFocus,
 }
 
 /// One session described in full: itself, its tabs, every pane of its tabs,

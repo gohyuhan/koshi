@@ -27,7 +27,7 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -518,6 +518,42 @@ pub fn run_tls_handshake(
         }
     }
     Ok(())
+}
+
+/// Close the connection on `tcp_stream` once its last frame is written.
+///
+/// 1. Shuts the socket's write direction. The peer reads every byte written
+///    before it, then the end of the stream.
+/// 2. Reads and drops the bytes the peer sends until the peer closes its own
+///    direction, a read fails, or `drain_duration` passes.
+/// 3. Shuts both directions.
+///
+/// Example — a client sends an `Attach` and a `Prepare` together, and the
+/// server answers the `Attach` with a `Refused` and closes the connection
+/// this way: the client reads the `Refused`, then the end of the stream.
+pub fn close_tcp_stream_after_last_frame(tcp_stream: &TcpStream, drain_duration: Duration) {
+    let _ = tcp_stream.shutdown(Shutdown::Write);
+    let drain_deadline = Instant::now() + drain_duration;
+    let mut stream_reader = tcp_stream;
+    let mut dropped_bytes = [0u8; 1024];
+    loop {
+        if set_socket_timeout_until(
+            tcp_stream,
+            Some(drain_deadline),
+            TcpStream::set_read_timeout,
+        )
+        .is_err()
+        {
+            break;
+        }
+        match stream_reader.read(&mut dropped_bytes) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(read_error) if read_error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let _ = tcp_stream.shutdown(Shutdown::Both);
 }
 
 /// The sha256 of one certificate's DER bytes, as 64 lowercase hex characters.

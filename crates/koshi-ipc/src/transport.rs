@@ -1813,6 +1813,9 @@ struct FrameSink {
     /// The bytes of every frame written to the half whole, each frame's
     /// 4-byte length prefix included.
     written_byte_count: u64,
+    /// Whether a frame write to the half failed. A half that failed takes no
+    /// keepalive frame.
+    has_write_failed: bool,
 }
 
 /// How a [`FrameWriter`] holds its [`FrameSink`].
@@ -1840,8 +1843,9 @@ struct KeepaliveThread {
 }
 
 impl Drop for KeepaliveThread {
-    /// Stop the thread and wait for it to return. A thread blocked in a
-    /// keepalive write returns once that write ends.
+    /// Stop the thread and wait for it to return. A frame or keepalive write
+    /// that failed ends the thread at its next check, and it writes nothing
+    /// more.
     fn drop(&mut self) {
         let _ = self.stop_sender.send(());
         if let Some(join_handle) = self.join_handle.take() {
@@ -1853,9 +1857,16 @@ impl Drop for KeepaliveThread {
 impl FrameSink {
     /// Write `message` as one JSON frame, as [`FrameWriter::send`] states.
     fn send<Message: Serialize>(&mut self, message: &Message) -> Result<(), IpcError> {
-        let frame_byte_count = write_message(&mut self.writer_half, message)?;
-        self.record_frame_written(frame_byte_count);
-        Ok(())
+        match write_message(&mut self.writer_half, message) {
+            Ok(frame_byte_count) => {
+                self.record_frame_written(frame_byte_count);
+                Ok(())
+            }
+            Err(write_error) => {
+                self.has_write_failed = true;
+                Err(write_error)
+            }
+        }
     }
 
     /// Write one binary frame, as [`FrameWriter::send_binary_with_head`]
@@ -1865,9 +1876,16 @@ impl FrameSink {
         frame_head: &[u8],
         frame_body: &[u8],
     ) -> Result<(), IpcError> {
-        let frame_byte_count = write_binary_frame(&mut self.writer_half, frame_head, frame_body)?;
-        self.record_frame_written(frame_byte_count);
-        Ok(())
+        match write_binary_frame(&mut self.writer_half, frame_head, frame_body) {
+            Ok(frame_byte_count) => {
+                self.record_frame_written(frame_byte_count);
+                Ok(())
+            }
+            Err(write_error) => {
+                self.has_write_failed = true;
+                Err(write_error)
+            }
+        }
     }
 
     /// Set `last_frame_written_at` to now and add `frame_byte_count` to
@@ -1888,8 +1906,9 @@ fn lock_frame_sink(shared_frame_sink: &Mutex<FrameSink>) -> MutexGuard<'_, Frame
 
 /// Write a keepalive frame, `80 00 00 00`, to `shared_frame_sink` when no
 /// frame went out for `keepalive_interval` and the side still works, until
-/// `stop_receiver` gets a stop or loses its sender, or a keepalive frame
-/// cannot be written.
+/// `stop_receiver` gets a stop or loses its sender, or a frame write to the
+/// half failed. A failed frame or keepalive write ends the thread at its next
+/// check, and it writes nothing more.
 ///
 /// The side works when its reader waits for a frame, or when
 /// `work_progress` counts a step that the previous check did not see. A
@@ -1919,6 +1938,9 @@ fn write_keepalive_frames(
             return;
         }
         let mut frame_sink = lock_frame_sink(shared_frame_sink);
+        if frame_sink.has_write_failed {
+            return;
+        }
         if frame_sink.last_frame_written_at + keepalive_interval > Instant::now() {
             continue;
         }
@@ -1944,6 +1966,7 @@ impl FrameWriter {
                 writer_half,
                 last_frame_written_at: Instant::now(),
                 written_byte_count: 0,
+                has_write_failed: false,
             }),
         }
     }
@@ -1987,9 +2010,9 @@ impl FrameWriter {
     /// A frame and a keepalive frame never interleave their bytes.
     ///
     /// Dropping the writer stops the thread and waits for it, then closes the
-    /// half. A keepalive frame that cannot be written ends the thread, and
-    /// the writer's next frame meets the same failure. A writer whose
-    /// keepalive already runs comes back unchanged.
+    /// half. A frame or keepalive write that fails ends the thread at its next
+    /// check, and it writes nothing more. A writer whose keepalive already
+    /// runs comes back unchanged.
     ///
     /// Example: with an interval of 10 seconds, a writer silent for 25
     /// seconds while its reader waits for a frame writes two keepalive

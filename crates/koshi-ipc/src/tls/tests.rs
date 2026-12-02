@@ -1378,6 +1378,44 @@ fn build_loopback_socket_pair() -> (TcpStream, TcpStream) {
 }
 
 #[test]
+fn a_stream_closed_after_its_last_frame_reads_as_that_frame_then_the_end_with_peer_bytes_unread() {
+    // The peer's bytes sit unread on the serving socket when the close starts.
+    let (mut peer_socket, mut serving_socket) = build_loopback_socket_pair();
+    peer_socket
+        .write_all(b"prepare")
+        .expect("the peer's bytes are written");
+    serving_socket
+        .set_read_timeout(Some(LOOPBACK_TIMEOUT_DURATION))
+        .expect("the serving socket takes a read timeout");
+    let mut peeked_bytes = [0u8; 7];
+    while serving_socket
+        .peek(&mut peeked_bytes)
+        .expect("the peer's bytes arrive")
+        < peeked_bytes.len()
+    {}
+    serving_socket
+        .write_all(b"refused")
+        .expect("the last frame is written");
+    let closing_thread = std::thread::spawn(move || {
+        close_tcp_stream_after_last_frame(&serving_socket, LOOPBACK_TIMEOUT_DURATION);
+    });
+
+    peer_socket
+        .set_read_timeout(Some(LOOPBACK_TIMEOUT_DURATION))
+        .expect("the peer socket takes a read timeout");
+    let mut received_bytes = Vec::new();
+    peer_socket
+        .read_to_end(&mut received_bytes)
+        .expect("the stream ends with no reset");
+    drop(peer_socket);
+
+    assert_eq!(received_bytes, b"refused".to_vec());
+    closing_thread
+        .join()
+        .expect("the close ends once the peer closes");
+}
+
+#[test]
 fn no_deadline_leaves_the_socket_timeouts_as_they_are() {
     let (socket, _peer) = build_loopback_socket_pair();
     socket

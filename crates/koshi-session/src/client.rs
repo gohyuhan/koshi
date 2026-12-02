@@ -13,6 +13,7 @@ use std::{
 
 pub use koshi_core::client::ClientOrigin;
 use koshi_core::{
+    client::TerminalFocus,
     command::Selection,
     constant::FLOATING_TITLEBAR_STRIP_ROW_COUNT,
     geometry::{
@@ -207,20 +208,6 @@ pub enum ArrivalNotice {
     /// The client took back the view of a client that the other clients were
     /// told arrived: `bob (2) reconnected`.
     Reconnected,
-}
-
-/// Whether the terminal a client runs in has keyboard focus, as the client
-/// last reported it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TerminalFocus {
-    /// No report arrived since the client attached: its terminal reports no
-    /// focus change, or the client sends no report.
-    #[default]
-    Unreported,
-    /// The terminal reported `CSI I`: it gained focus.
-    Focused,
-    /// The terminal reported `CSI O`: it lost focus.
-    Unfocused,
 }
 
 /// One attached client: a single terminal connected to a session, holding the

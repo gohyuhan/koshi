@@ -1,6 +1,6 @@
 //! Tests for the statusline: idle grouping (leaf hints, labeled default prefix
 //! groups, `+N` counts once a user binding or a removal touches a group), the
-//! key names of a folded ribbon (`←↓`, `hj`, `ENTER|f`, and the shipped pane
+//! key names of a folded ribbon (`←|↓`, `h|j`, `ENTER|f`, and the shipped pane
 //! move chooser row), the open-sequence view (breadcrumb plus continuations,
 //! nested groups), group order, pinned-first and hint-tier ordering,
 //! whole-item truncation, the shipped rows of every mode and of the `<C-p>`
@@ -330,7 +330,7 @@ fn human_modifier_groups_fold_same_action_keys() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  ←↓  Focus Pane  Alt +  hj  Focus Pane"
+        " Ctrl +  ←|↓  Focus Pane  Alt +  h|j  Focus Pane"
     );
 }
 
@@ -360,16 +360,16 @@ fn bare_key_wears_the_header_style_not_a_key_block() {
     let render_buffer = render_statusline(&keymap_hints, 80);
     assert_eq!(
         format_rendered_row(&render_buffer),
-        " Ctrl +  l  Lock  Tab  Next Tab  Shift +  Tab  Previous Tab"
+        " Tab  Next Tab  Ctrl +  l  Lock  Shift +  Tab  Previous Tab"
     );
     // The bare Tab is its own opener: header-styled text on the bar itself —
-    // the mid ramp stop as foreground over the bar background, no block
+    // the first ramp stop as foreground over the bar background, no block
     // behind it.
-    assert_eq!(render_buffer[(18, 0)].fg, Color::Rgb(0xa7, 0xb0, 0xff));
-    assert_eq!(render_buffer[(18, 0)].bg, Color::Rgb(0x00, 0x00, 0x00));
-    assert!(render_buffer[(18, 0)].modifier.contains(Modifier::BOLD));
+    assert_eq!(render_buffer[(1, 0)].fg, Color::Rgb(0xd0, 0xa5, 0xff));
+    assert_eq!(render_buffer[(1, 0)].bg, Color::Rgb(0x00, 0x00, 0x00));
+    assert!(render_buffer[(1, 0)].modifier.contains(Modifier::BOLD));
     // Its action label keeps the dimmed block, same as any other ribbon.
-    assert_eq!(render_buffer[(23, 0)].bg, Color::Rgb(0x5b, 0x60, 0x8c));
+    assert_eq!(render_buffer[(7, 0)].bg, Color::Rgb(0x72, 0x5a, 0x8c));
     // The Shift group's key is a block: dark text on the blue ramp end.
     assert_eq!(render_buffer[(42, 0)].bg, Color::Rgb(0x7d, 0xbc, 0xff));
     assert_eq!(render_buffer[(42, 0)].fg, Color::Rgb(0x12, 0x09, 0x1f));
@@ -408,7 +408,7 @@ fn arrow_keys_sort_left_down_up_right_ahead_of_other_keys() {
     // screen order, then every other key.
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  ←↓↑→z  Focus Pane"
+        " Ctrl +  ←|↓|↑|→|z  Focus Pane"
     );
 }
 
@@ -1138,7 +1138,7 @@ fn a_removal_under_a_pending_prefix_swaps_every_label_it_touches_for_a_count() {
 }
 
 #[test]
-fn modifier_groups_read_ctrl_alt_no_modifier_ctrl_shift_shift_super_then_the_rest() {
+fn modifier_groups_read_no_modifier_ctrl_alt_ctrl_shift_shift_super_then_the_rest() {
     let build_modifier_hint_binding = |modifier_flags, key_character: char, action_label: &str| {
         build_hint_binding(
             build_key_sequence(&[KeyChord::from_parts(
@@ -1175,9 +1175,61 @@ fn modifier_groups_read_ctrl_alt_no_modifier_ctrl_shift_shift_super_then_the_res
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 200)),
         concat!(
-            " Ctrl +  e  Ctrl  Alt +  d  Alt  g  Bare  Ctrl+Shift +  c  CtrlShift ",
+            " g  Bare  Ctrl +  e  Ctrl  Alt +  d  Alt  Ctrl+Shift +  c  CtrlShift ",
             " Shift +  b  Shift  Super +  a  Super  Ctrl+Alt +  f  CtrlAlt"
         )
+    );
+}
+
+#[test]
+fn the_group_of_keys_with_no_modifier_reads_before_every_modifier_group() {
+    let keymap_hints = build_keymap_hints(
+        vec![
+            build_hint_binding(
+                build_key_sequence(&[KeyChord::from_parts(
+                    BindingModifierFlags::CTRL,
+                    Key::Char('p'),
+                )]),
+                "Action",
+                false,
+                false,
+            ),
+            build_hint_binding(
+                build_key_sequence(&[KeyChord::from_parts(
+                    BindingModifierFlags::ALT,
+                    Key::Char('n'),
+                )]),
+                "Action",
+                false,
+                false,
+            ),
+            build_hint_binding(
+                build_key_sequence(&[build_plain_named_chord(NamedKey::Tab)]),
+                "Action",
+                false,
+                false,
+            ),
+        ],
+        &[],
+        Vec::new(),
+    );
+
+    let modifier_groups =
+        group_hint_entries(list_hint_entries(&keymap_hints, &[], HintListing::HintBar));
+    assert_eq!(
+        modifier_groups
+            .iter()
+            .map(|modifier_group| modifier_group.modifier_flags)
+            .collect::<Vec<BindingModifierFlags>>(),
+        vec![
+            BindingModifierFlags::NONE,
+            BindingModifierFlags::CTRL,
+            BindingModifierFlags::ALT,
+        ]
+    );
+    assert_eq!(
+        format_rendered_row(&render_statusline(&keymap_hints, 200)),
+        " Tab  Action  Ctrl +  p  Action  Alt +  n  Action"
     );
 }
 
@@ -1519,13 +1571,13 @@ fn the_shipped_pane_prefix_row_shows_new_and_close_first_at_40_80_and_120_column
         (40, " Ctrl +  p  PANE  ▶  n  New Pane …"),
         (
             80,
-            " Ctrl +  p  PANE  ▶  n  New Pane  x  Close Pane Tree  ←↓↑→  Focus Pane …",
+            " Ctrl +  p  PANE  ▶  n  New Pane  x  Close Pane Tree  ←|↓|↑|→  Focus Pane …",
         ),
         (
             120,
             concat!(
-                " Ctrl +  p  PANE  ▶  n  New Pane  x  Close Pane Tree  ←↓↑→  Focus Pane ",
-                " Tab  Focus Next Floating Pane  hjkl  Split Pane…"
+                " Ctrl +  p  PANE  ▶  n  New Pane  x  Close Pane Tree  ←|↓|↑|→  Focus Pane ",
+                " Tab  Focus Next Floating Pane …"
             ),
         ),
     ] {
@@ -1543,20 +1595,20 @@ fn the_shipped_pane_prefix_row_shows_new_and_close_first_at_40_80_and_120_column
 
 #[test]
 fn the_shipped_pane_prefix_rows_overflow_marker_takes_the_first_dropped_hints_column() {
-    // At 80 columns the row ends after ` ←↓↑→  Focus Pane ` at column 71. The
-    // next hint, ` Tab  Focus Next Floating Pane `, needs 31 cells, so the `…`
-    // takes column 71 and every cell after it stays blank.
+    // At 80 columns the row ends after ` ←|↓|↑|→  Focus Pane ` at column 74. The
+    // next hint, ` Tab  Focus Next Floating Pane `, does not fit, so the `…`
+    // takes column 74 and every cell after it stays blank.
     let render_buffer = render_pending_statusline(
         &build_shipped_keymap_hints(LockMode::Normal),
         &build_key_sequence(&[build_ctrl_chord('p')]),
         80,
     );
-    assert_eq!(render_buffer[(70, 0)].symbol(), " ");
-    assert_eq!(render_buffer[(71, 0)].symbol(), "…");
-    assert_eq!(render_buffer[(71, 0)].fg, Color::Rgb(0xf0, 0xec, 0xfa));
-    assert_eq!(render_buffer[(71, 0)].bg, Color::Rgb(0x00, 0x00, 0x00));
-    assert!(render_buffer[(71, 0)].modifier.contains(Modifier::BOLD));
-    for column_index in 72..80 {
+    assert_eq!(render_buffer[(73, 0)].symbol(), " ");
+    assert_eq!(render_buffer[(74, 0)].symbol(), "…");
+    assert_eq!(render_buffer[(74, 0)].fg, Color::Rgb(0xf0, 0xec, 0xfa));
+    assert_eq!(render_buffer[(74, 0)].bg, Color::Rgb(0x00, 0x00, 0x00));
+    assert!(render_buffer[(74, 0)].modifier.contains(Modifier::BOLD));
+    for column_index in 75..80 {
         assert_eq!(
             render_buffer[(column_index, 0)].symbol(),
             " ",
@@ -1566,13 +1618,13 @@ fn the_shipped_pane_prefix_rows_overflow_marker_takes_the_first_dropped_hints_co
 }
 
 #[test]
-fn the_shipped_normal_row_at_80_columns_leads_with_lock_and_the_new_and_close_prefixes() {
+fn the_shipped_normal_row_at_80_columns_leads_with_the_bare_tab() {
     assert_eq!(
         format_rendered_row(&render_statusline(
             &build_shipped_keymap_hints(LockMode::Normal),
             80
         )),
-        " Ctrl +  l  Lock  p  PANE  t  TAB  s  RESIZE  g  Mouse Select  q  Quit …"
+        " Tab  Next Tab  Ctrl +  l  Lock  p  PANE  t  TAB  s  RESIZE  g  Mouse Select …"
     );
 }
 
@@ -1584,10 +1636,9 @@ fn the_shipped_normal_row_at_178_columns_puts_the_bare_tab_ahead_of_shift_tab() 
             178
         )),
         concat!(
-            " Ctrl +  l  Lock  p  PANE  t  TAB  s  RESIZE  g  Mouse Select  q  Quit ",
-            " Alt +  f  Toggle Pane Fullscreen  n  Toggle Notification Center ",
-            " v  Upload Clipboard Image ",
-            " Tab  Next Tab…"
+            " Tab  Next Tab  Ctrl +  l  Lock  p  PANE  t  TAB  s  RESIZE  g  Mouse Select ",
+            " q  Quit  Alt +  f  Toggle Pane Fullscreen  n  Toggle Notification Center ",
+            " v  Upload Clipboard Image…"
         )
     );
 }
@@ -1710,7 +1761,7 @@ fn a_partly_rebound_direction_family_folds_only_the_keys_that_keep_its_label() {
         )),
         concat!(
             " Ctrl +  p  +20  ▶  n  New Pane  x  Close Pane Tree  ←  Resize Pane ",
-            " ↓↑→  Focus Pane  Tab  Focus Next Floating Pane …"
+            " ↓|↑|→  Focus Pane  Tab  Focus Next Floating Pane …"
         )
     );
 }
@@ -1875,7 +1926,28 @@ fn a_binding_kept_off_the_hint_bar_draws_nothing_and_counts_in_no_prefix() {
 }
 
 #[test]
-fn ribbon_key_text_pieces_end_each_longer_name_but_the_last_in_a_bar() {
+fn every_two_key_names_of_a_ribbon_are_separated_by_a_bar() {
+    assert_eq!(
+        format_ribbon_key_text(&[
+            Key::Char('h'),
+            Key::Char('j'),
+            Key::Char('k'),
+            Key::Char('l'),
+        ]),
+        "h|j|k|l"
+    );
+    assert_eq!(
+        format_ribbon_key_text(&[Key::Named(NamedKey::Left), Key::Named(NamedKey::Right)]),
+        "←|→"
+    );
+    assert_eq!(
+        format_ribbon_key_text(&[Key::Char('/'), Key::Char('h')]),
+        "/|h"
+    );
+    assert_eq!(
+        format_ribbon_key_text(&[Key::Named(NamedKey::PageUp), Key::Named(NamedKey::PageDown),]),
+        "PageUp|PageDown"
+    );
     assert_eq!(
         list_ribbon_key_text_pieces(&[
             Key::Named(NamedKey::PageUp),
@@ -1883,10 +1955,6 @@ fn ribbon_key_text_pieces_end_each_longer_name_but_the_last_in_a_bar() {
             Key::Char('f'),
         ]),
         vec!["PageUp|", "PageDown|", "f"]
-    );
-    assert_eq!(
-        list_ribbon_key_text_pieces(&[Key::Named(NamedKey::Left), Key::Char('h')]),
-        vec!["←", "h"]
     );
 }
 

@@ -471,23 +471,39 @@ fn build_client_text_rows(client: TooltipClient<'_>) -> Vec<Line<'static>> {
     vec![Line::from(client.format_origin_text())]
 }
 
-/// One row per hidden client: its chip, its label padded to one column after
-/// the widest label, and its origin text.
+/// One row per hidden client: its chip and label padded to one column after
+/// the widest chip-and-label pair, and its origin text.
 fn build_hidden_client_rows(
     hidden_clients: &[TooltipClient<'_>],
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let widest_label_cell_count = hidden_clients
-        .iter()
-        .map(|hidden_client| compute_text_display_width(hidden_client.get_label()))
-        .max()
-        .unwrap_or(0);
-    let label_field_cell_count = widest_label_cell_count + 1;
-    hidden_clients
+    let row_cell_counts: Vec<(usize, usize)> = hidden_clients
         .iter()
         .map(|hidden_client| {
+            let chip_cell_count = build_client_chip_text(
+                hidden_client.get_color_index(),
+                hidden_client.is_viewer(),
+                theme.compute_client_color(hidden_client.get_color_index()),
+            )
+            .spans
+            .iter()
+            .map(|span| compute_text_display_width(&span.content))
+            .sum();
+            let label_cell_count = compute_text_display_width(hidden_client.get_label());
+            (chip_cell_count, label_cell_count)
+        })
+        .collect();
+    let widest_row_cell_count = row_cell_counts
+        .iter()
+        .map(|(chip_cell_count, label_cell_count)| chip_cell_count + label_cell_count)
+        .max()
+        .unwrap_or(0);
+    let field_cell_count = widest_row_cell_count + 1;
+    hidden_clients
+        .iter()
+        .zip(row_cell_counts)
+        .map(|(hidden_client, (chip_cell_count, label_cell_count))| {
             let label = hidden_client.get_label();
-            let label_cell_count = compute_text_display_width(label);
             let client_color = theme.compute_client_color(hidden_client.get_color_index());
             let mut spans = build_client_chip_text(
                 hidden_client.get_color_index(),
@@ -496,9 +512,9 @@ fn build_hidden_client_rows(
             )
             .spans;
             spans.push(Span::raw(label.to_owned()));
-            spans.push(Span::raw(
-                " ".repeat(label_field_cell_count.saturating_sub(label_cell_count)),
-            ));
+            spans.push(Span::raw(" ".repeat(
+                field_cell_count.saturating_sub(chip_cell_count + label_cell_count),
+            )));
             spans.push(Span::raw(hidden_client.format_origin_text()));
             Line::from(spans)
         })

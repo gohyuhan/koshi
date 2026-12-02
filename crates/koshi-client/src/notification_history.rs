@@ -25,7 +25,7 @@
 //! preview: an entry the viewer posts, an entry a `NotificationPosted` brings,
 //! and an entry newer than every entry taken before from the same session
 //! queue. The entries of the first queue the viewer takes from a session
-//! preview nothing, and neither does an entry whose subject is this viewer's
+//! enter the history as read and preview nothing, and neither does an entry whose subject is this viewer's
 //! current client or the client it replaced: a viewer that dials again does
 //! not toast its own `bob (2) disconnected` and `bob (2) reconnected`.
 //!
@@ -241,6 +241,8 @@ pub(crate) struct NotificationHistory {
     dropped_entry_count: u64,
     /// How many of the newest entries arrived since the center last opened,
     /// at most the entries the history holds. `0` while the center is open.
+    /// The entries of the first queue taken from an owner enter as read
+    /// history and do not count.
     unread_entry_count: usize,
     /// Whether the session runs on this viewer's machine. Such a history
     /// holds no entry of the viewer's own queue that has the severity and
@@ -327,6 +329,8 @@ impl NotificationHistory {
     }
 
     /// How many of the newest entries arrived since the center last opened.
+    /// The entries of the first queue taken from an owner enter as read
+    /// history and do not count.
     #[must_use]
     pub(crate) fn get_unread_entry_count(&self) -> usize {
         self.unread_entry_count
@@ -738,7 +742,7 @@ impl NotificationHistory {
             .post_core_entry(severity, text, None, post_count, created_at)
             .clone();
         let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
-        self.take_arrival(posted_entry, held_entry_index, should_show_toasts);
+        self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
     }
 
     /// Take `notification_queue`, the queue of session `session_id`, as an
@@ -751,7 +755,9 @@ impl NotificationHistory {
     /// queue's fields, and any other entry is added there. Every entry that is
     /// not newer changes nothing, and one the history no longer holds stays
     /// out. A queue of another epoch keeps every entry the history holds and
-    /// adds all of its own.
+    /// adds all of its own. The entries of the first queue taken from an
+    /// owner enter the history as read, older than every entry it already
+    /// holds and in queue order, and add nothing to the unread count.
     ///
     /// Example: the viewer read the session's `Warning` `koshi.kdl: unknown
     /// key` ×1. A `Resync` that carries it ×2 moves it to the newest place as
@@ -833,6 +839,7 @@ impl NotificationHistory {
             .map_or(0, |merged_through: MergedThrough| {
                 merged_through.sequence.saturating_add(1)
             });
+        let mut first_queue_entries = Vec::new();
         for queued_entry in notification_queue.list_queued_entries() {
             let received_entry = sanitize_received_entry(queued_entry.clone());
             self.count_skipped_sequences(&received_entry, &mut next_expected_sequence);
@@ -851,7 +858,20 @@ impl NotificationHistory {
                 && received_entry
                     .find_subject_pane_id()
                     .is_none_or(is_waiting_pane_out_of_view);
-            self.take_arrival(received_entry, held_entry_index, should_preview_entry);
+            if is_first_queue_of_owner {
+                first_queue_entries.push(received_entry);
+            } else {
+                self.take_arrival(
+                    received_entry,
+                    held_entry_index,
+                    should_preview_entry,
+                    false,
+                );
+            }
+        }
+        for received_entry in first_queue_entries.into_iter().rev() {
+            let held_entry_index = self.find_merged_entry_index(received_entry.notification_id);
+            self.take_arrival(received_entry, held_entry_index, false, true);
         }
         let held_pane_ids: HashSet<PaneId> = held_panes
             .iter()
@@ -943,6 +963,7 @@ impl NotificationHistory {
                 sanitize_received_entry(posted_entry),
                 held_entry_index,
                 should_preview_entry,
+                false,
             );
         }
         Ok(())
@@ -996,7 +1017,7 @@ impl NotificationHistory {
             )
             .clone();
         let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
-        self.take_arrival(posted_entry, held_entry_index, should_show_toasts);
+        self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
     }
 
     /// The download offer the entry `notification_id` asks about, or `None`
@@ -1101,17 +1122,19 @@ impl NotificationHistory {
     }
 
     /// Put `arrived_entry` at the newest place
-    /// ([`push_merged_entry`](Self::push_merged_entry)). `held_entry_index` is
-    /// the index of the entry held under `arrived_entry`'s id, or `None` when
-    /// the history holds none. A held entry moves there with `arrived_entry`'s
-    /// fields, and any other entry is added there. A held entry the center
-    /// selected stays selected. With `should_show_toasts`, the arrival queues
-    /// a toast preview while the center is not open.
+    /// ([`push_merged_entry`](Self::push_merged_entry)), or at the oldest
+    /// place when `is_history`. `held_entry_index` is the index of the entry
+    /// held under `arrived_entry`'s id, or `None` when the history holds
+    /// none. A held entry moves there with `arrived_entry`'s fields, and any
+    /// other entry is added there. A held entry the center selected stays
+    /// selected. With `should_show_toasts`, the arrival queues a toast preview
+    /// while the center is not open.
     fn take_arrival(
         &mut self,
         arrived_entry: NotificationEntry,
         held_entry_index: Option<usize>,
         should_show_toasts: bool,
+        is_history: bool,
     ) {
         let selected_notification_id = self
             .notification_center
@@ -1120,14 +1143,15 @@ impl NotificationHistory {
         if let Some(held_entry_index) = held_entry_index {
             self.remove_merged_entry_at(held_entry_index);
         }
-        self.push_merged_entry(arrived_entry, should_show_toasts);
+        self.push_merged_entry(arrived_entry, should_show_toasts, is_history);
         if selected_notification_id == Some(arrived_notification_id) {
             self.set_selected_notification_id(selected_notification_id);
         }
     }
 
     /// Add `arrived_entry` at the newest place, as an unread entry while the
-    /// center is not open. An open center that selects no entry selects
+    /// center is not open, or at the oldest place when `is_history` without
+    /// changing the unread count. An open center that selects no entry selects
     /// `arrived_entry`.
     ///
     /// In a history of a local session, a session `arrived_entry` from koshi
@@ -1144,7 +1168,12 @@ impl NotificationHistory {
     /// toast preview ([`NotificationToastQueue::queue_preview`]). Otherwise a
     /// preview that shows `arrived_entry`'s id takes `arrived_entry` as its
     /// copy.
-    fn push_merged_entry(&mut self, arrived_entry: NotificationEntry, should_preview: bool) {
+    fn push_merged_entry(
+        &mut self,
+        arrived_entry: NotificationEntry,
+        should_preview: bool,
+        is_history: bool,
+    ) {
         if self.is_session_local
             && matches!(
                 arrived_entry.notification_id.owner,
@@ -1171,6 +1200,23 @@ impl NotificationHistory {
                 self.notification_toast
                     .repoint_previews(&replaced_ids, &arrived_entry);
             }
+        }
+        if is_history {
+            if self.merged_entries.count_center_entries() == MAX_MERGED_NOTIFICATION_COUNT {
+                self.dropped_entry_count += 1;
+                self.revision += 1;
+                return;
+            }
+            if let Some(center_state) = self.find_open_center_state() {
+                center_state
+                    .selected_notification_id
+                    .get_or_insert(arrived_entry.notification_id);
+            }
+            self.merged_entries.add_oldest_center_entry(
+                NotificationCenterEntry::from_notification_entry(arrived_entry),
+            );
+            self.revision += 1;
+            return;
         }
         if self.merged_entries.count_center_entries() == MAX_MERGED_NOTIFICATION_COUNT
             && !self.evict_oldest_entry()

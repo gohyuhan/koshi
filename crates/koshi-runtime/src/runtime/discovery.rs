@@ -65,6 +65,7 @@ impl Server {
                 lock_mode: client.get_lock_mode(),
                 origin: client.get_origin(),
                 pane_area: client.get_reported_pane_area(),
+                terminal_focus: client.get_terminal_focus(),
             })
             .collect();
 

@@ -347,7 +347,7 @@ fn resolve_command_targets(
         command.get_target_pane_id(),
         command.get_target_tab_reference(),
         command.get_target_client_id(),
-        command.list_session_choice_flags(),
+        command.list_target_choice_flags(),
         discovered_sessions,
     )?;
     let target_tab_id = resolve_command_tab(command, session_overview, in_session_context)?;
@@ -535,7 +535,7 @@ pub(crate) fn select_only_session<'a>(
 /// session unasked ([`Discovered::is_complete`]), the command is refused.
 ///
 /// A count rule refusal names `session_choice_flags`, the verb's own flags
-/// that pick a session ([`CliCommand::list_session_choice_flags`]): `koshi
+/// that pick a session ([`CliCommand::list_target_choice_flags`]): `koshi
 /// lock` with two sessions running gives `several sessions are running; name
 /// one with --client <client-id>`.
 fn select_target_session<'a>(

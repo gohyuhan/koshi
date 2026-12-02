@@ -35,12 +35,12 @@
 use std::time::{Instant, SystemTime};
 
 use koshi_core::attention::{Attention, AttentionReason, MIN_ATTENTION_COMMAND_SECONDS};
+use koshi_core::client::TerminalFocus;
 use koshi_core::event::{
     Event, PaneAttentionCleared, PaneAttentionRaised, PaneCommandFinished, PaneCommandStarted,
 };
 use koshi_core::ids::{ClientId, PaneId};
 use koshi_core::notification::NotificationSubject;
-use koshi_session::client::TerminalFocus;
 use koshi_terminal::engine::TimedProgramFact;
 use koshi_terminal::state::{ProgramFact, ProgramStatusFact};
 

@@ -456,7 +456,7 @@ pub struct ActionMetadata {
     /// The hint bar's label for the action in place of `display_name`, or
     /// `None` to show `display_name`. The four actions of one direction family
     /// share one label: `focus-pane-left`, `-down`, `-up` and `-right` all read
-    /// `Focus Pane`, and their keys fold into one ribbon (`←↓↑→ Focus Pane`).
+    /// `Focus Pane`, and their keys fold into one ribbon (`←|↓|↑|→ Focus Pane`).
     pub hint_label: Option<&'static str>,
     /// Where the action's key sorts in its modifier group of the hint bar.
     pub hint_tier: HintTier,

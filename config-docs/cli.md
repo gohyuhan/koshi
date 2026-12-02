@@ -502,7 +502,9 @@ count. In JSON, an absent value is `null`, a list of ids is the whole list,
 and a size, a rectangle, or a cell is an object of numbers:
 `"viewport_size": {"column_count": 120, "row_count": 40}`. `koshi inspect
 client --format json` writes `pane_area` as `null` for no report,
-`"starving"`, or a size object, and `origin` as `"local"` or `"remote"`.
+`"starving"`, or a size object, `origin` as `"local"` or `"remote"`, and
+`terminal_focus` as `"focused"`, `"unfocused"` or `"unreported"`. The table
+prints the same two words in the `origin` and `terminal_focus` rows.
 
 `koshi list-clients` and `koshi inspect client` print each client's `number`
 and `label` after its id. No two clients attached to one session have the
@@ -1943,7 +1945,8 @@ session directory   ok       sessions are advertised in /tmp/koshi-1000 (mode 70
 remote access       ok       koshi.kdl names no remote listen address, and this machine holds 0 standing grants                                                  -
 remote listener     ok       no koshi is running, so nothing is listening                                                                                        -
 remote connections  ok       no koshi is running, so nothing from another machine is connected                                                                   -
-uploads             ok       14 folders, 312 MB; each is deleted 30 days after it arrived                                                                        -
+uploads             ok       14 folders, 312 MB, 2 unfinished (12 MB); each is deleted 30 days after it arrived                                                   -
+terminal focus      ok       no router runs; no client to check                                                                                                  -
 ```
 
 The verdict column reads:
@@ -1973,11 +1976,15 @@ The checks run in this order:
 | `remote access` | `koshi.kdl`'s remote listen address, and how many access grants still stand |
 | `remote listener` | The address the running router read when it started, whether it serves on it, the fingerprint of the certificate it presents, and whether `koshi.kdl` names that address now |
 | `remote connections` | How many open connections the running router holds from another machine |
-| `uploads` | How many finished uploads the uploads folder of this machine holds, their size, and `koshi.kdl`'s `file-transfer.upload-cleanup-days` |
+| `uploads` | How many finished and unfinished uploads the uploads folder of this machine holds, their sizes, and `koshi.kdl`'s `file-transfer.upload-cleanup-days` |
+| `terminal focus` | The terminal focus each attached client last reported, and whether a client sends no focus reports |
 
 The `router log file` and `session directory` rows report facts and rate
 nothing. The `uploads` row reads `warn` when the uploads folder could not be
-read, and rates nothing else. The `remote connections` row reads `warn` when the running router
+read, and rates nothing else. The `terminal focus` row reads `warn` once for
+each attached client whose terminal sends no focus report, and names that
+client. It reads `ok` when every attached client reports its focus, when no
+client is attached, and when no router runs. The `remote connections` row reads `warn` when the running router
 did not answer, and rates nothing else. The `session log file` row reads
 `warn` when `KOSHI` is set and the rest of the pane identity is missing or
 malformed. The `remote access` row rates one thing: it reads `warn` when the

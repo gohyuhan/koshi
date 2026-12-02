@@ -3,7 +3,7 @@
 //! `--since` window: exact JSON schema snapshots (the stable scripting surface)
 //! and exact table/field renderings, all over fixed fake data.
 
-use koshi_core::client::ClientOrigin;
+use koshi_core::client::{ClientOrigin, TerminalFocus};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -159,6 +159,7 @@ fn build_test_client_discovery() -> ClientDiscovery {
         lock_mode: LockMode::Normal,
         origin: ClientOrigin::Local { is_same_user: true },
         pane_area: None,
+        terminal_focus: TerminalFocus::Unreported,
     }
 }
 
@@ -422,6 +423,7 @@ fn client_json_schema_is_stable() {
   "focused_pane_id": null,
   "lock_mode": "normal",
   "origin": "local",
+  "terminal_focus": "unreported",
   "pane_area": null
 }
 "#;
@@ -457,6 +459,7 @@ fn a_reported_pane_area_json_is_the_size_object() {
   "focused_pane_id": null,
   "lock_mode": "normal",
   "origin": "local",
+  "terminal_focus": "unreported",
   "pane_area": {
     "column_count": 100,
     "row_count": 30
@@ -541,7 +544,9 @@ fn every_lock_mode_prints_its_keymap_name_in_the_table_and_in_json() {
                 .expect("the record is JSON");
 
         assert_eq!(
-            rendered_table.lines().last(),
+            rendered_table
+                .lines()
+                .find(|rendered_line| rendered_line.starts_with("lock: ")),
             Some(format!("lock: {expected_mode_word}").as_str())
         );
         assert_eq!(
@@ -800,10 +805,36 @@ pane_area: -
 active_tab: tab-00000000-0000-0000-0000-000000000001
 focused_pane: -
 lock: normal
+origin: local
+terminal_focus: unreported
 ";
     assert_eq!(
         render_client(&build_test_client_discovery(), OutputFormat::Table),
         expected_text
+    );
+}
+
+#[test]
+fn inspect_client_prints_the_terminal_focus_after_the_origin() {
+    let rendered_text = render_client(&build_test_client_discovery(), OutputFormat::Table);
+    let rendered_rows: Vec<&str> = rendered_text.lines().collect();
+    assert_eq!(
+        &rendered_rows[rendered_rows.len() - 2..],
+        &["origin: local", "terminal_focus: unreported"]
+    );
+
+    let focused_client_discovery = ClientDiscovery {
+        terminal_focus: TerminalFocus::Focused,
+        ..build_test_client_discovery()
+    };
+    let focused_client_json: serde_json::Value = serde_json::from_str(&render_client(
+        &focused_client_discovery,
+        OutputFormat::Json,
+    ))
+    .expect("the record is JSON");
+    assert_eq!(
+        focused_client_json["terminal_focus"],
+        serde_json::json!("focused")
     );
 }
 
@@ -826,6 +857,8 @@ pane_area: starving
 active_tab: tab-00000000-0000-0000-0000-000000000001
 focused_pane: -
 lock: normal
+origin: local
+terminal_focus: unreported
 "#
     );
 }
@@ -852,6 +885,8 @@ pane_area: 100x30
 active_tab: tab-00000000-0000-0000-0000-000000000001
 focused_pane: -
 lock: normal
+origin: local
+terminal_focus: unreported
 "#
     );
 }
@@ -2094,8 +2129,8 @@ id                                         tab                                  
 pane-00000000-0000-0000-0000-000000000001  tab-00000000-0000-0000-0000-000000000001  -              session-00000000-0000-0000-0000-000000000001  htop   /home/user  htop --tree  running  1
 
 clients
-id                                           number  label          session                                       attached_at           viewport  pane_area  active_tab                                focused_pane  lock
-client-00000000-0000-0000-0000-000000000001  12      C-swift-otter  session-00000000-0000-0000-0000-000000000001  1970-01-01T00:20:34Z  120x40    -          tab-00000000-0000-0000-0000-000000000001  -             normal
+id                                           number  label          session                                       attached_at           viewport  pane_area  active_tab                                focused_pane  lock    origin  terminal_focus
+client-00000000-0000-0000-0000-000000000001  12      C-swift-otter  session-00000000-0000-0000-0000-000000000001  1970-01-01T00:20:34Z  120x40    -          tab-00000000-0000-0000-0000-000000000001  -             normal  local   unreported
 
 ";
     assert_eq!(
@@ -2117,7 +2152,7 @@ panes
 id  tab  floating_pane  session  title  cwd  command  state  focused_by
 
 clients
-id  number  label  session  attached_at  viewport  pane_area  active_tab  focused_pane  lock
+id  number  label  session  attached_at  viewport  pane_area  active_tab  focused_pane  lock  origin  terminal_focus
 
 ";
     assert_eq!(render_dump_state(&[], OutputFormat::Table), expected_text);
@@ -2148,8 +2183,8 @@ id                                         tab                                  
 pane-00000000-0000-0000-0000-000000000001  tab-00000000-0000-0000-0000-000000000001  -              session-00000000-0000-0000-0000-000000000001  htop   /home/user  mysql ***  running  1
 
 clients
-id                                           number  label          session                                       attached_at           viewport  pane_area  active_tab                                focused_pane  lock
-client-00000000-0000-0000-0000-000000000001  12      C-swift-otter  session-00000000-0000-0000-0000-000000000001  1970-01-01T00:20:34Z  120x40    -          tab-00000000-0000-0000-0000-000000000001  -             normal
+id                                           number  label          session                                       attached_at           viewport  pane_area  active_tab                                focused_pane  lock    origin  terminal_focus
+client-00000000-0000-0000-0000-000000000001  12      C-swift-otter  session-00000000-0000-0000-0000-000000000001  1970-01-01T00:20:34Z  120x40    -          tab-00000000-0000-0000-0000-000000000001  -             normal  local   unreported
 
 "#
     );
@@ -2186,9 +2221,9 @@ pane-00000000-0000-0000-0000-000000000001  tab-00000000-0000-0000-0000-000000000
 pane-00000000-0000-0000-0000-000000000001  tab-00000000-0000-0000-0000-000000000001  -              session-00000000-0000-0000-0000-000000000001  htop   /home/user  htop --tree  running  1
 
 clients
-id                                           number  label          session                                       attached_at           viewport  pane_area  active_tab                                focused_pane  lock
-client-00000000-0000-0000-0000-000000000001  12      C-swift-otter  session-00000000-0000-0000-0000-000000000001  1970-01-01T00:20:34Z  120x40    -          tab-00000000-0000-0000-0000-000000000001  -             normal
-client-00000000-0000-0000-0000-000000000001  12      C-swift-otter  session-00000000-0000-0000-0000-000000000001  1970-01-01T00:20:34Z  120x40    -          tab-00000000-0000-0000-0000-000000000001  -             normal
+id                                           number  label          session                                       attached_at           viewport  pane_area  active_tab                                focused_pane  lock    origin  terminal_focus
+client-00000000-0000-0000-0000-000000000001  12      C-swift-otter  session-00000000-0000-0000-0000-000000000001  1970-01-01T00:20:34Z  120x40    -          tab-00000000-0000-0000-0000-000000000001  -             normal  local   unreported
+client-00000000-0000-0000-0000-000000000001  12      C-swift-otter  session-00000000-0000-0000-0000-000000000001  1970-01-01T00:20:34Z  120x40    -          tab-00000000-0000-0000-0000-000000000001  -             normal  local   unreported
 
 "#
     );
@@ -2240,6 +2275,7 @@ fn dump_state_json_is_an_array_of_whole_overviews() {
                 "focused_pane_id": null,
                 "lock_mode": "normal",
                 "origin": "local",
+                "terminal_focus": "unreported",
                 "pane_area": null
             }]
         }])

@@ -1757,7 +1757,6 @@ fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_m
     let remote_attach: RemoteClientFrame = serving_frame_reader
         .recv()
         .expect("the serving machine's Attach arrives");
-    // The session's Attach goes up after the Hello answer arrives.
     let hello_answer_sent_at = Instant::now();
     serving_frame_writer
         .send(&RemoteServerFrame::Bridged {
@@ -1892,6 +1891,122 @@ fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_m
         "the second ping after the Commit came {second_commit_ping_delay:?} after the Prepare answer"
     );
     assert_eq!(joined_ids, (client_id, session_id));
+}
+
+#[test]
+fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
+    let (client_connection, serving_connection) = connect_test_socket_pair();
+    let (client_frame_reader, client_frame_writer) = client_connection.split();
+    let (mut serving_frame_reader, mut serving_frame_writer) = serving_connection.split();
+    serving_frame_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+    let client_id = ClientId::new();
+    let session_id = SessionId::new();
+    let (join_result_sender, join_result_receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let join_result = join_remote_session(
+            remote_client::RemoteLink {
+                frame_reader: client_frame_reader,
+                frame_writer: client_frame_writer,
+            },
+            "host:7654",
+            ConnectionToken::generate(),
+            &SessionSelector::SessionId(session_id),
+            None,
+            None,
+            TEXT_ONLY_ATTACH_SETTINGS,
+            None,
+            None,
+            None,
+            false,
+            MIN_LINK_TIMEOUT_MS,
+        );
+        let _ = join_result_sender.send(join_result.map(|joined_session| {
+            (
+                joined_session.attach_answer.client_id,
+                joined_session.attach_answer.session_id,
+            )
+        }));
+    });
+
+    let remote_attach: RemoteClientFrame = serving_frame_reader
+        .recv()
+        .expect("the serving machine's Attach arrives");
+    let session_prepare: IpcRequest = serving_frame_reader
+        .recv()
+        .expect("the session's Prepare arrives before the Hello answer is written");
+
+    assert_eq!(
+        remote_attach,
+        RemoteClientFrame::Attach {
+            session_selector: SessionSelector::SessionId(session_id),
+            link_timeout_ms: Some(MIN_LINK_TIMEOUT_MS),
+        }
+    );
+    assert_eq!(
+        session_prepare,
+        build_attach_prepare_request(
+            None,
+            None,
+            TEXT_ONLY_ATTACH_SETTINGS,
+            None,
+            Some(MIN_LINK_TIMEOUT_MS),
+            None,
+            None,
+            false,
+        )
+    );
+
+    serving_frame_writer
+        .send(&RemoteServerFrame::Bridged {
+            transfer_ticket: None,
+        })
+        .expect("the Bridged frame is written");
+    serving_frame_writer
+        .send(&IpcResponse {
+            request_id: Some(1),
+            answer_result: build_accepted_hello_result(),
+        })
+        .expect("the Hello answer is written");
+    serving_frame_writer
+        .send(&IpcResponse {
+            request_id: Some(2),
+            answer_result: IpcResult::Prepared,
+        })
+        .expect("the Prepare answer is written");
+    let session_commit: IpcRequest = serving_frame_reader
+        .recv()
+        .expect("the session's Commit arrives");
+    serving_frame_writer
+        .send(&IpcResponse {
+            request_id: Some(3),
+            answer_result: build_attached_result(client_id, session_id, None, None),
+        })
+        .expect("the Commit answer is written");
+    let answer_receipt: IpcRequest = serving_frame_reader
+        .recv()
+        .expect("the answer receipt arrives");
+
+    assert_eq!(
+        session_commit,
+        IpcRequest {
+            request_id: 3,
+            request_kind: IpcRequestKind::Commit,
+        }
+    );
+    assert_eq!(
+        answer_receipt,
+        IpcRequest {
+            request_id: 4,
+            request_kind: IpcRequestKind::AttachAnswerReceived,
+        }
+    );
+    assert_eq!(
+        join_result_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the join ends")
+            .expect("the session joins"),
+        (client_id, session_id)
+    );
 }
 
 #[test]

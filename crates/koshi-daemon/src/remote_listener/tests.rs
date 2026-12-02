@@ -951,7 +951,11 @@ fn one_admitted_connection_lists_and_then_attaches() {
 
     assert_eq!(
         summarize_attached_session(attached_session),
-        Some((located_session, build_test_remote_caller(), Some(30_000)))
+        SummarizedFramesEnd::SessionReached(
+            located_session,
+            build_test_remote_caller(),
+            Some(30_000)
+        )
     );
     assert_eq!(
         parse_remote_server_frames(&writer.written_frame_bytes),
@@ -997,7 +1001,10 @@ fn a_second_hello_on_an_admitted_connection_is_refused() {
         &router_events_sender,
     );
 
-    assert_eq!(summarize_attached_session(attached_session), None);
+    assert_eq!(
+        summarize_attached_session(attached_session),
+        SummarizedFramesEnd::Refused
+    );
     assert_eq!(
         parse_remote_server_frames(&writer.written_frame_bytes),
         vec![RemoteServerFrame::Refused {
@@ -1029,7 +1036,10 @@ fn the_hello_of_koshi_0_4_0_on_an_admitted_connection_is_refused() {
         &router_events_sender,
     );
 
-    assert_eq!(summarize_attached_session(attached_session), None);
+    assert_eq!(
+        summarize_attached_session(attached_session),
+        SummarizedFramesEnd::Refused
+    );
     assert_eq!(
         parse_remote_server_frames(&writer.written_frame_bytes),
         vec![RemoteServerFrame::Refused {
@@ -1069,28 +1079,43 @@ fn build_test_session_opening(located_session: LocatedSession) -> RemoteSessionO
     }
 }
 
-/// What [`process_admitted_remote_frames`] returned, as the session, the
-/// caller and the link timeout. Panics on an opening that holds a transfer
-/// place wait: no stand-in dispatcher of these tests answers with one.
-fn summarize_attached_session(
-    attached_session: Option<(RemoteSessionOpening, Option<u32>)>,
-) -> Option<(LocatedSession, RemoteCaller, Option<u32>)> {
-    let (remote_session_opening, link_timeout_ms) = attached_session?;
-    assert!(
-        remote_session_opening.transfer_place_wait.is_none(),
-        "no stand-in answer holds a transfer place wait"
-    );
-    Some((
-        remote_session_opening.located_session,
-        remote_session_opening.remote_caller,
-        link_timeout_ms,
-    ))
+/// What [`process_admitted_remote_frames`] returned, with an opening read as
+/// its session, its caller and its link timeout.
+#[derive(Debug, PartialEq)]
+enum SummarizedFramesEnd {
+    /// [`AdmittedFramesEnd::SessionReached`].
+    SessionReached(LocatedSession, RemoteCaller, Option<u32>),
+    /// [`AdmittedFramesEnd::Refused`].
+    Refused,
+    /// [`AdmittedFramesEnd::Ended`].
+    Ended,
+}
+
+/// `frames_end` as a [`SummarizedFramesEnd`]. Panics on an opening that
+/// holds a transfer place wait: no stand-in dispatcher of these tests answers
+/// with one.
+fn summarize_attached_session(frames_end: AdmittedFramesEnd) -> SummarizedFramesEnd {
+    match frames_end {
+        AdmittedFramesEnd::SessionReached(remote_session_opening, link_timeout_ms) => {
+            assert!(
+                remote_session_opening.transfer_place_wait.is_none(),
+                "no stand-in answer holds a transfer place wait"
+            );
+            SummarizedFramesEnd::SessionReached(
+                remote_session_opening.located_session,
+                remote_session_opening.remote_caller,
+                link_timeout_ms,
+            )
+        }
+        AdmittedFramesEnd::Refused => SummarizedFramesEnd::Refused,
+        AdmittedFramesEnd::Ended => SummarizedFramesEnd::Ended,
+    }
 }
 
 /// What [`process_admitted_remote_frames`] did with one admitted Attach.
 struct ServedAttach {
     /// What the frame loop returned, as [`summarize_attached_session`] gives it.
-    attached_session: Option<(LocatedSession, RemoteCaller, Option<u32>)>,
+    attached_session: SummarizedFramesEnd,
     /// Every frame the frame loop wrote.
     written_server_frames: Vec<RemoteServerFrame>,
     /// How many times the frame loop asked the dispatcher where the session
@@ -1170,7 +1195,7 @@ fn an_attach_the_dispatcher_refuses_ends_the_connection_unattached() {
     let served_attach =
         serve_attach_against_locate_answer(Err(LocateRefusal::NotReached), Some(30_000));
 
-    assert_eq!(served_attach.attached_session, None);
+    assert_eq!(served_attach.attached_session, SummarizedFramesEnd::Refused);
     assert_eq!(
         served_attach.written_server_frames,
         vec![RemoteServerFrame::Refused {
@@ -1186,7 +1211,7 @@ fn an_attach_arriving_while_the_router_restarts_is_refused_with_the_restarting_s
     let served_attach =
         serve_attach_against_locate_answer(Err(LocateRefusal::RouterRestarting), Some(30_000));
 
-    assert_eq!(served_attach.attached_session, None);
+    assert_eq!(served_attach.attached_session, SummarizedFramesEnd::Refused);
     assert_eq!(
         served_attach.written_server_frames,
         vec![RemoteServerFrame::Refused {
@@ -1206,11 +1231,11 @@ fn an_attach_the_dispatcher_locates_hands_back_the_located_session_and_its_link_
 
     assert_eq!(
         served_attach.attached_session,
-        Some((
+        SummarizedFramesEnd::SessionReached(
             located_session,
             build_test_remote_caller(),
             Some(MIN_LINK_TIMEOUT_MS)
-        ))
+        )
     );
     assert_eq!(served_attach.written_server_frames, Vec::new());
     assert_eq!(served_attach.locate_ask_count, 1);
@@ -1223,7 +1248,7 @@ fn an_attach_naming_a_link_timeout_below_the_minimum_is_refused_before_the_dispa
         Some(MIN_LINK_TIMEOUT_MS - 1),
     );
 
-    assert_eq!(served_attach.attached_session, None);
+    assert_eq!(served_attach.attached_session, SummarizedFramesEnd::Refused);
     assert_eq!(
         served_attach.written_server_frames,
         vec![RemoteServerFrame::Refused {
@@ -1245,7 +1270,7 @@ fn an_attach_naming_no_link_timeout_hands_back_none_for_it() {
 
     assert_eq!(
         served_attach.attached_session,
-        Some((located_session, build_test_remote_caller(), None))
+        SummarizedFramesEnd::SessionReached(located_session, build_test_remote_caller(), None)
     );
     assert_eq!(served_attach.written_server_frames, Vec::new());
     assert_eq!(served_attach.locate_ask_count, 1);
@@ -1278,7 +1303,10 @@ fn bytes_an_admitted_connection_sends_that_are_not_a_frame_are_refused() {
         &router_events_sender,
     );
 
-    assert_eq!(summarize_attached_session(attached_session), None);
+    assert_eq!(
+        summarize_attached_session(attached_session),
+        SummarizedFramesEnd::Refused
+    );
     assert_eq!(
         parse_remote_server_frames(&writer.written_frame_bytes),
         vec![RemoteServerFrame::Refused {
@@ -1308,7 +1336,10 @@ fn an_admitted_connection_that_hangs_up_is_answered_with_nothing() {
         &router_events_sender,
     );
 
-    assert_eq!(summarize_attached_session(attached_session), None);
+    assert_eq!(
+        summarize_attached_session(attached_session),
+        SummarizedFramesEnd::Ended
+    );
     assert_eq!(
         writer.written_frame_bytes,
         Vec::<u8>::new(),
@@ -1339,7 +1370,10 @@ fn an_admitted_connection_ends_unanswered_when_the_dispatcher_is_gone() {
         &router_events_sender,
     );
 
-    assert_eq!(summarize_attached_session(attached_session), None);
+    assert_eq!(
+        summarize_attached_session(attached_session),
+        SummarizedFramesEnd::Ended
+    );
     assert_eq!(writer.written_frame_bytes, Vec::<u8>::new());
 }
 
@@ -3049,10 +3083,76 @@ mod bridge_round_trip {
     }
 
     #[test]
+    fn an_attach_whose_prepare_arrives_with_it_reaches_the_session_after_the_hello() {
+        let runtime_directory = build_test_runtime_directory();
+        let session_id = SessionId::new();
+        let socket_address = compute_socket_address(runtime_directory.path(), session_id);
+        let listener = Listener::bind(&socket_address).expect("bind the stand-in session");
+        EndpointFile {
+            socket_address,
+            connection_token: ConnectionToken::generate(),
+            process_id: 5000,
+        }
+        .write_to_path(&EndpointFile::resolve_endpoint_file_path(
+            runtime_directory.path(),
+            session_id,
+        ))
+        .expect("the endpoint file is written");
+        let (received_frame_sender, received_frame_receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let session_connection = listener.accept().expect("accept the router's bridge");
+            let (mut session_reader, _session_writer) = session_connection.split();
+            session_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+            let mut received_frames = Vec::new();
+            for _ in 0..2 {
+                received_frames.push(
+                    session_reader
+                        .recv::<IpcRequest>()
+                        .expect("a frame arrives"),
+                );
+            }
+            let _ = received_frame_sender.send(received_frames);
+        });
+        let test_remote_listener = start_test_remote_listener(LocatedSession {
+            runtime_directory: runtime_directory.path().to_path_buf(),
+            session_id,
+        });
+        let remote_client::RemoteLink {
+            frame_reader: _frame_reader,
+            mut frame_writer,
+        } = connect_test_remote_client(&test_remote_listener);
+        let expected_prepare = IpcRequest {
+            request_id: 2,
+            request_kind: IpcRequestKind::Prepare(Box::new(IpcRequestKind::Discovery)),
+        };
+        frame_writer
+            .send(&RemoteClientFrame::Attach {
+                session_selector: SessionSelector::SessionId(session_id),
+                link_timeout_ms: Some(30_000),
+            })
+            .expect("the Attach is written");
+        frame_writer
+            .send(&expected_prepare)
+            .expect("the Prepare follows at once");
+
+        let received_frames = received_frame_receiver
+            .recv_timeout(BRIDGE_END_TIMEOUT_DURATION)
+            .expect("the session reads the Hello and the Prepare");
+        assert_eq!(received_frames.len(), 2);
+        assert_eq!(received_frames[0].request_id, 1);
+        let IpcRequestKind::Hello { .. } = received_frames[0].request_kind else {
+            panic!("the first frame is not the router's Hello");
+        };
+        assert_eq!(received_frames[1], expected_prepare);
+    }
+
+    #[test]
     fn an_attach_to_a_session_that_cannot_be_opened_reads_as_that_session_not_answering() {
         // The located session advertises no endpoint file and is not replacing
-        // its image: the caller reads that the session did not answer, and the
-        // connection is reported ended.
+        // its image. The caller sends its Prepare with the Attach, and the
+        // Prepare is never read: the caller still reads that the session did
+        // not answer, and the connection is reported ended once the caller
+        // closes it.
         let runtime_directory = build_test_runtime_directory();
         let session_id = SessionId::new();
         let test_remote_listener = start_test_remote_listener(LocatedSession {
@@ -3061,12 +3161,18 @@ mod bridge_round_trip {
         });
         let remote_link = connect_test_remote_client(&test_remote_listener);
 
-        let (mut reader, _writer) = remote_client::attach_remote_session(
+        let (mut reader, mut writer) = remote_client::attach_remote_session(
             remote_link,
             SessionSelector::SessionId(session_id),
             Duration::from_secs(30),
         )
         .expect("the attach request is written");
+        writer
+            .send(&IpcRequest {
+                request_id: 2,
+                request_kind: IpcRequestKind::Prepare(Box::new(IpcRequestKind::Discovery)),
+            })
+            .expect("the Prepare follows the Attach at once");
         let forwarded_answer_result = remote_client::read_forwarded_hello_answer(
             &mut reader,
             &test_remote_listener.remote_listen_address,
@@ -3085,6 +3191,8 @@ mod bridge_round_trip {
                 test_remote_listener.remote_listen_address
             )
         );
+        drop(reader);
+        drop(writer);
         assert_eq!(
             test_remote_listener
                 .ended_connection_id_receiver
@@ -3220,6 +3328,8 @@ mod bridge_round_trip {
                 remote_protocol_version: None,
             }
         );
+        drop(frame_reader);
+        drop(frame_writer);
         assert_eq!(
             test_remote_listener
                 .ended_connection_id_receiver

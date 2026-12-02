@@ -2,7 +2,7 @@
 //! lookups, and the endpoint sweep that removes what a session left behind.
 
 use koshi_core::attention::AttentionReasonKind;
-use koshi_core::client::ClientOrigin;
+use koshi_core::client::{ClientOrigin, TerminalFocus};
 use koshi_core::program_status::{BlockedKind, ProgramStatusState};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -177,6 +177,7 @@ fn build_session_overview(
             lock_mode: LockMode::Normal,
             origin: ClientOrigin::Local { is_same_user: true },
             pane_area: None,
+            terminal_focus: TerminalFocus::Unreported,
         }],
     }
 }

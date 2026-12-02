@@ -688,6 +688,50 @@ fn a_kept_alive_writer_never_puts_a_keepalive_frame_inside_another_frame() {
 }
 
 #[test]
+fn a_writer_whose_frame_write_timed_out_writes_no_keepalive_and_drops_at_once() {
+    let (caller, peer) = connect_caller_and_peer("keepalive-write-failed");
+    let (mut caller_reader, caller_writer) = caller.split();
+    let _peer = peer;
+    let work_progress = WorkProgress::default();
+    caller_reader.skip_keepalive_frames(&work_progress);
+    let mut caller_writer = caller_writer
+        .start_keepalive(Duration::from_millis(100), &work_progress)
+        .expect("start the keepalive thread");
+    caller_writer.set_idle_timeout(Some(Duration::from_millis(200)));
+    let waiting_thread = thread::spawn(move || {
+        caller_reader.set_deadline(Some(Instant::now() + Duration::from_secs(1)));
+        let _ = caller_reader.recv::<String>();
+        caller_reader
+    });
+
+    let frame_body = vec![0u8; 1024 * 1024];
+    let written_byte_count_before_failure = loop {
+        let written_byte_count = caller_writer.get_written_byte_count();
+        match caller_writer.send_binary(&frame_body) {
+            Ok(()) => {}
+            Err(IpcError::Transport { error_detail }) => {
+                assert_eq!(error_detail, "this step ran out of time");
+                break written_byte_count;
+            }
+            Err(write_error) => panic!("a fill write failed with {write_error}"),
+        }
+    };
+
+    assert_eq!(
+        caller_writer.get_written_byte_count(),
+        written_byte_count_before_failure
+    );
+    let drop_started_at = Instant::now();
+    drop(caller_writer);
+    let drop_duration = drop_started_at.elapsed();
+    assert!(
+        drop_duration < Duration::from_millis(150),
+        "the writer dropped after {drop_duration:?}"
+    );
+    let _caller_reader = waiting_thread.join().expect("the waiting thread ends");
+}
+
+#[test]
 fn a_json_reader_that_meets_a_binary_frame_stops_after_the_header() {
     let mut frame_bytes: Vec<u8> = Vec::new();
     write_binary_frame(&mut frame_bytes, b"\"text\"", &[]).expect("write");

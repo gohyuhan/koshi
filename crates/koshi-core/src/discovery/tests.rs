@@ -150,12 +150,13 @@ fn build_client_discovery(client_origin: ClientOrigin) -> ClientDiscovery {
         lock_mode: LockMode::Normal,
         origin: client_origin,
         pane_area: None,
+        terminal_focus: TerminalFocus::Unreported,
     }
 }
 
 #[test]
-fn a_client_row_carrying_no_label_color_index_or_origin_is_refused() {
-    for required_field_name in ["label", "color_index", "origin"] {
+fn a_client_row_carrying_no_label_color_index_origin_or_terminal_focus_is_refused() {
+    for required_field_name in ["label", "color_index", "origin", "terminal_focus"] {
         let mut client_discovery_json =
             serde_json::to_value(build_client_discovery(ClientOrigin::Local {
                 is_same_user: true,

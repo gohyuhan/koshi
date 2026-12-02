@@ -12,7 +12,9 @@ use super::*;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use koshi_core::event::{format_member_not_in_session_help, SessionMemberId};
+use koshi_core::event::{
+    format_member_not_in_session_help, SessionMemberId, SEVERAL_CLIENTS_ATTACHED_HELP,
+};
 use koshi_session::session::state::Tab;
 
 impl Server {
@@ -107,7 +109,7 @@ impl Server {
             (Some(sole_client), None) => Ok(sole_client.get_client_id()),
             (Some(_), Some(_)) => Err(Rejection::from_reason_and_help(
                 RejectReason::TargetAmbiguous,
-                "several clients are attached; name the target client",
+                SEVERAL_CLIENTS_ATTACHED_HELP,
             )),
             (None, _) => Err(Rejection::from_reason(RejectReason::NoClientAttached)),
         }

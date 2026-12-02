@@ -2,7 +2,7 @@
 //! `--session`/`--tab` flags resolve — count rules, explicit targets, and
 //! every refusal, checked against hand-built session overviews.
 
-use koshi_core::client::ClientOrigin;
+use koshi_core::client::{ClientOrigin, TerminalFocus};
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 use std::time::SystemTime;
@@ -93,6 +93,7 @@ fn build_session_overview(
                 lock_mode: LockMode::Normal,
                 origin: ClientOrigin::Local { is_same_user: true },
                 pane_area: None,
+                terminal_focus: TerminalFocus::Unreported,
             })
             .collect(),
     }

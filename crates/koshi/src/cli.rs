@@ -32,6 +32,7 @@ use koshi_core::command::{
     SetAllFloatingPanesMinimizedArgs, SetFloatingPaneMinimizedArgs, SetFloatingPanePinnedArgs,
     SwitchSessionArgs, TabTarget, TiledPlacementTarget, ToggleLockModeArgs, WriteToPaneArgs,
 };
+use koshi_core::event::{RejectReason, SEVERAL_CLIENTS_ATTACHED_HELP};
 use koshi_core::geometry::{
     AxisPercent, Direction, FloatingPaneDimension, FloatingPaneSize, Point,
 };
@@ -2118,12 +2119,13 @@ impl CliCommand {
         }
     }
 
-    /// The flags of this action verb that pick the session it goes to, as
-    /// the routing layer's refusal names them when several sessions run and
-    /// none is picked: `koshi lock` gives `["--client <client-id>"]`. Every
-    /// verb that is not an action gives no flag.
+    /// The flags of this action verb that pick where it goes: the session,
+    /// the tab, the pane or the client. The routing layer names them when
+    /// several targets match and the command picks none: `koshi lock` gives
+    /// `["--client <client-id>"]`. Every verb that is not an action gives no
+    /// flag.
     #[must_use]
-    pub fn list_session_choice_flags(&self) -> &'static [&'static str] {
+    pub fn list_target_choice_flags(&self) -> &'static [&'static str] {
         const SESSION_FLAG: &str = "--session <name-or-id>";
         const TAB_FLAG: &str = "--tab <name-or-id>";
         const PANE_FLAG: &str = "--pane <pane-id>";
@@ -2186,6 +2188,31 @@ impl CliCommand {
             | CliCommand::ServePtySupervisor { .. }
             | CliCommand::ResumeSupport => &[],
         }
+    }
+
+    /// The help a rejected command prints, naming the flags that pick its
+    /// target when several clients are attached and the command named none.
+    ///
+    /// `koshi move-tab --index 2` with two clients gives `several clients are
+    /// attached; pass --tab <name-or-id>`, and `koshi lock` gives `several
+    /// clients are attached; pass --client <client-id>`.
+    #[must_use]
+    pub fn format_command_rejection_help(
+        command: &CliCommand,
+        reason: RejectReason,
+        help: Option<String>,
+    ) -> Option<String> {
+        let choice_flags = command.list_target_choice_flags();
+        if reason == RejectReason::TargetAmbiguous
+            && help.as_deref() == Some(SEVERAL_CLIENTS_ATTACHED_HELP)
+            && !choice_flags.is_empty()
+        {
+            return Some(format!(
+                "{SEVERAL_CLIENTS_ATTACHED_HELP}; pass {}",
+                choice_flags.join(" or ")
+            ));
+        }
+        help
     }
 
     /// Whether this invocation docks a pane into a tab it names neither by

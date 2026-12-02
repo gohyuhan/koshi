@@ -304,10 +304,10 @@ fn content_lists_the_current_mode_first_then_its_prefix_sections_then_every_othe
                 KeybindingHintPopupRow::Blank,
                 build_prefix_heading_row("Normal › Ctrl+p PANE"),
                 build_bindings_row(
-                    2,
-                    14,
+                    3,
+                    15,
                     vec![
-                        build_binding_cell("←→", "Focus Pane"),
+                        build_binding_cell("←|→", "Focus Pane"),
                         build_binding_cell("n", "New Pane"),
                         build_prefix_binding_cell("s", "+1"),
                     ],
@@ -489,8 +489,8 @@ fn a_binding_wider_than_the_text_width_puts_its_section_in_one_wrapped_column() 
             build_bindings_row(5, 12, vec![build_binding_cell("Ctrl+", "Delet")]),
             build_bindings_row(5, 12, vec![build_binding_cell("BACKS", "e")]),
             build_bindings_row(5, 12, vec![build_binding_cell("PACE", "Word")]),
-            build_bindings_row(5, 12, vec![build_binding_cell("Alt+h", "Focus")]),
-            build_bindings_row(5, 12, vec![build_binding_cell("l", "")]),
+            build_bindings_row(5, 12, vec![build_binding_cell("Alt+", "Focus")]),
+            build_bindings_row(5, 12, vec![build_binding_cell("h|l", "")]),
         ]
     );
 }

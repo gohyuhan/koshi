@@ -511,6 +511,10 @@ pub enum RejectReason {
     ViewChanged,
 }
 
+/// The help text of a [`RejectReason::TargetAmbiguous`] refusal of a command that acts for one client
+/// when several are attached and the command named none.
+pub const SEVERAL_CLIENTS_ATTACHED_HELP: &str = "several clients are attached";
+
 impl std::fmt::Display for RejectReason {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
