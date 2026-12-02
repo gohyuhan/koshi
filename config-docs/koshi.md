@@ -3,7 +3,8 @@
 Main settings for theme, panes, scrollback, layout, mouse, terminal values,
 logging, updates, beta features, session closing, who else on this machine may
 reach your sessions, whether programs in panes may write your clipboard, and
-which program signals make a pane wait for you.
+which program signals make a pane wait for you, and how files move between
+machines.
 `version` is required. Other settings are optional.
 
 **Where it goes:** directly in the config directory — `~/.config/koshi/koshi.kdl`
@@ -309,6 +310,50 @@ makes it wait.
 | `program-blocked` | boolean — a program status record that moves into `blocked` makes the pane wait | `#true` | ≥ 0.7.0 |
 | `program-done` | boolean — a program status record that moves into `done` makes the pane wait | `#true` | ≥ 0.7.0 |
 | `program-failed` | boolean — a program status record that moves into `error` makes the pane wait | `#true` | ≥ 0.7.0 |
+
+## `file-transfer`
+
+This block sets how files move between this terminal and a session that
+another machine or another user account runs. Two halves read it:
+
+- The terminal you are sitting at reads `ask-before-upload`,
+  `ask-before-download` and `download-folder` from its own `koshi.kdl`.
+- The router of the account that runs the session reads
+  `upload-cleanup-days` from the `koshi.kdl` of that account.
+
+An upload lands in the uploads folder of the account that runs the session:
+`~/.local/state/koshi/uploads` on Linux,
+`~/Library/Application Support/koshi/uploads` on macOS, and
+`%LOCALAPPDATA%\koshi\data\uploads` on Windows. Each upload gets its own
+folder, such as `uploads/20261127T100000Z-3f9a0c1d/shot.png`.
+`koshi download` and `koshi upload` ([cli.md](cli.md#moving-files)) read the
+same block.
+
+`download-folder` takes an absolute path. An empty value or a relative path
+is ignored with a warning, such as ``ignored `file-transfer.download-folder`:
+`Downloads` is not an absolute path``. koshi does not expand `~` and does
+not create the folder. If the folder does not exist when a download starts,
+the download is refused:
+`download-folder /media/usb does not exist; create it or change download-folder`.
+
+`upload-cleanup-days` takes an integer from `1` to `36500`, or `#false`.
+The router deletes an upload folder when its arrival time is that many days
+old. `#false` keeps every upload. Any other value is ignored with the warning
+``ignored `file-transfer.upload-cleanup-days`: expected an integer from 1 to
+36500, or #false``.
+
+The router reads `upload-cleanup-days` again before each cleanup pass, and a
+pass runs at least once a day, so a change needs no restart. A longer value
+or `#false` applies before the next deletion. A shorter value applies at the
+next pass, within one day. If `koshi.kdl` cannot be read or does not
+parse when a pass runs, that pass deletes no finished upload.
+
+| Key | Value / type | Default | Since |
+|---|---|---|---|
+| `ask-before-upload` | boolean — ask before a drop or a clipboard image uploads to a session that another machine or another account runs ([keybinding.md](keybinding.md#file-upload-card)) | `#false` | ≥ 0.7.0 |
+| `ask-before-download` | boolean — ask before a file that a pane offers downloads to this machine | `#true` | ≥ 0.7.0 |
+| `download-folder` | string — absolute folder that downloads land in | the OS download folder | ≥ 0.7.0 |
+| `upload-cleanup-days` | integer, `1` to `36500`, or `#false` — days an upload stays on the session machine | `30` | ≥ 0.7.0 |
 
 ## `pane-clipboard-writes`
 
@@ -797,11 +842,26 @@ ends the session, also with `auto-close-session` on.
 A paste keeps the link for as long as its bytes keep moving, also when it takes
 longer than this time to send.
 
+Each connection that moves files, for a paste upload, a pane download,
+`koshi upload --remote` or `koshi download --remote`, names this value too.
+Each side of that connection sends a keepalive frame when it has sent nothing
+for a third of this time and it still works: it waits for the other side, or
+it finishes a step of its work, such as one block of a file read or hashed, or
+one file created, synced or moved. A side that checks or saves held bytes for
+longer than this time keeps the connection this way. A side whose work stops,
+such as one whose disk stops answering, stops its keepalive frames, and the
+other side ends the connection this long after the last one. The move then
+fails or tries again, as after a lost link.
+
 Example: with `remote-link-timeout-ms 30000`, the terminal sends a ping every
 10 seconds. A laptop that loses its network shows `RECONNECTING` at most 30
 seconds after the last byte arrived. The serving machine closes the laptop's
 connection at most 30 seconds after the last byte from the laptop arrived. A
-paste that takes two minutes to send over a slow link keeps the link.
+paste that takes two minutes to send over a slow link keeps the link. A resumed
+download whose 20 GB of held bytes take 90 seconds to check keeps its
+connection, with a keepalive frame from each side every 10 seconds. A download
+whose network drive stops answering mid-check ends 30 seconds after the last
+keepalive frame.
 
 The value is in milliseconds, from `1000` to `4294967295`. A value under `1000`
 is ignored with the warning `must be at least 1000`. A value under one and a
@@ -1112,9 +1172,10 @@ same machine. Neither key turns the other on.
 ## Full example
 
 This shows every app setting. Fixed values match defaults. `default-shell`,
-`remote-listen` and `shared-sessions-dir` are commented out — they have no
-fixed default. `default-shell` comes from `$SHELL` or `%COMSPEC%`,
-`remote-listen` is unset, and the shared sessions directory is `/tmp/koshi`.
+`remote-listen`, `shared-sessions-dir` and `download-folder` are commented
+out — they have no fixed default. `default-shell` comes from `$SHELL` or
+`%COMSPEC%`, `remote-listen` is unset, the shared sessions directory is
+`/tmp/koshi`, and downloads land in the OS download folder.
 
 ```kdl
 // koshi.kdl — the complete default configuration.
@@ -1178,6 +1239,13 @@ attention {
 pane-clipboard-writes {
     allow #false
     max-copy-bytes 8388608   // 8 MiB
+}
+
+file-transfer {
+    ask-before-upload #false
+    ask-before-download #true
+    // download-folder "/home/user/Downloads"  // optional override
+    upload-cleanup-days 30
 }
 
 terminal {

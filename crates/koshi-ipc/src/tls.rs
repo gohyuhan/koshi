@@ -190,6 +190,14 @@ impl fmt::Debug for TlsReader {
 }
 
 impl TlsReader {
+    /// A new handle on this half's socket.
+    ///
+    /// # Errors
+    /// The failure of duplicating the socket handle.
+    pub fn try_clone_socket(&self) -> io::Result<TcpStream> {
+        self.socket.try_clone()
+    }
+
     /// Give this half a deadline, or `None` to take its deadline away.
     ///
     /// Every socket read this half makes ends by `deadline`, however many

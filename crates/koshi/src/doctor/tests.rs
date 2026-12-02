@@ -42,6 +42,11 @@ fn build_doctor_context(root_directory: &Path) -> DoctorContext {
         standing_grant_count: Ok(0),
         router_remote_status: RunningRouterRemoteStatus::NotRunning,
         remote_config_mismatch: None,
+        finished_uploads: Some(Ok(FinishedUploads {
+            folder_count: 0,
+            byte_count: 0,
+        })),
+        upload_cleanup_days: Some(30),
     }
 }
 
@@ -1784,6 +1789,7 @@ fn build_doctor_check_rows_runs_every_check_in_print_order() {
             "remote access",
             "remote listener",
             "remote connections",
+            "uploads",
         ]
     );
 }
@@ -2209,6 +2215,79 @@ fn log_directory_fails_when_it_points_nowhere() {
                 log_directory_path.display()
             )),
             detail: None,
+        }
+    );
+}
+
+#[test]
+fn the_uploads_check_counts_the_finished_folders_their_size_and_the_cleanup_days() {
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let mut doctor_context = build_doctor_context(root_directory.path());
+    doctor_context.finished_uploads = Some(Ok(FinishedUploads {
+        folder_count: 14,
+        byte_count: 312_000_000,
+    }));
+
+    assert_eq!(
+        check_uploads(&doctor_context),
+        DoctorOutcome::build_success_outcome(
+            "14 folders, 312 MB; each is deleted 30 days after it arrived".to_string()
+        )
+    );
+
+    doctor_context.upload_cleanup_days = None;
+    doctor_context.finished_uploads = Some(Ok(FinishedUploads {
+        folder_count: 1,
+        byte_count: 512,
+    }));
+    assert_eq!(
+        check_uploads(&doctor_context),
+        DoctorOutcome::build_success_outcome(
+            "1 folder, 512 B; each is kept until you delete it".to_string()
+        )
+    );
+}
+
+#[test]
+fn the_uploads_check_warns_when_the_uploads_folder_cannot_be_read() {
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let mut doctor_context = build_doctor_context(root_directory.path());
+    doctor_context.finished_uploads = Some(Err("permission denied".to_string()));
+
+    assert_eq!(
+        check_uploads(&doctor_context),
+        DoctorOutcome::build_warning_outcome(
+            "the uploads folder could not be read: permission denied".to_string(),
+            "make sure you own the koshi state directory",
+        )
+    );
+}
+
+#[test]
+fn measure_finished_uploads_counts_only_finished_folders_and_every_file_inside() {
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let uploads_directory = root_directory.path().join("uploads");
+    let finished_directory = uploads_directory.join("20261127T100000Z-3f9a0c1d");
+    std::fs::create_dir_all(finished_directory.join("Docs")).expect("make the upload folders");
+    std::fs::write(finished_directory.join("shot.png"), [0u8; 300]).expect("write a file");
+    std::fs::write(finished_directory.join("Docs").join("a.txt"), [0u8; 12]).expect("write a file");
+    std::fs::create_dir(uploads_directory.join(format!(".staging-{}", "a".repeat(64))))
+        .expect("make a staging folder");
+    std::fs::write(uploads_directory.join("notes.txt"), [0u8; 50]).expect("write a stray file");
+
+    assert_eq!(
+        measure_finished_uploads(&uploads_directory).expect("measure the uploads"),
+        FinishedUploads {
+            folder_count: 1,
+            byte_count: 312,
+        }
+    );
+    assert_eq!(
+        measure_finished_uploads(&root_directory.path().join("missing"))
+            .expect("measure a missing folder"),
+        FinishedUploads {
+            folder_count: 0,
+            byte_count: 0,
         }
     );
 }

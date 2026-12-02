@@ -4,7 +4,7 @@
 //! keystrokes drive the focused pane, are held verbatim for the pane, or are
 //! interpreted by one of Koshi's modal layers (pane placement, the pane move
 //! chooser, floating pane move, the floating pane tray, the notification
-//! center, the keybinding hint popup).
+//! center, the file upload cards, the keybinding hint popup).
 //! It is client-scoped: two clients attached to the same session hold
 //! independent modes. The command layer's `SetLockMode` carries a `bool` and
 //! moves a client only into or out of [`LockMode::Locked`].
@@ -79,12 +79,38 @@ pub enum LockMode {
     /// - `core:select-newer-notification` and
     ///   `core:select-older-notification` select the card above or below the
     ///   selected one. `core:dismiss-selected-notification` removes the
-    ///   selected card's entry. `core:clear-notifications` removes every
-    ///   entry from this viewer's center and closes it.
+    ///   selected card's entry, and does nothing on a card that asks about a
+    ///   download offer. `core:save-selected-download` and
+    ///   `core:decline-selected-download` answer the download offer the
+    ///   selected card asks about and remove its entry; on any other card they
+    ///   do nothing. `core:clear-notifications` removes every entry but the
+    ///   entries that ask about a download offer from this viewer's center,
+    ///   and closes it.
     /// - `core:close-notification-center` and
     ///   `core:toggle-notification-center` close the center and end the mode.
     /// - A press outside the center closes it and ends the mode.
     NotificationCenter,
+    /// The file upload question card, shown when a drop of files is pasted
+    /// with `ask-before-upload #true`, or when the paste cannot be classified
+    /// in time.
+    ///
+    /// - The viewer overlays the mode on Normal or Locked without changing the
+    ///   stored base mode.
+    /// - `core:upload-pasted-files` uploads the files and pastes their paths
+    ///   on the session machine. `core:paste-pasted-text` pastes the text as
+    ///   it was pasted and ends the mode.
+    /// - Every other key, binding and paste is held, and reaches the pane after
+    ///   the paste that ends the card.
+    FileUploadQuestion,
+    /// The file upload progress card, shown while an upload's bytes move.
+    ///
+    /// - The viewer overlays the mode on Normal or Locked without changing the
+    ///   stored base mode.
+    /// - `core:stop-file-upload` stops the upload, pastes nothing, drops the
+    ///   held input and ends the mode.
+    /// - Every other key, binding and paste is held, and reaches the pane after
+    ///   the rewritten paste.
+    FileUploadProgress,
     /// The keybinding hint popup, opened by `core:toggle-keybinding-hint-popup`
     /// from every mode, while it is open.
     ///
@@ -107,7 +133,8 @@ impl LockMode {
     /// Whether input that binds nothing reaches the pane in this mode.
     /// `Normal` and `Locked` pass what they do not bind; the modal layers
     /// (`PanePlacement`, `PaneMoveChoice`, `FloatingPaneMove`,
-    /// `FloatingPaneTray`, `NotificationCenter`, `KeybindingHintPopup`) own
+    /// `FloatingPaneTray`, `NotificationCenter`, `FileUploadQuestion`,
+    /// `FileUploadProgress`, `KeybindingHintPopup`) own
     /// the keyboard while they are held and pass it to no pane.
     #[must_use]
     pub fn should_pass_unbound_input_to_pane(self) -> bool {
@@ -115,7 +142,7 @@ impl LockMode {
     }
 
     /// Every built-in mode, in declaration order.
-    pub const ALL: [LockMode; 8] = [
+    pub const ALL: [LockMode; 10] = [
         LockMode::Normal,
         LockMode::Locked,
         LockMode::PanePlacement,
@@ -123,6 +150,8 @@ impl LockMode {
         LockMode::FloatingPaneMove,
         LockMode::FloatingPaneTray,
         LockMode::NotificationCenter,
+        LockMode::FileUploadQuestion,
+        LockMode::FileUploadProgress,
         LockMode::KeybindingHintPopup,
     ];
 
@@ -138,6 +167,8 @@ impl LockMode {
             LockMode::FloatingPaneMove => "floating-pane-move",
             LockMode::FloatingPaneTray => "floating-pane-tray",
             LockMode::NotificationCenter => "notification-center",
+            LockMode::FileUploadQuestion => "file-upload-question",
+            LockMode::FileUploadProgress => "file-upload-progress",
             LockMode::KeybindingHintPopup => "keybinding-hint-popup",
         }
     }

@@ -4,7 +4,7 @@
 use std::io::Cursor;
 use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::protocol::{
@@ -39,8 +39,7 @@ fn build_hello_request(request_id: u64) -> IpcRequest {
             minimum_protocol_version: MIN_PROTOCOL_VERSION,
             maximum_protocol_version: PROTOCOL_VERSION,
             connection_token: ConnectionToken::from_secret("test-secret"),
-            is_remote: false,
-            granted_identity: None,
+            remote_caller: None,
         },
     }
 }
@@ -74,7 +73,7 @@ fn the_length_prefix_counts_utf8_bytes_not_characters() {
     let mut frame_bytes: Vec<u8> = Vec::new();
     write_message(&mut frame_bytes, &"é").expect("write");
     assert_eq!(frame_bytes, [0, 0, 0, 4, b'"', 0xC3, 0xA9, b'"']);
-    let decoded_message: String = read_message(&mut Cursor::new(frame_bytes)).expect("read");
+    let decoded_message: String = read_message(&mut Cursor::new(frame_bytes), false).expect("read");
     assert_eq!(decoded_message, "é");
 }
 
@@ -83,7 +82,8 @@ fn a_frame_reads_back_as_the_message_that_was_written() {
     let hello_request_message = build_hello_request(7);
     let mut frame_bytes: Vec<u8> = Vec::new();
     write_message(&mut frame_bytes, &hello_request_message).expect("write");
-    let decoded_request: IpcRequest = read_message(&mut Cursor::new(frame_bytes)).expect("read");
+    let decoded_request: IpcRequest =
+        read_message(&mut Cursor::new(frame_bytes), false).expect("read");
     assert_eq!(decoded_request, hello_request_message);
 }
 
@@ -99,8 +99,8 @@ fn two_frames_written_back_to_back_read_back_as_two_messages_in_order() {
     write_message(&mut frame_bytes, &second_request).expect("write second");
 
     let mut reader = Cursor::new(frame_bytes);
-    let first_decoded_request: IpcRequest = read_message(&mut reader).expect("read first");
-    let second_decoded_request: IpcRequest = read_message(&mut reader).expect("read second");
+    let first_decoded_request: IpcRequest = read_message(&mut reader, false).expect("read first");
+    let second_decoded_request: IpcRequest = read_message(&mut reader, false).expect("read second");
     assert_eq!(first_decoded_request, first_request);
     assert_eq!(second_decoded_request, second_request);
 }
@@ -111,7 +111,7 @@ fn oversized_length_prefix_is_refused_after_only_the_header_is_read() {
     frame_bytes.extend_from_slice(b"payload that must never be read");
     let mut reader = Cursor::new(frame_bytes);
 
-    let read_error = read_message::<String>(&mut reader).unwrap_err();
+    let read_error = read_message::<String>(&mut reader, false).unwrap_err();
     let IpcError::FrameTooLarge {
         frame_byte_count,
         maximum_frame_byte_count,
@@ -207,7 +207,7 @@ fn message_encoding_to_exactly_the_limit_is_sent() {
 fn a_length_prefix_of_exactly_the_limit_passes_the_size_check() {
     let mut reader = Cursor::new(MAX_FRAME_BYTE_COUNT.to_be_bytes().to_vec());
 
-    let read_error = read_message::<String>(&mut reader).unwrap_err();
+    let read_error = read_message::<String>(&mut reader, false).unwrap_err();
     let IpcError::Disconnected = read_error else {
         panic!("wrong error: {read_error}");
     };
@@ -217,7 +217,7 @@ fn a_length_prefix_of_exactly_the_limit_passes_the_size_check() {
 #[test]
 fn empty_frame_is_a_malformed_message() {
     let mut reader = Cursor::new(vec![0, 0, 0, 0]);
-    let read_error = read_message::<String>(&mut reader).unwrap_err();
+    let read_error = read_message::<String>(&mut reader, false).unwrap_err();
     let IpcError::MalformedFrame { error_detail } = read_error else {
         panic!("wrong error: {read_error}");
     };
@@ -231,7 +231,7 @@ fn non_json_payload_is_malformed_and_the_whole_frame_is_consumed() {
     frame_bytes.extend_from_slice(b"???");
     let mut reader = Cursor::new(frame_bytes);
 
-    let read_error = read_message::<String>(&mut reader).unwrap_err();
+    let read_error = read_message::<String>(&mut reader, false).unwrap_err();
     let IpcError::MalformedFrame { error_detail } = read_error else {
         panic!("wrong error: {read_error}");
     };
@@ -245,7 +245,7 @@ fn a_well_formed_payload_of_the_wrong_type_is_malformed_and_consumed() {
     frame_bytes.extend_from_slice(b"7");
     let mut reader = Cursor::new(frame_bytes);
 
-    let read_error = read_message::<String>(&mut reader).unwrap_err();
+    let read_error = read_message::<String>(&mut reader, false).unwrap_err();
     let IpcError::MalformedFrame { error_detail } = read_error else {
         panic!("wrong error: {read_error}");
     };
@@ -262,7 +262,7 @@ fn bytes_after_the_json_inside_one_frame_are_malformed_and_consumed() {
     frame_bytes.extend_from_slice(b"\"hi\"x");
     let mut reader = Cursor::new(frame_bytes);
 
-    let read_error = read_message::<String>(&mut reader).unwrap_err();
+    let read_error = read_message::<String>(&mut reader, false).unwrap_err();
     let IpcError::MalformedFrame { error_detail } = read_error else {
         panic!("wrong error: {read_error}");
     };
@@ -353,7 +353,7 @@ fn read_answer_reads_a_whole_frame_in_the_envelope_of_koshi_0_4_0_as_a_previous_
     let frame_byte_count = frame_bytes.len() as u64;
     let mut reader = Cursor::new(frame_bytes);
 
-    let read_error = read_answer::<IpcResult>(&mut reader).unwrap_err();
+    let read_error = read_answer::<IpcResult>(&mut reader, false).unwrap_err();
 
     let IpcError::PreviousReleaseAnswer = read_error else {
         panic!("wrong error: {read_error}");
@@ -367,7 +367,7 @@ fn read_message_reads_the_envelope_of_koshi_0_4_0_as_a_malformed_frame() {
     let frame_byte_count = frame_bytes.len() as u64;
     let mut reader = Cursor::new(frame_bytes);
 
-    let read_error = read_message::<IpcResponse>(&mut reader).unwrap_err();
+    let read_error = read_message::<IpcResponse>(&mut reader, false).unwrap_err();
 
     let IpcError::MalformedFrame { error_detail } = read_error else {
         panic!("wrong error: {read_error}");
@@ -381,7 +381,7 @@ fn read_message_reads_the_envelope_of_koshi_0_4_0_as_a_malformed_frame() {
 
 #[test]
 fn end_of_stream_before_a_header_reads_as_disconnected() {
-    let read_error = read_message::<String>(&mut Cursor::new(Vec::<u8>::new())).unwrap_err();
+    let read_error = read_message::<String>(&mut Cursor::new(Vec::<u8>::new()), false).unwrap_err();
     let IpcError::Disconnected = read_error else {
         panic!("wrong error: {read_error}");
     };
@@ -389,7 +389,7 @@ fn end_of_stream_before_a_header_reads_as_disconnected() {
 
 #[test]
 fn end_of_stream_inside_a_header_reads_as_disconnected() {
-    let read_error = read_message::<String>(&mut Cursor::new(vec![0, 0])).unwrap_err();
+    let read_error = read_message::<String>(&mut Cursor::new(vec![0, 0]), false).unwrap_err();
     let IpcError::Disconnected = read_error else {
         panic!("wrong error: {read_error}");
     };
@@ -399,7 +399,7 @@ fn end_of_stream_inside_a_header_reads_as_disconnected() {
 fn end_of_stream_inside_a_payload_reads_as_disconnected() {
     let mut frame_bytes = 5u32.to_be_bytes().to_vec();
     frame_bytes.extend_from_slice(b"tr");
-    let read_error = read_message::<String>(&mut Cursor::new(frame_bytes)).unwrap_err();
+    let read_error = read_message::<String>(&mut Cursor::new(frame_bytes), false).unwrap_err();
     let IpcError::Disconnected = read_error else {
         panic!("wrong error: {read_error}");
     };
@@ -499,21 +499,192 @@ fn json_and_binary_frames_read_back_in_order_from_one_stream() {
 
     let mut reader = Cursor::new(frame_bytes);
     assert_eq!(
-        read_message_or_binary::<String>(&mut reader).expect("read first"),
+        read_message_or_binary::<String>(&mut reader, false).expect("read first"),
         ReceivedFrame::Message("before".to_string())
     );
     assert_eq!(
-        read_message_or_binary::<String>(&mut reader).expect("read second"),
+        read_message_or_binary::<String>(&mut reader, false).expect("read second"),
         ReceivedFrame::Binary(vec![0x00, 0xff])
     );
     assert_eq!(
-        read_message_or_binary::<String>(&mut reader).expect("read third"),
+        read_message_or_binary::<String>(&mut reader, false).expect("read third"),
         ReceivedFrame::Binary(Vec::new())
     );
     assert_eq!(
-        read_message_or_binary::<String>(&mut reader).expect("read fourth"),
+        read_message_or_binary::<String>(&mut reader, false).expect("read fourth"),
         ReceivedFrame::Message("after".to_string())
     );
+}
+
+#[test]
+fn a_reader_that_skips_keepalive_frames_reads_past_them_and_any_other_reader_reads_an_empty_binary_frame(
+) {
+    let mut frame_bytes: Vec<u8> = Vec::new();
+    write_binary_frame(&mut frame_bytes, &[], &[]).expect("write the first keepalive frame");
+    write_binary_frame(&mut frame_bytes, &[], &[]).expect("write the second keepalive frame");
+    write_message(&mut frame_bytes, &"after").expect("write the message");
+    assert_eq!(
+        frame_bytes[..8],
+        [0x80, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00]
+    );
+
+    assert_eq!(
+        read_message_or_binary::<String>(&mut Cursor::new(frame_bytes.clone()), true)
+            .expect("read past the keepalive frames"),
+        ReceivedFrame::Message("after".to_string())
+    );
+    assert_eq!(
+        read_message::<String>(&mut Cursor::new(frame_bytes.clone()), true)
+            .expect("read the message past the keepalive frames"),
+        "after"
+    );
+    assert_eq!(
+        read_message_or_binary::<String>(&mut Cursor::new(frame_bytes.clone()), false)
+            .expect("read the first keepalive frame"),
+        ReceivedFrame::Binary(Vec::new())
+    );
+    let read_error = read_message::<String>(&mut Cursor::new(frame_bytes), false).unwrap_err();
+    let IpcError::UnexpectedBinaryFrame = read_error else {
+        panic!("not an unexpected binary frame: {read_error}");
+    };
+}
+
+#[test]
+fn a_kept_alive_writer_writes_keepalive_frames_while_its_reader_waits_and_closes_its_half_once_dropped(
+) {
+    let (caller, peer) = connect_caller_and_peer("keepalive-writer");
+    let (mut caller_reader, mut caller_writer) = caller.split();
+    let (mut peer_reader, mut peer_writer) = peer.split();
+    peer_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+    let work_progress = WorkProgress::default();
+    caller_reader.skip_keepalive_frames(&work_progress);
+    caller_writer
+        .send(&"first")
+        .expect("send the first message");
+    let mut caller_writer = caller_writer
+        .start_keepalive(Duration::from_millis(50), &work_progress)
+        .expect("start the keepalive thread");
+    let waiting_thread = thread::spawn(move || {
+        let stop_message = caller_reader
+            .recv::<String>()
+            .expect("read the stop message");
+        (caller_reader, stop_message)
+    });
+
+    assert_eq!(
+        peer_reader
+            .recv_message_or_binary::<String>()
+            .expect("read the first message"),
+        ReceivedFrame::Message("first".to_string())
+    );
+    for keepalive_number in 1..=2 {
+        assert_eq!(
+            peer_reader
+                .recv_message_or_binary::<String>()
+                .unwrap_or_else(|read_error| panic!(
+                    "keepalive frame {keepalive_number}: {read_error}"
+                )),
+            ReceivedFrame::Binary(Vec::new())
+        );
+    }
+    assert!(work_progress.is_reader_waiting());
+    peer_writer.send(&"stop").expect("send the stop message");
+    let (caller_reader, stop_message) = waiting_thread.join().expect("the waiting thread ends");
+    assert_eq!(stop_message, "stop");
+    assert!(!work_progress.is_reader_waiting());
+    caller_writer
+        .send(&"second")
+        .expect("send the second message");
+    peer_reader.skip_keepalive_frames(&WorkProgress::default());
+    assert_eq!(
+        peer_reader
+            .recv::<String>()
+            .expect("read the second message"),
+        "second"
+    );
+    drop(caller_writer);
+    drop(caller_reader);
+    let read_after_drop = peer_reader.recv::<String>();
+    assert!(
+        matches!(read_after_drop, Err(IpcError::Disconnected)),
+        "{read_after_drop:?}"
+    );
+}
+
+#[test]
+fn a_kept_alive_writer_whose_side_records_no_step_and_reads_nothing_writes_no_keepalive_frame_until_a_step(
+) {
+    let (caller, peer) = connect_caller_and_peer("keepalive-gated");
+    let (mut caller_reader, caller_writer) = caller.split();
+    let (mut peer_reader, _peer_writer) = peer.split();
+    peer_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+    let work_progress = WorkProgress::default();
+    caller_reader.skip_keepalive_frames(&work_progress);
+    let caller_writer = caller_writer
+        .start_keepalive(Duration::from_millis(20), &work_progress)
+        .expect("start the keepalive thread");
+    let (frame_sender, frame_receiver) = mpsc::channel();
+    let reading_thread = thread::spawn(move || {
+        let _ = frame_sender.send(peer_reader.recv_message_or_binary::<String>());
+    });
+
+    let early_frame = frame_receiver.recv_timeout(Duration::from_millis(300));
+    assert!(
+        matches!(early_frame, Err(mpsc::RecvTimeoutError::Timeout)),
+        "a side with no step and no read wrote a frame: {early_frame:?}"
+    );
+    work_progress.record_step();
+    let keepalive_frame = frame_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a keepalive frame follows the step")
+        .expect("read the keepalive frame");
+    assert_eq!(keepalive_frame, ReceivedFrame::Binary(Vec::new()));
+    reading_thread.join().expect("the reading thread ends");
+    drop(caller_writer);
+    drop(caller_reader);
+}
+
+#[test]
+fn a_kept_alive_writer_never_puts_a_keepalive_frame_inside_another_frame() {
+    let (caller, peer) = connect_caller_and_peer("keepalive-whole-frames");
+    let (caller_reader, caller_writer) = caller.split();
+    let (mut peer_reader, _peer_writer) = peer.split();
+    peer_reader.set_deadline(Some(Instant::now() + Duration::from_secs(30)));
+    let work_progress = WorkProgress::default();
+    peer_reader.skip_keepalive_frames(&WorkProgress::default());
+    let mut caller_writer = caller_writer
+        .start_keepalive(Duration::from_millis(1), &work_progress)
+        .expect("start the keepalive thread");
+    let frame_count: u8 = 32;
+    let frame_body_byte_count = 256 * 1024;
+    let writing_thread = thread::spawn(move || {
+        for frame_number in 0..frame_count {
+            let frame_body = vec![frame_number; frame_body_byte_count];
+            caller_writer
+                .send_binary_with_head(&[frame_number], &frame_body)
+                .expect("send a frame");
+            work_progress.record_step();
+            thread::sleep(Duration::from_millis(2));
+        }
+        caller_writer
+    });
+
+    for frame_number in 0..frame_count {
+        let ReceivedFrame::Binary(payload_bytes) = peer_reader
+            .recv_message_or_binary::<String>()
+            .expect("read a frame")
+        else {
+            panic!("frame {frame_number} is not binary");
+        };
+        let mut expected_payload_bytes = vec![frame_number];
+        expected_payload_bytes.extend(vec![frame_number; frame_body_byte_count]);
+        assert!(
+            payload_bytes == expected_payload_bytes,
+            "frame {frame_number} holds other bytes"
+        );
+    }
+    drop(writing_thread.join().expect("the writing thread ends"));
+    drop(caller_reader);
 }
 
 #[test]
@@ -522,14 +693,14 @@ fn a_json_reader_that_meets_a_binary_frame_stops_after_the_header() {
     write_binary_frame(&mut frame_bytes, b"\"text\"", &[]).expect("write");
 
     let mut message_reader = Cursor::new(frame_bytes.clone());
-    let read_error = read_message::<String>(&mut message_reader).unwrap_err();
+    let read_error = read_message::<String>(&mut message_reader, false).unwrap_err();
     let IpcError::UnexpectedBinaryFrame = read_error else {
         panic!("wrong error: {read_error}");
     };
     assert_eq!(message_reader.position(), 4);
 
     let mut answer_reader = Cursor::new(frame_bytes);
-    let read_error = read_answer::<IpcResult>(&mut answer_reader).unwrap_err();
+    let read_error = read_answer::<IpcResult>(&mut answer_reader, false).unwrap_err();
     let IpcError::UnexpectedBinaryFrame = read_error else {
         panic!("wrong error: {read_error}");
     };
@@ -542,14 +713,14 @@ fn a_json_frame_that_does_not_parse_is_malformed_and_the_next_binary_frame_still
     write_binary_frame(&mut frame_bytes, &[0x07], &[]).expect("write");
 
     let mut reader = Cursor::new(frame_bytes);
-    let read_error = read_message_or_binary::<String>(&mut reader).unwrap_err();
+    let read_error = read_message_or_binary::<String>(&mut reader, false).unwrap_err();
     let IpcError::MalformedFrame { error_detail } = read_error else {
         panic!("wrong error: {read_error}");
     };
     assert_eq!(error_detail, "expected value at line 1 column 1");
     assert_eq!(reader.position(), 7);
     assert_eq!(
-        read_message_or_binary::<String>(&mut reader).expect("read binary"),
+        read_message_or_binary::<String>(&mut reader, false).expect("read binary"),
         ReceivedFrame::Binary(vec![0x07])
     );
 }
@@ -562,7 +733,7 @@ fn a_binary_frame_of_exactly_the_limit_reads() {
     assert_eq!(frame_bytes[..4], [0x81, 0x00, 0x00, 0x00]);
 
     let received_frame =
-        read_message_or_binary::<String>(&mut Cursor::new(frame_bytes)).expect("read");
+        read_message_or_binary::<String>(&mut Cursor::new(frame_bytes), false).expect("read");
     assert_eq!(received_frame, ReceivedFrame::Binary(payload_bytes));
 }
 
@@ -574,7 +745,7 @@ fn a_binary_length_one_past_the_limit_is_refused_after_only_the_header_is_read()
     frame_bytes.extend_from_slice(b"payload that must never be read");
     let mut reader = Cursor::new(frame_bytes);
 
-    let read_error = read_message_or_binary::<String>(&mut reader).unwrap_err();
+    let read_error = read_message_or_binary::<String>(&mut reader, false).unwrap_err();
     let IpcError::FrameTooLarge {
         frame_byte_count,
         maximum_frame_byte_count,
@@ -640,7 +811,7 @@ fn a_binary_frame_with_a_head_writes_the_prefix_and_head_then_the_body_and_reads
     );
     let frame_bytes = write_call_recorder.written_byte_calls.concat();
     assert_eq!(
-        read_message_or_binary::<String>(&mut Cursor::new(frame_bytes)).expect("read"),
+        read_message_or_binary::<String>(&mut Cursor::new(frame_bytes), false).expect("read"),
         ReceivedFrame::Binary(vec![0x02, 0x07, 0x0a, 0x0b, 0x0c])
     );
 }
@@ -936,7 +1107,10 @@ fn a_bound_pipe_grants_access_to_this_user_alone() {
         unsafe { BorrowedSecurityDescriptor::from_ptr(pipe_security_descriptor) }
             .serialize(access_selector, U16CStr::to_string_lossy)
             .expect("the pipe's security descriptor converts to text");
-    let own_user_sid = format_own_user_sid().expect("read this process's user");
+    // SAFETY: `GetCurrentProcess` takes no arguments and gives a pseudo
+    // handle that needs no closing.
+    let own_user_sid =
+        format_process_user_sid(unsafe { GetCurrentProcess() }).expect("read this process's user");
     let expected_access_source =
         U16CString::from_str(format!("O:{own_user_sid}D:(A;;FA;;;{own_user_sid})"))
             .expect("a SID holds no NUL character");

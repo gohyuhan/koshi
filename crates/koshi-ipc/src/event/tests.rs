@@ -98,6 +98,10 @@ fn list_test_events() -> Vec<SessionEvent> {
                 repeat_count: NonZeroU32::new(3).expect("3 is not zero"),
             }],
             dropped_command_rejection_count: 2,
+            download_offers: vec![HeldDownloadOffer {
+                download_id: TransferId::from_bytes([0x11; 32]),
+                offer_summary: build_report_offer_summary(),
+            }],
         },
         SessionEvent::NotificationPosted {
             revision: 1,
@@ -122,7 +126,23 @@ fn list_test_events() -> Vec<SessionEvent> {
             action_reference: ActionReference::from_core_action_name("toggle-notification-center")
                 .expect("the action name is valid"),
         },
+        SessionEvent::DownloadOffered {
+            download_id: TransferId::from_bytes([0x11; 32]),
+            offer_summary: build_report_offer_summary(),
+        },
+        SessionEvent::DownloadOfferWithdrawn {
+            download_id: TransferId::from_bytes([0x11; 32]),
+        },
     ]
+}
+
+/// The summary of an offer of `report.pdf`, 2100000 bytes.
+fn build_report_offer_summary() -> DownloadOfferSummary {
+    DownloadOfferSummary {
+        first_entry_name: "report.pdf".to_string(),
+        top_level_entry_count: 1,
+        total_byte_count: 2_100_000,
+    }
 }
 
 #[test]
@@ -388,7 +408,15 @@ fn the_event_wire_shape_belongs_to_this_protocol_version() {
                     "help": null,
                     "repeat_count": 3
                 }],
-                "dropped_command_rejection_count": 2
+                "dropped_command_rejection_count": 2,
+                "download_offers": [{
+                    "download_id": "11".repeat(32),
+                    "offer_summary": {
+                        "first_entry_name": "report.pdf",
+                        "top_level_entry_count": 1,
+                        "total_byte_count": 2_100_000
+                    }
+                }]
             } }),
             json!({ "NotificationPosted": {
                 "revision": 1,
@@ -406,6 +434,15 @@ fn the_event_wire_shape_belongs_to_this_protocol_version() {
                 "client_action_request_id": 1,
                 "action_reference": "core:toggle-notification-center"
             } }),
+            json!({ "DownloadOffered": {
+                "download_id": "11".repeat(32),
+                "offer_summary": {
+                    "first_entry_name": "report.pdf",
+                    "top_level_entry_count": 1,
+                    "total_byte_count": 2_100_000
+                }
+            } }),
+            json!({ "DownloadOfferWithdrawn": { "download_id": "11".repeat(32) } }),
         ]
     );
 }
@@ -637,6 +674,7 @@ fn numeric_fields_round_trip_at_their_extremes() {
                 repeat_count: NonZeroU32::MAX,
             }],
             dropped_command_rejection_count: u64::MAX,
+            download_offers: Vec::new(),
         },
         SessionEvent::MouseAnswer {
             request_id: u64::MAX,

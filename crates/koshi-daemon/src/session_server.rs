@@ -1609,6 +1609,7 @@ fn bind_session_socket(
                 session_start.executable_watch.get_executable_path(),
             ),
         }),
+        koshi_paths::resolve_uploads_directory(),
     )
 }
 

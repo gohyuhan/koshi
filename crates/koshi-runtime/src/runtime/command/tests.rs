@@ -933,7 +933,9 @@ fn a_client_that_connected_from_another_machine_is_admitted_like_a_local_one() {
         client_id,
         session_id,
         ..
-    } = build_command_matrix_server(ClientOrigin::Remote);
+    } = build_command_matrix_server(ClientOrigin::Remote {
+        has_whole_machine_grant: false,
+    });
 
     // Where the client connected from decides nothing about admission: its
     // command reaches the handler and changes its own state.
@@ -962,7 +964,12 @@ fn a_client_that_connected_from_another_machine_is_admitted_like_a_local_one() {
         client.is_mouse_selection_enabled(),
         "the toggle turned mouse-select on"
     );
-    assert_eq!(client.get_origin(), ClientOrigin::Remote);
+    assert_eq!(
+        client.get_origin(),
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false
+        }
+    );
 }
 
 /// Where every client still attached to the runtime's single session connected
@@ -1007,7 +1014,9 @@ fn every_command_answers_a_remote_client_the_same_as_a_local_one() {
             first_tab_id: remote_tab_id,
             first_pane_id: remote_pane_id,
             ..
-        } = build_command_matrix_server(ClientOrigin::Remote);
+        } = build_command_matrix_server(ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        });
         let remote_command_result = remote_runtime.dispatch(build_command_envelope(
             CommandSource::from_key_binding(remote_client_id),
             build_every_command(remote_tab_id, remote_pane_id)[command_index].clone(),
@@ -1046,7 +1055,9 @@ fn every_command_answers_a_remote_client_the_same_as_a_local_one() {
             list_attached_client_origins(&remote_runtime),
             list_attached_client_origins(&local_runtime)
                 .into_iter()
-                .map(|_| ClientOrigin::Remote)
+                .map(|_| ClientOrigin::Remote {
+                    has_whole_machine_grant: false
+                })
                 .collect::<Vec<ClientOrigin>>(),
             "{command_name} left a different set of clients attached on the remote side"
         );
@@ -21404,7 +21415,9 @@ fn a_client_the_router_bridged_from_another_machine_is_recorded_remote() {
         tab_id,
         None,
         SystemTime::now(),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         None,
         None,
     );
@@ -21418,7 +21431,9 @@ fn a_client_the_router_bridged_from_another_machine_is_recorded_remote() {
             .get_client_by_id(joining_client_id)
             .expect("the attached client")
             .get_origin(),
-        ClientOrigin::Remote
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false
+        }
     );
 }
 
@@ -21514,7 +21529,9 @@ fn resuming_a_local_clients_id_over_a_remote_connection_records_it_remote() {
         tab_id,
         None,
         SystemTime::now(),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         None,
         None,
     );
@@ -21528,7 +21545,9 @@ fn resuming_a_local_clients_id_over_a_remote_connection_records_it_remote() {
             .get_client_by_id(client_id)
             .expect("the re-attached client")
             .get_origin(),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false
+        },
         "re-attaching the same id over a remote connection left it recorded local"
     );
 }
@@ -21558,7 +21577,9 @@ fn a_remote_client_that_comes_back_on_a_local_connection_records_it_local() {
         tab_id,
         None,
         SystemTime::now(),
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         None,
         None,
     );

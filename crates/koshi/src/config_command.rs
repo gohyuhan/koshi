@@ -203,6 +203,31 @@ const CONFIG_FIELD_HELP: &[ConfigFieldHelp] = &[
         "Mark a pane whose program reports an error (OSC 7501) while nobody watches it.",
     ),
     build_config_field_help(
+        "koshi.file-transfer.ask-before-upload",
+        "koshi.kdl",
+        "#false",
+        "Ask before a drop or a clipboard image uploads to a session on another machine.",
+    ),
+    build_config_field_help(
+        "koshi.file-transfer.ask-before-download",
+        "koshi.kdl",
+        "#true",
+        "Ask before a file that a pane offers downloads to this machine.",
+    ),
+    build_config_field_help(
+        "koshi.file-transfer.download-folder",
+        "koshi.kdl",
+        "the OS download folder",
+        "Absolute folder that downloads land in. koshi does not create it.",
+    ),
+    build_config_field_help(
+        "koshi.file-transfer.upload-cleanup-days",
+        "koshi.kdl",
+        "30",
+        "Days an upload to this machine stays before the router deletes it, 1 to 36500. \
+         #false keeps every upload.",
+    ),
+    build_config_field_help(
         "koshi.remote-reconnect",
         "koshi.kdl",
         "#true",

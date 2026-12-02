@@ -3733,7 +3733,7 @@ fn a_lookup_waiting_on_a_probe_of_a_session_since_removed_resolves_its_selector_
     advance_waiting_requests(
         runtime_directory.path(),
         &mut router_sessions,
-        &build_no_remote_state(),
+        &mut build_no_remote_state(),
         &router_events_sender,
         Instant::now(),
     );
@@ -3905,7 +3905,7 @@ fn a_description_answer_sent_before_the_wait_ended_is_applied_before_the_lookup_
     advance_waiting_requests(
         runtime_directory.path(),
         &mut router_sessions,
-        &build_no_remote_state(),
+        &mut build_no_remote_state(),
         &router_events_sender,
         Instant::now(),
     );
@@ -4982,6 +4982,8 @@ fn a_remote_locate_request_registers_a_session_the_list_did_not_hold() {
             scope: TokenScope::HostWide,
             remote_connection_id: 0,
             session_selector: SessionSelector::SessionName("S-quiet-lake".to_string()),
+            locate_purpose: RemoteLocatePurpose::Attach,
+            link_timeout_ms: None,
             response_sender: endpoint_sender,
         },
     );
@@ -4995,7 +4997,7 @@ fn a_remote_locate_request_registers_a_session_the_list_did_not_hold() {
     );
 
     assert_eq!(
-        endpoint_receiver.try_recv(),
+        receive_located_session(&endpoint_receiver),
         Ok(Ok(LocatedSession {
             runtime_directory: runtime_directory.path().to_path_buf(),
             session_id: unlisted_session_id,
@@ -5005,6 +5007,16 @@ fn a_remote_locate_request_registers_a_session_the_list_did_not_hold() {
         .join()
         .expect("the stand-in session ended");
     drop(listener);
+}
+
+/// The session the next answer on `endpoint_receiver` located, without the
+/// caller and transfer place wait of its opening.
+fn receive_located_session(
+    endpoint_receiver: &Receiver<Result<RemoteSessionOpening, LocateRefusal>>,
+) -> Result<Result<LocatedSession, LocateRefusal>, mpsc::TryRecvError> {
+    endpoint_receiver.try_recv().map(|locate_answer| {
+        locate_answer.map(|remote_session_opening| remote_session_opening.located_session)
+    })
 }
 
 /// Remote access holding one admitted connection, registered under number
@@ -5018,6 +5030,10 @@ fn build_remote_state_admitting_one_connection() -> RemoteState {
             token_hash: "g".repeat(64),
             tcp_stream: admitted_stream,
             remote_connection_id: 0,
+            granted_identity: "ada".to_string(),
+            has_whole_machine_grant: true,
+            grant_expires_at: None,
+            connection_role: RemoteConnectionRole::Admitted,
         });
     remote_state
 }
@@ -5043,6 +5059,8 @@ fn a_remote_locate_request_for_a_silent_session_waits_without_holding_the_dispat
             scope: TokenScope::HostWide,
             remote_connection_id: 0,
             session_selector: SessionSelector::SessionId(silent_session_id),
+            locate_purpose: RemoteLocatePurpose::Attach,
+            link_timeout_ms: None,
             response_sender: endpoint_sender,
         },
     );
@@ -5051,7 +5069,10 @@ fn a_remote_locate_request_for_a_silent_session_waits_without_holding_the_dispat
         locate_started_at.elapsed() < PROMPT_ANSWER_DURATION,
         "the request joins the waiting list without waiting"
     );
-    assert_eq!(endpoint_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(
+        receive_located_session(&endpoint_receiver),
+        Err(mpsc::TryRecvError::Empty)
+    );
     assert_eq!(router_sessions.waiting_remote_locates.len(), 1);
 
     insert_description_in_flight(
@@ -5069,7 +5090,7 @@ fn a_remote_locate_request_for_a_silent_session_waits_without_holding_the_dispat
     );
 
     assert_eq!(
-        endpoint_receiver.try_recv(),
+        receive_located_session(&endpoint_receiver),
         Ok(Err(LocateRefusal::NotReached))
     );
     drop(session_listener);
@@ -5101,18 +5122,23 @@ fn a_remote_locate_request_for_a_listed_name_waits_for_every_unlisted_session_to
             scope: TokenScope::HostWide,
             remote_connection_id: 0,
             session_selector: SessionSelector::SessionName("S-quiet-lake".to_string()),
+            locate_purpose: RemoteLocatePurpose::Attach,
+            link_timeout_ms: None,
             response_sender: endpoint_sender,
         },
     );
     advance_waiting_requests(
         runtime_directory.path(),
         &mut router_sessions,
-        &remote_state,
+        &mut remote_state,
         &router_events_sender,
         Instant::now(),
     );
 
-    assert_eq!(endpoint_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(
+        receive_located_session(&endpoint_receiver),
+        Err(mpsc::TryRecvError::Empty)
+    );
     assert_eq!(router_sessions.waiting_remote_locates.len(), 1);
 
     insert_description_in_flight(
@@ -5130,7 +5156,7 @@ fn a_remote_locate_request_for_a_listed_name_waits_for_every_unlisted_session_to
     );
 
     assert_eq!(
-        endpoint_receiver.try_recv(),
+        receive_located_session(&endpoint_receiver),
         Ok(Ok(LocatedSession {
             runtime_directory: runtime_directory.path().to_path_buf(),
             session_id: listed_session_id,
@@ -5564,11 +5590,13 @@ fn a_request_that_would_wait_is_refused_while_a_restart_is_pending() {
             scope: TokenScope::HostWide,
             remote_connection_id: 0,
             session_selector: SessionSelector::SessionName("S-quiet-lake".to_string()),
+            locate_purpose: RemoteLocatePurpose::Attach,
+            link_timeout_ms: None,
             response_sender: endpoint_sender,
         },
     );
     assert_eq!(
-        endpoint_receiver.try_recv(),
+        receive_located_session(&endpoint_receiver),
         Ok(Err(LocateRefusal::RouterRestarting))
     );
     assert!(is_nothing_in_flight(&router_sessions));
@@ -7183,6 +7211,7 @@ fn an_expiry_past_the_latest_clock_second_is_refused_and_leaves_the_store_alone(
         rewrite_token_store_with_spacing(&token_store_path);
 
     let refused_grant_result = grant_token(
+        build_test_runtime_directory().path(),
         Some(&token_store_path),
         &mut build_no_remote_state(),
         "ada".to_string(),
@@ -7202,6 +7231,7 @@ fn an_expiry_past_the_latest_clock_second_is_refused_and_leaves_the_store_alone(
     );
 
     let zero_lifetime_grant_result = grant_token(
+        build_test_runtime_directory().path(),
         Some(&token_store_path),
         &mut build_no_remote_state(),
         "grace".to_string(),
@@ -7865,10 +7895,17 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
         Duration::from_secs(30),
     )
     .expect("the attach is sent");
-    let hello_response: IncomingResponse = bridged_connection
-        .recv()
-        .expect("the session answers the hello");
-    assert_eq!(hello_response.request_id, Some(1), "the bridge stands");
+    let forwarded_hello_answer = remote_client::read_forwarded_hello_answer(
+        &mut bridged_connection,
+        &remote_listen_address.to_string(),
+        &SessionSelector::SessionId(session_id),
+    )
+    .expect("the session answers the hello");
+    assert_eq!(
+        forwarded_hello_answer.hello_response.request_id,
+        Some(1),
+        "the bridge stands"
+    );
 
     // The second connection lists the sessions and keeps the connection open.
     let mut listing_connection = remote_client::connect_remote_server(
@@ -8029,10 +8066,15 @@ fn a_grant_cuts_only_the_standing_connection_of_its_identity_and_scope() {
                 token_hash: token_hash_character.to_string().repeat(64),
                 tcp_stream: served_stream,
                 remote_connection_id: remote_connection_index as u64,
+                granted_identity: "ada".to_string(),
+                has_whole_machine_grant: true,
+                grant_expires_at: None,
+                connection_role: RemoteConnectionRole::Admitted,
             });
     }
 
     let grant_result = grant_token(
+        build_test_runtime_directory().path(),
         Some(&token_store_path),
         &mut remote_state,
         "alice".to_string(),
@@ -8099,6 +8141,10 @@ fn an_attach_that_arrives_after_the_cut_is_refused_rather_than_bridged() {
             token_hash: token_hash.clone(),
             tcp_stream: served_stream,
             remote_connection_id: 7,
+            granted_identity: "ada".to_string(),
+            has_whole_machine_grant: true,
+            grant_expires_at: None,
+            connection_role: RemoteConnectionRole::Admitted,
         });
 
     let remote_session_before_close = locate_remote_session(
@@ -8226,6 +8272,10 @@ fn an_attach_to_a_session_the_secret_does_not_reach_is_refused() {
             token_hash: "c".repeat(64),
             tcp_stream: served_stream,
             remote_connection_id: 3,
+            granted_identity: "ada".to_string(),
+            has_whole_machine_grant: true,
+            grant_expires_at: None,
+            connection_role: RemoteConnectionRole::Admitted,
         });
     let locate_session = |scope: &TokenScope, session_selector: &SessionSelector| {
         locate_remote_session(
@@ -8293,6 +8343,10 @@ fn an_attach_naming_a_session_this_machine_does_not_run_reaches_nothing() {
             token_hash: "f".repeat(64),
             tcp_stream: served_stream,
             remote_connection_id: 9,
+            granted_identity: "ada".to_string(),
+            has_whole_machine_grant: true,
+            grant_expires_at: None,
+            connection_role: RemoteConnectionRole::Admitted,
         });
     let locate_session = |session_selector: &SessionSelector| {
         locate_remote_session(
@@ -8356,6 +8410,10 @@ fn a_session_another_local_user_started_is_neither_listed_nor_reached_from_a_rem
             token_hash: "a".repeat(64),
             tcp_stream: served_stream,
             remote_connection_id: 5,
+            granted_identity: "ada".to_string(),
+            has_whole_machine_grant: true,
+            grant_expires_at: None,
+            connection_role: RemoteConnectionRole::Admitted,
         });
     let locate_session = |session_selector: &SessionSelector| {
         locate_remote_session(
@@ -8418,6 +8476,10 @@ fn the_report_that_one_connection_ended_drops_that_registration_and_no_other() {
                 token_hash: "g".repeat(64),
                 tcp_stream: served_stream,
                 remote_connection_id,
+                granted_identity: "ada".to_string(),
+                has_whole_machine_grant: true,
+                grant_expires_at: None,
+                connection_role: RemoteConnectionRole::Admitted,
             });
     }
 
@@ -8469,6 +8531,7 @@ fn a_caller_speaking_no_remote_protocol_version_this_build_has_is_told_both_rang
             &certificate_fingerprint,
             &hello_frame,
             DIAL_TIMEOUT_DURATION,
+            None,
             None,
         )
         .expect("the server answers the opening frame");
@@ -8557,6 +8620,7 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
             &certificate_fingerprint,
             &hello_frame,
             DIAL_TIMEOUT_DURATION,
+            None,
             None,
         )
         .expect("the server answers the opening frame");
@@ -8661,6 +8725,46 @@ fn an_admission_carries_the_grant_identity_as_label_text() {
             granted_identity: "Bob Smith[2J".to_string(),
             remote_connection_id: 0,
         })
+    );
+}
+
+#[test]
+fn an_admission_carries_the_grant_expiry_into_the_remote_caller_of_its_attach() {
+    let runtime_directory = build_test_runtime_directory();
+    let token_store_path = resolve_token_store_path(&runtime_directory.path().join("data"));
+    let mut token_store = TokenStore::new();
+    let grant_expires_at = SystemTime::now() + Duration::from_secs(60 * 60);
+    let (connection_token, _) = token_store.grant_token(
+        "ada".to_string(),
+        TokenScope::HostWide,
+        SystemTime::now(),
+        Some(grant_expires_at),
+    );
+    token_store
+        .write_token_store_to_path(&token_store_path)
+        .expect("the token store is written");
+    let mut remote_state = build_no_remote_state();
+    let (caller_stream, _served_stream) = build_loopback_connection_pair();
+    admit_remote_token(
+        Some(&token_store_path),
+        &mut remote_state,
+        &connection_token,
+        caller_stream,
+    )
+    .expect("the secret is admitted");
+
+    let attach_opening = remote_state
+        .open_remote_session(
+            0,
+            build_transfer_test_located_session(),
+            RemoteLocatePurpose::Attach,
+            Some(30_000),
+        )
+        .expect("connection 0 is registered");
+
+    assert_eq!(
+        attach_opening.remote_caller.grant_expires_at,
+        Some(grant_expires_at)
     );
 }
 
@@ -9503,6 +9607,10 @@ fn the_status_names_the_served_certificate_the_connection_count_and_the_config_f
                     token_hash: "d".repeat(64),
                     tcp_stream: caller_stream,
                     remote_connection_id,
+                    granted_identity: "ada".to_string(),
+                    has_whole_machine_grant: true,
+                    grant_expires_at: None,
+                    connection_role: RemoteConnectionRole::Admitted,
                 });
             served_stream
         })
@@ -10102,4 +10210,374 @@ fn a_description_refused_while_the_session_restarts_records_it_as_restarting() {
             "IPC unavailable: the token presented does not match this Koshi's".to_string(),
         ]
     );
+}
+
+/// When the grant handed to `ada` stops working: second 5000 of the clock.
+fn build_ada_grant_expires_at() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(5_000)
+}
+
+/// Remote access holding one connection, registered under `0`, that the
+/// secret hashing to 64 `g` admitted, handed to `ada`, reaching the whole
+/// machine and expiring at [`build_ada_grant_expires_at`]. Hands back the
+/// state and the caller end of that connection.
+fn build_remote_state_with_one_admitted_caller() -> (RemoteState, TcpStream) {
+    let mut remote_state = build_no_remote_state();
+    let (caller_stream, served_stream) = build_loopback_connection_pair();
+    remote_state
+        .admitted_remote_connections
+        .push(AdmittedRemoteConnection {
+            token_hash: "g".repeat(64),
+            tcp_stream: served_stream,
+            remote_connection_id: 0,
+            granted_identity: "ada".to_string(),
+            has_whole_machine_grant: true,
+            grant_expires_at: Some(build_ada_grant_expires_at()),
+            connection_role: RemoteConnectionRole::Admitted,
+        });
+    remote_state.next_remote_connection_id = 1;
+    (remote_state, caller_stream)
+}
+
+/// The session every test attach below reaches: one session id for the whole
+/// test process.
+fn build_transfer_test_located_session() -> LocatedSession {
+    static TRANSFER_TEST_SESSION_ID: std::sync::OnceLock<SessionId> = std::sync::OnceLock::new();
+    LocatedSession {
+        runtime_directory: PathBuf::from("/home/user/.koshi"),
+        session_id: *TRANSFER_TEST_SESSION_ID.get_or_init(SessionId::new),
+    }
+}
+
+/// Attach connection `0` of `remote_state` to
+/// [`build_transfer_test_located_session`] with a link timeout of 30 s, and
+/// hand back the ticket the attach minted.
+fn attach_transfer_test_caller(remote_state: &mut RemoteState) -> ConnectionToken {
+    let remote_session_opening = remote_state
+        .open_remote_session(
+            0,
+            build_transfer_test_located_session(),
+            RemoteLocatePurpose::Attach,
+            Some(30_000),
+        )
+        .expect("connection 0 is registered");
+    remote_session_opening
+        .remote_caller
+        .transfer_ticket
+        .expect("an attach mints a ticket")
+}
+
+/// Admit a fresh loopback connection presenting `transfer_ticket`. Hands back
+/// the admission and the caller end of the connection.
+fn admit_transfer_test_connection(
+    remote_state: &mut RemoteState,
+    transfer_ticket: &ConnectionToken,
+) -> (TransferAdmission, TcpStream) {
+    let (caller_stream, served_stream) = build_loopback_connection_pair();
+    let transfer_admission = remote_state
+        .admit_transfer_ticket(transfer_ticket, served_stream)
+        .expect("the ticket is admitted");
+    (transfer_admission, caller_stream)
+}
+
+/// Whether the router side of `caller_stream` was shut: a read returns no
+/// byte, end of stream, inside 5 s.
+fn is_caller_stream_shut(caller_stream: &mut TcpStream) -> bool {
+    use std::io::Read;
+
+    caller_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set the read timeout");
+    let mut read_bytes = [0u8; 1];
+    matches!(caller_stream.read(&mut read_bytes), Ok(0))
+}
+
+#[test]
+fn an_attach_mints_a_ticket_that_admits_a_transfer_connection_under_its_grant() {
+    let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
+
+    let attach_opening = remote_state
+        .open_remote_session(
+            0,
+            build_transfer_test_located_session(),
+            RemoteLocatePurpose::Attach,
+            Some(30_000),
+        )
+        .expect("connection 0 is registered");
+    let transfer_ticket = attach_opening
+        .remote_caller
+        .transfer_ticket
+        .clone()
+        .expect("an attach mints a ticket");
+    assert_eq!(
+        attach_opening.located_session,
+        build_transfer_test_located_session()
+    );
+    assert_eq!(
+        attach_opening.remote_caller,
+        RemoteCaller {
+            granted_identity: "ada".to_string(),
+            grant_token_hash: "g".repeat(64),
+            has_whole_machine_grant: true,
+            transfer_ticket: Some(transfer_ticket.clone()),
+            grant_expires_at: Some(build_ada_grant_expires_at()),
+        }
+    );
+    assert!(attach_opening.transfer_place_wait.is_none());
+
+    let (transfer_admission, _transfer_caller_stream) =
+        admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
+
+    assert_eq!(transfer_admission.remote_connection_id, 1);
+    assert_eq!(transfer_admission.link_timeout_ms, Some(30_000));
+    assert_eq!(
+        transfer_admission.remote_session_opening.located_session,
+        build_transfer_test_located_session()
+    );
+    assert_eq!(
+        transfer_admission.remote_session_opening.remote_caller,
+        RemoteCaller {
+            granted_identity: "ada".to_string(),
+            grant_token_hash: "g".repeat(64),
+            has_whole_machine_grant: true,
+            transfer_ticket: Some(transfer_ticket),
+            grant_expires_at: Some(build_ada_grant_expires_at()),
+        }
+    );
+    assert!(transfer_admission
+        .remote_session_opening
+        .transfer_place_wait
+        .is_none());
+    assert_eq!(remote_state.count_held_transfer_places(&"g".repeat(64)), 1);
+    assert_eq!(remote_state.next_remote_connection_id, 2);
+}
+
+#[test]
+fn a_ticket_no_live_attach_holds_is_refused_and_registers_nothing() {
+    let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
+    let _transfer_ticket = attach_transfer_test_caller(&mut remote_state);
+    let (_caller_stream, served_stream) = build_loopback_connection_pair();
+
+    let admission_result =
+        remote_state.admit_transfer_ticket(&ConnectionToken::generate(), served_stream);
+
+    assert_eq!(
+        admission_result.map(|transfer_admission| transfer_admission.remote_connection_id),
+        Err(TransferRefusal::NotAdmitted)
+    );
+    assert_eq!(remote_state.admitted_remote_connections.len(), 1);
+    assert_eq!(remote_state.next_remote_connection_id, 1);
+}
+
+#[test]
+fn a_ticket_presented_while_the_router_holds_its_connection_limit_is_refused() {
+    raise_router_test_file_descriptor_limit();
+    let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
+    let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
+    let mut held_caller_streams = Vec::new();
+    while remote_state.admitted_remote_connections.len() < MAX_LIVE_REMOTE_CONNECTION_COUNT {
+        let (_transfer_admission, caller_stream) =
+            admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
+        held_caller_streams.push(caller_stream);
+    }
+    let (_caller_stream, served_stream) = build_loopback_connection_pair();
+
+    let admission_result = remote_state.admit_transfer_ticket(&transfer_ticket, served_stream);
+
+    assert_eq!(
+        admission_result.map(|transfer_admission| transfer_admission.remote_connection_id),
+        Err(TransferRefusal::NotAdmitted)
+    );
+    assert_eq!(
+        remote_state.admitted_remote_connections.len(),
+        MAX_LIVE_REMOTE_CONNECTION_COUNT
+    );
+}
+
+#[test]
+fn a_transfer_connection_past_its_grants_place_limit_waits_until_a_place_is_freed() {
+    let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
+    let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
+    let mut placed_connection_ids = Vec::new();
+    let mut held_caller_streams = Vec::new();
+    for _ in 0..MAX_LIVE_TRANSFER_CONNECTION_COUNT {
+        let (transfer_admission, caller_stream) =
+            admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
+        assert!(transfer_admission
+            .remote_session_opening
+            .transfer_place_wait
+            .is_none());
+        placed_connection_ids.push(transfer_admission.remote_connection_id);
+        held_caller_streams.push(caller_stream);
+    }
+
+    let (first_waiting_admission, _first_waiting_stream) =
+        admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
+    let (second_waiting_admission, _second_waiting_stream) =
+        admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
+    let first_place_wait = first_waiting_admission
+        .remote_session_opening
+        .transfer_place_wait
+        .expect("the grant holds every place");
+    let second_place_wait = second_waiting_admission
+        .remote_session_opening
+        .transfer_place_wait
+        .expect("the grant holds every place");
+    assert_eq!(first_place_wait.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(
+        remote_state.count_held_transfer_places(&"g".repeat(64)),
+        MAX_LIVE_TRANSFER_CONNECTION_COUNT as usize
+    );
+
+    remote_state.remove_remote_connection(placed_connection_ids[0]);
+
+    assert_eq!(
+        first_place_wait.try_recv(),
+        Ok(()),
+        "the oldest waiter goes first"
+    );
+    assert_eq!(second_place_wait.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(
+        remote_state.count_held_transfer_places(&"g".repeat(64)),
+        MAX_LIVE_TRANSFER_CONNECTION_COUNT as usize
+    );
+}
+
+#[test]
+fn an_attach_that_ends_shuts_every_transfer_connection_its_ticket_opened() {
+    let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
+    let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
+    let mut placed_caller_streams = Vec::new();
+    for _ in 0..MAX_LIVE_TRANSFER_CONNECTION_COUNT {
+        let (_transfer_admission, caller_stream) =
+            admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
+        placed_caller_streams.push(caller_stream);
+    }
+    let (waiting_admission, mut waiting_caller_stream) =
+        admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
+    let place_wait = waiting_admission
+        .remote_session_opening
+        .transfer_place_wait
+        .expect("the grant holds every place");
+
+    remote_state.remove_remote_connection(0);
+
+    assert_eq!(remote_state.admitted_remote_connections.len(), 0);
+    assert_eq!(
+        place_wait.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected),
+        "a waiting connection gets no place"
+    );
+    for caller_stream in &mut placed_caller_streams {
+        assert!(is_caller_stream_shut(caller_stream));
+    }
+    assert!(is_caller_stream_shut(&mut waiting_caller_stream));
+    let (_caller_stream, served_stream) = build_loopback_connection_pair();
+    assert_eq!(
+        remote_state
+            .admit_transfer_ticket(&transfer_ticket, served_stream)
+            .map(|transfer_admission| transfer_admission.remote_connection_id),
+        Err(TransferRefusal::NotAdmitted),
+        "the ended attach's ticket admits nothing more"
+    );
+}
+
+#[test]
+fn a_transfer_connection_that_ends_leaves_its_attach_and_the_other_transfers_open() {
+    let (mut remote_state, mut attach_caller_stream) =
+        build_remote_state_with_one_admitted_caller();
+    let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
+    let (first_admission, _first_caller_stream) =
+        admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
+    let (second_admission, _second_caller_stream) =
+        admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
+
+    remote_state.remove_remote_connection(first_admission.remote_connection_id);
+
+    assert_eq!(
+        remote_state
+            .admitted_remote_connections
+            .iter()
+            .map(|remote_connection| remote_connection.remote_connection_id)
+            .collect::<Vec<u64>>(),
+        vec![0, second_admission.remote_connection_id]
+    );
+    use std::io::Read;
+
+    attach_caller_stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .expect("set the read timeout");
+    let mut read_bytes = [0u8; 1];
+    // A read past its timeout gives `WouldBlock` on Unix and `TimedOut` on
+    // Windows.
+    let read_timeout_kind = if cfg!(windows) {
+        std::io::ErrorKind::TimedOut
+    } else {
+        std::io::ErrorKind::WouldBlock
+    };
+    assert_eq!(
+        attach_caller_stream
+            .read(&mut read_bytes)
+            .map_err(|read_error| read_error.kind())
+            .err(),
+        Some(read_timeout_kind),
+        "the attach stays open"
+    );
+}
+
+#[test]
+fn an_open_transfer_holds_a_place_of_its_grant_and_carries_no_ticket() {
+    let (mut remote_state, _caller_stream) = build_remote_state_with_one_admitted_caller();
+
+    let transfer_opening = remote_state
+        .open_remote_session(
+            0,
+            build_transfer_test_located_session(),
+            RemoteLocatePurpose::OpenTransfer,
+            None,
+        )
+        .expect("connection 0 is registered");
+
+    assert_eq!(
+        transfer_opening.remote_caller,
+        RemoteCaller {
+            granted_identity: "ada".to_string(),
+            grant_token_hash: "g".repeat(64),
+            has_whole_machine_grant: true,
+            transfer_ticket: None,
+            grant_expires_at: Some(build_ada_grant_expires_at()),
+        }
+    );
+    assert!(transfer_opening.transfer_place_wait.is_none());
+    assert_eq!(remote_state.count_held_transfer_places(&"g".repeat(64)), 1);
+}
+
+#[test]
+fn an_open_transfer_of_a_connection_a_revoke_dropped_opens_nothing() {
+    let (mut remote_state, _caller_stream) = build_remote_state_with_one_admitted_caller();
+    remote_state.close_connections_for_token_hashes(&["g".repeat(64)]);
+
+    let transfer_opening = remote_state.open_remote_session(
+        0,
+        build_transfer_test_located_session(),
+        RemoteLocatePurpose::OpenTransfer,
+        None,
+    );
+
+    assert!(transfer_opening.is_none());
+}
+
+#[test]
+fn a_revoke_shuts_the_transfer_connections_its_grant_admitted() {
+    let (mut remote_state, mut attach_caller_stream) =
+        build_remote_state_with_one_admitted_caller();
+    let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
+    let (_transfer_admission, mut transfer_caller_stream) =
+        admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
+
+    remote_state.close_connections_for_token_hashes(&["g".repeat(64)]);
+
+    assert_eq!(remote_state.admitted_remote_connections.len(), 0);
+    assert!(is_caller_stream_shut(&mut attach_caller_stream));
+    assert!(is_caller_stream_shut(&mut transfer_caller_stream));
 }

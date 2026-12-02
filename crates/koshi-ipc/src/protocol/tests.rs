@@ -367,7 +367,42 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
             refusal: None,
         },
         IpcRequestKind::Prepare(Box::new(IpcRequestKind::Restart)),
+        IpcRequestKind::OpenUpload {
+            upload_id: crate::transfer::TransferId::from_bytes([7; 32]),
+            transfer_entries: vec![crate::transfer::TransferEntry {
+                relative_path: "shot.png".to_string(),
+                entry_kind: crate::transfer::TransferEntryKind::File,
+                byte_count: 3,
+                is_owner_executable: false,
+                modified_unix_ms: None,
+            }],
+            total_byte_count: 3,
+            link_timeout_ms: Some(30_000),
+        },
+        IpcRequestKind::OfferDownload {
+            download_id: crate::transfer::TransferId::from_bytes([8; 32]),
+            pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+            source_paths: vec!["/home/user/report.pdf".to_string()],
+            receiving_client_id: Some(ClientId::from_uuid(build_fixed_test_uuid())),
+        },
+        IpcRequestKind::OpenDownload {
+            download_id: crate::transfer::TransferId::from_bytes([8; 32]),
+            held_byte_count_by_entry: vec![1024],
+            link_timeout_ms: None,
+        },
+        IpcRequestKind::DeclineDownload {
+            download_id: crate::transfer::TransferId::from_bytes([8; 32]),
+            receive_failure: Some(crate::transfer::TransferFailure::NoDownloadFolder),
+        },
+        IpcRequestKind::RequestDownload {
+            download_id: crate::transfer::TransferId::from_bytes([9; 32]),
+            remote_paths: vec!["report.pdf".to_string()],
+            link_timeout_ms: Some(30_000),
+        },
         IpcRequestKind::Commit,
+        IpcRequestKind::EndRemoteGrants {
+            grant_token_hashes: vec!["a".repeat(64)],
+        },
     ]
 }
 
@@ -498,6 +533,45 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
             should_run_clipboard_tool: false,
         },
         IpcResult::Prepared,
+        IpcResult::UploadOpened {
+            held_byte_count_by_entry: vec![0],
+        },
+        IpcResult::UploadRefused {
+            upload_refusal: crate::transfer::UploadRefusal::NotAllowed,
+        },
+        IpcResult::UploadAlreadyFinished {
+            remote_paths: vec!["/home/user/uploads/x/shot.png".to_string()],
+        },
+        IpcResult::DownloadOffered {
+            receiving_client_label: "alice (laptop)".to_string(),
+            total_byte_count: 2_100_000,
+        },
+        IpcResult::DownloadAlreadyHere,
+        IpcResult::DownloadOpened {
+            transfer_entries: vec![crate::transfer::TransferEntry {
+                relative_path: "report.pdf".to_string(),
+                entry_kind: crate::transfer::TransferEntryKind::File,
+                byte_count: 2048,
+                is_owner_executable: false,
+                modified_unix_ms: Some(0),
+            }],
+            held_byte_count_by_entry: vec![1024],
+        },
+        IpcResult::DownloadListed {
+            transfer_entries: vec![crate::transfer::TransferEntry {
+                relative_path: "report.pdf".to_string(),
+                entry_kind: crate::transfer::TransferEntryKind::File,
+                byte_count: 2048,
+                is_owner_executable: false,
+                modified_unix_ms: Some(0),
+            }],
+        },
+        IpcResult::DownloadRefused {
+            download_refusal: crate::transfer::DownloadRefusal::SeveralClientsCanReceive {
+                client_labels: vec!["alice (laptop)".to_string(), "carol (desk)".to_string()],
+            },
+        },
+        IpcResult::RemoteGrantsEnded,
     ]
 }
 
@@ -1245,8 +1319,7 @@ fn hello_request_round_trips() {
             minimum_protocol_version: MIN_PROTOCOL_VERSION,
             maximum_protocol_version: PROTOCOL_VERSION,
             connection_token: build_test_connection_token(),
-            is_remote: false,
-            granted_identity: None,
+            remote_caller: None,
         },
     };
 
@@ -1261,8 +1334,7 @@ fn hello_request_encodes_to_the_expected_shape() {
             minimum_protocol_version: 1,
             maximum_protocol_version: 2,
             connection_token: build_test_connection_token(),
-            is_remote: false,
-            granted_identity: None,
+            remote_caller: None,
         },
     };
 
@@ -1275,8 +1347,7 @@ fn hello_request_encodes_to_the_expected_shape() {
                     "minimum_protocol_version": 1,
                     "maximum_protocol_version": 2,
                     "connection_token": "k7QxSecret",
-                    "is_remote": false,
-                    "granted_identity": null
+                    "remote_caller": null
                 }
             }
         })
@@ -1284,15 +1355,20 @@ fn hello_request_encodes_to_the_expected_shape() {
 }
 
 #[test]
-fn a_hello_carrying_a_grant_identity_encodes_it_and_reads_it_back() {
+fn a_hello_carrying_a_remote_caller_encodes_it_and_reads_it_back() {
     let ipc_request = IpcRequest {
         request_id: 1,
         request_kind: IpcRequestKind::Hello {
             minimum_protocol_version: 6,
             maximum_protocol_version: 6,
             connection_token: build_test_connection_token(),
-            is_remote: true,
-            granted_identity: Some("bob".to_string()),
+            remote_caller: Some(RemoteCaller {
+                granted_identity: "bob".to_string(),
+                grant_token_hash: "a".repeat(64),
+                has_whole_machine_grant: true,
+                transfer_ticket: Some(ConnectionToken::from_secret("ticket")),
+                grant_expires_at: None,
+            }),
         },
     };
 
@@ -1305,8 +1381,13 @@ fn a_hello_carrying_a_grant_identity_encodes_it_and_reads_it_back() {
                     "minimum_protocol_version": 6,
                     "maximum_protocol_version": 6,
                     "connection_token": "k7QxSecret",
-                    "is_remote": true,
-                    "granted_identity": "bob"
+                    "remote_caller": {
+                        "granted_identity": "bob",
+                        "grant_token_hash": "a".repeat(64),
+                        "has_whole_machine_grant": true,
+                        "transfer_ticket": "ticket",
+                        "grant_expires_at": null
+                    }
                 }
             }
         })
@@ -1315,7 +1396,24 @@ fn a_hello_carrying_a_grant_identity_encodes_it_and_reads_it_back() {
 }
 
 #[test]
-fn a_hello_without_a_grant_identity_field_reads_as_none() {
+fn a_remote_caller_without_its_grant_expiry_does_not_decode() {
+    let decode_result = serde_json::from_value::<RemoteCaller>(json!({
+        "granted_identity": "bob",
+        "grant_token_hash": "a".repeat(64),
+        "has_whole_machine_grant": true,
+        "transfer_ticket": "ticket"
+    }));
+
+    assert_eq!(
+        decode_result
+            .expect_err("a remote caller names its grant expiry")
+            .to_string(),
+        "missing field `grant_expires_at`"
+    );
+}
+
+#[test]
+fn a_hello_without_a_remote_caller_field_reads_as_none() {
     let decoded_request: IpcRequest = serde_json::from_value(json!({
         "request_id": 1,
         "request_kind": {
@@ -1323,7 +1421,8 @@ fn a_hello_without_a_grant_identity_field_reads_as_none() {
                 "minimum_protocol_version": 5,
                 "maximum_protocol_version": 5,
                 "connection_token": "k7QxSecret",
-                "is_remote": true
+                "is_remote": true,
+                "granted_identity": "bob"
             }
         }
     }))
@@ -1337,31 +1436,35 @@ fn a_hello_without_a_grant_identity_field_reads_as_none() {
                 minimum_protocol_version: 5,
                 maximum_protocol_version: 5,
                 connection_token: build_test_connection_token(),
-                is_remote: true,
-                granted_identity: None,
+                remote_caller: None,
             },
         }
     );
 }
 
 #[test]
-fn a_hello_marking_a_remote_caller_round_trips_and_encodes_true() {
-    let ipc_request = IpcRequest {
-        request_id: 1,
-        request_kind: IpcRequestKind::Hello {
-            minimum_protocol_version: MIN_PROTOCOL_VERSION,
-            maximum_protocol_version: PROTOCOL_VERSION,
-            connection_token: build_test_connection_token(),
-            is_remote: true,
-            granted_identity: None,
-        },
-    };
+fn a_remote_caller_missing_a_field_is_refused_naming_the_field() {
+    let decode_attempt: Result<IpcRequest, _> = serde_json::from_value(json!({
+        "request_id": 1,
+        "request_kind": {
+            "Hello": {
+                "minimum_protocol_version": 6,
+                "maximum_protocol_version": 6,
+                "connection_token": "k7QxSecret",
+                "remote_caller": {
+                    "granted_identity": "bob",
+                    "has_whole_machine_grant": false,
+                    "transfer_ticket": null
+                }
+            }
+        }
+    }));
 
-    assert_eq!(round_trip_wire_message(&ipc_request), ipc_request);
     assert_eq!(
-        serde_json::to_value(&ipc_request).expect("request encodes")["request_kind"]["Hello"]
-            ["is_remote"],
-        json!(true)
+        decode_attempt
+            .expect_err("a caller without its grant hash decoded")
+            .to_string(),
+        "missing field `grant_token_hash`"
     );
 }
 
@@ -3025,8 +3128,7 @@ fn a_hello_carrying_an_unknown_field_ignores_it() {
                 minimum_protocol_version: 2,
                 maximum_protocol_version: 2,
                 connection_token: build_test_connection_token(),
-                is_remote: false,
-                granted_identity: None,
+                remote_caller: None,
             },
         }
     );
@@ -3049,7 +3151,7 @@ fn a_hello_missing_a_version_is_refused() {
 
 /// `IpcRequestKind::build_hello_request` fills `minimum_protocol_version` with
 /// `MIN_PROTOCOL_VERSION` and `maximum_protocol_version` with `PROTOCOL_VERSION`,
-/// carries the token through, and sets `is_remote` to `false`.
+/// carries the token through, and carries no `remote_caller`.
 #[test]
 fn the_hello_this_build_sends_carries_the_range_it_speaks() {
     assert_eq!(
@@ -3058,8 +3160,7 @@ fn the_hello_this_build_sends_carries_the_range_it_speaks() {
             minimum_protocol_version: MIN_PROTOCOL_VERSION,
             maximum_protocol_version: PROTOCOL_VERSION,
             connection_token: build_test_connection_token(),
-            is_remote: false,
-            granted_identity: None,
+            remote_caller: None,
         }
     );
 }
@@ -3101,16 +3202,14 @@ fn nesting_a_token_in_a_request_keeps_it_out_of_debug_output() {
             minimum_protocol_version: 1,
             maximum_protocol_version: 1,
             connection_token: build_test_connection_token(),
-            is_remote: false,
-            granted_identity: None,
+            remote_caller: None,
         },
     };
 
     assert_eq!(
         format!("{ipc_request:?}"),
         "Envelope { request_id: 1, request_kind: Hello { minimum_protocol_version: 1, \
-         maximum_protocol_version: 1, connection_token: ConnectionToken(***), is_remote: false, \
-         granted_identity: None } }"
+         maximum_protocol_version: 1, connection_token: ConnectionToken(***), remote_caller: None } }"
     );
 }
 

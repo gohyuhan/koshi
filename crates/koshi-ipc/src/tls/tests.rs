@@ -979,6 +979,7 @@ fn a_server_that_drips_its_answer_ends_the_opening_exchange_at_the_deadline() {
         &build_opening_frame(),
         OPENING_TIMEOUT_DURATION,
         None,
+        None,
     )
     .expect_err("bytes sent one at a time never fill the answer");
     let exchange_elapsed_duration = exchange_started_at.elapsed();
@@ -1038,6 +1039,7 @@ fn a_caller_that_asked_to_wait_reads_however_long_the_server_takes() {
         &certificate_fingerprint,
         &build_opening_frame(),
         OPENING_TIMEOUT_DURATION,
+        None,
         None,
     )
     .expect("the opening exchange finishes");
@@ -1102,6 +1104,7 @@ fn a_caller_that_asked_for_a_bounded_wait_stops_reading_at_it() {
         &build_opening_frame(),
         OPENING_TIMEOUT_DURATION,
         Some(bounded_wait_duration),
+        None,
     )
     .expect("the opening exchange finishes");
     assert_eq!(
@@ -1179,6 +1182,7 @@ fn a_framed_half_keeps_the_deadline_it_was_dialled_with_and_can_be_told_to_drop_
         &build_opening_frame(),
         OPENING_TIMEOUT_DURATION,
         Some(bounded_wait_duration),
+        None,
     )
     .expect("the opening exchange finishes");
     assert_eq!(

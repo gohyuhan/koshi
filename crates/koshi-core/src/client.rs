@@ -24,8 +24,13 @@ pub enum ClientOrigin {
         /// machine.
         is_same_user: bool,
     },
-    /// Connected from another machine.
-    Remote,
+    /// Connected from another machine, through the router's remote listener.
+    Remote {
+        /// `true` when the grant the caller presented reaches every session
+        /// of the session machine (`TokenScope::HostWide`). `false` for a
+        /// grant that reaches one session.
+        has_whole_machine_grant: bool,
+    },
 }
 
 /// The label of a client of the host account: `host`.
@@ -185,9 +190,11 @@ pub fn resolve_client_label(
     is_label_held: impl Fn(&str) -> bool,
 ) -> String {
     let base_label = match (client_origin, granted_identity) {
-        (ClientOrigin::Remote, Some(granted_identity)) => sanitize_client_label(granted_identity),
+        (ClientOrigin::Remote { .. }, Some(granted_identity)) => {
+            sanitize_client_label(granted_identity)
+        }
         (ClientOrigin::Local { is_same_user: true }, _) => HOST_CLIENT_LABEL.to_owned(),
-        (ClientOrigin::Remote, None)
+        (ClientOrigin::Remote { .. }, None)
         | (
             ClientOrigin::Local {
                 is_same_user: false,

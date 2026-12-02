@@ -14,10 +14,16 @@
 //! from the connection the command arrived on. [`resume`] writes and reads the
 //! file a session server hands to the process image that replaces it.
 //! [`executable_watch`] tells a server when the program file it started from
-//! holds another koshi version.
+//! holds another koshi version. [`upload_receiver`] writes the files a client
+//! uploads into the uploads folder.
 
+pub mod attempt_progress;
 pub mod executable_watch;
 pub mod ipc_server;
 pub mod resume;
 pub mod runtime;
 pub mod server;
+pub mod transfer_inventory;
+pub mod transfer_receiver;
+pub mod transfer_sender;
+pub mod upload_receiver;

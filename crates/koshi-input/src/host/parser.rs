@@ -11,12 +11,16 @@ use std::collections::VecDeque;
 use koshi_core::key::TEXT_ONLY_KEY_CODEPOINT;
 
 use super::{
-    Event, GraphicAttributeError, GraphicAttributeReply, KeyCode, KeyEvent, KeyEventKind,
-    KittyGraphicsReply, Modifiers, MouseButton, MouseEvent, MouseEventKind, TaggedEvent,
+    DragAndDropMessage, Event, GraphicAttributeError, GraphicAttributeReply, KeyCode, KeyEvent,
+    KeyEventKind, KittyGraphicsReply, Modifiers, MouseButton, MouseEvent, MouseEventKind,
+    TaggedEvent,
 };
 
 const ESCAPE_BYTE: u8 = 0x1b;
 const MAX_CONTROL_STRING_BYTE_COUNT: usize = 4_096;
+/// The longest OSC body the parser keeps. A longer body is discarded up to its
+/// terminator.
+const MAX_OSC_BYTE_COUNT: usize = 8_192;
 const MAX_CSI_BYTE_COUNT: usize = 128;
 const MAX_PASTE_BYTE_COUNT: usize = 16 * 1024 * 1024;
 const PASTE_END_SEQUENCE_BYTES: &[u8] = b"\x1b[201~";
@@ -353,7 +357,7 @@ impl Parser {
             self.reset_input_parser();
             return;
         }
-        if self.control_sequence.len() >= MAX_CONTROL_STRING_BYTE_COUNT {
+        if self.control_sequence.len() >= MAX_OSC_BYTE_COUNT {
             self.control_sequence.clear();
             self.parser_state = ParserState::DiscardOsc {
                 is_escape_seen: input_byte == ESCAPE_BYTE,
@@ -508,9 +512,65 @@ fn compute_utf8_byte_width(first_utf8_byte: u8) -> Option<u8> {
 }
 
 fn parse_osc(osc_payload: &[u8]) -> Option<Event> {
-    osc_payload
-        .strip_prefix(b"1337;Capabilities=")
-        .map(|features| Event::TerminalFeatures(features.to_vec()))
+    if let Some(features) = osc_payload.strip_prefix(b"1337;Capabilities=") {
+        return Some(Event::TerminalFeatures(features.to_vec()));
+    }
+    let message_body = osc_payload.strip_prefix(b"72;")?;
+    parse_drag_and_drop_message(message_body).map(Event::DragAndDrop)
+}
+
+/// The drag-and-drop message `message_body` holds, the bytes after
+/// `OSC 72 ;`: the metadata up to the first `;`, then the payload. `None`
+/// when the metadata names no `t` key, gives `t` a value other than one byte,
+/// holds a pair with no `=`, or gives another key a value that is not a
+/// decimal integer. Example: `t=r:x=1:m=1;aGk=` gives the type `b'r'`, the
+/// values `[(b'x', 1), (b'm', 1)]` and the payload `aGk=`.
+fn parse_drag_and_drop_message(message_body: &[u8]) -> Option<DragAndDropMessage> {
+    let (metadata_bytes, payload) = match message_body.iter().position(|byte| *byte == b';') {
+        Some(separator_index) => (
+            &message_body[..separator_index],
+            &message_body[separator_index + 1..],
+        ),
+        None => (message_body, &[][..]),
+    };
+    let mut message_type = None;
+    let mut metadata_values = Vec::new();
+    for metadata_pair in metadata_bytes.split(|byte| *byte == b':') {
+        let (&metadata_key, pair_rest) = metadata_pair.split_first()?;
+        let metadata_text = pair_rest.strip_prefix(b"=")?;
+        if metadata_key == b't' {
+            let [type_byte] = metadata_text else {
+                return None;
+            };
+            message_type = Some(*type_byte);
+            continue;
+        }
+        metadata_values.push((metadata_key, parse_signed_decimal(metadata_text)?));
+    }
+    Some(DragAndDropMessage {
+        message_type: message_type?,
+        metadata_values,
+        payload: payload.to_vec(),
+    })
+}
+
+/// The integer `decimal_text` writes: an optional `-`, then 1 to 18 ASCII
+/// digits. `None` for every other text.
+fn parse_signed_decimal(decimal_text: &[u8]) -> Option<i64> {
+    let (is_negative, digit_bytes) = match decimal_text.strip_prefix(b"-") {
+        Some(digit_bytes) => (true, digit_bytes),
+        None => (false, decimal_text),
+    };
+    if digit_bytes.is_empty()
+        || digit_bytes.len() > 18
+        || !digit_bytes.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let magnitude = digit_bytes.iter().fold(0_i64, |magnitude, digit_byte| {
+        magnitude * 10 + i64::from(digit_byte - b'0')
+    });
+    Some(if is_negative { -magnitude } else { magnitude })
 }
 
 fn parse_csi(control_sequence: &[u8]) -> Option<Event> {

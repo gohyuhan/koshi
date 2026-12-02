@@ -678,7 +678,7 @@ fn cancelled_and_unrelated_osc_sequences_are_discarded_and_recover() {
 #[test]
 fn oversized_osc_is_discarded_until_terminator_and_next_key_survives() {
     let mut terminal_input_bytes = b"\x1b]1337;Capabilities=".to_vec();
-    terminal_input_bytes.extend(std::iter::repeat_n(b'x', MAX_CONTROL_STRING_BYTE_COUNT + 1));
+    terminal_input_bytes.extend(std::iter::repeat_n(b'x', MAX_OSC_BYTE_COUNT + 1));
     let mut parser = Parser::default();
     parser.process_input_bytes(&terminal_input_bytes, 0);
     assert!(parser.has_pending_input());
@@ -689,6 +689,72 @@ fn oversized_osc_is_discarded_until_terminator_and_next_key_survives() {
     assert_eq!(
         drain_pending_events(&mut parser),
         vec![build_key_event(KeyCode::Char('z'), Modifiers::NONE)]
+    );
+}
+
+#[test]
+fn drag_and_drop_messages_parse_their_type_metadata_and_payload() {
+    assert_eq!(
+        parse_events(b"\x1b]72;t=M:x=3:y=4;text/uri-list text/plain\x1b\\"),
+        vec![Event::DragAndDrop(DragAndDropMessage {
+            message_type: b'M',
+            metadata_values: vec![(b'x', 3), (b'y', 4)],
+            payload: b"text/uri-list text/plain".to_vec(),
+        })]
+    );
+    assert_eq!(
+        parse_events(b"\x1b]72;t=m:x=-1:y=-1\x07"),
+        vec![Event::DragAndDrop(DragAndDropMessage {
+            message_type: b'm',
+            metadata_values: vec![(b'x', -1), (b'y', -1)],
+            payload: Vec::new(),
+        })]
+    );
+    assert_eq!(
+        parse_events(b"\x1b]72;t=R:x=1;EPERM:not allowed\x1b\\"),
+        vec![Event::DragAndDrop(DragAndDropMessage {
+            message_type: b'R',
+            metadata_values: vec![(b'x', 1)],
+            payload: b"EPERM:not allowed".to_vec(),
+        })]
+    );
+}
+
+#[test]
+fn malformed_drag_and_drop_messages_are_discarded_and_the_next_key_survives() {
+    for malformed_message in [
+        b"\x1b]72;x=1\x1b\\".as_slice(),
+        b"\x1b]72;t=Mm\x1b\\",
+        b"\x1b]72;t=M:x\x1b\\",
+        b"\x1b]72;t=M:x=\x1b\\",
+        b"\x1b]72;t=M:x=1a\x1b\\",
+        b"\x1b]72;t=M:x=--1\x1b\\",
+        b"\x1b]72;t=M:x=1234567890123456789\x1b\\",
+        b"\x1b]72;t=M::x=1\x1b\\",
+    ] {
+        let mut terminal_input_bytes = malformed_message.to_vec();
+        terminal_input_bytes.push(b'z');
+        assert_eq!(
+            parse_events(&terminal_input_bytes),
+            vec![build_key_event(KeyCode::Char('z'), Modifiers::NONE)],
+            "message {malformed_message:?}"
+        );
+    }
+}
+
+#[test]
+fn a_drag_and_drop_chunk_of_4096_base64_bytes_parses_whole() {
+    let base64_chunk = vec![b'A'; 4096];
+    let mut terminal_input_bytes = b"\x1b]72;t=r:x=1:m=1;".to_vec();
+    terminal_input_bytes.extend(&base64_chunk);
+    terminal_input_bytes.extend(b"\x1b\\");
+    assert_eq!(
+        parse_events(&terminal_input_bytes),
+        vec![Event::DragAndDrop(DragAndDropMessage {
+            message_type: b'r',
+            metadata_values: vec![(b'x', 1), (b'm', 1)],
+            payload: base64_chunk,
+        })]
     );
 }
 

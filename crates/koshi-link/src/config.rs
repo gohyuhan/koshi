@@ -456,6 +456,24 @@ pub fn resolve_shared_sessions_base_directory_for_layer(
     compute_shared_sessions_base_directory(&resolve_server_config(app_config_layer))
 }
 
+/// The `file-transfer.upload-cleanup-days` of `loaded_app_config`: the days
+/// a finished upload stays, or `None` to keep every finished upload.
+///
+/// - A file that parsed gives its value folded onto the built-in defaults: a
+///   file with no such key gives `Some(30)`, and `upload-cleanup-days #false`
+///   gives `None`.
+/// - An absent file gives the built-in `Some(30)`.
+/// - A file that cannot be read or does not parse gives `None`.
+#[must_use]
+pub fn resolve_upload_cleanup_days(loaded_app_config: &LoadedAppConfig) -> Option<u32> {
+    match &loaded_app_config.app_config_outcome {
+        AppConfigOutcome::Absent | AppConfigOutcome::Parsed { .. } => {
+            resolve_server_config(loaded_app_config.find_app_config_layer()).upload_cleanup_days
+        }
+        AppConfigOutcome::Unreadable { .. } | AppConfigOutcome::Refused { .. } => None,
+    }
+}
+
 /// The machine-wide directory holding the sessions other local users started,
 /// as [`compute_shared_sessions_base_directory`] gives it for `koshi.kdl` in
 /// `config_directory`. A `config_directory` of `None` gives `None`.

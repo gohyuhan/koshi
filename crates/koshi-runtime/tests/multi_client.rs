@@ -1861,8 +1861,20 @@ fn the_host_accounts_terminals_are_host_and_host_2_and_two_grants_named_bob_are_
                         1,
                         ClientOrigin::Local { is_same_user: true }
                     ),
-                    ("bob".to_string(), 2, ClientOrigin::Remote),
-                    ("bob-2".to_string(), 3, ClientOrigin::Remote),
+                    (
+                        "bob".to_string(),
+                        2,
+                        ClientOrigin::Remote {
+                            has_whole_machine_grant: false
+                        }
+                    ),
+                    (
+                        "bob-2".to_string(),
+                        3,
+                        ClientOrigin::Remote {
+                            has_whole_machine_grant: false
+                        }
+                    ),
                 ],
             );
 

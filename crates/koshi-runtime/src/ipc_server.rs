@@ -94,7 +94,11 @@ use koshi_ipc::protocol::{
     ConnectionToken, GraphicsCapabilities, IncomingRequest, IpcErrorCode, IpcErrorPayload,
     IpcRequestKind, IpcResponse, IpcResult, SessionPlane,
 };
-use koshi_ipc::transport::{self, Connection, FrameWriter, Listener, ReadCloser};
+use koshi_ipc::remote_wire::MAX_LIVE_TRANSFER_CONNECTION_COUNT;
+use koshi_ipc::transfer::{start_transfer_keepalives, DownloadRefusal, TransferId, UploadRefusal};
+use koshi_ipc::transport::{
+    self, Connection, FrameReader, FrameWriter, Listener, ReadCloser, WorkProgress,
+};
 #[cfg(unix)]
 use koshi_ipc::validate::validate_shared_socket_address;
 use koshi_ipc::validate::{reclaim_stale_socket, validate_socket_address};
@@ -106,6 +110,7 @@ use koshi_terminal::graphics::{DecodedAnimation, DecodedImage, ImageRecord};
 
 use crate::executable_watch::ExecutableWatch;
 use crate::runtime::bus::{build_wire_event, build_wire_host_write_events, WriterHandoff};
+use crate::runtime::command::download_offer::{RemoteAttachment, RemoteGrant};
 use crate::runtime::delivery_queue::{DeliveryReceiver, PacedReceive, PaintedUpdateReport};
 use crate::runtime::event::{EndingNotice, RunningCount, RuntimeEvent, SessionEnding};
 use crate::runtime::frame::{
@@ -114,9 +119,12 @@ use crate::runtime::frame::{
 };
 use crate::runtime::painted_update::PaintedUpdateSender;
 use crate::server::{RestartCheck, RestartRefusal};
+use crate::upload_receiver::{open_upload, receive_upload, UploadOpening, UploadRequest};
 
+mod download;
 mod paint_window;
 
+use download::DownloadOpening;
 use paint_window::PaintWindow;
 
 /// How long the accept loop sleeps after a failed accept before it accepts
@@ -200,6 +208,23 @@ struct IntakeState {
     reader_by_connection_number: HashMap<u64, ReadCloser>,
     /// The number the next accepted connection is filed under.
     next_connection_number: u64,
+    /// How many live transfer connections each account of this machine
+    /// holds, by the account id [`Connection::read_peer_account_id`] gives.
+    /// An account holding none has no entry.
+    live_transfer_count_by_account_id: HashMap<String, u32>,
+    /// The connection that opens or receives each upload, by upload id. The
+    /// [`RunningUploadEntry`] its thread holds removes the entry when that
+    /// thread ends, unless another connection took the upload over.
+    running_upload_by_upload_id: HashMap<TransferId, RunningUpload>,
+}
+
+/// The connection that opens or receives one upload.
+#[derive(Debug)]
+struct RunningUpload {
+    /// The number the connection is filed under.
+    connection_number: u64,
+    /// The credential the connection uploads under.
+    upload_credential: String,
 }
 
 /// Why an event handed to an [`Intake`] did not reach the dispatcher, or why
@@ -307,6 +332,66 @@ impl Intake {
             .is_refusing_requests = false;
     }
 
+    /// Count one more live transfer connection of the account `account_id`,
+    /// and hand back the slot its serving thread holds. `None` when that
+    /// account holds [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] already.
+    fn enter_local_transfer(self: &Arc<Self>, account_id: &str) -> Option<LocalTransferSlot> {
+        let mut intake_state = self.intake_state.write().expect("intake");
+        let live_transfer_count = intake_state
+            .live_transfer_count_by_account_id
+            .entry(account_id.to_string())
+            .or_default();
+        if *live_transfer_count >= MAX_LIVE_TRANSFER_CONNECTION_COUNT {
+            return None;
+        }
+        *live_transfer_count += 1;
+        Some(LocalTransferSlot {
+            intake: Arc::clone(self),
+            account_id: account_id.to_string(),
+        })
+    }
+
+    /// File the upload `upload_id` under the connection numbered
+    /// `connection_number`, which uploads under `upload_credential`, and hand
+    /// back the entry its serving thread holds. A connection that held the
+    /// upload before has its read direction closed, as [`ReadCloser::close`]
+    /// states.
+    ///
+    /// # Errors
+    /// [`UploadRefusal::CredentialMismatch`] while a connection of another
+    /// credential holds the upload.
+    fn enter_running_upload(
+        self: &Arc<Self>,
+        upload_id: TransferId,
+        upload_credential: &str,
+        connection_number: u64,
+    ) -> Result<RunningUploadEntry, UploadRefusal> {
+        let mut intake_state = self.intake_state.write().expect("intake");
+        if let Some(running_upload) = intake_state.running_upload_by_upload_id.get(&upload_id) {
+            if running_upload.upload_credential != upload_credential {
+                return Err(UploadRefusal::CredentialMismatch);
+            }
+            if let Some(reader) = intake_state
+                .reader_by_connection_number
+                .get(&running_upload.connection_number)
+            {
+                reader.close();
+            }
+        }
+        intake_state.running_upload_by_upload_id.insert(
+            upload_id,
+            RunningUpload {
+                connection_number,
+                upload_credential: upload_credential.to_string(),
+            },
+        );
+        Ok(RunningUploadEntry {
+            intake: Arc::clone(self),
+            upload_id,
+            connection_number,
+        })
+    }
+
     /// Close the read direction of the connection filed under
     /// `connection_number`, as [`ReadCloser::close`] states. A number that no
     /// served connection is filed under changes nothing.
@@ -317,6 +402,60 @@ impl Intake {
             .get(&connection_number)
         {
             reader.close();
+        }
+    }
+}
+
+/// One live transfer connection of an account of this machine, counted in
+/// its [`Intake`] while the serving thread holds this. Dropping it frees the
+/// place.
+#[derive(Debug)]
+struct LocalTransferSlot {
+    /// The intake the connection is counted in.
+    intake: Arc<Intake>,
+    /// The account the connection is counted under.
+    account_id: String,
+}
+
+impl Drop for LocalTransferSlot {
+    fn drop(&mut self) {
+        let mut intake_state = self.intake.intake_state.write().expect("intake");
+        let live_transfer_counts = &mut intake_state.live_transfer_count_by_account_id;
+        if let Some(live_transfer_count) = live_transfer_counts.get_mut(&self.account_id) {
+            *live_transfer_count -= 1;
+            if *live_transfer_count == 0 {
+                live_transfer_counts.remove(&self.account_id);
+            }
+        }
+    }
+}
+
+/// One upload filed in its [`Intake`] under the connection that opens or
+/// receives it, while that connection's serving thread holds this. Dropping
+/// it removes the entry, unless another connection took the upload over.
+#[derive(Debug)]
+struct RunningUploadEntry {
+    /// The intake the upload is filed in.
+    intake: Arc<Intake>,
+    /// The upload.
+    upload_id: TransferId,
+    /// The number of the connection this entry belongs to.
+    connection_number: u64,
+}
+
+impl Drop for RunningUploadEntry {
+    fn drop(&mut self) {
+        let mut intake_state = self.intake.intake_state.write().expect("intake");
+        let is_own_entry = intake_state
+            .running_upload_by_upload_id
+            .get(&self.upload_id)
+            .is_some_and(|running_upload| {
+                running_upload.connection_number == self.connection_number
+            });
+        if is_own_entry {
+            intake_state
+                .running_upload_by_upload_id
+                .remove(&self.upload_id);
         }
     }
 }
@@ -486,6 +625,7 @@ impl IpcServer {
         recent_event_ring: Arc<RecentEventRing>,
         other_users: Option<OtherUsers>,
         image_replacement: Option<ImageReplacement>,
+        uploads_directory: Option<PathBuf>,
     ) -> Result<IpcServer, IpcError> {
         koshi_paths::ensure_private_directory(runtime_directory).map_err(|directory_error| {
             IpcError::Transport {
@@ -561,6 +701,7 @@ impl IpcServer {
         let accept_intake = Arc::clone(&connection_intake);
         let connection_token = Arc::new(RwLock::new(connection_token));
         let accept_connection_token = Arc::clone(&connection_token);
+        let uploads_directory: Option<Arc<Path>> = uploads_directory.map(Arc::from);
         let accept_thread = std::thread::spawn(move || {
             run_accept_loop(
                 &listener,
@@ -571,6 +712,7 @@ impl IpcServer {
                 &accept_intake,
                 image_replacement.as_ref(),
                 &recent_event_ring,
+                uploads_directory.as_ref(),
             );
         });
 
@@ -774,6 +916,7 @@ fn run_accept_loop(
     connection_intake: &Arc<Intake>,
     image_replacement: Option<&Arc<ImageReplacement>>,
     recent_event_ring: &Arc<RecentEventRing>,
+    uploads_directory: Option<&Arc<Path>>,
 ) {
     let mut accept_failure_warning = WarningRateLimiter::new();
     transport::accept_until_shutdown(
@@ -824,6 +967,7 @@ fn run_accept_loop(
             let inbox_sender = inbox_sender.clone();
             let image_replacement = image_replacement.cloned();
             let recent_event_ring = Arc::clone(recent_event_ring);
+            let uploads_directory = uploads_directory.cloned();
             std::thread::spawn(move || {
                 serve_connection(
                     connection,
@@ -834,6 +978,7 @@ fn run_accept_loop(
                     &served_connection,
                     image_replacement.as_ref(),
                     &recent_event_ring,
+                    uploads_directory.as_deref(),
                 );
             });
         },
@@ -930,7 +1075,9 @@ fn run_accept_loop(
 /// whose `link_timeout_ms` is below [`MIN_LINK_TIMEOUT_MS`], `1000`, reaches no
 /// dispatcher: it is refused with [`IpcErrorCode::RequestFailed`] and the
 /// sentence `a link timeout of 999 ms is below the minimum of 1000 ms` for
-/// `999`, and the connection keeps serving. An `Attach` whose
+/// `999`, and the connection keeps serving. An `OpenUpload`, an
+/// `OpenDownload` and a `RequestDownload` are refused the same way for that
+/// `link_timeout_ms`. An `Attach` whose
 /// `max_frames_per_second` is outside [`LOWEST_MAX_FRAMES_PER_SECOND`] to
 /// [`HIGHEST_MAX_FRAMES_PER_SECOND`], `30` to `120`, reaches no dispatcher
 /// either: it is refused with [`IpcErrorCode::RequestFailed`] and the sentence
@@ -944,6 +1091,11 @@ fn run_accept_loop(
 /// written.
 ///
 /// A `Leaving` request ends the connection with no answer.
+///
+/// An `OpenUpload`, an `OpenDownload` and a `RequestDownload` end the request
+/// loop: the connection splits into the halves its transfer runs on
+/// ([`open_transfer_halves`]), and closes after the transfer, after a refusal
+/// and after `UploadAlreadyFinished`.
 ///
 /// `served_connection` is this connection's entry in the [`Intake`]: the intake
 /// holds this connection's read direction through it, and the entry is removed
@@ -973,6 +1125,7 @@ fn serve_connection(
     served_connection: &ServedConnection,
     image_replacement: Option<&Arc<ImageReplacement>>,
     recent_event_ring: &RecentEventRing,
+    uploads_directory: Option<&Path>,
 ) {
     let mut handshake = Handshake::from_expected_token_and_peer(connection_token, peer);
     let mut held_copy_bytes: Vec<u8> = Vec::new();
@@ -1045,6 +1198,7 @@ fn serve_connection(
             | IpcRequestKind::RunClientAction { .. }
             | IpcRequestKind::Attach { .. }
             | IpcRequestKind::ClipboardCopy { .. }
+            | IpcRequestKind::OfferDownload { .. }
             | IpcRequestKind::Restart)
                 if !is_committed =>
             {
@@ -1106,9 +1260,20 @@ fn serve_connection(
                         answer_result,
                     }
                 }
+                IpcRequestKind::OfferDownload { .. }
+                    if handshake.is_remote_caller() || live_setting.is_some() =>
+                {
+                    IpcResponse {
+                        request_id,
+                        answer_result: IpcResult::DownloadRefused {
+                            download_refusal: DownloadRefusal::NotAllowed,
+                        },
+                    }
+                }
                 preparable_request_kind @ (IpcRequestKind::SubmitCommand { .. }
                 | IpcRequestKind::RunClientAction { .. }
                 | IpcRequestKind::Attach { .. }
+                | IpcRequestKind::OfferDownload { .. }
                 | IpcRequestKind::Restart) => {
                     let dispatch_response = request_dispatcher_response(
                         &served_connection.intake,
@@ -1210,6 +1375,18 @@ fn serve_connection(
             IpcRequestKind::Attach {
                 link_timeout_ms: Some(link_timeout_ms),
                 ..
+            }
+            | IpcRequestKind::OpenUpload {
+                link_timeout_ms: Some(link_timeout_ms),
+                ..
+            }
+            | IpcRequestKind::OpenDownload {
+                link_timeout_ms: Some(link_timeout_ms),
+                ..
+            }
+            | IpcRequestKind::RequestDownload {
+                link_timeout_ms: Some(link_timeout_ms),
+                ..
             } if link_timeout_ms < MIN_LINK_TIMEOUT_MS => build_request_failed_response(
                 request_id,
                 format!(
@@ -1264,6 +1441,15 @@ fn serve_connection(
                         attached_at: SystemTime::now(),
                         client_origin: handshake.get_client_origin(),
                         granted_identity: handshake.get_granted_identity().map(str::to_string),
+                        remote_attachment: handshake.get_remote_caller().map(|remote_caller| {
+                            RemoteAttachment {
+                                transfer_ticket: remote_caller.transfer_ticket.clone(),
+                                remote_grant: RemoteGrant {
+                                    grant_token_hash: remote_caller.grant_token_hash.clone(),
+                                    grant_ends_at: remote_caller.grant_expires_at,
+                                },
+                            }
+                        }),
                         max_frames_per_second,
                         placement_preview_target,
                         painted_input_view,
@@ -1332,10 +1518,10 @@ fn serve_connection(
             // A keyboard event, a resize, a cell size, a paste, a mouse round,
             // a placement preview target, a local input mode report, a
             // terminal focus report, a placement confirm, a ping, a paint
-            // report and a viewer action answer belong on an attached client's
-            // connection, which the `Attach` arm above hands to
-            // `stream_events`. On this control path they name no client and
-            // close the connection.
+            // report, a viewer action answer and a download decline belong on
+            // an attached client's connection, which the `Attach` arm above
+            // hands to `stream_events`. On this control path they name no
+            // client and close the connection.
             IpcRequestKind::Keyboard { .. }
             | IpcRequestKind::Resize { .. }
             | IpcRequestKind::CellSize { .. }
@@ -1348,7 +1534,227 @@ fn serve_connection(
             | IpcRequestKind::Ping
             | IpcRequestKind::AttachAnswerReceived
             | IpcRequestKind::PaintedUpdate { .. }
-            | IpcRequestKind::ClientActionAnswer { .. } => return,
+            | IpcRequestKind::ClientActionAnswer { .. }
+            | IpcRequestKind::DeclineDownload { .. } => return,
+            IpcRequestKind::OfferDownload {
+                download_id,
+                pane_id,
+                source_paths,
+                receiving_client_id,
+            } => {
+                let download_opening = download::open_download_offer(
+                    &mut connection,
+                    request_id,
+                    download_id,
+                    pane_id,
+                    source_paths,
+                    receiving_client_id,
+                    &served_connection.intake,
+                    inbox_sender,
+                );
+                match download_opening {
+                    DownloadOpening::Answered(refused_answer) => refused_answer,
+                    DownloadOpening::ConnectionEnds => return,
+                    DownloadOpening::Opened(bound_offer) => {
+                        drop(unanswered_request);
+                        download::stream_download_offer_updates(
+                            connection,
+                            bound_offer,
+                            &served_connection.intake,
+                            inbox_sender,
+                        );
+                        return;
+                    }
+                }
+            }
+            IpcRequestKind::OpenDownload {
+                download_id,
+                held_byte_count_by_entry,
+                link_timeout_ms,
+            } => {
+                let work_progress = WorkProgress::default();
+                let Some((frame_reader, mut frame_writer)) =
+                    open_transfer_halves(connection, link_timeout_ms, &work_progress)
+                else {
+                    return;
+                };
+                let download_opening = download::open_offered_download(
+                    &mut frame_writer,
+                    request_id,
+                    download_id,
+                    held_byte_count_by_entry,
+                    &handshake,
+                    served_connection,
+                    inbox_sender,
+                    &work_progress,
+                );
+                match download_opening {
+                    DownloadOpening::Answered(refused_answer) => {
+                        let _ = frame_writer.send(&refused_answer);
+                    }
+                    DownloadOpening::ConnectionEnds => {}
+                    DownloadOpening::Opened(opened_transfer) => {
+                        drop(unanswered_request);
+                        download::send_download(
+                            frame_reader,
+                            frame_writer,
+                            served_connection,
+                            opened_transfer,
+                            handshake.get_granted_identity(),
+                            inbox_sender,
+                            &work_progress,
+                        );
+                    }
+                }
+                return;
+            }
+            IpcRequestKind::RequestDownload {
+                download_id,
+                remote_paths,
+                link_timeout_ms,
+            } => {
+                let work_progress = WorkProgress::default();
+                let Some((mut frame_reader, mut frame_writer)) =
+                    open_transfer_halves(connection, link_timeout_ms, &work_progress)
+                else {
+                    return;
+                };
+                let download_opening = download::list_requested_download(
+                    &mut frame_writer,
+                    request_id,
+                    download_id,
+                    &remote_paths,
+                    &handshake,
+                    std::env::home_dir().as_deref(),
+                    &work_progress,
+                );
+                match download_opening {
+                    DownloadOpening::Answered(refused_answer) => {
+                        let _ = frame_writer.send(&refused_answer);
+                    }
+                    DownloadOpening::ConnectionEnds => {}
+                    DownloadOpening::Opened(listed_download) => {
+                        drop(unanswered_request);
+                        let Some(opened_transfer) = download::open_listed_download(
+                            &mut frame_reader,
+                            &mut frame_writer,
+                            listed_download,
+                            &work_progress,
+                        ) else {
+                            return;
+                        };
+                        download::send_download(
+                            frame_reader,
+                            frame_writer,
+                            served_connection,
+                            opened_transfer,
+                            handshake.get_granted_identity(),
+                            inbox_sender,
+                            &work_progress,
+                        );
+                    }
+                }
+                return;
+            }
+            IpcRequestKind::OpenUpload {
+                upload_id,
+                transfer_entries,
+                total_byte_count,
+                link_timeout_ms,
+            } => {
+                let upload_request = UploadRequest {
+                    upload_id,
+                    transfer_entries,
+                    total_byte_count,
+                };
+                let local_peer_account_id = match handshake.get_remote_caller() {
+                    Some(_) => None,
+                    None => connection.read_peer_account_id().ok(),
+                };
+                let work_progress = WorkProgress::default();
+                let Some((frame_reader, mut frame_writer)) =
+                    open_transfer_halves(connection, link_timeout_ms, &work_progress)
+                else {
+                    return;
+                };
+                let upload_opening = open_connection_upload(
+                    &upload_request,
+                    &mut frame_writer,
+                    request_id,
+                    local_peer_account_id,
+                    &handshake,
+                    served_connection,
+                    inbox_sender,
+                    uploads_directory,
+                    &work_progress,
+                );
+                let OpenedConnectionUpload {
+                    upload_opening,
+                    uploads_directory,
+                    upload_client_label,
+                    local_transfer_slot,
+                    running_upload_entry,
+                } = match upload_opening {
+                    Ok(opened_connection_upload) => opened_connection_upload,
+                    Err(UploadNotOpened::Refused(upload_refusal)) => {
+                        let _ = frame_writer.send(&IpcResponse {
+                            request_id,
+                            answer_result: IpcResult::UploadRefused { upload_refusal },
+                        });
+                        return;
+                    }
+                    Err(UploadNotOpened::ConnectionEnds) => return,
+                };
+                let opened_upload = match upload_opening {
+                    UploadOpening::Opened(opened_upload) => opened_upload,
+                    UploadOpening::AlreadyFinished { remote_paths } => {
+                        let _ = frame_writer.send(&IpcResponse {
+                            request_id,
+                            answer_result: IpcResult::UploadAlreadyFinished { remote_paths },
+                        });
+                        return;
+                    }
+                };
+                let opened_answer = IpcResponse {
+                    request_id,
+                    answer_result: IpcResult::UploadOpened {
+                        held_byte_count_by_entry: opened_upload.list_held_byte_counts().to_vec(),
+                    },
+                };
+                if frame_writer.send(&opened_answer).is_err() {
+                    return;
+                }
+                drop(unanswered_request);
+                let entry_count = upload_request.transfer_entries.len();
+                tracing::info!(
+                    direction = "upload",
+                    client_label = upload_client_label.as_deref().unwrap_or("-"),
+                    granted_identity = handshake.get_granted_identity().unwrap_or("-"),
+                    entry_count,
+                    byte_count = upload_request.total_byte_count,
+                    "a file transfer started"
+                );
+                let upload_outcome = receive_upload(
+                    frame_reader,
+                    frame_writer,
+                    &upload_request,
+                    uploads_directory,
+                    opened_upload,
+                    &work_progress,
+                );
+                tracing::info!(
+                    direction = "upload",
+                    client_label = upload_client_label.as_deref().unwrap_or("-"),
+                    granted_identity = handshake.get_granted_identity().unwrap_or("-"),
+                    entry_count,
+                    byte_count = upload_request.total_byte_count,
+                    outcome = ?upload_outcome,
+                    "a file transfer ended"
+                );
+                drop(local_transfer_slot);
+                drop(running_upload_entry);
+                return;
+            }
             IpcRequestKind::Discovery => {
                 let dispatch_response = request_dispatcher_response(
                     &served_connection.intake,
@@ -1386,6 +1792,36 @@ fn serve_connection(
                 IpcResponse {
                     request_id,
                     answer_result: IpcResult::Layout(session_layout),
+                }
+            }
+            IpcRequestKind::EndRemoteGrants { .. }
+                if handshake.is_remote_caller() || live_setting.is_some() =>
+            {
+                build_request_failed_response(
+                    request_id,
+                    "only the router of this account ends grants".to_owned(),
+                )
+            }
+            IpcRequestKind::EndRemoteGrants { grant_token_hashes } => {
+                let dispatch_response = request_dispatcher_response(
+                    &served_connection.intake,
+                    inbox_sender,
+                    &mut connection,
+                    request_id,
+                    |response_sender| RuntimeEvent::IpcEndRemoteGrants {
+                        grant_token_hashes,
+                        ended_at: SystemTime::now(),
+                        response_sender,
+                    },
+                );
+                // No dispatcher left, or a refusal while the session restarts:
+                // the connection ends.
+                let Some(()) = dispatch_response else {
+                    return;
+                };
+                IpcResponse {
+                    request_id,
+                    answer_result: IpcResult::RemoteGrantsEnded,
                 }
             }
             IpcRequestKind::RecentEvents => IpcResponse {
@@ -2069,6 +2505,14 @@ fn stream_events(
                 client_action_request_id,
                 refusal,
             },
+            IpcRequestKind::DeclineDownload {
+                download_id,
+                receive_failure,
+            } => RuntimeEvent::ClientDeclineDownload {
+                client_id,
+                download_id,
+                receive_failure,
+            },
             IpcRequestKind::Ping => continue,
             IpcRequestKind::AttachAnswerReceived => {
                 has_attach_answer_arrived = true;
@@ -2099,8 +2543,13 @@ fn stream_events(
             | IpcRequestKind::ClipboardCopyPart { .. }
             | IpcRequestKind::ClipboardCopy { .. }
             | IpcRequestKind::RunClientAction { .. }
+            | IpcRequestKind::OpenUpload { .. }
+            | IpcRequestKind::OfferDownload { .. }
+            | IpcRequestKind::OpenDownload { .. }
+            | IpcRequestKind::RequestDownload { .. }
             | IpcRequestKind::Prepare(_)
-            | IpcRequestKind::Commit => break,
+            | IpcRequestKind::Commit
+            | IpcRequestKind::EndRemoteGrants { .. } => break,
         };
         if served_connection
             .intake
@@ -2916,15 +3365,166 @@ fn request_dispatcher_answer<DispatcherResponse>(
         .map_err(|_| DispatchFailure::DispatcherGone)
 }
 
-/// The dispatcher's answer to the request `request_id` read on `connection`,
-/// as [`request_dispatcher_answer`] gives it. `None` means the connection
-/// ends: the dispatcher is gone and nothing is written, or the intake refuses
-/// requests and `connection` carries the refusal of `request_id` with
-/// [`IpcErrorCode::Restarting`] and [`SESSION_RESTARTING_MESSAGE`].
+/// An `OpenUpload` that one connection opened.
+struct OpenedConnectionUpload<'uploads> {
+    /// The open staging folder, or the final paths of an upload that
+    /// finished before.
+    upload_opening: UploadOpening,
+    /// The uploads folder the staging folder sits in.
+    uploads_directory: &'uploads Path,
+    /// The label of the attached client whose transfer ticket the connection
+    /// presented, or `None` for a connection that names no client.
+    upload_client_label: Option<String>,
+    /// The connection's place among its account's live transfer connections,
+    /// for a caller on this machine.
+    local_transfer_slot: Option<LocalTransferSlot>,
+    /// The upload's entry in the intake, under this connection.
+    running_upload_entry: RunningUploadEntry,
+}
+
+/// Why an `OpenUpload` on one connection opened no staging folder.
+enum UploadNotOpened {
+    /// The open was refused: the refusal is the answer to write.
+    Refused(UploadRefusal),
+    /// The connection ends: the dispatcher is gone, or the session restarts
+    /// and the connection carries the restarting refusal.
+    ConnectionEnds,
+}
+
+/// Decide whether the caller of `upload_request` may upload, file the upload
+/// under `served_connection` ([`Intake::enter_running_upload`]), then open the staging folder of
+/// `upload_request` in `uploads_directory` ([`open_upload`]). A connection
+/// that held the upload has its read direction closed, and the open waits
+/// for that connection to release the record's lock.
+///
+/// # Errors
+/// [`UploadNotOpened::Refused`] for each refusal below, and
+/// [`UploadNotOpened::ConnectionEnds`] when the ticket lookup ends the
+/// connection.
+///
+/// - A caller on another machine whose grant reaches the whole machine may
+///   upload. One whose grant reaches one session may upload only when its
+///   Hello's transfer ticket names a client attached to this session
+///   ([`RuntimeEvent::IpcFindTicketClient`]). The credential is the grant's
+///   token hash.
+/// - A caller on this machine may upload while its account,
+///   `local_peer_account_id`, holds fewer than
+///   [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] live transfer connections. The
+///   credential is its account ([`Connection::read_peer_account_id`]).
+///   `local_peer_account_id` is `None` for a caller on another machine and
+///   for an account that could not be read, and a caller on this machine with
+///   `None` is refused with [`UploadRefusal::NotAllowed`].
+///
+/// A connection whose caller may not upload is refused with
+/// [`UploadRefusal::NotAllowed`], an account over its count with
+/// [`UploadRefusal::TooManyTransfers`], an upload that a connection of
+/// another credential holds with [`UploadRefusal::CredentialMismatch`], and
+/// a session with no uploads folder with
+/// [`UploadRefusal::UploadsFolderUnavailable`]. The ticket lookup answers
+/// the request `request_id` on `frame_writer` as
+/// [`request_dispatcher_response`] states when the dispatcher does not take
+/// it.
+///
+/// `work_progress` gets a step for each staged entry created or read
+/// ([`open_upload`]).
+#[allow(clippy::too_many_arguments)]
+fn open_connection_upload<'uploads>(
+    upload_request: &UploadRequest,
+    frame_writer: &mut FrameWriter,
+    request_id: Option<u64>,
+    local_peer_account_id: Option<String>,
+    handshake: &Handshake,
+    served_connection: &ServedConnection,
+    inbox_sender: &Sender<RuntimeEvent>,
+    uploads_directory: Option<&'uploads Path>,
+    work_progress: &WorkProgress,
+) -> Result<OpenedConnectionUpload<'uploads>, UploadNotOpened> {
+    let connection_intake = &served_connection.intake;
+    let Some(uploads_directory) = uploads_directory else {
+        return Err(UploadNotOpened::Refused(
+            UploadRefusal::UploadsFolderUnavailable {
+                error_detail: "this session has no uploads folder".to_string(),
+            },
+        ));
+    };
+    let (upload_credential, upload_client_label, local_transfer_slot) =
+        match handshake.get_remote_caller() {
+            Some(remote_caller) => {
+                let upload_client_label = match &remote_caller.transfer_ticket {
+                    Some(transfer_ticket) => {
+                        let dispatch_response = request_dispatcher_response(
+                            connection_intake,
+                            inbox_sender,
+                            frame_writer,
+                            request_id,
+                            |response_sender| RuntimeEvent::IpcFindTicketClient {
+                                transfer_ticket: transfer_ticket.clone(),
+                                response_sender,
+                            },
+                        );
+                        let Some(upload_client_label) = dispatch_response else {
+                            return Err(UploadNotOpened::ConnectionEnds);
+                        };
+                        upload_client_label
+                    }
+                    None => None,
+                };
+                if !remote_caller.has_whole_machine_grant && upload_client_label.is_none() {
+                    return Err(UploadNotOpened::Refused(UploadRefusal::NotAllowed));
+                }
+                (
+                    remote_caller.grant_token_hash.clone(),
+                    upload_client_label,
+                    None,
+                )
+            }
+            None => {
+                let Some(peer_account_id) = local_peer_account_id else {
+                    return Err(UploadNotOpened::Refused(UploadRefusal::NotAllowed));
+                };
+                let Some(local_transfer_slot) =
+                    connection_intake.enter_local_transfer(&peer_account_id)
+                else {
+                    return Err(UploadNotOpened::Refused(UploadRefusal::TooManyTransfers {
+                        live_transfer_connection_count: MAX_LIVE_TRANSFER_CONNECTION_COUNT,
+                    }));
+                };
+                (peer_account_id, None, Some(local_transfer_slot))
+            }
+        };
+    let running_upload_entry = connection_intake
+        .enter_running_upload(
+            upload_request.upload_id,
+            &upload_credential,
+            served_connection.connection_number,
+        )
+        .map_err(UploadNotOpened::Refused)?;
+    let upload_opening = open_upload(
+        upload_request,
+        &upload_credential,
+        uploads_directory,
+        work_progress,
+    )
+    .map_err(UploadNotOpened::Refused)?;
+    Ok(OpenedConnectionUpload {
+        upload_opening,
+        uploads_directory,
+        upload_client_label,
+        local_transfer_slot,
+        running_upload_entry,
+    })
+}
+
+/// The dispatcher's answer to the request `request_id` read on the connection
+/// `answer_writer` writes, as [`request_dispatcher_answer`] gives it. `None`
+/// means the connection ends: the dispatcher is gone and nothing is written,
+/// or the intake refuses requests and `answer_writer` writes the refusal of
+/// `request_id` with [`IpcErrorCode::Restarting`] and
+/// [`SESSION_RESTARTING_MESSAGE`].
 fn request_dispatcher_response<DispatcherResponse>(
     connection_intake: &Intake,
     inbox_sender: &Sender<RuntimeEvent>,
-    connection: &mut Connection,
+    answer_writer: &mut impl AnswerWriter,
     request_id: Option<u64>,
     build_runtime_event: impl FnOnce(mpsc::Sender<DispatcherResponse>) -> RuntimeEvent,
 ) -> Option<DispatcherResponse> {
@@ -2938,10 +3538,62 @@ fn request_dispatcher_response<DispatcherResponse>(
                     message: SESSION_RESTARTING_MESSAGE.to_owned(),
                 }),
             };
-            let _ = connection.send(&restarting_refusal);
+            let _ = answer_writer.write_answer(&restarting_refusal);
             None
         }
         Err(DispatchFailure::DispatcherGone) => None,
+    }
+}
+
+/// A connection end that answers are written to: a whole [`Connection`], or
+/// the [`FrameWriter`] of a split one.
+trait AnswerWriter {
+    /// Write `answer` as one frame.
+    ///
+    /// # Errors
+    /// The write's [`IpcError`].
+    fn write_answer(&mut self, answer: &IpcResponse) -> Result<(), IpcError>;
+}
+
+impl AnswerWriter for Connection {
+    fn write_answer(&mut self, answer: &IpcResponse) -> Result<(), IpcError> {
+        self.send(answer)
+    }
+}
+
+impl AnswerWriter for FrameWriter {
+    fn write_answer(&mut self, answer: &IpcResponse) -> Result<(), IpcError> {
+        self.send(answer)
+    }
+}
+
+/// Split `connection`, which read a transfer request naming `link_timeout_ms`,
+/// into the halves the transfer runs on, set up by
+/// [`start_transfer_keepalives`] with `work_progress`, the report of the
+/// transfer's work.
+///
+/// `None` when the keepalive thread cannot start: a warning names the
+/// failure, and the connection ends.
+fn open_transfer_halves(
+    connection: Connection,
+    link_timeout_ms: Option<u32>,
+    work_progress: &WorkProgress,
+) -> Option<(FrameReader, FrameWriter)> {
+    let (mut frame_reader, frame_writer) = connection.split();
+    match start_transfer_keepalives(
+        &mut frame_reader,
+        frame_writer,
+        link_timeout_ms,
+        work_progress,
+    ) {
+        Ok(frame_writer) => Some((frame_reader, frame_writer)),
+        Err(keepalive_error) => {
+            tracing::warn!(
+                error = %keepalive_error,
+                "a transfer connection ended: its keepalive thread could not start"
+            );
+            None
+        }
     }
 }
 

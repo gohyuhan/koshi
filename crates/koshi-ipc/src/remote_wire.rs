@@ -15,13 +15,31 @@
 //! is the dialling side of that opening: it dials, sends the Hello and reads
 //! the one frame answering it, all inside one deadline.
 //!
-//! Once an [`Attach`](crate::remote_wire::RemoteClientFrame::Attach) is
-//! admitted, these frames stop. The next bytes on the stream are the session
-//! server's own answer frames, carried through unparsed. From then on the
-//! server ends the stream once a socket write to the client takes no byte, or
-//! a socket read from the client gets no byte, for the Attach's
+//! A client that holds a transfer ticket opens a transfer connection with
+//! [`TransferHello`](crate::remote_wire::RemoteClientFrame::TransferHello) in
+//! place of the Hello. The server answers it as it answers a Hello, and then
+//! carries the stream to the session of the attach that the ticket came from,
+//! timed by that attach's `link_timeout_ms`.
+//!
+//! Once an [`Attach`](crate::remote_wire::RemoteClientFrame::Attach) or an
+//! [`OpenTransfer`](crate::remote_wire::RemoteClientFrame::OpenTransfer) is
+//! admitted, the server opens the session and sends one
+//! [`Bridged`](crate::remote_wire::RemoteServerFrame::Bridged), which carries
+//! the attach's transfer ticket after an `Attach` and no ticket after an
+//! `OpenTransfer`. These frames stop there. The next bytes on the stream are
+//! the session server's own answer frames, carried through unparsed. From then
+//! on the server ends the stream once a socket write to the client takes no
+//! byte, or a socket read from the client gets no byte, for the frame's
 //! `link_timeout_ms`. A socket read before the client's first byte after the
-//! Attach waits for the larger of that and 20 seconds.
+//! frame waits for the larger of that and 20 seconds.
+//!
+//! One grant holds at most
+//! [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`](crate::remote_wire::MAX_LIVE_TRANSFER_CONNECTION_COUNT)
+//! transfer connections, counted across the `TransferHello` connections of
+//! all its attaches and its `OpenTransfer` connections. A transfer connection
+//! that arrives over that count gets one
+//! [`TransferWaiting`](crate::remote_wire::RemoteServerFrame::TransferWaiting)
+//! before its `Welcome` or its `Bridged`, and waits until one of them ends.
 //!
 //! Every refusal carries the same sentence,
 //! [`REMOTE_REFUSED`](crate::remote_wire::REMOTE_REFUSED), but three: a remote
@@ -42,6 +60,7 @@ use crate::error::IpcError;
 use crate::protocol::ConnectionToken;
 use crate::router::SessionSelector;
 use crate::tls;
+use crate::transfer::TransferStop;
 use crate::transport::{build_frame_halves, read_message, write_message, FrameReader, FrameWriter};
 
 /// The highest remote protocol version this build speaks, and the one it uses
@@ -54,6 +73,11 @@ pub const REMOTE_PROTOCOL_VERSION: u32 = koshi_core::compat::REMOTE_PROTOCOL.max
 /// The lowest remote protocol version this build serves. A caller whose
 /// highest is below it is refused.
 pub const MIN_REMOTE_PROTOCOL_VERSION: u32 = koshi_core::compat::REMOTE_PROTOCOL.minimum_version;
+
+/// How many transfer connections one grant holds at once: 4. A transfer
+/// connection is one that a [`RemoteClientFrame::TransferHello`] or a
+/// [`RemoteClientFrame::OpenTransfer`] opened.
+pub const MAX_LIVE_TRANSFER_CONNECTION_COUNT: u32 = 4;
 
 /// The largest frame the server accepts before a Hello is admitted: 4 KiB.
 ///
@@ -153,6 +177,36 @@ pub enum RemoteClientFrame {
     },
     /// List the sessions this secret reaches.
     List,
+    /// Opens a transfer connection: names the remote protocol versions and the
+    /// session protocol versions the client speaks, and presents the transfer
+    /// ticket a [`RemoteServerFrame::Bridged`] handed this client. Sent in
+    /// place of a [`Hello`](Self::Hello), before any other frame. The server
+    /// carries the stream to the session of the attach that minted the
+    /// ticket, while that attach lives.
+    TransferHello {
+        /// The lowest remote protocol version the client speaks.
+        minimum_remote_version: u32,
+        /// The highest remote protocol version the client speaks.
+        maximum_remote_version: u32,
+        /// The lowest session protocol version the client speaks.
+        minimum_protocol_version: u32,
+        /// The highest session protocol version the client speaks.
+        maximum_protocol_version: u32,
+        /// The ticket from the attach's `Bridged`.
+        transfer_ticket: ConnectionToken,
+    },
+    /// Open a transfer connection to one session, with no attach and no
+    /// ticket: the connection a script's `koshi download --remote` and
+    /// `koshi upload --remote` move files over.
+    OpenTransfer {
+        /// Which session to open.
+        session_selector: SessionSelector,
+        /// The client's link timeout, in milliseconds, with the meaning the
+        /// same field of [`Attach`](Self::Attach) has. Left off the wire when
+        /// `None`; absent, it reads as `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link_timeout_ms: Option<u32>,
+    },
     /// Attach to one session.
     Attach {
         /// Which session to attach to.
@@ -206,6 +260,26 @@ pub enum RemoteServerFrame {
         /// The sessions, in name then session id order.
         session_rows: Vec<RemoteSessionRow>,
     },
+    /// Sent once after an admitted [`RemoteClientFrame::Attach`] or
+    /// [`RemoteClientFrame::OpenTransfer`] reached its session, right before
+    /// the session's own frames.
+    Bridged {
+        /// After an `Attach`, the 256-bit ticket this client opens transfer
+        /// connections with, as 64 lowercase hex characters. The ticket works
+        /// while this attach connection lives. `None` after an
+        /// `OpenTransfer`.
+        transfer_ticket: Option<ConnectionToken>,
+    },
+    /// Sent once to a transfer connection that arrived while its grant already
+    /// held [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] transfer connections,
+    /// before the `Welcome` that answers a `TransferHello` or the `Bridged`
+    /// that answers an `OpenTransfer`. The connection waits until one of them
+    /// ends, then goes on as it would have. A client that closes the
+    /// connection, or sends a byte, while it waits is dropped.
+    TransferWaiting {
+        /// How many transfer connections the grant holds: `4`.
+        live_transfer_connection_count: u32,
+    },
 }
 
 /// Open a TLS stream to `server_address`, send `hello_frame`, and read the one frame the
@@ -224,6 +298,10 @@ pub enum RemoteServerFrame {
 /// - `Some(wait)` — every read and write on them finishes inside `wait`,
 ///   counted from when the answer arrives.
 ///
+/// `transfer_stop`, when given, keeps a handle on the stream's socket from
+/// the moment the TLS handshake ends
+/// ([`TransferStop::register_attempt_socket`]).
+///
 /// Returns the two framed halves and the answer.
 ///
 /// # Errors
@@ -234,8 +312,8 @@ pub enum RemoteServerFrame {
 /// fails for another reason, and
 /// [`IpcError::CertificateMismatch`] when the presented certificate does not
 /// have `expected_certificate_fingerprint`. [`IpcError::Transport`] naming what failed
-/// for the lookup, the stream split, and a Hello or answer that ran out of
-/// time. [`IpcError::Disconnected`] when the server hung up,
+/// for the lookup, the stream split, the handle on the socket, and a Hello or
+/// answer that ran out of time. [`IpcError::Disconnected`] when the server hung up,
 /// [`IpcError::FrameTooLarge`] when its answer's length prefix is past
 /// [`MAX_FRAME_BYTE_COUNT`](crate::transport::MAX_FRAME_BYTE_COUNT), and
 /// [`IpcError::MalformedFrame`] when its answer does not decode.
@@ -245,14 +323,26 @@ pub fn open_remote_connection(
     hello_frame: &RemoteClientFrame,
     connection_timeout: Duration,
     reply_timeout: Option<Duration>,
+    transfer_stop: Option<&TransferStop>,
 ) -> Result<(FrameReader, FrameWriter, RemoteServerFrame), IpcError> {
     let (mut tls_reader, mut tls_writer) = tls::connect_tls_stream(
         server_address,
         expected_certificate_fingerprint,
         connection_timeout,
     )?;
+    if let Some(transfer_stop) = transfer_stop {
+        let attempt_socket =
+            tls_reader
+                .try_clone_socket()
+                .map_err(|clone_error| IpcError::Transport {
+                    error_detail: format!(
+                        "the socket to {server_address} could not be duplicated: {clone_error}"
+                    ),
+                })?;
+        transfer_stop.register_attempt_socket(attempt_socket);
+    }
     write_message(&mut tls_writer, hello_frame)?;
-    let server_response = read_message::<RemoteServerFrame>(&mut tls_reader)?;
+    let server_response = read_message::<RemoteServerFrame>(&mut tls_reader, false)?;
     let reply_deadline = reply_timeout.map(|reply_timeout| Instant::now() + reply_timeout);
     tls_reader.set_deadline(reply_deadline);
     tls_writer.set_deadline(reply_deadline);

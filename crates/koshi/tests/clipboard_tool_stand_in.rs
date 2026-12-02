@@ -51,7 +51,8 @@ use koshi_ipc::endpoint::{resolve_clipboard_tool_directory_path, EndpointFile};
 use koshi_ipc::event::SessionEvent;
 #[cfg(unix)]
 use koshi_ipc::protocol::{
-    IpcRequest, IpcRequestKind, IpcResponse, IpcResult, MAX_CLIPBOARD_COPY_PART_BYTE_COUNT,
+    ConnectionToken, IpcRequest, IpcRequestKind, IpcResponse, IpcResult, RemoteCaller,
+    MAX_CLIPBOARD_COPY_PART_BYTE_COUNT,
 };
 #[cfg(unix)]
 use koshi_ipc::transport::{Connection, Listener};
@@ -294,8 +295,14 @@ fn attach_client_from_another_machine(
         Connection::connect(&endpoint_file.socket_address).expect("the socket answers");
     let mut hello_request_kind =
         IpcRequestKind::build_hello_request(endpoint_file.connection_token.clone());
-    if let IpcRequestKind::Hello { is_remote, .. } = &mut hello_request_kind {
-        *is_remote = true;
+    if let IpcRequestKind::Hello { remote_caller, .. } = &mut hello_request_kind {
+        *remote_caller = Some(RemoteCaller {
+            granted_identity: "bob".to_string(),
+            grant_token_hash: "a".repeat(64),
+            has_whole_machine_grant: false,
+            transfer_ticket: Some(ConnectionToken::from_secret("ticket")),
+            grant_expires_at: None,
+        });
     }
     connection
         .send(&IpcRequest {

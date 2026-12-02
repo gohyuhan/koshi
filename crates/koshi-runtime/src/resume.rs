@@ -42,6 +42,7 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
+use crate::runtime::command::download_offer::CarriedDownloadOffer;
 use crate::runtime::saved_view::SavedViewStore;
 
 mod migration;
@@ -179,6 +180,11 @@ pub struct ResumeBody {
     /// waits on each one and reaps it when it ends. Empty on Windows, and in a
     /// body converted from format 4 or older.
     pub left_running_child_process_ids: Vec<u32>,
+    /// The pane downloads that were offered to a terminal and had not ended,
+    /// in download id order. The next image keeps each one until a
+    /// `koshi download` binds to it again. Empty in a body converted from
+    /// format 5 or older.
+    pub download_offers: Vec<CarriedDownloadOffer>,
 }
 
 /// One pane's terminal, as the writing process left it.
@@ -268,6 +274,7 @@ struct EncodedResumeBody {
     carried_quit: Option<CarriedQuit>,
     saved_view_store: SavedViewStore,
     left_running_child_process_ids: Vec<u32>,
+    download_offers: Vec<CarriedDownloadOffer>,
 }
 
 fn deserialize_unique_sessions<'de, D>(
@@ -484,6 +491,7 @@ pub fn read_resume_body(
         carried_quit: encoded_resume_body.carried_quit,
         saved_view_store: encoded_resume_body.saved_view_store,
         left_running_child_process_ids: encoded_resume_body.left_running_child_process_ids,
+        download_offers: encoded_resume_body.download_offers,
     })
 }
 

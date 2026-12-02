@@ -8,11 +8,13 @@ use ratatui::style::Style;
 use koshi_core::geometry::Rect;
 
 use crate::notification::{
-    build_row_rect, compute_card_dismiss_button_column, compute_card_focus_pane_button_column,
-    compute_card_text_column_count, compute_toast_close_rect, compute_toast_focus_pane_rect,
-    format_notification_header, list_notification_center_rows, CardPaneControl,
+    build_row_rect, compute_card_dismiss_button_column, compute_card_download_answer_columns,
+    compute_card_focus_pane_button_column, compute_card_text_column_count,
+    compute_toast_close_rect, compute_toast_download_answer_rects, compute_toast_focus_pane_rect,
+    format_notification_header, list_notification_center_rows, CardControl,
     NotificationCenterLayout, NotificationCenterRow, NotificationToastLayout,
-    NotificationToastView, NotificationView, CARD_PANE_CLOSED_COLUMN_COUNT, CARD_PANE_CLOSED_TEXT,
+    NotificationToastView, NotificationView, ToastControl, CARD_PANE_CLOSED_COLUMN_COUNT,
+    CARD_PANE_CLOSED_TEXT, DOWNLOAD_DECLINE_CONTROL_TEXT, DOWNLOAD_SAVE_CONTROL_TEXT,
     NOTIFICATION_CENTER_TITLE_TEXT, NOTIFICATION_CLEAR_ALL_LABEL_TEXT,
     NOTIFICATION_TOAST_CLOSE_CONTROL_TEXT, NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT,
 };
@@ -162,6 +164,9 @@ fn draw_notification_center_box(
 ///   [`compute_card_focus_pane_button_column`]. The card of an entry about a
 ///   pane that is gone reads `┌ pane closed ✕ ─┐` when `pane closed` fits
 ///   after the corner and one `─`, and `┌──── ✕ ─┐` when it does not fit.
+///   The card of a download offer has no dismiss button: it reads
+///   `┌─── Save Decline ───┐` at [`compute_card_download_answer_columns`],
+///   and `┌────────┐` on a card too narrow for both words.
 /// - A card's header and text rows read `│ <text> │`: the header
 ///   ([`format_notification_header`]) fitted to the card's text cells
 ///   ([`compute_card_text_column_count`]) in its severity's style
@@ -205,8 +210,9 @@ fn draw_notification_center_row(
                 border_style,
             );
             let dismiss_button_column = compute_card_dismiss_button_column(row_rect);
-            match center_entry.find_card_pane_control() {
-                Some(CardPaneControl::FocusPane(_)) => write_text_clipped(
+            let card_control = center_entry.find_card_control();
+            match card_control {
+                Some(CardControl::FocusPane(_)) => write_text_clipped(
                     screen_buffer,
                     build_row_rect(
                         compute_card_focus_pane_button_column(row_rect) - 1,
@@ -216,7 +222,25 @@ fn draw_notification_center_row(
                     NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT,
                     border_style,
                 ),
-                Some(CardPaneControl::PaneClosed) => {
+                Some(CardControl::DownloadAnswer) => {
+                    if let Some((save_columns, decline_columns)) =
+                        compute_card_download_answer_columns(row_rect)
+                    {
+                        write_text_clipped(
+                            screen_buffer,
+                            build_row_rect(
+                                save_columns.start - 1,
+                                row_rect.origin.row,
+                                decline_columns.end - save_columns.start + 2,
+                            ),
+                            &format!(
+                                "{DOWNLOAD_SAVE_CONTROL_TEXT}{DOWNLOAD_DECLINE_CONTROL_TEXT} "
+                            ),
+                            border_style,
+                        );
+                    }
+                }
+                Some(CardControl::PaneClosed) => {
                     let pane_closed_start_column =
                         (dismiss_button_column - 1).saturating_sub(CARD_PANE_CLOSED_COLUMN_COUNT);
                     if pane_closed_start_column >= row_rect.origin.column + 2 {
@@ -234,12 +258,14 @@ fn draw_notification_center_row(
                 }
                 None => {}
             }
-            write_text_clipped(
-                screen_buffer,
-                build_row_rect(dismiss_button_column - 1, row_rect.origin.row, 3),
-                &format!(" {CLOSE_BUTTON_TEXT} "),
-                border_style,
-            );
+            if card_control != Some(CardControl::DownloadAnswer) {
+                write_text_clipped(
+                    screen_buffer,
+                    build_row_rect(dismiss_button_column - 1, row_rect.origin.row, 3),
+                    &format!(" {CLOSE_BUTTON_TEXT} "),
+                    border_style,
+                );
+            }
         }
         NotificationCenterRow::CardHeader(notification_entry) => {
             draw_card_side_borders(
@@ -349,9 +375,11 @@ fn copy_slid_box(
 /// column `toast_layout.first_drawn_box_column`.
 ///
 /// The box has a border ring in the focused border style, and its top border
-/// holds ` ✕ ` in the close control's cells, and ` ↗ ` in the focus
-/// control's cells ([`compute_toast_focus_pane_rect`]) while
-/// `has_focus_pane_control` is `true`. Its first body row holds the
+/// holds ` ✕ ` in the close control's cells, ` ↗ ` in the focus control's
+/// cells ([`compute_toast_focus_pane_rect`]) for `toast_control`
+/// [`ToastControl::FocusPane`], and ` Save` and ` Decline` in the cells of
+/// [`compute_toast_download_answer_rects`] for
+/// [`ToastControl::DownloadAnswer`]. Its first body row holds the
 /// header ([`NotificationToastContent::format_header`](crate::notification::NotificationToastContent::format_header)) in the header's
 /// severity style ([`compute_notification_severity_style`]), fitted to the
 /// body's columns ([`write_text_fitted`]). The rows under it hold the rows
@@ -370,7 +398,7 @@ fn copy_slid_box(
 pub(super) fn draw_notification_toast(
     toast_layout: &NotificationToastLayout,
     shown_toast: NotificationToastView<'_>,
-    has_focus_pane_control: bool,
+    toast_control: Option<ToastControl>,
     theme: &Theme,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
@@ -391,13 +419,30 @@ pub(super) fn draw_notification_toast(
         NOTIFICATION_TOAST_CLOSE_CONTROL_TEXT,
         border_style,
     );
-    if has_focus_pane_control {
-        write_text_clipped(
+    match toast_control {
+        Some(ToastControl::FocusPane) => write_text_clipped(
             &mut box_buffer,
             compute_toast_focus_pane_rect(box_rect),
             NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT,
             border_style,
-        );
+        ),
+        Some(ToastControl::DownloadAnswer) => {
+            if let Some((save_rect, decline_rect)) = compute_toast_download_answer_rects(box_rect) {
+                write_text_clipped(
+                    &mut box_buffer,
+                    save_rect,
+                    DOWNLOAD_SAVE_CONTROL_TEXT,
+                    border_style,
+                );
+                write_text_clipped(
+                    &mut box_buffer,
+                    decline_rect,
+                    DOWNLOAD_DECLINE_CONTROL_TEXT,
+                    border_style,
+                );
+            }
+        }
+        None => {}
     }
     let body_column_count = box_size.column_count - 4;
     let toast_content = shown_toast.toast_content;

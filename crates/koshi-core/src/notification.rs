@@ -70,6 +70,12 @@ pub enum NotificationSubject {
         /// `None` for an entry about the pane that no attention raise posted.
         attention_reason_kind: Option<AttentionReasonKind>,
     },
+    /// A pane download offered to this viewer that it has not answered.
+    /// Only a viewer's own queue holds it.
+    DownloadOffer {
+        /// The 32 bytes of the offer's id.
+        download_id_bytes: [u8; 32],
+    },
 }
 
 /// One run of a queue owner: a new value each time an owner starts a queue
@@ -127,7 +133,8 @@ pub struct NotificationEntry {
     /// [`u32::MAX`].
     pub repeat_count: u32,
     /// What the entry reports on: `Client` for a join or leave notice,
-    /// `Pane` for an attention raise of a pane, and `None` for every other
+    /// `Pane` for an attention raise of a pane, `DownloadOffer` for a pane
+    /// download this viewer has not answered, and `None` for every other
     /// entry.
     pub subject: Option<NotificationSubject>,
 }
@@ -140,7 +147,8 @@ impl NotificationEntry {
     pub fn find_subject_pane_id(&self) -> Option<PaneId> {
         match self.subject {
             Some(NotificationSubject::Pane { pane_id, .. }) => Some(pane_id),
-            Some(NotificationSubject::Client(_)) | None => None,
+            Some(NotificationSubject::Client(_) | NotificationSubject::DownloadOffer { .. })
+            | None => None,
         }
     }
 }

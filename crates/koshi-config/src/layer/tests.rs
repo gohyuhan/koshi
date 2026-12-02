@@ -9,7 +9,7 @@ use koshi_core::geometry::Direction;
 use koshi_core::key::{BindingModifierFlags, Key, KeyChord};
 
 use super::*;
-use crate::types::{AttentionConfig, ModeBindings, ModeName, RgbColor};
+use crate::types::{AttentionConfig, FileTransferConfig, ModeBindings, ModeName, RgbColor};
 
 #[test]
 fn default_partial_config_preserves_server_and_client_defaults() {
@@ -1206,4 +1206,52 @@ fn a_skipped_notifications_value_keeps_the_lower_layers_value() {
         }],
     );
     assert_eq!(merged_server_config, ServerConfig::default());
+}
+
+#[test]
+fn file_transfer_folds_its_viewer_keys_onto_the_viewer_and_its_cleanup_onto_the_session() {
+    let app_layer = PartialKoshiConfig {
+        file_transfer: Some(PartialFileTransferConfig {
+            should_ask_before_upload: Some(true),
+            should_ask_before_download: None,
+            download_directory: Some(PathBuf::from("/home/user/Downloads")),
+            upload_cleanup_days: Some(None),
+        }),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        merge_server(ServerConfig::default(), vec![app_layer.clone()]),
+        ServerConfig {
+            upload_cleanup_days: None,
+            ..ServerConfig::default()
+        }
+    );
+    assert_eq!(
+        merge_client(ClientConfig::default(), vec![app_layer]),
+        ClientConfig {
+            file_transfer: FileTransferConfig {
+                should_ask_before_upload: true,
+                should_ask_before_download: true,
+                download_directory: Some(PathBuf::from("/home/user/Downloads")),
+            },
+            ..ClientConfig::default()
+        }
+    );
+}
+
+#[test]
+fn a_file_with_no_file_transfer_block_gives_the_four_defaults() {
+    let server_config = merge_server(ServerConfig::default(), vec![PartialKoshiConfig::default()]);
+    let client_config = merge_client(ClientConfig::default(), vec![PartialKoshiConfig::default()]);
+
+    assert_eq!(server_config.upload_cleanup_days, Some(30));
+    assert_eq!(
+        client_config.file_transfer,
+        FileTransferConfig {
+            should_ask_before_upload: false,
+            should_ask_before_download: true,
+            download_directory: None,
+        }
+    );
 }

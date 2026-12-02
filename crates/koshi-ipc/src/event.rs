@@ -55,12 +55,14 @@ use std::time::SystemTime;
 use koshi_core::action::ActionReference;
 use koshi_core::attention::{AttentionReason, HeldPane};
 use koshi_core::command::PanePlacementTarget;
+use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::event::{HeldCommandRejection, RejectReason};
 use koshi_core::ids::{ClientId, CommandId, PaneId, SessionId, TabId};
 use koshi_core::notification::{NotificationEntry, NotificationQueue};
 use serde::{Deserialize, Serialize};
 
 use crate::frame::FrameImageTransfer;
+use crate::transfer::TransferId;
 use crate::wire::{MaybeKnown, WireName, WireVariants};
 
 /// An event as a client reads it: it may name a frame this build does not
@@ -198,6 +200,11 @@ pub enum SessionEvent {
         /// How many runs of held rejections the session dropped for room,
         /// oldest first.
         dropped_command_rejection_count: u64,
+        /// Every pane download offered to this client that has not ended, in
+        /// download id order. The client drops each offer it holds that the
+        /// list does not name, and adds each offer the list names that it
+        /// does not hold.
+        download_offers: Vec<HeldDownloadOffer>,
     },
     /// The session's notification queue took one post. Sent once to every
     /// attached client.
@@ -297,6 +304,35 @@ pub enum SessionEvent {
         /// The action to run, such as `core:toggle-notification-center`.
         action_reference: ActionReference,
     },
+    /// The session offers this client files that `koshi download` named in
+    /// a pane. Sent to that client alone. The client saves them through
+    /// [`OpenDownload`](crate::protocol::IpcRequestKind::OpenDownload) or
+    /// declines them through
+    /// [`DeclineDownload`](crate::protocol::IpcRequestKind::DeclineDownload).
+    DownloadOffered {
+        /// The id of the offer.
+        download_id: TransferId,
+        /// What the offer holds.
+        offer_summary: DownloadOfferSummary,
+    },
+    /// The offer `download_id` ended before this client saved it: the
+    /// `koshi download` that made it ended, or a session restart kept it and
+    /// no `koshi download` bound to it again. Sent to the client the offer was
+    /// made to.
+    DownloadOfferWithdrawn {
+        /// The id of the offer.
+        download_id: TransferId,
+    },
+}
+
+/// One pane download offered to a client that has not ended, as
+/// [`SessionEvent::Resync`] names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldDownloadOffer {
+    /// The id of the offer.
+    pub download_id: TransferId,
+    /// What the offer holds.
+    pub offer_summary: DownloadOfferSummary,
 }
 
 impl SessionEvent {
@@ -324,6 +360,8 @@ impl SessionEvent {
             SessionEvent::CommandRejected { .. } => "CommandRejected",
             SessionEvent::Pong => "Pong",
             SessionEvent::ClientActionRequested { .. } => "ClientActionRequested",
+            SessionEvent::DownloadOffered { .. } => "DownloadOffered",
+            SessionEvent::DownloadOfferWithdrawn { .. } => "DownloadOfferWithdrawn",
         }
     }
 }
@@ -351,6 +389,8 @@ impl WireVariants for SessionEvent {
         "CommandRejected",
         "Pong",
         "ClientActionRequested",
+        "DownloadOffered",
+        "DownloadOfferWithdrawn",
     ];
 }
 

@@ -54,6 +54,7 @@ use koshi_core::lock::LockMode;
 use koshi_layout::solver::StackHeader;
 use koshi_terminal::style::{Color as CellColor, Style as CellStyle, UnderlineStyle};
 
+use crate::file_upload_card::{find_file_upload_card_layout, FileUploadCardLayout};
 use crate::floating_pane_tray::{find_drawn_floating_pane_tray_layout, FloatingPaneTrayLayout};
 use crate::hit_test::{compute_tabline_area, compute_tiled_pane_top_border};
 use crate::images::{
@@ -86,6 +87,7 @@ const FULLSCREEN_TAG_TEXT: &str = " [fullscreen] ";
 
 mod client_chip;
 mod client_chip_tooltip;
+mod file_upload_card;
 mod floating;
 mod floating_pane_tray;
 mod keybinding_hint_popup;
@@ -97,6 +99,7 @@ mod tooltip;
 
 use client_chip::draw_client_chip_group;
 pub use client_chip_tooltip::{ClientChipHover, ClientChipHoverTarget};
+use file_upload_card::draw_file_upload_card;
 use floating::{clear_overlay_area, draw_floating_pane};
 pub(crate) use floating::{list_placed_floating_panes, PlacedFloatingPane};
 use floating_pane_tray::draw_floating_pane_tray;
@@ -189,6 +192,9 @@ pub struct FrameGeometry<'a> {
     /// The viewer's toast ([`find_drawn_notification_toast_layout`]). `None`
     /// while no toast shows or the frame draws none of its cells.
     pub(crate) notification_toast_layout: Option<NotificationToastLayout>,
+    /// The viewer's file upload card ([`find_file_upload_card_layout`]).
+    /// `None` while no card shows or the pane area has no room for it.
+    pub(crate) file_upload_card_layout: Option<FileUploadCardLayout>,
     /// The viewer's open keybinding hint popup
     /// ([`find_keybinding_hint_popup_layout`]). `None` while the popup is
     /// closed or the viewport has no room for it.
@@ -312,7 +318,8 @@ impl<'a> FrameGeometry<'a> {
     /// order: the cells the notification center covers
     /// ([`NotificationCenterLayout::drawn_rect`]), the open tray's box, the
     /// cells the toast covers ([`NotificationToastLayout::drawn_rect`]), the
-    /// keybinding hint popup's box, and the tooltip's box. Each one is listed
+    /// file upload card's box, the keybinding hint popup's box, and the
+    /// tooltip's box. Each one is listed
     /// only while it is drawn.
     pub(crate) fn list_overlay_areas(&self) -> impl Iterator<Item = RatatuiRect> + '_ {
         [
@@ -325,6 +332,11 @@ impl<'a> FrameGeometry<'a> {
         ]
         .into_iter()
         .flatten()
+        .chain(
+            self.file_upload_card_layout
+                .as_ref()
+                .map(|card_layout| card_layout.card_rect),
+        )
         .map(place_screen_rect)
         .chain(
             self.keybinding_hint_popup_layout
@@ -434,6 +446,12 @@ pub fn build_frame_geometry_with_client_chip_groups<'a>(
         floating_pane_tray_layout: find_drawn_floating_pane_tray_layout(painted_frame_layout),
         notification_center_layout: find_drawn_notification_center_layout(painted_frame_layout),
         notification_toast_layout: find_drawn_notification_toast_layout(painted_frame_layout),
+        file_upload_card_layout: viewer_chrome.file_upload_card.and_then(|file_upload_card| {
+            find_file_upload_card_layout(
+                file_upload_card,
+                compute_pane_area(committed_regions, viewport_area),
+            )
+        }),
         keybinding_hint_popup_layout: viewer_chrome.keybinding_hint_popup.and_then(|_| {
             find_keybinding_hint_popup_layout(Size {
                 column_count: viewport_area.width,
@@ -624,21 +642,25 @@ fn find_placement_hover_tint(
 ///     `frame_geometry`'s `notification_toast_layout`, while
 ///     `notification_view.shown_toast` is `Some` and the toast has a drawn
 ///     cell.
-/// 12. Draws the tabline in the first committed region, over that margin, with
+/// 12. Draws the viewer's file upload card over every cell drawn before it,
+///     at `frame_geometry`'s `file_upload_card_layout`, while
+///     `viewer_chrome.file_upload_card` is `Some`, the card fits, and
+///     `file_upload_card_text` is `Some`. It shows `file_upload_card_text`.
+/// 13. Draws the tabline in the first committed region, over that margin, with
 ///     the tray button ` ⧉ ` and the notification button ` ● ` while the row
 ///     has room for them, and the client chips left of them while another
 ///     client is attached.
-/// 13. Draws the statusline in the second committed region, over that margin,
+/// 14. Draws the statusline in the second committed region, over that margin,
 ///     with the button `[?]` in its last three cells.
-/// 14. Draws the viewer's open keybinding hint popup over every cell drawn
+/// 15. Draws the viewer's open keybinding hint popup over every cell drawn
 ///     before it, at `frame_geometry`'s `keybinding_hint_popup_layout`, while
 ///     `viewer_chrome.keybinding_hint_popup` is `Some`, the popup fits, and
 ///     `keybinding_hint_popup_content` is `Some`. It lists the rows of
 ///     `keybinding_hint_popup_content`.
-/// 15. Draws the tooltip at `frame_geometry`'s `tooltip` over every cell
+/// 16. Draws the tooltip at `frame_geometry`'s `tooltip` over every cell
 ///     drawn before it, the popup included, while the viewer hovers a client
 ///     chip, a `+N` mark or a chrome button.
-/// 16. Gives each cell of `viewport_area` whose symbol ratatui measures at
+/// 17. Gives each cell of `viewport_area` whose symbol ratatui measures at
 ///     another width than [`compute_text_display_width`] gives it that width as
 ///     its forced width. Example: a cell that holds `U+17D8` takes 1 column, not
 ///     the 3 that ratatui measures.
@@ -669,8 +691,8 @@ fn find_placement_hover_tint(
 ///
 /// `drawn_rows` [`DrawnRows::Every`] runs every step above over every row.
 /// [`DrawnRows::Listed`] leaves each listed row as `Every` would, and runs
-/// each step that writes whole rows (steps 1, 3, 7, 8's cells, 9, 10, 11, 14
-/// and 16) only over the listed rows. A box, strip or bar that covers no listed
+/// each step that writes whole rows (steps 1, 3, 7, 8's cells, 9, 10, 11, 12,
+/// 15 and 17) only over the listed rows. A box, strip or bar that covers no listed
 /// row is not drawn. Example: rows `[10]` of a frame whose one pane prints on
 /// row 10 redraws the 200 cells of row 10, and the pane's border cells on
 /// that row.
@@ -689,6 +711,7 @@ pub fn render_frame(
     placement_target: Option<&TiledPlacementTarget>,
     notification_view: NotificationView<'_>,
     keybinding_hint_popup_content: Option<&KeybindingHintPopupContent>,
+    file_upload_card_text: Option<&str>,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
 ) {
@@ -870,13 +893,29 @@ pub fn render_frame(
         notification_view.shown_toast,
         &frame_geometry.notification_toast_layout,
     ) {
-        let has_focus_pane_control = viewer_chrome
+        let toast_control = viewer_chrome
             .notification_toast
-            .is_some_and(|notification_toast| notification_toast.has_focus_pane_control);
+            .and_then(|notification_toast| notification_toast.toast_control);
         draw_notification_toast(
             toast_layout,
             shown_toast,
-            has_focus_pane_control,
+            toast_control,
+            theme,
+            drawn_rows,
+            screen_buffer,
+        );
+    }
+
+    // The file upload card draws over the toast and every pane.
+    if let (Some(file_upload_card), Some(card_layout), Some(card_text)) = (
+        viewer_chrome.file_upload_card,
+        &frame_geometry.file_upload_card_layout,
+        file_upload_card_text,
+    ) {
+        draw_file_upload_card(
+            card_layout,
+            file_upload_card,
+            card_text,
             theme,
             drawn_rows,
             screen_buffer,
@@ -2198,6 +2237,8 @@ fn lock_mode_tag(lock_mode: LockMode) -> Option<&'static str> {
         LockMode::FloatingPaneMove => Some("MOVE FLOAT"),
         LockMode::FloatingPaneTray => Some("TRAY"),
         LockMode::NotificationCenter => Some("NOTIFICATIONS"),
+        LockMode::FileUploadQuestion => Some("UPLOAD?"),
+        LockMode::FileUploadProgress => Some("UPLOADING"),
         LockMode::KeybindingHintPopup => Some("KEYBINDINGS"),
     }
 }

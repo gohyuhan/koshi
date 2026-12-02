@@ -6,7 +6,8 @@
 //! router, and a session server to the supervisor holding its panes. A session
 //! server also sends its attached clients binary frames: bit 31 of the length
 //! marks one, and the first payload byte names its kind, `1` for a painted
-//! update and `2` for an image chunk. Each protocol opens
+//! update, `2` for an image chunk and `3` for a file transfer chunk, which
+//! a client sends a session server too. Each protocol opens
 //! with a Hello that settles the version both ends speak and presents a secret,
 //! and each refuses a request kind this build has no name for without closing
 //! the link.
@@ -76,6 +77,10 @@ pub mod supervisor;
 /// The TLS stream a remote client and the machine serving it talk over, and
 /// the check that the server presents the certificate a dial expects.
 pub mod tls;
+/// File transfer: the ids, entries and chunk frames that move files between
+/// a viewer machine and a session machine, and the checks each side runs on
+/// what the other side sends.
+pub mod transfer;
 /// Framed messages over a local socket or named pipe, and the same frame shape
 /// on any other pair of byte streams.
 pub mod transport;

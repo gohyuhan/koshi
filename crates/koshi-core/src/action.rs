@@ -352,6 +352,12 @@ pub enum ClientActionKind {
     /// Remove the selected card's entry from the viewer's notification
     /// center, and select the next older card, else the next newer one.
     DismissSelectedNotification,
+    /// Save the download offer the notification center's selected card
+    /// asks about. Does nothing on a card about anything else.
+    SaveSelectedDownload,
+    /// Decline the download offer the notification center's selected card
+    /// asks about. Does nothing on a card about anything else.
+    DeclineSelectedDownload,
     /// Open the keybinding hint popup, which then holds the viewer's keys,
     /// when it is closed, and close it when it is open.
     ToggleKeybindingHintPopup,
@@ -360,6 +366,18 @@ pub enum ClientActionKind {
     CloseKeybindingHintPopup,
     /// Move the rows the keybinding hint popup shows by one `scroll_step`.
     ScrollKeybindingHintPopup(KeybindingHintPopupScrollStep),
+    /// Upload the files the file upload question card names, then paste their
+    /// paths on the session machine.
+    UploadPastedFiles,
+    /// Paste the text the file upload question card holds as it was pasted,
+    /// and upload nothing.
+    PastePastedText,
+    /// Stop the running upload: nothing is pasted, and the input held since
+    /// the paste is dropped.
+    StopFileUpload,
+    /// Upload the image the clipboard of the viewer's machine holds, then
+    /// paste its path on the session machine.
+    UploadClipboardImage,
 }
 
 impl ClientActionKind {
@@ -373,6 +391,16 @@ impl ClientActionKind {
             Self::ToggleKeybindingHintPopup
                 | Self::CloseKeybindingHintPopup
                 | Self::ScrollKeybindingHintPopup(_)
+        )
+    }
+
+    /// Whether this action reads or writes files on the viewer's machine:
+    /// `UploadClipboardImage`, `UploadPastedFiles` and `SaveSelectedDownload`.
+    #[must_use]
+    pub fn is_file_moving_action(self) -> bool {
+        matches!(
+            self,
+            Self::UploadClipboardImage | Self::UploadPastedFiles | Self::SaveSelectedDownload
         )
     }
 }
@@ -984,6 +1012,54 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             CoreClient(ClientActionKind::DismissSelectedNotification),
         ),
         build_core_action_seed(
+            "save-selected-download",
+            "Save Selected Download",
+            "Save the download offer the selected notification card asks about to this machine's download folder",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::SaveSelectedDownload),
+        ),
+        build_core_action_seed(
+            "decline-selected-download",
+            "Decline Selected Download",
+            "Decline the download offer the selected notification card asks about",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::DeclineSelectedDownload),
+        ),
+        build_core_action_seed(
+            "upload-pasted-files",
+            "Upload Pasted Files",
+            "Upload the files the question card names to the session machine and paste their paths there",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::UploadPastedFiles),
+        ),
+        build_core_action_seed(
+            "paste-pasted-text",
+            "Paste Pasted Text",
+            "Paste the text the question card holds exactly as it was pasted, and upload nothing",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::PastePastedText),
+        ),
+        build_core_action_seed(
+            "stop-file-upload",
+            "Stop File Upload",
+            "Stop the running upload: nothing is pasted, and the keys typed after the paste are dropped",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::StopFileUpload),
+        ),
+        build_core_action_seed(
+            "upload-clipboard-image",
+            "Upload Clipboard Image",
+            "Upload the image the clipboard of this machine holds to the session machine and paste its path there",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::UploadClipboardImage),
+        ),
+        build_core_action_seed(
             "toggle-keybinding-hint-popup",
             "Toggle Keybinding Hint Popup",
             "Open the popup that lists every keybinding of this client, its current keys first, or close it when it is open",
@@ -1440,7 +1516,10 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             | "unlock"
             | "close-floating-pane-tray"
             | "close-notification-center"
-            | "close-keybinding-hint-popup" => HintTier::Essential,
+            | "close-keybinding-hint-popup"
+            | "upload-pasted-files"
+            | "paste-pasted-text"
+            | "stop-file-upload" => HintTier::Essential,
             _ if action_name.starts_with("confirm-") || action_name.starts_with("cancel-") => {
                 HintTier::Essential
             }

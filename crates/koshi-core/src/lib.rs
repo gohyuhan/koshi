@@ -32,6 +32,8 @@
 //! - [`varint`] — the unsigned LEB128 integers of the row encoding and the
 //!   binary session frames; [`random`] — a random number for a choice that
 //!   needs no secrecy.
+//! - [`byte_count`] — byte counts written for a person to read;
+//!   [`utc_time`] — UTC times written and read as text.
 //!
 //! [`compat`] holds the table of every versioned surface koshi carries — the
 //! wire protocols two builds speak and the files one build writes for another
@@ -39,6 +41,7 @@
 
 pub mod action;
 pub mod attention;
+pub mod byte_count;
 pub mod client;
 pub mod clipboard;
 pub mod command;
@@ -46,6 +49,7 @@ pub mod compat;
 pub mod constant;
 pub mod discovery;
 pub mod display_width;
+pub mod download_offer;
 pub mod event;
 pub mod geometry;
 pub mod ids;
@@ -64,4 +68,5 @@ pub mod registry;
 pub mod resolve;
 pub mod selection;
 pub mod text;
+pub mod utc_time;
 pub mod varint;

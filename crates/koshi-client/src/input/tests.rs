@@ -2301,6 +2301,7 @@ pub(crate) fn find_submitted_command(
         PlacementInputAction::SubmitCommand { command, .. } => Some(command),
         PlacementInputAction::FocusPane { .. }
         | PlacementInputAction::ConfirmPlacement { .. }
+        | PlacementInputAction::FileUpload { .. }
         | PlacementInputAction::Consumed => None,
     }
 }
@@ -4306,6 +4307,41 @@ fn a_placement_action_asked_for_in_normal_mode_is_refused_naming_its_modes() {
                 .to_string(),
         }
     );
+}
+
+#[test]
+fn an_action_that_moves_files_is_refused_from_a_request_in_every_mode() {
+    let mut client = build_test_client();
+    let file_moving_actions = [
+        (
+            ClientActionKind::UploadClipboardImage,
+            "upload-clipboard-image",
+        ),
+        (ClientActionKind::UploadPastedFiles, "upload-pasted-files"),
+        (
+            ClientActionKind::SaveSelectedDownload,
+            "save-selected-download",
+        ),
+    ];
+
+    for lock_mode in [LockMode::Normal, LockMode::Locked] {
+        client.set_lock_mode(lock_mode);
+        for (client_action_kind, action_name) in file_moving_actions {
+            assert_eq!(
+                client.find_requested_client_action_fit(
+                    client_action_kind,
+                    &build_action_reference(action_name),
+                ),
+                RequestedClientActionFit::RunsOnlyFromOwnInput {
+                    refusal_help: format!(
+                        "core:{action_name} reads or writes files on this machine; it runs \
+                         only from this terminal's own keys"
+                    ),
+                },
+                "{action_name} in {lock_mode:?}"
+            );
+        }
+    }
 }
 
 #[test]

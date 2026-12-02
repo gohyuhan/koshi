@@ -21,6 +21,15 @@
 //!
 //! Example — the payload `01 02 03` travels as `80 00 00 03 01 02 03`.
 //!
+//! A binary frame with an empty payload, `80 00 00 00`, is a keepalive frame.
+//! [`FrameWriter::start_keepalive`](crate::transport::FrameWriter::start_keepalive)
+//! writes one when the writer is silent for the interval it names and its
+//! side still works: its reader waits for a frame, or its work finished a
+//! step ([`WorkProgress`](crate::transport::WorkProgress)). A
+//! [`FrameReader`](crate::transport::FrameReader) that
+//! [`FrameReader::skip_keepalive_frames`](crate::transport::FrameReader::skip_keepalive_frames)
+//! set up reads past each one. Every other reader takes it as a binary frame.
+//!
 //! [`Connection::is_peer_same_user`](crate::transport::Connection::is_peer_same_user)
 //! reports whether a connected peer runs as the same OS user this process
 //! does.
@@ -66,10 +75,11 @@ use std::ops::{Deref, DerefMut};
 use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(windows)]
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::Condvar;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket as socket;
@@ -632,7 +642,7 @@ impl Connection {
         if self.is_read_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_message(&mut self.build_frame_source())
+        read_message(&mut self.build_frame_source(), false)
     }
 
     /// Read one frame and parse it as an [`Answer`] carrying `Response`, as
@@ -644,7 +654,7 @@ impl Connection {
         if self.is_read_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_answer(&mut self.build_frame_source())
+        read_answer(&mut self.build_frame_source(), false)
     }
 
     /// Read one frame: a JSON frame parsed as `Message`, or a binary frame's
@@ -656,7 +666,7 @@ impl Connection {
         if self.is_read_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_message_or_binary(&mut self.build_frame_source())
+        read_message_or_binary(&mut self.build_frame_source(), false)
     }
 
     /// The reader this connection's frames are read through: the socket on
@@ -704,31 +714,16 @@ impl Connection {
     /// includes a peer process of another user: opening it fails with
     /// `ERROR_ACCESS_DENIED`.
     pub fn is_peer_same_user(&self) -> Result<bool, IpcError> {
-        let credentials = self.socket_stream.peer_creds().map_err(convert_io_error)?;
         #[cfg(unix)]
         {
-            let peer_user_id = credentials.euid().ok_or_else(|| IpcError::Transport {
-                error_detail: "the socket reported no peer user id".to_string(),
-            })?;
+            let peer_user_id = self.read_peer_user_id()?;
             // SAFETY: `geteuid` takes no arguments and always succeeds.
             let effective_user_id = unsafe { libc::geteuid() };
             Ok(peer_user_id == effective_user_id)
         }
         #[cfg(windows)]
         {
-            let process_id = credentials.pid().ok_or_else(|| IpcError::Transport {
-                error_detail: "the pipe reported no peer process id".to_string(),
-            })?;
-            // SAFETY: `OpenProcess` takes its arguments by value and reads no
-            // memory.
-            let peer_process_handle =
-                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
-            if peer_process_handle.is_null() {
-                return Err(convert_io_error(io::Error::last_os_error()));
-            }
-            // SAFETY: `peer_process_handle` is the non-NULL handle that
-            // `OpenProcess` returned, and nothing else owns it.
-            let peer_process_handle = unsafe { OwnedHandle::from_raw_handle(peer_process_handle) };
+            let peer_process_handle = self.open_peer_process()?;
             let peer_token_buffer =
                 read_token_information_buffer(peer_process_handle.as_raw_handle(), TokenUser)?;
             let own_token_buffer =
@@ -744,6 +739,62 @@ impl Connection {
                 )
             } != 0)
         }
+    }
+
+    /// The account of the peer process as text that names it on this machine:
+    /// `uid:<effective user id>` on Unix, such as `uid:1000`, and the user's
+    /// SID on Windows, such as `S-1-5-21-1-2-3-1001`. Two connections of one
+    /// account give the same text.
+    ///
+    /// # Errors
+    /// The failure of learning the peer's identity, as for
+    /// [`is_peer_same_user`](Self::is_peer_same_user).
+    pub fn read_peer_account_id(&self) -> Result<String, IpcError> {
+        #[cfg(unix)]
+        {
+            Ok(format!("uid:{}", self.read_peer_user_id()?))
+        }
+        #[cfg(windows)]
+        {
+            format_process_user_sid(self.open_peer_process()?.as_raw_handle())
+        }
+    }
+
+    /// The effective user id the socket reports for the peer process.
+    ///
+    /// # Errors
+    /// The failure of reading the socket's peer credentials, or credentials
+    /// that hold no user id.
+    #[cfg(unix)]
+    fn read_peer_user_id(&self) -> Result<libc::uid_t, IpcError> {
+        let credentials = self.socket_stream.peer_creds().map_err(convert_io_error)?;
+        credentials.euid().ok_or_else(|| IpcError::Transport {
+            error_detail: "the socket reported no peer user id".to_string(),
+        })
+    }
+
+    /// A handle on the peer process that the pipe reports, open for
+    /// `PROCESS_QUERY_LIMITED_INFORMATION`.
+    ///
+    /// # Errors
+    /// The failure of reading the pipe's peer process id, or of opening that
+    /// process: `ERROR_ACCESS_DENIED` for a process of another user.
+    #[cfg(windows)]
+    fn open_peer_process(&self) -> Result<OwnedHandle, IpcError> {
+        let credentials = self.socket_stream.peer_creds().map_err(convert_io_error)?;
+        let process_id = credentials.pid().ok_or_else(|| IpcError::Transport {
+            error_detail: "the pipe reported no peer process id".to_string(),
+        })?;
+        // SAFETY: `OpenProcess` takes its arguments by value and reads no
+        // memory.
+        let peer_process_handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
+        if peer_process_handle.is_null() {
+            return Err(convert_io_error(io::Error::last_os_error()));
+        }
+        // SAFETY: `peer_process_handle` is the non-NULL handle that
+        // `OpenProcess` returned, and nothing else owns it.
+        Ok(unsafe { OwnedHandle::from_raw_handle(peer_process_handle) })
     }
 
     /// Split the connection into its reading and its writing half; one
@@ -768,12 +819,10 @@ impl Connection {
                     self.pipe_read_watch,
                 )),
                 is_closed: self.is_read_closed,
+                is_keepalive_skipped: false,
+                work_progress: None,
             },
-            FrameWriter {
-                writer_half: Box::new(LocalSocketWriter::from_send_half(writer_half)),
-                last_frame_written_at: Instant::now(),
-                written_byte_count: 0,
-            },
+            FrameWriter::from_writer_half(Box::new(LocalSocketWriter::from_send_half(writer_half))),
         )
     }
 
@@ -1530,12 +1579,10 @@ pub fn build_frame_halves(
         FrameReader {
             reader_half,
             is_closed: Arc::new(AtomicBool::new(false)),
+            is_keepalive_skipped: false,
+            work_progress: None,
         },
-        FrameWriter {
-            writer_half,
-            last_frame_written_at: Instant::now(),
-            written_byte_count: 0,
-        },
+        FrameWriter::from_writer_half(writer_half),
     )
 }
 
@@ -1545,6 +1592,12 @@ pub struct FrameReader {
     /// Set by [`ReadCloser::close`]. Every read after it reports
     /// [`IpcError::Disconnected`] without touching the socket.
     is_closed: Arc<AtomicBool>,
+    /// Set by [`FrameReader::skip_keepalive_frames`]. Every read after it
+    /// reads past each keepalive frame.
+    is_keepalive_skipped: bool,
+    /// Set by [`FrameReader::skip_keepalive_frames`]. Each read marks it
+    /// waiting for a frame until the read returns.
+    work_progress: Option<WorkProgress>,
 }
 
 impl FrameReader {
@@ -1570,6 +1623,85 @@ impl FrameReader {
     pub fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
         self.reader_half.set_idle_timeout(idle_timeout);
     }
+
+    /// Read past every keepalive frame from here on: a binary frame with an
+    /// empty payload, `80 00 00 00`, which [`FrameWriter::start_keepalive`]
+    /// writes. Each read then gives the first other frame. Each keepalive
+    /// frame's bytes count as bytes for the idle timeout.
+    ///
+    /// From here on, `work_progress` reports this reader waiting for a frame
+    /// from the start of each read until the read returns
+    /// ([`WorkProgress::is_reader_waiting`]).
+    ///
+    /// Example: the peer writes a keepalive frame, then `"hi"`.
+    /// [`recv`](Self::recv) gives `"hi"`. Without this call it gives
+    /// [`IpcError::UnexpectedBinaryFrame`].
+    pub fn skip_keepalive_frames(&mut self, work_progress: &WorkProgress) {
+        self.is_keepalive_skipped = true;
+        self.work_progress = Some(work_progress.clone());
+    }
+
+    /// Mark the reader waiting for a frame, or done waiting, in its
+    /// [`WorkProgress`] when it has one.
+    fn set_reader_waiting(&self, is_reader_waiting: bool) {
+        if let Some(work_progress) = &self.work_progress {
+            work_progress
+                .shared_progress
+                .is_reader_waiting
+                .store(is_reader_waiting, Ordering::SeqCst);
+        }
+    }
+}
+
+/// What one side of a framed connection reports to the keepalive thread of
+/// its writer ([`FrameWriter::start_keepalive`]): how many steps of its work
+/// finished, and whether its reader waits for a frame. Clones share one
+/// report.
+///
+/// A step is one unit of work that ends: one block of a file read or hashed,
+/// one file created, synced or moved, or one folder entry listed.
+///
+/// Example: a side hashes 3 MiB of a file in 1 MiB blocks and records 3
+/// steps. Its keepalive thread sees the count move from 0 to 3.
+#[derive(Debug, Clone, Default)]
+pub struct WorkProgress {
+    /// The report every clone shares.
+    shared_progress: Arc<SharedWorkProgress>,
+}
+
+/// The report the clones of one [`WorkProgress`] share.
+#[derive(Debug, Default)]
+struct SharedWorkProgress {
+    /// The steps finished so far.
+    finished_step_count: AtomicU64,
+    /// Whether the side's reader is inside a read.
+    is_reader_waiting: AtomicBool,
+}
+
+impl WorkProgress {
+    /// Add 1 to the steps finished.
+    pub fn record_step(&self) {
+        self.shared_progress
+            .finished_step_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The steps finished so far.
+    #[must_use]
+    pub fn get_finished_step_count(&self) -> u64 {
+        self.shared_progress
+            .finished_step_count
+            .load(Ordering::Relaxed)
+    }
+
+    /// Whether the side's reader is inside a read
+    /// ([`FrameReader::skip_keepalive_frames`]).
+    #[must_use]
+    pub fn is_reader_waiting(&self) -> bool {
+        self.shared_progress
+            .is_reader_waiting
+            .load(Ordering::SeqCst)
+    }
 }
 
 impl std::fmt::Debug for FrameReader {
@@ -1589,7 +1721,10 @@ impl FrameReader {
         if self.is_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_message(&mut self.reader_half)
+        self.set_reader_waiting(true);
+        let read_result = read_message(&mut self.reader_half, self.is_keepalive_skipped);
+        self.set_reader_waiting(false);
+        read_result
     }
 
     /// Read one frame and parse it as an [`Answer`] carrying `Response`, as
@@ -1602,7 +1737,10 @@ impl FrameReader {
         if self.is_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_answer(&mut self.reader_half)
+        self.set_reader_waiting(true);
+        let read_result = read_answer(&mut self.reader_half, self.is_keepalive_skipped);
+        self.set_reader_waiting(false);
+        read_result
     }
 
     /// Read one frame: a JSON frame parsed as `Message`, or a binary frame's
@@ -1615,7 +1753,10 @@ impl FrameReader {
         if self.is_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_message_or_binary(&mut self.reader_half)
+        self.set_reader_waiting(true);
+        let read_result = read_message_or_binary(&mut self.reader_half, self.is_keepalive_skipped);
+        self.set_reader_waiting(false);
+        read_result
     }
 }
 
@@ -1674,20 +1815,249 @@ fn duplicate_unix_socket(socket_stream: &socket::Stream) -> Result<UnixStream, I
 
 /// The writing half of a split [`Connection`]. Reads nothing.
 pub struct FrameWriter {
+    /// The half the frames go to, alone or shared with a keepalive thread.
+    frame_sink_hold: FrameSinkHold,
+}
+
+/// The socket half a [`FrameWriter`] writes frames to, and what it counts.
+struct FrameSink {
+    /// The socket half.
     writer_half: Box<dyn DeadlinedWrite>,
-    /// When the last frame this half wrote went out whole, or when this half
-    /// was built while none has.
+    /// When the last frame written to the half went out whole, or when the
+    /// half was built while none has.
     last_frame_written_at: Instant,
-    /// The bytes of every frame this half wrote whole, each frame's 4-byte
-    /// length prefix included.
+    /// The bytes of every frame written to the half whole, each frame's
+    /// 4-byte length prefix included.
     written_byte_count: u64,
 }
 
+/// How a [`FrameWriter`] holds its [`FrameSink`].
+enum FrameSinkHold {
+    /// The writer alone holds the sink.
+    Owned(FrameSink),
+    /// The writer shares the sink with the thread
+    /// [`FrameWriter::start_keepalive`] started. Each frame locks it.
+    KeptAlive {
+        /// The thread, held for its drop. It drops first: its drop ends the
+        /// thread and waits for it.
+        _keepalive_thread: KeepaliveThread,
+        /// The sink.
+        shared_frame_sink: Arc<Mutex<FrameSink>>,
+    },
+}
+
+/// The thread that writes a writer's keepalive frames
+/// ([`write_keepalive_frames`]).
+struct KeepaliveThread {
+    /// A send on it ends the thread's wait.
+    stop_sender: mpsc::Sender<()>,
+    /// The thread's handle. `None` once the drop joined it.
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for KeepaliveThread {
+    /// Stop the thread and wait for it to return. A thread blocked in a
+    /// keepalive write returns once that write ends.
+    fn drop(&mut self) {
+        let _ = self.stop_sender.send(());
+        if let Some(join_handle) = self.join_handle.take() {
+            let _ = join_handle.join();
+        }
+    }
+}
+
+impl FrameSink {
+    /// Write `message` as one JSON frame, as [`FrameWriter::send`] states.
+    fn send<Message: Serialize>(&mut self, message: &Message) -> Result<(), IpcError> {
+        let frame_byte_count = write_message(&mut self.writer_half, message)?;
+        self.record_frame_written(frame_byte_count);
+        Ok(())
+    }
+
+    /// Write one binary frame, as [`FrameWriter::send_binary_with_head`]
+    /// states.
+    fn send_binary_with_head(
+        &mut self,
+        frame_head: &[u8],
+        frame_body: &[u8],
+    ) -> Result<(), IpcError> {
+        let frame_byte_count = write_binary_frame(&mut self.writer_half, frame_head, frame_body)?;
+        self.record_frame_written(frame_byte_count);
+        Ok(())
+    }
+
+    /// Set `last_frame_written_at` to now and add `frame_byte_count` to
+    /// `written_byte_count`.
+    fn record_frame_written(&mut self, frame_byte_count: usize) {
+        self.last_frame_written_at = Instant::now();
+        self.written_byte_count += frame_byte_count as u64;
+    }
+}
+
+/// Lock `shared_frame_sink`. A lock that a panicking thread held still gives
+/// the sink.
+fn lock_frame_sink(shared_frame_sink: &Mutex<FrameSink>) -> MutexGuard<'_, FrameSink> {
+    shared_frame_sink
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Write a keepalive frame, `80 00 00 00`, to `shared_frame_sink` when no
+/// frame went out for `keepalive_interval` and the side still works, until
+/// `stop_receiver` gets a stop or loses its sender, or a keepalive frame
+/// cannot be written.
+///
+/// The side works when its reader waits for a frame, or when
+/// `work_progress` counts a step that the previous check did not see. A
+/// check that finds neither writes nothing and checks again after half of
+/// `keepalive_interval`.
+///
+/// Example: with a 10-second interval, a writer that sends a frame at 0 and
+/// at 4 seconds, then nothing, while its side hashes a file, gets keepalive
+/// frames at 14, 24 and 34 seconds. If the hashing stops finishing blocks
+/// after 20 seconds, the check at 24 seconds still sees the steps of 14 to
+/// 20 seconds, and each check from 34 seconds on, every 5 seconds, writes
+/// nothing.
+fn write_keepalive_frames(
+    shared_frame_sink: &Mutex<FrameSink>,
+    keepalive_interval: Duration,
+    work_progress: &WorkProgress,
+    stop_receiver: &mpsc::Receiver<()>,
+) {
+    let mut checked_step_count = work_progress.get_finished_step_count();
+    let mut next_check_at = Instant::now();
+    loop {
+        let keepalive_due_at =
+            lock_frame_sink(shared_frame_sink).last_frame_written_at + keepalive_interval;
+        let check_at = keepalive_due_at.max(next_check_at);
+        let wait_duration = check_at.saturating_duration_since(Instant::now());
+        if stop_receiver.recv_timeout(wait_duration) != Err(mpsc::RecvTimeoutError::Timeout) {
+            return;
+        }
+        let mut frame_sink = lock_frame_sink(shared_frame_sink);
+        if frame_sink.last_frame_written_at + keepalive_interval > Instant::now() {
+            continue;
+        }
+        let finished_step_count = work_progress.get_finished_step_count();
+        let is_side_working =
+            finished_step_count != checked_step_count || work_progress.is_reader_waiting();
+        checked_step_count = finished_step_count;
+        if !is_side_working {
+            next_check_at = Instant::now() + keepalive_interval / 2;
+            continue;
+        }
+        if frame_sink.send_binary_with_head(&[], &[]).is_err() {
+            return;
+        }
+    }
+}
+
 impl FrameWriter {
+    /// A writer that holds `writer_half` alone, built now.
+    fn from_writer_half(writer_half: Box<dyn DeadlinedWrite>) -> FrameWriter {
+        FrameWriter {
+            frame_sink_hold: FrameSinkHold::Owned(FrameSink {
+                writer_half,
+                last_frame_written_at: Instant::now(),
+                written_byte_count: 0,
+            }),
+        }
+    }
+
+    /// Run `use_frame_sink` on this writer's sink, locked when a keepalive
+    /// thread shares it.
+    fn with_frame_sink<Outcome>(
+        &mut self,
+        use_frame_sink: impl FnOnce(&mut FrameSink) -> Outcome,
+    ) -> Outcome {
+        match &mut self.frame_sink_hold {
+            FrameSinkHold::Owned(frame_sink) => use_frame_sink(frame_sink),
+            FrameSinkHold::KeptAlive {
+                shared_frame_sink, ..
+            } => use_frame_sink(&mut lock_frame_sink(shared_frame_sink)),
+        }
+    }
+
+    /// Run `read_frame_sink` on this writer's sink, locked when a keepalive
+    /// thread shares it.
+    fn read_frame_sink<Outcome>(
+        &self,
+        read_frame_sink: impl FnOnce(&FrameSink) -> Outcome,
+    ) -> Outcome {
+        match &self.frame_sink_hold {
+            FrameSinkHold::Owned(frame_sink) => read_frame_sink(frame_sink),
+            FrameSinkHold::KeptAlive {
+                shared_frame_sink, ..
+            } => read_frame_sink(&lock_frame_sink(shared_frame_sink)),
+        }
+    }
+
+    /// Hand back this writer with a thread, named `koshi-keepalive`, that
+    /// writes a keepalive frame, `80 00 00 00`, when the writer wrote no
+    /// frame for `keepalive_interval` and `work_progress` reports the side
+    /// still working: its reader waits for a frame, or a step finished since
+    /// the previous check. A check that finds neither writes nothing and
+    /// checks again after half of `keepalive_interval`. Each keepalive frame counts as a
+    /// frame: it sets [`get_last_frame_written_at`](Self::get_last_frame_written_at)
+    /// and adds 4 to [`get_written_byte_count`](Self::get_written_byte_count).
+    /// A frame and a keepalive frame never interleave their bytes.
+    ///
+    /// Dropping the writer stops the thread and waits for it, then closes the
+    /// half. A keepalive frame that cannot be written ends the thread, and
+    /// the writer's next frame meets the same failure. A writer whose
+    /// keepalive already runs comes back unchanged.
+    ///
+    /// Example: with an interval of 10 seconds, a writer silent for 25
+    /// seconds while its reader waits for a frame writes two keepalive
+    /// frames, at 10 and 20 seconds. A writer silent for 25 seconds whose
+    /// side records no step and reads nothing writes none.
+    ///
+    /// # Errors
+    /// [`IpcError::Transport`] when the thread cannot start. The writer is
+    /// dropped, and its half closes.
+    pub fn start_keepalive(
+        self,
+        keepalive_interval: Duration,
+        work_progress: &WorkProgress,
+    ) -> Result<FrameWriter, IpcError> {
+        let frame_sink = match self.frame_sink_hold {
+            FrameSinkHold::Owned(frame_sink) => frame_sink,
+            kept_alive_hold @ FrameSinkHold::KeptAlive { .. } => {
+                return Ok(FrameWriter {
+                    frame_sink_hold: kept_alive_hold,
+                })
+            }
+        };
+        let shared_frame_sink = Arc::new(Mutex::new(frame_sink));
+        let thread_frame_sink = Arc::clone(&shared_frame_sink);
+        let thread_work_progress = work_progress.clone();
+        let (stop_sender, stop_receiver) = mpsc::channel();
+        let join_handle = std::thread::Builder::new()
+            .name("koshi-keepalive".to_string())
+            .spawn(move || {
+                write_keepalive_frames(
+                    &thread_frame_sink,
+                    keepalive_interval,
+                    &thread_work_progress,
+                    &stop_receiver,
+                );
+            })
+            .map_err(convert_io_error)?;
+        Ok(FrameWriter {
+            frame_sink_hold: FrameSinkHold::KeptAlive {
+                _keepalive_thread: KeepaliveThread {
+                    stop_sender,
+                    join_handle: Some(join_handle),
+                },
+                shared_frame_sink,
+            },
+        })
+    }
+
     /// Give this half a deadline, or `None` to take its deadline away. The
     /// same rule [`FrameReader::set_deadline`] states.
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
-        self.writer_half.set_deadline(deadline);
+        self.with_frame_sink(|frame_sink| frame_sink.writer_half.set_deadline(deadline));
     }
 
     /// Give each socket write of this half at most `idle_timeout` for the
@@ -1702,7 +2072,7 @@ impl FrameWriter {
     /// takes 10 seconds apart goes out whole, and a peer that takes no byte for
     /// 30 seconds ends the send.
     pub fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
-        self.writer_half.set_idle_timeout(idle_timeout);
+        self.with_frame_sink(|frame_sink| frame_sink.writer_half.set_idle_timeout(idle_timeout));
     }
 }
 
@@ -1719,10 +2089,7 @@ impl FrameWriter {
     /// whole sets [`get_last_frame_written_at`](Self::get_last_frame_written_at)
     /// to the time it finished; a failed send leaves it as it was.
     pub fn send<Message: Serialize>(&mut self, message: &Message) -> Result<(), IpcError> {
-        let frame_byte_count = write_message(&mut self.writer_half, message)?;
-        self.last_frame_written_at = Instant::now();
-        self.written_byte_count += frame_byte_count as u64;
-        Ok(())
+        self.with_frame_sink(|frame_sink| frame_sink.send(message))
     }
 
     /// Send `payload_bytes` as one binary frame, under the same deadline, idle
@@ -1745,10 +2112,7 @@ impl FrameWriter {
         frame_head: &[u8],
         frame_body: &[u8],
     ) -> Result<(), IpcError> {
-        let frame_byte_count = write_binary_frame(&mut self.writer_half, frame_head, frame_body)?;
-        self.last_frame_written_at = Instant::now();
-        self.written_byte_count += frame_byte_count as u64;
-        Ok(())
+        self.with_frame_sink(|frame_sink| frame_sink.send_binary_with_head(frame_head, frame_body))
     }
 
     /// When the last frame [`send`](Self::send),
@@ -1757,7 +2121,7 @@ impl FrameWriter {
     /// whole, or when this half was built while none has.
     #[must_use]
     pub fn get_last_frame_written_at(&self) -> Instant {
-        self.last_frame_written_at
+        self.read_frame_sink(|frame_sink| frame_sink.last_frame_written_at)
     }
 
     /// The bytes of every frame [`send`](Self::send),
@@ -1770,7 +2134,7 @@ impl FrameWriter {
     /// `(4 + 4) + (4 + 3)`, 15.
     #[must_use]
     pub fn get_written_byte_count(&self) -> u64 {
-        self.written_byte_count
+        self.read_frame_sink(|frame_sink| frame_sink.written_byte_count)
     }
 }
 
@@ -1909,20 +2273,25 @@ pub(crate) fn write_binary_frame(
 
 /// Read one JSON frame and parse its payload as `Message`. The length prefix is
 /// checked against [`MAX_FRAME_BYTE_COUNT`] before the payload buffer is allocated.
+/// `is_keepalive_skipped` reads past each keepalive frame first
+/// ([`read_frame_header`]).
 pub(crate) fn read_message<Message: DeserializeOwned>(
     reader: &mut impl Read,
+    is_keepalive_skipped: bool,
 ) -> Result<Message, IpcError> {
-    let payload_bytes = read_json_frame_payload(reader)?;
+    let payload_bytes = read_json_frame_payload(reader, is_keepalive_skipped)?;
     parse_message(&payload_bytes)
 }
 
 /// Read one frame: a JSON frame parsed as `Message`, or a binary frame's
 /// payload. The length prefix is checked against [`MAX_FRAME_BYTE_COUNT`]
-/// before the payload buffer is allocated.
+/// before the payload buffer is allocated. `is_keepalive_skipped` reads past
+/// each keepalive frame first ([`read_frame_header`]).
 pub(crate) fn read_message_or_binary<Message: DeserializeOwned>(
     reader: &mut impl Read,
+    is_keepalive_skipped: bool,
 ) -> Result<ReceivedFrame<Message>, IpcError> {
-    let frame_header = read_frame_header(reader)?;
+    let frame_header = read_frame_header(reader, is_keepalive_skipped)?;
     let payload_bytes = read_frame_payload(reader, frame_header.payload_byte_count)?;
     if frame_header.is_binary_frame {
         return Ok(ReceivedFrame::Binary(payload_bytes));
@@ -1931,10 +2300,13 @@ pub(crate) fn read_message_or_binary<Message: DeserializeOwned>(
 }
 
 /// Read one JSON frame and parse its payload as [`parse_answer`] does.
+/// `is_keepalive_skipped` reads past each keepalive frame first
+/// ([`read_frame_header`]).
 pub(crate) fn read_answer<Response: DeserializeOwned>(
     reader: &mut impl Read,
+    is_keepalive_skipped: bool,
 ) -> Result<Answer<Response>, IpcError> {
-    let payload_bytes = read_json_frame_payload(reader)?;
+    let payload_bytes = read_json_frame_payload(reader, is_keepalive_skipped)?;
     parse_answer(&payload_bytes)
 }
 
@@ -1979,24 +2351,34 @@ struct FrameHeader {
 
 /// Read one frame's 4-byte length prefix. A byte count past
 /// [`MAX_FRAME_BYTE_COUNT`] is [`IpcError::FrameTooLarge`], with the payload
-/// left unread.
-fn read_frame_header(reader: &mut impl Read) -> Result<FrameHeader, IpcError> {
-    let mut length_prefix_bytes = [0u8; 4];
-    reader
-        .read_exact(&mut length_prefix_bytes)
-        .map_err(convert_io_error)?;
-    let length_prefix = u32::from_be_bytes(length_prefix_bytes);
-    let payload_byte_count = length_prefix & !BINARY_FRAME_FLAG;
-    if payload_byte_count > MAX_FRAME_BYTE_COUNT {
-        return Err(IpcError::FrameTooLarge {
-            frame_byte_count: u64::from(payload_byte_count),
-            maximum_frame_byte_count: MAX_FRAME_BYTE_COUNT,
+/// left unread. With `is_keepalive_skipped`, each keepalive frame,
+/// `80 00 00 00`, is read and passed over, and the next length prefix is
+/// read in its place.
+fn read_frame_header(
+    reader: &mut impl Read,
+    is_keepalive_skipped: bool,
+) -> Result<FrameHeader, IpcError> {
+    loop {
+        let mut length_prefix_bytes = [0u8; 4];
+        reader
+            .read_exact(&mut length_prefix_bytes)
+            .map_err(convert_io_error)?;
+        let length_prefix = u32::from_be_bytes(length_prefix_bytes);
+        if is_keepalive_skipped && length_prefix == BINARY_FRAME_FLAG {
+            continue;
+        }
+        let payload_byte_count = length_prefix & !BINARY_FRAME_FLAG;
+        if payload_byte_count > MAX_FRAME_BYTE_COUNT {
+            return Err(IpcError::FrameTooLarge {
+                frame_byte_count: u64::from(payload_byte_count),
+                maximum_frame_byte_count: MAX_FRAME_BYTE_COUNT,
+            });
+        }
+        return Ok(FrameHeader {
+            is_binary_frame: length_prefix & BINARY_FRAME_FLAG != 0,
+            payload_byte_count,
         });
     }
-    Ok(FrameHeader {
-        is_binary_frame: length_prefix & BINARY_FRAME_FLAG != 0,
-        payload_byte_count,
-    })
 }
 
 /// Read the `payload_byte_count` bytes of one frame's payload.
@@ -2013,8 +2395,13 @@ fn read_frame_payload(
 
 /// Read one JSON frame's payload. A binary frame is
 /// [`IpcError::UnexpectedBinaryFrame`], with its payload left unread.
-fn read_json_frame_payload(reader: &mut impl Read) -> Result<Vec<u8>, IpcError> {
-    let frame_header = read_frame_header(reader)?;
+/// `is_keepalive_skipped` reads past each keepalive frame first
+/// ([`read_frame_header`]).
+fn read_json_frame_payload(
+    reader: &mut impl Read,
+    is_keepalive_skipped: bool,
+) -> Result<Vec<u8>, IpcError> {
+    let frame_header = read_frame_header(reader, is_keepalive_skipped)?;
     if frame_header.is_binary_frame {
         return Err(IpcError::UnexpectedBinaryFrame);
     }
@@ -2111,28 +2498,28 @@ unsafe fn get_owner_sid_from_token_buffer(token_buffer: &[u64]) -> PSID {
 /// https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format
 #[cfg(windows)]
 fn build_pipe_access() -> Result<SecurityDescriptor, IpcError> {
-    let own_user_sid = format_own_user_sid()?;
+    // SAFETY: `GetCurrentProcess` takes no arguments and gives a pseudo
+    // handle that needs no closing.
+    let own_user_sid = format_process_user_sid(unsafe { GetCurrentProcess() })?;
     let access_text = U16CString::from_str(format!("O:{own_user_sid}D:(A;;FA;;;{own_user_sid})"))
         .expect("a SID holds no NUL character");
     SecurityDescriptor::deserialize(&access_text).map_err(convert_io_error)
 }
 
-/// This process's user SID as text, such as `S-1-5-21-1-2-3-1001`.
+/// The user SID of the process `process_handle` names, as text, such as
+/// `S-1-5-21-1-2-3-1001`. The handle needs `PROCESS_QUERY_LIMITED_INFORMATION`.
 ///
 /// # Errors
-/// The failure of reading this process's token, or of converting its user SID.
+/// The failure of reading the process's token, or of converting its user SID.
 #[cfg(windows)]
-fn format_own_user_sid() -> Result<String, IpcError> {
-    let own_token_buffer =
-        // SAFETY: `GetCurrentProcess` takes no arguments and gives a pseudo
-        // handle that needs no closing.
-        read_token_information_buffer(unsafe { GetCurrentProcess() }, TokenUser)?;
+fn format_process_user_sid(process_handle: HANDLE) -> Result<String, IpcError> {
+    let process_token_buffer = read_token_information_buffer(process_handle, TokenUser)?;
     let mut sid_text_pointer: *mut u16 = std::ptr::null_mut();
-    // SAFETY: `own_token_buffer` was filled for `TokenUser`, and
+    // SAFETY: `process_token_buffer` was filled for `TokenUser`, and
     // `sid_text_pointer` is a writable pointer.
     let is_converted = unsafe {
         ConvertSidToStringSidW(
-            get_user_sid_from_token_buffer(&own_token_buffer),
+            get_user_sid_from_token_buffer(&process_token_buffer),
             &mut sid_text_pointer,
         )
     };

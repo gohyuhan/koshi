@@ -1418,6 +1418,7 @@ fn is_local_host(host: Option<&str>) -> bool {
 
 mod client;
 pub(crate) mod client_action;
+pub mod download_offer;
 mod pane;
 mod resolve;
 mod tab;

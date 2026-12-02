@@ -56,7 +56,9 @@ fn a_client_keeps_the_origin_label_and_color_it_was_made_with() {
         ClientOrigin::Local {
             is_same_user: false,
         },
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
     ] {
         let client = Client::from_attachment(
             ClientId::new(),
@@ -92,7 +94,12 @@ fn a_client_carries_where_it_connected_from_across_a_serde_round_trip() {
             },
             serde_json::json!({"Local": {"is_same_user": false}}),
         ),
-        (ClientOrigin::Remote, serde_json::json!("Remote")),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
+            serde_json::json!({"Remote": {"has_whole_machine_grant": false}}),
+        ),
     ] {
         let client_id = ClientId::new();
         let session_id = SessionId::new();
@@ -1439,8 +1446,15 @@ fn update_origin_replaces_where_the_client_connected_from() {
         ClientOrigin::Local { is_same_user: true }
     );
 
-    client.update_origin(ClientOrigin::Remote);
-    assert_eq!(client.get_origin(), ClientOrigin::Remote);
+    client.update_origin(ClientOrigin::Remote {
+        has_whole_machine_grant: false,
+    });
+    assert_eq!(
+        client.get_origin(),
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false
+        }
+    );
 
     client.update_origin(ClientOrigin::Local { is_same_user: true });
     assert_eq!(
@@ -3233,7 +3247,9 @@ fn view_and_focus_updates_record_a_view_change_only_for_a_real_change() {
         tab_id,
         |_| {},
         |client| {
-            client.update_origin(ClientOrigin::Remote);
+            client.update_origin(ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            });
         }
     ));
 }

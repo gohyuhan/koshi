@@ -37,6 +37,7 @@ use crate::mouse::tests::{
     build_left_mouse_press, build_mouse_event, build_mouse_frame, build_plain_mouse_pane,
     build_render_snapshot_from_mouse_frame,
 };
+use crate::tests::build_test_client;
 use crate::tests::{build_core_fired_action, build_input_read_stamp, TEST_VIEWPORT_SIZE};
 use crate::{LinkStatus, PaneMoveMode, PlacementInputAction, PlacementMode, PlacementModeLifetime};
 
@@ -1209,7 +1210,7 @@ fn the_toast_takes_the_text_rows_of_its_preview_at_the_panel_width() {
     assert_eq!(
         client.build_notification_toast(&mouse_frame.committed_regions),
         Some(NotificationToast {
-            has_focus_pane_control: false,
+            toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 2,
             hidden_per_mille: 1000,
@@ -1235,7 +1236,7 @@ fn the_toast_clock_slides_the_toast_in_and_names_its_next_wakeup() {
     assert_eq!(
         client.build_notification_toast(&mouse_frame.committed_regions),
         Some(NotificationToast {
-            has_focus_pane_control: false,
+            toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 1,
             hidden_per_mille: 500,
@@ -1269,7 +1270,7 @@ fn reduced_motion_and_a_longer_toast_duration_set_the_toast_clock() {
     );
 
     let shown_toast = Some(NotificationToast {
-        has_focus_pane_control: false,
+        toast_control: None,
         toast_position: ToastPosition::TopRight,
         text_row_count: 1,
         hidden_per_mille: 0,
@@ -1437,7 +1438,7 @@ fn a_press_on_a_drawn_toast_close_control_leaves_the_toast_that_replaced_it() {
     assert_eq!(
         client.build_notification_toast(&mouse_frame.committed_regions),
         Some(NotificationToast {
-            has_focus_pane_control: false,
+            toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 1,
             hidden_per_mille: 0,
@@ -1472,7 +1473,7 @@ fn a_right_press_on_the_toast_close_control_is_taken_and_keeps_the_toast() {
     assert_eq!(
         client.build_notification_toast(&mouse_frame.committed_regions),
         Some(NotificationToast {
-            has_focus_pane_control: false,
+            toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 1,
             hidden_per_mille: 0,
@@ -1611,8 +1612,8 @@ fn a_left_press_on_the_toast_focus_control_returns_a_focus_pane_for_its_pane() {
         painted_mouse_frame
             .viewer_chrome
             .notification_toast
-            .map(|notification_toast| notification_toast.has_focus_pane_control),
-        Some(true)
+            .map(|notification_toast| notification_toast.toast_control),
+        Some(Some(ToastControl::FocusPane))
     );
     assert_eq!(
         press_answer,
@@ -1801,4 +1802,355 @@ fn a_blocked_program_toast_rings_whatever_keyboard_focus_the_terminal_reported()
             "reported terminal focus {reported_is_terminal_focused:?}"
         );
     }
+}
+
+/// A client whose center is open and holds two download offers, ids `[1;
+/// 32]` then `[2; 32]`, and the notice `pane closed`, the newest entry
+/// selected.
+fn build_download_offer_center_client() -> (Client, TransferId, TransferId) {
+    let mut client = build_test_client();
+    let first_download_id = TransferId::from_bytes([1; 32]);
+    let second_download_id = TransferId::from_bytes([2; 32]);
+    client.post_download_offer_notification(
+        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        first_download_id,
+        SystemTime::UNIX_EPOCH,
+    );
+    client.post_download_offer_notification(
+        "desk sends b.pdf (1.5 kB) to your Downloads folder",
+        second_download_id,
+        SystemTime::UNIX_EPOCH,
+    );
+    client.post_core_notification(
+        NotificationSeverity::Info,
+        "pane closed",
+        NonZeroU32::MIN,
+        SystemTime::UNIX_EPOCH,
+    );
+    client.notification_history.open_notification_center(true);
+    (client, first_download_id, second_download_id)
+}
+
+/// Select the entry of `client` whose text is `entry_text`.
+fn select_entry_with_text(client: &mut Client, entry_text: &str) {
+    let notification_id = client
+        .get_notification_history()
+        .list_merged_entries()
+        .find(|notification_entry| notification_entry.text == entry_text)
+        .map(|notification_entry| notification_entry.notification_id)
+        .expect("the entry is held");
+    client.notification_history.select_entry(notification_id);
+}
+
+#[test]
+fn two_download_offers_with_the_same_text_stay_two_entries() {
+    let mut client = build_test_client();
+    for download_id_byte in [1, 2] {
+        client.post_download_offer_notification(
+            "desk sends a.pdf (1.5 kB) to your Downloads folder",
+            TransferId::from_bytes([download_id_byte; 32]),
+            SystemTime::UNIX_EPOCH,
+        );
+    }
+
+    assert_eq!(
+        list_test_download_offer_ids(&client),
+        vec![
+            TransferId::from_bytes([1; 32]),
+            TransferId::from_bytes([2; 32])
+        ]
+    );
+}
+
+#[test]
+fn enter_on_a_selected_download_offer_queues_save_and_removes_its_entry() {
+    let (mut client, first_download_id, second_download_id) = build_download_offer_center_client();
+    select_entry_with_text(
+        &mut client,
+        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+    );
+
+    client.answer_selected_download(DownloadAnswer::Save, None);
+
+    assert_eq!(
+        client.take_download_answers(),
+        vec![(first_download_id, DownloadAnswer::Save)]
+    );
+    assert_eq!(
+        list_test_download_offer_ids(&client),
+        vec![second_download_id]
+    );
+    assert_eq!(client.take_download_answers(), Vec::new());
+}
+
+#[test]
+fn an_answer_key_on_an_entry_that_is_no_download_offer_changes_nothing() {
+    let (mut client, first_download_id, second_download_id) = build_download_offer_center_client();
+    select_entry_with_text(&mut client, "pane closed");
+
+    client.answer_selected_download(DownloadAnswer::Decline, None);
+
+    assert_eq!(client.take_download_answers(), Vec::new());
+    assert_eq!(
+        list_test_download_offer_ids(&client),
+        vec![first_download_id, second_download_id]
+    );
+}
+
+#[test]
+fn dismissing_a_selected_download_offer_keeps_it_and_answers_nothing() {
+    let (mut client, first_download_id, second_download_id) = build_download_offer_center_client();
+    select_entry_with_text(
+        &mut client,
+        "desk sends b.pdf (1.5 kB) to your Downloads folder",
+    );
+
+    client.dismiss_selected_notification(None);
+
+    assert_eq!(client.take_download_answers(), Vec::new());
+    assert_eq!(
+        list_test_download_offer_ids(&client),
+        vec![first_download_id, second_download_id]
+    );
+}
+
+#[test]
+fn clear_all_keeps_every_download_offer_and_answers_nothing() {
+    let (mut client, first_download_id, second_download_id) = build_download_offer_center_client();
+
+    client.clear_notifications();
+
+    assert_eq!(client.take_download_answers(), Vec::new());
+    assert_eq!(
+        list_test_entry_texts(&client),
+        vec![
+            "desk sends a.pdf (1.5 kB) to your Downloads folder".to_string(),
+            "desk sends b.pdf (1.5 kB) to your Downloads folder".to_string(),
+        ]
+    );
+    assert_eq!(
+        list_test_download_offer_ids(&client),
+        vec![first_download_id, second_download_id]
+    );
+}
+
+#[test]
+fn a_full_history_evicts_its_oldest_entry_that_asks_about_no_download() {
+    let mut client = build_test_client();
+    client.post_download_offer_notification(
+        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        TransferId::from_bytes([1; 32]),
+        SystemTime::UNIX_EPOCH,
+    );
+    for notice_number in 0..256 {
+        client.post_core_notification(
+            NotificationSeverity::Info,
+            &format!("notice {notice_number}"),
+            NonZeroU32::MIN,
+            SystemTime::UNIX_EPOCH,
+        );
+    }
+
+    let entry_texts = list_test_entry_texts(&client);
+
+    assert_eq!(entry_texts.len(), 256);
+    assert_eq!(
+        entry_texts[0],
+        "desk sends a.pdf (1.5 kB) to your Downloads folder"
+    );
+    assert_eq!(entry_texts[1], "notice 1");
+}
+
+#[test]
+fn a_history_full_of_download_offers_keeps_them_and_drops_the_arrival() {
+    let mut client = build_test_client();
+    for download_id_byte in 0..=254 {
+        client.post_download_offer_notification(
+            "desk sends a.pdf (1.5 kB) to your Downloads folder",
+            TransferId::from_bytes([download_id_byte; 32]),
+            SystemTime::UNIX_EPOCH,
+        );
+    }
+    assert!(client.has_room_for_download_question());
+    client.post_download_offer_notification(
+        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        TransferId::from_bytes([255; 32]),
+        SystemTime::UNIX_EPOCH,
+    );
+
+    client.post_core_notification(
+        NotificationSeverity::Info,
+        "pane closed",
+        NonZeroU32::MIN,
+        SystemTime::UNIX_EPOCH,
+    );
+
+    assert!(!client.has_room_for_download_question());
+    assert_eq!(
+        list_test_download_offer_ids(&client),
+        (0..=255)
+            .map(|download_id_byte| TransferId::from_bytes([download_id_byte; 32]))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        client
+            .get_notification_history()
+            .build_notification_view()
+            .dropped_entry_count,
+        1
+    );
+}
+
+/// The text of every entry `client` holds, oldest first.
+fn list_test_entry_texts(client: &Client) -> Vec<String> {
+    client
+        .get_notification_history()
+        .list_merged_entries()
+        .map(|notification_entry| notification_entry.text.clone())
+        .collect()
+}
+
+#[test]
+fn a_shown_download_offer_toast_draws_the_download_answer_controls() {
+    let mut client = build_test_client();
+    client.post_download_offer_notification(
+        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        TransferId::from_bytes([1; 32]),
+        SystemTime::UNIX_EPOCH,
+    );
+
+    assert_eq!(
+        client.get_notification_history().find_toast_download_id(),
+        Some(TransferId::from_bytes([1; 32]))
+    );
+    assert_eq!(
+        client.find_toast_control(),
+        Some(ToastControl::DownloadAnswer)
+    );
+}
+
+/// A client whose toast shows the download offer `[1; 32]`, and the frame
+/// that client paints with that toast slid fully in.
+fn build_download_offer_toast_client() -> (Client, MouseFrame, Instant) {
+    let (mut client, mouse_frame) = build_sliding_center_client();
+    client.post_download_offer_notification(
+        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        TransferId::from_bytes([1; 32]),
+        SystemTime::UNIX_EPOCH,
+    );
+    let start = Instant::now();
+    client.advance_notification_clocks(start, false, &|_| false);
+    client.advance_notification_clocks(
+        compute_instant_after_milliseconds(start, 1000),
+        false,
+        &|_| false,
+    );
+    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    (client, painted_mouse_frame, start)
+}
+
+/// The first cell, row by row, that `painted_mouse_frame` resolves to
+/// `hit_region`.
+fn find_region_cell(painted_mouse_frame: &MouseFrame, hit_region: HitRegion) -> Point {
+    let viewport_size = painted_mouse_frame.client_snapshot.viewport_size;
+    (0..viewport_size.row_count)
+        .flat_map(|row| (0..viewport_size.column_count).map(move |column| Point { column, row }))
+        .find(|screen_point| {
+            resolve_hit_region(
+                build_frame_layout_without_keybinding_hint_popup(painted_mouse_frame),
+                *screen_point,
+            ) == hit_region
+        })
+        .expect("the frame draws the region")
+}
+
+#[test]
+fn a_left_press_on_the_toast_save_control_queues_save_and_removes_the_offer() {
+    let (mut client, painted_mouse_frame, _) = build_download_offer_toast_client();
+    let save_cell = find_region_cell(
+        &painted_mouse_frame,
+        HitRegion::NotificationToastSaveDownload,
+    );
+
+    let press_answer = client
+        .handle_notification_toast_mouse(build_left_mouse_press(save_cell), &painted_mouse_frame);
+
+    assert_eq!(press_answer, Some(Vec::new()));
+    assert_eq!(
+        client.take_download_answers(),
+        vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Save)]
+    );
+    assert_eq!(list_test_download_offer_ids(&client), Vec::new());
+}
+
+#[test]
+fn a_left_press_on_the_toast_decline_control_queues_decline_and_removes_the_offer() {
+    let (mut client, painted_mouse_frame, _) = build_download_offer_toast_client();
+    let decline_cell = find_region_cell(
+        &painted_mouse_frame,
+        HitRegion::NotificationToastDeclineDownload,
+    );
+
+    let press_answer = client.handle_notification_toast_mouse(
+        build_left_mouse_press(decline_cell),
+        &painted_mouse_frame,
+    );
+
+    assert_eq!(press_answer, Some(Vec::new()));
+    assert_eq!(
+        client.take_download_answers(),
+        vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Decline)]
+    );
+    assert_eq!(list_test_download_offer_ids(&client), Vec::new());
+}
+
+#[test]
+fn a_right_press_on_the_toast_save_control_answers_nothing() {
+    let (mut client, painted_mouse_frame, _) = build_download_offer_toast_client();
+    let save_cell = find_region_cell(
+        &painted_mouse_frame,
+        HitRegion::NotificationToastSaveDownload,
+    );
+
+    let press_answer = client
+        .handle_notification_toast_mouse(build_right_mouse_press(save_cell), &painted_mouse_frame);
+
+    assert_eq!(press_answer, Some(Vec::new()));
+    assert_eq!(client.take_download_answers(), Vec::new());
+    assert_eq!(
+        list_test_download_offer_ids(&client),
+        vec![TransferId::from_bytes([1; 32])]
+    );
+}
+
+#[test]
+fn enter_and_delete_typed_while_the_offer_toast_shows_reach_the_pane_and_answer_nothing() {
+    let (mut client, _, start) = build_download_offer_toast_client();
+
+    for named_key in [NamedKey::Enter, NamedKey::Delete] {
+        let key_chord = KeyChord::from_parts(BindingModifierFlags::NONE, Key::Named(named_key));
+        assert_eq!(
+            client.resolve_key(key_chord, build_input_read_stamp(start)),
+            KeyOutcome::PassThrough(key_chord)
+        );
+    }
+
+    assert_eq!(client.take_download_answers(), Vec::new());
+    assert_eq!(
+        list_test_download_offer_ids(&client),
+        vec![TransferId::from_bytes([1; 32])]
+    );
+}
+
+/// Every download offer an entry of `client` asks about, oldest entry first.
+pub(crate) fn list_test_download_offer_ids(client: &Client) -> Vec<TransferId> {
+    client
+        .get_notification_history()
+        .list_merged_entries()
+        .filter_map(|notification_entry| {
+            client
+                .get_notification_history()
+                .find_entry_download_id(notification_entry.notification_id)
+        })
+        .collect()
 }

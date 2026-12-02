@@ -1,6 +1,6 @@
 //! Tests for `config`: file-name validation, the per-file readers, the beta
 //! gate, the logging parameters, the new-pane direction, the other-users
-//! policy, and native image output.
+//! policy, native image output, and the upload cleanup days.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1729,4 +1729,36 @@ fn a_layer_turning_the_switch_on_names_its_shared_directory() {
         Some(PathBuf::from("/var/run/koshi"))
     );
     assert_eq!(resolve_shared_sessions_base_directory_for_layer(None), None);
+}
+
+#[test]
+fn the_upload_cleanup_days_come_from_a_parsed_file_and_an_unread_file_keeps_every_upload() {
+    let five_days_directory = build_config_directory_with_app_config(
+        "version 2\nfile-transfer {\n    upload-cleanup-days 5\n}\n",
+    );
+    let kept_directory = build_config_directory_with_app_config(
+        "version 2\nfile-transfer {\n    upload-cleanup-days #false\n}\n",
+    );
+    let unparsed_directory = build_config_directory_with_app_config("file-transfer {\n");
+    let unreadable_directory = tempfile::tempdir().expect("temp dir");
+    fs::write(
+        unreadable_directory.path().join("koshi.kdl"),
+        [0xff, 0xfe, 0x00],
+    )
+    .expect("write koshi.kdl");
+    let absent_directory = tempfile::tempdir().expect("temp dir");
+
+    let read_cleanup_days = |config_directory: &std::path::Path| {
+        resolve_upload_cleanup_days(&load_app_config_file(Some(config_directory)))
+    };
+
+    assert_eq!(read_cleanup_days(five_days_directory.path()), Some(5));
+    assert_eq!(read_cleanup_days(kept_directory.path()), None);
+    assert_eq!(read_cleanup_days(absent_directory.path()), Some(30));
+    assert_eq!(read_cleanup_days(unparsed_directory.path()), None);
+    assert_eq!(read_cleanup_days(unreadable_directory.path()), None);
+    assert_eq!(
+        resolve_upload_cleanup_days(&load_app_config_file(None)),
+        Some(30)
+    );
 }

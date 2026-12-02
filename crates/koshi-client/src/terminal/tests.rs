@@ -156,6 +156,7 @@ use koshi_layout::placement::{PlacementTabSizes, SwapTabSizes};
 use koshi_layout::solver::{solve_layout_with_mode, PaneSizing};
 use koshi_layout::tree::{LayoutNode, SplitNode};
 use koshi_pty::backend::state::PtyBackend;
+use koshi_renderer::file_upload_card::{FileUploadCard, FileUploadCardKind};
 use koshi_renderer::notification::NotificationCenterEntries;
 use koshi_renderer::snapshot::KeybindingHintPopup;
 use koshi_renderer::snapshot::{
@@ -3182,7 +3183,7 @@ fn terminal_cleanup_reverses_modes_and_deletes_kitty_images() {
 
     assert_eq!(
         cleanup_bytes,
-        b"\x18\x1b\\\x1b_Ga=d,d=A,q=2;\x1b\\\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q"
+        b"\x18\x1b\\\x1b_Ga=d,d=A,q=2;\x1b\\\x1b]72;t=A\x1b\\\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q"
     );
     assert!(is_image_cleanup_claimed.load(Ordering::Acquire));
 }
@@ -3206,7 +3207,7 @@ fn sixel_cleanup_aborts_a_control_string_before_restoring_modes() {
 
     assert_eq!(
         cleanup_bytes,
-        b"\x18\x1b\\\x1b[?80r\x1b[?8452r\x1b[?1070r\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q"
+        b"\x18\x1b\\\x1b[?80r\x1b[?8452r\x1b[?1070r\x1b]72;t=A\x1b\\\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q"
     );
 }
 
@@ -3229,7 +3230,7 @@ fn terminal_cleanup_attempts_mode_resets_after_image_delete_fails() {
     assert_eq!(cleanup_error.kind(), io::ErrorKind::BrokenPipe);
     assert_eq!(
         writer.written_bytes,
-        b"\x18\x1b\\\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q"
+        b"\x18\x1b\\\x1b]72;t=A\x1b\\\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q"
     );
 }
 
@@ -3247,7 +3248,7 @@ fn terminal_cleanup_cancels_a_partial_kitty_apc_before_deleting_images() {
     .expect("cleanup writes after the partial packet");
     assert_eq!(
         &writer[partial_kitty_packet.len()..],
-        b"\x18\x1b\\\x1b_Ga=d,d=A,q=2;\x1b\\\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q"
+        b"\x18\x1b\\\x1b_Ga=d,d=A,q=2;\x1b\\\x1b]72;t=A\x1b\\\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q"
     );
 
     let mut terminal_engine = TerminalEngine::from_pty_size(PtySize {
@@ -3281,7 +3282,7 @@ fn terminal_application_modes_are_restored_once_across_cleanup_paths() {
 
     assert_eq!(
         cleanup_bytes,
-        b"\x18\x1b\\\x1b_Ga=d,d=A,q=2;\x1b\\\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q"
+        b"\x18\x1b\\\x1b_Ga=d,d=A,q=2;\x1b\\\x1b]72;t=A\x1b\\\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q"
     );
     assert!(!has_active_application_modes.load(Ordering::Acquire));
     assert!(is_image_cleanup_claimed.load(Ordering::Acquire));
@@ -4273,6 +4274,7 @@ fn pane_insertion_preview_shows_both_messages_and_terminal_contents() {
         Some(&placement_target),
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
+        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -5049,6 +5051,7 @@ impl ListedRowPaintCheck {
                         keybinding_hint_popup_content: frame_inputs
                             .keybinding_hint_popup_content
                             .as_deref(),
+                        file_upload_card_text: frame_inputs.file_upload_card_text.as_deref(),
                         drawn_rows,
                     }
                     .render(render_area, frame_buffer);
@@ -5435,11 +5438,12 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
         has_placement_state: false,
         notification_revision: 0,
         keybinding_hint_popup_content: None,
+        file_upload_card_text: None,
         peer_cursor_markers: FramePeerCursorMarkers::default(),
         pane_chip_groups: FramePaneChipGroups::default(),
         tooltip: None,
     };
-    let changes: [FrameInputsChange; 12] = [
+    let changes: [FrameInputsChange; 14] = [
         ("the region solve", |frame_inputs| {
             frame_inputs.committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 1);
         }),
@@ -5488,6 +5492,16 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
             frame_inputs.keybinding_hint_popup_content =
                 Some(Arc::new(KeybindingHintPopupContent::default()));
         }),
+        ("the file upload card", |frame_inputs| {
+            frame_inputs.viewer_chrome.file_upload_card = Some(FileUploadCard {
+                card_kind: FileUploadCardKind::Progress,
+                text_column_count: 4,
+                hovered_button: None,
+            });
+        }),
+        ("the file upload card text", |frame_inputs| {
+            frame_inputs.file_upload_card_text = Some("Uploading a.png to desk · 4%".to_string());
+        }),
     ];
 
     assert_eq!(
@@ -5531,7 +5545,9 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
             client_id: ClientId::new(),
             color_index,
             label: format!("peer-{color_index}"),
-            origin: ClientOrigin::Remote,
+            origin: ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
             typed_pane_id: None,
             recent_input_pane_ids: Vec::new(),
         })
@@ -5550,6 +5566,7 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
         has_placement_state: false,
         notification_revision: 0,
         keybinding_hint_popup_content: None,
+        file_upload_card_text: None,
         peer_cursor_markers: FramePeerCursorMarkers::default(),
         pane_chip_groups: FramePaneChipGroups::default(),
         tooltip: None,

@@ -32,6 +32,8 @@
 
 pub mod config;
 pub mod discovery;
+pub mod download_offer_client;
+pub mod download_receiver;
 mod environment_variable;
 pub mod error;
 pub mod in_session;
@@ -43,3 +45,4 @@ pub mod remote_client;
 pub mod router_client;
 pub mod server_build;
 pub mod talk;
+pub mod upload_sender;

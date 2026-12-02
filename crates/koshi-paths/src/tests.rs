@@ -1098,3 +1098,205 @@ fn ensure_shared_user_directory_refuses_a_directory_another_user_owns() {
         )
     );
 }
+
+/// Options that open a file for reading.
+fn build_read_options() -> std::fs::OpenOptions {
+    let mut read_options = std::fs::OpenOptions::new();
+    read_options.read(true);
+    read_options
+}
+
+#[test]
+fn open_regular_file_without_following_reads_a_file_and_refuses_a_folder() {
+    let temporary_directory = tempfile::tempdir().expect("a temporary folder");
+    let file_path = temporary_directory.path().join("report.pdf");
+    std::fs::write(&file_path, b"pdf").expect("a file");
+
+    let mut opened_file = open_regular_file_without_following(&file_path, build_read_options())
+        .expect("a regular file");
+    let mut file_bytes = Vec::new();
+    std::io::Read::read_to_end(&mut opened_file, &mut file_bytes).expect("a read");
+    assert_eq!(file_bytes, b"pdf");
+
+    let folder_error =
+        open_regular_file_without_following(temporary_directory.path(), build_read_options())
+            .expect_err("a folder is refused");
+    assert_eq!(folder_error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        folder_error.to_string(),
+        format!(
+            "{} is not a regular file",
+            temporary_directory.path().display()
+        )
+    );
+}
+
+#[test]
+fn open_regular_file_without_following_opens_a_file_for_writing_with_its_options() {
+    let temporary_directory = tempfile::tempdir().expect("a temporary folder");
+    let file_path = temporary_directory.path().join("report.pdf");
+    std::fs::write(&file_path, b"pdf").expect("a file");
+    let mut write_options = std::fs::OpenOptions::new();
+    write_options.read(true).write(true);
+
+    let mut opened_file =
+        open_regular_file_without_following(&file_path, write_options).expect("a regular file");
+    std::io::Write::write_all(&mut opened_file, b"PD").expect("a write");
+    drop(opened_file);
+
+    assert_eq!(std::fs::read(&file_path).expect("a read"), b"PDf");
+}
+
+#[cfg(unix)]
+#[test]
+fn open_regular_file_without_following_refuses_a_link_and_a_fifo() {
+    let temporary_directory = tempfile::tempdir().expect("a temporary folder");
+    let target_path = temporary_directory.path().join("target.txt");
+    std::fs::write(&target_path, b"secret").expect("a file");
+    let link_path = temporary_directory.path().join("link.txt");
+    std::os::unix::fs::symlink(&target_path, &link_path).expect("a link");
+    let fifo_path = temporary_directory.path().join("pipe");
+    let fifo_path_text =
+        std::ffi::CString::new(fifo_path.to_str().expect("a UTF-8 path")).expect("no NUL");
+    // SAFETY: `fifo_path_text` is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(fifo_path_text.as_ptr(), 0o600) }, 0);
+
+    for refused_path in [&link_path, &fifo_path] {
+        let refusal = open_regular_file_without_following(refused_path, build_read_options())
+            .expect_err("only a regular file opens");
+        assert_eq!(refusal.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            refusal.to_string(),
+            format!("{} is not a regular file", refused_path.display())
+        );
+    }
+}
+
+#[test]
+fn rename_without_replacing_moves_a_file_and_a_folder_to_a_free_name() {
+    let temporary_directory = tempfile::tempdir().expect("a temporary folder");
+    let partial_file = temporary_directory.path().join(".report.pdf.koshi-partial");
+    let partial_folder = temporary_directory.path().join(".docs.koshi-partial");
+    std::fs::write(&partial_file, b"report").expect("write the partial file");
+    std::fs::create_dir(&partial_folder).expect("make the partial folder");
+    std::fs::write(partial_folder.join("a.txt"), b"a").expect("write a.txt");
+
+    rename_without_replacing(
+        &partial_file,
+        &temporary_directory.path().join("report.pdf"),
+    )
+    .expect("the file moves");
+    rename_without_replacing(&partial_folder, &temporary_directory.path().join("docs"))
+        .expect("the folder moves");
+
+    assert_eq!(
+        std::fs::read(temporary_directory.path().join("report.pdf")).expect("report.pdf"),
+        b"report"
+    );
+    assert_eq!(
+        std::fs::read(temporary_directory.path().join("docs").join("a.txt")).expect("a.txt"),
+        b"a"
+    );
+    assert!(!partial_file.exists());
+    assert!(!partial_folder.exists());
+}
+
+#[test]
+fn rename_without_replacing_leaves_an_entry_that_is_already_there() {
+    let temporary_directory = tempfile::tempdir().expect("a temporary folder");
+    let partial_file = temporary_directory.path().join(".report.pdf.koshi-partial");
+    let taken_file = temporary_directory.path().join("report.pdf");
+    let taken_folder = temporary_directory.path().join("docs");
+    std::fs::write(&partial_file, b"new").expect("write the partial file");
+    std::fs::write(&taken_file, b"old").expect("write the taken file");
+    std::fs::create_dir(&taken_folder).expect("make the taken folder");
+
+    for destination_path in [&taken_file, &taken_folder] {
+        assert_eq!(
+            rename_without_replacing(&partial_file, destination_path)
+                .map_err(|rename_error| rename_error.kind()),
+            Err(io::ErrorKind::AlreadyExists),
+            "{}",
+            destination_path.display()
+        );
+    }
+    assert_eq!(std::fs::read(&taken_file).expect("the taken file"), b"old");
+    assert_eq!(
+        std::fs::read(&partial_file).expect("the partial file"),
+        b"new"
+    );
+    assert!(taken_folder.is_dir());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_reservation_move_keeps_an_entry_that_is_already_there_and_moves_to_a_free_name() {
+    let temporary_directory = tempfile::tempdir().expect("a temporary folder");
+    let partial_file = temporary_directory.path().join(".report.pdf.koshi-partial");
+    let partial_folder = temporary_directory.path().join(".docs.koshi-partial");
+    let taken_file = temporary_directory.path().join("report.pdf");
+    let taken_folder = temporary_directory.path().join("docs");
+    std::fs::write(&partial_file, b"new").expect("write the partial file");
+    std::fs::create_dir(&partial_folder).expect("make the partial folder");
+    std::fs::write(partial_folder.join("a.txt"), b"a").expect("write a.txt");
+    std::fs::write(&taken_file, b"old").expect("write the taken file");
+    std::fs::create_dir(&taken_folder).expect("make the taken folder");
+    std::fs::write(taken_folder.join("b.txt"), b"b").expect("write b.txt");
+
+    assert_eq!(
+        rename_without_replacing_by_reservation(&partial_file, &taken_file)
+            .map_err(|rename_error| rename_error.kind()),
+        Err(io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(
+        rename_without_replacing_by_reservation(&partial_folder, &taken_folder)
+            .map_err(|rename_error| rename_error.kind()),
+        Err(io::ErrorKind::AlreadyExists)
+    );
+    rename_without_replacing_by_reservation(
+        &partial_file,
+        &temporary_directory.path().join("report (1).pdf"),
+    )
+    .expect("the file moves");
+    rename_without_replacing_by_reservation(
+        &partial_folder,
+        &temporary_directory.path().join("docs (1)"),
+    )
+    .expect("the folder moves");
+
+    assert_eq!(std::fs::read(&taken_file).expect("the taken file"), b"old");
+    assert_eq!(
+        std::fs::read(taken_folder.join("b.txt")).expect("b.txt"),
+        b"b"
+    );
+    assert_eq!(
+        std::fs::read(temporary_directory.path().join("report (1).pdf")).expect("the moved file"),
+        b"new"
+    );
+    assert_eq!(
+        std::fs::read(temporary_directory.path().join("docs (1)").join("a.txt"))
+            .expect("the moved folder"),
+        b"a"
+    );
+    assert!(!partial_file.exists());
+    assert!(!partial_folder.exists());
+}
+
+#[test]
+fn an_open_file_reports_deleted_once_its_path_is_removed_and_a_new_file_takes_the_path() {
+    let test_directory = tempfile::tempdir().expect("tempdir");
+    let record_path = test_directory.path().join("record");
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.read(true).write(true).create_new(true);
+    let held_file = open_options.open(&record_path).expect("create the file");
+    assert!(!is_file_deleted(&held_file).expect("read the held file"));
+
+    std::fs::remove_file(&record_path).expect("remove the path while the file is open");
+    assert!(is_file_deleted(&held_file).expect("read the removed file"));
+
+    let new_file = open_options
+        .open(&record_path)
+        .expect("a new file takes the path while the removed one is open");
+    assert!(!is_file_deleted(&new_file).expect("read the new file"));
+    assert!(is_file_deleted(&held_file).expect("read the removed file again"));
+}

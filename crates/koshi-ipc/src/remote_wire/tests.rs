@@ -66,7 +66,7 @@ fn read_one_remote_client_frame(
     framed_input_bytes: Vec<u8>,
 ) -> (Result<RemoteClientFrame, IpcError>, u64) {
     let mut frame_cursor = Cursor::new(framed_input_bytes);
-    let frame_read_result = read_message::<RemoteClientFrame>(&mut frame_cursor);
+    let frame_read_result = read_message::<RemoteClientFrame>(&mut frame_cursor, false);
     let consumed_byte_count = frame_cursor.position();
     (frame_read_result, consumed_byte_count)
 }
@@ -190,7 +190,7 @@ fn a_corrupted_payload_leaves_the_stream_on_a_frame_boundary() {
         mutated_hello_frame_bytes.extend_from_slice(&valid_hello_frame_bytes);
 
         let mut frame_cursor = Cursor::new(mutated_hello_frame_bytes);
-        match read_message::<RemoteClientFrame>(&mut frame_cursor) {
+        match read_message::<RemoteClientFrame>(&mut frame_cursor, false) {
             // A flip that happens to land on a byte the frame does not care
             // about still decodes; the stream is on a boundary either way.
             Ok(_) => {}
@@ -206,7 +206,7 @@ fn a_corrupted_payload_leaves_the_stream_on_a_frame_boundary() {
             valid_hello_frame_bytes.len() as u64,
             "the corrupted frame was consumed whole"
         );
-        let following_frame = read_message::<RemoteClientFrame>(&mut frame_cursor)
+        let following_frame = read_message::<RemoteClientFrame>(&mut frame_cursor, false)
             .expect("the frame after a corrupted one still reads");
         assert_eq!(following_frame, build_hello_frame());
     }
@@ -292,15 +292,15 @@ fn a_mutated_length_prefix_is_refused_or_read_and_never_panics() {
 #[test]
 fn a_remote_protocol_version_refusal_names_the_callers_range_then_this_builds() {
     assert_eq!(
-        format_version_refusal(2, 3),
-        "the caller speaks remote protocol versions 2 to 3, this koshi speaks 2 to 2"
+        format_version_refusal(1, 2),
+        "the caller speaks remote protocol versions 1 to 2, this koshi speaks 3 to 3"
     );
 }
 
 #[test]
-fn this_build_speaks_remote_protocol_versions_two_to_two() {
-    assert_eq!(MIN_REMOTE_PROTOCOL_VERSION, 2);
-    assert_eq!(REMOTE_PROTOCOL_VERSION, 2);
+fn this_build_speaks_remote_protocol_versions_three_to_three() {
+    assert_eq!(MIN_REMOTE_PROTOCOL_VERSION, 3);
+    assert_eq!(REMOTE_PROTOCOL_VERSION, 3);
 }
 
 /// Every client frame, pinned byte for byte. The version numbers are written

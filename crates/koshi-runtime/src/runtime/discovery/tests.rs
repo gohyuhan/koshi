@@ -324,7 +324,9 @@ fn the_overview_reports_where_each_client_connected_from() {
         tab_id,
         None,
         attachment_time,
-        ClientOrigin::Remote,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
         None,
         None,
     );
@@ -346,7 +348,9 @@ fn the_overview_reports_where_each_client_connected_from() {
     );
     assert_eq!(
         find_client_origin(remote_client_id),
-        Some(ClientOrigin::Remote)
+        Some(ClientOrigin::Remote {
+            has_whole_machine_grant: false
+        })
     );
 }
 

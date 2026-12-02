@@ -50,6 +50,7 @@ use koshi_core::notification::{
     NotificationSubject, MAX_NOTIFICATION_TEXT_BYTE_COUNT, MAX_QUEUED_NOTIFICATION_COUNT,
 };
 use koshi_core::text::sanitize_text_to_byte_count;
+use koshi_ipc::transfer::TransferId;
 use koshi_renderer::notification::{
     NotificationCenterEntries, NotificationCenterEntry, NotificationToastContent,
     NotificationToastView, NotificationView, ToastTextRowCache,
@@ -234,8 +235,9 @@ pub(crate) struct NotificationHistory {
     /// asked for. No two share an id.
     merged_entries: NotificationCenterEntries,
     /// How many entries the viewer can no longer show since the history last
-    /// cleared: each entry the history evicted for room, and each entry a
-    /// session queue evicted before this viewer took it.
+    /// cleared: each entry the history evicted for room, each entry dropped on
+    /// arrival while every entry asks about a download offer, and each entry
+    /// a session queue evicted before this viewer took it.
     dropped_entry_count: u64,
     /// How many of the newest entries arrived since the center last opened,
     /// at most the entries the history holds. `0` while the center is open.
@@ -506,9 +508,9 @@ impl NotificationHistory {
         self.notification_toast.remove_previews(notification_id);
     }
 
-    /// Remove every entry, the dropped count and the unread count, and drop
-    /// every toast preview. An open center selects no entry and scrolls to
-    /// its top. The marks on the viewer's own queue and on the session's queue
+    /// Remove every entry but the entries that ask about a download offer,
+    /// remove the dropped count and the unread count, and drop every toast
+    /// preview. An open center selects no entry and scrolls to its top. The marks on the viewer's own queue and on the session's queue
     /// stay: a queue or post of the same epoch that arrives after the clear
     /// adds only entries newer than every entry taken before.
     ///
@@ -516,7 +518,9 @@ impl NotificationHistory {
     /// `pane …a1b2 killed by signal 9` again adds nothing, and the next new
     /// entry of the same queue is the only entry the center lists.
     pub(crate) fn clear_merged_entries(&mut self) {
-        self.merged_entries.clear_center_entries();
+        self.merged_entries.retain_center_entries(|center_entry| {
+            find_subject_download_id(center_entry.get_notification_entry()).is_some()
+        });
         self.dropped_entry_count = 0;
         self.unread_entry_count = 0;
         if let Some(center_state) = &mut self.notification_center {
@@ -966,6 +970,83 @@ impl NotificationHistory {
         }
     }
 
+    /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
+    /// the viewer's own queue as the question about the download offer
+    /// `download_id`, and take the entry as the newest arrival. With
+    /// `should_show_toasts`, the arrival queues a toast preview while the
+    /// center is closed. Two offers never merge: each entry's subject names
+    /// its own offer.
+    pub(crate) fn post_download_offer_entry(
+        &mut self,
+        text: &str,
+        download_id: TransferId,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) {
+        let posted_entry = self
+            .client_queue
+            .post_core_entry(
+                NotificationSeverity::Info,
+                text,
+                Some(NotificationSubject::DownloadOffer {
+                    download_id_bytes: download_id.get_bytes(),
+                }),
+                NonZeroU32::MIN,
+                created_at,
+            )
+            .clone();
+        let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
+        self.take_arrival(posted_entry, held_entry_index, should_show_toasts);
+    }
+
+    /// The download offer the entry `notification_id` asks about, or `None`
+    /// for an entry the history does not hold and an entry about anything
+    /// else.
+    #[must_use]
+    pub(crate) fn find_entry_download_id(
+        &self,
+        notification_id: NotificationId,
+    ) -> Option<TransferId> {
+        self.list_merged_entries()
+            .find(|merged_entry| merged_entry.notification_id == notification_id)
+            .and_then(find_subject_download_id)
+    }
+
+    /// The download offer the shown toast asks about, or `None` while no
+    /// toast shows, for a summary, and for an entry about anything else.
+    #[must_use]
+    pub(crate) fn find_toast_download_id(&self) -> Option<TransferId> {
+        let (ToastPreview::Entry(shown_entry), _) = self.notification_toast.find_shown_preview()?
+        else {
+            return None;
+        };
+        self.find_entry_download_id(shown_entry.notification_id)
+    }
+
+    /// Whether the history can take one more entry that asks about a download
+    /// offer: fewer than [`MAX_MERGED_NOTIFICATION_COUNT`] of its entries ask
+    /// about one.
+    #[must_use]
+    pub(crate) fn has_room_for_download_question(&self) -> bool {
+        self.list_merged_entries()
+            .filter(|merged_entry| find_subject_download_id(merged_entry).is_some())
+            .count()
+            < MAX_MERGED_NOTIFICATION_COUNT
+    }
+
+    /// Remove the entry that asks about the download offer `download_id`
+    /// ([`dismiss_merged_entry`](Self::dismiss_merged_entry)). Does nothing
+    /// when no entry asks about it.
+    pub(crate) fn remove_download_offer_entry(&mut self, download_id: TransferId) {
+        let offer_notification_id = self
+            .list_merged_entries()
+            .find(|merged_entry| find_subject_download_id(merged_entry) == Some(download_id))
+            .map(|merged_entry| merged_entry.notification_id);
+        if let Some(offer_notification_id) = offer_notification_id {
+            self.dismiss_merged_entry(offer_notification_id);
+        }
+    }
+
     /// The pane the shown toast's focus control names: the pane the shown
     /// entry is about, while the session holds it
     /// ([`NotificationCenterEntry::find_focus_pane_id`]). `None` while no
@@ -1053,8 +1134,11 @@ impl NotificationHistory {
     /// first removes every entry of the viewer's own queue from koshi with its
     /// severity and text, and their toast previews show `arrived_entry`
     /// ([`NotificationToastQueue::repoint_previews`]). A history then holding
-    /// [`MAX_MERGED_NOTIFICATION_COUNT`] entries evicts its oldest
-    /// ([`evict_oldest_entry`](Self::evict_oldest_entry)).
+    /// [`MAX_MERGED_NOTIFICATION_COUNT`] entries evicts its oldest entry that
+    /// asks about no download offer
+    /// ([`evict_oldest_entry`](Self::evict_oldest_entry)). When every entry
+    /// asks about one, `arrived_entry` is dropped: the dropped count adds 1,
+    /// and no entry and no preview changes.
     ///
     /// With `should_preview` and the center closed, `arrived_entry` queues a
     /// toast preview ([`NotificationToastQueue::queue_preview`]). Otherwise a
@@ -1088,8 +1172,12 @@ impl NotificationHistory {
                     .repoint_previews(&replaced_ids, &arrived_entry);
             }
         }
-        if self.merged_entries.count_center_entries() == MAX_MERGED_NOTIFICATION_COUNT {
-            self.evict_oldest_entry();
+        if self.merged_entries.count_center_entries() == MAX_MERGED_NOTIFICATION_COUNT
+            && !self.evict_oldest_entry()
+        {
+            self.dropped_entry_count += 1;
+            self.revision += 1;
+            return;
         }
         let is_center_open = self.is_notification_center_open();
         if should_preview && !is_center_open {
@@ -1122,15 +1210,24 @@ impl NotificationHistory {
         self.revision += 1;
     }
 
-    /// Evict the oldest entry: the dropped count adds 1, and its toast
-    /// previews go ([`NotificationToastQueue::remove_previews`]).
-    fn evict_oldest_entry(&mut self) {
-        let Some(evicted_entry) = self.remove_merged_entry_at(0) else {
-            return;
+    /// Evict the oldest entry that does not ask about a download offer: the
+    /// dropped count adds 1, and its toast previews go
+    /// ([`NotificationToastQueue::remove_previews`]). Returns `false`, and
+    /// evicts nothing, when every entry asks about a download offer.
+    fn evict_oldest_entry(&mut self) -> bool {
+        let Some(evicted_entry_index) = self
+            .list_merged_entries()
+            .position(|merged_entry| find_subject_download_id(merged_entry).is_none())
+        else {
+            return false;
+        };
+        let Some(evicted_entry) = self.remove_merged_entry_at(evicted_entry_index) else {
+            return false;
         };
         self.dropped_entry_count += 1;
         self.notification_toast
             .remove_previews(evicted_entry.get_notification_entry().notification_id);
+        true
     }
 
     /// Remove the entry at `merged_entry_index` and return it, or `None` past
@@ -1221,6 +1318,17 @@ impl NotificationHistory {
     fn find_merged_entry_index(&self, notification_id: NotificationId) -> Option<usize> {
         self.list_merged_entries()
             .position(|merged_entry| merged_entry.notification_id == notification_id)
+    }
+}
+
+/// The download offer `notification_entry` asks about, or `None` for an
+/// entry about anything else.
+fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<TransferId> {
+    match notification_entry.subject? {
+        NotificationSubject::DownloadOffer { download_id_bytes } => {
+            Some(TransferId::from_bytes(download_id_bytes))
+        }
+        NotificationSubject::Client(_) | NotificationSubject::Pane { .. } => None,
     }
 }
 

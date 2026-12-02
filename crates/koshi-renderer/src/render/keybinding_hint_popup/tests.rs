@@ -139,6 +139,7 @@ fn render_popup_frame_rows(
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         popup_content,
+        None,
         drawn_rows,
         render_buffer,
     );

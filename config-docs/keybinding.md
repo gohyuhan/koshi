@@ -91,10 +91,12 @@ went before.
 
 A `mode` block holds the bindings for one built-in keymap — `"normal"`,
 `"locked"`, `"pane-placement"`, `"pane-move-choice"`, `"floating-pane-move"`,
-`"floating-pane-tray"`, `"notification-center"`, or `"keybinding-hint-popup"`.
-Normal and locked are base modes. The other six are local modes. Each one
-takes priority over the base mode while it is open, and
-`"keybinding-hint-popup"` takes priority over every other mode.
+`"floating-pane-tray"`, `"notification-center"`, `"file-upload-question"`,
+`"file-upload-progress"`, or `"keybinding-hint-popup"`. Normal and locked are
+base modes. The other eight are local modes. Each one takes priority over the
+base mode while it is open, and `"keybinding-hint-popup"` takes priority over
+every other mode. The two file upload modes bind only the keys of their card
+([File upload card](#file-upload-card)).
 
 A block for any other mode name, such as `mode "resize"`, binds nothing. The
 rest of the file still applies, and `koshi keys conflicts` warns that the mode
@@ -114,7 +116,7 @@ center.
 ## Full example
 
 Complete built-in keymap. `<leader>` bindings follow the configured leader.
-`<C-l>`, `<A-f>`, `<A-n>`, `<A-/>`, Tab, and Shift+Tab stay fixed. `unlock-alternative`
+`<C-l>`, `<A-f>`, `<A-n>`, `<A-/>`, `<A-v>`, Tab, and Shift+Tab stay fixed. `unlock-alternative`
 and `remove` are commented out: by default, koshi has no alternative unlock
 chord and removes no key.
 
@@ -166,6 +168,7 @@ mode "normal" {
     bind "<A-f>" "core:toggle-pane-fullscreen"
     bind "<A-n>" "core:toggle-notification-center"
     bind "<A-/>" "core:toggle-keybinding-hint-popup"   // in every mode
+    bind "<A-v>" "core:upload-clipboard-image"
     bind "<Tab>" "core:next-tab"
     bind "<S-Tab>" "core:previous-tab"
 
@@ -178,6 +181,7 @@ mode "locked" {
     bind "<leader>q" "core:quit"
     bind "<leader>g" "core:mouse-select"
     bind "<A-/>" "core:toggle-keybinding-hint-popup"
+    bind "<A-v>" "core:upload-clipboard-image"
 }
 
 mode "pane-placement" {
@@ -239,9 +243,26 @@ mode "notification-center" {
     bind "<Up>" "core:select-newer-notification"
     bind "<Down>" "core:select-older-notification"
     bind "x" "core:dismiss-selected-notification"
+    bind "<CR>" "core:save-selected-download"
+    bind "<Del>" "core:decline-selected-download"
     bind "c" "core:clear-notifications"
     bind "<Esc>" "core:close-notification-center"
     bind "<A-n>" "core:toggle-notification-center"
+    bind "<A-/>" "core:toggle-keybinding-hint-popup"
+}
+
+mode "file-upload-question" {
+    // The question card takes these keys while it shows. Every other key
+    // resolves in the base mode.
+    bind "<CR>" "core:upload-pasted-files"
+    bind "<Esc>" "core:paste-pasted-text"
+    bind "<A-/>" "core:toggle-keybinding-hint-popup"
+}
+
+mode "file-upload-progress" {
+    // The progress card takes these keys while it shows. Every other key
+    // resolves in the base mode.
+    bind "<Esc>" "core:stop-file-upload"
     bind "<A-/>" "core:toggle-keybinding-hint-popup"
 }
 
@@ -674,6 +695,13 @@ and the center consumes every key it does not bind. No key reaches a pane.
 - `x` (`core:dismiss-selected-notification`) and a click on a card's `✕`
   remove that notification. If the removed card was selected, the next older
   card is selected, or the next newer card when no older card is left.
+- A card that asks about a download, `desk sends report.pdf (2.1 MB) to your
+  Downloads folder`, holds `Save` and `Decline` in its top border and has no
+  `✕`. Enter (`core:save-selected-download`) and a click on `Save` save the
+  files to this client's download folder. Delete
+  (`core:decline-selected-download`) and a click on `Decline` decline them.
+  Only an answer removes the card: `x` does nothing on it. Enter and Delete
+  on any other card do nothing.
 - A click on a card's `↗` closes the center and takes this client to the
   card's pane: onto the pane's tab, with the pane focused. A card that shows
   `pane closed` has no `↗`.
@@ -683,8 +711,8 @@ and the center consumes every key it does not bind. No key reaches a pane.
   and a click on the close button `✕` close the center. Every notification
   stays.
 - `c` (`core:clear-notifications`) and a click on `Clear all` remove every
-  notification and close the center. A notification that arrives after the
-  clear stays in the center.
+  notification but the cards that ask about a download, and close the
+  center. A notification that arrives after the clear stays in the center.
 - A click outside the center closes it. The same click then acts as it does
   with no center open.
 
@@ -716,7 +744,16 @@ about a pane that the session holds shows ` ↗ ` left of ` ✕ `. A click on
 when the tray is open. The click does nothing while pane placement, the move
 chooser or floating pane move mode is on, while a placement waits for the
 session's answer, and while the link to the session is lost. A click on ` ↗ ` that lands this client's input on a waiting pane
-ends the wait, as any other click does. Opening the
+ends the wait, as any other click does. A toast that asks about a download
+shows ` Save` and ` Decline` left of ` ✕ `. A click on either answers the
+download and removes its notification. A click on ` ✕ ` hides the toast, and
+the question stays in the center. The toast takes no key, so a key typed
+for the pane never answers it. A question stays in the center until it is
+answered or its sender stops. The center holds 256 notifications, and a full
+center removes its oldest notification that asks no question. While 256
+questions wait, a new download is declined with `256 download questions wait
+in this terminal`, and any other new notification only adds 1 to the
+dropped count. Opening the
 center removes every toast. A notification that arrives while the center is
 open shows no toast.
 
@@ -823,6 +860,107 @@ continues on the next rows: in a 20-column terminal, `Ctrl+p` takes the two
 rows `Ctrl+` and `p`. The popup belongs to this client only. While it is
 open, the session hears only that this client keeps its keys in koshi, so
 other clients do not show this client typing in a pane.
+
+## File upload card
+
+A paste into a session that another machine or another user account runs can
+upload files. koshi reads the paste as a list of paths when it holds at most
+64 KiB and 1 to 256 words, and every word is an absolute path or a `file://`
+URL, quoted or escaped as a shell of this machine writes it:
+`/home/user/shot\ 1.png '/home/user/My Docs'`. `see /etc/hosts` is text,
+because `see` is not a path. If every path names a file or a
+folder of this machine, koshi uploads them, then pastes the paths they got on
+the session machine. Two more triggers upload the image on the clipboard of
+this machine:
+
+- An empty paste while the clipboard of this machine holds an image.
+- `<A-v>` (`core:upload-clipboard-image`) in normal and locked mode. With an
+  own session on this machine, it posts the warning
+  `core:upload-clipboard-image uploads only to a session that another machine
+  or another account runs`.
+
+A drag and drop from the file manager also uploads, in a terminal that
+speaks the kitty drag-and-drop protocol (`OSC 72`). koshi accepts drops only
+while this client attaches to a session that another machine or another user
+account runs. A drop of files of this machine uploads them as a pasted list
+of their paths does. A drop of text, or of a URL that is not a `file://` URL,
+goes to the pane as a paste: `https://example.com/a.png` pastes that text,
+and koshi never fetches the URL. koshi refuses these drops:
+
+- A drop while the keybinding hint popup is open. The drop closes the popup.
+- A drop while another local mode owns the keyboard, such as pane placement
+  mode.
+- A drop of more than 1 MiB of names or text. It posts the warning
+  `The drop holds more than 1 MiB of names or text; nothing was pasted`.
+- A drop that the terminal cannot hand over. It posts the warning
+  `Your terminal could not hand over the drop: <error>`.
+
+A paste that is not a list of paths goes to the pane at once. A list of paths
+that names a missing path goes to the pane as text. If koshi cannot tell
+within 2 seconds, it shows the question card. A paste into an own session on
+this machine always goes to the pane as text.
+
+With `ask-before-upload #true` in `koshi.kdl` ([koshi.md](koshi.md)), koshi
+shows the question card at the bottom of the pane area:
+
+```text
+Upload shot.png (2.1 MB) to desk and paste its path there?  [Upload]  [Paste the text]
+```
+
+While the question card shows, the `file-upload-question` keymap applies:
+
+- Enter (`core:upload-pasted-files`) and a click on `[Upload]` start the
+  upload.
+- Escape (`core:paste-pasted-text`) and a click on `[Paste the text]` paste
+  the text as it was pasted.
+
+With `ask-before-upload #false`, the default, the upload starts at once, and
+the progress card shows:
+
+```text
+Uploading shot.png to desk · 45% · 2.1 MB/s  [Stop]
+```
+
+While the progress card shows, the `file-upload-progress` keymap applies.
+Escape (`core:stop-file-upload`) and a click on `[Stop]` stop the upload, and
+nothing is pasted. While the link to the session is lost, the card reads
+`waiting for the link`, and the upload continues when the link comes back.
+If the link stays up and no byte from the session arrives for
+`remote-link-timeout-ms`, the upload fails. While the session checks the bytes
+it already holds, it sends a keepalive frame every third of that time, and the
+upload waits. If the session's disk stops answering, the keepalive frames
+stop, and the upload fails `remote-link-timeout-ms` after the last one.
+
+When the upload ends, the card closes, and one notification reports the
+result:
+
+- `Uploaded shot.png (2.1 MB) to desk: /home/user/.local/state/koshi/uploads/20261127T100000Z-3f9a0c1d/shot.png`.
+  koshi pastes the new paths into the pane that the paste went to.
+- `Uploaded shot.png, but your view changed, so nothing was pasted: <path>`.
+  The pane that the paste went to moved under another client's action.
+- `Uploaded 50%off.txt, but a path holds characters a Windows shell expands,
+  so nothing was pasted: <path>`. The session runs on Windows, and a new path
+  holds `%`, `$` or `` ` ``, which `cmd.exe` or PowerShell expand inside
+  double quotes.
+- `Stopped uploading shot.png. Nothing was pasted.`
+- `Could not upload shot.png to desk: <reason>. Nothing was pasted.`
+
+While a card shows, a key that its keymap binds acts on the card. Every other
+key resolves in the base mode, and koshi holds it. The keys, the bindings and
+the pastes that you type after the paste go to the session after the pasted
+paths, in the order you typed them. A stop, a failure, or an upload whose
+paths are not pasted drops them, and the notification counts them: `Stopped
+uploading shot.png. Nothing was pasted, and the 4 keys typed after the paste
+were dropped.`, or `Uploaded shot.png, but your view changed, so nothing was
+pasted, and the 4 keys typed after the paste were dropped: <path>`. `<C-q>` (`core:quit`) and
+`<A-/>` are not held. A paste typed during an upload starts its own upload
+after the first one ends. Mouse events other than a left click on a button do
+nothing while a card shows, and every mouse event does nothing while koshi
+reads the paste before the card shows, so your input stays in the pane that
+the paste went to.
+
+The card belongs to this client only. While it shows, the session hears only
+that this client keeps its keys in koshi.
 
 ## Floating pane actions
 

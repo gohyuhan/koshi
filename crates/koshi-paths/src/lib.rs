@@ -12,8 +12,10 @@
 //! | [`resolve_config_directory`] | `~/.config/koshi` | `~/Library/Application Support/koshi` | `%APPDATA%\koshi\config` |
 //! | [`resolve_data_directory`] | `~/.local/share/koshi` | `~/Library/Application Support/koshi` | `%APPDATA%\koshi\data` |
 //! | [`resolve_state_directory`] | `~/.local/state/koshi` | `~/Library/Application Support/koshi` | `%LOCALAPPDATA%\koshi\data` |
+//! | [`resolve_uploads_directory`] | `~/.local/state/koshi/uploads` | `~/Library/Application Support/koshi/uploads` | `%LOCALAPPDATA%\koshi\data\uploads` |
 //! | [`resolve_runtime_directory`] | `/tmp/koshi-<uid>` | `/tmp/koshi-<uid>` | `<data_directory>\run` |
 //! | `resolve_shared_sessions_directory` | `/tmp/koshi` | `/tmp/koshi` | none |
+//! | [`resolve_download_directory`] | `XDG_DOWNLOAD_DIR`, or none | `~/Downloads` | `FOLDERID_Downloads` |
 //! | [`resolve_previous_release_runtime_directories`] | `$XDG_RUNTIME_DIR/koshi` or `/run/user/<uid>/koshi`, `~/.local/share/koshi/run` | `~/Library/Application Support/koshi/run` | `%APPDATA%\koshi\data\run` |
 //!
 //! The [`directories`] crate resolves [`resolve_config_directory`], [`resolve_data_directory`], and
@@ -37,6 +39,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
+
+pub mod name_lock;
 
 /// The environment variable naming [`resolve_runtime_directory`]. Its value is used only
 /// when it is an absolute path.
@@ -84,7 +88,8 @@ fn resolve_project_directories() -> Option<ProjectDirs> {
 /// This process's effective user id. It names [`resolve_runtime_directory`] and this user's
 /// directory under [`resolve_shared_sessions_directory`].
 #[cfg(unix)]
-fn get_effective_user_id() -> u32 {
+#[must_use]
+pub fn get_effective_user_id() -> u32 {
     // SAFETY: `geteuid` reads this process's own identity, takes no argument,
     // and cannot fail.
     unsafe { libc::geteuid() }
@@ -136,6 +141,14 @@ pub fn resolve_state_directory() -> Option<PathBuf> {
             .unwrap_or_else(|| project.data_local_dir())
             .to_path_buf()
     })
+}
+
+/// Returns the folder that holds every file uploaded to this machine: `uploads` under
+/// [`resolve_state_directory`], such as `~/.local/state/koshi/uploads` on Linux. `None`
+/// when [`resolve_state_directory`] gives `None`.
+#[must_use]
+pub fn resolve_uploads_directory() -> Option<PathBuf> {
+    resolve_state_directory().map(|state_directory| state_directory.join("uploads"))
 }
 
 /// Identifies how [`resolve_runtime_directory_with_rule`] selected its path.
@@ -409,6 +422,255 @@ pub fn ensure_private_directory(directory_path: &Path) -> io::Result<()> {
         verify_directory_mode(&private_directory, directory_path, 0o700)?;
     }
     Ok(())
+}
+
+/// The download folder of the OS: `$HOME/Downloads` on macOS, the
+/// `XDG_DOWNLOAD_DIR` of `user-dirs.dirs` on Linux, and the known folder
+/// `FOLDERID_Downloads` on Windows. `None` when the OS names none, such as a
+/// Linux account with no `XDG_DOWNLOAD_DIR`.
+#[must_use]
+pub fn resolve_download_directory() -> Option<PathBuf> {
+    directories::UserDirs::new()?
+        .download_dir()
+        .map(Path::to_path_buf)
+}
+
+/// Moves the file or folder at `source_path` to `destination_path` in one
+/// step when nothing is at `destination_path`. An entry already there stays
+/// as it is, and the move returns [`io::ErrorKind::AlreadyExists`].
+///
+/// Linux uses `renameat2` with `RENAME_NOREPLACE`, macOS uses `renamex_np`
+/// with `RENAME_EXCL`, and Windows uses `MoveFileExW` with no flag. On a
+/// Linux or macOS file system that refuses that flag (`EINVAL` or
+/// `ENOTSUP`), a file moves through a hard link at `destination_path` and
+/// the removal of `source_path`, and a folder moves through an empty folder
+/// created at `destination_path` and a rename over it.
+///
+/// Example: `report.pdf` exists, and moving `.report.pdf.koshi-partial`
+/// to `report.pdf` returns `AlreadyExists` and changes neither file.
+///
+/// # Errors
+/// [`io::ErrorKind::AlreadyExists`] as above, and every other error of the
+/// move.
+pub fn rename_without_replacing(source_path: &Path, destination_path: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let rename_result = rename_without_replacing_by_flag(source_path, destination_path);
+        match rename_result {
+            Err(rename_error)
+                if matches!(
+                    rename_error.raw_os_error(),
+                    Some(libc::EINVAL | libc::ENOTSUP)
+                ) =>
+            {
+                rename_without_replacing_by_reservation(source_path, destination_path)
+            }
+            rename_result => rename_result,
+        }
+    }
+    #[cfg(windows)]
+    {
+        rename_without_replacing_by_flag(source_path, destination_path)
+    }
+}
+
+/// The one-step move of [`rename_without_replacing`] on Linux.
+#[cfg(target_os = "linux")]
+fn rename_without_replacing_by_flag(source_path: &Path, destination_path: &Path) -> io::Result<()> {
+    let source_text = build_path_c_string(source_path)?;
+    let destination_text = build_path_c_string(destination_path)?;
+    // SAFETY: both pointers name NUL-terminated strings that outlive the call.
+    let rename_status = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source_text.as_ptr(),
+            libc::AT_FDCWD,
+            destination_text.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rename_status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The one-step move of [`rename_without_replacing`] on macOS.
+#[cfg(target_os = "macos")]
+fn rename_without_replacing_by_flag(source_path: &Path, destination_path: &Path) -> io::Result<()> {
+    let source_text = build_path_c_string(source_path)?;
+    let destination_text = build_path_c_string(destination_path)?;
+    // SAFETY: both pointers name NUL-terminated strings that outlive the call.
+    let rename_status = unsafe {
+        libc::renamex_np(
+            source_text.as_ptr(),
+            destination_text.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if rename_status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The one-step move of [`rename_without_replacing`] on Windows.
+#[cfg(windows)]
+fn rename_without_replacing_by_flag(source_path: &Path, destination_path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let build_wide_text = |path: &Path| -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let source_text = build_wide_text(source_path);
+    let destination_text = build_wide_text(destination_path);
+    // SAFETY: both pointers name NUL-terminated wide strings that outlive the
+    // call.
+    let is_moved = unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+            source_text.as_ptr(),
+            destination_text.as_ptr(),
+            0,
+        )
+    };
+    if is_moved != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The move of [`rename_without_replacing`] on a file system that refuses
+/// the one-step flag: a hard link and a removal for a file, an empty folder
+/// and a rename over it for a folder.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_without_replacing_by_reservation(
+    source_path: &Path,
+    destination_path: &Path,
+) -> io::Result<()> {
+    if !std::fs::symlink_metadata(source_path)?.is_dir() {
+        std::fs::hard_link(source_path, destination_path)?;
+        return std::fs::remove_file(source_path);
+    }
+    std::fs::create_dir(destination_path)?;
+    match std::fs::rename(source_path, destination_path) {
+        Ok(()) => Ok(()),
+        Err(rename_error) if rename_error.raw_os_error() == Some(libc::ENOTEMPTY) => {
+            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+        }
+        Err(rename_error) => {
+            let _ = std::fs::remove_dir(destination_path);
+            Err(rename_error)
+        }
+    }
+}
+
+/// `path` as a C string.
+///
+/// # Errors
+/// [`io::ErrorKind::InvalidInput`] for a path holding a NUL byte.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn build_path_c_string(path: &Path) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path holds a NUL byte"))
+}
+
+/// Opens `file_path` with `open_options` when the path itself is a regular
+/// file. A symbolic link at `file_path` is not followed.
+///
+/// A symbolic link, a folder, a device, a FIFO, a socket and every other
+/// entry that is not a regular file return
+/// [`io::ErrorKind::InvalidInput`] with `<path> is not a regular file`. On
+/// Unix the open uses `O_NOFOLLOW | O_NONBLOCK`, so a FIFO does not block the
+/// open. On Windows it uses `FILE_FLAG_OPEN_REPARSE_POINT`, which opens a
+/// link or a junction itself, and `FILE_FLAG_BACKUP_SEMANTICS`, which opens a
+/// folder. Every other open error is returned unchanged.
+///
+/// # Errors
+/// The open's error, or the refusal above.
+pub fn open_regular_file_without_following(
+    file_path: &Path,
+    mut open_options: std::fs::OpenOptions,
+) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut open_options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut open_options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT
+            | windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS,
+    );
+    let build_not_regular_file_error = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", file_path.display()),
+        )
+    };
+    let opened_file = match open_options.open(file_path) {
+        Ok(opened_file) => opened_file,
+        #[cfg(unix)]
+        Err(open_error) if open_error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(build_not_regular_file_error());
+        }
+        Err(open_error) => return Err(open_error),
+    };
+    if !opened_file.metadata()?.is_file() {
+        return Err(build_not_regular_file_error());
+    }
+    Ok(opened_file)
+}
+
+/// Report whether `opened_file` has no name left in its folder: on Unix its
+/// link count is `0`, and on Windows its link count is `0` or a delete of
+/// it waits for its last handle to close.
+///
+/// Example: a file whose path another process removed while this process
+/// holds it open reports `true`.
+///
+/// # Errors
+/// The error of reading the file's information.
+pub fn is_file_deleted(opened_file: &std::fs::File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        Ok(opened_file.metadata()?.nlink() == 0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+        };
+
+        let mut standard_info = FILE_STANDARD_INFO::default();
+        // SAFETY: the handle is open for as long as `opened_file` lives, and
+        // `standard_info` is a writable `FILE_STANDARD_INFO` of the size the
+        // call is given.
+        let is_read = unsafe {
+            GetFileInformationByHandleEx(
+                opened_file.as_raw_handle(),
+                FileStandardInfo,
+                (&raw mut standard_info).cast(),
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        };
+        if is_read == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(standard_info.NumberOfLinks == 0 || standard_info.DeletePending)
+    }
 }
 
 #[cfg(test)]

@@ -89,6 +89,7 @@ fn listener_migration_preserves_certificate_access_mark_and_grant() {
         Some(AdmittedGrant {
             token_scope: TokenScope::HostWide,
             granted_identity: "ada".to_string(),
+            grant_expires_at: None,
         })
     );
 

@@ -34,7 +34,7 @@ use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::event::SessionEvent;
 use koshi_ipc::protocol::{
     ConnectionToken, GraphicsCapabilities, IpcRequest, IpcRequestKind, IpcResponse, IpcResult,
-    MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    RemoteCaller, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use koshi_ipc::transport::Connection;
 use koshi_pty::backend::state::PtyBackend;
@@ -238,6 +238,7 @@ pub fn start_serving_test_session<ExchangeResult: Send + 'static>(
         Arc::clone(server.get_recent_event_ring()),
         None,
         None,
+        None,
     )
     .expect("start serving");
 
@@ -293,10 +294,10 @@ pub fn open_session_connection(runtime_directory: &Path, session_id: SessionId) 
 }
 
 /// [`open_session_connection`] completing the Hello the router sends for a
-/// caller on another machine: the endpoint file's token, `is_remote: true`,
-/// and `granted_identity` as the identity of the grant the caller attached
-/// with. A client attached on the connection is remote, and takes its label
-/// from `granted_identity`.
+/// caller on another machine: the endpoint file's token, and a
+/// `remote_caller` naming `granted_identity` as the identity of a grant that
+/// reaches one session. A client attached on the connection is remote, and
+/// takes its label from `granted_identity`.
 pub fn open_remote_session_connection(
     runtime_directory: &Path,
     session_id: SessionId,
@@ -306,12 +307,33 @@ pub fn open_remote_session_connection(
 }
 
 /// Connect to the socket the endpoint file advertises and complete the Hello.
-/// `Some(granted_identity)` sends `is_remote: true` with it; `None` sends a
+/// `Some(granted_identity)` sends a `remote_caller` naming it, with a grant
+/// that reaches one session and the transfer ticket `ticket`; `None` sends a
 /// caller on this machine.
 fn open_session_connection_saying(
     runtime_directory: &Path,
     session_id: SessionId,
     granted_identity: Option<&str>,
+) -> Connection {
+    open_session_connection_as(
+        runtime_directory,
+        session_id,
+        granted_identity.map(|granted_identity| RemoteCaller {
+            granted_identity: granted_identity.to_string(),
+            grant_token_hash: "a".repeat(64),
+            has_whole_machine_grant: false,
+            transfer_ticket: Some(ConnectionToken::from_secret("ticket")),
+            grant_expires_at: None,
+        }),
+    )
+}
+
+/// Connect to the socket the endpoint file advertises and complete the Hello
+/// of `remote_caller`, or of a caller on this machine for `None`.
+pub fn open_session_connection_as(
+    runtime_directory: &Path,
+    session_id: SessionId,
+    remote_caller: Option<RemoteCaller>,
 ) -> Connection {
     let endpoint_file = EndpointFile::load_from_path(&EndpointFile::resolve_endpoint_file_path(
         runtime_directory,
@@ -326,8 +348,7 @@ fn open_session_connection_saying(
                 minimum_protocol_version: MIN_PROTOCOL_VERSION,
                 maximum_protocol_version: PROTOCOL_VERSION,
                 connection_token: endpoint_file.connection_token,
-                is_remote: granted_identity.is_some(),
-                granted_identity: granted_identity.map(str::to_string),
+                remote_caller,
             },
         })
         .expect("send hello");

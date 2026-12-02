@@ -52,6 +52,10 @@ const MAX_SAVED_VIEW_RECORD_COUNT: usize = 32;
 /// What one detached client was looking at, and the index and label it held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedView {
+    /// The id of the client that left the view. The pane downloads offered to
+    /// that client wait for the view to be taken back, and go to the client
+    /// that takes it.
+    pub client_id: ClientId,
     /// The client's index ([`Client::get_color_index`]).
     pub color_index: u32,
     /// The client's label ([`Client::get_label`]), such as `bob-2`.
@@ -177,6 +181,7 @@ impl SavedViewStore {
             connection_token_hashes,
             expires_at,
             saved_view: SavedView {
+                client_id,
                 color_index: client.get_color_index(),
                 label: client.get_label().to_owned(),
                 active_tab_id: client.get_active_tab_id(),
@@ -236,6 +241,24 @@ impl SavedViewStore {
             }
         }
         matched_client_id
+    }
+
+    /// When the view that `client_id` left stops standing, or `None` when no
+    /// record that stands at `observed_time` holds a view `client_id` left.
+    /// Changes nothing in the store.
+    #[must_use]
+    pub fn find_view_expiry_by_client_id(
+        &self,
+        client_id: ClientId,
+        observed_time: SystemTime,
+    ) -> Option<SystemTime> {
+        self.saved_view_records
+            .iter()
+            .find(|saved_view_record| {
+                saved_view_record.saved_view.client_id == client_id
+                    && saved_view_record.expires_at > observed_time
+            })
+            .map(|saved_view_record| saved_view_record.expires_at)
     }
 
     /// Take back the view filed under `resume_token`, or `None` when no standing

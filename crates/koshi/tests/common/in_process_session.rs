@@ -200,6 +200,7 @@ fn serve_session(
         Arc::clone(session_server.get_recent_event_ring()),
         None,
         None,
+        None,
     )
     .expect("the control socket binds");
     session_server.attach_ipc_server(ipc_server);

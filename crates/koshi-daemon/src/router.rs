@@ -131,7 +131,7 @@ use koshi_ipc::endpoint::{
 };
 use koshi_ipc::error::{IpcError, RemoteFile};
 use koshi_ipc::plane::{self, RequestDisposition};
-use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload};
+use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, RemoteCaller};
 use koshi_ipc::remote_migration::migrate_remote_listener_files;
 use koshi_ipc::remote_state::{
     is_remote_access_enabled, CertificateFile, RemoteAccessRecord, CERTIFICATE_FILE_FORMAT,
@@ -141,7 +141,7 @@ use koshi_ipc::remote_tokens::{
     hash_connection_token, resolve_token_store_lock_path, resolve_token_store_path, TokenScope,
     TokenStore, MAX_TOKEN_LIFETIME_DURATION, TOKEN_LIFETIME_TOO_LONG_MESSAGE,
 };
-use koshi_ipc::remote_wire::RemoteSessionRow;
+use koshi_ipc::remote_wire::{RemoteSessionRow, MAX_LIVE_TRANSFER_CONNECTION_COUNT};
 use koshi_ipc::router::{
     compute_router_socket_address, resolve_router_endpoint_path, resolve_router_lock_path,
     resolve_router_program_file_path, ControlPlane, RouterHandshake, RouterRequestKind,
@@ -166,11 +166,13 @@ use koshi_runtime::server::is_binary_runnable;
 use crate::process;
 use crate::remote_listener::{
     self, AdmissionAsk, BoundRemoteListener, LocateRefusal, LocatedSession,
-    RemoteConnectionAdmission,
+    RemoteConnectionAdmission, RemoteLocatePurpose, RemoteSessionOpening, TransferAdmission,
+    TransferRefusal,
 };
 #[cfg(unix)]
 use crate::runtime_file_keeper::RuntimeFileKeeper;
 use crate::session_server::{ALLOW_OTHER_USERS_FLAG, SESSION_SERVER_SUBCOMMAND};
+use crate::upload_cleanup::UploadCleaner;
 
 mod request_gate;
 mod token_use_writer;
@@ -406,13 +408,17 @@ struct WaitingRemoteLocate {
     remote_connection_id: u64,
     /// The session the caller named.
     session_selector: SessionSelector,
+    /// Whether the caller sent an `Attach` or an `OpenTransfer`.
+    locate_purpose: RemoteLocatePurpose,
+    /// The frame's `link_timeout_ms`.
+    link_timeout_ms: Option<u32>,
     /// Every advertised session of this user's found unlisted when the request
     /// arrived, whatever the selector names.
     awaited_session_ids: BTreeSet<SessionId>,
     /// [`SESSION_DISCOVERY_TIMEOUT_DURATION`] after the request arrived.
     answer_deadline: Instant,
-    /// Where the located session, or [`LocateRefusal::NotReached`], goes.
-    response_sender: Sender<Result<LocatedSession, LocateRefusal>>,
+    /// Where the session opening, or [`LocateRefusal::NotReached`], goes.
+    response_sender: Sender<Result<RemoteSessionOpening, LocateRefusal>>,
 }
 
 /// A session creation waiting to start its session server. It starts its
@@ -700,13 +706,83 @@ pub(crate) enum RouterEvent {
 /// One remote connection this machine has admitted, and the grant that
 /// admitted it.
 struct AdmittedRemoteConnection {
-    /// The sha256 of the secret that admitted this connection.
+    /// The sha256 of the secret that admitted this connection, or that
+    /// admitted the attach whose ticket admitted it.
     token_hash: String,
     /// The connection's socket, held so a revoke can end it.
     tcp_stream: TcpStream,
     /// The number this connection is registered under, which the listener
     /// reports when the connection ends.
     remote_connection_id: u64,
+    /// The identity the grant was handed to, as [`sanitize_client_label`]
+    /// gives it.
+    granted_identity: String,
+    /// Whether the grant reaches every session of this machine.
+    has_whole_machine_grant: bool,
+    /// When the grant stops working on its own, or `None` when it never
+    /// does.
+    grant_expires_at: Option<SystemTime>,
+    /// What the connection is for, as far as it got.
+    connection_role: RemoteConnectionRole,
+}
+
+/// What one admitted remote connection is for.
+enum RemoteConnectionRole {
+    /// Admitted by its secret, and attached to nothing yet.
+    Admitted,
+    /// Attached to a session, holding the transfer ticket the router minted
+    /// for it.
+    Attached(AttachTicket),
+    /// A transfer connection that holds one of its grant's places.
+    Transfer {
+        /// The number of the attach whose ticket opened it, or `None` for a
+        /// connection an `OpenTransfer` opened.
+        ticket_attach_connection_id: Option<u64>,
+    },
+    /// A transfer connection waiting for one of its grant's places.
+    WaitingForTransferPlace {
+        /// The number of the attach whose ticket opened it, or `None` for a
+        /// connection an `OpenTransfer` opened.
+        ticket_attach_connection_id: Option<u64>,
+        /// Yields once to hand the place over. Dropping it tells the waiting
+        /// connection it will get no place.
+        transfer_place_sender: Sender<()>,
+    },
+}
+
+/// The transfer ticket of one attach, and what its transfer connections open.
+struct AttachTicket {
+    /// The ticket the attach's transfer connections present.
+    transfer_ticket: ConnectionToken,
+    /// The session the attach reached.
+    located_session: LocatedSession,
+    /// The attach's `link_timeout_ms`.
+    link_timeout_ms: Option<u32>,
+}
+
+impl RemoteConnectionRole {
+    /// Whether this role counts against its grant's
+    /// [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`]: a transfer connection that
+    /// holds its place.
+    fn is_transfer_place_held(&self) -> bool {
+        matches!(self, RemoteConnectionRole::Transfer { .. })
+    }
+
+    /// The number of the attach whose ticket opened this transfer connection,
+    /// or `None` for any other role and for a connection an `OpenTransfer`
+    /// opened.
+    fn find_ticket_attach_connection_id(&self) -> Option<u64> {
+        match self {
+            RemoteConnectionRole::Transfer {
+                ticket_attach_connection_id,
+            }
+            | RemoteConnectionRole::WaitingForTransferPlace {
+                ticket_attach_connection_id,
+                ..
+            } => *ticket_attach_connection_id,
+            RemoteConnectionRole::Admitted | RemoteConnectionRole::Attached(_) => None,
+        }
+    }
 }
 
 /// How many remote connections this machine holds admitted at once.
@@ -763,6 +839,255 @@ impl RemoteState {
                 let _ = remote_connection.tcp_stream.shutdown(Shutdown::Both);
                 false
             });
+    }
+
+    /// Drop the connection numbered `remote_connection_id`, which the
+    /// listener reported ended.
+    ///
+    /// An attach that ends takes its ticket with it: every transfer connection
+    /// that ticket opened is shut in both directions and dropped, and each one
+    /// still waiting for a place gets none. A transfer connection that ends
+    /// frees its place, which goes to the next connection of its grant waiting
+    /// for one.
+    fn remove_remote_connection(&mut self, remote_connection_id: u64) {
+        let Some(connection_index) =
+            self.admitted_remote_connections
+                .iter()
+                .position(|remote_connection| {
+                    remote_connection.remote_connection_id == remote_connection_id
+                })
+        else {
+            return;
+        };
+        let removed_connection = self.admitted_remote_connections.remove(connection_index);
+        if matches!(
+            removed_connection.connection_role,
+            RemoteConnectionRole::Attached(_)
+        ) {
+            self.admitted_remote_connections
+                .retain(|remote_connection| {
+                    let is_opened_by_removed_ticket = remote_connection
+                        .connection_role
+                        .find_ticket_attach_connection_id()
+                        == Some(remote_connection_id);
+                    if is_opened_by_removed_ticket {
+                        let _ = remote_connection.tcp_stream.shutdown(Shutdown::Both);
+                    }
+                    !is_opened_by_removed_ticket
+                });
+        }
+        self.hand_over_free_transfer_places(&removed_connection.token_hash);
+    }
+
+    /// How many transfer connections of the grant whose secret hashes to
+    /// `token_hash` hold a place.
+    fn count_held_transfer_places(&self, token_hash: &str) -> usize {
+        self.admitted_remote_connections
+            .iter()
+            .filter(|remote_connection| {
+                remote_connection.token_hash == token_hash
+                    && remote_connection.connection_role.is_transfer_place_held()
+            })
+            .count()
+    }
+
+    /// Hand each free place of the grant whose secret hashes to `token_hash`
+    /// to its connections waiting for one, oldest registration first, until
+    /// the grant holds [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] places or none
+    /// waits.
+    fn hand_over_free_transfer_places(&mut self, token_hash: &str) {
+        let place_limit = MAX_LIVE_TRANSFER_CONNECTION_COUNT as usize;
+        let mut held_place_count = self.count_held_transfer_places(token_hash);
+        for remote_connection in &mut self.admitted_remote_connections {
+            if held_place_count >= place_limit {
+                return;
+            }
+            if remote_connection.token_hash != token_hash {
+                continue;
+            }
+            let RemoteConnectionRole::WaitingForTransferPlace {
+                ticket_attach_connection_id,
+                transfer_place_sender,
+            } = &remote_connection.connection_role
+            else {
+                continue;
+            };
+            let _ = transfer_place_sender.send(());
+            remote_connection.connection_role = RemoteConnectionRole::Transfer {
+                ticket_attach_connection_id: *ticket_attach_connection_id,
+            };
+            held_place_count += 1;
+        }
+    }
+
+    /// The role a new transfer connection of the grant whose secret hashes to
+    /// `token_hash` takes, and the receiver its listener thread waits on:
+    /// [`RemoteConnectionRole::Transfer`] and no receiver while the grant
+    /// holds fewer than [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] places and none
+    /// of its connections waits, else
+    /// [`RemoteConnectionRole::WaitingForTransferPlace`] and its receiver.
+    fn assign_transfer_role(
+        &self,
+        token_hash: &str,
+        ticket_attach_connection_id: Option<u64>,
+    ) -> (RemoteConnectionRole, Option<Receiver<()>>) {
+        let is_any_waiting = self
+            .admitted_remote_connections
+            .iter()
+            .any(|remote_connection| {
+                remote_connection.token_hash == token_hash
+                    && matches!(
+                        remote_connection.connection_role,
+                        RemoteConnectionRole::WaitingForTransferPlace { .. }
+                    )
+            });
+        if !is_any_waiting
+            && self.count_held_transfer_places(token_hash)
+                < MAX_LIVE_TRANSFER_CONNECTION_COUNT as usize
+        {
+            return (
+                RemoteConnectionRole::Transfer {
+                    ticket_attach_connection_id,
+                },
+                None,
+            );
+        }
+        let (transfer_place_sender, transfer_place_receiver) = mpsc::channel();
+        (
+            RemoteConnectionRole::WaitingForTransferPlace {
+                ticket_attach_connection_id,
+                transfer_place_sender,
+            },
+            Some(transfer_place_receiver),
+        )
+    }
+
+    /// Register the located session of the connection numbered
+    /// `remote_connection_id` for `locate_purpose`, and say how the
+    /// connection opens it.
+    ///
+    /// An attach mints its transfer ticket with [`ConnectionToken::generate`]
+    /// and keeps it, with the session and `link_timeout_ms`, until it ends. An
+    /// `OpenTransfer` takes a transfer role, as [`Self::assign_transfer_role`]
+    /// gives it.
+    ///
+    /// `None` when no connection is registered under `remote_connection_id`:
+    /// a revoke dropped it while the session was looked up.
+    fn open_remote_session(
+        &mut self,
+        remote_connection_id: u64,
+        located_session: LocatedSession,
+        locate_purpose: RemoteLocatePurpose,
+        link_timeout_ms: Option<u32>,
+    ) -> Option<RemoteSessionOpening> {
+        let connection_index =
+            self.admitted_remote_connections
+                .iter()
+                .position(|remote_connection| {
+                    remote_connection.remote_connection_id == remote_connection_id
+                })?;
+        let (connection_role, transfer_ticket, transfer_place_wait) = match locate_purpose {
+            RemoteLocatePurpose::Attach => {
+                let transfer_ticket = ConnectionToken::generate();
+                (
+                    RemoteConnectionRole::Attached(AttachTicket {
+                        transfer_ticket: transfer_ticket.clone(),
+                        located_session: located_session.clone(),
+                        link_timeout_ms,
+                    }),
+                    Some(transfer_ticket),
+                    None,
+                )
+            }
+            RemoteLocatePurpose::OpenTransfer => {
+                let token_hash = &self.admitted_remote_connections[connection_index].token_hash;
+                let (connection_role, transfer_place_wait) =
+                    self.assign_transfer_role(token_hash, None);
+                (connection_role, None, transfer_place_wait)
+            }
+        };
+        let remote_connection = &mut self.admitted_remote_connections[connection_index];
+        remote_connection.connection_role = connection_role;
+        Some(RemoteSessionOpening {
+            located_session,
+            remote_caller: RemoteCaller {
+                granted_identity: remote_connection.granted_identity.clone(),
+                grant_token_hash: remote_connection.token_hash.clone(),
+                has_whole_machine_grant: remote_connection.has_whole_machine_grant,
+                transfer_ticket,
+                grant_expires_at: remote_connection.grant_expires_at,
+            },
+            transfer_place_wait,
+        })
+    }
+
+    /// Admit a connection that presented `transfer_ticket` as a transfer
+    /// connection of the attach holding that ticket.
+    ///
+    /// The ticket is compared against the ticket of every live attach, each
+    /// compare running through the last byte, and every attach is compared
+    /// whatever matched before it. A match registers the connection under the
+    /// attach's grant and takes a transfer role, as
+    /// [`Self::assign_transfer_role`] gives it.
+    ///
+    /// [`TransferRefusal::NotAdmitted`] when no live attach holds the ticket,
+    /// and when the router holds [`MAX_LIVE_REMOTE_CONNECTION_COUNT`]
+    /// connections; that count is read before the ticket.
+    fn admit_transfer_ticket(
+        &mut self,
+        transfer_ticket: &ConnectionToken,
+        remote_connection_stream: TcpStream,
+    ) -> Result<TransferAdmission, TransferRefusal> {
+        if self.admitted_remote_connections.len() >= MAX_LIVE_REMOTE_CONNECTION_COUNT {
+            return Err(TransferRefusal::NotAdmitted);
+        }
+        let mut matched_attach: Option<(&AdmittedRemoteConnection, &AttachTicket)> = None;
+        for remote_connection in &self.admitted_remote_connections {
+            if let RemoteConnectionRole::Attached(attach_ticket) =
+                &remote_connection.connection_role
+            {
+                if attach_ticket.transfer_ticket == *transfer_ticket {
+                    matched_attach = Some((remote_connection, attach_ticket));
+                }
+            }
+        }
+        let (ticket_attach, attach_ticket) = matched_attach.ok_or(TransferRefusal::NotAdmitted)?;
+        let located_session = attach_ticket.located_session.clone();
+        let link_timeout_ms = attach_ticket.link_timeout_ms;
+        let token_hash = ticket_attach.token_hash.clone();
+        let granted_identity = ticket_attach.granted_identity.clone();
+        let has_whole_machine_grant = ticket_attach.has_whole_machine_grant;
+        let grant_expires_at = ticket_attach.grant_expires_at;
+        let ticket_attach_connection_id = ticket_attach.remote_connection_id;
+        let (connection_role, transfer_place_wait) =
+            self.assign_transfer_role(&token_hash, Some(ticket_attach_connection_id));
+        let remote_connection_id = self.next_remote_connection_id;
+        self.next_remote_connection_id += 1;
+        self.admitted_remote_connections
+            .push(AdmittedRemoteConnection {
+                token_hash: token_hash.clone(),
+                tcp_stream: remote_connection_stream,
+                remote_connection_id,
+                granted_identity: granted_identity.clone(),
+                has_whole_machine_grant,
+                grant_expires_at,
+                connection_role,
+            });
+        Ok(TransferAdmission {
+            remote_connection_id,
+            remote_session_opening: RemoteSessionOpening {
+                located_session,
+                remote_caller: RemoteCaller {
+                    granted_identity,
+                    grant_token_hash: token_hash,
+                    has_whole_machine_grant,
+                    transfer_ticket: Some(transfer_ticket.clone()),
+                    grant_expires_at,
+                },
+                transfer_place_wait,
+            },
+            link_timeout_ms,
+        })
     }
 }
 
@@ -984,6 +1309,9 @@ pub fn run_router(
         ServerConfig::default(),
         app_config_layer.into_iter().collect(),
     );
+    let upload_cleaner = koshi_paths::resolve_uploads_directory().and_then(|uploads_directory| {
+        UploadCleaner::start(uploads_directory, config_directory.map(Path::to_path_buf))
+    });
     let (router_events_sender, router_events_receiver) = mpsc::channel();
     let mut router_sessions = create_router_sessions(
         runtime_directory,
@@ -1119,6 +1447,7 @@ pub fn run_router(
     }
     #[cfg(unix)]
     drop(runtime_file_keeper);
+    drop(upload_cleaner);
     let _ = std::fs::remove_file(&program_file_path);
     let _ = std::fs::remove_file(&endpoint_path);
     delete_socket_file(&router_socket_address);
@@ -1867,6 +2196,7 @@ fn serve_router_request(
             scope,
             expires_in,
         } => grant_token(
+            runtime_directory,
             token_store_path,
             remote_state,
             identity,
@@ -1874,9 +2204,13 @@ fn serve_router_request(
             expires_in,
             SystemTime::now,
         ),
-        RouterRequestKind::RevokeToken { identity, scope } => {
-            revoke_token(token_store_path, remote_state, &identity, scope.as_ref())
-        }
+        RouterRequestKind::RevokeToken { identity, scope } => revoke_token(
+            runtime_directory,
+            token_store_path,
+            remote_state,
+            &identity,
+            scope.as_ref(),
+        ),
         RouterRequestKind::ListTokens { scope } => {
             list_token_entries(token_store_path, scope.as_ref())
         }
@@ -1944,6 +2278,8 @@ fn serve_remote_admission(
             scope,
             remote_connection_id,
             session_selector,
+            locate_purpose,
+            link_timeout_ms,
             response_sender,
         } => {
             if router_sessions.is_restart_pending {
@@ -1963,18 +2299,29 @@ fn serve_remote_admission(
                     scope,
                     remote_connection_id,
                     session_selector,
+                    locate_purpose,
+                    link_timeout_ms,
                     awaited_session_ids,
                     answer_deadline: Instant::now() + SESSION_DISCOVERY_TIMEOUT_DURATION,
                     response_sender,
                 });
         }
+        AdmissionAsk::AdmitTransfer {
+            transfer_ticket,
+            remote_connection_stream,
+            response_sender,
+        } => {
+            if router_sessions.is_restart_pending {
+                let _ = response_sender.send(Err(TransferRefusal::RouterRestarting));
+                return;
+            }
+            let _ = response_sender.send(
+                remote_state.admit_transfer_ticket(&transfer_ticket, remote_connection_stream),
+            );
+        }
         AdmissionAsk::RemoveConnection {
             remote_connection_id,
-        } => remote_state
-            .admitted_remote_connections
-            .retain(|remote_connection| {
-                remote_connection.remote_connection_id != remote_connection_id
-            }),
+        } => remote_state.remove_remote_connection(remote_connection_id),
     }
 }
 
@@ -2023,16 +2370,21 @@ fn admit_remote_token(
     }
     let remote_connection_id = remote_state.next_remote_connection_id;
     remote_state.next_remote_connection_id += 1;
+    let granted_identity = sanitize_client_label(&admitted_grant.granted_identity);
     remote_state
         .admitted_remote_connections
         .push(AdmittedRemoteConnection {
             token_hash,
             tcp_stream: remote_connection_stream,
             remote_connection_id,
+            granted_identity: granted_identity.clone(),
+            has_whole_machine_grant: admitted_grant.token_scope == TokenScope::HostWide,
+            grant_expires_at: admitted_grant.grant_expires_at,
+            connection_role: RemoteConnectionRole::Admitted,
         });
     Some(RemoteConnectionAdmission {
         scope: admitted_grant.token_scope,
-        granted_identity: sanitize_client_label(&admitted_grant.granted_identity),
+        granted_identity,
         remote_connection_id,
     })
 }
@@ -2288,8 +2640,11 @@ fn load_locked_token_store(
 ///
 /// A grant takes the place of whatever `identity` held on `scope`. Every
 /// connection the replaced secret admitted ends once the new record is
-/// written. The replaced hashes are read before the replace.
+/// written. The replaced hashes are read before the replace. Every session of
+/// this user's in `runtime_directory` is then told the replaced hashes
+/// ([`start_remote_grant_end_notice`]).
 fn grant_token(
+    runtime_directory: &Path,
     token_store_path: Option<&Path>,
     remote_state: &mut RemoteState,
     identity: String,
@@ -2337,6 +2692,9 @@ fn grant_token(
         return build_refused_result(token_store_write_error.to_string());
     }
     remote_state.close_connections_for_token_hashes(&replaced_token_hashes);
+    if !replaced_token_hashes.is_empty() {
+        start_remote_grant_end_notice(runtime_directory, replaced_token_hashes);
+    }
     RouterResult::Granted {
         connection_token,
         has_replaced_active_grant,
@@ -2349,8 +2707,11 @@ fn grant_token(
 ///
 /// Every connection those grants admitted ends once the store is written. A
 /// connection that never attached ends with the rest. The revoked hashes are
-/// read before the revoke.
+/// read before the revoke. Every session of this user's in
+/// `runtime_directory` is then told the revoked hashes
+/// ([`start_remote_grant_end_notice`]).
 fn revoke_token(
+    runtime_directory: &Path,
     token_store_path: Option<&Path>,
     remote_state: &mut RemoteState,
     identity: &str,
@@ -2379,7 +2740,55 @@ fn revoke_token(
         return build_refused_result(token_store_write_error.to_string());
     }
     remote_state.close_connections_for_token_hashes(&revoked_token_hashes);
+    start_remote_grant_end_notice(runtime_directory, revoked_token_hashes);
     RouterResult::Revoked(revoked_scopes)
+}
+
+/// On a thread of its own, tell every session of this user's in
+/// `runtime_directory` ([`list_own_sessions`](ipc_client::list_own_sessions))
+/// that the grants whose secrets hash to `ended_token_hashes` were revoked or
+/// replaced
+/// ([`end_remote_grants_in_session`](ipc_client::end_remote_grants_in_session)).
+/// Each session is told in turn, and each exchange ends
+/// [`SESSION_DISCOVERY_TIMEOUT_DURATION`] after it starts. A session that
+/// does not answer, and a runtime directory that cannot be listed, are logged
+/// and skipped. A thread that cannot start is logged, and no session is told.
+fn start_remote_grant_end_notice(runtime_directory: &Path, ended_token_hashes: Vec<String>) {
+    let notice_runtime_directory = runtime_directory.to_path_buf();
+    let notice_thread = std::thread::Builder::new()
+        .name("koshi-router-grant-end".to_string())
+        .spawn(move || {
+            let own_session_ids = match ipc_client::list_own_sessions(&notice_runtime_directory) {
+                Ok(own_session_ids) => own_session_ids,
+                Err(unread_path) => {
+                    tracing::warn!(
+                        %unread_path,
+                        "the sessions could not be listed to tell them a grant ended"
+                    );
+                    return;
+                }
+            };
+            for session_id in own_session_ids {
+                if let Err(notice_error) = ipc_client::end_remote_grants_in_session(
+                    &notice_runtime_directory,
+                    session_id,
+                    &ended_token_hashes,
+                    Instant::now() + SESSION_DISCOVERY_TIMEOUT_DURATION,
+                ) {
+                    tracing::warn!(
+                        %session_id,
+                        %notice_error,
+                        "a session could not be told that a grant ended"
+                    );
+                }
+            }
+        });
+    if let Err(thread_start_error) = notice_thread {
+        tracing::warn!(
+            %thread_start_error,
+            "the router could not start a thread to tell the sessions a grant ended"
+        );
+    }
 }
 
 /// Every grant this machine has made, except a grant that stopped working
@@ -2410,7 +2819,7 @@ fn check_restart_binary(executable_path: &Path) -> RouterResult {
 fn advance_waiting_requests(
     runtime_directory: &Path,
     router_sessions: &mut RouterSessions,
-    remote_state: &RemoteState,
+    remote_state: &mut RemoteState,
     router_events_sender: &Sender<RouterEvent>,
     now: Instant,
 ) {
@@ -2907,7 +3316,7 @@ fn advance_attach_lookup(
 fn advance_remote_locate(
     runtime_directory: &Path,
     router_sessions: &RouterSessions,
-    remote_state: &RemoteState,
+    remote_state: &mut RemoteState,
     remote_locate: WaitingRemoteLocate,
     now: Instant,
 ) -> Option<WaitingRemoteLocate> {
@@ -2921,17 +3330,25 @@ fn advance_remote_locate(
     {
         return Some(remote_locate);
     }
-    let _ = remote_locate.response_sender.send(
-        locate_remote_session(
-            runtime_directory,
-            &router_sessions.session_registry,
-            remote_state,
-            &remote_locate.scope,
+    let remote_session_opening = locate_remote_session(
+        runtime_directory,
+        &router_sessions.session_registry,
+        remote_state,
+        &remote_locate.scope,
+        remote_locate.remote_connection_id,
+        &remote_locate.session_selector,
+    )
+    .and_then(|located_session| {
+        remote_state.open_remote_session(
             remote_locate.remote_connection_id,
-            &remote_locate.session_selector,
+            located_session,
+            remote_locate.locate_purpose,
+            remote_locate.link_timeout_ms,
         )
-        .ok_or(LocateRefusal::NotReached),
-    );
+    });
+    let _ = remote_locate
+        .response_sender
+        .send(remote_session_opening.ok_or(LocateRefusal::NotReached));
     None
 }
 

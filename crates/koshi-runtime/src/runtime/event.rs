@@ -36,9 +36,13 @@ use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::{
     ClientActionRefusal, ConnectionToken, FiredAction, IpcResult, PaintedInputView, WireMouseAction,
 };
+use koshi_ipc::transfer::{DownloadRefusal, TransferFailure, TransferId};
 use koshi_layout::placement::PlacedTabLayout;
 
 use crate::runtime::bus::WriterHandoff;
+use crate::runtime::command::download_offer::{
+    DownloadOfferRequest, DownloadTransferEnd, OpenedDownload, RemoteAttachment,
+};
 use crate::runtime::delivery_queue::DeliveryReceiver;
 use crate::runtime::pty_inbox::PaneOutputQueue;
 
@@ -68,6 +72,14 @@ pub enum RuntimeEvent {
         /// The cell dimensions measured for the new viewport, or `None` when
         /// the previous measurement must be cleared.
         cell_size: Option<koshi_core::geometry::PixelCellSize>,
+    },
+    /// The outer terminal of a client sent one message of the kitty
+    /// drag-and-drop protocol (`OSC 72`). The viewer answers it.
+    HostDragAndDrop {
+        /// The client whose terminal sent the message.
+        client_id: ClientId,
+        /// The message.
+        drag_and_drop_message: koshi_input::host::DragAndDropMessage,
     },
     /// A client measured the pixel dimensions of one terminal cell.
     CellSize {
@@ -238,6 +250,56 @@ pub enum RuntimeEvent {
         /// Where the dispatcher sends the answer.
         response_sender: Sender<IpcResult>,
     },
+    /// A `koshi download` connection offers files to one attached terminal
+    /// ([`IpcRequestKind::OfferDownload`](koshi_ipc::protocol::IpcRequestKind::OfferDownload)).
+    /// The dispatcher answers into the request's `response_sender`
+    /// (`Server::offer_download`).
+    IpcOfferDownload {
+        /// The offer, with where its answer and updates go.
+        download_offer_request: Box<DownloadOfferRequest>,
+    },
+    /// The `koshi download` connection bound to the offer `download_id`
+    /// under `offer_binding_id` ended.
+    IpcWithdrawDownloadOffer {
+        /// The id of the offer.
+        download_id: TransferId,
+        /// The number the connection drew for its binding.
+        offer_binding_id: u64,
+    },
+    /// An attached client declined the offer `download_id`
+    /// ([`IpcRequestKind::DeclineDownload`](koshi_ipc::protocol::IpcRequestKind::DeclineDownload)).
+    ClientDeclineDownload {
+        /// The client whose connection carried the decline.
+        client_id: ClientId,
+        /// The id of the offer.
+        download_id: TransferId,
+        /// Why the client cannot receive the offer, or `None` when the
+        /// person declined it.
+        receive_failure: Option<TransferFailure>,
+    },
+    /// A transfer connection opens the offer `download_id`
+    /// ([`IpcRequestKind::OpenDownload`](koshi_ipc::protocol::IpcRequestKind::OpenDownload)).
+    IpcOpenDownload {
+        /// The id of the offer.
+        download_id: TransferId,
+        /// The transfer ticket the connection's Hello carried.
+        transfer_ticket: ConnectionToken,
+        /// The number the session's IPC server filed the connection under.
+        connection_number: u64,
+        /// Where the dispatcher sends what the connection sends, or why it
+        /// sends nothing.
+        response_sender: Sender<Result<OpenedDownload, DownloadRefusal>>,
+    },
+    /// The transfer connection that sent the bytes of the offer
+    /// `download_id` stopped sending.
+    IpcDownloadTransferEnded {
+        /// The id of the offer.
+        download_id: TransferId,
+        /// The number the session's IPC server filed the connection under.
+        connection_number: u64,
+        /// How the sending ended.
+        download_transfer_end: DownloadTransferEnd,
+    },
     /// An attached client's answer to the viewer action request numbered
     /// `client_action_request_id`
     /// ([`IpcRequestKind::ClientActionAnswer`](koshi_ipc::protocol::IpcRequestKind::ClientActionAnswer)).
@@ -291,6 +353,12 @@ pub enum RuntimeEvent {
         /// or `None`. A freshly minted client takes its label from it
         /// ([`resolve_client_label`](koshi_core::client::resolve_client_label)).
         granted_identity: Option<String>,
+        /// What the connection's Hello said about a caller on another machine
+        /// ([`RemoteCaller`](koshi_ipc::protocol::RemoteCaller)): its transfer
+        /// ticket and its grant, or `None` for a caller on this machine. The
+        /// dispatcher files it under the client it mints or takes back, until
+        /// that client's record is removed (`Server::file_remote_attachment`).
+        remote_attachment: Option<RemoteAttachment>,
         /// The most frames a second the session sends this client, from `30`
         /// to `120`: the client's subscription gets a frame at most once per
         /// [`compute_frame_interval`](koshi_core::constant::compute_frame_interval)
@@ -381,6 +449,28 @@ pub enum RuntimeEvent {
         held_copy_byte_count: usize,
         /// Where the dispatcher sends its answer.
         response_sender: Sender<bool>,
+    },
+    /// The router revoked the grants whose secrets hash to
+    /// `grant_token_hashes`
+    /// ([`IpcRequestKind::EndRemoteGrants`](koshi_ipc::protocol::IpcRequestKind::EndRemoteGrants)).
+    /// The dispatcher ends them at `ended_at` (`Server::end_remote_grants`),
+    /// then answers.
+    IpcEndRemoteGrants {
+        /// The hashes of the revoked secrets.
+        grant_token_hashes: Vec<String>,
+        /// When the connection read the request.
+        ended_at: SystemTime,
+        /// Where the dispatcher answers once the grants ended.
+        response_sender: Sender<()>,
+    },
+    /// A connection asks which attached client its transfer ticket names. The
+    /// dispatcher answers with that client's label, or `None` when no client
+    /// of the session holds the ticket.
+    IpcFindTicketClient {
+        /// The ticket the connection's Hello carried.
+        transfer_ticket: ConnectionToken,
+        /// Where the dispatcher sends the label.
+        response_sender: Sender<Option<String>>,
     },
     /// A caller hands the session a request to hold until its `Commit`. The
     /// dispatcher answers at once.
@@ -477,8 +567,10 @@ impl RuntimeEvent {
             | RuntimeEvent::MouseInput { client_id, .. }
             | RuntimeEvent::OuterTerminalFocusChanged { client_id, .. }
             | RuntimeEvent::HostPaste { client_id, .. }
+            | RuntimeEvent::HostDragAndDrop { client_id, .. }
             | RuntimeEvent::ClientPaste { client_id, .. }
             | RuntimeEvent::ClientActionAnswer { client_id, .. }
+            | RuntimeEvent::ClientDeclineDownload { client_id, .. }
             | RuntimeEvent::SetPanePlacementPreview { client_id, .. }
             | RuntimeEvent::SetViewerLocalInputMode { client_id, .. }
             | RuntimeEvent::ConfirmPanePlacement { client_id, .. } => Some(*client_id),
@@ -493,12 +585,18 @@ impl RuntimeEvent {
             RuntimeEvent::PtyReadable { .. }
             | RuntimeEvent::Quit
             | RuntimeEvent::IpcClientAction { .. }
+            | RuntimeEvent::IpcOfferDownload { .. }
+            | RuntimeEvent::IpcWithdrawDownloadOffer { .. }
+            | RuntimeEvent::IpcOpenDownload { .. }
+            | RuntimeEvent::IpcDownloadTransferEnded { .. }
             | RuntimeEvent::IpcAttach { .. }
             | RuntimeEvent::IpcDiscovery { .. }
             | RuntimeEvent::IpcLayout { .. }
             | RuntimeEvent::IpcRestart { .. }
             | RuntimeEvent::IpcClipboardCopyPart { .. }
             | RuntimeEvent::IpcPrepare { .. }
+            | RuntimeEvent::IpcFindTicketClient { .. }
+            | RuntimeEvent::IpcEndRemoteGrants { .. }
             | RuntimeEvent::IpcClipboardCopyPrepare { .. }
             | RuntimeEvent::IpcClipboardCopy { .. }
             | RuntimeEvent::DropUnclaimedClients { .. }

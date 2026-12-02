@@ -109,10 +109,11 @@ const SHIFT_MOUSE_CAPTURE_RELEASE_BYTES: &[u8] = b"\x1b[>0s";
 /// `ESC [ ? flags u`.
 const KEYBOARD_ENHANCEMENT_QUERY_BYTES: &[u8] = b"\x1b[?u";
 
-/// Reset Shift mouse capture, disable focus, paste, mouse and keyboard modes,
-/// turn autowrap on, leave the alternate screen, and restore cursor state.
+/// Stop accepting drops (`OSC 72 ; t=A`), reset Shift mouse capture, disable
+/// focus, paste, mouse and keyboard modes, turn autowrap on, leave the
+/// alternate screen, and restore cursor state.
 const APPLICATION_MODE_CLEANUP_BYTES: &[u8] =
-    b"\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q";
+    b"\x1b]72;t=A\x1b\\\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q";
 
 /// Paints a render snapshot into ratatui's frame buffer with
 /// [`koshi_renderer::render_frame`]. With a placement preview, a displayed
@@ -143,6 +144,8 @@ pub(crate) struct SnapshotWidget<'a> {
     /// The rows of the open keybinding hint popup, or `None` while it is
     /// closed.
     pub(crate) keybinding_hint_popup_content: Option<&'a KeybindingHintPopupContent>,
+    /// The text of the file upload card, or `None` while no card shows.
+    pub(crate) file_upload_card_text: Option<&'a str>,
     /// The rows of the buffer the frame draws.
     pub(crate) drawn_rows: DrawnRows<'a>,
 }
@@ -158,6 +161,7 @@ impl Widget for SnapshotWidget<'_> {
             self.placement_target,
             self.notification_view,
             self.keybinding_hint_popup_content,
+            self.file_upload_card_text,
             self.drawn_rows,
             render_buffer,
         );
@@ -1420,7 +1424,8 @@ impl ProbeReplies {
             | Event::Paste(_)
             | Event::FocusIn
             | Event::FocusOut
-            | Event::KeyboardEnhancementFlags(_) => {}
+            | Event::KeyboardEnhancementFlags(_)
+            | Event::DragAndDrop(_) => {}
         }
     }
 
@@ -1704,6 +1709,10 @@ fn build_terminal_runtime_event(client_id: ClientId, host_event: Event) -> Optio
             client_id,
             pasted_text,
         }),
+        Event::DragAndDrop(drag_and_drop_message) => Some(RuntimeEvent::HostDragAndDrop {
+            client_id,
+            drag_and_drop_message,
+        }),
         Event::KeyboardEnhancementFlags(enhancement_flags) => {
             tracing::debug!(
                 enhancement_flags,
@@ -1893,6 +1902,8 @@ pub(crate) struct FrameInputs {
     /// The rows of the open keybinding hint popup, or `None` while it is
     /// closed.
     keybinding_hint_popup_content: Option<Arc<KeybindingHintPopupContent>>,
+    /// The text of the file upload card, or `None` while no card shows.
+    file_upload_card_text: Option<String>,
     /// The peer cursor markers of the frame drawn from these inputs
     /// ([`FrameGeometry::get_peer_cursor_markers`]).
     peer_cursor_markers: FramePeerCursorMarkers,
@@ -1932,6 +1943,7 @@ impl FrameInputs {
             has_placement_state,
             notification_revision,
             keybinding_hint_popup_content,
+            file_upload_card_text,
             peer_cursor_markers: _,
             pane_chip_groups: _,
             tooltip: _,
@@ -1952,6 +1964,7 @@ impl FrameInputs {
             || self.terminal_size != *terminal_size
             || self.notification_revision != *notification_revision
             || self.keybinding_hint_popup_content != *keybinding_hint_popup_content
+            || self.file_upload_card_text != *file_upload_card_text
         {
             return None;
         }
@@ -2136,6 +2149,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
             || frame_paint.placement_presentation.is_some(),
         notification_revision: frame_paint.notification_revision,
         keybinding_hint_popup_content: frame_paint.keybinding_hint_popup_content.clone(),
+        file_upload_card_text: frame_paint.file_upload_card_text.clone(),
         peer_cursor_markers: frame_geometry.get_peer_cursor_markers().clone(),
         pane_chip_groups: frame_geometry.get_pane_chip_groups().clone(),
         tooltip: frame_geometry.get_tooltip().cloned(),
@@ -2175,6 +2189,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
                         keybinding_hint_popup_content: frame_inputs
                             .keybinding_hint_popup_content
                             .as_deref(),
+                        file_upload_card_text: frame_inputs.file_upload_card_text.as_deref(),
                         drawn_rows,
                     }
                     .render(render_area, frame_buffer);

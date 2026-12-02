@@ -1,0 +1,233 @@
+//! Tests for the text the file transfer verbs print, and for the check of
+//! the paths a pane download offers.
+
+use super::*;
+
+#[test]
+fn format_transfer_subject_names_one_path_alone_and_counts_the_others() {
+    assert_eq!(format_transfer_subject(&[]), "");
+    assert_eq!(
+        format_transfer_subject(&["report.pdf".to_string()]),
+        "report.pdf"
+    );
+    assert_eq!(
+        format_transfer_subject(&[
+            "report.pdf".to_string(),
+            "notes".to_string(),
+            "shot.png".to_string(),
+        ]),
+        "report.pdf and 2 more"
+    );
+}
+
+#[test]
+fn find_path_name_takes_the_last_component_and_keeps_a_path_that_has_none() {
+    assert_eq!(find_path_name("/home/user/report.pdf"), "report.pdf");
+    assert_eq!(find_path_name("/home/user/notes/"), "notes");
+    assert_eq!(find_path_name("db.dump"), "db.dump");
+    assert_eq!(find_path_name("/"), "/");
+}
+
+#[test]
+fn format_progress_text_writes_a_percentage_of_a_known_total() {
+    assert_eq!(
+        format_progress_text("report.pdf → alice (laptop)", 945_000, 2_100_000, 2_100_000),
+        "report.pdf → alice (laptop): 45% · 2.1 MB/s"
+    );
+    assert_eq!(
+        format_progress_text("report.pdf → alice (laptop)", 2_100_000, 2_100_000, 0),
+        "report.pdf → alice (laptop): 100% · 0 B/s"
+    );
+}
+
+#[test]
+fn format_progress_text_caps_held_bytes_at_the_total() {
+    assert_eq!(
+        format_progress_text("report.pdf", 3_000, 2_000, 1_000),
+        "report.pdf: 100% · 1.0 kB/s"
+    );
+}
+
+#[test]
+fn format_progress_text_names_the_held_bytes_of_an_unknown_total() {
+    assert_eq!(
+        format_progress_text("db.dump", 2_100_000, 0, 2_100_000),
+        "db.dump: 2.1 MB · 2.1 MB/s"
+    );
+}
+
+#[test]
+fn resolve_source_paths_makes_each_path_absolute() {
+    let report_folder = tempfile::tempdir().expect("a temporary folder");
+    let report_path = report_folder.path().join("report.pdf");
+    std::fs::write(&report_path, b"report").expect("write report.pdf");
+    let notes_path = report_folder.path().join("notes");
+    std::fs::create_dir(&notes_path).expect("create notes");
+    let report_path_text = report_path.display().to_string();
+    let notes_path_text = notes_path.display().to_string();
+
+    assert_eq!(
+        resolve_source_paths(&[report_path_text.clone(), notes_path_text.clone()])
+            .expect("a file and a folder are offered"),
+        vec![report_path_text, notes_path_text]
+    );
+}
+
+#[test]
+fn resolve_source_paths_refuses_a_path_that_names_nothing() {
+    let report_folder = tempfile::tempdir().expect("a temporary folder");
+    let missing_path_text = report_folder
+        .path()
+        .join("missing.pdf")
+        .display()
+        .to_string();
+
+    let Err(CliError::InvalidArgs { detail }) =
+        resolve_source_paths(std::slice::from_ref(&missing_path_text))
+    else {
+        panic!("a path that names nothing is refused as an invalid argument");
+    };
+    assert_eq!(detail, format!("{missing_path_text} is no file or folder"));
+}
+
+/// The [`CliError::Runtime`] carrying `detail`.
+fn build_runtime_error(detail: &str) -> CliError {
+    CliError::Runtime {
+        detail: detail.to_string(),
+    }
+}
+
+/// The schedule of a link that dropped `elapsed_duration` ago, with its first
+/// dial running.
+fn build_running_redial_schedule(elapsed_duration: Duration) -> RedialSchedule {
+    let link_dropped_at = Instant::now()
+        .checked_sub(elapsed_duration)
+        .expect("the clock reads past the duration");
+    let mut redial_schedule = RedialSchedule::from_link_drop_at(link_dropped_at);
+    assert!(redial_schedule.start_due_dial(Instant::now()));
+    redial_schedule
+}
+
+#[test]
+fn a_refused_dial_and_a_first_unreachable_dial_end_the_run_at_once() {
+    let mut redial_schedule = None;
+    let started_at = Instant::now();
+
+    let refused_result = wait_after_dial_failure(
+        &mut redial_schedule,
+        "download",
+        DialError::Refused(build_runtime_error("the token is revoked")),
+    );
+    let unreachable_result = wait_after_dial_failure(
+        &mut redial_schedule,
+        "download",
+        DialError::Unreachable(build_runtime_error("the server did not answer")),
+    );
+
+    assert_eq!(
+        refused_result.map_err(|refusal| refusal.to_string()),
+        Err("the token is revoked".to_string())
+    );
+    assert_eq!(
+        unreachable_result.map_err(|dial_failure| dial_failure.to_string()),
+        Err("the server did not answer".to_string())
+    );
+    assert_eq!(redial_schedule, None);
+    assert!(started_at.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn a_restarting_first_dial_waits_one_second_then_dials_again() {
+    let mut redial_schedule = None;
+    let started_at = Instant::now();
+
+    let wait_result = wait_after_dial_failure(
+        &mut redial_schedule,
+        "upload",
+        DialError::Restarting(build_runtime_error("the server is restarting")),
+    );
+
+    let waited_duration = started_at.elapsed();
+    assert_eq!(
+        wait_result.map_err(|dial_failure| dial_failure.to_string()),
+        Ok(())
+    );
+    assert!(
+        waited_duration >= Duration::from_secs(1) && waited_duration < Duration::from_secs(2),
+        "{waited_duration:?}"
+    );
+    assert_eq!(
+        redial_schedule.map(|redial_schedule| redial_schedule.compute_next_wakeup(Instant::now())),
+        Some(None)
+    );
+}
+
+#[test]
+fn an_unreachable_dial_after_a_link_ended_waits_the_widened_pause() {
+    let mut redial_schedule = Some(build_running_redial_schedule(Duration::from_secs(1)));
+    let started_at = Instant::now();
+
+    let wait_result = wait_after_dial_failure(
+        &mut redial_schedule,
+        "download",
+        DialError::Unreachable(build_runtime_error("the server did not answer")),
+    );
+
+    let waited_duration = started_at.elapsed();
+    assert_eq!(
+        wait_result.map_err(|dial_failure| dial_failure.to_string()),
+        Ok(())
+    );
+    assert!(
+        waited_duration >= Duration::from_secs(2) && waited_duration < Duration::from_secs(3),
+        "{waited_duration:?}"
+    );
+}
+
+#[test]
+fn an_attempt_that_moved_no_bytes_past_the_redial_window_ends_the_run_with_its_error() {
+    let running_redial_schedule = build_running_redial_schedule(Duration::from_secs(119));
+    let mut redial_schedule = Some(running_redial_schedule);
+    let started_at = Instant::now();
+
+    let wait_result = wait_for_redial(
+        &mut redial_schedule,
+        false,
+        "upload",
+        build_runtime_error("the connection to the session ended"),
+    );
+
+    assert_eq!(
+        wait_result.map_err(|attempt_error| attempt_error.to_string()),
+        Err("the connection to the session ended".to_string())
+    );
+    assert_eq!(redial_schedule, Some(running_redial_schedule));
+    assert!(started_at.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn an_attempt_that_moved_bytes_starts_a_new_schedule_past_the_redial_window() {
+    let running_redial_schedule = build_running_redial_schedule(Duration::from_secs(119));
+    let mut redial_schedule = Some(running_redial_schedule);
+    let started_at = Instant::now();
+
+    let wait_result = wait_for_redial(
+        &mut redial_schedule,
+        true,
+        "upload",
+        build_runtime_error("the connection to the session ended"),
+    );
+
+    let waited_duration = started_at.elapsed();
+    assert_eq!(
+        wait_result.map_err(|attempt_error| attempt_error.to_string()),
+        Ok(())
+    );
+    assert!(
+        waited_duration >= Duration::from_secs(1) && waited_duration < Duration::from_secs(2),
+        "{waited_duration:?}"
+    );
+    let mut new_redial_schedule = redial_schedule.expect("a new schedule");
+    assert_ne!(new_redial_schedule, running_redial_schedule);
+    assert!(new_redial_schedule.schedule_next_dial(Instant::now()));
+}

@@ -1071,6 +1071,13 @@ to it runs it:
   `core:select-pane-target-left runs only in pane-placement mode; the client
   is in normal mode`, and exits 1.
   An action that closes a mode that is not open exits 0 and changes nothing.
+- `core:upload-clipboard-image`, `core:upload-pasted-files` and
+  `core:save-selected-download` read or write files on the client's machine.
+  The client refuses them from `actions run` in every mode, and only its own
+  keys and clicks run them: `koshi actions run upload-clipboard-image` prints
+  `command not permitted`, then `core:upload-clipboard-image reads or writes
+  files on this machine; it runs only from this terminal's own keys`, and
+  exits 1.
 - An action whose command needs arguments exits 2 and names the verb that
   takes them: `koshi actions run focus-tab` prints `koshi: invalid arguments:
   core:focus-tab takes arguments; run koshi focus-tab`.
@@ -1350,6 +1357,11 @@ her; her next command is not merely refused. Granting alice again on the same
 scope replaces her token and ends the connections the replaced token opened,
 the same way. A token that runs out on its own is different: it stops a new
 connection from opening and never interrupts one already attached.
+
+A revoke, and a token that runs out, also end every `koshi download` offer
+that waits for one of alice's terminals whose link dropped
+([Moving files](#moving-files)): that terminal cannot join again with the
+stopped token.
 
 The `koshi share list` columns read:
 
@@ -1755,6 +1767,109 @@ from your laptop with `koshi attach --remote` puts `hi` on your laptop's
 clipboard. The setting is off by default. [`koshi.kdl`](koshi.md#pane-clipboard-writes)
 lists every copy it covers and every copy it does not.
 
+### Moving files
+
+Three verbs copy files and folders between two machines. The
+[`file-transfer`](koshi.md#file-transfer) block of `koshi.kdl` sets where the
+copies land and when koshi asks first.
+
+`koshi download <path>...` in a pane offers files of the machine that holds
+the session to one terminal attached to that session. That terminal saves the
+copies in its download folder.
+
+1. Each path must be a file or a folder. A relative path starts in the
+   folder the command runs in.
+2. `--client <id>` names the terminal that receives. Without it, the
+   terminal whose input last reached the pane receives. If no terminal typed
+   in the pane, the only terminal that can receive receives.
+3. A terminal of the account that runs the session gets no copy. The verb
+   prints `report.pdf is already on this machine: /home/user/report.pdf`
+   and exits 0.
+4. The terminal that receives asks first: `desk sends report.pdf (2.1 MB) to
+   your Downloads folder`, with Save and Decline
+   ([keybinding.md](keybinding.md)). While it asks, the verb prints
+   `waiting for alice (laptop) to accept report.pdf` on standard error when
+   standard error is a terminal.
+5. The verb prints one line per saved entry,
+   `saved as report.pdf in the download folder of alice (laptop)`, and
+   exits 0. A decline prints `alice (laptop) declined report.pdf` and exits
+   1.
+6. If the link of the receiving terminal drops, the verb prints
+   `alice (laptop) disconnected; waiting for it to join again` on standard
+   error, and the offer waits for that terminal. When it joins again, the
+   verb prints `alice (laptop) joined again`, the terminal asks again, and a
+   copy that had started continues from the bytes it holds. If the terminal
+   leaves the session, does not join again within 24 hours, or its grant
+   expires or is revoked (`koshi share revoke`), the verb prints
+   `alice (laptop) left the session before report.pdf was saved` and exits 1.
+
+`koshi download <path>...` outside every pane needs `--remote`.
+
+`koshi download --remote <server> <remote path>... [--to <folder>]
+[--replace]` copies files and folders of the server into this machine's
+download folder, or into `--to`. It runs in any shell.
+
+1. A relative remote path starts in the home folder of the account that runs
+   the server's sessions.
+2. An entry of the same name in the destination folder is refused before the
+   first byte: `/home/user/Downloads/db.dump exists; add --replace to replace
+   it`. `--replace` replaces it. A folder is replaced whole.
+3. Each file arrives in `.<name>.koshi-partial` beside its destination, under
+   the name the server lists for it: of two files named `report.pdf`, the
+   second arrives as `report (2).pdf`. If a run stops, the next run of the
+   same command reads the list first, finds the partial copy of each listed
+   file, and sends the bytes it holds. The copy continues from there when
+   those bytes match the server's file.
+4. A run holds each top-level name it saves until it ends. A second run that
+   saves one of those names into the same folder is refused:
+   `/home/user/Downloads/.db.dump.koshi-partial is being written by another
+   koshi download`.
+5. Two entries where one has the partial name of the other are refused
+   before the first byte: `.a.koshi-partial is the name koshi gives the copy
+   of a while it downloads; download them in two runs`.
+6. The verb prints the path of each saved entry, one per line.
+
+`koshi upload --remote <server> <local path>...` copies files and folders of
+this machine into the uploads folder of the server, and prints the path of
+each copy there, one per line. It takes no destination. `koshi upload` with no
+`--remote` is refused:
+`koshi upload needs --remote; to send a file into a pane, drop it on the
+window`.
+
+Both `--remote` verbs need a token that reaches every session of the server.
+A token for one session is refused:
+`this token reaches one session; koshi download --remote needs a token for
+the whole machine`. A server that runs no session the token reaches is
+refused: `desk runs no session that this token reaches; start one there`.
+
+If the connection drops, the verb prints `koshi download: the connection to
+the session ended; dialing again` on standard error, and connects again in the
+same run to continue the copy. The first new dial goes out 1 second after the
+drop. Each dial that fails, and each connection that drops again before a new
+byte moved, doubles the pause before the next dial, up to 8 seconds: 1, 2, 4,
+8, then 8 seconds. A dial that cannot reach the server, or finds it restarting,
+counts as a failed dial. When the next pause would end 120 seconds or more
+after the drop, the verb stops and exits 1 with the last failure. A connection
+that moved new bytes before it dropped starts the count again. A refusal ends
+the verb at once, and so does a first dial that cannot reach the server.
+
+A new connection takes the copy over from the connection that dropped, also
+when the session has not seen that drop yet: the session stops the dropped
+connection, and the copy continues from the bytes the destination holds. If
+an upload finished on the session before the drop reached `koshi upload`, the
+new connection sends no byte, and the verb prints the paths that upload
+created.
+
+One copy holds at most 65,536 files and folders, and the list of their names
+takes at most 15,396,864 bytes of JSON. A larger copy is refused before the
+first byte: `the list of the files and folders takes more than 15396864 bytes,
+the most one transfer sends; send fewer files, or files with shorter names`.
+The same limits apply to a paste or a drop of files on the window.
+
+Progress goes to standard error only when standard error is a terminal:
+`report.pdf → alice (laptop): 45% · 2.1 MB/s`. Standard output gets only the
+lines above. A refusal or a failure exits 1 with its reason.
+
 ## Versions
 
 | Command | Result |
@@ -1828,6 +1943,7 @@ session directory   ok       sessions are advertised in /tmp/koshi-1000 (mode 70
 remote access       ok       koshi.kdl names no remote listen address, and this machine holds 0 standing grants                                                  -
 remote listener     ok       no koshi is running, so nothing is listening                                                                                        -
 remote connections  ok       no koshi is running, so nothing from another machine is connected                                                                   -
+uploads             ok       14 folders, 312 MB; each is deleted 30 days after it arrived                                                                        -
 ```
 
 The verdict column reads:
@@ -1857,9 +1973,11 @@ The checks run in this order:
 | `remote access` | `koshi.kdl`'s remote listen address, and how many access grants still stand |
 | `remote listener` | The address the running router read when it started, whether it serves on it, the fingerprint of the certificate it presents, and whether `koshi.kdl` names that address now |
 | `remote connections` | How many open connections the running router holds from another machine |
+| `uploads` | How many finished uploads the uploads folder of this machine holds, their size, and `koshi.kdl`'s `file-transfer.upload-cleanup-days` |
 
 The `router log file` and `session directory` rows report facts and rate
-nothing. The `remote connections` row reads `warn` when the running router
+nothing. The `uploads` row reads `warn` when the uploads folder could not be
+read, and rates nothing else. The `remote connections` row reads `warn` when the running router
 did not answer, and rates nothing else. The `session log file` row reads
 `warn` when `KOSHI` is set and the rest of the pane identity is missing or
 malformed. The `remote access` row rates one thing: it reads `warn` when the

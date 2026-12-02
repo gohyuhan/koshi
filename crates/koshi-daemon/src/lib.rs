@@ -49,3 +49,7 @@ pub(crate) mod runtime_file_keeper;
 /// The per-session server process: one session's panes and PTYs, served
 /// headlessly over that session's control socket.
 pub mod session_server;
+
+/// The router's deletion of old uploads from the uploads folder of this
+/// machine.
+pub(crate) mod upload_cleanup;

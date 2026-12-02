@@ -20,6 +20,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
+use koshi_core::byte_count::format_byte_count;
 use koshi_core::process::SpawnSpec;
 use koshi_core::text::format_counted_noun;
 use koshi_ipc::remote_tokens::TokenStore;
@@ -35,6 +36,7 @@ use koshi_link::ipc_client::SERVER_ANSWER_TIMEOUT_DURATION;
 use koshi_link::router_client::{query_running_router_remote_status, RunningRouterRemoteStatus};
 use koshi_observability::logging::{resolve_log_file_path, LogFileOwner};
 use koshi_paths::RuntimeDirectoryRule;
+use koshi_runtime::upload_receiver::{parse_upload_folder_name, UploadFolderName};
 
 /// What one check concluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +160,10 @@ const DOCTOR_CHECKS: &[DoctorCheck] = &[
         check_name: "remote connections",
         run_check: check_remote_connections,
     },
+    DoctorCheck {
+        check_name: "uploads",
+        run_check: check_uploads,
+    },
 ];
 
 /// The environment variable naming the program a new pane runs: `"SHELL"` on
@@ -238,6 +244,24 @@ pub struct DoctorContext {
     /// the one the `koshi.kdl` read at start names, as `koshi share grant`
     /// finds it. `None` when they agree, and when no router answered.
     pub remote_config_mismatch: Option<ConfigMismatch>,
+    /// The finished upload folders in the uploads folder of this machine and
+    /// the bytes of every file inside them, or the message naming why a folder
+    /// or a file could not be read. `None` when this machine reports no home
+    /// directory.
+    pub finished_uploads: Option<Result<FinishedUploads, String>>,
+    /// `koshi.kdl`'s `file-transfer.upload-cleanup-days` as the router's
+    /// cleaner reads it ([`koshi_link::config::resolve_upload_cleanup_days`]):
+    /// `None` keeps every upload.
+    pub upload_cleanup_days: Option<u32>,
+}
+
+/// How many finished uploads the uploads folder holds, and their size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinishedUploads {
+    /// The finished upload folders.
+    pub folder_count: usize,
+    /// The bytes of every file inside them.
+    pub byte_count: u64,
 }
 
 impl DoctorContext {
@@ -261,6 +285,8 @@ impl DoctorContext {
             Some(data_directory) => load_standing_grant_count(&data_directory, SystemTime::now()),
             None => Err("this machine reports no home directory".to_string()),
         };
+        let upload_cleanup_days =
+            koshi_link::config::resolve_upload_cleanup_days(&loaded_app_config);
         let router_remote_status = match runtime_directory.as_deref() {
             Some(runtime_directory) => query_running_router_remote_status(
                 runtime_directory,
@@ -326,8 +352,62 @@ impl DoctorContext {
             standing_grant_count,
             router_remote_status,
             remote_config_mismatch,
+            finished_uploads: koshi_paths::resolve_uploads_directory().map(|uploads_directory| {
+                measure_finished_uploads(&uploads_directory)
+                    .map_err(|measure_error| measure_error.to_string())
+            }),
+            upload_cleanup_days,
         }
     }
+}
+
+/// Count the finished upload folders in `uploads_directory`, the names
+/// [`parse_upload_folder_name`] reads as finished, and add up the bytes of
+/// every file inside them. A symbolic link counts its own size and is not
+/// followed. A missing folder holds no upload.
+///
+/// # Errors
+/// The OS error of a folder or a file that cannot be read.
+fn measure_finished_uploads(uploads_directory: &Path) -> std::io::Result<FinishedUploads> {
+    let mut finished_uploads = FinishedUploads {
+        folder_count: 0,
+        byte_count: 0,
+    };
+    let directory_entries = match std::fs::read_dir(uploads_directory) {
+        Ok(directory_entries) => directory_entries,
+        Err(read_error) if read_error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(finished_uploads);
+        }
+        Err(read_error) => return Err(read_error),
+    };
+    let mut measured_paths = Vec::new();
+    for directory_entry in directory_entries {
+        let directory_entry = directory_entry?;
+        let is_finished_upload = directory_entry
+            .file_name()
+            .to_str()
+            .is_some_and(|entry_name| {
+                matches!(
+                    parse_upload_folder_name(entry_name),
+                    Some(UploadFolderName::Finished { .. })
+                )
+            });
+        if is_finished_upload {
+            finished_uploads.folder_count += 1;
+            measured_paths.push(directory_entry.path());
+        }
+    }
+    while let Some(measured_path) = measured_paths.pop() {
+        let entry_metadata = measured_path.symlink_metadata()?;
+        if !entry_metadata.is_dir() {
+            finished_uploads.byte_count += entry_metadata.len();
+            continue;
+        }
+        for child_entry in std::fs::read_dir(&measured_path)? {
+            measured_paths.push(child_entry?.path());
+        }
+    }
+    Ok(finished_uploads)
 }
 
 fn load_standing_grant_count(
@@ -983,6 +1063,38 @@ fn format_single_line(message_text: String) -> String {
         return message_text;
     }
     message_text.replace(['\n', '\r'], " ")
+}
+
+/// The uploads check: how many finished uploads this machine holds, their
+/// size, and how long each stays.
+///
+/// 14 folders of 312 MB with `upload-cleanup-days 30` give the reason
+/// `14 folders, 312 MB; each is deleted 30 days after it arrived`.
+fn check_uploads(doctor_context: &DoctorContext) -> DoctorOutcome {
+    let Some(finished_uploads) = &doctor_context.finished_uploads else {
+        return build_no_home_directory_outcome("uploads");
+    };
+    let finished_uploads = match finished_uploads {
+        Ok(finished_uploads) => finished_uploads,
+        Err(measure_error) => {
+            return DoctorOutcome::build_warning_outcome(
+                format!("the uploads folder could not be read: {measure_error}"),
+                "make sure you own the koshi state directory",
+            );
+        }
+    };
+    let cleanup_description = match doctor_context.upload_cleanup_days {
+        Some(upload_cleanup_days) => format!(
+            "each is deleted {} after it arrived",
+            format_counted_noun(upload_cleanup_days as usize, "day", "days")
+        ),
+        None => "each is kept until you delete it".to_string(),
+    };
+    DoctorOutcome::build_success_outcome(format!(
+        "{}, {}; {cleanup_description}",
+        format_counted_noun(finished_uploads.folder_count, "folder", "folders"),
+        format_byte_count(finished_uploads.byte_count)
+    ))
 }
 
 /// The answer a check gives when this machine reports no home directory, so

@@ -6581,7 +6581,9 @@ fn a_chip_that_leaves_under_the_pointer_closes_the_tooltip() {
             client_id: ClientId::new(),
             color_index,
             label: format!("peer-{color_index}"),
-            origin: ClientOrigin::Remote,
+            origin: ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
             typed_pane_id: None,
             recent_input_pane_ids: Vec::new(),
         })

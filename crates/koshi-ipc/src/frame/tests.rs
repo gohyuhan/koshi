@@ -145,7 +145,9 @@ pub(crate) fn build_painted_frame() -> PaintedFrame {
                     client_id: ClientId::from_uuid(Uuid::from_u128(12)),
                     color_index: 0,
                     label: "bob".to_string(),
-                    origin: ClientOrigin::Remote,
+                    origin: ClientOrigin::Remote {
+                        has_whole_machine_grant: false,
+                    },
                     typed_pane_id: Some(pane_id),
                     recent_input_pane_ids: Vec::new(),
                 },
@@ -616,7 +618,7 @@ fn a_frame_encodes_to_the_shape_a_client_decodes() {
                         "client_id": "00000000-0000-0000-0000-00000000000c",
                         "color_index": 0,
                         "label": "bob",
-                        "origin": "Remote",
+                        "origin": { "Remote": { "has_whole_machine_grant": false } },
                         "typed_pane_id": "00000000-0000-0000-0000-000000000004",
                         "recent_input_pane_ids": []
                     },

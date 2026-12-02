@@ -64,7 +64,7 @@ mod tests;
 fn has_client_from_another_machine(client_discoveries: &[ClientDiscovery]) -> bool {
     client_discoveries
         .iter()
-        .any(|client_discovery| client_discovery.origin == ClientOrigin::Remote)
+        .any(|client_discovery| matches!(client_discovery.origin, ClientOrigin::Remote { .. }))
 }
 
 /// Refuse a `share` verb run in a pane of a session that a client on another
