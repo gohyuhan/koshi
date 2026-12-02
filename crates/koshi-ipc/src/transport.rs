@@ -85,11 +85,15 @@ use std::time::{Duration, Instant};
 use interprocess::local_socket as socket;
 #[cfg(unix)]
 use interprocess::local_socket::traits::Listener as _;
-use interprocess::local_socket::traits::{Stream as _, StreamCommon as _};
+#[cfg(unix)]
+use interprocess::local_socket::traits::Stream as _;
+use interprocess::local_socket::traits::StreamCommon as _;
 #[cfg(unix)]
 use interprocess::local_socket::{ConnectOptions, ListenerOptions};
 #[cfg(windows)]
-use interprocess::os::windows::named_pipe::{local_socket as pipe_socket, DuplexPipeStream};
+use interprocess::os::windows::named_pipe::{
+    local_socket as pipe_socket, pipe_mode, DuplexPipeStream,
+};
 #[cfg(windows)]
 use interprocess::os::windows::security_descriptor::{AsSecurityDescriptor, SecurityDescriptor};
 #[cfg(unix)]

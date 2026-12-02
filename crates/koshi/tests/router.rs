@@ -1172,32 +1172,52 @@ fn a_running_router_and_session_lock_their_runtime_folder_and_set_access_times_a
     let runtime_directory = build_test_runtime_directory();
     let _router_process =
         start_router_process(test_home_directory.path(), runtime_directory.path());
-    let mut connection = connect_to_router(runtime_directory.path());
-    let created_session = create_session(&mut connection);
-    let _session_processes = RunningSessions {
-        runtime_directory: runtime_directory.path().to_path_buf(),
-        session_addresses: vec![created_session.clone()],
-    };
-
-    // Each server set its access times 30 days after its own start, and both
-    // started less than a day before `checked_at`.
-    let checked_at = SystemTime::now();
-    let earliest_access_time = checked_at + common::EARLIEST_ACCESS_TIME_LEAD_DURATION;
-    let latest_access_time = checked_at + Duration::from_secs(30 * 24 * 60 * 60);
     let router_file_paths = [
         resolve_router_endpoint_path(runtime_directory.path()),
         resolve_router_program_file_path(runtime_directory.path()),
         Path::new(&compute_router_socket_address(runtime_directory.path())).to_path_buf(),
         resolve_router_lock_path(runtime_directory.path()),
     ];
+    // A read of a file on tmpfs sets its access time to now, so each access
+    // time is read before this test connects to the router.
+    let router_wait_deadline = Instant::now() + WAIT_DURATION;
+    for router_file_path in &router_file_paths {
+        loop {
+            let is_access_time_ahead = std::fs::symlink_metadata(router_file_path)
+                .and_then(|router_file_metadata| router_file_metadata.accessed())
+                .is_ok_and(|access_time| {
+                    access_time >= SystemTime::now() + common::EARLIEST_ACCESS_TIME_LEAD_DURATION
+                });
+            if is_access_time_ahead {
+                break;
+            }
+            assert!(
+                Instant::now() < router_wait_deadline,
+                "the router never set the access time of {} ahead",
+                router_file_path.display()
+            );
+            std::thread::sleep(POLL_INTERVAL_DURATION);
+        }
+    }
+    let router_checked_at = SystemTime::now();
+    let earliest_router_access_time =
+        router_checked_at + common::EARLIEST_ACCESS_TIME_LEAD_DURATION;
+    let latest_router_access_time = router_checked_at + Duration::from_secs(30 * 24 * 60 * 60);
     for router_file_path in &router_file_paths {
         let access_time = read_access_time(router_file_path);
         assert!(
-            (earliest_access_time..=latest_access_time).contains(&access_time),
+            (earliest_router_access_time..=latest_router_access_time).contains(&access_time),
             "{} has access time {access_time:?}",
             router_file_path.display()
         );
     }
+
+    let mut connection = connect_to_router(runtime_directory.path());
+    let created_session = create_session(&mut connection);
+    let _session_processes = RunningSessions {
+        runtime_directory: runtime_directory.path().to_path_buf(),
+        session_addresses: vec![created_session.clone()],
+    };
     let session_file_paths = [
         EndpointFile::resolve_endpoint_file_path(
             runtime_directory.path(),
@@ -1211,21 +1231,27 @@ fn a_running_router_and_session_lock_their_runtime_folder_and_set_access_times_a
     ];
     // The session starts its keeper right after it prints its ready line, and
     // the keeper's first pass sets the access time of one file after another.
-    let wait_deadline = Instant::now() + WAIT_DURATION;
+    let session_wait_deadline = Instant::now() + WAIT_DURATION;
     for session_file_path in &session_file_paths {
-        while read_access_time(session_file_path) < earliest_access_time {
+        while read_access_time(session_file_path)
+            < SystemTime::now() + common::EARLIEST_ACCESS_TIME_LEAD_DURATION
+        {
             assert!(
-                Instant::now() < wait_deadline,
+                Instant::now() < session_wait_deadline,
                 "the session never set the access time of {} ahead",
                 session_file_path.display()
             );
             std::thread::sleep(POLL_INTERVAL_DURATION);
         }
     }
+    let session_checked_at = SystemTime::now();
+    let earliest_session_access_time =
+        session_checked_at + common::EARLIEST_ACCESS_TIME_LEAD_DURATION;
+    let latest_session_access_time = session_checked_at + Duration::from_secs(30 * 24 * 60 * 60);
     for session_file_path in &session_file_paths {
         let access_time = read_access_time(session_file_path);
         assert!(
-            (earliest_access_time..=latest_access_time).contains(&access_time),
+            (earliest_session_access_time..=latest_session_access_time).contains(&access_time),
             "{} has access time {access_time:?}",
             session_file_path.display()
         );
