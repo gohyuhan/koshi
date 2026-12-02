@@ -33,9 +33,12 @@ fn a_dropped_folder_lists_itself_before_its_contents_in_name_order() {
     let dropped_file = drop_root.path().join("shot.png");
     std::fs::write(&dropped_file, b"png!").expect("write shot.png");
 
-    let transfer_inventory =
-        build_transfer_inventory(&[docs_folder, dropped_file], &AtomicBool::new(false))
-            .expect("the drop is listed");
+    let transfer_inventory = build_transfer_inventory(
+        &[docs_folder, dropped_file],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the drop is listed");
 
     assert_eq!(
         list_entry_rows(&transfer_inventory),
@@ -57,6 +60,21 @@ fn a_dropped_folder_lists_itself_before_its_contents_in_name_order() {
 }
 
 #[test]
+fn the_walk_records_a_step_for_each_named_path_and_each_folder_entry_read_and_walked() {
+    let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let docs_folder = drop_root.path().join("docs");
+    std::fs::create_dir(&docs_folder).expect("make docs");
+    std::fs::write(docs_folder.join("a.txt"), b"a").expect("write a.txt");
+    std::fs::write(docs_folder.join("b.txt"), b"b").expect("write b.txt");
+    let work_progress = WorkProgress::default();
+
+    build_transfer_inventory(&[docs_folder], &AtomicBool::new(false), &work_progress)
+        .expect("the inventory");
+
+    assert_eq!(work_progress.get_finished_step_count(), 5);
+}
+
+#[test]
 fn two_dropped_files_with_one_name_take_the_next_free_name() {
     let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
     std::fs::create_dir_all(drop_root.path().join("a")).expect("make a");
@@ -66,9 +84,12 @@ fn two_dropped_files_with_one_name_take_the_next_free_name() {
     std::fs::write(&first_path, b"1").expect("write the first");
     std::fs::write(&second_path, b"2").expect("write the second");
 
-    let transfer_inventory =
-        build_transfer_inventory(&[first_path, second_path], &AtomicBool::new(false))
-            .expect("the drop is listed");
+    let transfer_inventory = build_transfer_inventory(
+        &[first_path, second_path],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the drop is listed");
 
     assert_eq!(
         list_entry_rows(&transfer_inventory),
@@ -84,9 +105,12 @@ fn a_dropped_path_that_is_missing_or_names_no_file_is_refused() {
     let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
     let missing_path = drop_root.path().join("missing.png");
 
-    let missing_refusal =
-        build_transfer_inventory(std::slice::from_ref(&missing_path), &AtomicBool::new(false))
-            .expect_err("a missing path is refused");
+    let missing_refusal = build_transfer_inventory(
+        std::slice::from_ref(&missing_path),
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect_err("a missing path is refused");
     let TransferInventoryError::Unreadable { local_path, .. } = missing_refusal else {
         panic!("expected an unreadable path, got {missing_refusal:?}");
     };
@@ -99,8 +123,12 @@ fn a_dropped_path_that_is_missing_or_names_no_file_is_refused() {
         .expect("a path has a root")
         .to_path_buf();
     assert_eq!(
-        build_transfer_inventory(std::slice::from_ref(&root_path), &AtomicBool::new(false))
-            .expect_err("a root has no name"),
+        build_transfer_inventory(
+            std::slice::from_ref(&root_path),
+            &AtomicBool::new(false),
+            &WorkProgress::default()
+        )
+        .expect_err("a root has no name"),
         TransferInventoryError::NoName {
             local_path: root_path.display().to_string(),
         }
@@ -127,8 +155,12 @@ fn a_link_a_fifo_and_a_socket_inside_a_dropped_folder_are_skipped_and_counted() 
     let _socket_listener =
         std::os::unix::net::UnixListener::bind(docs_folder.join("sock")).expect("make the socket");
 
-    let transfer_inventory = build_transfer_inventory(&[docs_folder], &AtomicBool::new(false))
-        .expect("the drop is listed");
+    let transfer_inventory = build_transfer_inventory(
+        &[docs_folder],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the drop is listed");
 
     assert_eq!(
         list_entry_rows(&transfer_inventory),
@@ -151,8 +183,12 @@ fn a_dropped_fifo_is_refused_as_neither_a_file_nor_a_folder() {
     assert_eq!(unsafe { libc::mkfifo(fifo_text.as_ptr(), 0o600) }, 0);
 
     assert_eq!(
-        build_transfer_inventory(std::slice::from_ref(&fifo_path), &AtomicBool::new(false))
-            .expect_err("a FIFO is refused"),
+        build_transfer_inventory(
+            std::slice::from_ref(&fifo_path),
+            &AtomicBool::new(false),
+            &WorkProgress::default()
+        )
+        .expect_err("a FIFO is refused"),
         TransferInventoryError::NotFileOrFolder {
             local_path: fifo_path.display().to_string(),
         }
@@ -177,8 +213,12 @@ fn a_dropped_file_keeps_its_owner_execute_bit_and_its_modification_time() {
         .set_modified(modified_at)
         .expect("set its modification time");
 
-    let transfer_inventory = build_transfer_inventory(&[script_path], &AtomicBool::new(false))
-        .expect("the drop is listed");
+    let transfer_inventory = build_transfer_inventory(
+        &[script_path],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the drop is listed");
 
     let transfer_entry = &transfer_inventory.list_transfer_entries()[0];
     assert!(transfer_entry.is_owner_executable);
@@ -194,8 +234,12 @@ fn a_folder_nested_past_the_component_limit_is_refused_naming_its_path() {
     }
     std::fs::create_dir_all(&deepest_folder).expect("make the nested folders");
 
-    let refusal = build_transfer_inventory(&[drop_root.path().join("d")], &AtomicBool::new(false))
-        .expect_err("a path of 65 components is refused");
+    let refusal = build_transfer_inventory(
+        &[drop_root.path().join("d")],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect_err("a path of 65 components is refused");
 
     assert_eq!(
         refusal,
@@ -221,10 +265,20 @@ fn a_set_stop_flag_stops_the_walk_before_a_named_path_and_before_an_entry_inside
         list_byte_count: 1,
     };
 
-    let named_path_refusal = build_transfer_inventory(&[docs_folder.join("a.txt")], &should_stop)
-        .expect_err("the stop flag is set");
-    let folder_result =
-        add_folder_contents(&mut folder_inventory, &docs_folder, "docs", 1, &should_stop);
+    let named_path_refusal = build_transfer_inventory(
+        &[docs_folder.join("a.txt")],
+        &should_stop,
+        &WorkProgress::default(),
+    )
+    .expect_err("the stop flag is set");
+    let folder_result = add_folder_contents(
+        &mut folder_inventory,
+        &docs_folder,
+        "docs",
+        1,
+        &should_stop,
+        &WorkProgress::default(),
+    );
 
     assert_eq!(named_path_refusal, TransferInventoryError::Stopped);
     assert_eq!(folder_result, Err(TransferInventoryError::Stopped));
@@ -262,6 +316,7 @@ fn a_folder_read_past_the_entry_limit_stops_before_it_adds_an_entry() {
         "docs",
         1,
         &AtomicBool::new(false),
+        &WorkProgress::default(),
     );
     std::fs::write(docs_folder.join("b.txt"), b"b").expect("write b.txt");
     let mut refused_inventory = build_nearly_full_inventory();
@@ -271,6 +326,7 @@ fn a_folder_read_past_the_entry_limit_stops_before_it_adds_an_entry() {
         "docs",
         1,
         &AtomicBool::new(false),
+        &WorkProgress::default(),
     );
 
     assert_eq!(one_file_result, Ok(()));
@@ -333,9 +389,12 @@ fn a_walked_inventory_counts_the_bytes_of_its_encoded_list() {
     std::fs::create_dir_all(&docs_folder).expect("make the folder");
     std::fs::write(docs_folder.join("a.txt"), b"a").expect("write a.txt");
 
-    let transfer_inventory =
-        build_transfer_inventory(std::slice::from_ref(&docs_folder), &AtomicBool::new(false))
-            .expect("the inventory");
+    let transfer_inventory = build_transfer_inventory(
+        std::slice::from_ref(&docs_folder),
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the inventory");
 
     assert_eq!(
         transfer_inventory.list_byte_count,

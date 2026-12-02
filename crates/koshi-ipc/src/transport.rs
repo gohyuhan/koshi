@@ -23,7 +23,9 @@
 //!
 //! A binary frame with an empty payload, `80 00 00 00`, is a keepalive frame.
 //! [`FrameWriter::start_keepalive`](crate::transport::FrameWriter::start_keepalive)
-//! writes one whenever the writer is silent for the interval it names, and a
+//! writes one when the writer is silent for the interval it names and its
+//! side still works: its reader waits for a frame, or its work finished a
+//! step ([`WorkProgress`](crate::transport::WorkProgress)). A
 //! [`FrameReader`](crate::transport::FrameReader) that
 //! [`FrameReader::skip_keepalive_frames`](crate::transport::FrameReader::skip_keepalive_frames)
 //! set up reads past each one. Every other reader takes it as a binary frame.
@@ -73,7 +75,7 @@ use std::ops::{Deref, DerefMut};
 use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
@@ -818,6 +820,7 @@ impl Connection {
                 )),
                 is_closed: self.is_read_closed,
                 is_keepalive_skipped: false,
+                work_progress: None,
             },
             FrameWriter::from_writer_half(Box::new(LocalSocketWriter::from_send_half(writer_half))),
         )
@@ -1577,6 +1580,7 @@ pub fn build_frame_halves(
             reader_half,
             is_closed: Arc::new(AtomicBool::new(false)),
             is_keepalive_skipped: false,
+            work_progress: None,
         },
         FrameWriter::from_writer_half(writer_half),
     )
@@ -1591,6 +1595,9 @@ pub struct FrameReader {
     /// Set by [`FrameReader::skip_keepalive_frames`]. Every read after it
     /// reads past each keepalive frame.
     is_keepalive_skipped: bool,
+    /// Set by [`FrameReader::skip_keepalive_frames`]. Each read marks it
+    /// waiting for a frame until the read returns.
+    work_progress: Option<WorkProgress>,
 }
 
 impl FrameReader {
@@ -1622,11 +1629,78 @@ impl FrameReader {
     /// writes. Each read then gives the first other frame. Each keepalive
     /// frame's bytes count as bytes for the idle timeout.
     ///
+    /// From here on, `work_progress` reports this reader waiting for a frame
+    /// from the start of each read until the read returns
+    /// ([`WorkProgress::is_reader_waiting`]).
+    ///
     /// Example: the peer writes a keepalive frame, then `"hi"`.
     /// [`recv`](Self::recv) gives `"hi"`. Without this call it gives
     /// [`IpcError::UnexpectedBinaryFrame`].
-    pub fn skip_keepalive_frames(&mut self) {
+    pub fn skip_keepalive_frames(&mut self, work_progress: &WorkProgress) {
         self.is_keepalive_skipped = true;
+        self.work_progress = Some(work_progress.clone());
+    }
+
+    /// Mark the reader waiting for a frame, or done waiting, in its
+    /// [`WorkProgress`] when it has one.
+    fn set_reader_waiting(&self, is_reader_waiting: bool) {
+        if let Some(work_progress) = &self.work_progress {
+            work_progress
+                .shared_progress
+                .is_reader_waiting
+                .store(is_reader_waiting, Ordering::SeqCst);
+        }
+    }
+}
+
+/// What one side of a framed connection reports to the keepalive thread of
+/// its writer ([`FrameWriter::start_keepalive`]): how many steps of its work
+/// finished, and whether its reader waits for a frame. Clones share one
+/// report.
+///
+/// A step is one unit of work that ends: one block of a file read or hashed,
+/// one file created, synced or moved, or one folder entry listed.
+///
+/// Example: a side hashes 3 MiB of a file in 1 MiB blocks and records 3
+/// steps. Its keepalive thread sees the count move from 0 to 3.
+#[derive(Debug, Clone, Default)]
+pub struct WorkProgress {
+    /// The report every clone shares.
+    shared_progress: Arc<SharedWorkProgress>,
+}
+
+/// The report the clones of one [`WorkProgress`] share.
+#[derive(Debug, Default)]
+struct SharedWorkProgress {
+    /// The steps finished so far.
+    finished_step_count: AtomicU64,
+    /// Whether the side's reader is inside a read.
+    is_reader_waiting: AtomicBool,
+}
+
+impl WorkProgress {
+    /// Add 1 to the steps finished.
+    pub fn record_step(&self) {
+        self.shared_progress
+            .finished_step_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The steps finished so far.
+    #[must_use]
+    pub fn get_finished_step_count(&self) -> u64 {
+        self.shared_progress
+            .finished_step_count
+            .load(Ordering::Relaxed)
+    }
+
+    /// Whether the side's reader is inside a read
+    /// ([`FrameReader::skip_keepalive_frames`]).
+    #[must_use]
+    pub fn is_reader_waiting(&self) -> bool {
+        self.shared_progress
+            .is_reader_waiting
+            .load(Ordering::SeqCst)
     }
 }
 
@@ -1647,7 +1721,10 @@ impl FrameReader {
         if self.is_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_message(&mut self.reader_half, self.is_keepalive_skipped)
+        self.set_reader_waiting(true);
+        let read_result = read_message(&mut self.reader_half, self.is_keepalive_skipped);
+        self.set_reader_waiting(false);
+        read_result
     }
 
     /// Read one frame and parse it as an [`Answer`] carrying `Response`, as
@@ -1660,7 +1737,10 @@ impl FrameReader {
         if self.is_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_answer(&mut self.reader_half, self.is_keepalive_skipped)
+        self.set_reader_waiting(true);
+        let read_result = read_answer(&mut self.reader_half, self.is_keepalive_skipped);
+        self.set_reader_waiting(false);
+        read_result
     }
 
     /// Read one frame: a JSON frame parsed as `Message`, or a binary frame's
@@ -1673,7 +1753,10 @@ impl FrameReader {
         if self.is_closed.load(Ordering::SeqCst) {
             return Err(IpcError::Disconnected);
         }
-        read_message_or_binary(&mut self.reader_half, self.is_keepalive_skipped)
+        self.set_reader_waiting(true);
+        let read_result = read_message_or_binary(&mut self.reader_half, self.is_keepalive_skipped);
+        self.set_reader_waiting(false);
+        read_result
     }
 }
 
@@ -1819,27 +1902,48 @@ fn lock_frame_sink(shared_frame_sink: &Mutex<FrameSink>) -> MutexGuard<'_, Frame
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Write a keepalive frame, `80 00 00 00`, to `shared_frame_sink` each time
-/// no frame went out for `keepalive_interval`, until `stop_receiver` gets a
-/// stop or loses its sender, or a keepalive frame cannot be written.
+/// Write a keepalive frame, `80 00 00 00`, to `shared_frame_sink` when no
+/// frame went out for `keepalive_interval` and the side still works, until
+/// `stop_receiver` gets a stop or loses its sender, or a keepalive frame
+/// cannot be written.
+///
+/// The side works when its reader waits for a frame, or when
+/// `work_progress` counts a step that the previous check did not see. A
+/// check that finds neither writes nothing and checks again after half of
+/// `keepalive_interval`.
 ///
 /// Example: with a 10-second interval, a writer that sends a frame at 0 and
-/// at 4 seconds, then nothing, gets keepalive frames at 14, 24 and 34
-/// seconds.
+/// at 4 seconds, then nothing, while its side hashes a file, gets keepalive
+/// frames at 14, 24 and 34 seconds. If the hashing stops finishing blocks
+/// after 20 seconds, the check at 24 seconds still sees the steps of 14 to
+/// 20 seconds, and each check from 34 seconds on, every 5 seconds, writes
+/// nothing.
 fn write_keepalive_frames(
     shared_frame_sink: &Mutex<FrameSink>,
     keepalive_interval: Duration,
+    work_progress: &WorkProgress,
     stop_receiver: &mpsc::Receiver<()>,
 ) {
+    let mut checked_step_count = work_progress.get_finished_step_count();
+    let mut next_check_at = Instant::now();
     loop {
         let keepalive_due_at =
             lock_frame_sink(shared_frame_sink).last_frame_written_at + keepalive_interval;
-        let wait_duration = keepalive_due_at.saturating_duration_since(Instant::now());
+        let check_at = keepalive_due_at.max(next_check_at);
+        let wait_duration = check_at.saturating_duration_since(Instant::now());
         if stop_receiver.recv_timeout(wait_duration) != Err(mpsc::RecvTimeoutError::Timeout) {
             return;
         }
         let mut frame_sink = lock_frame_sink(shared_frame_sink);
         if frame_sink.last_frame_written_at + keepalive_interval > Instant::now() {
+            continue;
+        }
+        let finished_step_count = work_progress.get_finished_step_count();
+        let is_side_working =
+            finished_step_count != checked_step_count || work_progress.is_reader_waiting();
+        checked_step_count = finished_step_count;
+        if !is_side_working {
+            next_check_at = Instant::now() + keepalive_interval / 2;
             continue;
         }
         if frame_sink.send_binary_with_head(&[], &[]).is_err() {
@@ -1889,8 +1993,11 @@ impl FrameWriter {
     }
 
     /// Hand back this writer with a thread, named `koshi-keepalive`, that
-    /// writes a keepalive frame, `80 00 00 00`, each time the writer wrote no
-    /// frame for `keepalive_interval`. Each keepalive frame counts as a
+    /// writes a keepalive frame, `80 00 00 00`, when the writer wrote no
+    /// frame for `keepalive_interval` and `work_progress` reports the side
+    /// still working: its reader waits for a frame, or a step finished since
+    /// the previous check. A check that finds neither writes nothing and
+    /// checks again after half of `keepalive_interval`. Each keepalive frame counts as a
     /// frame: it sets [`get_last_frame_written_at`](Self::get_last_frame_written_at)
     /// and adds 4 to [`get_written_byte_count`](Self::get_written_byte_count).
     /// A frame and a keepalive frame never interleave their bytes.
@@ -1901,12 +2008,18 @@ impl FrameWriter {
     /// keepalive already runs comes back unchanged.
     ///
     /// Example: with an interval of 10 seconds, a writer silent for 25
-    /// seconds writes two keepalive frames, at 10 and 20 seconds.
+    /// seconds while its reader waits for a frame writes two keepalive
+    /// frames, at 10 and 20 seconds. A writer silent for 25 seconds whose
+    /// side records no step and reads nothing writes none.
     ///
     /// # Errors
     /// [`IpcError::Transport`] when the thread cannot start. The writer is
     /// dropped, and its half closes.
-    pub fn start_keepalive(self, keepalive_interval: Duration) -> Result<FrameWriter, IpcError> {
+    pub fn start_keepalive(
+        self,
+        keepalive_interval: Duration,
+        work_progress: &WorkProgress,
+    ) -> Result<FrameWriter, IpcError> {
         let frame_sink = match self.frame_sink_hold {
             FrameSinkHold::Owned(frame_sink) => frame_sink,
             kept_alive_hold @ FrameSinkHold::KeptAlive { .. } => {
@@ -1917,11 +2030,17 @@ impl FrameWriter {
         };
         let shared_frame_sink = Arc::new(Mutex::new(frame_sink));
         let thread_frame_sink = Arc::clone(&shared_frame_sink);
+        let thread_work_progress = work_progress.clone();
         let (stop_sender, stop_receiver) = mpsc::channel();
         let join_handle = std::thread::Builder::new()
             .name("koshi-keepalive".to_string())
             .spawn(move || {
-                write_keepalive_frames(&thread_frame_sink, keepalive_interval, &stop_receiver);
+                write_keepalive_frames(
+                    &thread_frame_sink,
+                    keepalive_interval,
+                    &thread_work_progress,
+                    &stop_receiver,
+                );
             })
             .map_err(convert_io_error)?;
         Ok(FrameWriter {

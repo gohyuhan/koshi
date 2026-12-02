@@ -33,7 +33,7 @@ use koshi_ipc::transfer::{
     validate_transfer_entries, OsFamily, TransferEntry, TransferEntryKind, TransferFailure,
     TransferId, TransferReceiverFrame, UploadRefusal,
 };
-use koshi_ipc::transport::{FrameReader, FrameWriter};
+use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
 use serde::{Deserialize, Serialize};
 
 use crate::transfer_receiver::{
@@ -208,9 +208,9 @@ impl OpenedUpload {
 /// `UploadOpened` answer.
 ///
 /// 1. Every staged file is opened at its held count, and the chunks and
-///    `EntryDone` frames are read until every file matched
-///    ([`receive_transfer_files`]).
-/// 2. Once every file matched, the staging folder moves to
+///    `EntryDone` frames are read until every file matched and the settle
+///    pass checked and synced it ([`receive_transfer_files`]).
+/// 2. Once every file is settled, the staging folder moves to
 ///    `<arrival stamp>-<first 8 hex of the id>`, the record names the
 ///    finished folder and the final paths ([`finish_upload`]), and
 ///    [`TransferReceiverFrame::UploadFinished`] names the final path of each
@@ -220,27 +220,33 @@ impl OpenedUpload {
 /// [`TransferReceiverFrame::TransferFailed`]. A `SendFailed` from the caller
 /// and a connection that ends are answered with nothing. Each one leaves the
 /// staging folder for a resume.
+///
+/// `work_progress` gets the steps of the hashing of held bytes and of the
+/// settle pass.
 pub(crate) fn receive_upload(
     mut frame_reader: FrameReader,
     mut frame_writer: FrameWriter,
     upload_request: &UploadRequest,
     uploads_directory: &Path,
     opened_upload: OpenedUpload,
+    work_progress: &WorkProgress,
 ) -> UploadOutcome {
-    let mut receiving_file_by_entry_index = match open_receiving_files(&opened_upload) {
-        Ok(receiving_file_by_entry_index) => receiving_file_by_entry_index,
-        Err(transfer_failure) => {
-            return build_upload_outcome(send_transfer_failure(
-                &mut frame_writer,
-                transfer_failure,
-            ));
-        }
-    };
+    let mut receiving_file_by_entry_index =
+        match open_receiving_files(&opened_upload, work_progress) {
+            Ok(receiving_file_by_entry_index) => receiving_file_by_entry_index,
+            Err(transfer_failure) => {
+                return build_upload_outcome(send_transfer_failure(
+                    &mut frame_writer,
+                    transfer_failure,
+                ));
+            }
+        };
     if let Err(transfer_receive_end) = receive_transfer_files(
         &mut frame_reader,
         &mut frame_writer,
         &upload_request.transfer_entries,
         &mut receiving_file_by_entry_index,
+        work_progress,
         |_| {},
     ) {
         return build_upload_outcome(transfer_receive_end);
@@ -302,10 +308,13 @@ fn build_upload_outcome(transfer_receive_end: TransferReceiveEnd) -> UploadOutco
 ///   bytes than the upload still needs.
 ///
 /// A fresh upload that is refused leaves no staging folder and no record.
+///
+/// `work_progress` gets a step for each entry created or read.
 pub(crate) fn open_upload(
     upload_request: &UploadRequest,
     upload_credential: &str,
     uploads_directory: &Path,
+    work_progress: &WorkProgress,
 ) -> Result<UploadOpening, UploadRefusal> {
     let entry_byte_count = validate_transfer_entries(&upload_request.transfer_entries)
         .map_err(|entry_error| UploadRefusal::InvalidEntries { entry_error })?;
@@ -341,7 +350,7 @@ pub(crate) fn open_upload(
                 upload_request,
             )?;
             let held_byte_count_by_entry =
-                read_held_byte_counts(&staging_directory, &staging_record)
+                read_held_byte_counts(&staging_directory, &staging_record, work_progress)
                     .map_err(refuse_unavailable)?;
             let held_byte_count: u64 = held_byte_count_by_entry.iter().sum();
             let needed_byte_count = entry_byte_count - held_byte_count;
@@ -387,6 +396,7 @@ pub(crate) fn open_upload(
                 &staging_directory,
                 &mut record_file,
                 free_byte_count,
+                work_progress,
             ) {
                 Ok((staging_record, held_byte_count_by_entry)) => {
                     Ok(UploadOpening::Opened(OpenedUpload {
@@ -507,7 +517,8 @@ fn write_upload_record(record_file: &mut File, upload_record: &UploadRecord) -> 
 
 /// Create the staging folder of a fresh upload, as [`open_upload`] states,
 /// and write its record to `record_file`. Hands back the record and a held
-/// count of `0` for every entry.
+/// count of `0` for every entry. `work_progress` gets a step for each entry
+/// created.
 ///
 /// # Errors
 /// [`UploadRefusal::NotEnoughSpace`] when `free_byte_count` is below the
@@ -520,6 +531,7 @@ fn create_staging_folder(
     staging_directory: &Path,
     record_file: &mut File,
     free_byte_count: u64,
+    work_progress: &WorkProgress,
 ) -> Result<(StagingRecord, Vec<u64>), UploadRefusal> {
     if free_byte_count < upload_request.total_byte_count {
         return Err(UploadRefusal::NotEnoughSpace {
@@ -550,6 +562,7 @@ fn create_staging_folder(
                 create_staged_file(&staged_path).map_err(refuse_unavailable)?;
             }
         }
+        work_progress.record_step();
     }
     let staging_record = StagingRecord {
         upload_credential: upload_credential.to_string(),
@@ -574,10 +587,12 @@ fn create_staged_file(staged_path: &Path) -> io::Result<File> {
 
 /// The bytes each staged file of `staging_record` holds, in entry order:
 /// `0` for a folder. A missing file is created empty, a missing folder is
-/// created, and a file longer than its entry is emptied.
+/// created, and a file longer than its entry is emptied. `work_progress`
+/// gets a step for each entry.
 fn read_held_byte_counts(
     staging_directory: &Path,
     staging_record: &StagingRecord,
+    work_progress: &WorkProgress,
 ) -> io::Result<Vec<u64>> {
     if staging_directory.symlink_metadata().is_err() {
         std::fs::create_dir(staging_directory)?;
@@ -589,6 +604,7 @@ fn read_held_byte_counts(
         .zip(&staging_record.staged_relative_paths)
     {
         let staged_path = staging_directory.join(staged_relative_path);
+        work_progress.record_step();
         if transfer_entry.entry_kind == TransferEntryKind::Folder {
             if staged_path.symlink_metadata().is_err() {
                 std::fs::create_dir(&staged_path)?;
@@ -621,13 +637,15 @@ fn read_held_byte_counts(
 
 /// The receiving state of every staged file of `opened_upload` at its held
 /// count, with the SHA-256 of its held bytes, keyed by entry index
-/// ([`ReceivingFile::from_path`]).
+/// ([`ReceivingFile::from_path`]). `work_progress` gets a step for each
+/// block hashed.
 ///
 /// # Errors
 /// [`TransferFailure::WriteFailed`] when a staged file cannot be opened or
 /// read.
 fn open_receiving_files(
     opened_upload: &OpenedUpload,
+    work_progress: &WorkProgress,
 ) -> Result<HashMap<u32, ReceivingFile>, TransferFailure> {
     let fail_write = |io_error: io::Error| TransferFailure::WriteFailed {
         error_detail: format_io_error_detail(&io_error),
@@ -645,8 +663,8 @@ fn open_receiving_files(
             continue;
         }
         let staged_path = opened_upload.staging_directory.join(staged_relative_path);
-        let receiving_file =
-            ReceivingFile::from_path(staged_path, held_byte_count).map_err(fail_write)?;
+        let receiving_file = ReceivingFile::from_path(staged_path, held_byte_count, work_progress)
+            .map_err(fail_write)?;
         let entry_index =
             u32::try_from(entry_index).map_err(|_| TransferFailure::InvalidEntryIndex {
                 entry_index: u32::MAX,

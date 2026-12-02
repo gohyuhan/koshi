@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::protocol::{IncomingResponse, IpcRequest, IpcRequestKind, IpcResult};
 use koshi_ipc::transfer::{start_transfer_keepalives, TransferFailure, TransferId, UploadRefusal};
-use koshi_ipc::transport::{FrameReader, FrameWriter};
+use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
 use koshi_runtime::transfer_inventory::TransferInventory;
 use koshi_runtime::transfer_sender::{send_transfer_files, FinishedTransfer, TransferSendError};
 
@@ -53,7 +53,9 @@ pub enum UploadSendError {
 ///    `report_held_byte_count` gets the bytes the session holds.
 /// 3. `UploadFinished` names the final paths.
 ///
-/// `should_stop` is read before each chunk.
+/// `should_stop` is read before each chunk. The keepalive frames go out
+/// while this side waits for the session or reads its files: each chunk read
+/// is a step of its [`WorkProgress`].
 ///
 /// # Errors
 /// [`UploadSendError`]: a refusal, a session error, held counts that do not
@@ -79,8 +81,10 @@ pub fn send_upload(
             },
         })
         .map_err(build_link_ended)?;
-    let mut frame_writer = start_transfer_keepalives(frame_reader, frame_writer, link_timeout_ms)
-        .map_err(build_link_ended)?;
+    let work_progress = WorkProgress::default();
+    let mut frame_writer =
+        start_transfer_keepalives(frame_reader, frame_writer, link_timeout_ms, &work_progress)
+            .map_err(build_link_ended)?;
     let held_byte_count_by_entry = match read_upload_open_answer(frame_reader, transfer_inventory)?
     {
         UploadOpenAnswer::Opened {
@@ -97,6 +101,7 @@ pub fn send_upload(
         transfer_inventory,
         held_byte_count_by_entry,
         should_stop,
+        &work_progress,
         report_held_byte_count,
     )
     .map_err(UploadSendError::Sending)?;

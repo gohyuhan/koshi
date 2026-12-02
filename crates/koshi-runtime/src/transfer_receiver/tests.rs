@@ -84,7 +84,7 @@ fn build_receiving_files(temporary_directory: &tempfile::TempDir) -> HashMap<u32
     std::fs::write(&file_path, b"").expect("a fresh file");
     HashMap::from([(
         0,
-        ReceivingFile::from_path(file_path, 0).expect("an empty file"),
+        ReceivingFile::from_path(file_path, 0, &WorkProgress::default()).expect("an empty file"),
     )])
 }
 
@@ -113,6 +113,7 @@ fn a_send_failure_after_a_chunk_reaches_the_receiver_when_the_sender_already_lef
         &mut frame_writer,
         &[build_file_entry("report.log", 4)],
         &mut receiving_file_by_entry_index,
+        &WorkProgress::default(),
         |_| {},
     );
 
@@ -142,6 +143,7 @@ fn a_chunk_past_the_declared_size_fails_the_transfer_and_tells_the_sender() {
         &mut frame_writer,
         &[build_file_entry("report.log", 4)],
         &mut receiving_file_by_entry_index,
+        &WorkProgress::default(),
         |_| {},
     );
 
@@ -172,7 +174,8 @@ fn reset_for_resume_keeps_equal_bytes_empties_on_zero_and_refuses_other_counts()
     let temporary_directory = tempfile::tempdir().expect("a temporary folder");
     let file_path = temporary_directory.path().join("report.log");
     std::fs::write(&file_path, b"abcdef").expect("a file");
-    let mut receiving_file = ReceivingFile::from_path(file_path.clone(), 6).expect("held");
+    let mut receiving_file =
+        ReceivingFile::from_path(file_path.clone(), 6, &WorkProgress::default()).expect("held");
     let held_sha256 = receiving_file.compute_held_sha256();
 
     receiving_file.reset_for_resume(6).expect("an equal count");
@@ -190,7 +193,7 @@ fn reset_for_resume_keeps_equal_bytes_empties_on_zero_and_refuses_other_counts()
     assert_eq!(receiving_file.get_held_byte_count(), 0);
     assert_eq!(
         receiving_file.compute_held_sha256(),
-        ReceivingFile::from_path(file_path.clone(), 0)
+        ReceivingFile::from_path(file_path.clone(), 0, &WorkProgress::default())
             .expect("an empty prefix")
             .compute_held_sha256()
     );
@@ -212,6 +215,7 @@ fn a_wrong_hash_restarts_the_file_once_and_a_second_wrong_hash_fails() {
             &mut frame_writer,
             &[build_file_entry("report.log", 2)],
             &mut receiving_file_by_entry_index,
+            &WorkProgress::default(),
             |held_byte_count| reported_byte_counts.push(held_byte_count),
         );
         (receive_result, reported_byte_counts)
@@ -278,7 +282,8 @@ fn start_resumed_receive(
     std::fs::write(&file_path, b"abc").expect("the held bytes");
     let mut receiving_file_by_entry_index = HashMap::from([(
         0,
-        ReceivingFile::from_path(file_path.clone(), 3).expect("a resumed file"),
+        ReceivingFile::from_path(file_path.clone(), 3, &WorkProgress::default())
+            .expect("a resumed file"),
     )]);
     std::fs::write(&file_path, disk_bytes).expect("the disk bytes");
     let (sender_connection, receiver_connection) = connect_test_socket_pair();
@@ -290,6 +295,7 @@ fn start_resumed_receive(
             &mut frame_writer,
             &[build_file_entry("report.log", 6)],
             &mut receiving_file_by_entry_index,
+            &WorkProgress::default(),
             |_| {},
         )
     });
@@ -469,7 +475,8 @@ proptest! {
 }
 
 #[test]
-fn a_received_file_is_open_only_from_its_first_chunk_until_its_entry_done() {
+fn a_received_file_is_open_only_from_its_first_chunk_until_its_entry_done_and_then_waits_for_the_settle_pass(
+) {
     let temporary_directory = tempfile::tempdir().expect("a temporary folder");
     let first_path = temporary_directory.path().join("a.log");
     let second_path = temporary_directory.path().join("b.log");
@@ -478,11 +485,13 @@ fn a_received_file_is_open_only_from_its_first_chunk_until_its_entry_done() {
     let mut receiving_file_by_entry_index = HashMap::from([
         (
             0,
-            ReceivingFile::from_path(first_path.clone(), 0).expect("an empty file"),
+            ReceivingFile::from_path(first_path.clone(), 0, &WorkProgress::default())
+                .expect("an empty file"),
         ),
         (
             1,
-            ReceivingFile::from_path(second_path.clone(), 0).expect("an empty file"),
+            ReceivingFile::from_path(second_path.clone(), 0, &WorkProgress::default())
+                .expect("an empty file"),
         ),
     ]);
     let (sender_connection, receiver_connection) = connect_test_socket_pair();
@@ -511,6 +520,7 @@ fn a_received_file_is_open_only_from_its_first_chunk_until_its_entry_done() {
         &mut frame_writer,
         &[build_file_entry("a.log", 2), build_file_entry("b.log", 2)],
         &mut receiving_file_by_entry_index,
+        &WorkProgress::default(),
         |_| {},
     );
 
@@ -524,8 +534,15 @@ fn a_received_file_is_open_only_from_its_first_chunk_until_its_entry_done() {
     );
     assert_eq!(std::fs::read(&first_path).expect("the file"), b"ab");
     assert!(receiving_file_by_entry_index[&0].open_file.is_none());
-    assert!(receiving_file_by_entry_index[&0].is_done);
+    assert_eq!(
+        receiving_file_by_entry_index[&0].receiving_stage,
+        ReceivingStage::AwaitingSettle
+    );
     assert!(receiving_file_by_entry_index[&1].open_file.is_none());
+    assert_eq!(
+        receiving_file_by_entry_index[&1].receiving_stage,
+        ReceivingStage::AwaitingBytes
+    );
 }
 
 #[test]
@@ -551,6 +568,7 @@ fn the_receive_ends_after_the_last_entry_done_while_the_sender_keeps_the_connect
         &mut frame_writer,
         &[build_file_entry("report.log", 2)],
         &mut receiving_file_by_entry_index,
+        &WorkProgress::default(),
         |_| {},
     );
 
@@ -559,5 +577,106 @@ fn the_receive_ends_after_the_last_entry_done_while_the_sender_keeps_the_connect
         std::fs::read(temporary_directory.path().join("report.log")).expect("the file"),
         b"ab"
     );
-    assert!(receiving_file_by_entry_index[&0].is_done);
+    assert_eq!(
+        receiving_file_by_entry_index[&0].receiving_stage,
+        ReceivingStage::Settled
+    );
+    assert!(receiving_file_by_entry_index[&0].open_file.is_none());
+}
+
+#[test]
+fn the_check_of_a_resumed_prefix_waits_until_every_entry_done_arrived_and_its_restart_follows_the_pass(
+) {
+    let temporary_directory = tempfile::tempdir().expect("a temporary folder");
+    let first_path = temporary_directory.path().join("a.log");
+    let second_path = temporary_directory.path().join("b.log");
+    std::fs::write(&first_path, b"abc").expect("the held bytes");
+    std::fs::write(&second_path, b"").expect("a fresh file");
+    let mut receiving_file_by_entry_index = HashMap::from([
+        (
+            0,
+            ReceivingFile::from_path(first_path.clone(), 3, &WorkProgress::default())
+                .expect("a resumed file"),
+        ),
+        (
+            1,
+            ReceivingFile::from_path(second_path.clone(), 0, &WorkProgress::default())
+                .expect("an empty file"),
+        ),
+    ]);
+    std::fs::write(&first_path, b"xyz").expect("the disk bytes change");
+    let (sender_connection, receiver_connection) = connect_test_socket_pair();
+    let (mut sender_reader, mut sender_writer) = sender_connection.split();
+    sender_reader.set_deadline(Some(std::time::Instant::now() + Duration::from_secs(10)));
+    let settle_progress = WorkProgress::default();
+    let thread_settle_progress = settle_progress.clone();
+    let receiving_thread = std::thread::spawn(move || {
+        let (mut frame_reader, mut frame_writer) = receiver_connection.split();
+        receive_transfer_files(
+            &mut frame_reader,
+            &mut frame_writer,
+            &[build_file_entry("a.log", 6), build_file_entry("b.log", 2)],
+            &mut receiving_file_by_entry_index,
+            &thread_settle_progress,
+            |_| {},
+        )
+    });
+    let send_entry = |sender_writer: &mut FrameWriter,
+                      entry_index: u32,
+                      byte_offset: u64,
+                      chunk_bytes: &[u8],
+                      file_bytes: &[u8]| {
+        sender_writer
+            .send_binary_with_head(
+                &build_transfer_chunk_frame_head(entry_index, byte_offset, true),
+                chunk_bytes,
+            )
+            .expect("a chunk");
+        sender_writer
+            .send(&TransferSenderFrame::EntryDone {
+                entry_index,
+                sha256: Sha256Digest::from_hasher(sha2::Sha256::new().chain_update(file_bytes)),
+            })
+            .expect("the entry done");
+    };
+
+    send_entry(&mut sender_writer, 0, 3, b"def", b"abcdef");
+    send_entry(&mut sender_writer, 1, 0, b"gh", b"gh");
+    let mut receiver_frames = Vec::new();
+    for _ in 0..3 {
+        receiver_frames.push(
+            sender_reader
+                .recv::<TransferReceiverFrame>()
+                .expect("a receiver frame"),
+        );
+    }
+    send_entry(&mut sender_writer, 0, 0, b"abcdef", b"abcdef");
+    receiver_frames.push(
+        sender_reader
+            .recv::<TransferReceiverFrame>()
+            .expect("the restarted chunk's answer"),
+    );
+
+    assert_eq!(
+        receiver_frames,
+        vec![
+            TransferReceiverFrame::ChunkTaken {
+                entry_index: 0,
+                held_byte_count: 6
+            },
+            TransferReceiverFrame::ChunkTaken {
+                entry_index: 1,
+                held_byte_count: 2
+            },
+            TransferReceiverFrame::EntryRestarted { entry_index: 0 },
+            TransferReceiverFrame::ChunkTaken {
+                entry_index: 0,
+                held_byte_count: 6
+            },
+        ]
+    );
+    assert_eq!(receiving_thread.join().expect("the receiver ends"), Ok(()));
+    assert_eq!(std::fs::read(&first_path).expect("the file"), b"abcdef");
+    assert_eq!(std::fs::read(&second_path).expect("the file"), b"gh");
+    assert_eq!(settle_progress.get_finished_step_count(), 3);
 }

@@ -134,7 +134,8 @@ pub struct Surface {
 ///   frames of kind 3 move file bytes. `OpenUpload`, `OpenDownload` and
 ///   `RequestDownload` carry `link_timeout_ms`. From those requests on, the
 ///   connection carries keepalive frames, binary frames with an empty
-///   payload, in both directions. 5 has none of them.
+///   payload, in both directions, from a side that waits or still finishes
+///   steps of its work. 5 has none of them.
 /// - The session's event stream carries `DownloadOffered` and
 ///   `DownloadOfferWithdrawn`. 5 has neither event.
 /// - The `Resync` event carries `download_offers`: every pane download

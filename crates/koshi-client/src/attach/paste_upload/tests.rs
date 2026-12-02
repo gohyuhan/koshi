@@ -1259,8 +1259,12 @@ fn the_question_card_names_the_size_the_files_and_what_was_skipped() {
     std::fs::create_dir_all(docs_folder.join("notes")).expect("the folders");
     std::fs::write(docs_folder.join("a.txt"), vec![1; 1500]).expect("a file");
     std::fs::write(docs_folder.join("notes").join("b.txt"), vec![1; 500]).expect("a file");
-    let folder_inventory =
-        build_transfer_inventory(&[docs_folder], &AtomicBool::new(false)).expect("the inventory");
+    let folder_inventory = build_transfer_inventory(
+        &[docs_folder],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the inventory");
 
     assert_eq!(
         format_question_card_text("My Docs", "desk", Some(&folder_inventory), false),
@@ -1295,8 +1299,12 @@ fn the_question_card_counts_the_links_a_folder_skipped() {
     std::fs::write(docs_folder.join("a.txt"), b"x").expect("a file");
     std::os::unix::fs::symlink("a.txt", docs_folder.join("link-1")).expect("a link");
     std::os::unix::fs::symlink("a.txt", docs_folder.join("link-2")).expect("a link");
-    let folder_inventory =
-        build_transfer_inventory(&[docs_folder], &AtomicBool::new(false)).expect("the inventory");
+    let folder_inventory = build_transfer_inventory(
+        &[docs_folder],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the inventory");
 
     assert_eq!(
         format_question_card_text("docs", "desk", Some(&folder_inventory), false),
@@ -1430,8 +1438,12 @@ fn build_two_file_inventory(
     let second_path = test_directory.path().join("b.log");
     std::fs::write(&first_path, vec![1; first_byte_count]).expect("a file");
     std::fs::write(&second_path, vec![1; second_byte_count]).expect("a file");
-    build_transfer_inventory(&[first_path, second_path], &AtomicBool::new(false))
-        .expect("the inventory")
+    build_transfer_inventory(
+        &[first_path, second_path],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the inventory")
 }
 
 #[test]

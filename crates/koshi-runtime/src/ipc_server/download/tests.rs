@@ -24,7 +24,7 @@ fn walk_offered_paths_names_the_first_entry_and_counts_each_named_path() {
     let (_source_folder, source_paths) = create_offered_paths();
 
     let (transfer_inventory, offer_summary) =
-        walk_offered_paths(&source_paths).expect("the paths walk");
+        walk_offered_paths(&source_paths, &WorkProgress::default()).expect("the paths walk");
 
     assert_eq!(
         offer_summary,
@@ -40,13 +40,13 @@ fn walk_offered_paths_names_the_first_entry_and_counts_each_named_path() {
 #[test]
 fn walk_offered_paths_refuses_a_relative_path_and_no_path() {
     assert_eq!(
-        walk_offered_paths(&["docs/report.pdf".to_string()]).map(|_| ()),
+        walk_offered_paths(&["docs/report.pdf".to_string()], &WorkProgress::default()).map(|_| ()),
         Err(DownloadPathsError::NotAbsolute {
             source_path: "docs/report.pdf".to_string(),
         })
     );
     assert_eq!(
-        walk_offered_paths(&[]).map(|_| ()),
+        walk_offered_paths(&[], &WorkProgress::default()).map(|_| ()),
         Err(DownloadPathsError::Walk(
             TransferInventoryError::InvalidEntries {
                 entry_error: koshi_ipc::transfer::TransferEntryError::NoEntries,
@@ -58,7 +58,8 @@ fn walk_offered_paths_refuses_a_relative_path_and_no_path() {
 #[test]
 fn validate_held_byte_counts_takes_empty_as_zero_and_refuses_counts_that_do_not_fit() {
     let (_source_folder, source_paths) = create_offered_paths();
-    let (transfer_inventory, _) = walk_offered_paths(&source_paths).expect("the paths walk");
+    let (transfer_inventory, _) =
+        walk_offered_paths(&source_paths, &WorkProgress::default()).expect("the paths walk");
     let file_or_folder_counts: Vec<(TransferEntryKind, u64)> = transfer_inventory
         .list_transfer_entries()
         .iter()

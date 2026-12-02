@@ -928,7 +928,8 @@ nothing is pasted. While the link to the session is lost, the card reads
 If the link stays up and no byte from the session arrives for
 `remote-link-timeout-ms`, the upload fails. While the session checks the bytes
 it already holds, it sends a keepalive frame every third of that time, and the
-upload waits.
+upload waits. If the session's disk stops answering, the keepalive frames
+stop, and the upload fails `remote-link-timeout-ms` after the last one.
 
 When the upload ends, the card closes, and one notification reports the
 result:

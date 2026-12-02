@@ -24,7 +24,7 @@ use koshi_ipc::transfer::{
     DownloadOfferUpdate, DownloadRefusal, TransferEntryKind, TransferFailure, TransferId,
     TransferReceiverFrame, TransferSenderFrame,
 };
-use koshi_ipc::transport::{Connection, FrameReader, FrameWriter};
+use koshi_ipc::transport::{Connection, FrameReader, FrameWriter, WorkProgress};
 use serde::de::IgnoredAny;
 
 use super::{request_dispatcher_response, Intake, ServedConnection};
@@ -158,13 +158,15 @@ impl DownloadPathsError {
 }
 
 /// The files at `source_paths`, each absolute, and what an offer of them
-/// holds.
+/// holds. `work_progress` gets a step for each entry walked
+/// ([`build_transfer_inventory`]).
 ///
 /// # Errors
 /// [`DownloadPathsError`]: a relative path, or a walk that fails, such as
 /// for no path at all.
 pub(super) fn walk_offered_paths(
     source_paths: &[String],
+    work_progress: &WorkProgress,
 ) -> Result<(TransferInventory, DownloadOfferSummary), DownloadPathsError> {
     let mut local_paths = Vec::with_capacity(source_paths.len());
     for source_path in source_paths {
@@ -176,8 +178,9 @@ pub(super) fn walk_offered_paths(
         }
         local_paths.push(local_path);
     }
-    let transfer_inventory = build_transfer_inventory(&local_paths, &AtomicBool::new(false))
-        .map_err(DownloadPathsError::Walk)?;
+    let transfer_inventory =
+        build_transfer_inventory(&local_paths, &AtomicBool::new(false), work_progress)
+            .map_err(DownloadPathsError::Walk)?;
     let first_entry = transfer_inventory
         .list_transfer_entries()
         .first()
@@ -210,17 +213,18 @@ pub(super) fn open_download_offer(
     connection_intake: &Intake,
     inbox_sender: &Sender<RuntimeEvent>,
 ) -> DownloadOpening<BoundOffer> {
-    let (transfer_inventory, offer_summary) = match walk_offered_paths(&source_paths) {
-        Ok(walked_paths) => walked_paths,
-        Err(paths_error) => {
-            return DownloadOpening::Answered(build_download_refusal(
-                request_id,
-                DownloadRefusal::PathsRefused {
-                    error_detail: paths_error.to_string(),
-                },
-            ))
-        }
-    };
+    let (transfer_inventory, offer_summary) =
+        match walk_offered_paths(&source_paths, &WorkProgress::default()) {
+            Ok(walked_paths) => walked_paths,
+            Err(paths_error) => {
+                return DownloadOpening::Answered(build_download_refusal(
+                    request_id,
+                    DownloadRefusal::PathsRefused {
+                        error_detail: paths_error.to_string(),
+                    },
+                ))
+            }
+        };
     let (update_sender, update_receiver) = mpsc::channel();
     let pending_progress = PendingOfferProgress::default();
     let offer_binding_id = NEXT_OFFER_BINDING_ID.fetch_add(1, Ordering::Relaxed);
@@ -352,7 +356,8 @@ pub(super) fn stream_download_offer_updates(
 /// 5. The `DownloadOpened` answer is written here.
 ///
 /// Every step after 2 that does not open the download tells the dispatcher
-/// the transfer ended.
+/// the transfer ended. `work_progress` gets the steps of the walk of step 3.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open_offered_download(
     frame_writer: &mut FrameWriter,
     request_id: Option<u64>,
@@ -361,6 +366,7 @@ pub(super) fn open_offered_download(
     handshake: &Handshake,
     served_connection: &ServedConnection,
     inbox_sender: &Sender<RuntimeEvent>,
+    work_progress: &WorkProgress,
 ) -> DownloadOpening<OpenedTransfer> {
     let connection_intake = &served_connection.intake;
     let connection_number = served_connection.connection_number;
@@ -408,7 +414,7 @@ pub(super) fn open_offered_download(
     };
     let transfer_inventory = match opened_download.transfer_inventory {
         Some(transfer_inventory) => transfer_inventory,
-        None => match walk_offered_paths(&opened_download.source_paths) {
+        None => match walk_offered_paths(&opened_download.source_paths, work_progress) {
             Ok((transfer_inventory, _)) => Arc::new(transfer_inventory),
             Err(paths_error) => {
                 let error_detail = paths_error.to_string();
@@ -483,6 +489,8 @@ fn validate_held_byte_counts(
 ///    answers [`DownloadRefusal::PathsRefused`].
 /// 4. The `DownloadListed` answer is written here
 ///    ([`open_listed_download`] reads the caller's next frame).
+///
+/// `work_progress` gets the steps of the walk.
 pub(super) fn list_requested_download(
     frame_writer: &mut FrameWriter,
     request_id: Option<u64>,
@@ -490,6 +498,7 @@ pub(super) fn list_requested_download(
     remote_paths: &[String],
     handshake: &Handshake,
     home_directory: Option<&Path>,
+    work_progress: &WorkProgress,
 ) -> DownloadOpening<ListedDownload> {
     let has_whole_machine_grant = handshake
         .get_remote_caller()
@@ -520,7 +529,7 @@ pub(super) fn list_requested_download(
         };
         source_paths.push(home_directory.join(remote_path_buf).display().to_string());
     }
-    let transfer_inventory = match walk_offered_paths(&source_paths) {
+    let transfer_inventory = match walk_offered_paths(&source_paths, work_progress) {
         Ok((transfer_inventory, _)) => transfer_inventory,
         Err(paths_error) => {
             return DownloadOpening::Answered(build_download_refusal(
@@ -553,17 +562,21 @@ pub(super) fn list_requested_download(
 ///
 /// `None` when the caller's frame is any other frame, such as
 /// `TransferFailed`, or the read or the write fails. The connection then
-/// ends.
+/// ends. `work_progress` gets a step for each block hashed.
 pub(super) fn open_listed_download(
     frame_reader: &mut FrameReader,
     frame_writer: &mut FrameWriter,
     listed_download: ListedDownload,
+    work_progress: &WorkProgress,
 ) -> Option<OpenedTransfer> {
     let Ok(TransferReceiverFrame::HeldPrefixes { held_prefixes }) = frame_reader.recv() else {
         return None;
     };
-    let held_byte_count_by_entry =
-        compute_held_byte_count_by_entry(&listed_download.transfer_inventory, &held_prefixes);
+    let held_byte_count_by_entry = compute_held_byte_count_by_entry(
+        &listed_download.transfer_inventory,
+        &held_prefixes,
+        work_progress,
+    );
     frame_writer
         .send(&TransferSenderFrame::HeldBytesAccepted {
             held_byte_count_by_entry: held_byte_count_by_entry.clone(),
@@ -607,7 +620,8 @@ fn write_download_opened(
 /// For an offer, each `ChunkTaken` goes to the offer's `koshi download`
 /// connection as `Progress`, and the dispatcher reads how the transfer of
 /// `served_connection` ended
-/// ([`RuntimeEvent::IpcDownloadTransferEnded`]).
+/// ([`RuntimeEvent::IpcDownloadTransferEnded`]). `work_progress` gets a
+/// step for each chunk read.
 pub(super) fn send_download(
     mut frame_reader: FrameReader,
     mut frame_writer: FrameWriter,
@@ -615,6 +629,7 @@ pub(super) fn send_download(
     opened_transfer: OpenedTransfer,
     granted_identity: Option<&str>,
     inbox_sender: &Sender<RuntimeEvent>,
+    work_progress: &WorkProgress,
 ) {
     let entry_count = opened_transfer
         .transfer_inventory
@@ -637,6 +652,7 @@ pub(super) fn send_download(
         &opened_transfer.transfer_inventory,
         opened_transfer.held_byte_count_by_entry,
         &opened_transfer.transfer_stop,
+        work_progress,
         |held_byte_count| {
             if let Some(offer_binding) = &offer_binding {
                 offer_binding.send_update(DownloadOfferUpdate::Progress { held_byte_count });

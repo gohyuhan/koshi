@@ -878,8 +878,9 @@ pub enum IpcRequestKind {
         /// The caller's link timeout in milliseconds: its `remote-link-timeout-ms`
         /// on a connection to another machine, and `None` on this machine. After
         /// this request, both sides read past every keepalive frame on the
-        /// connection, and with a value each side writes one whenever it has
-        /// written nothing for a third of it
+        /// connection, and with a value each side writes one when it has
+        /// written nothing for a third of it and still waits for the other
+        /// side or finishes steps of its work
         /// ([`FrameWriter::start_keepalive`](crate::transport::FrameWriter::start_keepalive)).
         /// A value below `1000` is refused with [`IpcErrorCode::RequestFailed`].
         #[serde(deserialize_with = "Option::deserialize")]
@@ -934,8 +935,9 @@ pub enum IpcRequestKind {
         /// The caller's link timeout in milliseconds: its `remote-link-timeout-ms`
         /// on a connection to another machine, and `None` on this machine. After
         /// this request, both sides read past every keepalive frame on the
-        /// connection, and with a value each side writes one whenever it has
-        /// written nothing for a third of it
+        /// connection, and with a value each side writes one when it has
+        /// written nothing for a third of it and still waits for the other
+        /// side or finishes steps of its work
         /// ([`FrameWriter::start_keepalive`](crate::transport::FrameWriter::start_keepalive)).
         /// A value below `1000` is refused with [`IpcErrorCode::RequestFailed`].
         #[serde(deserialize_with = "Option::deserialize")]
@@ -976,8 +978,9 @@ pub enum IpcRequestKind {
         /// The caller's link timeout in milliseconds: its `remote-link-timeout-ms`
         /// on a connection to another machine, and `None` on this machine. After
         /// this request, both sides read past every keepalive frame on the
-        /// connection, and with a value each side writes one whenever it has
-        /// written nothing for a third of it
+        /// connection, and with a value each side writes one when it has
+        /// written nothing for a third of it and still waits for the other
+        /// side or finishes steps of its work
         /// ([`FrameWriter::start_keepalive`](crate::transport::FrameWriter::start_keepalive)).
         /// A value below `1000` is refused with [`IpcErrorCode::RequestFailed`].
         #[serde(deserialize_with = "Option::deserialize")]

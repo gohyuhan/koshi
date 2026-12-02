@@ -38,7 +38,11 @@ fn a_held_prefix_counts_only_when_its_bytes_match_the_file() {
     ];
     for (held_prefixes, expected_held_byte_counts) in cases {
         assert_eq!(
-            compute_held_byte_count_by_entry(&transfer_inventory, &held_prefixes),
+            compute_held_byte_count_by_entry(
+                &transfer_inventory,
+                &held_prefixes,
+                &WorkProgress::default()
+            ),
             expected_held_byte_counts,
             "{held_prefixes:?}"
         );
@@ -51,23 +55,75 @@ fn a_folder_or_a_file_that_shrank_after_the_walk_holds_nothing() {
     let docs_folder = source_folder.path().join("docs");
     std::fs::create_dir(&docs_folder).expect("make docs");
     std::fs::write(docs_folder.join("a.txt"), b"abcdef").expect("write a.txt");
-    let transfer_inventory =
-        build_transfer_inventory(std::slice::from_ref(&docs_folder), &AtomicBool::new(false))
-            .expect("an inventory");
+    let transfer_inventory = build_transfer_inventory(
+        std::slice::from_ref(&docs_folder),
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("an inventory");
     std::fs::write(docs_folder.join("a.txt"), b"ab").expect("shrink a.txt");
 
     assert_eq!(
         compute_held_byte_count_by_entry(
             &transfer_inventory,
             &[build_held_prefix(0, b""), build_held_prefix(1, b"abc"),],
+            &WorkProgress::default(),
         ),
         vec![0, 0]
     );
     std::fs::write(docs_folder.join("a.txt"), b"abcdef").expect("restore a.txt");
     assert_eq!(
-        compute_held_byte_count_by_entry(&transfer_inventory, &[build_held_prefix(1, b"abc")],),
+        compute_held_byte_count_by_entry(
+            &transfer_inventory,
+            &[build_held_prefix(1, b"abc")],
+            &WorkProgress::default(),
+        ),
         vec![0, 3]
     );
+}
+
+#[test]
+fn the_check_and_the_send_of_held_bytes_record_a_step_for_each_block_read() {
+    let file_bytes = vec![7u8; MAX_TRANSFER_CHUNK_BYTE_COUNT * 5 / 2];
+    let transfer_inventory =
+        build_held_bytes_inventory("report.bin", file_bytes.clone()).expect("an inventory");
+    let check_progress = WorkProgress::default();
+
+    let held_byte_count_by_entry = compute_held_byte_count_by_entry(
+        &transfer_inventory,
+        &[build_held_prefix(0, &file_bytes)],
+        &check_progress,
+    );
+
+    assert_eq!(held_byte_count_by_entry, vec![file_bytes.len() as u64]);
+    assert_eq!(check_progress.get_finished_step_count(), 3);
+    let (mut receiver_connection, sender_connection) =
+        koshi_test_support::fixtures::connect_test_socket_pair();
+    receiver_connection
+        .send(&TransferReceiverFrame::DownloadFinished {
+            saved_names: vec!["report.bin".to_string()],
+        })
+        .expect("write the finish frame");
+    let (mut frame_reader, mut frame_writer) = sender_connection.split();
+    let send_progress = WorkProgress::default();
+
+    let send_result = send_transfer_files(
+        &mut frame_reader,
+        &mut frame_writer,
+        &transfer_inventory,
+        held_byte_count_by_entry,
+        &AtomicBool::new(false),
+        &send_progress,
+        |_| {},
+    );
+
+    assert_eq!(
+        send_result,
+        Ok(FinishedTransfer::Download {
+            saved_names: vec!["report.bin".to_string()]
+        })
+    );
+    assert_eq!(send_progress.get_finished_step_count(), 3);
 }
 
 #[test]
@@ -90,6 +146,7 @@ fn a_receiver_that_failed_and_closed_before_the_chunk_gives_its_failure_not_a_li
         &transfer_inventory,
         vec![0],
         &AtomicBool::new(false),
+        &WorkProgress::default(),
         |_| {},
     );
 
@@ -106,9 +163,12 @@ fn two_readers_of_one_held_file_each_read_their_own_bytes() {
     let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
     let file_path = drop_root.path().join("report.log");
     std::fs::write(&file_path, b"abcdef").expect("write the file");
-    let transfer_inventory =
-        build_transfer_inventory(std::slice::from_ref(&file_path), &AtomicBool::new(false))
-            .expect("the inventory");
+    let transfer_inventory = build_transfer_inventory(
+        std::slice::from_ref(&file_path),
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the inventory");
     let mut first_reader = open_entry_source(&transfer_inventory.entry_sources[0])
         .expect("the first reader")
         .expect("a file");

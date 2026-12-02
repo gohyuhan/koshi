@@ -242,7 +242,12 @@ fn run_upload_against_fake_receiver(
 fn build_single_file_inventory(drop_root: &Path, file_bytes: &[u8]) -> TransferInventory {
     let file_path = drop_root.join("shot.png");
     std::fs::write(&file_path, file_bytes).expect("write shot.png");
-    build_transfer_inventory(&[file_path], &AtomicBool::new(false)).expect("the drop is listed")
+    build_transfer_inventory(
+        &[file_path],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the drop is listed")
 }
 
 #[test]
@@ -254,9 +259,12 @@ fn a_fresh_upload_sends_every_byte_in_chunks_and_hands_back_the_final_paths() {
     std::fs::write(docs_folder.join("empty.txt"), b"").expect("write empty.txt");
     let big_path = drop_root.path().join("big.bin");
     std::fs::write(&big_path, &big_bytes).expect("write big.bin");
-    let upload_inventory =
-        build_transfer_inventory(&[big_path, docs_folder], &AtomicBool::new(false))
-            .expect("the drop is listed");
+    let upload_inventory = build_transfer_inventory(
+        &[big_path, docs_folder],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the drop is listed");
 
     let (send_result, reported_held_byte_counts, received_upload) =
         run_upload_against_fake_receiver(
@@ -606,9 +614,12 @@ fn a_file_inside_a_dropped_folder_that_vanished_cannot_be_read() {
     let docs_folder = drop_root.path().join("docs");
     std::fs::create_dir(&docs_folder).expect("make docs");
     std::fs::write(docs_folder.join("a.txt"), b"a").expect("write a.txt");
-    let upload_inventory =
-        build_transfer_inventory(std::slice::from_ref(&docs_folder), &AtomicBool::new(false))
-            .expect("the drop is listed");
+    let upload_inventory = build_transfer_inventory(
+        std::slice::from_ref(&docs_folder),
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the drop is listed");
     std::fs::remove_file(docs_folder.join("a.txt")).expect("delete a.txt");
 
     let (send_result, _, received_upload) = run_upload_against_fake_receiver(

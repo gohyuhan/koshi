@@ -71,7 +71,12 @@ fn open_upload_refusal(
     upload_credential: &str,
     uploads_directory: &Path,
 ) -> UploadRefusal {
-    match open_upload(upload_request, upload_credential, uploads_directory) {
+    match open_upload(
+        upload_request,
+        upload_credential,
+        uploads_directory,
+        &WorkProgress::default(),
+    ) {
         Ok(_) => panic!("the upload opened"),
         Err(upload_refusal) => upload_refusal,
     }
@@ -84,7 +89,12 @@ fn open_staging_upload(
     upload_credential: &str,
     uploads_directory: &Path,
 ) -> OpenedUpload {
-    match open_upload(upload_request, upload_credential, uploads_directory) {
+    match open_upload(
+        upload_request,
+        upload_credential,
+        uploads_directory,
+        &WorkProgress::default(),
+    ) {
         Ok(UploadOpening::Opened(opened_upload)) => opened_upload,
         Ok(UploadOpening::AlreadyFinished { remote_paths }) => {
             panic!("the upload finished before: {remote_paths:?}")
@@ -129,6 +139,7 @@ fn start_receiving_upload(
             &thread_upload_request,
             &thread_uploads_directory,
             opened_upload,
+            &WorkProgress::default(),
         )
     });
     let (frame_reader, frame_writer) = sender_connection.split();
@@ -357,6 +368,37 @@ fn a_resumed_upload_hands_back_the_bytes_each_file_holds_and_finishes_from_there
 }
 
 #[test]
+fn opening_a_fresh_upload_and_resuming_it_record_a_step_for_each_entry() {
+    let uploads_root = TempDir::new().expect("make a temporary folder");
+    let uploads_directory = uploads_root.path().join("uploads");
+    let upload_request = build_upload_request(vec![
+        build_folder_entry("docs"),
+        build_file_entry("docs/a.txt", 1),
+        build_file_entry("b.txt", 1),
+    ]);
+
+    for opening_number in 1..=2 {
+        let work_progress = WorkProgress::default();
+        let upload_opening = open_upload(
+            &upload_request,
+            TEST_UPLOAD_CREDENTIAL,
+            &uploads_directory,
+            &work_progress,
+        )
+        .expect("the upload opens");
+        let UploadOpening::Opened(opened_upload) = upload_opening else {
+            panic!("opening {opening_number} did not open the staging folder");
+        };
+        assert_eq!(
+            work_progress.get_finished_step_count(),
+            3,
+            "opening {opening_number}"
+        );
+        drop(opened_upload);
+    }
+}
+
+#[test]
 fn a_resume_empties_a_staged_file_longer_than_its_entry() {
     let uploads_root = TempDir::new().expect("make a temporary folder");
     let uploads_directory = uploads_root.path().join("uploads");
@@ -548,9 +590,12 @@ fn a_finished_upload_opened_again_hands_back_its_final_paths() {
         }
     );
 
-    let Ok(UploadOpening::AlreadyFinished { remote_paths }) =
-        open_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory)
-    else {
+    let Ok(UploadOpening::AlreadyFinished { remote_paths }) = open_upload(
+        &upload_request,
+        TEST_UPLOAD_CREDENTIAL,
+        &uploads_directory,
+        &WorkProgress::default(),
+    ) else {
         panic!("the finished upload opened as another state");
     };
     assert_eq!(remote_paths, finished_paths);
@@ -608,9 +653,12 @@ fn a_finished_record_whose_folder_keeps_the_staging_name_moves_it_and_reports_it
     .expect("write the finished record");
     drop(record_file);
 
-    let Ok(UploadOpening::AlreadyFinished { remote_paths }) =
-        open_upload(&upload_request, TEST_UPLOAD_CREDENTIAL, &uploads_directory)
-    else {
+    let Ok(UploadOpening::AlreadyFinished { remote_paths }) = open_upload(
+        &upload_request,
+        TEST_UPLOAD_CREDENTIAL,
+        &uploads_directory,
+        &WorkProgress::default(),
+    ) else {
         panic!("the finished upload opened as another state");
     };
 

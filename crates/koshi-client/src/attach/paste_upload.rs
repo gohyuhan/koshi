@@ -44,7 +44,7 @@ use koshi_core::utc_time::format_utc_basic_stamp;
 use koshi_ipc::protocol::{ConnectionToken, IncomingResponse, IpcRequest, IpcRequestKind};
 use koshi_ipc::router::SessionSelector;
 use koshi_ipc::transfer::{OsFamily, TransferEntryKind, TransferId, TransferStop};
-use koshi_ipc::transport::{FrameReader, FrameWriter};
+use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
 use koshi_link::error::CliError;
 use koshi_link::ipc_client;
 use koshi_link::remote_client::{open_ticket_transfer_connection, DialError};
@@ -1789,7 +1789,11 @@ fn classify_pasted_paths(
     }
     let _ = incoming_sender.send(Incoming::PasteUpload(PasteUploadEvent::Counted {
         upload_serial,
-        inventory_result: build_transfer_inventory(local_paths, should_stop),
+        inventory_result: build_transfer_inventory(
+            local_paths,
+            should_stop,
+            &WorkProgress::default(),
+        ),
     }));
 }
 

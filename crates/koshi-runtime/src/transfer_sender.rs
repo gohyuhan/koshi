@@ -15,7 +15,7 @@ use koshi_ipc::transfer::{
     build_transfer_chunk_frame_head, HeldPrefix, Sha256Digest, TransferEntry, TransferEntryKind,
     TransferFailure, TransferReceiverFrame, TransferSenderFrame, MAX_TRANSFER_CHUNK_BYTE_COUNT,
 };
-use koshi_ipc::transport::{FrameReader, FrameWriter};
+use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
 use sha2::Digest;
 
 use crate::transfer_inventory::{EntrySource, TransferInventory};
@@ -103,6 +103,8 @@ struct TransferSending<'transfer> {
     restarted_entry_indexes: VecDeque<usize>,
     /// The buffer one chunk is read into.
     chunk_bytes: Vec<u8>,
+    /// Gets a step for each chunk read from a source file.
+    work_progress: &'transfer WorkProgress,
 }
 
 /// Send every byte of `transfer_inventory` that the receiver does not hold,
@@ -126,7 +128,8 @@ struct TransferSending<'transfer> {
 /// 4. `UploadFinished` or `DownloadFinished` after every file's `EntryDone`
 ///    ends the transfer.
 ///
-/// `should_stop` is read before each chunk. A chunk or `EntryDone` that
+/// `should_stop` is read before each chunk. `work_progress` gets a step for
+/// each chunk read from a source file, sent or held. A chunk or `EntryDone` that
 /// cannot be written reads the frames the receiver wrote before the
 /// connection ended: a `TransferFailed` among them gives
 /// [`TransferSendError::Failed`], and the end of the connection gives
@@ -142,6 +145,7 @@ pub fn send_transfer_files(
     transfer_inventory: &TransferInventory,
     held_byte_count_by_entry: Vec<u64>,
     should_stop: &AtomicBool,
+    work_progress: &WorkProgress,
     mut report_held_byte_count: impl FnMut(u64),
 ) -> Result<FinishedTransfer, TransferSendError> {
     let entry_count = transfer_inventory.transfer_entries.len();
@@ -156,6 +160,7 @@ pub fn send_transfer_files(
         has_restarted_by_entry: vec![false; entry_count],
         restarted_entry_indexes: VecDeque::new(),
         chunk_bytes: Vec::new(),
+        work_progress,
     };
     report_held_byte_count(transfer_sending.held_byte_count);
     for (entry_index, transfer_entry) in transfer_inventory.transfer_entries.iter().enumerate() {
@@ -248,6 +253,7 @@ impl TransferSending<'_> {
                 compute_chunk_byte_count(transfer_entry.byte_count - byte_offset);
             let chunk_bytes = &mut self.chunk_bytes[..chunk_byte_count];
             read_source_bytes(&mut source_reader, chunk_bytes, transfer_entry)?;
+            self.work_progress.record_step();
             hasher.update(&*chunk_bytes);
             let chunk_end = byte_offset + chunk_byte_count as u64;
             if chunk_end <= held_byte_count {
@@ -478,12 +484,16 @@ impl Read for OpenedFileReader<'_> {
 /// shorter, or cannot be read. A prefix whose index names no entry is
 /// skipped.
 ///
+/// `work_progress` gets a step for each block of at most
+/// [`MAX_TRANSFER_CHUNK_BYTE_COUNT`] bytes hashed.
+///
 /// Example: the receiver holds 1 MiB of `report.pdf`, entry `0`, from an
 /// earlier run. The file's first 1 MiB is unchanged, so the sender starts at
 /// byte 1048576.
 pub fn compute_held_byte_count_by_entry(
     transfer_inventory: &TransferInventory,
     held_prefixes: &[HeldPrefix],
+    work_progress: &WorkProgress,
 ) -> Vec<u64> {
     let transfer_entries = &transfer_inventory.transfer_entries;
     let mut held_byte_count_by_entry = vec![0; transfer_entries.len()];
@@ -502,6 +512,7 @@ pub fn compute_held_byte_count_by_entry(
             && compute_source_prefix_sha256(
                 &transfer_inventory.entry_sources[entry_index],
                 held_prefix.held_byte_count,
+                work_progress,
             )
             .is_ok_and(|source_prefix_sha256| source_prefix_sha256 == held_prefix.prefix_sha256);
         if is_prefix_match {
@@ -512,7 +523,9 @@ pub fn compute_held_byte_count_by_entry(
 }
 
 /// The SHA-256 of the first `prefix_byte_count` bytes of the file whose
-/// source is `entry_source`.
+/// source is `entry_source`, read in blocks of at most
+/// [`MAX_TRANSFER_CHUNK_BYTE_COUNT`] bytes. `work_progress` gets a step for
+/// each block.
 ///
 /// # Errors
 /// The OS error of an open or a read, and [`io::ErrorKind::UnexpectedEof`]
@@ -520,6 +533,7 @@ pub fn compute_held_byte_count_by_entry(
 fn compute_source_prefix_sha256(
     entry_source: &EntrySource,
     prefix_byte_count: u64,
+    work_progress: &WorkProgress,
 ) -> io::Result<Sha256Digest> {
     let Some(source_reader) = open_entry_source(entry_source)? else {
         return Err(io::ErrorKind::UnexpectedEof.into());
@@ -535,6 +549,7 @@ fn compute_source_prefix_sha256(
         }
         hasher.update(&read_bytes[..read_byte_count]);
         hashed_byte_count += read_byte_count as u64;
+        work_progress.record_step();
     }
     if hashed_byte_count < prefix_byte_count {
         return Err(io::ErrorKind::UnexpectedEof.into());

@@ -96,7 +96,9 @@ use koshi_ipc::protocol::{
 };
 use koshi_ipc::remote_wire::MAX_LIVE_TRANSFER_CONNECTION_COUNT;
 use koshi_ipc::transfer::{start_transfer_keepalives, DownloadRefusal, TransferId, UploadRefusal};
-use koshi_ipc::transport::{self, Connection, FrameReader, FrameWriter, Listener, ReadCloser};
+use koshi_ipc::transport::{
+    self, Connection, FrameReader, FrameWriter, Listener, ReadCloser, WorkProgress,
+};
 #[cfg(unix)]
 use koshi_ipc::validate::validate_shared_socket_address;
 use koshi_ipc::validate::{reclaim_stale_socket, validate_socket_address};
@@ -1570,8 +1572,9 @@ fn serve_connection(
                 held_byte_count_by_entry,
                 link_timeout_ms,
             } => {
+                let work_progress = WorkProgress::default();
                 let Some((frame_reader, mut frame_writer)) =
-                    open_transfer_halves(connection, link_timeout_ms)
+                    open_transfer_halves(connection, link_timeout_ms, &work_progress)
                 else {
                     return;
                 };
@@ -1583,6 +1586,7 @@ fn serve_connection(
                     &handshake,
                     served_connection,
                     inbox_sender,
+                    &work_progress,
                 );
                 match download_opening {
                     DownloadOpening::Answered(refused_answer) => {
@@ -1598,6 +1602,7 @@ fn serve_connection(
                             opened_transfer,
                             handshake.get_granted_identity(),
                             inbox_sender,
+                            &work_progress,
                         );
                     }
                 }
@@ -1608,8 +1613,9 @@ fn serve_connection(
                 remote_paths,
                 link_timeout_ms,
             } => {
+                let work_progress = WorkProgress::default();
                 let Some((mut frame_reader, mut frame_writer)) =
-                    open_transfer_halves(connection, link_timeout_ms)
+                    open_transfer_halves(connection, link_timeout_ms, &work_progress)
                 else {
                     return;
                 };
@@ -1620,6 +1626,7 @@ fn serve_connection(
                     &remote_paths,
                     &handshake,
                     std::env::home_dir().as_deref(),
+                    &work_progress,
                 );
                 match download_opening {
                     DownloadOpening::Answered(refused_answer) => {
@@ -1632,6 +1639,7 @@ fn serve_connection(
                             &mut frame_reader,
                             &mut frame_writer,
                             listed_download,
+                            &work_progress,
                         ) else {
                             return;
                         };
@@ -1642,6 +1650,7 @@ fn serve_connection(
                             opened_transfer,
                             handshake.get_granted_identity(),
                             inbox_sender,
+                            &work_progress,
                         );
                     }
                 }
@@ -1662,8 +1671,9 @@ fn serve_connection(
                     Some(_) => None,
                     None => connection.read_peer_account_id().ok(),
                 };
+                let work_progress = WorkProgress::default();
                 let Some((frame_reader, mut frame_writer)) =
-                    open_transfer_halves(connection, link_timeout_ms)
+                    open_transfer_halves(connection, link_timeout_ms, &work_progress)
                 else {
                     return;
                 };
@@ -1676,6 +1686,7 @@ fn serve_connection(
                     served_connection,
                     inbox_sender,
                     uploads_directory,
+                    &work_progress,
                 );
                 let OpenedConnectionUpload {
                     upload_opening,
@@ -1729,6 +1740,7 @@ fn serve_connection(
                     &upload_request,
                     uploads_directory,
                     opened_upload,
+                    &work_progress,
                 );
                 tracing::info!(
                     direction = "upload",
@@ -3412,6 +3424,9 @@ enum UploadNotOpened {
 /// the request `request_id` on `frame_writer` as
 /// [`request_dispatcher_response`] states when the dispatcher does not take
 /// it.
+///
+/// `work_progress` gets a step for each staged entry created or read
+/// ([`open_upload`]).
 #[allow(clippy::too_many_arguments)]
 fn open_connection_upload<'uploads>(
     upload_request: &UploadRequest,
@@ -3422,6 +3437,7 @@ fn open_connection_upload<'uploads>(
     served_connection: &ServedConnection,
     inbox_sender: &Sender<RuntimeEvent>,
     uploads_directory: Option<&'uploads Path>,
+    work_progress: &WorkProgress,
 ) -> Result<OpenedConnectionUpload<'uploads>, UploadNotOpened> {
     let connection_intake = &served_connection.intake;
     let Some(uploads_directory) = uploads_directory else {
@@ -3483,8 +3499,13 @@ fn open_connection_upload<'uploads>(
             served_connection.connection_number,
         )
         .map_err(UploadNotOpened::Refused)?;
-    let upload_opening = open_upload(upload_request, &upload_credential, uploads_directory)
-        .map_err(UploadNotOpened::Refused)?;
+    let upload_opening = open_upload(
+        upload_request,
+        &upload_credential,
+        uploads_directory,
+        work_progress,
+    )
+    .map_err(UploadNotOpened::Refused)?;
     Ok(OpenedConnectionUpload {
         upload_opening,
         uploads_directory,
@@ -3548,16 +3569,23 @@ impl AnswerWriter for FrameWriter {
 
 /// Split `connection`, which read a transfer request naming `link_timeout_ms`,
 /// into the halves the transfer runs on, set up by
-/// [`start_transfer_keepalives`].
+/// [`start_transfer_keepalives`] with `work_progress`, the report of the
+/// transfer's work.
 ///
 /// `None` when the keepalive thread cannot start: a warning names the
 /// failure, and the connection ends.
 fn open_transfer_halves(
     connection: Connection,
     link_timeout_ms: Option<u32>,
+    work_progress: &WorkProgress,
 ) -> Option<(FrameReader, FrameWriter)> {
     let (mut frame_reader, frame_writer) = connection.split();
-    match start_transfer_keepalives(&mut frame_reader, frame_writer, link_timeout_ms) {
+    match start_transfer_keepalives(
+        &mut frame_reader,
+        frame_writer,
+        link_timeout_ms,
+        work_progress,
+    ) {
         Ok(frame_writer) => Some((frame_reader, frame_writer)),
         Err(keepalive_error) => {
             tracing::warn!(

@@ -85,8 +85,12 @@ fn spawn_fake_session(
                 send_result: None,
             };
         }
-        let transfer_inventory = build_transfer_inventory(&source_paths, &AtomicBool::new(false))
-            .expect("the files walk");
+        let transfer_inventory = build_transfer_inventory(
+            &source_paths,
+            &AtomicBool::new(false),
+            &WorkProgress::default(),
+        )
+        .expect("the files walk");
         let transfer_entries = transfer_inventory.list_transfer_entries().to_vec();
         let (held_byte_count_by_entry, held_prefixes) = match &request_kind {
             IpcRequestKind::OpenDownload {
@@ -124,8 +128,11 @@ fn spawn_fake_session(
                         send_result: None,
                     };
                 };
-                let held_byte_count_by_entry =
-                    compute_held_byte_count_by_entry(&transfer_inventory, &held_prefixes);
+                let held_byte_count_by_entry = compute_held_byte_count_by_entry(
+                    &transfer_inventory,
+                    &held_prefixes,
+                    &WorkProgress::default(),
+                );
                 connection
                     .send(&TransferSenderFrame::HeldBytesAccepted {
                         held_byte_count_by_entry: held_byte_count_by_entry.clone(),
@@ -142,6 +149,7 @@ fn spawn_fake_session(
             &transfer_inventory,
             held_byte_count_by_entry,
             &AtomicBool::new(false),
+            &WorkProgress::default(),
             |_| {},
         );
         SessionSide {
@@ -271,6 +279,10 @@ fn an_offered_file_takes_the_first_free_name_and_leaves_no_partial_file() {
         download_receiving.list_saved_paths(),
         [download_directory.path().join("report (1).pdf")]
     );
+    assert_eq!(
+        download_receiving.work_progress.get_finished_step_count(),
+        3
+    );
 }
 
 #[test]
@@ -313,11 +325,14 @@ fn an_offered_download_resumes_from_the_bytes_an_ended_connection_left() {
         build_download_id(),
     );
     let (viewer_connection, mut session_connection) = connect_test_socket_pair();
-    let report_entries =
-        build_transfer_inventory(std::slice::from_ref(&report_path), &AtomicBool::new(false))
-            .expect("the report walks")
-            .list_transfer_entries()
-            .to_vec();
+    let report_entries = build_transfer_inventory(
+        std::slice::from_ref(&report_path),
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the report walks")
+    .list_transfer_entries()
+    .to_vec();
     let session_thread = std::thread::spawn(move || {
         let _: IncomingRequest = session_connection.recv().expect("read the OpenDownload");
         session_connection
@@ -389,10 +404,14 @@ fn deleting_the_partial_files_after_an_ended_connection_empties_the_download_fol
         build_download_id(),
     );
     let (viewer_connection, mut session_connection) = connect_test_socket_pair();
-    let report_entries = build_transfer_inventory(&[report_path], &AtomicBool::new(false))
-        .expect("the report walks")
-        .list_transfer_entries()
-        .to_vec();
+    let report_entries = build_transfer_inventory(
+        &[report_path],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the report walks")
+    .list_transfer_entries()
+    .to_vec();
     let session_thread = std::thread::spawn(move || {
         let _: IncomingRequest = session_connection.recv().expect("read the OpenDownload");
         session_connection
@@ -934,13 +953,16 @@ fn a_requested_download_resumes_the_partial_files_of_two_entries_of_one_name() {
     std::fs::write(&first_path, b"abcdef").expect("the first report");
     std::fs::write(&second_path, b"uvwxyz").expect("the second report");
     let source_paths = vec![first_path, second_path];
-    let listed_names: Vec<String> =
-        build_transfer_inventory(&source_paths, &AtomicBool::new(false))
-            .expect("the reports walk")
-            .list_transfer_entries()
-            .iter()
-            .map(|transfer_entry| transfer_entry.relative_path.clone())
-            .collect();
+    let listed_names: Vec<String> = build_transfer_inventory(
+        &source_paths,
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the reports walk")
+    .list_transfer_entries()
+    .iter()
+    .map(|transfer_entry| transfer_entry.relative_path.clone())
+    .collect();
     assert_eq!(listed_names, ["report.pdf", "report (2).pdf"]);
     let download_directory = tempfile::tempdir().expect("a download folder");
     std::fs::write(
@@ -1008,11 +1030,14 @@ fn a_retried_requested_download_restarts_a_partial_file_whose_bytes_changed_afte
         name_lock_file,
     );
     let remote_paths = [report_path.display().to_string()];
-    let report_entries =
-        build_transfer_inventory(std::slice::from_ref(&report_path), &AtomicBool::new(false))
-            .expect("the report walks")
-            .list_transfer_entries()
-            .to_vec();
+    let report_entries = build_transfer_inventory(
+        std::slice::from_ref(&report_path),
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("the report walks")
+    .list_transfer_entries()
+    .to_vec();
     let (viewer_connection, mut session_connection) = connect_test_socket_pair();
     let session_thread = std::thread::spawn(move || {
         let _: IncomingRequest = session_connection.recv().expect("read the RequestDownload");
@@ -1109,10 +1134,13 @@ fn a_requested_download_naming_a_link_timeout_writes_keepalive_frames_after_its_
         let viewer_frame_while_waiting = session_reader
             .recv_message_or_binary::<TransferReceiverFrame>()
             .expect("read the viewer's next frame");
-        session_reader.skip_keepalive_frames();
-        let transfer_inventory =
-            build_transfer_inventory(&[session_report_path], &AtomicBool::new(false))
-                .expect("the files walk");
+        session_reader.skip_keepalive_frames(&WorkProgress::default());
+        let transfer_inventory = build_transfer_inventory(
+            &[session_report_path],
+            &AtomicBool::new(false),
+            &WorkProgress::default(),
+        )
+        .expect("the files walk");
         session_writer
             .send_binary(&[])
             .expect("send a keepalive frame");
@@ -1143,6 +1171,7 @@ fn a_requested_download_naming_a_link_timeout_writes_keepalive_frames_after_its_
             &transfer_inventory,
             vec![0],
             &AtomicBool::new(false),
+            &WorkProgress::default(),
             |_| {},
         );
         (

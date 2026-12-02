@@ -27,7 +27,7 @@ use koshi_ipc::router::SessionSelector;
 use koshi_ipc::transfer::{
     DownloadOfferUpdate, DownloadRefusal, TransferFailure, TransferId, UploadRefusal,
 };
-use koshi_ipc::transport::{FrameReader, FrameWriter};
+use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
 use koshi_link::config::resolve_client_config;
 use koshi_link::download_offer_client::{open_download_offer, DownloadOfferAnswer};
 use koshi_link::download_receiver::{
@@ -363,11 +363,11 @@ pub fn run_remote_upload(
     let link_timeout = Duration::from_millis(u64::from(client_config.remote_link_timeout_ms));
     let should_stop = AtomicBool::new(false);
     let upload_inventory =
-        build_transfer_inventory(local_paths, &should_stop).map_err(|inventory_error| {
-            CliError::InvalidArgs {
+        build_transfer_inventory(local_paths, &should_stop, &WorkProgress::default()).map_err(
+            |inventory_error| CliError::InvalidArgs {
                 detail: inventory_error.to_string(),
-            }
-        })?;
+            },
+        )?;
     let upload_subject = format_transfer_subject(
         &local_paths
             .iter()

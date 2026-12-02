@@ -722,7 +722,8 @@ fn format_download_subject(first_entry_name: &str, top_level_entry_count: u32) -
 /// `transfer_ticket`, then receive every byte the partial files do not hold
 /// ([`receive_offered_download`]). The connection's reads and writes end
 /// after `remote_link_timeout_ms` of silence, and each side writes a
-/// keepalive frame after a third of it.
+/// keepalive frame after a third of it while it waits for the other side or
+/// its work finishes steps.
 ///
 /// # Errors
 /// [`DownloadAttemptError::ConnectionLost`] for a connection that could not

@@ -16,6 +16,7 @@ use koshi_ipc::transfer::{
     TransferEntryKind, MAX_RELATIVE_PATH_COMPONENT_COUNT, MAX_TRANSFER_ENTRY_COUNT,
     MAX_TRANSFER_LIST_BYTE_COUNT,
 };
+use koshi_ipc::transport::WorkProgress;
 
 /// Where the bytes of one entry are read from.
 #[derive(Debug)]
@@ -180,7 +181,8 @@ pub fn build_held_bytes_inventory(
 /// - The owner's execute bit and the modification time come from each file's
 ///   metadata.
 /// - `should_stop` is read before each named path and before each entry
-///   inside a folder.
+///   inside a folder, and `work_progress` gets a step at each of those
+///   reads.
 ///
 /// # Errors
 /// [`TransferInventoryError`]: a named path that cannot be read, is neither a
@@ -192,6 +194,7 @@ pub fn build_held_bytes_inventory(
 pub fn build_transfer_inventory(
     local_paths: &[PathBuf],
     should_stop: &AtomicBool,
+    work_progress: &WorkProgress,
 ) -> Result<TransferInventory, TransferInventoryError> {
     let mut transfer_inventory = TransferInventory {
         transfer_entries: Vec::new(),
@@ -205,6 +208,7 @@ pub fn build_transfer_inventory(
         if should_stop.load(Ordering::SeqCst) {
             return Err(TransferInventoryError::Stopped);
         }
+        work_progress.record_step();
         let Some(file_name) = local_path.file_name() else {
             return Err(TransferInventoryError::NoName {
                 local_path: format_local_path(local_path),
@@ -225,6 +229,7 @@ pub fn build_transfer_inventory(
                 &relative_path,
                 1,
                 should_stop,
+                work_progress,
             )?;
             continue;
         }
@@ -265,8 +270,8 @@ pub fn build_transfer_inventory(
 
 /// Add every file and folder inside `folder_path`, whose path in the transfer
 /// is `folder_relative_path` with `folder_component_count` components, as
-/// [`build_transfer_inventory`] states, reading `should_stop` before each
-/// entry, also while the folder is read. A symbolic link, a device, a FIFO
+/// [`build_transfer_inventory`] states, reading `should_stop` and giving
+/// `work_progress` a step before each entry, also while the folder is read. A symbolic link, a device, a FIFO
 /// and a socket count as skipped as the folder is read. The read stops with
 /// [`TransferInventoryError::TooManyEntries`] at the first file or folder
 /// past [`MAX_TRANSFER_ENTRY_COUNT`], before the folder's entries are
@@ -279,6 +284,7 @@ fn add_folder_contents(
     folder_relative_path: &str,
     folder_component_count: usize,
     should_stop: &AtomicBool,
+    work_progress: &WorkProgress,
 ) -> Result<(), TransferInventoryError> {
     let mut child_paths = Vec::new();
     for directory_entry in std::fs::read_dir(folder_path)
@@ -287,6 +293,7 @@ fn add_folder_contents(
         if should_stop.load(Ordering::SeqCst) {
             return Err(TransferInventoryError::Stopped);
         }
+        work_progress.record_step();
         let directory_entry =
             directory_entry.map_err(|io_error| build_unreadable(folder_path, &io_error))?;
         let entry_file_type = directory_entry
@@ -308,6 +315,7 @@ fn add_folder_contents(
         if should_stop.load(Ordering::SeqCst) {
             return Err(TransferInventoryError::Stopped);
         }
+        work_progress.record_step();
         let child_metadata = std::fs::symlink_metadata(&child_path)
             .map_err(|io_error| build_unreadable(&child_path, &io_error))?;
         if !child_metadata.is_dir() && !child_metadata.is_file() {
@@ -342,6 +350,7 @@ fn add_folder_contents(
                 &child_relative_path,
                 folder_component_count + 1,
                 should_stop,
+                work_progress,
             )?;
         }
     }

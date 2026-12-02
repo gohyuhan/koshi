@@ -1,6 +1,7 @@
 //! The receiving side of a transfer: each chunk written into its file at the
-//! file's held count, each file's SHA-256 checked at its `EntryDone`, and the
-//! receiver's answers written back. The session receives an upload's bytes,
+//! file's held count, each file's SHA-256 checked at its `EntryDone`, each
+//! file checked against the disk and synced in a settle pass once every
+//! `EntryDone` arrived, and the receiver's answers written back. The session receives an upload's bytes,
 //! and the viewer receives a download's bytes.
 
 use std::collections::{HashMap, HashSet};
@@ -15,7 +16,7 @@ use koshi_ipc::transfer::{
     decode_transfer_chunk_frame, pick_free_name, sanitize_received_name, OsFamily, Sha256Digest,
     TransferEntry, TransferFailure, TransferReceiverFrame, TransferSenderFrame,
 };
-use koshi_ipc::transport::{FrameReader, FrameWriter, ReceivedFrame};
+use koshi_ipc::transport::{FrameReader, FrameWriter, ReceivedFrame, WorkProgress};
 use sha2::Digest;
 
 /// The bytes a file held when its receiving started or resumed: their count
@@ -27,9 +28,24 @@ struct ResumedPrefix {
     sha256: Sha256Digest,
 }
 
+/// Where the receiving of one file stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceivingStage {
+    /// The file waits for its chunks and its `EntryDone`.
+    AwaitingBytes,
+    /// The file's `EntryDone` matched its running SHA-256. The check of its
+    /// resumed prefix against the disk, its sync, its mode and its
+    /// modification time wait for the settle pass
+    /// ([`settle_received_files`]).
+    AwaitingSettle,
+    /// The file passed the settle pass, and is synced and closed.
+    Settled,
+}
+
 /// The receiving state of one file entry while its bytes arrive. The file is
-/// open only while its bytes arrive: from its first chunk, or the emptying of
-/// a restart, until its `EntryDone` matches.
+/// open only while its bytes arrive and while the settle pass checks it: from
+/// its first chunk, or the emptying of a restart, until its `EntryDone`
+/// matches, and again in the settle pass.
 pub struct ReceivingFile {
     /// The file's path.
     file_path: PathBuf,
@@ -41,10 +57,10 @@ pub struct ReceivingFile {
     hasher: sha2::Sha256,
     /// Whether the file was sent again once after a hash mismatch.
     has_restarted: bool,
-    /// Whether the file's `EntryDone` matched.
-    is_done: bool,
+    /// Where the file's receiving stands.
+    receiving_stage: ReceivingStage,
     /// The bytes the file held when its receiving started or last resumed,
-    /// read back from the disk at its `EntryDone`, or `None` for a file
+    /// read back from the disk in the settle pass, or `None` for a file
     /// that held no byte then.
     resumed_prefix: Option<ResumedPrefix>,
 }
@@ -54,17 +70,21 @@ impl ReceivingFile {
     /// `held_byte_count` bytes arrived before. A count above `0` opens the
     /// file without following a symbolic link
     /// ([`koshi_paths::open_regular_file_without_following`]), hashes those
-    /// bytes and closes it.
+    /// bytes and closes it. `work_progress` gets a step for each 64 KiB read.
     ///
     /// # Errors
     /// The open's or the read's error, or an error when the file ends before
     /// `held_byte_count` bytes.
-    pub fn from_path(file_path: PathBuf, held_byte_count: u64) -> io::Result<ReceivingFile> {
+    pub fn from_path(
+        file_path: PathBuf,
+        held_byte_count: u64,
+        work_progress: &WorkProgress,
+    ) -> io::Result<ReceivingFile> {
         let hasher = if held_byte_count == 0 {
             sha2::Sha256::new()
         } else {
             let mut held_file = open_received_file(&file_path)?;
-            hash_file_start(&mut held_file, held_byte_count)?
+            hash_file_start(&mut held_file, held_byte_count, work_progress)?
         };
         Ok(ReceivingFile::from_held_bytes(
             file_path,
@@ -76,14 +96,18 @@ impl ReceivingFile {
     /// The receiving state of the regular file at `file_path` holding every
     /// byte it has: the file is opened without following a symbolic link
     /// ([`koshi_paths::open_regular_file_without_following`]), its size read,
-    /// its bytes hashed, and closed.
+    /// its bytes hashed, and closed. `work_progress` gets a step for each
+    /// 64 KiB read.
     ///
     /// # Errors
     /// The open's or the read's error.
-    pub fn from_held_file(file_path: PathBuf) -> io::Result<ReceivingFile> {
+    pub fn from_held_file(
+        file_path: PathBuf,
+        work_progress: &WorkProgress,
+    ) -> io::Result<ReceivingFile> {
         let mut held_file = open_received_file(&file_path)?;
         let held_byte_count = held_file.metadata()?.len();
-        let hasher = hash_file_start(&mut held_file, held_byte_count)?;
+        let hasher = hash_file_start(&mut held_file, held_byte_count, work_progress)?;
         Ok(ReceivingFile::from_held_bytes(
             file_path,
             held_byte_count,
@@ -105,7 +129,7 @@ impl ReceivingFile {
             held_byte_count,
             hasher,
             has_restarted: false,
-            is_done: false,
+            receiving_stage: ReceivingStage::AwaitingBytes,
             resumed_prefix: None,
         };
         receiving_file.record_resumed_prefix();
@@ -155,7 +179,7 @@ impl ReceivingFile {
         }
         self.record_resumed_prefix();
         self.has_restarted = false;
-        self.is_done = false;
+        self.receiving_stage = ReceivingStage::AwaitingBytes;
         Ok(())
     }
 
@@ -197,9 +221,12 @@ impl ReceivingFile {
     /// Example: the receiving resumed from `abc`, wrote `def`, and the disk
     /// now holds `xyzdef`. The answer is `false`.
     ///
+    /// `work_progress` gets a step for each block hashed
+    /// ([`hash_file_start`]). The file stays open.
+    ///
     /// # Errors
     /// The open's, the seek's or the read's error.
-    fn is_resumed_prefix_unchanged(&mut self) -> io::Result<bool> {
+    fn is_resumed_prefix_unchanged(&mut self, work_progress: &WorkProgress) -> io::Result<bool> {
         let Some(resumed_prefix) = &self.resumed_prefix else {
             return Ok(true);
         };
@@ -210,7 +237,7 @@ impl ReceivingFile {
             return Ok(false);
         }
         open_file.seek(SeekFrom::Start(0))?;
-        let disk_hasher = hash_file_start(open_file, prefix_byte_count)?;
+        let disk_hasher = hash_file_start(open_file, prefix_byte_count, work_progress)?;
         Ok(Sha256Digest::from_hasher(disk_hasher) == prefix_sha256)
     }
 }
@@ -241,33 +268,45 @@ pub enum TransferReceiveEnd {
 
 /// Read chunk frames and `EntryDone` frames on a connection whose transfer is
 /// open, until every file of `receiving_file_by_entry_index` matched its
-/// SHA-256. The map holds one entry per file entry of `transfer_entries`,
-/// keyed by entry index.
+/// SHA-256 and passed the settle pass. The map holds one entry per file
+/// entry of `transfer_entries`, keyed by entry index.
 ///
 /// 1. Each chunk is written at its entry's held count and answered with
 ///    [`TransferReceiverFrame::ChunkTaken`].
-/// 2. Each `EntryDone` is checked against the running SHA-256: a match syncs
-///    the file, a first mismatch empties it and answers
-///    [`TransferReceiverFrame::EntryRestarted`], and a second mismatch fails
-///    the transfer.
+/// 2. Each `EntryDone` is checked against the running SHA-256: a match
+///    closes the file and leaves it for the settle pass, a first mismatch
+///    empties it and answers [`TransferReceiverFrame::EntryRestarted`], and
+///    a second mismatch fails the transfer.
+/// 3. Once no file waits for its bytes, the settle pass runs
+///    as `settle_received_files` states. No frame is read or answered during it.
+///    Each file it restarts is then answered with
+///    [`TransferReceiverFrame::EntryRestarted`], in entry order, and the
+///    reading of step 1 starts again.
 ///
 /// `report_held_byte_count` gets the bytes every file holds, summed, once
 /// before the first frame is read, then after each chunk and each restart.
+/// `work_progress` gets the steps of the settle pass.
 ///
-/// The caller then closes the files, saves them under their final names, and
-/// writes the finish frame.
+/// The caller then saves the files under their final names and writes the
+/// finish frame.
+///
+/// Example: a transfer of 2 files, `a` resumed from 4 GiB and `b` new. `a`'s
+/// `EntryDone` matches, `b`'s chunks are read and answered at once, then
+/// `b`'s `EntryDone` matches, and only then are `a`'s 4 GiB hashed again and
+/// both files synced.
 ///
 /// # Errors
 /// [`TransferReceiveEnd::Failed`] once `TransferFailed` went out for a
-/// chunk or a frame that breaks a rule, [`TransferReceiveEnd::SenderFailed`]
-/// for `SendFailed`, also when it arrives after an answer could not be
-/// written, and [`TransferReceiveEnd::Disconnected`] when the connection
-/// ends.
+/// chunk, a frame that breaks a rule, or a settle pass that fails,
+/// [`TransferReceiveEnd::SenderFailed`] for `SendFailed`, also when it
+/// arrives after an answer could not be written, and
+/// [`TransferReceiveEnd::Disconnected`] when the connection ends.
 pub fn receive_transfer_files(
     frame_reader: &mut FrameReader,
     frame_writer: &mut FrameWriter,
     transfer_entries: &[TransferEntry],
     receiving_file_by_entry_index: &mut HashMap<u32, ReceivingFile>,
+    work_progress: &WorkProgress,
     mut report_held_byte_count: impl FnMut(u64),
 ) -> Result<(), TransferReceiveEnd> {
     let mut reported_byte_count_by_entry = vec![0u64; transfer_entries.len()];
@@ -281,79 +320,102 @@ pub fn receive_transfer_files(
         }
     }
     report_held_byte_count(held_byte_count_sum);
-    let mut remaining_file_count = receiving_file_by_entry_index
+    let mut report_entry_held_byte_count = |entry_index: u32, held_byte_count: u64| {
+        let reported_byte_count = &mut reported_byte_count_by_entry[entry_index as usize];
+        held_byte_count_sum = held_byte_count_sum - *reported_byte_count + held_byte_count;
+        *reported_byte_count = held_byte_count;
+        report_held_byte_count(held_byte_count_sum);
+    };
+    let mut awaiting_bytes_count = receiving_file_by_entry_index
         .values()
-        .filter(|receiving_file| !receiving_file.is_done)
+        .filter(|receiving_file| receiving_file.receiving_stage == ReceivingStage::AwaitingBytes)
         .count();
-    while remaining_file_count > 0 {
-        let received_frame = match frame_reader.recv_message_or_binary::<TransferSenderFrame>() {
-            Ok(received_frame) => received_frame,
-            Err(IpcError::MalformedFrame { error_detail }) => {
-                return Err(send_transfer_failure(
-                    frame_writer,
-                    TransferFailure::MalformedFrame {
-                        error_detail: sanitize_reported_text(&error_detail),
-                    },
-                ));
-            }
-            Err(_) => return Err(TransferReceiveEnd::Disconnected),
-        };
-        let frame_answer = match received_frame {
-            ReceivedFrame::Binary(frame_payload) => take_transfer_chunk(
-                frame_payload,
-                transfer_entries,
-                receiving_file_by_entry_index,
-            ),
-            ReceivedFrame::Message(TransferSenderFrame::EntryDone {
-                entry_index,
-                sha256,
-            }) => {
-                let entry_answer = check_entry_done(
-                    entry_index,
-                    sha256,
+    loop {
+        while awaiting_bytes_count > 0 {
+            let received_frame = match frame_reader.recv_message_or_binary::<TransferSenderFrame>()
+            {
+                Ok(received_frame) => received_frame,
+                Err(IpcError::MalformedFrame { error_detail }) => {
+                    return Err(send_transfer_failure(
+                        frame_writer,
+                        TransferFailure::MalformedFrame {
+                            error_detail: sanitize_reported_text(&error_detail),
+                        },
+                    ));
+                }
+                Err(_) => return Err(TransferReceiveEnd::Disconnected),
+            };
+            let frame_answer = match received_frame {
+                ReceivedFrame::Binary(frame_payload) => take_transfer_chunk(
+                    frame_payload,
                     transfer_entries,
                     receiving_file_by_entry_index,
-                );
-                if matches!(entry_answer, Ok(None)) {
-                    remaining_file_count -= 1;
+                ),
+                ReceivedFrame::Message(TransferSenderFrame::EntryDone {
+                    entry_index,
+                    sha256,
+                }) => {
+                    let entry_answer = check_entry_done(
+                        entry_index,
+                        sha256,
+                        transfer_entries,
+                        receiving_file_by_entry_index,
+                    );
+                    if matches!(entry_answer, Ok(None)) {
+                        awaiting_bytes_count -= 1;
+                    }
+                    entry_answer
                 }
-                entry_answer
-            }
-            ReceivedFrame::Message(TransferSenderFrame::SendFailed { transfer_failure }) => {
-                return Err(TransferReceiveEnd::SenderFailed(transfer_failure));
-            }
-            ReceivedFrame::Message(TransferSenderFrame::HeldBytesAccepted { .. }) => {
-                Err(TransferFailure::MalformedFrame {
-                    error_detail: "the sender named held bytes after the transfer opened"
-                        .to_string(),
-                })
-            }
-        };
-        match frame_answer {
-            Ok(Some(receiver_frame)) => {
-                if let TransferReceiverFrame::ChunkTaken { entry_index, .. }
-                | TransferReceiverFrame::EntryRestarted { entry_index } = receiver_frame
-                {
-                    let held_byte_count =
-                        receiving_file_by_entry_index[&entry_index].held_byte_count;
-                    let reported_byte_count =
-                        &mut reported_byte_count_by_entry[entry_index as usize];
-                    held_byte_count_sum =
-                        held_byte_count_sum - *reported_byte_count + held_byte_count;
-                    *reported_byte_count = held_byte_count;
-                    report_held_byte_count(held_byte_count_sum);
+                ReceivedFrame::Message(TransferSenderFrame::SendFailed { transfer_failure }) => {
+                    return Err(TransferReceiveEnd::SenderFailed(transfer_failure));
                 }
-                if frame_writer.send(&receiver_frame).is_err() {
-                    return Err(read_sender_failure(frame_reader));
+                ReceivedFrame::Message(TransferSenderFrame::HeldBytesAccepted { .. }) => {
+                    Err(TransferFailure::MalformedFrame {
+                        error_detail: "the sender named held bytes after the transfer opened"
+                            .to_string(),
+                    })
                 }
-            }
-            Ok(None) => {}
-            Err(transfer_failure) => {
-                return Err(send_transfer_failure(frame_writer, transfer_failure));
+            };
+            match frame_answer {
+                Ok(Some(receiver_frame)) => {
+                    if let TransferReceiverFrame::ChunkTaken { entry_index, .. }
+                    | TransferReceiverFrame::EntryRestarted { entry_index } = receiver_frame
+                    {
+                        report_entry_held_byte_count(
+                            entry_index,
+                            receiving_file_by_entry_index[&entry_index].held_byte_count,
+                        );
+                    }
+                    if frame_writer.send(&receiver_frame).is_err() {
+                        return Err(read_sender_failure(frame_reader));
+                    }
+                }
+                Ok(None) => {}
+                Err(transfer_failure) => {
+                    return Err(send_transfer_failure(frame_writer, transfer_failure));
+                }
             }
         }
+        let restarted_entry_indexes = settle_received_files(
+            transfer_entries,
+            receiving_file_by_entry_index,
+            work_progress,
+        )
+        .map_err(|transfer_failure| send_transfer_failure(frame_writer, transfer_failure))?;
+        if restarted_entry_indexes.is_empty() {
+            return Ok(());
+        }
+        for entry_index in restarted_entry_indexes {
+            report_entry_held_byte_count(entry_index, 0);
+            if frame_writer
+                .send(&TransferReceiverFrame::EntryRestarted { entry_index })
+                .is_err()
+            {
+                return Err(read_sender_failure(frame_reader));
+            }
+            awaiting_bytes_count += 1;
+        }
     }
-    Ok(())
 }
 
 /// Read the frames the sender wrote before the connection ended, after an
@@ -447,12 +509,17 @@ pub fn compute_received_relative_paths(
 }
 
 /// The SHA-256 of the first `byte_count` bytes of `received_file`, read from
-/// its current position.
+/// its current position, 64 KiB at a time. `work_progress` gets a step for
+/// each read.
 ///
 /// # Errors
 /// The read's error, or an error when the file ends before `byte_count`
 /// bytes.
-fn hash_file_start(received_file: &mut File, byte_count: u64) -> io::Result<sha2::Sha256> {
+fn hash_file_start(
+    received_file: &mut File,
+    byte_count: u64,
+    work_progress: &WorkProgress,
+) -> io::Result<sha2::Sha256> {
     let mut hasher = sha2::Sha256::new();
     let mut read_buffer = vec![0u8; 64 * 1024];
     let mut remaining_byte_count = byte_count;
@@ -468,6 +535,7 @@ fn hash_file_start(received_file: &mut File, byte_count: u64) -> io::Result<sha2
         }
         hasher.update(&read_buffer[..read_byte_count]);
         remaining_byte_count -= read_byte_count as u64;
+        work_progress.record_step();
     }
     Ok(hasher)
 }
@@ -495,7 +563,9 @@ fn take_transfer_chunk(
     })?;
     let entry_index = chunk_frame.get_entry_index();
     let receiving_file = match receiving_file_by_entry_index.get_mut(&entry_index) {
-        Some(receiving_file) if !receiving_file.is_done => receiving_file,
+        Some(receiving_file) if receiving_file.receiving_stage == ReceivingStage::AwaitingBytes => {
+            receiving_file
+        }
         _ => return Err(TransferFailure::InvalidEntryIndex { entry_index }),
     };
     let entry_byte_count = transfer_entries[entry_index as usize].byte_count;
@@ -535,20 +605,18 @@ fn take_transfer_chunk(
     }))
 }
 
-/// Check one `EntryDone` against the file's running SHA-256, and the file's
-/// resumed prefix against the disk ([`ReceivingFile::is_resumed_prefix_unchanged`]).
+/// Check one `EntryDone` against the file's running SHA-256.
 ///
-/// A match of both syncs the file, sets its mode (`0700` for an entry the
-/// owner may run, else `0600`, on Unix) and its modification time, closes
-/// it, marks it done, and answers nothing. A first mismatch of either
+/// A match closes the file and leaves it for the settle pass
+/// ([`settle_received_files`]), and answers nothing. A first mismatch
 /// empties the file and answers [`TransferReceiverFrame::EntryRestarted`].
 ///
 /// # Errors
 /// [`TransferFailure::InvalidEntryIndex`] for an entry that is not a file or
-/// is done; [`TransferFailure::EntryIncomplete`] for a file that holds fewer
-/// bytes than its size; [`TransferFailure::HashMismatch`] for a second
-/// mismatch; [`TransferFailure::WriteFailed`] when the read of the resumed
-/// prefix, the sync or the emptying fails.
+/// does not wait for its bytes; [`TransferFailure::EntryIncomplete`] for a
+/// file that holds fewer bytes than its size;
+/// [`TransferFailure::HashMismatch`] for a second mismatch;
+/// [`TransferFailure::WriteFailed`] when the emptying fails.
 fn check_entry_done(
     entry_index: u32,
     sha256: Sha256Digest,
@@ -556,7 +624,9 @@ fn check_entry_done(
     receiving_file_by_entry_index: &mut HashMap<u32, ReceivingFile>,
 ) -> Result<Option<TransferReceiverFrame>, TransferFailure> {
     let receiving_file = match receiving_file_by_entry_index.get_mut(&entry_index) {
-        Some(receiving_file) if !receiving_file.is_done => receiving_file,
+        Some(receiving_file) if receiving_file.receiving_stage == ReceivingStage::AwaitingBytes => {
+            receiving_file
+        }
         _ => return Err(TransferFailure::InvalidEntryIndex { entry_index }),
     };
     let transfer_entry = &transfer_entries[entry_index as usize];
@@ -567,49 +637,119 @@ fn check_entry_done(
             byte_count: transfer_entry.byte_count,
         });
     }
+    if Sha256Digest::from_hasher(receiving_file.hasher.clone()) != sha256 {
+        return restart_received_file(entry_index, receiving_file).map(Some);
+    }
+    receiving_file.open_file = None;
+    receiving_file.receiving_stage = ReceivingStage::AwaitingSettle;
+    Ok(None)
+}
+
+/// Empty the file of entry `entry_index` after a mismatch, set it waiting
+/// for its bytes again, and give the [`TransferReceiverFrame::EntryRestarted`]
+/// that answers it.
+///
+/// # Errors
+/// [`TransferFailure::HashMismatch`] when the file restarted before, and
+/// [`TransferFailure::WriteFailed`] when the emptying fails.
+fn restart_received_file(
+    entry_index: u32,
+    receiving_file: &mut ReceivingFile,
+) -> Result<TransferReceiverFrame, TransferFailure> {
+    if receiving_file.has_restarted {
+        return Err(TransferFailure::HashMismatch { entry_index });
+    }
+    receiving_file
+        .empty_file()
+        .map_err(|io_error| TransferFailure::WriteFailed {
+            error_detail: format_io_error_detail(&io_error),
+        })?;
+    receiving_file.has_restarted = true;
+    receiving_file.receiving_stage = ReceivingStage::AwaitingBytes;
+    Ok(TransferReceiverFrame::EntryRestarted { entry_index })
+}
+
+/// Settle every file of `receiving_file_by_entry_index` whose `EntryDone`
+/// matched, in entry order, and hand back the entries it restarted, in entry
+/// order.
+///
+/// For each file:
+///
+/// 1. The file opens again, and its resumed prefix is checked against the
+///    disk ([`ReceivingFile::is_resumed_prefix_unchanged`]). A first
+///    mismatch empties the file and restarts it
+///    ([`restart_received_file`]); the caller answers it.
+/// 2. Otherwise the file is synced, gets its mode (`0700` for an entry the
+///    owner may run, else `0600`, on Unix) and its modification time, and
+///    closes. `work_progress` gets a step.
+///
+/// Example: entries `0` and `1` wait. The disk bytes of entry `0`'s resumed
+/// prefix changed, so entry `0` is emptied, entry `1` is synced and closed,
+/// and `[0]` comes back.
+///
+/// # Errors
+/// [`TransferFailure::HashMismatch`] for a second mismatch, and
+/// [`TransferFailure::WriteFailed`] when the open, the read of the resumed
+/// prefix, the emptying or the sync fails.
+fn settle_received_files(
+    transfer_entries: &[TransferEntry],
+    receiving_file_by_entry_index: &mut HashMap<u32, ReceivingFile>,
+    work_progress: &WorkProgress,
+) -> Result<Vec<u32>, TransferFailure> {
     let fail_write = |io_error: io::Error| TransferFailure::WriteFailed {
         error_detail: format_io_error_detail(&io_error),
     };
-    let held_sha256 = Sha256Digest::from_hasher(receiving_file.hasher.clone());
-    let is_match = held_sha256 == sha256
-        && receiving_file
-            .is_resumed_prefix_unchanged()
-            .map_err(fail_write)?;
-    if !is_match {
-        if receiving_file.has_restarted {
-            return Err(TransferFailure::HashMismatch { entry_index });
-        }
-        receiving_file.empty_file().map_err(fail_write)?;
-        receiving_file.has_restarted = true;
-        return Ok(Some(TransferReceiverFrame::EntryRestarted { entry_index }));
-    }
-    let open_file = receiving_file.open_for_writing().map_err(fail_write)?;
-    open_file.sync_all().map_err(fail_write)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let file_mode = if transfer_entry.is_owner_executable {
-            0o700
-        } else {
-            0o600
+    let mut settling_entry_indexes: Vec<u32> = receiving_file_by_entry_index
+        .iter()
+        .filter(|(_, receiving_file)| {
+            receiving_file.receiving_stage == ReceivingStage::AwaitingSettle
+        })
+        .map(|(entry_index, _)| *entry_index)
+        .collect();
+    settling_entry_indexes.sort_unstable();
+    let mut restarted_entry_indexes = Vec::new();
+    for entry_index in settling_entry_indexes {
+        let Some(receiving_file) = receiving_file_by_entry_index.get_mut(&entry_index) else {
+            continue;
         };
-        open_file
-            .set_permissions(std::fs::Permissions::from_mode(file_mode))
-            .map_err(fail_write)?;
-    }
-    if let Some(modified_unix_ms) = transfer_entry.modified_unix_ms {
-        let modified_at = compute_modified_time(modified_unix_ms);
-        if let Err(modified_error) = open_file.set_modified(modified_at) {
-            tracing::warn!(
-                %modified_error,
-                "a received file keeps the time it was written, not its own modification time"
-            );
+        if !receiving_file
+            .is_resumed_prefix_unchanged(work_progress)
+            .map_err(fail_write)?
+        {
+            restart_received_file(entry_index, receiving_file)?;
+            restarted_entry_indexes.push(entry_index);
+            continue;
         }
+        let transfer_entry = &transfer_entries[entry_index as usize];
+        let open_file = receiving_file.open_for_writing().map_err(fail_write)?;
+        open_file.sync_all().map_err(fail_write)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let file_mode = if transfer_entry.is_owner_executable {
+                0o700
+            } else {
+                0o600
+            };
+            open_file
+                .set_permissions(std::fs::Permissions::from_mode(file_mode))
+                .map_err(fail_write)?;
+        }
+        if let Some(modified_unix_ms) = transfer_entry.modified_unix_ms {
+            let modified_at = compute_modified_time(modified_unix_ms);
+            if let Err(modified_error) = open_file.set_modified(modified_at) {
+                tracing::warn!(
+                    %modified_error,
+                    "a received file keeps the time it was written, not its own modification time"
+                );
+            }
+        }
+        receiving_file.open_file = None;
+        receiving_file.receiving_stage = ReceivingStage::Settled;
+        work_progress.record_step();
     }
-    receiving_file.open_file = None;
-    receiving_file.is_done = true;
-    Ok(None)
+    Ok(restarted_entry_indexes)
 }
 
 /// The moment `modified_unix_ms` milliseconds after the Unix epoch, before

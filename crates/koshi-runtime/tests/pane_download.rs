@@ -27,7 +27,7 @@ use koshi_ipc::transfer::{
     DownloadOfferUpdate, DownloadRefusal, HeldPrefix, Sha256Digest, TransferEntry,
     TransferEntryKind, TransferFailure, TransferId, TransferReceiverFrame, TransferSenderFrame,
 };
-use koshi_ipc::transport::{Connection, ReceivedFrame};
+use koshi_ipc::transport::{Connection, ReceivedFrame, WorkProgress};
 use koshi_runtime::runtime::painted_update::SessionFrame;
 use koshi_runtime::transfer_receiver::{receive_transfer_files, ReceivingFile};
 use koshi_test_support::fixtures::send_committed_request;
@@ -216,8 +216,12 @@ fn receive_report(
     std::fs::write(saved_path, held_bytes).expect("write the held bytes");
     let mut receiving_file_by_entry_index = HashMap::from([(
         0,
-        ReceivingFile::from_path(saved_path.to_path_buf(), held_bytes.len() as u64)
-            .expect("a receiving file"),
+        ReceivingFile::from_path(
+            saved_path.to_path_buf(),
+            held_bytes.len() as u64,
+            &WorkProgress::default(),
+        )
+        .expect("a receiving file"),
     )]);
     let (mut frame_reader, mut frame_writer) = transfer_connection.split();
     assert_eq!(
@@ -226,6 +230,7 @@ fn receive_report(
             &mut frame_writer,
             &[report_entry],
             &mut receiving_file_by_entry_index,
+            &WorkProgress::default(),
             |_| {},
         ),
         Ok(())
@@ -700,7 +705,7 @@ fn a_requested_download_naming_a_link_timeout_writes_keepalive_frames_while_the_
                 held_prefixes: Vec::new(),
             })
             .expect("send the held prefixes");
-        frame_reader.skip_keepalive_frames();
+        frame_reader.skip_keepalive_frames(&WorkProgress::default());
         assert_eq!(
             frame_reader
                 .recv::<TransferSenderFrame>()

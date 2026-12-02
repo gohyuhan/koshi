@@ -28,13 +28,16 @@
 //!
 //! From the transfer request on, both sides read past every keepalive frame,
 //! `80 00 00 00`. When the request names a link timeout, each side writes one
-//! whenever it has written nothing for a third of it
-//! ([`start_transfer_keepalives`](crate::transfer::start_transfer_keepalives)).
-//! A side that hashes, syncs or walks files for longer than the link timeout
-//! keeps the link up this way.
+//! when it has written nothing for a third of it and still works: it waits
+//! for the other side's next frame, or its work finished a step since the
+//! last check ([`start_transfer_keepalives`](crate::transfer::start_transfer_keepalives),
+//! [`WorkProgress`](crate::transport::WorkProgress)). A step is one block of a file read or hashed, or one
+//! file created, synced or moved, or one folder entry listed.
 //!
 //! Example — with a link timeout of 30000 ms, a session that hashes 20 GiB
-//! of held bytes for 90 seconds writes a keepalive frame every 10 seconds.
+//! of held bytes for 90 seconds writes a keepalive frame every 10 seconds. A
+//! session whose disk stops answering mid-hash stops its keepalive frames,
+//! and the other side ends the link 30 seconds after the last one.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -47,7 +50,7 @@ use koshi_core::text::is_refused_character;
 
 use crate::bytes::format_hex;
 use crate::error::IpcError;
-use crate::transport::{FrameReader, FrameWriter, MAX_FRAME_BYTE_COUNT};
+use crate::transport::{FrameReader, FrameWriter, WorkProgress, MAX_FRAME_BYTE_COUNT};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The kind byte of a binary frame that holds one transfer chunk.
@@ -1234,15 +1237,17 @@ impl TransferStop {
 /// `link_timeout_ms`. Each side calls it once the request crosses: the caller
 /// after it wrote the request, and the session after it read it.
 ///
-/// `frame_reader` reads past every keepalive frame from here on
+/// `frame_reader` reads past every keepalive frame from here on, and reports
+/// each wait for a frame to `work_progress`
 /// ([`FrameReader::skip_keepalive_frames`]). With `link_timeout_ms`, the
-/// writer that comes back writes a keepalive frame whenever it has written
-/// nothing for a third of it ([`compute_heartbeat_interval`],
-/// [`FrameWriter::start_keepalive`]). With `None`, `frame_writer` comes back
-/// as it was.
+/// writer that comes back writes a keepalive frame when it has written
+/// nothing for a third of it and `work_progress` reports the side still
+/// working ([`compute_heartbeat_interval`], [`FrameWriter::start_keepalive`]).
+/// With `None`, `frame_writer` comes back as it was.
 ///
 /// Example: `Some(30000)` gives a writer that writes `80 00 00 00` after each
-/// 10 seconds without a frame.
+/// 10 seconds without a frame while its reader waits or its work records
+/// steps.
 ///
 /// # Errors
 /// [`IpcError::Transport`] when the keepalive thread cannot start. The
@@ -1251,11 +1256,12 @@ pub fn start_transfer_keepalives(
     frame_reader: &mut FrameReader,
     frame_writer: FrameWriter,
     link_timeout_ms: Option<u32>,
+    work_progress: &WorkProgress,
 ) -> Result<FrameWriter, IpcError> {
-    frame_reader.skip_keepalive_frames();
+    frame_reader.skip_keepalive_frames(work_progress);
     match link_timeout_ms {
         Some(link_timeout_ms) => {
-            frame_writer.start_keepalive(compute_heartbeat_interval(link_timeout_ms))
+            frame_writer.start_keepalive(compute_heartbeat_interval(link_timeout_ms), work_progress)
         }
         None => Ok(frame_writer),
     }

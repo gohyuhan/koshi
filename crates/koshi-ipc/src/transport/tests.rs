@@ -550,17 +550,26 @@ fn a_reader_that_skips_keepalive_frames_reads_past_them_and_any_other_reader_rea
 }
 
 #[test]
-fn a_kept_alive_writer_writes_keepalive_frames_while_silent_and_closes_its_half_once_dropped() {
+fn a_kept_alive_writer_writes_keepalive_frames_while_its_reader_waits_and_closes_its_half_once_dropped(
+) {
     let (caller, peer) = connect_caller_and_peer("keepalive-writer");
-    let (caller_reader, mut caller_writer) = caller.split();
-    let (mut peer_reader, _peer_writer) = peer.split();
+    let (mut caller_reader, mut caller_writer) = caller.split();
+    let (mut peer_reader, mut peer_writer) = peer.split();
     peer_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+    let work_progress = WorkProgress::default();
+    caller_reader.skip_keepalive_frames(&work_progress);
     caller_writer
         .send(&"first")
         .expect("send the first message");
     let mut caller_writer = caller_writer
-        .start_keepalive(Duration::from_millis(50))
+        .start_keepalive(Duration::from_millis(50), &work_progress)
         .expect("start the keepalive thread");
+    let waiting_thread = thread::spawn(move || {
+        let stop_message = caller_reader
+            .recv::<String>()
+            .expect("read the stop message");
+        (caller_reader, stop_message)
+    });
 
     assert_eq!(
         peer_reader
@@ -578,10 +587,15 @@ fn a_kept_alive_writer_writes_keepalive_frames_while_silent_and_closes_its_half_
             ReceivedFrame::Binary(Vec::new())
         );
     }
+    assert!(work_progress.is_reader_waiting());
+    peer_writer.send(&"stop").expect("send the stop message");
+    let (caller_reader, stop_message) = waiting_thread.join().expect("the waiting thread ends");
+    assert_eq!(stop_message, "stop");
+    assert!(!work_progress.is_reader_waiting());
     caller_writer
         .send(&"second")
         .expect("send the second message");
-    peer_reader.skip_keepalive_frames();
+    peer_reader.skip_keepalive_frames(&WorkProgress::default());
     assert_eq!(
         peer_reader
             .recv::<String>()
@@ -598,14 +612,48 @@ fn a_kept_alive_writer_writes_keepalive_frames_while_silent_and_closes_its_half_
 }
 
 #[test]
+fn a_kept_alive_writer_whose_side_records_no_step_and_reads_nothing_writes_no_keepalive_frame_until_a_step(
+) {
+    let (caller, peer) = connect_caller_and_peer("keepalive-gated");
+    let (mut caller_reader, caller_writer) = caller.split();
+    let (mut peer_reader, _peer_writer) = peer.split();
+    peer_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+    let work_progress = WorkProgress::default();
+    caller_reader.skip_keepalive_frames(&work_progress);
+    let caller_writer = caller_writer
+        .start_keepalive(Duration::from_millis(20), &work_progress)
+        .expect("start the keepalive thread");
+    let (frame_sender, frame_receiver) = mpsc::channel();
+    let reading_thread = thread::spawn(move || {
+        let _ = frame_sender.send(peer_reader.recv_message_or_binary::<String>());
+    });
+
+    let early_frame = frame_receiver.recv_timeout(Duration::from_millis(300));
+    assert!(
+        matches!(early_frame, Err(mpsc::RecvTimeoutError::Timeout)),
+        "a side with no step and no read wrote a frame: {early_frame:?}"
+    );
+    work_progress.record_step();
+    let keepalive_frame = frame_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a keepalive frame follows the step")
+        .expect("read the keepalive frame");
+    assert_eq!(keepalive_frame, ReceivedFrame::Binary(Vec::new()));
+    reading_thread.join().expect("the reading thread ends");
+    drop(caller_writer);
+    drop(caller_reader);
+}
+
+#[test]
 fn a_kept_alive_writer_never_puts_a_keepalive_frame_inside_another_frame() {
     let (caller, peer) = connect_caller_and_peer("keepalive-whole-frames");
     let (caller_reader, caller_writer) = caller.split();
     let (mut peer_reader, _peer_writer) = peer.split();
     peer_reader.set_deadline(Some(Instant::now() + Duration::from_secs(30)));
-    peer_reader.skip_keepalive_frames();
+    let work_progress = WorkProgress::default();
+    peer_reader.skip_keepalive_frames(&WorkProgress::default());
     let mut caller_writer = caller_writer
-        .start_keepalive(Duration::from_millis(1))
+        .start_keepalive(Duration::from_millis(1), &work_progress)
         .expect("start the keepalive thread");
     let frame_count: u8 = 32;
     let frame_body_byte_count = 256 * 1024;
@@ -615,6 +663,7 @@ fn a_kept_alive_writer_never_puts_a_keepalive_frame_inside_another_frame() {
             caller_writer
                 .send_binary_with_head(&[frame_number], &frame_body)
                 .expect("send a frame");
+            work_progress.record_step();
             thread::sleep(Duration::from_millis(2));
         }
         caller_writer

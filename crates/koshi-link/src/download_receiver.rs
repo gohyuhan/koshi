@@ -38,7 +38,7 @@ use koshi_ipc::transfer::{
     HeldPrefix, OsFamily, TransferEntry, TransferEntryKind, TransferFailure, TransferId,
     TransferReceiverFrame, TransferSenderFrame,
 };
-use koshi_ipc::transport::{FrameReader, FrameWriter};
+use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
 use koshi_paths::name_lock::NameLockFile;
 use koshi_runtime::transfer_receiver::{
     compute_received_relative_paths, receive_transfer_files, send_transfer_failure, ReceivingFile,
@@ -201,6 +201,10 @@ pub struct DownloadReceiving {
     /// The name bytes this run holds in `name_lock_file`
     /// ([`compute_name_lock_offset`]).
     locked_name_offsets: HashSet<u64>,
+    /// The report of this run's work to the keepalive thread of each
+    /// attempt: a step for each block hashed and each partial entry listed,
+    /// made or saved.
+    work_progress: WorkProgress,
 }
 
 impl DownloadReceiving {
@@ -265,6 +269,7 @@ impl DownloadReceiving {
             saved_names: None,
             name_lock_file,
             locked_name_offsets: HashSet::new(),
+            work_progress: WorkProgress::default(),
         }
     }
 
@@ -502,6 +507,7 @@ impl DownloadReceiving {
                 transfer_entries.iter().zip(&received_relative_paths)
             {
                 let destination_path = download_directory.join(received_relative_path);
+                self.work_progress.record_step();
                 if !transfer_entry.relative_path.contains('/')
                     && destination_path.symlink_metadata().is_ok()
                 {
@@ -571,7 +577,7 @@ impl DownloadReceiving {
             if root_metadata.is_file() {
                 partial_file_paths.insert(partial_root_path);
             } else if root_metadata.is_dir() {
-                let partial_tree = list_partial_tree(&partial_root_path)
+                let partial_tree = list_partial_tree(&partial_root_path, &self.work_progress)
                     .map_err(|walk_error| build_failed(build_write_failure(&walk_error)))?;
                 partial_file_paths.extend(
                     partial_tree
@@ -597,7 +603,8 @@ impl DownloadReceiving {
             let receiving_file = match self.prior_file_by_partial_path.entry(partial_path) {
                 Entry::Occupied(occupied_entry) => occupied_entry.into_mut(),
                 Entry::Vacant(vacant_entry) => {
-                    let receiving_file = open_prior_partial_file(vacant_entry.key())?;
+                    let receiving_file =
+                        open_prior_partial_file(vacant_entry.key(), &self.work_progress)?;
                     vacant_entry.insert(receiving_file)
                 }
             };
@@ -745,6 +752,7 @@ impl DownloadReceiving {
                     partial_path,
                     &needed_kind_by_path,
                     &mut prior_file_by_partial_path,
+                    &self.work_progress,
                 )
                 .map_err(|remove_error| build_write_failure(&remove_error))?;
             }
@@ -753,6 +761,7 @@ impl DownloadReceiving {
             self.transfer_entries.iter().zip(&partial_paths).enumerate()
         {
             let accepted_byte_count = accepted_byte_count_by_entry[entry_index];
+            self.work_progress.record_step();
             if transfer_entry.entry_kind == TransferEntryKind::Folder {
                 if !partial_path
                     .symlink_metadata()
@@ -780,7 +789,9 @@ impl DownloadReceiving {
                     ));
                 }
                 None => create_partial_file(partial_path)
-                    .and_then(|()| ReceivingFile::from_path(partial_path.clone(), 0))
+                    .and_then(|()| {
+                        ReceivingFile::from_path(partial_path.clone(), 0, &self.work_progress)
+                    })
                     .map_err(|create_error| build_write_failure(&create_error))?,
             };
             self.receiving_file_by_entry_index
@@ -850,8 +861,12 @@ impl DownloadReceiving {
                 received_relative_path,
                 &saved_name_by_received_name,
             );
-            let receiving_file = ReceivingFile::from_path(saved_path, transfer_entry.byte_count)
-                .map_err(|open_error| build_write_failure(&open_error))?;
+            let receiving_file = ReceivingFile::from_path(
+                saved_path,
+                transfer_entry.byte_count,
+                &self.work_progress,
+            )
+            .map_err(|open_error| build_write_failure(&open_error))?;
             self.receiving_file_by_entry_index
                 .insert(entry_index as u32, receiving_file);
         }
@@ -878,6 +893,7 @@ impl DownloadReceiving {
             frame_writer,
             &self.transfer_entries,
             &mut self.receiving_file_by_entry_index,
+            &self.work_progress,
             report_held_byte_count,
         )
         .map_err(build_receive_error)?;
@@ -915,6 +931,7 @@ impl DownloadReceiving {
             }
             let partial_path =
                 build_partial_path(download_directory, received_name, &self.partial_placement);
+            self.work_progress.record_step();
             let saved_name = match self.save_rule {
                 SaveRule::FirstFreeName => {
                     move_to_first_free_name(&partial_path, download_directory, received_name)?
@@ -987,6 +1004,7 @@ pub fn receive_offered_download(
             link_timeout_ms,
         },
         link_timeout_ms,
+        &download_receiving.work_progress,
     )?;
     let download_answer = read_download_answer(frame_reader)?;
     let IpcResult::DownloadOpened {
@@ -1069,6 +1087,7 @@ pub fn receive_requested_download(
             link_timeout_ms,
         },
         link_timeout_ms,
+        &download_receiving.work_progress,
     )?;
     let download_answer = read_download_answer(frame_reader)?;
     let IpcResult::DownloadListed { transfer_entries } = download_answer else {
@@ -1110,8 +1129,8 @@ pub fn receive_requested_download(
 }
 
 /// Send `request_kind`, which names `link_timeout_ms`, and hand back the
-/// writer with the halves set up for keepalive frames
-/// ([`start_transfer_keepalives`]).
+/// writer with the halves set up for keepalive frames that `work_progress`
+/// gates ([`start_transfer_keepalives`]).
 ///
 /// # Errors
 /// [`DownloadReceiveError::LinkEnded`] when the request cannot be written or
@@ -1121,6 +1140,7 @@ fn send_download_request(
     mut frame_writer: FrameWriter,
     request_kind: IpcRequestKind,
     link_timeout_ms: Option<u32>,
+    work_progress: &WorkProgress,
 ) -> Result<FrameWriter, DownloadReceiveError> {
     frame_writer
         .send(&IpcRequest {
@@ -1128,7 +1148,7 @@ fn send_download_request(
             request_kind,
         })
         .map_err(|_| DownloadReceiveError::LinkEnded)?;
-    start_transfer_keepalives(frame_reader, frame_writer, link_timeout_ms)
+    start_transfer_keepalives(frame_reader, frame_writer, link_timeout_ms, work_progress)
         .map_err(|_| DownloadReceiveError::LinkEnded)
 }
 
@@ -1230,13 +1250,18 @@ struct PartialTreeEntry {
 }
 
 /// Every entry under the folder `root_path`, each folder before what it
-/// holds. A symbolic link is listed, never followed.
-fn list_partial_tree(root_path: &Path) -> io::Result<Vec<PartialTreeEntry>> {
+/// holds. A symbolic link is listed, never followed. `work_progress` gets a
+/// step for each entry listed.
+fn list_partial_tree(
+    root_path: &Path,
+    work_progress: &WorkProgress,
+) -> io::Result<Vec<PartialTreeEntry>> {
     let mut partial_tree = Vec::new();
     let mut pending_folders = vec![root_path.to_path_buf()];
     while let Some(folder_path) = pending_folders.pop() {
         for directory_entry in std::fs::read_dir(&folder_path)? {
             let directory_entry = directory_entry?;
+            work_progress.record_step();
             let file_type = directory_entry.file_type()?;
             if file_type.is_dir() {
                 pending_folders.push(directory_entry.path());
@@ -1253,11 +1278,13 @@ fn list_partial_tree(root_path: &Path) -> io::Result<Vec<PartialTreeEntry>> {
 /// Delete what sits under the top-level partial entry `root_path` and that
 /// `needed_kind_by_path` does not name with the same kind, and drop the open
 /// files of `prior_file_by_partial_path` under each deleted path first. A
-/// root of the wrong kind is deleted whole.
+/// root of the wrong kind is deleted whole. `work_progress` gets a step for
+/// each entry listed ([`list_partial_tree`]).
 fn remove_unneeded_partial_entries(
     root_path: &Path,
     needed_kind_by_path: &HashMap<&Path, TransferEntryKind>,
     prior_file_by_partial_path: &mut HashMap<PathBuf, ReceivingFile>,
+    work_progress: &WorkProgress,
 ) -> io::Result<()> {
     let Ok(root_metadata) = root_path.symlink_metadata() else {
         return Ok(());
@@ -1278,7 +1305,7 @@ fn remove_unneeded_partial_entries(
     if !root_metadata.is_dir() {
         return Ok(());
     }
-    for partial_tree_entry in list_partial_tree(root_path)?.iter().rev() {
+    for partial_tree_entry in list_partial_tree(root_path, work_progress)?.iter().rev() {
         if !is_needed(&partial_tree_entry.path, partial_tree_entry.file_type) {
             remove_entry(&partial_tree_entry.path, partial_tree_entry.file_type)?;
         }
@@ -1301,12 +1328,16 @@ fn remove_partial_entry(entry_path: &Path, file_type: FileType) -> io::Result<()
 
 /// The receiving state of the partial file `partial_path` an earlier run
 /// left, holding every byte it has ([`ReceivingFile::from_held_file`]).
+/// `work_progress` gets a step for each block hashed.
 ///
 /// # Errors
 /// [`DownloadReceiveError::Failed`] with [`TransferFailure::WriteFailed`]
 /// when it cannot be opened or read.
-fn open_prior_partial_file(partial_path: &Path) -> Result<ReceivingFile, DownloadReceiveError> {
-    ReceivingFile::from_held_file(partial_path.to_path_buf())
+fn open_prior_partial_file(
+    partial_path: &Path,
+    work_progress: &WorkProgress,
+) -> Result<ReceivingFile, DownloadReceiveError> {
+    ReceivingFile::from_held_file(partial_path.to_path_buf(), work_progress)
         .map_err(|open_error| build_failed(build_write_failure(&open_error)))
 }
 
