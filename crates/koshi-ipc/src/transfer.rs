@@ -1185,9 +1185,10 @@ pub fn decode_transfer_chunk_frame(
 /// read, and the connection its running attempt holds.
 ///
 /// [`TransferStop::stop`] sets the flag and ends that connection, as
-/// [`TransferStop::end_attempt_connection`] states, so a read or a write
-/// that waits on it ends at once, such as the wait for a free place among the
-/// grant's transfer connections.
+/// [`TransferStop::end_attempt_connection`] states. A read that waits on
+/// either kind of connection ends at once, such as the wait for a free place
+/// among the grant's transfer connections. A write that waits ends at once on
+/// a remote connection only: a local connection's write direction stays open.
 #[derive(Debug, Default)]
 pub struct TransferStop {
     /// Set by [`TransferStop::stop`].

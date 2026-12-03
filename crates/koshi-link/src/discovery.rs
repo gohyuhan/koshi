@@ -172,8 +172,8 @@ pub struct Discovered {
     pub owner_user_id_by_session_id: HashMap<SessionId, u32>,
     /// What the census left unasked and each session that did not answer, one
     /// line each in the order found, as [`print_gap_notes`] prints them:
-    /// `session session-… did not answer: …`. Empty for a census that asked
-    /// every session it found.
+    /// `session session-… did not answer: …`. Empty when the census is
+    /// complete ([`Discovered::is_complete`]).
     pub gap_notes: Vec<String>,
 }
 

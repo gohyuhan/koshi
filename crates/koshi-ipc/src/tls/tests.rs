@@ -203,56 +203,18 @@ fn a_dial_whose_first_address_refuses_connects_to_the_next_one() {
     assert_eq!(reached_address, listening_address);
 }
 
-#[test]
-fn shutting_down_a_socket_whose_peer_closed_its_end_ends_a_waiting_write_at_once() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    let mut writing_socket =
-        TcpStream::connect(listener.local_addr().expect("read the bound address"))
-            .expect("connect");
-    let (peer_socket, _) = listener.accept().expect("accept");
-    peer_socket
-        .shutdown(Shutdown::Write)
-        .expect("close the peer's end");
+/// Start a write on `writing_socket` that waits on the socket, on a thread of
+/// its own, and hand back the thread. The thread writes 64 MiB at a time
+/// until a write fails, and returns that failure. `peer_socket` reads the
+/// first byte: the thread's first write has started, and it still holds
+/// about 64 MiB, more than the socket's buffers take.
+fn start_waiting_socket_write(
+    mut writing_socket: TcpStream,
+    peer_socket: &mut TcpStream,
+) -> std::thread::JoinHandle<io::Error> {
     writing_socket
         .set_write_timeout(Some(LOOPBACK_TIMEOUT_DURATION))
         .expect("bound the writes");
-    let control_socket = writing_socket.try_clone().expect("clone the socket");
-    let writing_thread = std::thread::spawn(move || {
-        let chunk_bytes = vec![7u8; 1024 * 1024];
-        let write_started_at = Instant::now();
-        loop {
-            if let Err(write_error) = writing_socket.write(&chunk_bytes) {
-                return (write_error, write_started_at.elapsed());
-            }
-        }
-    });
-
-    shut_down_tcp_stream(&control_socket);
-
-    let (write_error, write_duration) = writing_thread.join().expect("the writing thread ends");
-    #[cfg(unix)]
-    assert_eq!(write_error.kind(), io::ErrorKind::BrokenPipe);
-    // WSAESHUTDOWN: a send on a socket whose sending side is shut down.
-    #[cfg(windows)]
-    assert_eq!(write_error.raw_os_error(), Some(10058));
-    assert!(
-        write_duration < DEADLINE_SLACK_DURATION,
-        "the write ended after {write_duration:?}"
-    );
-    drop(peer_socket);
-}
-
-#[test]
-fn shutting_down_a_socket_ends_its_writes_while_the_peer_stays_open() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    let mut writing_socket =
-        TcpStream::connect(listener.local_addr().expect("read the bound address"))
-            .expect("connect");
-    let (mut peer_socket, _) = listener.accept().expect("accept");
-    writing_socket
-        .set_write_timeout(Some(LOOPBACK_TIMEOUT_DURATION))
-        .expect("bound the writes");
-    let control_socket = writing_socket.try_clone().expect("clone the socket");
     let writing_thread = std::thread::spawn(move || {
         let chunk_bytes = vec![7u8; 64 * 1024 * 1024];
         loop {
@@ -264,7 +226,51 @@ fn shutting_down_a_socket_ends_its_writes_while_the_peer_stays_open() {
     let mut first_byte = [0u8; 1];
     peer_socket
         .read_exact(&mut first_byte)
-        .expect("the write starts");
+        .expect("the thread's first write starts");
+    writing_thread
+}
+
+#[test]
+fn shutting_down_a_socket_whose_peer_closed_its_end_ends_a_waiting_write_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let writing_socket = TcpStream::connect(listener.local_addr().expect("read the bound address"))
+        .expect("connect");
+    let (mut peer_socket, _) = listener.accept().expect("accept");
+    peer_socket
+        .shutdown(Shutdown::Write)
+        .expect("close the peer's end");
+    let control_socket = writing_socket.try_clone().expect("clone the socket");
+    let writing_thread = start_waiting_socket_write(writing_socket, &mut peer_socket);
+
+    let shutdown_started_at = Instant::now();
+    shut_down_tcp_stream(&control_socket);
+    let write_error = writing_thread.join().expect("the writing thread ends");
+    let write_end_duration = shutdown_started_at.elapsed();
+
+    #[cfg(unix)]
+    assert_eq!(write_error.kind(), io::ErrorKind::BrokenPipe);
+    // WSAEINTR (10004) or WSAESHUTDOWN (10058): the waiting send was
+    // cancelled, and the next send fails with one of the two.
+    #[cfg(windows)]
+    assert!(
+        [Some(10004), Some(10058)].contains(&write_error.raw_os_error()),
+        "the write failed with {write_error}"
+    );
+    assert!(
+        write_end_duration < DEADLINE_SLACK_DURATION,
+        "the write ended {write_end_duration:?} after the shutdown"
+    );
+    drop(peer_socket);
+}
+
+#[test]
+fn shutting_down_a_socket_ends_a_waiting_write_while_the_peer_stays_open() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let writing_socket = TcpStream::connect(listener.local_addr().expect("read the bound address"))
+        .expect("connect");
+    let (mut peer_socket, _) = listener.accept().expect("accept");
+    let control_socket = writing_socket.try_clone().expect("clone the socket");
+    let writing_thread = start_waiting_socket_write(writing_socket, &mut peer_socket);
 
     let shutdown_started_at = Instant::now();
     shut_down_tcp_stream(&control_socket);

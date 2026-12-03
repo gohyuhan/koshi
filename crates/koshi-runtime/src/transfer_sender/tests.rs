@@ -601,6 +601,86 @@ fn a_set_stop_flag_ends_the_send_before_its_first_chunk_and_ends_the_reading_thr
 }
 
 #[test]
+fn a_receiver_that_closes_its_end_while_held_bytes_are_hashed_ends_the_send_before_the_next_chunk()
+{
+    // 1 GiB, all of it held: the send only hashes it. The receiver closed its
+    // end before the send started.
+    let source_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let source_path = source_root.path().join("disk.img");
+    let source_byte_count: u64 = 1024 * 1024 * 1024;
+    std::fs::File::create(&source_path)
+        .and_then(|source_file| source_file.set_len(source_byte_count))
+        .expect("write the source file");
+    let transfer_inventory = build_transfer_inventory(
+        std::slice::from_ref(&source_path),
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("an inventory");
+    let (mut frame_reader, mut frame_writer, sender_socket, receiver_socket) =
+        connect_test_tcp_transfer(Duration::from_secs(30));
+    receiver_socket
+        .shutdown(Shutdown::Write)
+        .expect("close the receiver's end");
+    let send_work_progress = WorkProgress::default();
+
+    let send_result = send_transfer_files(
+        &mut frame_reader,
+        &mut frame_writer,
+        &transfer_inventory,
+        vec![source_byte_count],
+        &AtomicBool::new(false),
+        &|| koshi_ipc::tls::shut_down_tcp_stream(&sender_socket),
+        &send_work_progress,
+        |_| {},
+    );
+
+    assert_eq!(
+        send_result,
+        Err(TransferSendError::LinkEnded {
+            error_detail: "ipc peer disconnected".to_string(),
+        })
+    );
+    let source_chunk_count = source_byte_count / MAX_TRANSFER_CHUNK_BYTE_COUNT as u64;
+    let hashed_chunk_count = send_work_progress.get_finished_step_count();
+    assert!(
+        hashed_chunk_count < source_chunk_count,
+        "the send hashed {hashed_chunk_count} of {source_chunk_count} chunks"
+    );
+}
+
+#[test]
+fn a_set_stop_flag_ends_the_send_before_it_hashes_a_held_chunk() {
+    let transfer_inventory =
+        build_held_bytes_inventory("report.pdf", b"abc".to_vec()).expect("an inventory");
+    let (_receiver_connection, sender_connection) =
+        koshi_test_support::fixtures::connect_test_socket_pair();
+    let sender_read_closer = sender_connection
+        .create_read_closer()
+        .expect("take the read direction");
+    let (mut frame_reader, mut frame_writer) = sender_connection.split();
+    frame_reader.set_idle_timeout(Some(Duration::from_secs(5)));
+    let send_work_progress = WorkProgress::default();
+
+    let send_result = send_transfer_files(
+        &mut frame_reader,
+        &mut frame_writer,
+        &transfer_inventory,
+        vec![3],
+        &AtomicBool::new(true),
+        &|| sender_read_closer.close(),
+        &send_work_progress,
+        |_| {},
+    );
+    drop(frame_writer);
+    drop(frame_reader);
+    drop(sender_read_closer);
+
+    assert_eq!(send_result, Err(TransferSendError::Stopped));
+    assert_eq!(send_work_progress.get_finished_step_count(), 0);
+}
+
+#[test]
 fn the_sender_is_marked_waiting_only_while_it_waits_for_a_receiver_frame() {
     // The receiver reads nothing while the first chunk write waits on it, then
     // reads every frame and answers the last one.
