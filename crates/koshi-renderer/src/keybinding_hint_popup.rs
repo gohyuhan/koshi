@@ -217,7 +217,8 @@ enum SectionHeading {
 /// One ribbon of the hint bar, before it is laid out in the text width.
 struct PopupBinding {
     /// The pieces of the key text, in order, each a place where the key text
-    /// may wrap after it: `Ctrl+`, `PageUp|`, `PageDown`.
+    /// may wrap after it: `Ctrl+`, `PageUp|`, `Ctrl+`, `PageDown`. Each key
+    /// carries its own modifiers.
     key_text_pieces: Vec<String>,
     /// The action label, or the prefix label.
     action_label: String,
@@ -449,13 +450,8 @@ fn append_key_sections(
                     opened_prefixes.push((prefix_chords, action_ribbon.action_label.clone()));
                 }
             }
-            let modifier_prefix =
-                (!modifier_names.is_empty()).then(|| format!("{modifier_names}+"));
             popup_bindings.push(PopupBinding {
-                key_text_pieces: modifier_prefix
-                    .into_iter()
-                    .chain(list_ribbon_key_text_pieces(&action_ribbon.keys))
-                    .collect(),
+                key_text_pieces: list_ribbon_key_text_pieces(&modifier_names, &action_ribbon.keys),
                 action_label: action_ribbon.action_label.clone(),
                 is_prefix_key,
             });

@@ -1,9 +1,15 @@
 //! Tests for the pure steps of the download requests: the walk of the offered
 //! paths, the held byte counts an `OpenDownload` may name, the failure an
-//! offer ends with when its paths changed, and how a sending result ends a
-//! download.
+//! offer ends with when its paths changed, how a sending result ends a
+//! download, and a stop that ends a download whose chunk write waits.
+
+use std::io::Read as _;
+use std::time::{Duration, Instant};
+
+use koshi_ipc::transfer::MAX_TRANSFER_CHUNK_BYTE_COUNT;
 
 use super::*;
+use crate::transfer_inventory::build_held_bytes_inventory;
 
 /// A folder holding `report.pdf` (6 bytes) and the folder `docs` with
 /// `a.txt` (1 byte), and the absolute paths of `report.pdf` and `docs`.
@@ -190,4 +196,59 @@ fn compute_download_transfer_end_maps_each_sending_result() {
     for (send_result, expected_end) in cases {
         assert_eq!(compute_download_transfer_end(send_result), expected_end);
     }
+}
+
+#[test]
+fn stopping_an_offer_while_its_chunk_write_waits_ends_the_download_at_once() {
+    // 4 MiB, nothing held. The receiver reads the first 4 bytes of the first
+    // chunk frame, then reads nothing more.
+    let (session_connection, receiver_connection) =
+        koshi_test_support::fixtures::connect_test_socket_pair();
+    let intake = Arc::new(Intake::default());
+    let served_connection = intake
+        .accept_connection(&session_connection)
+        .expect("the intake takes it");
+    let transfer_stop = Arc::new(TransferStop::default());
+    transfer_stop.register_attempt_connection_closer(served_connection.connection_closer.clone());
+    let opened_transfer = OpenedTransfer {
+        download_id: TransferId::from_bytes([7; 32]),
+        transfer_inventory: Arc::new(
+            build_held_bytes_inventory("disk.img", vec![7; 4 * MAX_TRANSFER_CHUNK_BYTE_COUNT])
+                .expect("an inventory"),
+        ),
+        held_byte_count_by_entry: vec![0],
+        transfer_stop: Arc::clone(&transfer_stop),
+        offer_binding: None,
+    };
+    let (mut frame_reader, mut frame_writer) = session_connection.split();
+    frame_reader.set_idle_timeout(Some(Duration::from_secs(10)));
+    frame_writer.set_idle_timeout(Some(Duration::from_secs(10)));
+    let (mut receiver_reader, _receiver_writer) = receiver_connection.split_raw();
+    let (inbox_sender, _inbox_receiver) = mpsc::channel();
+
+    let send_started_at = Instant::now();
+    std::thread::scope(|thread_scope| {
+        thread_scope.spawn(|| {
+            let mut frame_head_bytes = [0u8; 4];
+            receiver_reader
+                .read_exact(&mut frame_head_bytes)
+                .expect("the first chunk frame starts");
+            transfer_stop.stop();
+        });
+        send_download(
+            frame_reader,
+            frame_writer,
+            &served_connection,
+            opened_transfer,
+            None,
+            &inbox_sender,
+            &WorkProgress::default(),
+        );
+    });
+    let send_duration = send_started_at.elapsed();
+
+    assert!(
+        send_duration < Duration::from_secs(5),
+        "the download returned after {send_duration:?}"
+    );
 }

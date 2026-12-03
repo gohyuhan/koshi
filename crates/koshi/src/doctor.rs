@@ -31,8 +31,8 @@ use koshi_ipc::tls::format_certificate_fingerprint;
 use crate::cli::OutputFormat;
 use crate::output::{self, ConfigMismatch};
 use crate::share::find_config_mismatch;
-use crate::targeting;
 use koshi_link::config::{AppConfigOutcome, LoadedAppConfig};
+use koshi_link::discovery;
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client::SERVER_ANSWER_TIMEOUT_DURATION;
@@ -272,9 +272,8 @@ pub struct DoctorContext {
     pub upload_cleanup_days: Option<u32>,
     /// The clients attached to the sessions of this machine that the running
     /// router serves, with their terminal focus, as one discovery request read
-    /// them. `None` when no router answered. `Some(Err(<reason>))` when the
-    /// request failed.
-    pub attached_clients: Option<Result<AttachedClientCensus, String>>,
+    /// them. `None` when no router answered.
+    pub attached_clients: Option<AttachedClientCensus>,
 }
 
 /// The clients one discovery request found attached to the sessions of this
@@ -284,9 +283,14 @@ pub struct AttachedClientCensus {
     /// Each attached client, beside the name of the session it is attached
     /// to.
     pub session_clients: Vec<(String, ClientDiscovery)>,
-    /// The message naming the sessions that did not answer, or `None` when
-    /// every session answered.
-    pub incomplete_listing_error: Option<String>,
+    /// How many running sessions did not answer, as
+    /// [`Discovered::unasked_session_count`](discovery::Discovered::unasked_session_count)
+    /// counts them.
+    pub unasked_session_count: usize,
+    /// How many paths the listings of sessions could not read, as
+    /// [`Discovered::unread_path_count`](discovery::Discovered::unread_path_count)
+    /// counts them.
+    pub unread_path_count: usize,
 }
 
 /// How many finished and unfinished uploads the uploads folder holds, and
@@ -350,16 +354,14 @@ impl DoctorContext {
         };
         let attached_clients = match (runtime_directory.as_deref(), &router_remote_status) {
             (None, _) | (Some(_), RunningRouterRemoteStatus::NotRunning) => None,
-            (Some(runtime_directory), _) => Some(
-                targeting::resolve_session_scope(
+            (Some(runtime_directory), _) => {
+                let discovered_sessions = discovery::fetch_all_session_overviews(
                     runtime_directory,
                     shared_sessions_directory.as_deref(),
-                    None,
-                )
-                .map(|discovered_sessions| AttachedClientCensus {
-                    incomplete_listing_error: discovered_sessions
-                        .find_incomplete_listing_error()
-                        .map(|listing_error| listing_error.to_string()),
+                );
+                Some(AttachedClientCensus {
+                    unasked_session_count: discovered_sessions.unasked_session_count,
+                    unread_path_count: discovered_sessions.unread_path_count,
                     session_clients: discovered_sessions
                         .sessions
                         .into_iter()
@@ -374,8 +376,7 @@ impl DoctorContext {
                         })
                         .collect(),
                 })
-                .map_err(|discovery_error| discovery_error.to_string()),
-            ),
+            }
         };
         DoctorContext {
             config_directory,
@@ -1229,26 +1230,18 @@ fn check_uploads(doctor_context: &DoctorContext) -> DoctorOutcome {
 /// `every attached client reports its terminal focus` when each reports
 /// `Focused` or `Unfocused`, and one warning per client that reports
 /// `Unreported`, naming its session. A listing that some sessions did not
-/// answer adds one warning that names them.
+/// answer, or whose paths could not be read, adds one warning with no help
+/// that counts them, as [`list_unchecked_client_clauses`] words it.
 ///
 /// Example: `bob` at color index `1` in session `work` sends no focus
 /// reports, and gives the reason `bob (2) in session work sends no focus
 /// reports, so the pane it shows can be marked waiting; in tmux: set -g
 /// focus-events on`.
 fn check_terminal_focus(doctor_context: &DoctorContext) -> Vec<DoctorOutcome> {
-    let Some(attached_clients) = &doctor_context.attached_clients else {
+    let Some(attached_client_census) = &doctor_context.attached_clients else {
         return vec![DoctorOutcome::build_success_outcome(
             "no router runs; no client to check".to_string(),
         )];
-    };
-    let attached_client_census = match attached_clients {
-        Ok(attached_client_census) => attached_client_census,
-        Err(discovery_error) => {
-            return vec![DoctorOutcome::build_warning_outcome(
-                format!("could not ask the sessions: {discovery_error}"),
-                "run: koshi doctor",
-            )]
-        }
     };
     let mut focus_outcomes: Vec<DoctorOutcome> = attached_client_census
         .session_clients
@@ -1269,13 +1262,17 @@ fn check_terminal_focus(doctor_context: &DoctorContext) -> Vec<DoctorOutcome> {
             detail: None,
         })
         .collect();
-    if let Some(incomplete_listing_error) = &attached_client_census.incomplete_listing_error {
-        focus_outcomes.push(DoctorOutcome::build_warning_outcome(
-            format_single_line(format!(
-                "{incomplete_listing_error}; the clients of those sessions were not checked"
-            )),
-            "run: koshi doctor",
-        ));
+    let unchecked_clauses = list_unchecked_client_clauses(
+        attached_client_census.unasked_session_count,
+        attached_client_census.unread_path_count,
+    );
+    if !unchecked_clauses.is_empty() {
+        focus_outcomes.push(DoctorOutcome {
+            verdict: Verdict::Warn,
+            reason: unchecked_clauses.join("; "),
+            help: None,
+            detail: None,
+        });
     }
     if !focus_outcomes.is_empty() {
         return focus_outcomes;
@@ -1288,6 +1285,46 @@ fn check_terminal_focus(doctor_context: &DoctorContext) -> Vec<DoctorOutcome> {
     vec![DoctorOutcome::build_success_outcome(
         "every attached client reports its terminal focus".to_string(),
     )]
+}
+
+/// What a census that did not see every session left unchecked, one clause
+/// per kind of gap. Each count is singular only at exactly 1, and a count of
+/// 0 gives no clause.
+///
+/// `(1, 0)` gives `["1 running session did not answer, so the clients
+/// attached to it were not checked"]`. `(0, 2)` gives `["2 paths could not
+/// be read, so the sessions under them and their clients were not
+/// checked"]`.
+fn list_unchecked_client_clauses(
+    unasked_session_count: usize,
+    unread_path_count: usize,
+) -> Vec<String> {
+    let mut unchecked_clauses = Vec::new();
+    if unasked_session_count > 0 {
+        unchecked_clauses.push(format!(
+            "{} did not answer, so the clients attached to {} were not checked",
+            format_counted_noun(unasked_session_count, "running session", "running sessions"),
+            select_object_pronoun(unasked_session_count),
+        ));
+    }
+    if unread_path_count > 0 {
+        unchecked_clauses.push(format!(
+            "{}, so the sessions under {} and their clients were not checked",
+            discovery::format_unread_path_count(unread_path_count),
+            select_object_pronoun(unread_path_count),
+        ));
+    }
+    unchecked_clauses
+}
+
+/// `"it"` for a quantity of exactly 1, and `"them"` for every other
+/// quantity.
+fn select_object_pronoun(quantity: usize) -> &'static str {
+    if quantity == 1 {
+        "it"
+    } else {
+        "them"
+    }
 }
 
 /// The answer a check gives when this machine reports no home directory, so

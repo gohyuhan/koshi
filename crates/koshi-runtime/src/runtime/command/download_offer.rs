@@ -31,7 +31,6 @@
 //! ended (`Server::end_download_transfer`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime};
@@ -42,7 +41,7 @@ use koshi_core::ids::{ClientId, PaneId};
 use koshi_ipc::endpoint::RESTART_WINDOW_DURATION;
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, IpcResult};
 use koshi_ipc::transfer::{
-    DownloadOfferUpdate, DownloadRefusal, ReceiveBlock, TransferFailure, TransferId,
+    DownloadOfferUpdate, DownloadRefusal, ReceiveBlock, TransferFailure, TransferId, TransferStop,
 };
 use koshi_renderer::snapshot::DownloadOfferDelivery;
 use serde::{Deserialize, Serialize};
@@ -128,10 +127,11 @@ struct DownloadOffer {
     /// connection that sends the offer's bytes holds it too, and reports
     /// progress through it.
     offer_binding: SharedOfferBinding,
-    /// Set once the offer ends, or once another transfer connection takes
-    /// over: the transfer connection that sends its bytes stops before its
-    /// next chunk. Each transfer connection that takes over gets a new one.
-    transfer_stop: Arc<AtomicBool>,
+    /// Stopped once the offer ends, or once another transfer connection takes
+    /// over: the transfer connection that sends its bytes stops, and closes
+    /// in both directions ([`TransferStop::stop`]). Each transfer connection
+    /// that takes over gets a new one.
+    transfer_stop: Arc<TransferStop>,
     /// The number of the transfer connection that sends the offer's bytes,
     /// or `None` while none sends them.
     transfer_connection_number: Option<u64>,
@@ -290,13 +290,9 @@ pub struct OpenedDownload {
     pub transfer_inventory: Option<Arc<TransferInventory>>,
     /// Where progress goes to the `koshi download` connection.
     pub offer_binding: SharedOfferBinding,
-    /// Set once the offer ends, or once another transfer connection takes
+    /// Stopped once the offer ends, or once another transfer connection takes
     /// over.
-    pub transfer_stop: Arc<AtomicBool>,
-    /// The number of the transfer connection that sent the offer's bytes
-    /// until this one took over, or `None`. The caller closes that
-    /// connection's read direction.
-    pub replaced_connection_number: Option<u64>,
+    pub transfer_stop: Arc<TransferStop>,
 }
 
 /// How one transfer connection's sending of an offer's bytes ended.
@@ -493,7 +489,7 @@ impl Server {
                     update_sender: download_offer_request.update_sender,
                     pending_progress: download_offer_request.pending_progress,
                 }),
-                transfer_stop: Arc::new(AtomicBool::new(false)),
+                transfer_stop: Arc::new(TransferStop::default()),
                 transfer_connection_number: None,
             },
         );
@@ -691,7 +687,7 @@ impl Server {
         else {
             return;
         };
-        download_offer.transfer_stop.store(true, Ordering::SeqCst);
+        download_offer.transfer_stop.stop();
         if let Some(subscriber_id) =
             self.find_subscriber_id_by_client_id(download_offer.receiving_client_id)
         {
@@ -712,7 +708,7 @@ impl Server {
         else {
             return;
         };
-        download_offer.transfer_stop.store(true, Ordering::SeqCst);
+        download_offer.transfer_stop.stop();
         match download_offer.offer_binding.find_rebind_deadline() {
             Some(rebind_deadline) => {
                 self.download_offers.ended_offer_by_download_id.insert(
@@ -759,9 +755,9 @@ impl Server {
     /// `koshi download` connection reads `Accepted`.
     ///
     /// While another transfer connection sends the offer's bytes, this one
-    /// takes over: the other one's stop flag is set, and
-    /// [`OpenedDownload::replaced_connection_number`] names it. Its end
-    /// report then changes nothing ([`Self::end_download_transfer`]).
+    /// takes over: the other one's transfer is stopped, and its connection
+    /// closes in both directions ([`TransferStop::stop`]). Its end report
+    /// then changes nothing ([`Self::end_download_transfer`]).
     ///
     /// # Errors
     /// [`DownloadRefusal::NotAllowed`] for a ticket no attached client holds,
@@ -794,8 +790,8 @@ impl Server {
             .transfer_connection_number
             .replace(connection_number);
         if replaced_connection_number.is_some() {
-            download_offer.transfer_stop.store(true, Ordering::SeqCst);
-            download_offer.transfer_stop = Arc::new(AtomicBool::new(false));
+            download_offer.transfer_stop.stop();
+            download_offer.transfer_stop = Arc::new(TransferStop::default());
         }
         download_offer
             .offer_binding
@@ -805,7 +801,6 @@ impl Server {
             transfer_inventory: download_offer.transfer_inventory.clone(),
             offer_binding: download_offer.offer_binding.clone(),
             transfer_stop: Arc::clone(&download_offer.transfer_stop),
-            replaced_connection_number,
         })
     }
 
@@ -1121,7 +1116,7 @@ impl Server {
                     offer_binding: SharedOfferBinding::from_binding(OfferBinding::AwaitingRebind {
                         rebind_deadline: resumed_at + RESTART_WINDOW_DURATION,
                     }),
-                    transfer_stop: Arc::new(AtomicBool::new(false)),
+                    transfer_stop: Arc::new(TransferStop::default()),
                     transfer_connection_number: None,
                 },
             );

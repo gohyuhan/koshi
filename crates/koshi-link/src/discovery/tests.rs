@@ -30,6 +30,7 @@ fn build_complete_discovery(session_overviews: Vec<SessionOverview>) -> Discover
         unasked_session_count: 0,
         unread_path_count: 0,
         owner_user_id_by_session_id: HashMap::new(),
+        gap_notes: Vec::new(),
     }
 }
 
@@ -44,6 +45,7 @@ fn build_partial_discovery(
         unasked_session_count,
         unread_path_count: 0,
         owner_user_id_by_session_id: HashMap::new(),
+        gap_notes: Vec::new(),
     }
 }
 
@@ -737,6 +739,14 @@ fn an_endpoint_nobody_listens_behind_is_kept_and_counted_while_its_process_runs(
 
     assert_eq!(discovery.sessions, Vec::new());
     assert_eq!(discovery.unasked_session_count, 1);
+    assert_eq!(
+        discovery.gap_notes,
+        vec![format!(
+            "session {session_id} did not answer: IPC unavailable: process {} runs but accepts \
+             no connection",
+            std::process::id()
+        )]
+    );
     assert_eq!(
         fetch_session_overview(runtime_directory.path(), None, session_id, None, None)
             .map_err(|lookup_error| lookup_error.to_string()),
@@ -1518,6 +1528,13 @@ fn the_census_counts_each_session_past_the_listing_cap() {
     assert_eq!(discovery.sessions, Vec::new());
     assert_eq!(discovery.unasked_session_count, 2);
     assert_eq!(discovery.unread_path_count, 0);
+    assert_eq!(
+        discovery.gap_notes,
+        vec![
+            "2 sessions in the shared directory were not asked: they are past the listing limit"
+                .to_string()
+        ]
+    );
 }
 
 #[cfg(unix)]

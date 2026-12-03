@@ -3157,6 +3157,7 @@ pub fn attach_remote_session(
         &server_reference,
         save_as,
         Some(remote_client::REPLY_TIMEOUT_DURATION),
+        None,
     )?;
     let session_selector = match selector {
         Some(selector) => build_session_selector(selector),
@@ -4648,6 +4649,7 @@ fn dial_remote(
         &ServerReference::Saved(stored_saved_server),
         None,
         Some(remote_client::JOIN_TIMEOUT_DURATION),
+        None,
     )?;
     join_remote_session(
         remote_link,
@@ -5931,6 +5933,7 @@ fn select_session(
 ) -> Result<SessionSelection, CliError> {
     let discovered_sessions =
         discovery::fetch_all_session_overviews(runtime_directory, shared_sessions_base_directory);
+    discovery::print_gap_notes(&discovered_sessions.gap_notes);
     let mut session_rows = discovery::build_session_rows(&discovered_sessions);
     if session_rows.len() < 2 && !discovered_sessions.is_complete() {
         return Err(

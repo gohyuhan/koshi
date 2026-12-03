@@ -80,10 +80,10 @@ fn resolve_session_target_from_reference(
         Some(SessionReference::SessionName(session_name)) => Some(session_name.as_str()),
         None => None,
     };
-    resolve_discovered_session_target(
-        &discovery::fetch_all_session_overviews(runtime_directory, shared_sessions_base_directory),
-        session_name,
-    )
+    let discovered_sessions =
+        discovery::fetch_all_session_overviews(runtime_directory, shared_sessions_base_directory);
+    discovery::print_gap_notes(&discovered_sessions.gap_notes);
+    resolve_discovered_session_target(&discovered_sessions, session_name)
 }
 
 /// Pick the named session, or apply the sole-running-session rule, and give
@@ -195,6 +195,7 @@ fn resolve_detach_target(
 
     let discovered_sessions =
         discovery::fetch_all_session_overviews(runtime_directory, shared_sessions_base_directory);
+    discovery::print_gap_notes(&discovered_sessions.gap_notes);
     let Ok(target_uuid) = parse_prefixed_uuid(detach_target_text, "client") else {
         let (session_id, owner_user_id) =
             resolve_discovered_session_target(&discovered_sessions, Some(detach_target_text))?;

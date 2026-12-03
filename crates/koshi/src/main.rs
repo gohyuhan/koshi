@@ -780,6 +780,7 @@ fn run_discovery(
             &saved_server_argument,
             None,
             Some(remote_client::REPLY_TIMEOUT_DURATION),
+            None,
         )?;
         let remote_session_rows = remote_client::list_remote_sessions(&mut remote_link)?;
         let server_label = saved_server_argument.format_server_label();
@@ -948,6 +949,7 @@ fn run_dump_state(
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
     let mut discovered_sessions =
         discovery::fetch_all_session_overviews(&runtime_directory, shared_sessions_base_directory);
+    discovery::print_gap_notes(&discovered_sessions.gap_notes);
     discovery::redact_pane_commands(&mut discovered_sessions.sessions);
     print!(
         "{}",

@@ -2414,3 +2414,111 @@ fn raw_halves_carry_the_bytes_as_given_with_no_frame_around_them() {
     assert_eq!(&response_bytes, b"pong");
     assert_eq!(&server_thread.join().expect("server thread"), b"hello");
 }
+
+#[test]
+fn a_write_that_runs_out_of_time_leaves_the_read_of_the_other_half_waiting() {
+    let (mut caller, connection) = connect_caller_and_peer("write-timeout-spares-read");
+    let (mut reader, mut writer) = connection.split();
+    let (read_started_sender, read_started_receiver) = std::sync::mpsc::channel();
+    let reading_thread = thread::spawn(move || {
+        read_started_sender.send(()).expect("the test waits");
+        reader.recv::<String>()
+    });
+    read_started_receiver
+        .recv()
+        .expect("the reading thread starts");
+    writer.set_idle_timeout(Some(Duration::from_millis(200)));
+
+    let send_result = writer.send(&"x".repeat(4 * 1024 * 1024));
+
+    assert_eq!(
+        read_transport_error_detail(send_result.expect_err("the caller reads nothing")),
+        "this step ran out of time"
+    );
+    caller
+        .send(&"after the timeout".to_string())
+        .expect("the caller writes");
+    assert_eq!(
+        reading_thread
+            .join()
+            .expect("reading thread")
+            .expect("the read goes on after the write ran out of time"),
+        "after the timeout"
+    );
+}
+
+#[test]
+fn closing_the_read_direction_leaves_a_waiting_write_to_finish() {
+    use std::io::Read as _;
+
+    let (caller, connection) = connect_caller_and_peer("readclose-spares-write");
+    let read_closer = connection
+        .create_read_closer()
+        .expect("take the read closer");
+    let (mut reader, mut writer) = connection.split();
+    let (mut caller_reader, _caller_writer) = caller.split_raw();
+    let reading_thread = thread::spawn(move || reader.recv::<String>());
+    let message_byte_count = 4 * 1024 * 1024;
+    let writing_thread = thread::spawn(move || writer.send(&"x".repeat(message_byte_count)));
+    let mut length_prefix_bytes = [0u8; 4];
+    caller_reader
+        .read_exact(&mut length_prefix_bytes)
+        .expect("the frame starts");
+
+    read_closer.close();
+
+    let Err(IpcError::Disconnected) = reading_thread.join().expect("reading thread") else {
+        panic!("the closed read direction ends the read");
+    };
+    let mut payload_bytes = vec![0u8; message_byte_count + 2];
+    caller_reader
+        .read_exact(&mut payload_bytes)
+        .expect("the whole frame arrives");
+    writing_thread
+        .join()
+        .expect("writing thread")
+        .expect("the write finishes once the caller reads");
+    assert_eq!(
+        u32::from_be_bytes(length_prefix_bytes),
+        u32::try_from(message_byte_count + 2).expect("the length fits")
+    );
+    assert_eq!(payload_bytes[0], b'"');
+    assert_eq!(payload_bytes[message_byte_count + 1], b'"');
+}
+
+#[test]
+fn closing_the_connection_ends_a_waiting_read_a_waiting_write_and_every_later_write() {
+    use std::io::Read as _;
+
+    let (caller, connection) = connect_caller_and_peer("connclose-ends-both");
+    let connection_closer = connection
+        .create_connection_closer()
+        .expect("take the connection closer");
+    let (mut reader, mut writer) = connection.split();
+    reader.set_idle_timeout(Some(Duration::from_secs(10)));
+    writer.set_idle_timeout(Some(Duration::from_secs(10)));
+    let (mut caller_reader, _caller_writer) = caller.split_raw();
+    let reading_thread = thread::spawn(move || reader.recv::<String>());
+    let writing_thread = thread::spawn(move || {
+        let waiting_send_result = writer.send(&"x".repeat(4 * 1024 * 1024));
+        let later_send_result = writer.send(&"after the close".to_string());
+        (waiting_send_result, later_send_result)
+    });
+    let mut length_prefix_bytes = [0u8; 4];
+    caller_reader
+        .read_exact(&mut length_prefix_bytes)
+        .expect("the frame starts");
+
+    connection_closer.close();
+
+    let Err(IpcError::Disconnected) = reading_thread.join().expect("reading thread") else {
+        panic!("the closed connection ends the read");
+    };
+    let (waiting_send_result, later_send_result) = writing_thread.join().expect("writing thread");
+    let Err(IpcError::Disconnected) = waiting_send_result else {
+        panic!("the closed connection ends the waiting write: {waiting_send_result:?}");
+    };
+    let Err(IpcError::Disconnected) = later_send_result else {
+        panic!("the closed connection fails a later write: {later_send_result:?}");
+    };
+}

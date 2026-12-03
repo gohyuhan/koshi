@@ -1073,6 +1073,10 @@ fn build_input_ended_error() -> CliError {
 /// carries no timeout. `reply_timeout` bounds the reply after the connection
 /// opens when it is `Some`.
 ///
+/// `transfer_stop`, when given, keeps a handle on the connection's socket
+/// from the moment the TLS handshake ends
+/// ([`TransferStop::register_attempt_socket`]).
+///
 /// # Errors
 /// [`DialError::Unreachable`] when the connection could not be opened or the
 /// exchange ran out of time. [`DialError::Refused`] when the certificate is not
@@ -1086,6 +1090,7 @@ pub fn connect_remote_server(
     expected_certificate_fingerprint: &str,
     dial_timeout: Duration,
     reply_timeout: Option<Duration>,
+    transfer_stop: Option<&TransferStop>,
 ) -> Result<RemoteLink, DialError> {
     let remote_hello = RemoteClientFrame::Hello {
         minimum_remote_version: MIN_REMOTE_PROTOCOL_VERSION,
@@ -1100,7 +1105,7 @@ pub fn connect_remote_server(
         &remote_hello,
         dial_timeout,
         reply_timeout,
-        None,
+        transfer_stop,
     )
     .map_err(|ipc_error| classify_dial_failure(ipc_error, saved_server_label))?;
     validate_remote_server_answer(server_address, saved_server_label, &remote_server_answer)?;
@@ -1260,7 +1265,8 @@ fn validate_remote_server_answer(
 /// as with no `save_as`. A saved server that holds another name refuses
 /// `save_as`, and nothing is dialled.
 ///
-/// `reply_timeout` is passed straight to [`connect_remote_server`].
+/// `reply_timeout` and `transfer_stop` are passed straight to
+/// [`connect_remote_server`].
 ///
 /// The saved record comes back alongside the connection.
 ///
@@ -1276,6 +1282,7 @@ pub fn connect_saved_server(
     server_reference: &ServerReference,
     save_as: Option<&str>,
     reply_timeout: Option<Duration>,
+    transfer_stop: Option<&TransferStop>,
 ) -> Result<(RemoteLink, SavedServer), DialError> {
     if let Some(save_as_name) = save_as {
         validate_saved_server_name(save_as_name).map_err(DialError::Refused)?;
@@ -1302,7 +1309,7 @@ pub fn connect_saved_server(
                 // No `save_as`, or `save_as` names the name the record holds.
                 _ => None,
             };
-            let remote_link = dial_saved_server(saved_server_record, reply_timeout)?;
+            let remote_link = dial_saved_server(saved_server_record, reply_timeout, transfer_stop)?;
             let connection_opened_at = SystemTime::now();
             if let Some(save_as_name) = server_name_to_give {
                 let named_saved_server = update_saved_server_store(|saved_server_store| {
@@ -1345,6 +1352,7 @@ pub fn connect_saved_server(
                 certificate_fingerprint,
                 DIAL_TIMEOUT_DURATION,
                 reply_timeout,
+                transfer_stop,
             )?;
             let connection_opened_at = SystemTime::now();
             let new_saved_server = SavedServer {
@@ -1423,8 +1431,8 @@ fn name_saved_server(
 /// Open a connection to the saved server `saved_server_record` names,
 /// presenting the secret its record holds and expecting the fingerprint its
 /// record holds, as [`connect_remote_server`] does with the record's name,
-/// else its address, [`DIAL_TIMEOUT_DURATION`] and `reply_timeout`. The
-/// saved-server store is not read or written.
+/// else its address, [`DIAL_TIMEOUT_DURATION`], `reply_timeout` and
+/// `transfer_stop`. The saved-server store is not read or written.
 ///
 /// # Errors
 /// [`DialError::Refused`] carrying [`CliError::InvalidArgs`] when the record
@@ -1433,6 +1441,7 @@ fn name_saved_server(
 fn dial_saved_server(
     saved_server_record: &SavedServer,
     reply_timeout: Option<Duration>,
+    transfer_stop: Option<&TransferStop>,
 ) -> Result<RemoteLink, DialError> {
     let Some(saved_certificate_fingerprint) =
         saved_server_record.certificate_fingerprint.as_deref()
@@ -1450,6 +1459,7 @@ fn dial_saved_server(
         saved_certificate_fingerprint,
         DIAL_TIMEOUT_DURATION,
         reply_timeout,
+        transfer_stop,
     )
 }
 
@@ -2165,7 +2175,8 @@ fn run_remote_session_exchange<ExchangeAnswer>(
     let build_link_failure =
         |ipc_error| DialError::Unreachable(build_ipc_unavailable_error(ipc_error));
     dial_through_router_restart(koshi_ipc::endpoint::RESTART_WINDOW_DURATION, || {
-        let remote_link = dial_saved_server(saved_server_record, Some(REPLY_TIMEOUT_DURATION))?;
+        let remote_link =
+            dial_saved_server(saved_server_record, Some(REPLY_TIMEOUT_DURATION), None)?;
         let (mut frame_reader, mut frame_writer) = attach_remote_session(
             remote_link,
             session_selector.clone(),
@@ -2385,6 +2396,7 @@ fn probe_saved_server(saved_server_record: &SavedServer, reach_deadline: Instant
         saved_certificate_fingerprint,
         remaining_wait_duration,
         Some(remaining_wait_duration),
+        None,
     )
     .and_then(|mut remote_link| list_remote_sessions(&mut remote_link))
     .map_err(CliError::from);

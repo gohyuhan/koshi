@@ -579,26 +579,29 @@ fn build_action_ribbon(
 /// `h`, `j`, `k` and `l` give `h|j|k|l`; `←` and `→` give `←|→`; `/` and `h`
 /// give `/|h`; `PageUp` and `PageDown` give `PageUp|PageDown`.
 pub(crate) fn format_ribbon_key_text(keys: &[Key]) -> String {
-    list_ribbon_key_text_pieces(keys).concat()
+    list_ribbon_key_text_pieces("", keys).concat()
 }
 
-/// The key names of `keys` as [`format_ribbon_key_text`] joins them, one
-/// piece per key: each name but the last ends in `|`. `PageUp` and `PageDown`
-/// give `PageUp|` and `PageDown`; `←` and `→` give `←|` and `→`.
-pub(crate) fn list_ribbon_key_text_pieces(keys: &[Key]) -> Vec<String> {
-    let key_names: Vec<String> = keys.iter().map(|key| format_key_name(*key)).collect();
-    let last_key_name_index = key_names.len().saturating_sub(1);
-    key_names
-        .into_iter()
-        .enumerate()
-        .map(|(key_name_index, key_name)| {
-            if key_name_index == last_key_name_index {
-                key_name
-            } else {
-                format!("{key_name}|")
-            }
-        })
-        .collect()
+/// The key names of `keys`, joined as [`format_ribbon_key_text`] joins them,
+/// each after its own `<modifier_names>+` piece when `modifier_names` is not
+/// empty. Each key name but the last ends in `|`. No modifier, `PageUp` and
+/// `PageDown` give `PageUp|` and `PageDown`; `Alt`, `/` and `h` give
+/// `Alt+`, `/|`, `Alt+` and `h`.
+pub(crate) fn list_ribbon_key_text_pieces(modifier_names: &str, keys: &[Key]) -> Vec<String> {
+    let last_key_index = keys.len().saturating_sub(1);
+    let mut key_text_pieces = Vec::new();
+    for (key_index, key) in keys.iter().enumerate() {
+        if !modifier_names.is_empty() {
+            key_text_pieces.push(format!("{modifier_names}+"));
+        }
+        let key_name = format_key_name(*key);
+        if key_index == last_key_index {
+            key_text_pieces.push(key_name);
+        } else {
+            key_text_pieces.push(format!("{key_name}|"));
+        }
+    }
+    key_text_pieces
 }
 
 /// The modifier names of `modifier_flags` joined by `+`, in the order

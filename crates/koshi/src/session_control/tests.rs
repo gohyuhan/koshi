@@ -43,6 +43,7 @@ fn build_complete_discovery(session_overviews: Vec<SessionOverview>) -> Discover
         unasked_session_count: 0,
         unread_path_count: 0,
         owner_user_id_by_session_id: HashMap::new(),
+        gap_notes: Vec::new(),
     }
 }
 
@@ -52,6 +53,7 @@ fn build_incomplete_discovery(session_overviews: Vec<SessionOverview>) -> Discov
         unasked_session_count: 1,
         unread_path_count: 0,
         owner_user_id_by_session_id: HashMap::new(),
+        gap_notes: Vec::new(),
     }
 }
 

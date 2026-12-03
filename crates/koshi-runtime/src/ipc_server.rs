@@ -97,7 +97,8 @@ use koshi_ipc::protocol::{
 use koshi_ipc::remote_wire::MAX_LIVE_TRANSFER_CONNECTION_COUNT;
 use koshi_ipc::transfer::{start_transfer_keepalives, DownloadRefusal, TransferId, UploadRefusal};
 use koshi_ipc::transport::{
-    self, Connection, FrameReader, FrameWriter, Listener, ReadCloser, WorkProgress,
+    self, Connection, ConnectionCloser, FrameReader, FrameWriter, Listener, ReadCloser,
+    WorkProgress,
 };
 #[cfg(unix)]
 use koshi_ipc::validate::validate_shared_socket_address;
@@ -239,19 +240,21 @@ enum DispatchFailure {
 
 impl Intake {
     /// File `connection`'s read direction and hand back the entry its serving
-    /// thread holds. `None` means the connection is not served: its read
-    /// direction could not be taken.
+    /// thread holds, which holds both directions of the connection. `None`
+    /// means the connection is not served: its socket could not be duplicated.
     fn accept_connection(self: &Arc<Self>, connection: &Connection) -> Option<ServedConnection> {
-        let reader = connection.create_read_closer().ok()?;
+        let connection_closer = connection.create_connection_closer().ok()?;
         let mut intake_state = self.intake_state.write().expect("intake");
         let connection_number = intake_state.next_connection_number;
         intake_state.next_connection_number += 1;
-        intake_state
-            .reader_by_connection_number
-            .insert(connection_number, reader);
+        intake_state.reader_by_connection_number.insert(
+            connection_number,
+            connection_closer.get_read_closer().clone(),
+        );
         Some(ServedConnection {
             intake: Arc::clone(self),
             connection_number,
+            connection_closer,
         })
     }
 
@@ -503,6 +506,9 @@ struct ServedConnection {
     intake: Arc<Intake>,
     /// The number this connection is filed under.
     connection_number: u64,
+    /// Both directions of the connection. A download's transfer stop holds a
+    /// clone while the download runs.
+    connection_closer: ConnectionCloser,
 }
 
 impl Drop for ServedConnection {

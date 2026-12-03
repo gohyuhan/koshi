@@ -980,7 +980,7 @@ pub fn spawn_scripted_remote_server(
         .expect("the test certificate is generated");
     let certificate_der_bytes = generated_certificate.cert.der().to_vec();
     let certificate_fingerprint = tls::compute_certificate_fingerprint(&certificate_der_bytes);
-    let server_config = ServerConfig::builder_with_provider(tls::build_crypto_provider())
+    let server_config = ServerConfig::builder_with_provider(tls::build_remote_crypto_provider())
         .with_safe_default_protocol_versions()
         .expect("aws-lc-rs supports every default protocol version")
         .with_no_client_auth()

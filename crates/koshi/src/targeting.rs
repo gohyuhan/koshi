@@ -240,6 +240,7 @@ pub fn submit_remote(
         &saved_server,
         None,
         Some(remote_client::REPLY_TIMEOUT_DURATION),
+        None,
     )?;
     let remote_session_rows = remote_client::list_remote_sessions(&mut remote_link)?;
     // The dials below open their own connections.
@@ -799,10 +800,14 @@ pub fn resolve_session_scope(
         ))
     };
     match session_reference {
-        None => Ok(discovery::fetch_all_session_overviews(
-            runtime_directory,
-            shared_sessions_base_directory,
-        )),
+        None => {
+            let discovered_sessions = discovery::fetch_all_session_overviews(
+                runtime_directory,
+                shared_sessions_base_directory,
+            );
+            discovery::print_gap_notes(&discovered_sessions.gap_notes);
+            Ok(discovered_sessions)
+        }
         Some(SessionReference::SessionId(session_id)) => fetch_one_session(*session_id, None),
         Some(SessionReference::OwnedSessionId(owned_session_id)) => fetch_one_session(
             owned_session_id.session_id,
@@ -813,6 +818,7 @@ pub fn resolve_session_scope(
                 runtime_directory,
                 shared_sessions_base_directory,
             );
+            discovery::print_gap_notes(&discovered_sessions.gap_notes);
             let selected_session_overview =
                 find_session_by_name(&discovered_sessions, session_name)?;
             Ok(Discovered::from_overview(

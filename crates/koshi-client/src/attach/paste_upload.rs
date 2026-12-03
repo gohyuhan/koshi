@@ -1257,12 +1257,12 @@ impl Uplink {
                         upload_id,
                         &upload_inventory,
                         upload_link_timeout_ms,
-                        transfer_stop.get_stop_flag(),
+                        &transfer_stop,
                         upload_serial,
                         &incoming_sender,
                     )
                 });
-                transfer_stop.clear_attempt_socket();
+                transfer_stop.clear_attempt_connection();
                 let _ =
                     incoming_sender.send(Incoming::PasteUpload(PasteUploadEvent::AttemptEnded {
                         upload_serial,
@@ -1834,8 +1834,9 @@ fn read_clipboard_image(
 /// Open a transfer connection to `upload_destination`. A session on a server
 /// gets `transfer_ticket`, and every wait the server names is reported on
 /// `incoming_sender` under `upload_serial`. A remote connection's reads and
-/// writes end after `remote_link_timeout_ms` of silence, and `transfer_stop`
-/// keeps a handle on its socket, which a stop shuts down.
+/// writes end after `remote_link_timeout_ms` of silence. `transfer_stop` keeps
+/// a handle on the connection: a remote connection's socket, or both
+/// directions of a local connection. A stop ends both directions.
 ///
 /// # Errors
 /// [`UploadAttemptError::ConnectionLost`] for a connection that could not be
@@ -1883,6 +1884,7 @@ fn open_upload_connection(
             shared_sessions_base_directory.as_deref(),
             *session_id,
             *owner_user_id,
+            transfer_stop,
         )?,
     };
     Ok(transfer_halves)
@@ -1890,21 +1892,21 @@ fn open_upload_connection(
 
 /// Send every byte of the upload `upload_id` of `upload_inventory` that the
 /// session does not hold, on the connection [`open_upload_connection`] opened,
-/// with [`send_upload`], naming `link_timeout_ms` in the `OpenUpload`. The
-/// bytes the session holds
+/// with [`send_upload`] under `transfer_stop`, naming `link_timeout_ms` in the
+/// `OpenUpload`. The bytes the session holds
 /// are reported on `incoming_sender` under `upload_serial` at most once every
 /// [`UPLOAD_PROGRESS_REPORT_INTERVAL_DURATION`], and once all of them are held.
 ///
 /// # Errors
 /// [`UploadAttemptError::ConnectionLost`] for a connection that ended,
-/// [`UploadAttemptError::Stopped`] once `should_stop` is set, and
-/// [`UploadAttemptError::Failed`] for every other end.
+/// [`UploadAttemptError::Stopped`] once the stop flag of `transfer_stop` is
+/// set, and [`UploadAttemptError::Failed`] for every other end.
 fn send_upload_bytes(
     (mut frame_reader, frame_writer): (FrameReader, FrameWriter),
     upload_id: TransferId,
     upload_inventory: &TransferInventory,
     link_timeout_ms: Option<u32>,
-    should_stop: &AtomicBool,
+    transfer_stop: &TransferStop,
     upload_serial: u64,
     incoming_sender: &mpsc::SyncSender<Incoming>,
 ) -> Result<Vec<String>, UploadAttemptError> {
@@ -1916,7 +1918,7 @@ fn send_upload_bytes(
         upload_id,
         upload_inventory,
         link_timeout_ms,
-        should_stop,
+        transfer_stop,
         |held_byte_count| {
             attempt_progress.record_held_byte_count(held_byte_count);
             let current_time = Instant::now();
@@ -1940,7 +1942,9 @@ fn send_upload_bytes(
 
 /// Open a transfer connection to the session `session_id` that the account
 /// `owner_user_id` runs, through its socket and endpoint token, and send the
-/// Hello. A session that replaces its process image meanwhile is reached
+/// Hello. `transfer_stop` keeps the handle on both directions of the
+/// connection from before the Hello
+/// ([`TransferStop::register_attempt_connection_closer`]). A session that replaces its process image meanwhile is reached
 /// through its new endpoint ([`ipc_client::run_session_exchange_across_restart`]).
 ///
 /// # Errors
@@ -1952,6 +1956,7 @@ fn open_other_account_transfer_connection(
     shared_sessions_base_directory: Option<&Path>,
     session_id: SessionId,
     owner_user_id: u32,
+    transfer_stop: &TransferStop,
 ) -> Result<(FrameReader, FrameWriter), UploadAttemptError> {
     ipc_client::run_session_exchange_across_restart(
         runtime_directory,
@@ -1960,12 +1965,17 @@ fn open_other_account_transfer_connection(
         Some(owner_user_id),
         None,
         |endpoint| {
-            let (mut frame_reader, mut frame_writer) =
-                ipc_client::connect_to_session(endpoint, session_id, None)?.split();
             let build_unavailable =
                 |ipc_error: koshi_ipc::error::IpcError| CliError::IpcUnavailable {
                     detail: ipc_error.to_string(),
                 };
+            let session_connection = ipc_client::connect_to_session(endpoint, session_id, None)?;
+            transfer_stop.register_attempt_connection_closer(
+                session_connection
+                    .create_connection_closer()
+                    .map_err(build_unavailable)?,
+            );
+            let (mut frame_reader, mut frame_writer) = session_connection.split();
             frame_writer
                 .send(&IpcRequest {
                     request_id: 1,

@@ -1418,7 +1418,10 @@ koshi: invalid arguments: a certificate fingerprint is sha256: followed by 64 lo
 ```
 
 Both machines speak TLS 1.3 only, and a peer that offers
-TLS 1.2 alone is refused during the handshake.
+TLS 1.2 alone is refused during the handshake. The key exchange is
+`X25519MLKEM768` only: X25519 combined with ML-KEM-768, a post-quantum key
+exchange. A peer that offers only `X25519` is refused during the handshake
+with `received fatal alert: HandshakeFailure`.
 
 koshi 0.5.0 and older print no fingerprint, so a first connection from this
 koshi to a machine that runs one of them has no fingerprint to give. Update

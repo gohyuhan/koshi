@@ -170,6 +170,11 @@ pub struct Discovered {
     /// under. A session of this user's is not in it, and neither is a session
     /// of another user's asked by its id alone.
     pub owner_user_id_by_session_id: HashMap<SessionId, u32>,
+    /// What the census left unasked and each session that did not answer, one
+    /// line each in the order found, as [`print_gap_notes`] prints them:
+    /// `session session-… did not answer: …`. Empty when the census is
+    /// complete ([`Discovered::is_complete`]).
+    pub gap_notes: Vec<String>,
 }
 
 impl Discovered {
@@ -190,6 +195,7 @@ impl Discovered {
             unasked_session_count: 0,
             unread_path_count: 0,
             owner_user_id_by_session_id,
+            gap_notes: Vec::new(),
         }
     }
 
@@ -279,19 +285,29 @@ impl Discovered {
         }
     }
 
-    /// A failure that names `error_detail`, how many running sessions went
-    /// unasked, and how many paths could not be read. Each count is singular
-    /// only at exactly 1. The session count is left out while it is 0 and a
-    /// path could not be read, and the path count is left out while it is 0.
+    /// A failure that names `error_detail`, then what the census could not
+    /// see ([`format_listing_gap`](Self::format_listing_gap)) in parentheses.
     ///
     /// `build_unanswered_error("this listing is incomplete")` with
     /// `unasked_session_count` 1 gives
     /// `"this listing is incomplete (1 running session did not answer)"`.
-    /// With `unread_path_count` 1 as well it gives `"this listing is
-    /// incomplete (1 running session did not answer; 1 path could not be
-    /// read)"`, and with `unread_path_count` 1 alone it gives `"this listing
-    /// is incomplete (1 path could not be read)"`.
     pub fn build_unanswered_error(&self, error_detail: &str) -> CliError {
+        CliError::IpcUnavailable {
+            detail: format!("{error_detail} ({})", self.format_listing_gap()),
+        }
+    }
+
+    /// How many running sessions went unasked, and how many paths could not
+    /// be read, as clauses joined by `; `. Each count is singular only at
+    /// exactly 1. The session count is left out while it is 0 and a path
+    /// could not be read, and the path count is left out while it is 0.
+    ///
+    /// `unasked_session_count` 1 gives `1 running session did not answer`.
+    /// With `unread_path_count` 1 as well it gives `1 running session did not
+    /// answer; 1 path could not be read`, and `unread_path_count` 1 alone
+    /// gives `1 path could not be read`.
+    #[must_use]
+    pub fn format_listing_gap(&self) -> String {
         let mut unanswered_clauses = Vec::new();
         if self.unasked_session_count > 0 || self.unread_path_count == 0 {
             unanswered_clauses.push(format!(
@@ -306,9 +322,7 @@ impl Discovered {
         if self.unread_path_count > 0 {
             unanswered_clauses.push(format_unread_path_count(self.unread_path_count));
         }
-        CliError::IpcUnavailable {
-            detail: format!("{error_detail} ({})", unanswered_clauses.join("; ")),
-        }
+        unanswered_clauses.join("; ")
     }
 }
 
@@ -438,17 +452,19 @@ impl SessionCensusPlan {
 /// as unasked. A session of this user's that is gone also loses its endpoint
 /// file and its socket file, through [`fetch_session_overview`]. A session
 /// that is listening but cannot finish the exchange, and one that is
-/// restarting, contribute no rows either, say so on stderr, and are counted.
+/// restarting, contribute no rows either, each add a line to
+/// [`gap_notes`](Discovered::gap_notes), and are counted.
 ///
 /// The sessions of other users are the ones `list_foreign_sessions` lists, each
 /// asked at the address it lists and never swept. Each id it finds advertised
-/// more than once is counted, and says so on stderr. So is the count of
-/// sessions past its caps, on one stderr line.
+/// more than once is counted, and adds a line to the notes. So is the count of
+/// sessions past its caps, in one line.
 ///
-/// The sessions come from [`plan_session_census`], and
-/// [`print_census_gap_notes`] says on stderr what it left unasked. Each path
-/// a listing could not read is counted in
-/// [`unread_path_count`](Discovered::unread_path_count).
+/// The sessions come from [`plan_session_census`], and the notes open with
+/// what it left unasked ([`list_census_gap_notes`]). Each path a listing
+/// could not read is counted in
+/// [`unread_path_count`](Discovered::unread_path_count). Nothing prints: a
+/// caller that reports the notes prints them with [`print_gap_notes`].
 #[must_use]
 pub fn fetch_all_session_overviews(
     runtime_directory: &Path,
@@ -474,10 +490,10 @@ fn fetch_planned_session_overviews(
     census_plan: SessionCensusPlan,
     answer_deadline: Instant,
 ) -> Discovered {
-    print_census_gap_notes(&census_plan);
     let mut discovered_sessions = Discovered {
         unasked_session_count: census_plan.unlisted_session_count,
         unread_path_count: census_plan.unread_paths.len(),
+        gap_notes: list_census_gap_notes(&census_plan),
         ..Discovered::default()
     };
     for duplicated_session in &census_plan.duplicated_sessions {
@@ -522,35 +538,49 @@ fn fetch_planned_session_overviews(
     discovered_sessions
 }
 
-/// Say on stderr what `census_plan` leaves unasked before any session is
-/// asked: one line for the sessions the shared directory holds past its caps,
-/// and one line per unread path. Nothing prints when it leaves nothing.
+/// The lines that name what `census_plan` leaves unasked before any session
+/// is asked: one line for the sessions the shared directory holds past its
+/// caps, then one line per unread path. Empty when it leaves nothing.
 ///
-/// Example: `300` sessions past the caps print `koshi: 300 sessions in the
-/// shared directory were not asked: they are past the listing limit`, and `1`
-/// prints `koshi: 1 session in the shared directory was not asked: it is past
-/// the listing limit`. An unread `/tmp/koshi/1002` prints `koshi: some
-/// sessions were not asked: /tmp/koshi/1002 could not be read: Input/output
-/// error (os error 5)`.
-pub fn print_census_gap_notes(census_plan: &SessionCensusPlan) {
+/// Example: `300` sessions past the caps give `300 sessions in the shared
+/// directory were not asked: they are past the listing limit`, and `1` gives
+/// `1 session in the shared directory was not asked: it is past the listing
+/// limit`. An unread `/tmp/koshi/1002` gives `some sessions were not asked:
+/// /tmp/koshi/1002 could not be read: Input/output error (os error 5)`.
+#[must_use]
+pub fn list_census_gap_notes(census_plan: &SessionCensusPlan) -> Vec<String> {
+    let mut gap_notes = Vec::new();
     match census_plan.unlisted_session_count {
         0 => {}
-        1 => eprintln!(
-            "koshi: 1 session in the shared directory was not asked: it is past the listing limit"
+        1 => gap_notes.push(
+            "1 session in the shared directory was not asked: it is past the listing limit"
+                .to_string(),
         ),
-        unlisted_session_count => eprintln!(
-            "koshi: {unlisted_session_count} sessions in the shared directory were not asked: \
-             they are past the listing limit"
-        ),
+        unlisted_session_count => gap_notes.push(format!(
+            "{unlisted_session_count} sessions in the shared directory were not asked: they \
+             are past the listing limit"
+        )),
     }
     for unread_path in &census_plan.unread_paths {
-        eprintln!("koshi: some sessions were not asked: {unread_path}");
+        gap_notes.push(format!("some sessions were not asked: {unread_path}"));
+    }
+    gap_notes
+}
+
+/// Print each of `gap_notes` on stderr, one line each after `koshi: `.
+///
+/// Example: `session session-… did not answer: …` prints `koshi: session
+/// session-… did not answer: …`.
+pub fn print_gap_notes(gap_notes: &[String]) {
+    for gap_note in gap_notes {
+        eprintln!("koshi: {gap_note}");
     }
 }
 
 /// Fold what the session `session_id` answered into `discovered_sessions`: an
 /// overview becomes a row, a session that is gone adds nothing, and every
-/// other failure prints on stderr and increments `unasked_session_count`.
+/// other failure adds `session <id> did not answer: <error>` to `gap_notes`
+/// and increments `unasked_session_count`.
 fn record_discovery_answer(
     discovered_sessions: &mut Discovered,
     session_id: SessionId,
@@ -560,7 +590,9 @@ fn record_discovery_answer(
         Ok(session_overview) => discovered_sessions.sessions.push(session_overview),
         Err(CliError::SessionNotFound { .. }) => {}
         Err(cli_error) => {
-            eprintln!("koshi: session {session_id} did not answer: {cli_error}");
+            discovered_sessions
+                .gap_notes
+                .push(format!("session {session_id} did not answer: {cli_error}"));
             discovered_sessions.unasked_session_count += 1;
         }
     }

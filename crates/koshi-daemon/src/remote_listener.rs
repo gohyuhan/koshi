@@ -65,7 +65,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -344,13 +344,14 @@ impl BoundRemoteListener {
 }
 
 /// The TLS configuration this machine serves with: TLS 1.3 only,
-/// `certificate_file`'s certificate and private key, and no client certificate
-/// asked for.
+/// `X25519MLKEM768` as the only key exchange group
+/// ([`koshi_ipc::tls::build_remote_crypto_provider`]), `certificate_file`'s
+/// certificate and private key, and no client certificate asked for.
 fn build_remote_server_tls_config(certificate_file: &CertificateFile) -> io::Result<ServerConfig> {
     let certificate_chain = vec![CertificateDer::from(certificate_file.cert_der.clone())];
     let private_key =
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certificate_file.key_der.clone()));
-    ServerConfig::builder_with_provider(koshi_ipc::tls::build_crypto_provider())
+    ServerConfig::builder_with_provider(koshi_ipc::tls::build_remote_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("aws-lc-rs supports TLS 1.3")
         .with_no_client_auth()
@@ -366,6 +367,10 @@ fn build_remote_server_tls_config(certificate_file: &CertificateFile) -> io::Res
 /// against its address. A failed accept is reported at most once inside
 /// [`LOG_WINDOW_DURATION`](koshi_observability::repeated_warning::LOG_WINDOW_DURATION),
 /// waits [`ACCEPT_RETRY_DELAY_DURATION`], and retries.
+/// Each accepted socket gets `TCP_NODELAY`: each write goes out at once,
+/// without waiting for the peer to acknowledge the write before it. A socket
+/// that refuses it is closed and not counted, with a warning at most once per
+/// warning interval ([`WarningRateLimiter`]).
 /// Each connection given a thread runs a check of `executable_watch` first.
 fn run_remote_accept_loop(
     listener: &TcpListener,
@@ -377,6 +382,7 @@ fn run_remote_accept_loop(
     let admission_count = Arc::new(AtomicUsize::new(0));
     let mut full_admission_warning = WarningRateLimiter::new();
     let mut accept_failure_warning = WarningRateLimiter::new();
+    let mut nodelay_failure_warning = WarningRateLimiter::new();
     loop {
         let (tcp_stream, peer_address) = match listener.accept() {
             Ok(accepted_connection) => accepted_connection,
@@ -392,6 +398,16 @@ fn run_remote_accept_loop(
                 continue;
             }
         };
+        if let Err(nodelay_error) = tcp_stream.set_nodelay(true) {
+            if nodelay_failure_warning.record_warning_if_due(Instant::now()) {
+                tracing::warn!(
+                    %nodelay_error,
+                    "a remote connection was closed: TCP_NODELAY could not be set on its socket"
+                );
+            }
+            drop(tcp_stream);
+            continue;
+        }
         let current_time = Instant::now();
         let Some(admission_slot) = AdmissionSlot::enter_admission(&admission_count) else {
             if full_admission_warning.record_warning_if_due(current_time) {
@@ -1461,7 +1477,7 @@ fn bridge_remote_connection_to_session(
     if let Some(bridged_frame) = bridged_frame {
         if send_remote_frame(&mut writer, &bridged_frame).is_err() {
             session_read_closer.close();
-            let _ = control_stream.shutdown(Shutdown::Both);
+            tls::shut_down_tcp_stream(&control_stream);
             remote_connection_end_report.report_once();
             return;
         }
@@ -1489,7 +1505,7 @@ fn bridge_remote_connection_to_session(
                 let _ = io::copy(&mut remote_reader, &mut session_writer);
             }
             session_read_closer.close();
-            let _ = inbound_control_stream.shutdown(Shutdown::Both);
+            tls::shut_down_tcp_stream(&inbound_control_stream);
             inbound_end_report.report_once();
         });
     if inbound_thread.is_err() {
@@ -1500,7 +1516,7 @@ fn bridge_remote_connection_to_session(
     let mut remote_writer = writer;
     // This handle stays here; the thread takes its own clone.
     let Ok(outbound_control_stream) = control_stream.try_clone() else {
-        let _ = control_stream.shutdown(Shutdown::Both);
+        tls::shut_down_tcp_stream(&control_stream);
         remote_connection_end_report.report_once();
         return;
     };
@@ -1511,13 +1527,13 @@ fn bridge_remote_connection_to_session(
             #[cfg(unix)]
             crate::process::block_sigpipe_on_this_thread();
             let _ = io::copy(&mut session_reader, &mut remote_writer);
-            let _ = outbound_control_stream.shutdown(Shutdown::Both);
+            tls::shut_down_tcp_stream(&outbound_control_stream);
             outbound_end_report.report_once();
         });
     if outbound_thread.is_err() {
         // Shutting the socket ends the inbound direction, which is already
         // running.
-        let _ = control_stream.shutdown(Shutdown::Both);
+        tls::shut_down_tcp_stream(&control_stream);
         remote_connection_end_report.report_once();
     }
 }

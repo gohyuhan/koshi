@@ -142,6 +142,9 @@ fn spawn_fake_session(
             }
             _ => panic!("a download request"),
         };
+        let session_read_closer = connection
+            .create_read_closer()
+            .expect("take the read direction");
         let (mut frame_reader, mut frame_writer) = connection.split();
         let send_result = send_transfer_files(
             &mut frame_reader,
@@ -149,6 +152,7 @@ fn spawn_fake_session(
             &transfer_inventory,
             held_byte_count_by_entry,
             &AtomicBool::new(false),
+            &|| session_read_closer.close(),
             &WorkProgress::default(),
             |_| {},
         );
@@ -1128,6 +1132,9 @@ fn a_requested_download_naming_a_link_timeout_writes_keepalive_frames_after_its_
     let (viewer_connection, session_connection) = connect_test_socket_pair();
     let session_report_path = report_path.clone();
     let session_thread = std::thread::spawn(move || {
+        let session_read_closer = session_connection
+            .create_read_closer()
+            .expect("take the read direction");
         let (mut session_reader, mut session_writer) = session_connection.split();
         session_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
         let download_request: IncomingRequest = session_reader.recv().expect("read the request");
@@ -1171,6 +1178,7 @@ fn a_requested_download_naming_a_link_timeout_writes_keepalive_frames_after_its_
             &transfer_inventory,
             vec![0],
             &AtomicBool::new(false),
+            &|| session_read_closer.close(),
             &WorkProgress::default(),
             |_| {},
         );

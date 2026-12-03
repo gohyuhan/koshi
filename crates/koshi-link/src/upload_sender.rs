@@ -2,11 +2,13 @@
 //! transfer connection, then every byte of its
 //! [`TransferInventory`] sent as [`send_transfer_files`] states.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::protocol::{IncomingResponse, IpcRequest, IpcRequestKind, IpcResult};
-use koshi_ipc::transfer::{start_transfer_keepalives, TransferFailure, TransferId, UploadRefusal};
+use koshi_ipc::transfer::{
+    start_transfer_keepalives, TransferFailure, TransferId, TransferStop, UploadRefusal,
+};
 use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
 use koshi_runtime::transfer_inventory::TransferInventory;
 use koshi_runtime::transfer_sender::{send_transfer_files, FinishedTransfer, TransferSendError};
@@ -53,23 +55,35 @@ pub enum UploadSendError {
 ///    `report_held_byte_count` gets the bytes the session holds.
 /// 3. `UploadFinished` names the final paths.
 ///
-/// `should_stop` is read before each chunk. The keepalive frames go out
-/// while this side waits for the session or reads its files: each chunk read
-/// is a step of its [`WorkProgress`].
+/// The stop flag of `transfer_stop` is read before each chunk. Once the stop
+/// flag is set, every failure gives [`TransferSendError::Stopped`]: the
+/// `OpenUpload` write, the start of the keepalives, and the read of the
+/// session's answer, as a failure of [`send_transfer_files`] does. A read of
+/// the session's frames that fails ends the attempt's connection
+/// ([`TransferStop::end_attempt_connection`]), which ends a chunk write that
+/// waits on it. The keepalive frames go out while this side waits for the
+/// session or reads its files: each chunk read is a step of its
+/// [`WorkProgress`].
 ///
 /// # Errors
 /// [`UploadSendError`]: a refusal, a session error, held counts that do not
-/// fit the entries, a `DownloadFinished` in place of `UploadFinished`, and
-/// every error of [`send_transfer_files`].
+/// fit the entries, a `DownloadFinished` in place of `UploadFinished`, a
+/// stop, and every error of [`send_transfer_files`].
 pub fn send_upload(
     frame_reader: &mut FrameReader,
     mut frame_writer: FrameWriter,
     upload_id: TransferId,
     transfer_inventory: &TransferInventory,
     link_timeout_ms: Option<u32>,
-    should_stop: &AtomicBool,
+    transfer_stop: &TransferStop,
     mut report_held_byte_count: impl FnMut(u64),
 ) -> Result<Vec<String>, UploadSendError> {
+    let resolve_open_failure = |open_failure: UploadSendError| {
+        if transfer_stop.get_stop_flag().load(Ordering::SeqCst) {
+            return UploadSendError::Sending(TransferSendError::Stopped);
+        }
+        open_failure
+    };
     frame_writer
         .send(&IpcRequest {
             request_id: OPEN_UPLOAD_REQUEST_ID,
@@ -80,12 +94,15 @@ pub fn send_upload(
                 link_timeout_ms,
             },
         })
-        .map_err(build_link_ended)?;
+        .map_err(build_link_ended)
+        .map_err(resolve_open_failure)?;
     let work_progress = WorkProgress::default();
     let mut frame_writer =
         start_transfer_keepalives(frame_reader, frame_writer, link_timeout_ms, &work_progress)
-            .map_err(build_link_ended)?;
-    let held_byte_count_by_entry = match read_upload_open_answer(frame_reader, transfer_inventory)?
+            .map_err(build_link_ended)
+            .map_err(resolve_open_failure)?;
+    let held_byte_count_by_entry = match read_upload_open_answer(frame_reader, transfer_inventory)
+        .map_err(resolve_open_failure)?
     {
         UploadOpenAnswer::Opened {
             held_byte_count_by_entry,
@@ -100,7 +117,8 @@ pub fn send_upload(
         &mut frame_writer,
         transfer_inventory,
         held_byte_count_by_entry,
-        should_stop,
+        transfer_stop.get_stop_flag(),
+        &|| transfer_stop.end_attempt_connection(),
         &work_progress,
         report_held_byte_count,
     )

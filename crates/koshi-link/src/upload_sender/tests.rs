@@ -75,7 +75,9 @@ fn spawn_fake_receiver(
 ) -> JoinHandle<ReceivedUpload> {
     std::thread::spawn(move || {
         let mut received_upload = ReceivedUpload::default();
-        let open_request: IncomingRequest = connection.recv().expect("read the OpenUpload");
+        let Ok(open_request) = connection.recv::<IncomingRequest>() else {
+            return received_upload;
+        };
         assert_eq!(open_request.request_id, 2);
         let MaybeKnown::Known(IpcRequestKind::OpenUpload {
             transfer_entries, ..
@@ -84,12 +86,13 @@ fn spawn_fake_receiver(
             panic!("the first request is an OpenUpload");
         };
         received_upload.transfer_entries = transfer_entries;
-        connection
-            .send(&IpcResponse {
-                request_id: Some(2),
-                answer_result: receiver_script.open_answer.clone(),
-            })
-            .expect("answer the OpenUpload");
+        let open_answer_result = connection.send(&IpcResponse {
+            request_id: Some(2),
+            answer_result: receiver_script.open_answer.clone(),
+        });
+        if open_answer_result.is_err() {
+            return received_upload;
+        }
         let mut has_restarted = false;
         let mut unanswered_chunk_count = 0;
         loop {
@@ -211,12 +214,13 @@ fn build_fresh_receiver_script(entry_count: usize) -> ReceiverScript {
 }
 
 /// Send `upload_inventory` to a stand-in receiver run under
-/// `receiver_script`, with `should_stop`, and hand back the sender's result,
+/// `receiver_script`, under a [`TransferStop`] holding the sender's
+/// connection and stopped first when `is_stopped` is true, and hand back the sender's result,
 /// every held count it reported, and what the receiver saw.
 fn run_upload_against_fake_receiver(
     upload_inventory: &TransferInventory,
     receiver_script: ReceiverScript,
-    should_stop: &AtomicBool,
+    is_stopped: bool,
 ) -> (
     Result<Vec<String>, UploadSendError>,
     Vec<u64>,
@@ -224,6 +228,15 @@ fn run_upload_against_fake_receiver(
 ) {
     let (sender_connection, receiver_connection) = connect_test_socket_pair();
     let receiver_thread = spawn_fake_receiver(receiver_connection, receiver_script);
+    let transfer_stop = TransferStop::default();
+    transfer_stop.register_attempt_connection_closer(
+        sender_connection
+            .create_connection_closer()
+            .expect("take the connection closer"),
+    );
+    if is_stopped {
+        transfer_stop.stop();
+    }
     let (mut frame_reader, frame_writer) = sender_connection.split();
     let mut reported_held_byte_counts = Vec::new();
     let send_result = send_upload(
@@ -232,9 +245,10 @@ fn run_upload_against_fake_receiver(
         TransferId::from_bytes([7; 32]),
         upload_inventory,
         None,
-        should_stop,
+        &transfer_stop,
         |held_byte_count| reported_held_byte_counts.push(held_byte_count),
     );
+    transfer_stop.clear_attempt_connection();
     drop(frame_reader);
     let received_upload = receiver_thread.join().expect("the receiver thread ends");
     (send_result, reported_held_byte_counts, received_upload)
@@ -269,11 +283,7 @@ fn a_fresh_upload_sends_every_byte_in_chunks_and_hands_back_the_final_paths() {
     .expect("the drop is listed");
 
     let (send_result, reported_held_byte_counts, received_upload) =
-        run_upload_against_fake_receiver(
-            &upload_inventory,
-            build_fresh_receiver_script(3),
-            &AtomicBool::new(false),
-        );
+        run_upload_against_fake_receiver(&upload_inventory, build_fresh_receiver_script(3), false);
 
     assert_eq!(
         send_result,
@@ -320,11 +330,8 @@ fn held_bytes_go_up_as_one_file_and_a_name_that_is_no_file_name_is_refused() {
         build_held_bytes_inventory("clipboard-20261127T100000Z.png", file_bytes.clone())
             .expect("a plain file name");
 
-    let (send_result, _, received_upload) = run_upload_against_fake_receiver(
-        &upload_inventory,
-        build_fresh_receiver_script(1),
-        &AtomicBool::new(false),
-    );
+    let (send_result, _, received_upload) =
+        run_upload_against_fake_receiver(&upload_inventory, build_fresh_receiver_script(1), false);
 
     assert_eq!(
         send_result,
@@ -372,11 +379,7 @@ fn a_resumed_upload_hashes_the_held_bytes_and_sends_from_the_held_count() {
     };
 
     let (send_result, reported_held_byte_counts, received_upload) =
-        run_upload_against_fake_receiver(
-            &upload_inventory,
-            receiver_script,
-            &AtomicBool::new(false),
-        );
+        run_upload_against_fake_receiver(&upload_inventory, receiver_script, false);
 
     assert_eq!(
         send_result,
@@ -410,11 +413,8 @@ fn a_fully_held_file_sends_no_chunk_and_only_its_entry_done() {
         held_byte_count_by_entry: vec![300],
     };
 
-    let (send_result, _, received_upload) = run_upload_against_fake_receiver(
-        &upload_inventory,
-        receiver_script,
-        &AtomicBool::new(false),
-    );
+    let (send_result, _, received_upload) =
+        run_upload_against_fake_receiver(&upload_inventory, receiver_script, false);
 
     assert_eq!(
         send_result,
@@ -436,11 +436,7 @@ fn a_restarted_file_is_sent_again_from_byte_zero() {
     receiver_script.restarted_entry_index = Some(0);
 
     let (send_result, reported_held_byte_counts, received_upload) =
-        run_upload_against_fake_receiver(
-            &upload_inventory,
-            receiver_script,
-            &AtomicBool::new(false),
-        );
+        run_upload_against_fake_receiver(&upload_inventory, receiver_script, false);
 
     assert_eq!(
         send_result,
@@ -464,11 +460,7 @@ fn a_refused_upload_hands_back_the_refusal() {
     };
 
     let (send_result, reported_held_byte_counts, received_upload) =
-        run_upload_against_fake_receiver(
-            &upload_inventory,
-            receiver_script,
-            &AtomicBool::new(false),
-        );
+        run_upload_against_fake_receiver(&upload_inventory, receiver_script, false);
 
     assert_eq!(
         send_result,
@@ -490,11 +482,7 @@ fn an_upload_that_finished_before_hands_back_its_paths_and_sends_no_byte() {
     };
 
     let (send_result, reported_held_byte_counts, received_upload) =
-        run_upload_against_fake_receiver(
-            &upload_inventory,
-            receiver_script,
-            &AtomicBool::new(false),
-        );
+        run_upload_against_fake_receiver(&upload_inventory, receiver_script, false);
 
     assert_eq!(
         send_result,
@@ -514,11 +502,8 @@ fn held_counts_that_do_not_fit_the_file_list_end_the_upload_before_any_byte() {
         held_byte_count_by_entry: vec![4],
     };
 
-    let (send_result, _, received_upload) = run_upload_against_fake_receiver(
-        &upload_inventory,
-        receiver_script,
-        &AtomicBool::new(false),
-    );
+    let (send_result, _, received_upload) =
+        run_upload_against_fake_receiver(&upload_inventory, receiver_script, false);
 
     assert_eq!(
         send_result,
@@ -540,11 +525,8 @@ fn the_sender_waits_once_sixteen_chunks_are_unanswered() {
     let mut receiver_script = build_fresh_receiver_script(1);
     receiver_script.failing_after_chunk_count = Some(MAX_UNANSWERED_CHUNK_COUNT);
 
-    let (send_result, _, received_upload) = run_upload_against_fake_receiver(
-        &upload_inventory,
-        receiver_script,
-        &AtomicBool::new(false),
-    );
+    let (send_result, _, received_upload) =
+        run_upload_against_fake_receiver(&upload_inventory, receiver_script, false);
 
     assert_eq!(
         send_result,
@@ -558,21 +540,53 @@ fn the_sender_waits_once_sixteen_chunks_are_unanswered() {
 }
 
 #[test]
-fn a_set_stop_flag_ends_the_upload_before_the_next_chunk() {
+fn a_stop_before_the_upload_ends_its_connection_before_the_open_request_goes_out() {
     let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
     let upload_inventory = build_single_file_inventory(drop_root.path(), b"abc");
 
-    let (send_result, _, received_upload) = run_upload_against_fake_receiver(
-        &upload_inventory,
-        build_fresh_receiver_script(1),
-        &AtomicBool::new(true),
-    );
+    let (send_result, _, received_upload) =
+        run_upload_against_fake_receiver(&upload_inventory, build_fresh_receiver_script(1), true);
 
     assert_eq!(
         send_result,
         Err(UploadSendError::Sending(TransferSendError::Stopped))
     );
-    assert_eq!(received_upload.chunk_rows, Vec::new());
+    assert_eq!(received_upload, ReceivedUpload::default());
+}
+
+#[test]
+fn a_stop_while_the_sender_waits_for_the_open_answer_gives_stopped() {
+    let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let upload_inventory = build_single_file_inventory(drop_root.path(), b"abc");
+    let (sender_connection, mut receiver_connection) = connect_test_socket_pair();
+    let transfer_stop = TransferStop::default();
+    transfer_stop.register_attempt_connection_closer(
+        sender_connection
+            .create_connection_closer()
+            .expect("take the connection closer"),
+    );
+    let (mut frame_reader, frame_writer) = sender_connection.split();
+
+    let send_result = std::thread::scope(|thread_scope| {
+        thread_scope.spawn(|| {
+            let _: IncomingRequest = receiver_connection.recv().expect("read the OpenUpload");
+            transfer_stop.stop();
+        });
+        send_upload(
+            &mut frame_reader,
+            frame_writer,
+            TransferId::from_bytes([7; 32]),
+            &upload_inventory,
+            None,
+            &transfer_stop,
+            |_| {},
+        )
+    });
+
+    assert_eq!(
+        send_result,
+        Err(UploadSendError::Sending(TransferSendError::Stopped))
+    );
 }
 
 #[test]
@@ -590,7 +604,7 @@ fn a_file_that_shrinks_or_grows_after_the_drop_ends_the_upload_as_changed() {
         let (send_result, _, received_upload) = run_upload_against_fake_receiver(
             &upload_inventory,
             build_fresh_receiver_script(1),
-            &AtomicBool::new(false),
+            false,
         );
 
         assert_eq!(
@@ -624,11 +638,8 @@ fn a_file_inside_a_dropped_folder_that_vanished_cannot_be_read() {
     .expect("the drop is listed");
     std::fs::remove_file(docs_folder.join("a.txt")).expect("delete a.txt");
 
-    let (send_result, _, received_upload) = run_upload_against_fake_receiver(
-        &upload_inventory,
-        build_fresh_receiver_script(2),
-        &AtomicBool::new(false),
-    );
+    let (send_result, _, received_upload) =
+        run_upload_against_fake_receiver(&upload_inventory, build_fresh_receiver_script(2), false);
 
     let Err(UploadSendError::Sending(TransferSendError::SourceUnreadable {
         relative_path,

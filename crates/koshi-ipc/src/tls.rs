@@ -28,6 +28,8 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,6 +39,10 @@ use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::HANDLE;
+#[cfg(windows)]
+use windows_sys::Win32::System::IO::CancelIoEx;
 
 use crate::error::IpcError;
 use crate::transport::{
@@ -520,13 +526,39 @@ pub fn run_tls_handshake(
     Ok(())
 }
 
+/// End both directions of the connection on `tcp_stream`, from any thread:
+/// shut the write direction, then the read direction. On Windows,
+/// `CancelIoEx` then cancels every read and write waiting on the socket. A
+/// shutdown that fails is skipped.
+///
+/// On Unix a write that waits on the socket fails with `EPIPE` at once, and
+/// a read that waits on it returns the end of the stream. On Windows the
+/// waiting write returns at once, and the next write fails with `WSAEINTR`
+/// (10004) or `WSAESHUTDOWN` (10058); the waiting read fails with `WSAEINTR`
+/// at once, and the next read returns the end of the stream. A write or read
+/// that starts after the shutdown ends at once on every platform.
+///
+/// Example: the peer closed its end, and macOS refuses a read-direction
+/// shutdown of that socket with `ENOTCONN`. The write direction is still
+/// shut, and a write waiting on the full socket fails with `EPIPE` at once.
+pub fn shut_down_tcp_stream(tcp_stream: &TcpStream) {
+    let _ = tcp_stream.shutdown(Shutdown::Write);
+    let _ = tcp_stream.shutdown(Shutdown::Read);
+    #[cfg(windows)]
+    // SAFETY: `tcp_stream` is borrowed, so its socket is open. A socket
+    // handle is a file handle that `CancelIoEx` takes.
+    unsafe {
+        CancelIoEx(tcp_stream.as_raw_socket() as HANDLE, std::ptr::null())
+    };
+}
+
 /// Close the connection on `tcp_stream` once its last frame is written.
 ///
 /// 1. Shuts the socket's write direction. The peer reads every byte written
 ///    before it, then the end of the stream.
 /// 2. Reads and drops the bytes the peer sends until the peer closes its own
 ///    direction, a read fails, or `drain_duration` passes.
-/// 3. Shuts both directions.
+/// 3. Shuts both directions ([`shut_down_tcp_stream`]).
 ///
 /// Example — a client sends an `Attach` and a `Prepare` together, and the
 /// server answers the `Attach` with a `Refused` and closes the connection
@@ -553,7 +585,7 @@ pub fn close_tcp_stream_after_last_frame(tcp_stream: &TcpStream, drain_duration:
             Err(_) => break,
         }
     }
-    let _ = tcp_stream.shutdown(Shutdown::Both);
+    shut_down_tcp_stream(tcp_stream);
 }
 
 /// The sha256 of one certificate's DER bytes, as 64 lowercase hex characters.
@@ -584,12 +616,25 @@ pub fn format_certificate_fingerprint(certificate_fingerprint: &str) -> String {
 /// offers are `X25519MLKEM768`, `X25519`, `SECP256R1` and `SECP384R1`, in that
 /// order. With the feature off, `X25519MLKEM768` moves last.
 ///
-/// [`connect_tls_stream`] builds its client configuration from this value. A caller that
-/// builds a [`rustls::ServerConfig`], or hands a provider to an HTTP client,
-/// passes this value in.
+/// A caller that hands a provider to an HTTP client passes this value in.
 #[must_use]
 pub fn build_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// The aws-lc-rs cryptography provider of a remote connection between two
+/// koshi builds, built fresh on each call: [`build_crypto_provider`] with
+/// `X25519MLKEM768` as its only key exchange group. A peer that offers no
+/// `X25519MLKEM768` fails the handshake with the alert `HandshakeFailure`.
+///
+/// [`connect_tls_stream`] builds its client configuration from this value,
+/// and the remote listener its server configuration.
+#[must_use]
+pub fn build_remote_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    })
 }
 
 /// The signature algorithms [`build_crypto_provider`] verifies handshake signatures
@@ -711,7 +756,9 @@ const CONNECTION_ATTEMPT_DELAY_DURATION: Duration = Duration::from_millis(250);
 /// each on its own thread. The next dial starts when the one before it fails,
 /// or [`CONNECTION_ATTEMPT_DELAY_DURATION`] after it started, whichever comes
 /// first, and every dial already started keeps running. The first socket that
-/// connects is handed back. A socket that connects after it is closed.
+/// connects is handed back with `TCP_NODELAY` set: each write goes out at
+/// once, without waiting for the peer to acknowledge the write before it
+/// (Nagle's algorithm). A socket that connects after it is closed.
 ///
 /// Example: `laptop.example:7654` gives `[2001:db8::20]:7654` and
 /// `192.0.2.20:7654`, and nothing answers on IPv6. The IPv4 dial starts
@@ -726,7 +773,9 @@ const CONNECTION_ATTEMPT_DELAY_DURATION: Duration = Duration::from_millis(250);
 /// `deadline`, the failure of the dial to the first address:
 /// [`IpcError::ConnectRefused`] for a refused connection,
 /// [`IpcError::ConnectTimedOut`] for a connect the operating system timed out,
-/// and [`IpcError::Transport`] naming any other failure.
+/// and [`IpcError::Transport`] naming any other failure. A socket that
+/// connected and refuses `TCP_NODELAY` is [`IpcError::Transport`] naming
+/// that refusal.
 fn connect_first_reachable_address(
     server_address: &str,
     resolved_server_addresses: Vec<SocketAddr>,
@@ -777,7 +826,14 @@ fn connect_first_reachable_address(
         };
         match dial_result_receiver.recv_timeout(wait_until.saturating_duration_since(current_time))
         {
-            Ok((_, dial_address, Ok(socket))) => return Ok((socket, dial_address)),
+            Ok((_, dial_address, Ok(socket))) => {
+                socket.set_nodelay(true).map_err(|nodelay_error| {
+                    build_transport_error(format!(
+                        "the connection to {server_address} refused TCP_NODELAY: {nodelay_error}"
+                    ))
+                })?;
+                return Ok((socket, dial_address));
+            }
             Ok((dial_index, _, Err(dial_error))) => {
                 running_dial_count -= 1;
                 next_dial_at = Instant::now();
@@ -847,8 +903,8 @@ fn order_addresses_by_family(resolved_server_addresses: Vec<SocketAddr>) -> Vec<
 /// turns, starting with the family of the first address, each dial on its own
 /// thread. The next dial starts when the one before it fails, or 250 ms after
 /// it started, whichever comes first. Returns the two halves of the stream to
-/// the address that connected first, and closes every socket that connects
-/// after it.
+/// the address that connected first, with `TCP_NODELAY` set on its socket, and
+/// closes every socket that connects after it.
 ///
 /// `connection_timeout` bounds everything after the name lookup: the connect and the
 /// whole handshake share one deadline, and both halves come back holding
@@ -869,7 +925,8 @@ fn order_addresses_by_family(resolved_server_addresses: Vec<SocketAddr>) -> Vec<
 /// `expected_certificate_fingerprint` is [`IpcError::CertificateMismatch`],
 /// naming no saved server.
 /// [`IpcError::Transport`] names the rest: a connect that failed for another
-/// reason, a stream that did not split, and the lookup, which reads
+/// reason, a socket that refuses `TCP_NODELAY`, a stream that did not split,
+/// and the lookup, which reads
 /// `<address> could not be looked up: invalid socket address` for an address
 /// with no port.
 pub fn connect_tls_stream(
@@ -902,7 +959,7 @@ pub fn connect_tls_stream(
         Arc::new(FingerprintVerifier::from_expected_certificate_fingerprint(
             expected_certificate_fingerprint,
         ));
-    let client_config = ClientConfig::builder_with_provider(build_crypto_provider())
+    let client_config = ClientConfig::builder_with_provider(build_remote_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("aws-lc-rs supports TLS 1.3")
         .dangerous()
