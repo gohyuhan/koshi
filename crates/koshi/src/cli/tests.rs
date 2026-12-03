@@ -5369,7 +5369,7 @@ fn actions_run_is_an_action_verb_whose_client_rides_on_its_source() {
     assert_eq!(parsed_command.get_target_client_id(), Some(client_id));
     assert_eq!(parsed_command.get_source_client_id(), Some(client_id));
     assert_eq!(
-        parsed_command.list_target_choice_flags(),
+        parsed_command.list_session_choice_flags(),
         &["--client <client-id>"]
     );
     assert_eq!(
@@ -5429,13 +5429,13 @@ fn each_action_verb_names_the_flags_that_pick_its_session() {
     ];
     for (argument_values, expected_flags) in flag_cases {
         assert_eq!(
-            parse_cli_command(argument_values).list_target_choice_flags(),
+            parse_cli_command(argument_values).list_session_choice_flags(),
             expected_flags,
             "{argument_values:?}"
         );
     }
     assert_eq!(
-        parse_cli_command(&["koshi", "list-sessions"]).list_target_choice_flags(),
+        parse_cli_command(&["koshi", "list-sessions"]).list_session_choice_flags(),
         &[] as &[&str]
     );
 }
@@ -5478,6 +5478,48 @@ fn lock_with_several_clients_names_the_client_flag() {
         "target matched more than one; specify an explicit id\n  several clients are attached; \
          pass --client <client-id>"
     );
+}
+
+#[test]
+fn new_tab_naming_its_session_with_several_clients_names_only_the_client_flag() {
+    let command = parse_cli_command(&["koshi", "new-tab", "--session", "work"]);
+    let help = CliCommand::format_command_rejection_help(
+        &command,
+        RejectReason::TargetAmbiguous,
+        Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
+    );
+
+    assert_eq!(
+        help.as_deref(),
+        Some("several clients are attached; pass --client <client-id>")
+    );
+}
+
+#[test]
+fn each_verb_names_the_flags_that_pick_the_client_it_acts_for() {
+    let client_choice_cases: [(&[&str], &[&str]); 7] = [
+        (&["koshi", "new-pane"], &["--client <client-id>"]),
+        (&["koshi", "new-tab"], &["--client <client-id>"]),
+        (
+            &["koshi", "focus-tab", "--index", "2"],
+            &["--client <client-id>"],
+        ),
+        (
+            &["koshi", "move-tab", "--index", "2"],
+            &["--tab <name-or-id>"],
+        ),
+        (&["koshi", "close-tab"], &["--tab <name-or-id>"]),
+        (&["koshi", "close-pane"], &["--pane <pane-id>"]),
+        (&["koshi", "list-sessions"], &[]),
+    ];
+
+    for (argument_values, client_choice_flags) in client_choice_cases {
+        assert_eq!(
+            parse_cli_command(argument_values).list_client_choice_flags(),
+            client_choice_flags,
+            "{argument_values:?}"
+        );
+    }
 }
 
 #[test]

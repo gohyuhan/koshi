@@ -1475,6 +1475,18 @@ pub enum SessionRequest {
     ClientAction(ActionReference),
 }
 
+/// The flag that names a session, as a refusal's help names it.
+const SESSION_CHOICE_FLAG: &str = "--session <name-or-id>";
+
+/// The flag that names a tab, as a refusal's help names it.
+const TAB_CHOICE_FLAG: &str = "--tab <name-or-id>";
+
+/// The flag that names a pane, as a refusal's help names it.
+const PANE_CHOICE_FLAG: &str = "--pane <pane-id>";
+
+/// The flag that names a client, as a refusal's help names it.
+const CLIENT_CHOICE_FLAG: &str = "--client <client-id>";
+
 impl CliCommand {
     /// Whether this subcommand travels through the session control socket.
     #[must_use]
@@ -2119,28 +2131,26 @@ impl CliCommand {
         }
     }
 
-    /// The flags of this action verb that pick where it goes: the session,
-    /// the tab, the pane or the client. The routing layer names them when
-    /// several targets match and the command picks none: `koshi lock` gives
-    /// `["--client <client-id>"]`. Every verb that is not an action gives no
-    /// flag.
+    /// The flags of this action verb that pick the session it goes to, as
+    /// the routing layer's refusal names them when several sessions run and
+    /// none is picked: `koshi lock` gives `["--client <client-id>"]`. Every
+    /// verb that is not an action gives no flag.
     #[must_use]
-    pub fn list_target_choice_flags(&self) -> &'static [&'static str] {
-        const SESSION_FLAG: &str = "--session <name-or-id>";
-        const TAB_FLAG: &str = "--tab <name-or-id>";
-        const PANE_FLAG: &str = "--pane <pane-id>";
-        const CLIENT_FLAG: &str = "--client <client-id>";
+    pub fn list_session_choice_flags(&self) -> &'static [&'static str] {
         match self {
-            CliCommand::NewPane { .. } | CliCommand::Run { .. } => {
-                &[SESSION_FLAG, TAB_FLAG, PANE_FLAG, CLIENT_FLAG]
-            }
-            CliCommand::NewTab { .. } => &[SESSION_FLAG, CLIENT_FLAG],
-            CliCommand::CloseTab { .. } => &[SESSION_FLAG, TAB_FLAG],
+            CliCommand::NewPane { .. } | CliCommand::Run { .. } => &[
+                SESSION_CHOICE_FLAG,
+                TAB_CHOICE_FLAG,
+                PANE_CHOICE_FLAG,
+                CLIENT_CHOICE_FLAG,
+            ],
+            CliCommand::NewTab { .. } => &[SESSION_CHOICE_FLAG, CLIENT_CHOICE_FLAG],
+            CliCommand::CloseTab { .. } => &[SESSION_CHOICE_FLAG, TAB_CHOICE_FLAG],
             CliCommand::PlacePane { .. } | CliCommand::DockPane { .. } => {
-                &[TAB_FLAG, PANE_FLAG, CLIENT_FLAG]
+                &[TAB_CHOICE_FLAG, PANE_CHOICE_FLAG, CLIENT_CHOICE_FLAG]
             }
-            CliCommand::FocusTab { .. } => &[TAB_FLAG, CLIENT_FLAG],
-            CliCommand::MoveTab { .. } => &[TAB_FLAG],
+            CliCommand::FocusTab { .. } => &[TAB_CHOICE_FLAG, CLIENT_CHOICE_FLAG],
+            CliCommand::MoveTab { .. } => &[TAB_CHOICE_FLAG],
             CliCommand::ResizePane { .. }
             | CliCommand::MovePane { .. }
             | CliCommand::UndockPane { .. }
@@ -2149,8 +2159,8 @@ impl CliCommand {
             | CliCommand::MinimizePane { .. }
             | CliCommand::RestorePane { .. }
             | CliCommand::ScrollPane { .. }
-            | CliCommand::FocusPane { .. } => &[PANE_FLAG, CLIENT_FLAG],
-            CliCommand::ClosePane { .. } | CliCommand::Input { .. } => &[PANE_FLAG],
+            | CliCommand::FocusPane { .. } => &[PANE_CHOICE_FLAG, CLIENT_CHOICE_FLAG],
+            CliCommand::ClosePane { .. } | CliCommand::Input { .. } => &[PANE_CHOICE_FLAG],
             CliCommand::TogglePaneFullscreen { .. }
             | CliCommand::NextTab { .. }
             | CliCommand::PreviousTab { .. }
@@ -2159,7 +2169,7 @@ impl CliCommand {
             | CliCommand::ToggleLock { .. }
             | CliCommand::Actions {
                 command: ActionsCommand::Run { .. },
-            } => &[CLIENT_FLAG],
+            } => &[CLIENT_CHOICE_FLAG],
             CliCommand::Actions {
                 command: ActionsCommand::List { .. } | ActionsCommand::Explain { .. },
             }
@@ -2190,6 +2200,30 @@ impl CliCommand {
         }
     }
 
+    /// The flags of this action verb that name the client it acts for, as a
+    /// rejection's help names them when several clients are attached and the
+    /// command named none. A verb that takes `--client` gives that flag
+    /// alone. `koshi move-tab` and `koshi close-tab` give `--tab`, and
+    /// `koshi close-pane` and `koshi input` give `--pane`. Every other verb
+    /// gives no flag.
+    ///
+    /// Example: `koshi new-tab --session work` gives
+    /// `["--client <client-id>"]`.
+    #[must_use]
+    pub fn list_client_choice_flags(&self) -> &'static [&'static str] {
+        match self {
+            CliCommand::MoveTab { .. } | CliCommand::CloseTab { .. } => &[TAB_CHOICE_FLAG],
+            CliCommand::ClosePane { .. } | CliCommand::Input { .. } => &[PANE_CHOICE_FLAG],
+            _ if self
+                .list_session_choice_flags()
+                .contains(&CLIENT_CHOICE_FLAG) =>
+            {
+                &[CLIENT_CHOICE_FLAG]
+            }
+            _ => &[],
+        }
+    }
+
     /// The help a rejected command prints, naming the flags that pick its
     /// target when several clients are attached and the command named none.
     ///
@@ -2202,7 +2236,7 @@ impl CliCommand {
         reason: RejectReason,
         help: Option<String>,
     ) -> Option<String> {
-        let choice_flags = command.list_target_choice_flags();
+        let choice_flags = command.list_client_choice_flags();
         if reason == RejectReason::TargetAmbiguous
             && help.as_deref() == Some(SEVERAL_CLIENTS_ATTACHED_HELP)
             && !choice_flags.is_empty()

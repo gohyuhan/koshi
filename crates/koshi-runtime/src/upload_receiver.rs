@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use fs4::FileExt;
 use koshi_core::utc_time::{format_utc_basic_stamp, parse_utc_basic_stamp};
@@ -68,6 +68,10 @@ pub enum UploadFolderName {
         upload_id: TransferId,
     },
 }
+
+/// How long a staging folder that no connection locks stays after its record
+/// was written: 1 day.
+pub const STAGING_FOLDER_LIFETIME_DURATION: Duration = Duration::from_secs(86_400);
 
 /// What `entry_name` is in the uploads folder, or `None` for a name the
 /// uploads folder format does not write.

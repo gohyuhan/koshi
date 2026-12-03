@@ -9351,17 +9351,23 @@ fn a_transfer_request_with_a_link_timeout_below_the_minimum_is_refused_and_the_c
             })
         );
     }
-    connection
+    // From the upload request on, the session writes a keepalive frame,
+    // `80 00 00 00`, every 333 ms it spends opening the upload: the reader
+    // reads past each one.
+    let (mut frame_reader, mut frame_writer) = connection.split();
+    frame_reader.skip_keepalive_frames(&WorkProgress::default());
+    frame_writer
         .send(&IpcRequest {
             request_id: 5,
             request_kind: build_open_upload(MIN_LINK_TIMEOUT_MS),
         })
         .expect("send the upload request");
-    let opened_reply: IpcResponse = connection.recv().expect("the upload is answered");
+    let opened_reply: IpcResponse = frame_reader.recv().expect("the upload is answered");
     assert_eq!(opened_reply.request_id, Some(5));
     assert_eq!(opened_reply.answer_result, build_fresh_upload_opened());
 
-    drop(connection);
+    drop(frame_reader);
+    drop(frame_writer);
     stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
 }
 

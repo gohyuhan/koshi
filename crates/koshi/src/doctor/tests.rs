@@ -2301,7 +2301,7 @@ fn the_uploads_check_warns_when_the_uploads_folder_cannot_be_read() {
 }
 
 #[test]
-fn doctor_counts_unfinished_upload_folders_and_their_record_files() {
+fn doctor_counts_unfinished_upload_folders_and_no_record_file() {
     let root_directory = TempDir::new().expect("make a temporary folder");
     let uploads_directory = root_directory.path().join("uploads");
     let finished_directory = uploads_directory.join("20261127T100000Z-3f9a0c1d");
@@ -2320,6 +2320,11 @@ fn doctor_counts_unfinished_upload_folders_and_their_record_files() {
         [0u8; 20],
     )
     .expect("write the staging record");
+    std::fs::write(
+        uploads_directory.join(format!(".staging-{}.record", "b".repeat(64))),
+        [0u8; 30],
+    )
+    .expect("write the record of the finished upload");
     std::fs::write(uploads_directory.join("notes.txt"), [0u8; 50]).expect("write a stray file");
 
     let upload_folder_use =
@@ -2330,7 +2335,7 @@ fn doctor_counts_unfinished_upload_folders_and_their_record_files() {
             finished_folder_count: 1,
             finished_byte_count: 312,
             unfinished_folder_count: 1,
-            unfinished_byte_count: 60,
+            unfinished_byte_count: 40,
         }
     );
     assert_eq!(
@@ -2349,9 +2354,38 @@ fn doctor_counts_unfinished_upload_folders_and_their_record_files() {
     assert_eq!(
         check_uploads(&doctor_context),
         DoctorOutcome::build_success_outcome(
-            "1 folder, 312 B, 1 unfinished (60 B); each is deleted 30 days after it arrived"
+            "1 folder, 312 B; each is deleted 30 days after it arrived; 1 unfinished (40 B), each \
+             deleted 1 day after it started unless an upload is sending to it"
                 .to_string()
         )
+    );
+
+    doctor_context.upload_cleanup_days = None;
+    assert_eq!(
+        check_uploads(&doctor_context),
+        DoctorOutcome::build_success_outcome(
+            "1 folder, 312 B; each is kept until you delete it; 1 unfinished (40 B), each deleted \
+             1 day after it started unless an upload is sending to it"
+                .to_string()
+        )
+    );
+}
+
+#[test]
+fn a_path_gone_when_it_is_measured_counts_no_byte() {
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let measured_directory = root_directory.path().join("20261127T100000Z-3f9a0c1d");
+    std::fs::create_dir(&measured_directory).expect("make a folder");
+    std::fs::write(measured_directory.join("a.txt"), [0u8; 12]).expect("write a file");
+
+    assert_eq!(
+        measure_file_bytes_under(root_directory.path().join(".staging-renamed"))
+            .expect("a path that is gone is measured"),
+        0
+    );
+    assert_eq!(
+        measure_file_bytes_under(measured_directory).expect("the folder is measured"),
+        12
     );
 }
 
@@ -2359,32 +2393,73 @@ fn doctor_counts_unfinished_upload_folders_and_their_record_files() {
 fn doctor_names_each_attached_client_whose_terminal_focus_is_unreported() {
     let root_directory = TempDir::new().expect("make a temporary folder");
     let mut doctor_context = build_doctor_context(root_directory.path());
-    doctor_context.attached_clients = Some(Ok(vec![
-        build_attached_client("alice", 0, TerminalFocus::Focused),
-        build_attached_client("bob", 1, TerminalFocus::Unreported),
-        build_attached_client("host-2", 2, TerminalFocus::Unreported),
-    ]));
+    doctor_context.attached_clients = Some(Ok(AttachedClientCensus {
+        session_clients: vec![
+            (
+                "work".to_string(),
+                build_attached_client("alice", 0, TerminalFocus::Focused),
+            ),
+            (
+                "work".to_string(),
+                build_attached_client("bob", 1, TerminalFocus::Unreported),
+            ),
+            (
+                "play".to_string(),
+                build_attached_client("bob", 1, TerminalFocus::Focused),
+            ),
+            (
+                "play".to_string(),
+                build_attached_client("host-2", 2, TerminalFocus::Unreported),
+            ),
+        ],
+        incomplete_listing_error: None,
+    }));
 
     assert_eq!(
         check_terminal_focus(&doctor_context),
         vec![
             DoctorOutcome {
                 verdict: Verdict::Warn,
-                reason: "bob (2) sends no focus reports, so the pane it shows can be marked \
-                         waiting; in tmux: set -g focus-events on"
+                reason: "bob (2) in session work sends no focus reports, so the pane it shows \
+                         can be marked waiting; in tmux: set -g focus-events on"
                     .to_string(),
                 help: None,
                 detail: None,
             },
             DoctorOutcome {
                 verdict: Verdict::Warn,
-                reason: "host-2 (3) sends no focus reports, so the pane it shows can be marked \
-                         waiting; in tmux: set -g focus-events on"
+                reason: "host-2 (3) in session play sends no focus reports, so the pane it \
+                         shows can be marked waiting; in tmux: set -g focus-events on"
                     .to_string(),
                 help: None,
                 detail: None,
             },
         ]
+    );
+}
+
+#[test]
+fn doctor_terminal_focus_names_the_sessions_that_did_not_answer() {
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let mut doctor_context = build_doctor_context(root_directory.path());
+    doctor_context.attached_clients = Some(Ok(AttachedClientCensus {
+        session_clients: vec![(
+            "work".to_string(),
+            build_attached_client("alice", 0, TerminalFocus::Focused),
+        )],
+        incomplete_listing_error: Some(
+            "this listing is incomplete: 1 running session did not answer".to_string(),
+        ),
+    }));
+
+    assert_eq!(
+        check_terminal_focus(&doctor_context),
+        vec![DoctorOutcome::build_warning_outcome(
+            "this listing is incomplete: 1 running session did not answer; the clients of those \
+             sessions were not checked"
+                .to_string(),
+            "run: koshi doctor",
+        )]
     );
 }
 

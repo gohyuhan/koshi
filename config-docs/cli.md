@@ -1945,7 +1945,7 @@ session directory   ok       sessions are advertised in /tmp/koshi-1000 (mode 70
 remote access       ok       koshi.kdl names no remote listen address, and this machine holds 0 standing grants                                                  -
 remote listener     ok       no koshi is running, so nothing is listening                                                                                        -
 remote connections  ok       no koshi is running, so nothing from another machine is connected                                                                   -
-uploads             ok       14 folders, 312 MB, 2 unfinished (12 MB); each is deleted 30 days after it arrived                                                   -
+uploads             ok       14 folders, 312 MB; each is deleted 30 days after it arrived; 2 unfinished (12 MB), each deleted 1 day after it started unless an upload is sending to it  -
 terminal focus      ok       no router runs; no client to check                                                                                                  -
 ```
 
@@ -1981,10 +1981,13 @@ The checks run in this order:
 
 The `router log file` and `session directory` rows report facts and rate
 nothing. The `uploads` row reads `warn` when the uploads folder could not be
-read, and rates nothing else. The `terminal focus` row reads `warn` once for
-each attached client whose terminal sends no focus report, and names that
-client. It reads `ok` when every attached client reports its focus, when no
-client is attached, and when no router runs. The `remote connections` row reads `warn` when the running router
+read, and rates nothing else. An unfinished upload follows its own rule: it is
+deleted 1 day after it started, unless an upload is sending to it, whatever
+`file-transfer.upload-cleanup-days` says. The `terminal focus` row reads
+`warn` once for each attached client whose terminal sends no focus report, and
+names that client and its session. It reads `warn` once more when a session
+did not answer, and names how many. It reads `ok` when every attached client
+reports its focus, when no client is attached, and when no router runs. The `remote connections` row reads `warn` when the running router
 did not answer, and rates nothing else. The `session log file` row reads
 `warn` when `KOSHI` is set and the rest of the pane identity is missing or
 malformed. The `remote access` row rates one thing: it reads `warn` when the
