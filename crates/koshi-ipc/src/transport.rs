@@ -1625,14 +1625,21 @@ impl FrameReader {
         self.work_progress = Some(work_progress.clone());
     }
 
+    /// Stop marking reads in the [`WorkProgress`] that
+    /// [`skip_keepalive_frames`](Self::skip_keepalive_frames) named. Reads
+    /// still read past every keepalive frame.
+    ///
+    /// Example: a sender whose reads run on a thread of their own clears this,
+    /// and marks its own waits with [`WorkProgress::set_reader_waiting`].
+    pub fn clear_wait_report(&mut self) {
+        self.work_progress = None;
+    }
+
     /// Mark the reader waiting for a frame, or done waiting, in its
     /// [`WorkProgress`] when it has one.
     fn set_reader_waiting(&self, is_reader_waiting: bool) {
         if let Some(work_progress) = &self.work_progress {
-            work_progress
-                .shared_progress
-                .is_reader_waiting
-                .store(is_reader_waiting, Ordering::SeqCst);
+            work_progress.set_reader_waiting(is_reader_waiting);
         }
     }
 }
@@ -1676,6 +1683,15 @@ impl WorkProgress {
         self.shared_progress
             .finished_step_count
             .load(Ordering::Relaxed)
+    }
+
+    /// Mark the side waiting for the other side's next frame, or done
+    /// waiting. [`FrameReader::recv`] marks each read this way once
+    /// [`FrameReader::skip_keepalive_frames`] named this report.
+    pub fn set_reader_waiting(&self, is_reader_waiting: bool) {
+        self.shared_progress
+            .is_reader_waiting
+            .store(is_reader_waiting, Ordering::SeqCst);
     }
 
     /// Whether the side's reader is inside a read

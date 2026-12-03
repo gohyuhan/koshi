@@ -16,7 +16,6 @@
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use koshi_client::attach::RedialSchedule;
@@ -25,7 +24,7 @@ use koshi_core::byte_count::format_byte_count;
 use koshi_core::ids::ClientId;
 use koshi_ipc::router::SessionSelector;
 use koshi_ipc::transfer::{
-    DownloadOfferUpdate, DownloadRefusal, TransferFailure, TransferId, UploadRefusal,
+    DownloadOfferUpdate, DownloadRefusal, TransferFailure, TransferId, TransferStop, UploadRefusal,
 };
 use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
 use koshi_link::config::resolve_client_config;
@@ -285,6 +284,7 @@ pub fn run_remote_download(
             certificate_fingerprint_text,
             "download",
             link_timeout,
+            None,
         ) {
             Ok(transfer_halves) => transfer_halves,
             Err(dial_error) => {
@@ -361,13 +361,15 @@ pub fn run_remote_upload(
 ) -> Result<(), CliError> {
     let client_config = resolve_client_config(app_config_layer.cloned());
     let link_timeout = Duration::from_millis(u64::from(client_config.remote_link_timeout_ms));
-    let should_stop = AtomicBool::new(false);
-    let upload_inventory =
-        build_transfer_inventory(local_paths, &should_stop, &WorkProgress::default()).map_err(
-            |inventory_error| CliError::InvalidArgs {
-                detail: inventory_error.to_string(),
-            },
-        )?;
+    let transfer_stop = TransferStop::default();
+    let upload_inventory = build_transfer_inventory(
+        local_paths,
+        transfer_stop.get_stop_flag(),
+        &WorkProgress::default(),
+    )
+    .map_err(|inventory_error| CliError::InvalidArgs {
+        detail: inventory_error.to_string(),
+    })?;
     let upload_subject = format_transfer_subject(
         &local_paths
             .iter()
@@ -383,9 +385,11 @@ pub fn run_remote_upload(
             certificate_fingerprint_text,
             "upload",
             link_timeout,
+            Some(&transfer_stop),
         ) {
             Ok(transfer_halves) => transfer_halves,
             Err(dial_error) => {
+                transfer_stop.clear_attempt_connection();
                 wait_after_dial_failure(&mut redial_schedule, "upload", dial_error)?;
                 continue;
             }
@@ -398,7 +402,7 @@ pub fn run_remote_upload(
             upload_id,
             &upload_inventory,
             Some(client_config.remote_link_timeout_ms),
-            &should_stop,
+            &transfer_stop,
             |held_byte_count| {
                 attempt_progress.record_held_byte_count(held_byte_count);
                 progress_line.update_progress(
@@ -408,6 +412,7 @@ pub fn run_remote_upload(
                 );
             },
         );
+        transfer_stop.clear_attempt_connection();
         progress_line.clear();
         match send_result {
             Ok(remote_paths) => {
@@ -442,7 +447,9 @@ pub fn run_remote_upload(
 /// reaches, and open a transfer connection to the first one
 /// ([`remote_client::open_remote_transfer`]). Each wait for a free place
 /// among the token's transfer connections says so on standard error.
-/// `verb_name` is `download` or `upload`.
+/// `verb_name` is `download` or `upload`. `transfer_stop`, when given, keeps
+/// a handle on the connection's socket
+/// ([`TransferStop::register_attempt_socket`]).
 ///
 /// # Errors
 /// [`DialError::Refused`] carrying what [`remote_client::resolve_server`]
@@ -456,12 +463,17 @@ fn open_remote_attempt(
     certificate_fingerprint_text: Option<&str>,
     verb_name: &str,
     link_timeout: Duration,
+    transfer_stop: Option<&TransferStop>,
 ) -> Result<(FrameReader, FrameWriter), DialError> {
     let resolved_server =
         remote_client::resolve_server(server_reference, certificate_fingerprint_text)
             .map_err(DialError::Refused)?;
-    let (mut remote_link, saved_server_record) =
-        remote_client::connect_saved_server(&resolved_server, None, Some(REPLY_TIMEOUT_DURATION))?;
+    let (mut remote_link, saved_server_record) = remote_client::connect_saved_server(
+        &resolved_server,
+        None,
+        Some(REPLY_TIMEOUT_DURATION),
+        transfer_stop,
+    )?;
     let remote_session_rows = remote_client::list_remote_sessions(&mut remote_link)?;
     let Some(first_session_row) = remote_session_rows.first() else {
         return Err(DialError::Refused(CliError::Runtime {

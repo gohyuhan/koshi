@@ -582,8 +582,13 @@ fn a_selector_with_nothing_in_it_names_no_saved_server() {
 fn naming_a_saved_server_that_holds_another_name_is_refused_before_any_dial() {
     let saved_server = build_saved_server();
 
-    let refusal = connect_saved_server(&ServerReference::Saved(saved_server), Some("home"), None)
-        .expect_err("another name for a saved server that holds one is refused");
+    let refusal = connect_saved_server(
+        &ServerReference::Saved(saved_server),
+        Some("home"),
+        None,
+        None,
+    )
+    .expect_err("another name for a saved server that holds one is refused");
 
     let DialError::Refused(CliError::InvalidArgs { detail }) = refusal else {
         panic!("a name that cannot be given is a bad argument, not a runtime failure");
@@ -621,8 +626,9 @@ fn a_secret_given_as_the_saved_name_is_refused_before_any_branch_and_never_repea
         ];
 
         for server_reference in server_references {
-            let refusal = connect_saved_server(&server_reference, Some(&secret_shaped_name), None)
-                .expect_err("a name with the shape of a secret is refused");
+            let refusal =
+                connect_saved_server(&server_reference, Some(&secret_shaped_name), None, None)
+                    .expect_err("a name with the shape of a secret is refused");
 
             let DialError::Refused(CliError::InvalidArgs { detail }) = refusal else {
                 panic!("a name that cannot be given is a bad argument, not a runtime failure");
@@ -892,7 +898,7 @@ fn a_saved_server_holding_no_fingerprint_is_refused_before_any_dial() {
     // exact refusal below proves no dial was made.
     saved_server.server_address = "127.0.0.1:1".to_string();
 
-    let refusal = connect_saved_server(&ServerReference::Saved(saved_server), None, None)
+    let refusal = connect_saved_server(&ServerReference::Saved(saved_server), None, None, None)
         .expect_err("a saved server with no fingerprint is refused");
 
     let DialError::Refused(CliError::InvalidArgs { detail }) = refusal else {

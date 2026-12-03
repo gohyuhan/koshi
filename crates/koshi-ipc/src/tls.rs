@@ -520,13 +520,26 @@ pub fn run_tls_handshake(
     Ok(())
 }
 
+/// End both directions of the connection on `tcp_stream`, from any thread:
+/// shut the write direction, then the read direction. A write that waits on
+/// the socket fails at once, and a read that waits on it returns the end of
+/// the stream. A shutdown that fails is skipped.
+///
+/// Example: the peer closed its end, and macOS refuses a read-direction
+/// shutdown of that socket with `ENOTCONN`. The write direction is still
+/// shut, and a write waiting on the full socket fails with `EPIPE` at once.
+pub fn shut_down_tcp_stream(tcp_stream: &TcpStream) {
+    let _ = tcp_stream.shutdown(Shutdown::Write);
+    let _ = tcp_stream.shutdown(Shutdown::Read);
+}
+
 /// Close the connection on `tcp_stream` once its last frame is written.
 ///
 /// 1. Shuts the socket's write direction. The peer reads every byte written
 ///    before it, then the end of the stream.
 /// 2. Reads and drops the bytes the peer sends until the peer closes its own
 ///    direction, a read fails, or `drain_duration` passes.
-/// 3. Shuts both directions.
+/// 3. Shuts both directions ([`shut_down_tcp_stream`]).
 ///
 /// Example — a client sends an `Attach` and a `Prepare` together, and the
 /// server answers the `Attach` with a `Refused` and closes the connection
@@ -553,7 +566,7 @@ pub fn close_tcp_stream_after_last_frame(tcp_stream: &TcpStream, drain_duration:
             Err(_) => break,
         }
     }
-    let _ = tcp_stream.shutdown(Shutdown::Both);
+    shut_down_tcp_stream(tcp_stream);
 }
 
 /// The sha256 of one certificate's DER bytes, as 64 lowercase hex characters.
@@ -711,7 +724,9 @@ const CONNECTION_ATTEMPT_DELAY_DURATION: Duration = Duration::from_millis(250);
 /// each on its own thread. The next dial starts when the one before it fails,
 /// or [`CONNECTION_ATTEMPT_DELAY_DURATION`] after it started, whichever comes
 /// first, and every dial already started keeps running. The first socket that
-/// connects is handed back. A socket that connects after it is closed.
+/// connects is handed back with `TCP_NODELAY` set: each write goes out at
+/// once, without waiting for the peer to acknowledge the write before it
+/// (Nagle's algorithm). A socket that connects after it is closed.
 ///
 /// Example: `laptop.example:7654` gives `[2001:db8::20]:7654` and
 /// `192.0.2.20:7654`, and nothing answers on IPv6. The IPv4 dial starts
@@ -726,7 +741,9 @@ const CONNECTION_ATTEMPT_DELAY_DURATION: Duration = Duration::from_millis(250);
 /// `deadline`, the failure of the dial to the first address:
 /// [`IpcError::ConnectRefused`] for a refused connection,
 /// [`IpcError::ConnectTimedOut`] for a connect the operating system timed out,
-/// and [`IpcError::Transport`] naming any other failure.
+/// and [`IpcError::Transport`] naming any other failure. A socket that
+/// connected and refuses `TCP_NODELAY` is [`IpcError::Transport`] naming
+/// that refusal.
 fn connect_first_reachable_address(
     server_address: &str,
     resolved_server_addresses: Vec<SocketAddr>,
@@ -777,7 +794,14 @@ fn connect_first_reachable_address(
         };
         match dial_result_receiver.recv_timeout(wait_until.saturating_duration_since(current_time))
         {
-            Ok((_, dial_address, Ok(socket))) => return Ok((socket, dial_address)),
+            Ok((_, dial_address, Ok(socket))) => {
+                socket.set_nodelay(true).map_err(|nodelay_error| {
+                    build_transport_error(format!(
+                        "the connection to {server_address} refused TCP_NODELAY: {nodelay_error}"
+                    ))
+                })?;
+                return Ok((socket, dial_address));
+            }
             Ok((dial_index, _, Err(dial_error))) => {
                 running_dial_count -= 1;
                 next_dial_at = Instant::now();
@@ -847,8 +871,8 @@ fn order_addresses_by_family(resolved_server_addresses: Vec<SocketAddr>) -> Vec<
 /// turns, starting with the family of the first address, each dial on its own
 /// thread. The next dial starts when the one before it fails, or 250 ms after
 /// it started, whichever comes first. Returns the two halves of the stream to
-/// the address that connected first, and closes every socket that connects
-/// after it.
+/// the address that connected first, with `TCP_NODELAY` set on its socket, and
+/// closes every socket that connects after it.
 ///
 /// `connection_timeout` bounds everything after the name lookup: the connect and the
 /// whole handshake share one deadline, and both halves come back holding
@@ -869,7 +893,8 @@ fn order_addresses_by_family(resolved_server_addresses: Vec<SocketAddr>) -> Vec<
 /// `expected_certificate_fingerprint` is [`IpcError::CertificateMismatch`],
 /// naming no saved server.
 /// [`IpcError::Transport`] names the rest: a connect that failed for another
-/// reason, a stream that did not split, and the lookup, which reads
+/// reason, a socket that refuses `TCP_NODELAY`, a stream that did not split,
+/// and the lookup, which reads
 /// `<address> could not be looked up: invalid socket address` for an address
 /// with no port.
 pub fn connect_tls_stream(

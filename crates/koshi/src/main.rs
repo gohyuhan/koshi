@@ -780,6 +780,7 @@ fn run_discovery(
             &saved_server_argument,
             None,
             Some(remote_client::REPLY_TIMEOUT_DURATION),
+            None,
         )?;
         let remote_session_rows = remote_client::list_remote_sessions(&mut remote_link)?;
         let server_label = saved_server_argument.format_server_label();

@@ -1,6 +1,7 @@
 //! Tests for the file transfer wire: the id and digest text, the entry-list
-//! and path rules, the received-name rules on each receiver family, and the
-//! chunk frame head, read back from every payload.
+//! and path rules, the received-name rules on each receiver family, the
+//! chunk frame head, read back from every payload, and the stop of a
+//! transfer flow and the connection it registered.
 
 use proptest::prelude::*;
 use sha2::Digest;
@@ -606,12 +607,32 @@ fn a_socket_registered_after_a_stop_is_shut_down_at_once() {
 }
 
 #[test]
+fn ending_the_attempt_connection_shuts_the_registered_socket_and_leaves_the_stop_flag_unset() {
+    let (dialing_socket, mut accepted_socket) = connect_loopback_socket_pair();
+    let transfer_stop = TransferStop::default();
+    transfer_stop.register_attempt_socket(dialing_socket.try_clone().expect("clone the socket"));
+
+    transfer_stop.end_attempt_connection();
+
+    accepted_socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("bound the read");
+    let mut peer_buffer = [0u8; 1];
+    assert_eq!(
+        std::io::Read::read(&mut accepted_socket, &mut peer_buffer).expect("read the end"),
+        0
+    );
+    assert!(!transfer_stop.get_stop_flag().load(Ordering::SeqCst));
+    drop(dialing_socket);
+}
+
+#[test]
 fn a_cleared_handle_lets_the_socket_close_with_the_attempt() {
     let (dialing_socket, mut accepted_socket) = connect_loopback_socket_pair();
     let transfer_stop = TransferStop::default();
     transfer_stop.register_attempt_socket(dialing_socket.try_clone().expect("clone the socket"));
 
-    transfer_stop.clear_attempt_socket();
+    transfer_stop.clear_attempt_connection();
     drop(dialing_socket);
 
     accepted_socket

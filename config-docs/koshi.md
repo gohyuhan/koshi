@@ -249,7 +249,7 @@ its theme ([theme.md](theme.md)):
 
 A terminal that sends no focus reports keeps the client's focus `unreported`,
 and a signal on the pane you look at then marks it as waiting until you type
-there. `koshi inspect client` shows `terminal focus: unreported` for such a
+there. `koshi inspect client` shows `terminal_focus: unreported` for such a
 terminal. In tmux, turn focus reports on with `set -g focus-events on`.
 
 The mark comes before every other border color: a waiting pane that has the

@@ -3157,6 +3157,7 @@ pub fn attach_remote_session(
         &server_reference,
         save_as,
         Some(remote_client::REPLY_TIMEOUT_DURATION),
+        None,
     )?;
     let session_selector = match selector {
         Some(selector) => build_session_selector(selector),
@@ -4648,6 +4649,7 @@ fn dial_remote(
         &ServerReference::Saved(stored_saved_server),
         None,
         Some(remote_client::JOIN_TIMEOUT_DURATION),
+        None,
     )?;
     join_remote_session(
         remote_link,

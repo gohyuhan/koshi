@@ -1908,6 +1908,58 @@ mod admission_answers {
     }
 
     #[test]
+    fn the_accept_loop_asks_to_admit_a_socket_with_tcp_nodelay_set() {
+        let (listener, tls_config, certificate_fingerprint) = bind_test_tls_listener();
+        let remote_listen_address = listener
+            .local_addr()
+            .expect("read the bound address")
+            .to_string();
+        let program_directory = build_test_runtime_directory();
+        let executable_watch = Arc::new(ExecutableWatch::from_executable_path(
+            program_directory.path().join("koshi-that-is-not-there"),
+            "1.0.0",
+        ));
+        let (dispatcher_events_sender, dispatcher_events_receiver) = mpsc::channel::<RouterEvent>();
+        std::thread::spawn(move || {
+            run_remote_accept_loop(
+                &listener,
+                &tls_config,
+                &dispatcher_events_sender,
+                &executable_watch,
+            );
+        });
+        let client_thread = std::thread::spawn(move || {
+            remote_wire::open_remote_connection(
+                &remote_listen_address,
+                &certificate_fingerprint,
+                &build_remote_hello(
+                    MIN_REMOTE_PROTOCOL_VERSION,
+                    REMOTE_PROTOCOL_VERSION,
+                    "testSecret",
+                ),
+                REMOTE_DIAL_TIMEOUT_DURATION,
+                None,
+                None,
+            )
+        });
+
+        let Ok(RouterEvent::Admission(AdmissionAsk::Admit {
+            remote_connection_stream,
+            response_sender,
+            ..
+        })) = dispatcher_events_receiver.recv_timeout(REMOTE_DIAL_TIMEOUT_DURATION)
+        else {
+            panic!("the dispatcher was not asked to admit the caller");
+        };
+
+        assert!(remote_connection_stream
+            .nodelay()
+            .expect("read TCP_NODELAY"));
+        let _ = response_sender.send(None);
+        let _ = client_thread.join();
+    }
+
+    #[test]
     fn callers_refused_admission_use_up_their_address_limit() {
         let test_remote_listener = start_test_remote_accept_loop(false);
         let wrong_secret_hello = build_remote_hello(
@@ -2426,6 +2478,7 @@ mod bridge_round_trip {
             None,
             &test_remote_listener.certificate_fingerprint,
             Duration::from_secs(5),
+            None,
             None,
         )
         .expect("the listener admits the client")

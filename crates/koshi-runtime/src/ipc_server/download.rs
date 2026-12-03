@@ -621,7 +621,9 @@ fn write_download_opened(
 /// connection as `Progress`, and the dispatcher reads how the transfer of
 /// `served_connection` ended
 /// ([`RuntimeEvent::IpcDownloadTransferEnded`]). `work_progress` gets a
-/// step for each chunk read.
+/// step for each chunk read. A read of the receiver's frames that fails, and
+/// a transfer that ends before the receiver's last frame, close the read
+/// direction of `served_connection` ([`Intake::close_read_direction`]).
 pub(super) fn send_download(
     mut frame_reader: FrameReader,
     mut frame_writer: FrameWriter,
@@ -652,6 +654,11 @@ pub(super) fn send_download(
         &opened_transfer.transfer_inventory,
         opened_transfer.held_byte_count_by_entry,
         &opened_transfer.transfer_stop,
+        &|| {
+            served_connection
+                .intake
+                .close_read_direction(served_connection.connection_number);
+        },
         work_progress,
         |held_byte_count| {
             if let Some(offer_binding) = &offer_binding {

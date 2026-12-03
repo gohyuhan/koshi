@@ -108,7 +108,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -836,7 +836,7 @@ impl RemoteState {
                 if !token_hashes.contains(&remote_connection.token_hash) {
                     return true;
                 }
-                let _ = remote_connection.tcp_stream.shutdown(Shutdown::Both);
+                koshi_ipc::tls::shut_down_tcp_stream(&remote_connection.tcp_stream);
                 false
             });
     }
@@ -871,7 +871,7 @@ impl RemoteState {
                         .find_ticket_attach_connection_id()
                         == Some(remote_connection_id);
                     if is_opened_by_removed_ticket {
-                        let _ = remote_connection.tcp_stream.shutdown(Shutdown::Both);
+                        koshi_ipc::tls::shut_down_tcp_stream(&remote_connection.tcp_stream);
                     }
                     !is_opened_by_removed_ticket
                 });

@@ -240,6 +240,7 @@ pub fn submit_remote(
         &saved_server,
         None,
         Some(remote_client::REPLY_TIMEOUT_DURATION),
+        None,
     )?;
     let remote_session_rows = remote_client::list_remote_sessions(&mut remote_link)?;
     // The dials below open their own connections.

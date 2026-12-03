@@ -2,11 +2,11 @@
 //! transfer connection, then every byte of its
 //! [`TransferInventory`] sent as [`send_transfer_files`] states.
 
-use std::sync::atomic::AtomicBool;
-
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::protocol::{IncomingResponse, IpcRequest, IpcRequestKind, IpcResult};
-use koshi_ipc::transfer::{start_transfer_keepalives, TransferFailure, TransferId, UploadRefusal};
+use koshi_ipc::transfer::{
+    start_transfer_keepalives, TransferFailure, TransferId, TransferStop, UploadRefusal,
+};
 use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
 use koshi_runtime::transfer_inventory::TransferInventory;
 use koshi_runtime::transfer_sender::{send_transfer_files, FinishedTransfer, TransferSendError};
@@ -53,9 +53,12 @@ pub enum UploadSendError {
 ///    `report_held_byte_count` gets the bytes the session holds.
 /// 3. `UploadFinished` names the final paths.
 ///
-/// `should_stop` is read before each chunk. The keepalive frames go out
-/// while this side waits for the session or reads its files: each chunk read
-/// is a step of its [`WorkProgress`].
+/// The stop flag of `transfer_stop` is read before each chunk. A read of the
+/// session's frames that fails ends the attempt's connection
+/// ([`TransferStop::end_attempt_connection`]), which ends a chunk write that
+/// waits on it. The keepalive frames go out while this side waits for the
+/// session or reads its files: each chunk read is a step of its
+/// [`WorkProgress`].
 ///
 /// # Errors
 /// [`UploadSendError`]: a refusal, a session error, held counts that do not
@@ -67,7 +70,7 @@ pub fn send_upload(
     upload_id: TransferId,
     transfer_inventory: &TransferInventory,
     link_timeout_ms: Option<u32>,
-    should_stop: &AtomicBool,
+    transfer_stop: &TransferStop,
     mut report_held_byte_count: impl FnMut(u64),
 ) -> Result<Vec<String>, UploadSendError> {
     frame_writer
@@ -100,7 +103,8 @@ pub fn send_upload(
         &mut frame_writer,
         transfer_inventory,
         held_byte_count_by_entry,
-        should_stop,
+        transfer_stop.get_stop_flag(),
+        &|| transfer_stop.end_attempt_connection(),
         &work_progress,
         report_held_byte_count,
     )

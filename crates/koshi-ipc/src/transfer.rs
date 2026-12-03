@@ -41,7 +41,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::{Shutdown, TcpStream};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -50,7 +50,7 @@ use koshi_core::text::is_refused_character;
 
 use crate::bytes::format_hex;
 use crate::error::IpcError;
-use crate::transport::{FrameReader, FrameWriter, WorkProgress, MAX_FRAME_BYTE_COUNT};
+use crate::transport::{FrameReader, FrameWriter, ReadCloser, WorkProgress, MAX_FRAME_BYTE_COUNT};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The kind byte of a binary frame that holds one transfer chunk.
@@ -1182,27 +1182,61 @@ pub fn decode_transfer_chunk_frame(
 }
 
 /// The stop of one transfer flow: the flag its sending and counting loops
-/// read, and the socket of the remote connection its running attempt holds.
+/// read, and the connection its running attempt holds.
 ///
-/// [`TransferStop::stop`] sets the flag and shuts that socket down in both
-/// directions, so a read or a write that waits on it ends at once, such as
-/// the wait for a free place among the grant's transfer connections.
+/// [`TransferStop::stop`] sets the flag and ends that connection, as
+/// [`TransferStop::end_attempt_connection`] states, so a read or a write
+/// that waits on it ends at once, such as the wait for a free place among the
+/// grant's transfer connections.
 #[derive(Debug, Default)]
 pub struct TransferStop {
     /// Set by [`TransferStop::stop`].
     is_stopped: AtomicBool,
-    /// A handle on the socket of the running attempt's remote connection, or
-    /// `None` while no attempt holds one.
-    attempt_socket: Mutex<Option<TcpStream>>,
+    /// The handle on the running attempt's connection, or `None` while no
+    /// attempt holds one.
+    attempt_connection: Mutex<Option<AttemptConnection>>,
+}
+
+/// The handle a [`TransferStop`] keeps on the connection of a running attempt.
+#[derive(Debug)]
+enum AttemptConnection {
+    /// The socket of a remote connection.
+    RemoteSocket(TcpStream),
+    /// The read direction of a local connection.
+    LocalReadDirection(ReadCloser),
+}
+
+impl AttemptConnection {
+    /// End the connection: a remote socket is shut down in both directions
+    /// ([`shut_down_tcp_stream`](crate::tls::shut_down_tcp_stream)), and a
+    /// local connection's read direction is closed ([`ReadCloser::close`]).
+    fn end_connection(&self) {
+        match self {
+            AttemptConnection::RemoteSocket(attempt_socket) => {
+                crate::tls::shut_down_tcp_stream(attempt_socket);
+            }
+            AttemptConnection::LocalReadDirection(read_closer) => read_closer.close(),
+        }
+    }
 }
 
 impl TransferStop {
-    /// Set the stop flag, then shut down the socket an attempt registered, in
-    /// both directions.
+    /// Set the stop flag, then end the connection an attempt registered, as
+    /// [`TransferStop::end_attempt_connection`] states.
     pub fn stop(&self) {
         self.is_stopped.store(true, Ordering::SeqCst);
-        if let Some(attempt_socket) = &*self.lock_attempt_socket() {
-            let _ = attempt_socket.shutdown(Shutdown::Both);
+        self.end_attempt_connection();
+    }
+
+    /// End the connection an attempt registered, and leave the stop flag as
+    /// it is. A remote connection's socket is shut down in both directions:
+    /// a read and a write that wait on it end at once. A local connection's
+    /// read direction is closed: a read that waits on it ends at once
+    /// ([`ReadCloser::close`]). With no connection registered, nothing
+    /// happens.
+    pub fn end_attempt_connection(&self) {
+        if let Some(attempt_connection) = &*self.lock_attempt_connection() {
+            attempt_connection.end_connection();
         }
     }
 
@@ -1216,23 +1250,36 @@ impl TransferStop {
     /// connection, in place of the handle kept before. After a stop, the
     /// socket is shut down at once.
     pub fn register_attempt_socket(&self, attempt_socket: TcpStream) {
-        let mut kept_socket = self.lock_attempt_socket();
-        if self.is_stopped.load(Ordering::SeqCst) {
-            let _ = attempt_socket.shutdown(Shutdown::Both);
-        }
-        *kept_socket = Some(attempt_socket);
+        self.register_attempt_connection(AttemptConnection::RemoteSocket(attempt_socket));
     }
 
-    /// Close the kept handle of the attempt that ended. The socket closes
+    /// Keep `read_closer`, the handle on the read direction of an attempt's
+    /// local connection, in place of the handle kept before. After a stop, the
+    /// read direction is closed at once.
+    pub fn register_attempt_read_closer(&self, read_closer: ReadCloser) {
+        self.register_attempt_connection(AttemptConnection::LocalReadDirection(read_closer));
+    }
+
+    /// Keep `attempt_connection` in place of the handle kept before, and end
+    /// it at once after a stop.
+    fn register_attempt_connection(&self, attempt_connection: AttemptConnection) {
+        let mut kept_connection = self.lock_attempt_connection();
+        if self.is_stopped.load(Ordering::SeqCst) {
+            attempt_connection.end_connection();
+        }
+        *kept_connection = Some(attempt_connection);
+    }
+
+    /// Drop the kept handle of the attempt that ended. The connection closes
     /// once the attempt's own handles are gone too.
-    pub fn clear_attempt_socket(&self) {
-        self.lock_attempt_socket().take();
+    pub fn clear_attempt_connection(&self) {
+        self.lock_attempt_connection().take();
     }
 
     /// The kept handle, locked. A poisoned lock still hands the handle back:
     /// no write to it can stop half done.
-    fn lock_attempt_socket(&self) -> MutexGuard<'_, Option<TcpStream>> {
-        self.attempt_socket
+    fn lock_attempt_connection(&self) -> MutexGuard<'_, Option<AttemptConnection>> {
+        self.attempt_connection
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }

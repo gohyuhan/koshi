@@ -7887,6 +7887,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
         &certificate_fingerprint,
         DIAL_TIMEOUT_DURATION,
         None,
+        None,
     )
     .expect("the secret is admitted");
     let (mut bridged_connection, _bridged_writer) = remote_client::attach_remote_session(
@@ -7914,6 +7915,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
         None,
         &certificate_fingerprint,
         DIAL_TIMEOUT_DURATION,
+        None,
         None,
     )
     .expect("the secret is admitted");

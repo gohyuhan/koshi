@@ -204,6 +204,60 @@ fn a_dial_whose_first_address_refuses_connects_to_the_next_one() {
 }
 
 #[test]
+fn shutting_down_a_socket_whose_peer_closed_its_end_ends_a_waiting_write_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let mut writing_socket =
+        TcpStream::connect(listener.local_addr().expect("read the bound address"))
+            .expect("connect");
+    let (peer_socket, _) = listener.accept().expect("accept");
+    peer_socket
+        .shutdown(Shutdown::Write)
+        .expect("close the peer's end");
+    writing_socket
+        .set_write_timeout(Some(LOOPBACK_TIMEOUT_DURATION))
+        .expect("bound the writes");
+    let control_socket = writing_socket.try_clone().expect("clone the socket");
+    let writing_thread = std::thread::spawn(move || {
+        let chunk_bytes = vec![7u8; 1024 * 1024];
+        let write_started_at = Instant::now();
+        loop {
+            if let Err(write_error) = writing_socket.write(&chunk_bytes) {
+                return (write_error, write_started_at.elapsed());
+            }
+        }
+    });
+
+    shut_down_tcp_stream(&control_socket);
+
+    let (write_error, write_duration) = writing_thread.join().expect("the writing thread ends");
+    #[cfg(unix)]
+    assert_eq!(write_error.kind(), io::ErrorKind::BrokenPipe);
+    // WSAESHUTDOWN: a send on a socket whose sending side is shut down.
+    #[cfg(windows)]
+    assert_eq!(write_error.raw_os_error(), Some(10058));
+    assert!(
+        write_duration < DEADLINE_SLACK_DURATION,
+        "the write ended after {write_duration:?}"
+    );
+    drop(peer_socket);
+}
+
+#[test]
+fn a_dial_hands_back_its_socket_with_tcp_nodelay_set() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let listening_address = listener.local_addr().expect("read the bound address");
+
+    let (socket, _) = connect_first_reachable_address(
+        "laptop.example:7654",
+        vec![listening_address],
+        Instant::now() + LOOPBACK_TIMEOUT_DURATION,
+    )
+    .expect("the address connects");
+
+    assert!(socket.nodelay().expect("read TCP_NODELAY"));
+}
+
+#[test]
 fn a_dial_whose_first_address_fails_starts_the_next_one_before_the_attempt_delay() {
     // A TCP connect to the broadcast address fails before any packet is sent.
     // The deadline falls at the attempt delay, so only a dial started by that
