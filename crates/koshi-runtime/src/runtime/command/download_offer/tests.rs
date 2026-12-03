@@ -4,6 +4,7 @@
 
 use super::*;
 
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, SystemTime};
 
@@ -789,7 +790,10 @@ fn an_open_checks_the_ticket_and_the_offer_and_takes_over_a_running_transfer() {
     let opened_download = runtime
         .open_download(build_download_id(1), &laptop_ticket, 7)
         .expect("the laptop opens its offer");
-    assert_eq!(opened_download.replaced_connection_number, None);
+    assert!(!opened_download
+        .transfer_stop
+        .get_stop_flag()
+        .load(Ordering::SeqCst));
     assert_eq!(
         opened_download.source_paths,
         vec!["/home/user/report.pdf".to_string()]
@@ -808,9 +812,14 @@ fn an_open_checks_the_ticket_and_the_offer_and_takes_over_a_running_transfer() {
     let taken_over_download = runtime
         .open_download(build_download_id(1), &laptop_ticket, 8)
         .expect("a second connection of the laptop takes over");
-    assert_eq!(taken_over_download.replaced_connection_number, Some(7));
-    assert!(opened_download.transfer_stop.load(Ordering::SeqCst));
-    assert!(!taken_over_download.transfer_stop.load(Ordering::SeqCst));
+    assert!(opened_download
+        .transfer_stop
+        .get_stop_flag()
+        .load(Ordering::SeqCst));
+    assert!(!taken_over_download
+        .transfer_stop
+        .get_stop_flag()
+        .load(Ordering::SeqCst));
     assert_eq!(
         offer_caller.update_receiver.try_recv(),
         Ok(DownloadOfferUpdate::Accepted)
@@ -831,7 +840,14 @@ fn an_open_checks_the_ticket_and_the_offer_and_takes_over_a_running_transfer() {
     let reopened_download = runtime
         .open_download(build_download_id(1), &laptop_ticket, 9)
         .expect("an ended connection lets the laptop open the offer again");
-    assert_eq!(reopened_download.replaced_connection_number, None);
+    assert!(!taken_over_download
+        .transfer_stop
+        .get_stop_flag()
+        .load(Ordering::SeqCst));
+    assert!(!reopened_download
+        .transfer_stop
+        .get_stop_flag()
+        .load(Ordering::SeqCst));
     reopened_download
         .offer_binding
         .send_update(DownloadOfferUpdate::Progress { held_byte_count: 3 });
@@ -906,7 +922,10 @@ fn a_saved_or_failed_transfer_ends_the_offer_and_tells_the_caller() {
             Ok(DownloadOfferUpdate::Accepted)
         );
         assert_eq!(offer_caller.update_receiver.try_recv(), Ok(expected_update));
-        assert!(opened_download.transfer_stop.load(Ordering::SeqCst));
+        assert!(opened_download
+            .transfer_stop
+            .get_stop_flag()
+            .load(Ordering::SeqCst));
         assert_eq!(runtime.list_carried_download_offers(), Vec::new());
     }
 }
@@ -947,7 +966,10 @@ fn a_departing_terminal_ends_its_offers_with_receiver_left_and_stops_their_trans
         offer_caller.update_receiver.try_recv(),
         Ok(DownloadOfferUpdate::ReceiverLeft)
     );
-    assert!(opened_download.transfer_stop.load(Ordering::SeqCst));
+    assert!(opened_download
+        .transfer_stop
+        .get_stop_flag()
+        .load(Ordering::SeqCst));
     assert_eq!(runtime.list_carried_download_offers(), Vec::new());
 }
 
@@ -1558,4 +1580,83 @@ fn a_koshi_download_that_binds_again_after_its_terminal_left_reads_the_label_it_
         rebound_caller.update_receiver.try_recv(),
         Ok(DownloadOfferUpdate::ReceiverLeft)
     );
+}
+
+/// A local connection whose both directions `transfer_stop` holds, as the
+/// transfer connection of an opened download registers them, and the peer
+/// end that keeps it open.
+fn register_test_transfer_connection(
+    transfer_stop: &TransferStop,
+) -> (
+    koshi_ipc::transport::Connection,
+    koshi_ipc::transport::Connection,
+) {
+    let (transfer_connection, peer_connection) =
+        koshi_test_support::fixtures::connect_test_socket_pair();
+    transfer_stop.register_attempt_connection_closer(
+        transfer_connection
+            .create_connection_closer()
+            .expect("take the connection closer"),
+    );
+    (transfer_connection, peer_connection)
+}
+
+/// Whether both directions of `transfer_connection` are closed: a read and a
+/// write each report [`koshi_ipc::error::IpcError::Disconnected`]. A read
+/// direction left open ends the read after 5 seconds with no bytes.
+fn is_connection_closed_both_ways(transfer_connection: koshi_ipc::transport::Connection) -> bool {
+    let (mut frame_reader, mut frame_writer) = transfer_connection.split();
+    frame_reader.set_idle_timeout(Some(Duration::from_secs(5)));
+    let is_write_closed = matches!(
+        frame_writer.send(&"after the stop".to_string()),
+        Err(koshi_ipc::error::IpcError::Disconnected)
+    );
+    let is_read_closed = matches!(
+        frame_reader.recv::<String>(),
+        Err(koshi_ipc::error::IpcError::Disconnected)
+    );
+    is_write_closed && is_read_closed
+}
+
+#[test]
+fn a_declined_offer_closes_its_transfer_connection_in_both_directions() {
+    let (mut runtime, laptop_client_id, _laptop_queue, _pane_id, _offer_caller) =
+        build_runtime_with_laptop_offer();
+    let opened_download = runtime
+        .open_download(
+            build_download_id(1),
+            &ConnectionToken::from_secret("laptop-ticket"),
+            7,
+        )
+        .expect("the laptop opens its offer");
+    let (transfer_connection, _peer_connection) =
+        register_test_transfer_connection(&opened_download.transfer_stop);
+
+    runtime.decline_download(laptop_client_id, build_download_id(1), None);
+
+    assert!(is_connection_closed_both_ways(transfer_connection));
+}
+
+#[test]
+fn a_transfer_connection_that_takes_over_closes_the_replaced_one_in_both_directions() {
+    let (mut runtime, _laptop_client_id, _laptop_queue, _pane_id, _offer_caller) =
+        build_runtime_with_laptop_offer();
+    let laptop_ticket = ConnectionToken::from_secret("laptop-ticket");
+    let opened_download = runtime
+        .open_download(build_download_id(1), &laptop_ticket, 7)
+        .expect("the laptop opens its offer");
+    let (replaced_connection, _replaced_peer_connection) =
+        register_test_transfer_connection(&opened_download.transfer_stop);
+
+    let taken_over_download = runtime
+        .open_download(build_download_id(1), &laptop_ticket, 8)
+        .expect("a second connection of the laptop takes over");
+    let (taking_over_connection, _taking_over_peer_connection) =
+        register_test_transfer_connection(&taken_over_download.transfer_stop);
+
+    assert!(is_connection_closed_both_ways(replaced_connection));
+    let (_taking_over_reader, mut taking_over_writer) = taking_over_connection.split();
+    taking_over_writer
+        .send(&"still open".to_string())
+        .expect("the connection that took over stays open");
 }

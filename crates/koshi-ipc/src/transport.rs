@@ -706,7 +706,7 @@ impl Connection {
         Ok(ReadCloser {
             is_closed: Arc::clone(&self.is_read_closed),
             #[cfg(unix)]
-            duplicated_socket: duplicate_unix_socket(&self.socket_stream)?,
+            duplicated_socket: Arc::new(duplicate_unix_socket(&self.socket_stream)?),
             #[cfg(windows)]
             pipe_read_watch: Arc::clone(&self.pipe_read_watch),
         })
@@ -1695,8 +1695,6 @@ struct PipeDirectionWatch {
     pipe_handle: PipeHandle,
     /// Whether the direction is closed and which step runs, under one lock.
     direction_state: Mutex<PipeDirectionState>,
-    /// Notified each time a step ends.
-    step_ended: Condvar,
 }
 
 /// What a [`PipeDirectionWatch`] holds under its lock.
@@ -1718,7 +1716,6 @@ impl PipeDirectionWatch {
         PipeDirectionWatch {
             pipe_handle,
             direction_state: Mutex::new(PipeDirectionState::default()),
-            step_ended: Condvar::new(),
         }
     }
 
@@ -1748,27 +1745,20 @@ impl PipeDirectionWatch {
         let mut direction_state = self.lock_direction_state();
         direction_state.running_step = None;
         drop(pipe_step_guard);
-        self.step_ended.notify_all();
         if direction_state.is_direction_closed {
             return build_closed_outcome();
         }
         step_outcome
     }
 
-    /// Close the direction, and return once no step runs on the pipe in it.
-    /// A step that runs is cancelled ([`queue_pipe_step_cancel`]). A step in
-    /// the other direction keeps running.
+    /// Close the direction, and return at once. A step that runs is cancelled
+    /// on its own thread ([`queue_pipe_step_cancel`]), and ends with the
+    /// closed outcome. A step in the other direction keeps running.
     fn close_direction(&self) {
         let mut direction_state = self.lock_direction_state();
         direction_state.is_direction_closed = true;
         if let Some(running_step) = direction_state.running_step {
             queue_pipe_step_cancel(running_step);
-        }
-        while direction_state.running_step.is_some() {
-            direction_state = self
-                .step_ended
-                .wait(direction_state)
-                .expect("pipe direction watch");
         }
     }
 
@@ -2048,15 +2038,20 @@ impl FrameReader {
 ///
 /// The handle keeps working after the connection is split: it closes the read
 /// direction of a [`Connection`], and of the [`FrameReader`] or the
-/// [`RawReader`] it splits into.
-#[derive(Debug)]
+/// [`RawReader`] it splits into. A clone closes the same read direction.
+///
+/// On Unix the handle and its clones hold one duplicated descriptor of the
+/// socket: the socket stays open until the connection and the last of them
+/// are dropped.
+#[derive(Debug, Clone)]
 pub struct ReadCloser {
     /// Shared with the connection this handle came from.
     is_closed: Arc<AtomicBool>,
-    /// The connection's socket, duplicated. Both descriptors name one socket;
-    /// shutting this one's read direction shuts the connection's.
+    /// The connection's socket, duplicated, shared with every clone. Both
+    /// descriptors name one socket; shutting this one's read direction shuts
+    /// the connection's.
     #[cfg(unix)]
-    duplicated_socket: UnixStream,
+    duplicated_socket: Arc<UnixStream>,
     /// The pipe's read direction, shared with the connection and the reading
     /// half it splits into.
     #[cfg(windows)]
@@ -2070,9 +2065,10 @@ impl ReadCloser {
     /// blocked in ends the same way.
     ///
     /// On Unix the socket's read direction is shut. On Windows the read
-    /// waiting on the pipe is cancelled, and the close returns once it has
-    /// ended, as `PipeDirectionWatch::close_direction` states. A write waiting
-    /// on the pipe keeps waiting.
+    /// waiting on the pipe is cancelled, as
+    /// `PipeDirectionWatch::close_direction` states. On both, the close
+    /// returns at once, and does not wait for that read to end. A write
+    /// waiting on the pipe keeps waiting.
     ///
     /// The writing direction stays open: a write that starts after the close
     /// returns goes out.
@@ -2092,8 +2088,9 @@ impl ReadCloser {
 /// [`Connection::create_connection_closer`].
 ///
 /// The handle keeps working after the connection is split, as a
-/// [`ReadCloser`] does.
-#[derive(Debug)]
+/// [`ReadCloser`] does. A clone closes the same connection, and keeps the
+/// socket open as a [`ReadCloser`] clone does.
+#[derive(Debug, Clone)]
 pub struct ConnectionCloser {
     /// The handle on the connection's read direction.
     read_closer: ReadCloser,
@@ -2109,9 +2106,10 @@ impl ConnectionCloser {
     /// waits on the connection ends the same way.
     ///
     /// On Unix the socket's write direction is shut, and a write fails with
-    /// `EPIPE`. On Windows the write waiting on the pipe is cancelled, the
-    /// close returns once it has ended, and a write fails with `BrokenPipe`
-    /// and the text `the write direction is closed`.
+    /// `EPIPE`. On Windows the write waiting on the pipe is cancelled, and a
+    /// write fails with `BrokenPipe` and the text `the write direction is
+    /// closed`. On both, the close returns at once, and does not wait for the
+    /// waiting read or write to end.
     ///
     /// Example: an upload's chunk write waits on a session that reads
     /// nothing, and the user stops the upload. The write fails at once.
@@ -2123,6 +2121,12 @@ impl ConnectionCloser {
         let _ = self.read_closer.duplicated_socket.shutdown(Shutdown::Write);
         #[cfg(windows)]
         self.pipe_write_watch.close_direction();
+    }
+
+    /// The handle on the connection's read direction alone.
+    #[must_use]
+    pub fn get_read_closer(&self) -> &ReadCloser {
+        &self.read_closer
     }
 }
 

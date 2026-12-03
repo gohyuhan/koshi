@@ -22,7 +22,7 @@ use koshi_ipc::handshake::Handshake;
 use koshi_ipc::protocol::{IpcErrorCode, IpcErrorPayload, IpcResponse, IpcResult};
 use koshi_ipc::transfer::{
     DownloadOfferUpdate, DownloadRefusal, TransferEntryKind, TransferFailure, TransferId,
-    TransferReceiverFrame, TransferSenderFrame,
+    TransferReceiverFrame, TransferSenderFrame, TransferStop,
 };
 use koshi_ipc::transport::{Connection, FrameReader, FrameWriter, WorkProgress};
 use serde::de::IgnoredAny;
@@ -83,8 +83,9 @@ pub(super) struct OpenedTransfer {
     transfer_inventory: Arc<TransferInventory>,
     /// The bytes the receiver holds of each entry, in entry order.
     held_byte_count_by_entry: Vec<u64>,
-    /// Set once the offer ends. A requested download never sets it.
-    transfer_stop: Arc<AtomicBool>,
+    /// Stopped once the offer ends, or once another transfer connection takes
+    /// the offer over. A requested download is never stopped.
+    transfer_stop: Arc<TransferStop>,
     /// The offer the download belongs to, or `None` for a requested
     /// download.
     offer_binding: Option<SharedOfferBinding>,
@@ -343,8 +344,11 @@ pub(super) fn stream_download_offer_updates(
 ///    answered [`DownloadRefusal::NotAllowed`].
 /// 2. The dispatcher opens the offer for `served_connection`
 ///    ([`Server::open_download`](crate::server::Server::open_download)). Its
-///    refusal is the answer to write. A transfer connection this one takes
-///    over has its read direction closed ([`Intake::close_read_direction`]).
+///    refusal is the answer to write. The offer's transfer stop then holds
+///    both directions of `served_connection`
+///    ([`TransferStop::register_attempt_connection_closer`]): once the offer
+///    ends, or another transfer connection takes it over, this connection
+///    closes in both directions.
 /// 3. An offer a restart kept, that no `koshi download` bound to since, has
 ///    its paths walked here. A walk that fails answers
 ///    [`DownloadRefusal::PathsRefused`] and ends the offer with the failure
@@ -355,7 +359,9 @@ pub(super) fn stream_download_offer_updates(
 ///    `the held byte counts do not fit the download's files`.
 /// 5. The `DownloadOpened` answer is written here.
 ///
-/// Every step after 2 that does not open the download tells the dispatcher
+/// Every step after 2 that does not open the download drops the transfer
+/// stop's hold on `served_connection`
+/// ([`TransferStop::clear_attempt_connection`]), then tells the dispatcher
 /// the transfer ended. `work_progress` gets the steps of the walk of step 3.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_offered_download(
@@ -399,10 +405,10 @@ pub(super) fn open_offered_download(
         }
         Some(Ok(opened_download)) => opened_download,
     };
-    if let Some(replaced_connection_number) = opened_download.replaced_connection_number {
-        connection_intake.close_read_direction(replaced_connection_number);
-    }
+    let transfer_stop = Arc::clone(&opened_download.transfer_stop);
+    transfer_stop.register_attempt_connection_closer(served_connection.connection_closer.clone());
     let report_transfer_end = |download_transfer_end: DownloadTransferEnd| {
+        transfer_stop.clear_attempt_connection();
         let _ = connection_intake.hand_over_event(
             inbox_sender,
             RuntimeEvent::IpcDownloadTransferEnded {
@@ -586,7 +592,7 @@ pub(super) fn open_listed_download(
         download_id: listed_download.download_id,
         transfer_inventory: Arc::new(listed_download.transfer_inventory),
         held_byte_count_by_entry,
-        transfer_stop: Arc::new(AtomicBool::new(false)),
+        transfer_stop: Arc::new(TransferStop::default()),
         offer_binding: None,
     })
 }
@@ -622,8 +628,12 @@ fn write_download_opened(
 /// `served_connection` ended
 /// ([`RuntimeEvent::IpcDownloadTransferEnded`]). `work_progress` gets a
 /// step for each chunk read. A read of the receiver's frames that fails, and
-/// a transfer that ends before the receiver's last frame, close the read
-/// direction of `served_connection` ([`Intake::close_read_direction`]).
+/// a transfer that ends before the receiver's last frame, close both
+/// directions of `served_connection` ([`ConnectionCloser::close`]): a chunk
+/// write waiting on a receiver that stopped reading ends at once. A stop of
+/// the offer ends the transfer the same way. Once the transfer ends, the
+/// transfer stop's hold on `served_connection` is dropped
+/// ([`TransferStop::clear_attempt_connection`]).
 pub(super) fn send_download(
     mut frame_reader: FrameReader,
     mut frame_writer: FrameWriter,
@@ -653,12 +663,8 @@ pub(super) fn send_download(
         &mut frame_writer,
         &opened_transfer.transfer_inventory,
         opened_transfer.held_byte_count_by_entry,
-        &opened_transfer.transfer_stop,
-        &|| {
-            served_connection
-                .intake
-                .close_read_direction(served_connection.connection_number);
-        },
+        opened_transfer.transfer_stop.get_stop_flag(),
+        &|| served_connection.connection_closer.close(),
         work_progress,
         |held_byte_count| {
             if let Some(offer_binding) = &offer_binding {
@@ -666,6 +672,7 @@ pub(super) fn send_download(
             }
         },
     );
+    opened_transfer.transfer_stop.clear_attempt_connection();
     let download_transfer_end = compute_download_transfer_end(send_result);
     tracing::info!(
         direction = "download",
