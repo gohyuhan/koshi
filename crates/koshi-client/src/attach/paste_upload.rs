@@ -1835,8 +1835,8 @@ fn read_clipboard_image(
 /// gets `transfer_ticket`, and every wait the server names is reported on
 /// `incoming_sender` under `upload_serial`. A remote connection's reads and
 /// writes end after `remote_link_timeout_ms` of silence. `transfer_stop` keeps
-/// a handle on the connection: a remote connection's socket, or a local
-/// connection's read direction. A stop ends it.
+/// a handle on the connection: a remote connection's socket, or both
+/// directions of a local connection. A stop ends both directions.
 ///
 /// # Errors
 /// [`UploadAttemptError::ConnectionLost`] for a connection that could not be
