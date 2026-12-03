@@ -369,7 +369,8 @@ fn build_remote_server_tls_config(certificate_file: &CertificateFile) -> io::Res
 /// waits [`ACCEPT_RETRY_DELAY_DURATION`], and retries.
 /// Each accepted socket gets `TCP_NODELAY`: each write goes out at once,
 /// without waiting for the peer to acknowledge the write before it. A socket
-/// that refuses it is closed and not counted.
+/// that refuses it is closed and not counted, with a warning at most once per
+/// warning interval ([`WarningRateLimiter`]).
 /// Each connection given a thread runs a check of `executable_watch` first.
 fn run_remote_accept_loop(
     listener: &TcpListener,
@@ -381,6 +382,7 @@ fn run_remote_accept_loop(
     let admission_count = Arc::new(AtomicUsize::new(0));
     let mut full_admission_warning = WarningRateLimiter::new();
     let mut accept_failure_warning = WarningRateLimiter::new();
+    let mut nodelay_failure_warning = WarningRateLimiter::new();
     loop {
         let (tcp_stream, peer_address) = match listener.accept() {
             Ok(accepted_connection) => accepted_connection,
@@ -396,7 +398,13 @@ fn run_remote_accept_loop(
                 continue;
             }
         };
-        if tcp_stream.set_nodelay(true).is_err() {
+        if let Err(nodelay_error) = tcp_stream.set_nodelay(true) {
+            if nodelay_failure_warning.record_warning_if_due(Instant::now()) {
+                tracing::warn!(
+                    %nodelay_error,
+                    "a remote connection was closed: TCP_NODELAY could not be set on its socket"
+                );
+            }
             drop(tcp_stream);
             continue;
         }

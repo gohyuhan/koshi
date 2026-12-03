@@ -25,10 +25,10 @@ use crate::transfer_inventory::{EntrySource, TransferInventory};
 /// `ChunkTaken`: 16, so at most 16 MiB travel unanswered.
 pub const MAX_UNANSWERED_CHUNK_COUNT: usize = 16;
 
-/// The most receiver frames that wait for the sender to take them: one
-/// `ChunkTaken` for each of [`MAX_UNANSWERED_CHUNK_COUNT`] unanswered chunks,
-/// one `EntriesRestarted`, and one finish or failure frame. A receiver that
-/// sends more is read again once the sender takes a frame.
+/// The most receiver frames that wait for the sender to take them:
+/// [`MAX_UNANSWERED_CHUNK_COUNT`] plus 2. The sender takes every queued frame
+/// before each chunk, sent or held, and whenever it waits for a frame. A
+/// receiver that sends more is read again once the sender takes a frame.
 const MAX_QUEUED_RECEIVER_FRAME_COUNT: usize = MAX_UNANSWERED_CHUNK_COUNT + 2;
 
 /// One read of the receiver's next frame, as the reading thread queues it
@@ -98,8 +98,6 @@ struct TransferSending<'transfer> {
     /// Whether the reading thread queued its last read
     /// ([`is_last_receiver_frame_read`]).
     has_reading_ended: bool,
-    /// Set by the reading thread once a read failed and is queued.
-    has_reading_failed: &'transfer AtomicBool,
     /// The connection's writing half.
     frame_writer: &'transfer mut FrameWriter,
     /// The inventory the bytes are read from.
@@ -170,14 +168,15 @@ struct TransferSending<'transfer> {
 /// has not queued yet, and gets a step for each chunk read from a source
 /// file, sent or held.
 ///
-/// Before each chunk, sent or held, `should_stop` is read, then whether a
-/// read of the reading thread failed. Right before each chunk write,
-/// `should_stop` is read again. A set `should_stop` gives
-/// [`TransferSendError::Stopped`], and so does every failure the send ends
-/// with once `should_stop` is set. A failed read gives the failure the
-/// queued frames hold, as a failed chunk write to a receiver that hung up
-/// does. Example: the receiver holds 20 GiB of a file and closes its end. The
-/// send ends before the next chunk of those 20 GiB is hashed.
+/// Before each chunk, sent or held, `should_stop` is read, then every frame
+/// the reading thread queued is taken and applied, without waiting. Right
+/// before each chunk write, `should_stop` is read again. A set `should_stop`
+/// gives [`TransferSendError::Stopped`], and so does every failure the send
+/// ends with once `should_stop` is set. A queued `TransferFailed` gives
+/// [`TransferSendError::Failed`], and a queued failed read gives
+/// [`TransferSendError::LinkEnded`]. Example: the receiver holds 20 GiB of a
+/// file, answers 19 earlier files with `EntriesRestarted`, and closes its end.
+/// The send ends before the next chunk of those 20 GiB is hashed.
 ///
 /// A chunk or `EntryDone` write that fails gives [`TransferSendError::Failed`]
 /// for a `TransferFailed` the receiver sent before it hung up. Any other failed write gives
@@ -204,18 +203,11 @@ pub fn send_transfer_files(
     frame_reader.clear_wait_report();
     let (receiver_frame_sender, receiver_frame_reads) =
         mpsc::sync_channel(MAX_QUEUED_RECEIVER_FRAME_COUNT);
-    let has_reading_failed = AtomicBool::new(false);
     std::thread::scope(|thread_scope| {
-        let thread_has_reading_failed = &has_reading_failed;
         std::thread::Builder::new()
             .name("koshi-transfer-read".to_string())
             .spawn_scoped(thread_scope, move || {
-                queue_receiver_frames(
-                    frame_reader,
-                    &receiver_frame_sender,
-                    thread_has_reading_failed,
-                    end_connection,
-                );
+                queue_receiver_frames(frame_reader, &receiver_frame_sender, end_connection);
             })
             .map_err(|thread_start_error| TransferSendError::LinkEnded {
                 error_detail: sanitize_reported_text(&format!(
@@ -227,7 +219,6 @@ pub fn send_transfer_files(
         let mut transfer_sending = TransferSending {
             receiver_frame_reads,
             has_reading_ended: false,
-            has_reading_failed: &has_reading_failed,
             frame_writer,
             transfer_inventory,
             held_byte_count: held_byte_count_by_entry.iter().sum(),
@@ -254,12 +245,11 @@ pub fn send_transfer_files(
 /// Read the receiver's frames from `frame_reader` and queue each read on
 /// `receiver_frame_sender`, through the last read
 /// [`is_last_receiver_frame_read`] names. A read that fails is queued, then
-/// `has_reading_failed` is set, then `end_connection` runs. The reads also
-/// end once the queue's receiving end is gone.
+/// `end_connection` runs. The reads also end once the queue's receiving end
+/// is gone.
 fn queue_receiver_frames(
     frame_reader: &mut FrameReader,
     receiver_frame_sender: &SyncSender<ReceiverFrameRead>,
-    has_reading_failed: &AtomicBool,
     end_connection: &(dyn Fn() + Sync),
 ) {
     loop {
@@ -268,7 +258,6 @@ fn queue_receiver_frames(
         let has_read_failed = receiver_frame_read.is_err();
         let is_queued = receiver_frame_sender.send(receiver_frame_read).is_ok();
         if has_read_failed {
-            has_reading_failed.store(true, Ordering::SeqCst);
             end_connection();
         }
         if is_last_read || !is_queued {
@@ -384,9 +373,7 @@ impl TransferSending<'_> {
             if should_stop.load(Ordering::SeqCst) {
                 return Err(TransferSendError::Stopped);
             }
-            if self.has_reading_failed.load(Ordering::SeqCst) {
-                return Err(self.read_receiver_failure());
-            }
+            self.apply_queued_receiver_frames(report_held_byte_count)?;
             let chunk_byte_count =
                 compute_chunk_byte_count(transfer_entry.byte_count - byte_offset);
             let chunk_bytes = &mut self.chunk_bytes[..chunk_byte_count];
@@ -455,8 +442,51 @@ impl TransferSending<'_> {
         &mut self,
         report_held_byte_count: &mut impl FnMut(u64),
     ) -> Result<Option<FinishedTransfer>, TransferSendError> {
-        let transfer_entries = &self.transfer_inventory.transfer_entries;
         let receiver_frame = self.take_receiver_frame().map_err(build_link_ended)?;
+        self.apply_receiver_frame(receiver_frame, report_held_byte_count)
+    }
+
+    /// Take every frame the reading thread already queued, without waiting,
+    /// and apply each one in order ([`Self::apply_receiver_frame`]).
+    ///
+    /// # Errors
+    /// The error a frame gives when applied; a finish frame, which arrives
+    /// before every file was sent, as [`TransferFailure::MalformedFrame`]; and
+    /// [`TransferSendError::LinkEnded`] for a read that failed.
+    fn apply_queued_receiver_frames(
+        &mut self,
+        report_held_byte_count: &mut impl FnMut(u64),
+    ) -> Result<(), TransferSendError> {
+        loop {
+            let queued_read = match self.receiver_frame_reads.try_recv() {
+                Ok(queued_read) => queued_read,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => Err(IpcError::Disconnected),
+            };
+            let receiver_frame = self
+                .record_receiver_frame_read(queued_read)
+                .map_err(build_link_ended)?;
+            if self
+                .apply_receiver_frame(receiver_frame, report_held_byte_count)?
+                .is_some()
+            {
+                return Err(build_malformed_answer(
+                    "the receiver finished the transfer before every file was sent",
+                ));
+            }
+        }
+    }
+
+    /// Apply `receiver_frame`, as [`Self::read_receiver_frame`] states.
+    ///
+    /// # Errors
+    /// As [`Self::read_receiver_frame`] states, but for an ended connection.
+    fn apply_receiver_frame(
+        &mut self,
+        receiver_frame: TransferReceiverFrame,
+        report_held_byte_count: &mut impl FnMut(u64),
+    ) -> Result<Option<FinishedTransfer>, TransferSendError> {
+        let transfer_entries = &self.transfer_inventory.transfer_entries;
         match receiver_frame {
             TransferReceiverFrame::ChunkTaken {
                 entry_index,
@@ -586,8 +616,7 @@ impl TransferSending<'_> {
     }
 
     /// Take the frames the receiver wrote before the connection ended, after
-    /// a frame write to a peer that hung up failed, or once a read of the
-    /// reading thread failed. A `TransferFailed` among
+    /// a frame write to a peer that hung up failed. A `TransferFailed` among
     /// them gives [`TransferSendError::Failed`]. A read that fails first
     /// gives [`TransferSendError::LinkEnded`]. Every other frame is skipped.
     ///

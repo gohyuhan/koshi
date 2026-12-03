@@ -109,11 +109,19 @@ fn the_check_and_the_send_of_held_bytes_record_a_step_for_each_block_read() {
     assert_eq!(check_progress.get_finished_step_count(), 3);
     let (mut receiver_connection, sender_connection) =
         koshi_test_support::fixtures::connect_test_socket_pair();
-    receiver_connection
-        .send(&TransferReceiverFrame::DownloadFinished {
-            saved_names: vec!["report.bin".to_string()],
-        })
-        .expect("write the finish frame");
+    let receiving_thread = std::thread::spawn(move || {
+        let Ok(ReceivedFrame::Message(TransferSenderFrame::EntryDone { .. })) =
+            receiver_connection.recv_message_or_binary::<TransferSenderFrame>()
+        else {
+            panic!("the sender writes the EntryDone of the held file");
+        };
+        receiver_connection
+            .send(&TransferReceiverFrame::DownloadFinished {
+                saved_names: vec!["report.bin".to_string()],
+            })
+            .expect("write the finish frame");
+        receiver_connection
+    });
     let sender_read_closer = sender_connection
         .create_read_closer()
         .expect("take the read direction");
@@ -130,6 +138,7 @@ fn the_check_and_the_send_of_held_bytes_record_a_step_for_each_block_read() {
         &send_progress,
         |_| {},
     );
+    drop(receiving_thread.join().expect("the receiver ends"));
 
     assert_eq!(
         send_result,
@@ -815,4 +824,88 @@ fn the_sender_is_marked_waiting_only_while_it_waits_for_a_receiver_frame() {
         "the sender was marked waiting while its first chunk write waited"
     );
     assert!(!send_progress.is_reader_waiting());
+}
+
+#[test]
+fn a_receiver_that_restarts_many_held_files_then_closes_ends_the_send_before_a_held_file_is_hashed()
+{
+    // 20 one-byte files and 1 GiB, all of them held. The receiver answers the
+    // `EntryDone` of each one-byte file with `EntriesRestarted`, 2 more frames
+    // than the queue holds, then closes its end.
+    let restarted_file_count: u32 = 20;
+    let source_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let mut source_paths = Vec::new();
+    for file_index in 0..restarted_file_count {
+        let small_path = source_root.path().join(format!("note-{file_index}.txt"));
+        std::fs::write(&small_path, b"a").expect("write a one-byte file");
+        source_paths.push(small_path);
+    }
+    let large_path = source_root.path().join("disk.img");
+    let large_byte_count: u64 = 1024 * 1024 * 1024;
+    std::fs::File::create(&large_path)
+        .and_then(|large_file| large_file.set_len(large_byte_count))
+        .expect("write the large file");
+    source_paths.push(large_path);
+    let transfer_inventory = build_transfer_inventory(
+        &source_paths,
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+    )
+    .expect("an inventory");
+    let held_byte_count_by_entry: Vec<u64> = transfer_inventory
+        .transfer_entries
+        .iter()
+        .map(|transfer_entry| transfer_entry.byte_count)
+        .collect();
+    let (receiver_connection, sender_connection) =
+        koshi_test_support::fixtures::connect_test_socket_pair();
+    let receiving_thread = std::thread::spawn(move || {
+        let (mut receiver_reader, mut receiver_writer) = receiver_connection.split();
+        receiver_reader.set_deadline(Some(Instant::now() + Duration::from_secs(30)));
+        let mut restarted_count = 0;
+        while restarted_count < restarted_file_count {
+            let Ok(ReceivedFrame::Message(TransferSenderFrame::EntryDone { entry_index, .. })) =
+                receiver_reader.recv_message_or_binary::<TransferSenderFrame>()
+            else {
+                panic!("the sender writes an EntryDone for each held one-byte file");
+            };
+            receiver_writer
+                .send(&TransferReceiverFrame::EntriesRestarted {
+                    entry_indexes: vec![entry_index],
+                })
+                .expect("restart the file");
+            restarted_count += 1;
+        }
+    });
+    let sender_connection_closer = sender_connection
+        .create_connection_closer()
+        .expect("take the connection closer");
+    let (mut frame_reader, mut frame_writer) = sender_connection.split();
+    frame_reader.set_idle_timeout(Some(Duration::from_secs(30)));
+    let send_work_progress = WorkProgress::default();
+
+    let send_result = send_transfer_files(
+        &mut frame_reader,
+        &mut frame_writer,
+        &transfer_inventory,
+        held_byte_count_by_entry,
+        &AtomicBool::new(false),
+        &|| sender_connection_closer.close(),
+        &send_work_progress,
+        |_| {},
+    );
+    receiving_thread.join().expect("the receiver ends");
+
+    assert_eq!(
+        send_result,
+        Err(TransferSendError::LinkEnded {
+            error_detail: "ipc peer disconnected".to_string(),
+        })
+    );
+    let large_chunk_count = large_byte_count / MAX_TRANSFER_CHUNK_BYTE_COUNT as u64;
+    let hashed_chunk_count = send_work_progress.get_finished_step_count();
+    assert!(
+        hashed_chunk_count < u64::from(restarted_file_count) + large_chunk_count,
+        "the send hashed {hashed_chunk_count} chunks"
+    );
 }
