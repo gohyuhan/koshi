@@ -3,6 +3,10 @@
 use super::*;
 
 impl TerminalState {
+    /// Move the active screen's image placements with rows that scroll by
+    /// `row_shift_count` inside rows `first_row_index..=bottom_row_index` and
+    /// the columns of `horizontal_margin_bounds`, up when `is_scrolling_up`.
+    /// A screen that holds no image placement is left as it is.
     pub(in crate::state) fn scroll_image_rows_in_columns(
         &mut self,
         first_row_index: u16,
@@ -14,6 +18,14 @@ impl TerminalState {
     ) {
         let (left_column_index, right_column_index) = horizontal_margin_bounds;
         let is_primary_screen = self.active_screen == Screen::Primary;
+        let has_image_placements = if is_primary_screen {
+            !self.primary_image_placements.is_empty() || !self.primary_image_history.is_empty()
+        } else {
+            !self.alternate_image_placements.is_empty()
+        };
+        if !has_image_placements {
+            return;
+        }
         let new_live_top_row_index = if is_primary_screen {
             self.scrollback.get_total_pushed_line_count()
         } else {

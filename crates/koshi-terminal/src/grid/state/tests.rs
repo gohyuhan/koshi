@@ -22,6 +22,21 @@ fn build_default_grid(row_count: u16, column_count: u16) -> Grid {
     Grid::build_blank(row_count, column_count, Style::default())
 }
 
+/// A cell carrying a native image fragment of image source `image_source_id`
+/// at source cell `(1, 2)`.
+pub(crate) fn build_fragment_cell(image_source_id: u64) -> Cell {
+    let mut fragment_cell = Cell::build_blank();
+    fragment_cell.set_image_fragment(
+        ImageCellFragment {
+            image_source_id,
+            source_row_index: 1,
+            source_column_index: 2,
+        },
+        false,
+    );
+    fragment_cell
+}
+
 /// One default-styled, width-1 cell per character of `line_text`: `"ab"`
 /// gives the cells `a` and `b`.
 pub(crate) fn build_line_cells(line_text: &str) -> Vec<Cell> {
@@ -1108,4 +1123,81 @@ fn a_row_counts_as_plain_text_only_while_every_cell_is_plain_ascii_in_one_style(
         GridRow::from_cells(row_cells, RowMetadata::default()).plain_row_style,
         None
     );
+}
+
+/// The text of every row of `grid`, top to bottom.
+fn list_row_texts(grid: &Grid) -> Vec<String> {
+    let (row_count, _) = grid.get_grid_dimensions();
+    (0..row_count)
+        .map(|row_index| get_row_text(grid, row_index))
+        .collect()
+}
+
+#[test]
+fn a_row_snapshot_encodes_the_same_bytes_from_written_cells_as_from_the_whole_row() {
+    let mut grid = build_default_grid(2, 8);
+    write_row(&mut grid, 0, "ab");
+    write_row(&mut grid, 1, "cd");
+    grid.clear_line(1, 4, 8, build_background_style(Color::Indexed(1)));
+    for row_index in 0..2 {
+        let whole_row_snapshot = RowSnapshot::from_row_cells(
+            grid.get_row_cells(row_index).expect("in bounds"),
+            grid.get_row_metadata(row_index),
+            Vec::new(),
+        );
+        assert_eq!(
+            grid.get_row_snapshot(row_index)
+                .expect("in bounds")
+                .get_encoded_row_bytes(),
+            whole_row_snapshot.get_encoded_row_bytes(),
+            "row {row_index}"
+        );
+    }
+}
+
+#[test]
+fn region_scrolls_after_full_grid_scrolls_keep_every_row_in_order() {
+    let mut grid = build_default_grid(5, 1);
+    for (row_index, row_text) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+        write_row(&mut grid, row_index as u16, row_text);
+    }
+
+    grid.delete_lines(0, 4, 2, Style::default());
+    assert_eq!(list_row_texts(&grid), ["c", "d", "e", " ", " "]);
+
+    write_row(&mut grid, 3, "f");
+    write_row(&mut grid, 4, "g");
+    grid.delete_lines(1, 3, 1, Style::default());
+    assert_eq!(list_row_texts(&grid), ["c", "e", "f", " ", "g"]);
+
+    grid.insert_lines(0, 4, 1, Style::default());
+    assert_eq!(list_row_texts(&grid), [" ", "c", "e", "f", " "]);
+
+    grid.insert_lines(2, 3, 1, Style::default());
+    assert_eq!(list_row_texts(&grid), [" ", "c", " ", "e", " "]);
+}
+
+#[test]
+fn row_image_cells_read_the_same_before_and_after_the_row_keeps_a_snapshot() {
+    let fragment_cell = build_fragment_cell(9);
+    let mut grid = build_default_grid(3, 6);
+    write_row(&mut grid, 1, "text");
+    *grid.get_cell_mut(2, 3).expect("in bounds") = fragment_cell.clone();
+    let fragment_cell_extra = fragment_cell
+        .get_image_cell_extra()
+        .expect("a fragment cell carries image data");
+    let expected_image_cell_extras: Vec<Vec<(u16, &CellExtra)>> =
+        vec![Vec::new(), Vec::new(), vec![(3, fragment_cell_extra)]];
+
+    let image_cell_extras_before_snapshot: Vec<Vec<(u16, &CellExtra)>> =
+        grid.list_row_image_cell_extras().collect();
+    assert_eq!(
+        image_cell_extras_before_snapshot,
+        expected_image_cell_extras
+    );
+
+    assert_eq!(grid.list_row_snapshots().count(), 3);
+    let image_cell_extras_after_snapshot: Vec<Vec<(u16, &CellExtra)>> =
+        grid.list_row_image_cell_extras().collect();
+    assert_eq!(image_cell_extras_after_snapshot, expected_image_cell_extras);
 }

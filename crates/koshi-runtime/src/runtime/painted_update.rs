@@ -44,12 +44,13 @@ use koshi_terminal::state::CursorShape;
 
 use crate::runtime::frame::build_wire_placement_preview;
 
-/// What one connection's writer sent last: the JSON, the placement preview,
+/// What one connection's writer sent last: the frame of its JSON part, the placement preview,
 /// the rows of each pane, and the number of the next update.
 #[derive(Debug)]
 pub struct PaintedUpdateSender {
-    /// The JSON part of the last update sent, or empty before the first.
-    sent_structure_json_bytes: Vec<u8>,
+    /// The frame whose JSON part the last update carried, or `None` before
+    /// the first.
+    sent_painted_frame: Option<PaintedFrame>,
     /// The placement preview the client holds since the last update sent, or
     /// `None` while it holds none.
     sent_placement_preview: Option<Arc<PlacementPreview>>,
@@ -83,7 +84,7 @@ impl PaintedUpdateSender {
     #[must_use]
     pub fn new() -> Self {
         PaintedUpdateSender {
-            sent_structure_json_bytes: Vec::new(),
+            sent_painted_frame: None,
             sent_placement_preview: None,
             sent_pane_by_id: HashMap::new(),
             next_update_sequence: 1,
@@ -116,18 +117,20 @@ impl PaintedUpdateSender {
     /// The [`PaintedUpdateEncodeError`] of an update whose JSON or one of
     /// whose rows does not fit one frame. Nothing is recorded as sent then.
     ///
+    /// The JSON part goes only when `painted_frame` differs from the frame the
+    /// last update carried, and is encoded only then.
+    ///
     /// # Panics
-    /// When `painted_frame` or the placement preview does not encode as JSON,
-    /// or a pane's window holds more than 65 535 rows.
+    /// When a `painted_frame` that differs from the last one sent, or the
+    /// placement preview, does not encode as JSON, or a pane's window holds
+    /// more than 65 535 rows.
     pub fn build_update_frames(
         &mut self,
         render_snapshot: &RenderSnapshot,
         painted_frame: &PaintedFrame,
         is_update_required: bool,
     ) -> Result<Option<Vec<Vec<u8>>>, PaintedUpdateEncodeError> {
-        let structure_json_bytes =
-            serde_json::to_vec(painted_frame).expect("a painted frame encodes as JSON");
-        let is_structure_unchanged = structure_json_bytes == self.sent_structure_json_bytes;
+        let is_structure_unchanged = self.sent_painted_frame.as_ref() == Some(painted_frame);
         let placement_preview_json_bytes = match (
             &render_snapshot.placement_preview,
             &self.sent_placement_preview,
@@ -168,9 +171,11 @@ impl PaintedUpdateSender {
                 PlacementPreviewUpdate::Replaced(preview_json_bytes.as_slice())
             }
         };
+        let structure_json_bytes = (!is_structure_unchanged)
+            .then(|| serde_json::to_vec(painted_frame).expect("a painted frame encodes as JSON"));
         let part_payloads = encode_painted_update(
             self.next_update_sequence,
-            (!is_structure_unchanged).then_some(structure_json_bytes.as_slice()),
+            structure_json_bytes.as_deref(),
             placement_preview_update,
             &pane_updates,
         )?;
@@ -201,7 +206,9 @@ impl PaintedUpdateSender {
                 )
             })
             .collect();
-        self.sent_structure_json_bytes = structure_json_bytes;
+        if !is_structure_unchanged {
+            self.sent_painted_frame = Some(painted_frame.clone());
+        }
         self.sent_placement_preview = render_snapshot.placement_preview.clone();
         self.next_update_sequence += 1;
         Ok(Some(part_payloads))

@@ -2,8 +2,8 @@
 //! their stored form.
 
 use super::*;
-use crate::grid::state::tests::build_line_cells;
-use crate::grid::state::{ImageCellFragment, ImagePlaceholder, RowEnd};
+use crate::grid::state::tests::{build_fragment_cell, build_line_cells};
+use crate::grid::state::{ImagePlaceholder, RowEnd};
 use crate::style::{Color, Style};
 
 impl RowSnapshot {
@@ -27,21 +27,6 @@ impl RowSnapshot {
                 std::mem::size_of_val::<[Cell]>(decoded_row_cells)
             })
     }
-}
-
-/// A cell carrying a native image fragment of image source `image_source_id`
-/// at source cell `(1, 2)`.
-fn build_fragment_cell(image_source_id: u64) -> Cell {
-    let mut fragment_cell = Cell::build_blank();
-    fragment_cell.set_image_fragment(
-        ImageCellFragment {
-            image_source_id,
-            source_row_index: 1,
-            source_column_index: 2,
-        },
-        false,
-    );
-    fragment_cell
 }
 
 /// A Kitty placeholder cell for image `7` with its source row and column set.
@@ -449,4 +434,33 @@ fn a_row_that_fills_the_new_width_or_does_not_end_hard_is_not_repadded() {
 
     assert!(hard_row_snapshot.repad_hard_row(3).is_none());
     assert!(soft_row_snapshot.repad_hard_row(8).is_none());
+}
+
+#[test]
+fn a_new_row_encoding_holds_no_spare_capacity() {
+    let row_snapshot = RowSnapshot::from_row_cells(
+        &build_line_cells("ab  "),
+        RowMetadata::default(),
+        Vec::new(),
+    );
+    assert_eq!(
+        row_snapshot.encoded_row_bytes.capacity(),
+        row_snapshot.encoded_row_bytes.len()
+    );
+}
+
+#[test]
+fn a_repadded_row_holds_no_spare_capacity() {
+    let row_snapshot = RowSnapshot::from_row_cells(
+        &build_line_cells("ab  "),
+        RowMetadata::default(),
+        Vec::new(),
+    );
+    let repadded_row = row_snapshot
+        .repad_hard_row(8)
+        .expect("a hard-ended row of 2 run cells repads to 8 columns");
+    assert_eq!(
+        repadded_row.row_snapshot.encoded_row_bytes.capacity(),
+        repadded_row.row_snapshot.encoded_row_bytes.len()
+    );
 }

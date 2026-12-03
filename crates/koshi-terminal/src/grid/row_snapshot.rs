@@ -280,6 +280,15 @@ impl RowSnapshot {
         ))
     }
 
+    /// The cells that carry a Kitty placeholder or a native image fragment, as
+    /// `(column, continuation tail)` pairs by rising column.
+    pub(crate) fn list_image_cell_extras(&self) -> Vec<(u16, &CellExtra)> {
+        self.image_cells
+            .iter()
+            .map(|image_cell| (image_cell.column_index, &image_cell.cell_extra))
+            .collect()
+    }
+
     /// The row in the row encoding.
     #[must_use]
     pub fn get_encoded_row_bytes(&self) -> &[u8] {
