@@ -888,6 +888,7 @@ impl NotificationCenterEntry {
 /// center counted and drew from them.
 ///
 /// [`add_newest_center_entry`](Self::add_newest_center_entry),
+/// [`add_oldest_center_entry`](Self::add_oldest_center_entry),
 /// [`remove_center_entry_at`](Self::remove_center_entry_at),
 /// [`retain_center_entries`](Self::retain_center_entries) and
 /// [`mark_subject_panes_closed`](Self::mark_subject_panes_closed) are the
@@ -966,6 +967,13 @@ impl NotificationCenterEntries {
     /// the kept body rows.
     pub fn add_newest_center_entry(&mut self, center_entry: NotificationCenterEntry) {
         self.center_entries.push_back(center_entry);
+        self.clear_counted_rows();
+    }
+
+    /// Add `center_entry` as the oldest entry, and drop the counted rows and
+    /// the kept body rows.
+    pub fn add_oldest_center_entry(&mut self, center_entry: NotificationCenterEntry) {
+        self.center_entries.push_front(center_entry);
         self.clear_counted_rows();
     }
 

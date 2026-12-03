@@ -4671,10 +4671,10 @@ fn dial_remote(
 /// refusal of the join names `server_address`.
 ///
 /// The serving machine presents that session's endpoint token and writes the
-/// Hello on this client's behalf, so the first frame read back is the session
-/// server's answer to that Hello. The Attach after it is this client's own,
-/// sent inside a `Prepare` numbered `2` and run by a `Commit` numbered `3`.
-/// `resume_client_id` names the client record to come back as, and
+/// Hello on this client's behalf. The Attach and this client's own `Prepare`,
+/// numbered `2`, go out together. Then the session server's answer to the
+/// Hello is read, then the answer to the `Prepare`. A `Commit` numbered `3`
+/// runs the attach. `resume_client_id` names the client record to come back as, and
 /// `resume_token` is the secret the last attach minted, presented to get that
 /// attach's view back. `placement_preview_target` is the placement target the
 /// client previews, and is `None` on a first join. `painted_input_view` is the
@@ -4734,10 +4734,6 @@ fn join_remote_session(
     let (mut reader, mut writer) =
         remote_client::attach_remote_session(remote_link, session_selector.clone(), link_timeout)
             .map_err(DialError::Unreachable)?;
-    let forwarded_hello_answer =
-        remote_client::read_forwarded_hello_answer(&mut reader, server_address, session_selector)?;
-    talk::parse_session_hello_answer(forwarded_hello_answer.hello_response)
-        .map_err(DialError::Refused)?;
     writer
         .send(&build_attach_prepare_request(
             resume_client_id,
@@ -4750,6 +4746,10 @@ fn join_remote_session(
             is_viewer_local_input_mode_on,
         ))
         .map_err(build_link_failure)?;
+    let forwarded_hello_answer =
+        remote_client::read_forwarded_hello_answer(&mut reader, server_address, session_selector)?;
+    talk::parse_session_hello_answer(forwarded_hello_answer.hello_response)
+        .map_err(DialError::Refused)?;
     let ping_interval = compute_heartbeat_interval(remote_link_timeout_ms);
     let prepare_response = read_answer_while_pinging(&mut reader, &mut writer, ping_interval)
         .map_err(build_link_failure)?;

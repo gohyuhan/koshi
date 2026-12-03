@@ -17,7 +17,7 @@ use crate::runtime::command::tests::{
 };
 use crate::runtime::pty_inbox::InboxSink;
 use koshi_core::attention::{Attention, AttentionReason, AttentionReasonKind};
-use koshi_core::client::ClientOrigin;
+use koshi_core::client::{ClientOrigin, TerminalFocus};
 use koshi_core::command::{Command, CommandEnvelope, CommandSource, NewPanePlacement};
 use koshi_core::discovery::{PaneAttentionDiscovery, PaneLifecycle, PaneProgramStatusDiscovery};
 use koshi_core::geometry::{Direction, PaneArea, Size};
@@ -295,6 +295,64 @@ fn the_overview_carries_each_clients_label_and_index() {
         assert_eq!(client_discovery.label, client.get_label());
         assert_eq!(client_discovery.color_index, expected_color_index);
     }
+}
+
+#[test]
+fn a_discovery_answer_carries_each_clients_terminal_focus() {
+    let mut server = build_test_runtime();
+    let session_id = SessionId::new();
+    let attachment_time = SystemTime::UNIX_EPOCH;
+    let focused_client_id = create_session_with_attached_client(
+        &mut server,
+        session_id,
+        VIEWPORT_SIZE,
+        attachment_time,
+    )
+    .expect("bootstrap");
+    let unreported_client_id = ClientId::new();
+    let tab_id = server.list_sessions()[&session_id]
+        .tabs
+        .keys()
+        .next()
+        .copied()
+        .expect("the genesis tab");
+    server.handle_client_attach(
+        session_id,
+        unreported_client_id,
+        VIEWPORT_SIZE,
+        None,
+        tab_id,
+        None,
+        attachment_time,
+        ClientOrigin::Local { is_same_user: true },
+        None,
+        None,
+    );
+    server
+        .get_client_mut(focused_client_id)
+        .expect("the first client is attached")
+        .set_terminal_focus(TerminalFocus::Focused);
+
+    let overview = server.build_overview().expect("one session is running");
+    let focused_client_discovery = overview
+        .clients
+        .iter()
+        .find(|client_discovery| client_discovery.client_id == focused_client_id)
+        .expect("the first client has a row");
+    let unreported_client_discovery = overview
+        .clients
+        .iter()
+        .find(|client_discovery| client_discovery.client_id == unreported_client_id)
+        .expect("the second client has a row");
+
+    assert_eq!(
+        focused_client_discovery.terminal_focus,
+        TerminalFocus::Focused
+    );
+    assert_eq!(
+        unreported_client_discovery.terminal_focus,
+        TerminalFocus::Unreported
+    );
 }
 
 #[test]

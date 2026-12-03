@@ -247,6 +247,11 @@ its theme ([theme.md](theme.md)):
 - The tray tile of a floating pane that holds a waiting pane: its text, and
   its ring while the tile is not selected.
 
+A terminal that sends no focus reports keeps the client's focus `unreported`,
+and a signal on the pane you look at then marks it as waiting until you type
+there. `koshi inspect client` shows `terminal focus: unreported` for such a
+terminal. In tmux, turn focus reports on with `set -g focus-events on`.
+
 The mark comes before every other border color: a waiting pane that has the
 focus or the pointer shows the attention color. `koshi list-panes` names the
 reason each pane waits in its `attention` column ([cli.md](cli.md)).

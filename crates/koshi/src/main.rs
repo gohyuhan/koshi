@@ -539,11 +539,14 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             );
         }
         return match in_session_context.as_ref() {
-            Some(in_session_context) => render_command_result(attach::switch_in_session(
-                in_session_context,
-                session_argument.as_deref(),
-                loaded_app_config.find_app_config_layer(),
-            )?),
+            Some(in_session_context) => render_command_result(
+                attach::switch_in_session(
+                    in_session_context,
+                    session_argument.as_deref(),
+                    loaded_app_config.find_app_config_layer(),
+                )?,
+                None,
+            ),
             None => attach::attach_selected_session(session_argument.as_deref(), loaded_app_config),
         };
     }
@@ -563,30 +566,34 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
                     .ok_or_else(|| CliError::InvalidArgs {
                     detail: "bare koshi detach only works inside a koshi session; outside one use koshi detach <id>".to_string(),
                     })?;
-                render_command_result(ipc_client::submit_in_session_command(
-                    in_session_context,
-                    Command::Detach(DetachArgs { client_id: None }),
-                )?)
+                render_command_result(
+                    ipc_client::submit_in_session_command(
+                        in_session_context,
+                        Command::Detach(DetachArgs { client_id: None }),
+                    )?,
+                    None,
+                )
             }
-            (Some(target_text), false) => {
-                render_command_result(session_control::detach_client_or_session(
+            (Some(target_text), false) => render_command_result(
+                session_control::detach_client_or_session(
                     target_text,
                     config::resolve_shared_sessions_base_directory_for_layer(
                         loaded_app_config.find_app_config_layer(),
                     )
                     .as_deref(),
-                )?)
-            }
+                )?,
+                None,
+            ),
             (None, true) => {
                 let in_session_context = in_session_context
                     .as_ref()
                     .ok_or_else(|| CliError::InvalidArgs {
                     detail: "bare koshi detach --all only works inside a koshi session; outside one use koshi detach --all <session>".to_string(),
                     })?;
-                render_command_result(ipc_client::submit_in_session_command(
-                    in_session_context,
-                    Command::DetachAll,
-                )?)
+                render_command_result(
+                    ipc_client::submit_in_session_command(in_session_context, Command::DetachAll)?,
+                    None,
+                )
             }
             (Some(target_text), true) => {
                 let target_session_reference =
@@ -595,13 +602,16 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
                             detail: parse_error_detail,
                         }
                     })?;
-                render_command_result(session_control::detach_all_session(
-                    Some(&target_session_reference),
-                    config::resolve_shared_sessions_base_directory_for_layer(
-                        loaded_app_config.find_app_config_layer(),
-                    )
-                    .as_deref(),
-                )?)
+                render_command_result(
+                    session_control::detach_all_session(
+                        Some(&target_session_reference),
+                        config::resolve_shared_sessions_base_directory_for_layer(
+                            loaded_app_config.find_app_config_layer(),
+                        )
+                        .as_deref(),
+                    )?,
+                    None,
+                )
             }
         };
     }
@@ -704,17 +714,24 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         },
     };
 
-    render_command_result(command_result)
+    render_command_result(command_result, Some(cli_command))
 }
 
 /// Print an applied command's created ids, or surface its rejection.
-fn render_command_result(command_result: CommandResult) -> Result<(), CliError> {
+fn render_command_result(
+    command_result: CommandResult,
+    command: Option<&CliCommand>,
+) -> Result<(), CliError> {
     match command_result {
         CommandResult::Ok { emitted_events, .. } => {
             print!("{}", output::render_created_events(&emitted_events));
             Ok(())
         }
         CommandResult::Rejected { reason, help, .. } => {
+            let help = match command {
+                Some(command) => CliCommand::format_command_rejection_help(command, reason, help),
+                None => help,
+            };
             Err(CliError::CommandRejected { reason, help })
         }
     }

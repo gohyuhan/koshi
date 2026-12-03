@@ -7,7 +7,10 @@ use std::time::Duration;
 use koshi_config::app_config::AppConfigFile;
 use koshi_config::layer::PartialKoshiConfig;
 use koshi_config::parser::ParsedConfigFile;
-use koshi_core::ids::SessionId;
+use koshi_core::client::ClientOrigin;
+use koshi_core::geometry::Size;
+use koshi_core::ids::{ClientId, SessionId, TabId};
+use koshi_core::lock::LockMode;
 use koshi_ipc::remote_tokens::{TokenRecord, TokenScope};
 use koshi_link::config::{build_loaded_app_config, load_app_config_file};
 use koshi_link::router_client::RemoteAccessStatus;
@@ -42,11 +45,40 @@ fn build_doctor_context(root_directory: &Path) -> DoctorContext {
         standing_grant_count: Ok(0),
         router_remote_status: RunningRouterRemoteStatus::NotRunning,
         remote_config_mismatch: None,
-        finished_uploads: Some(Ok(FinishedUploads {
-            folder_count: 0,
-            byte_count: 0,
+        upload_folders: Some(Ok(UploadFolderUse {
+            finished_folder_count: 0,
+            finished_byte_count: 0,
+            unfinished_folder_count: 0,
+            unfinished_byte_count: 0,
         })),
         upload_cleanup_days: Some(30),
+        attached_clients: None,
+    }
+}
+
+/// One attached client at `label`, `color_index` and `terminal_focus`, with
+/// fixed everything else.
+fn build_attached_client(
+    label: &str,
+    color_index: u32,
+    terminal_focus: TerminalFocus,
+) -> ClientDiscovery {
+    ClientDiscovery {
+        client_id: ClientId::new(),
+        label: label.to_string(),
+        color_index,
+        session_id: SessionId::new(),
+        attached_at: SystemTime::UNIX_EPOCH,
+        viewport_size: Size {
+            column_count: 80,
+            row_count: 24,
+        },
+        active_tab_id: TabId::new(),
+        focused_pane_id: None,
+        lock_mode: LockMode::Normal,
+        origin: ClientOrigin::Local { is_same_user: true },
+        pane_area: None,
+        terminal_focus,
     }
 }
 
@@ -1790,6 +1822,7 @@ fn build_doctor_check_rows_runs_every_check_in_print_order() {
             "remote listener",
             "remote connections",
             "uploads",
+            "terminal focus",
         ]
     );
 }
@@ -2223,9 +2256,11 @@ fn log_directory_fails_when_it_points_nowhere() {
 fn the_uploads_check_counts_the_finished_folders_their_size_and_the_cleanup_days() {
     let root_directory = TempDir::new().expect("make a temporary folder");
     let mut doctor_context = build_doctor_context(root_directory.path());
-    doctor_context.finished_uploads = Some(Ok(FinishedUploads {
-        folder_count: 14,
-        byte_count: 312_000_000,
+    doctor_context.upload_folders = Some(Ok(UploadFolderUse {
+        finished_folder_count: 14,
+        finished_byte_count: 312_000_000,
+        unfinished_folder_count: 0,
+        unfinished_byte_count: 0,
     }));
 
     assert_eq!(
@@ -2236,9 +2271,11 @@ fn the_uploads_check_counts_the_finished_folders_their_size_and_the_cleanup_days
     );
 
     doctor_context.upload_cleanup_days = None;
-    doctor_context.finished_uploads = Some(Ok(FinishedUploads {
-        folder_count: 1,
-        byte_count: 512,
+    doctor_context.upload_folders = Some(Ok(UploadFolderUse {
+        finished_folder_count: 1,
+        finished_byte_count: 512,
+        unfinished_folder_count: 0,
+        unfinished_byte_count: 0,
     }));
     assert_eq!(
         check_uploads(&doctor_context),
@@ -2252,7 +2289,7 @@ fn the_uploads_check_counts_the_finished_folders_their_size_and_the_cleanup_days
 fn the_uploads_check_warns_when_the_uploads_folder_cannot_be_read() {
     let root_directory = TempDir::new().expect("make a temporary folder");
     let mut doctor_context = build_doctor_context(root_directory.path());
-    doctor_context.finished_uploads = Some(Err("permission denied".to_string()));
+    doctor_context.upload_folders = Some(Err("permission denied".to_string()));
 
     assert_eq!(
         check_uploads(&doctor_context),
@@ -2264,30 +2301,178 @@ fn the_uploads_check_warns_when_the_uploads_folder_cannot_be_read() {
 }
 
 #[test]
-fn measure_finished_uploads_counts_only_finished_folders_and_every_file_inside() {
+fn doctor_counts_unfinished_upload_folders_and_no_record_file() {
     let root_directory = TempDir::new().expect("make a temporary folder");
     let uploads_directory = root_directory.path().join("uploads");
     let finished_directory = uploads_directory.join("20261127T100000Z-3f9a0c1d");
     std::fs::create_dir_all(finished_directory.join("Docs")).expect("make the upload folders");
     std::fs::write(finished_directory.join("shot.png"), [0u8; 300]).expect("write a file");
     std::fs::write(finished_directory.join("Docs").join("a.txt"), [0u8; 12]).expect("write a file");
-    std::fs::create_dir(uploads_directory.join(format!(".staging-{}", "a".repeat(64))))
-        .expect("make a staging folder");
+    let staging_name = format!(".staging-{}", "a".repeat(64));
+    std::fs::create_dir(uploads_directory.join(&staging_name)).expect("make a staging folder");
+    std::fs::write(
+        uploads_directory.join(&staging_name).join("part.bin"),
+        [0u8; 40],
+    )
+    .expect("write a staged file");
+    std::fs::write(
+        uploads_directory.join(format!("{staging_name}.record")),
+        [0u8; 20],
+    )
+    .expect("write the staging record");
+    std::fs::write(
+        uploads_directory.join(format!(".staging-{}.record", "b".repeat(64))),
+        [0u8; 30],
+    )
+    .expect("write the record of the finished upload");
     std::fs::write(uploads_directory.join("notes.txt"), [0u8; 50]).expect("write a stray file");
 
+    let upload_folder_use =
+        measure_upload_folders(&uploads_directory).expect("measure the uploads");
     assert_eq!(
-        measure_finished_uploads(&uploads_directory).expect("measure the uploads"),
-        FinishedUploads {
-            folder_count: 1,
-            byte_count: 312,
+        upload_folder_use,
+        UploadFolderUse {
+            finished_folder_count: 1,
+            finished_byte_count: 312,
+            unfinished_folder_count: 1,
+            unfinished_byte_count: 40,
         }
     );
     assert_eq!(
-        measure_finished_uploads(&root_directory.path().join("missing"))
+        measure_upload_folders(&root_directory.path().join("missing"))
             .expect("measure a missing folder"),
-        FinishedUploads {
-            folder_count: 0,
-            byte_count: 0,
+        UploadFolderUse {
+            finished_folder_count: 0,
+            finished_byte_count: 0,
+            unfinished_folder_count: 0,
+            unfinished_byte_count: 0,
         }
+    );
+
+    let mut doctor_context = build_doctor_context(root_directory.path());
+    doctor_context.upload_folders = Some(Ok(upload_folder_use));
+    assert_eq!(
+        check_uploads(&doctor_context),
+        DoctorOutcome::build_success_outcome(
+            "1 folder, 312 B; each is deleted 30 days after it arrived; 1 unfinished (40 B), each \
+             deleted 1 day after it started unless an upload is sending to it"
+                .to_string()
+        )
+    );
+
+    doctor_context.upload_cleanup_days = None;
+    assert_eq!(
+        check_uploads(&doctor_context),
+        DoctorOutcome::build_success_outcome(
+            "1 folder, 312 B; each is kept until you delete it; 1 unfinished (40 B), each deleted \
+             1 day after it started unless an upload is sending to it"
+                .to_string()
+        )
+    );
+}
+
+#[test]
+fn a_path_gone_when_it_is_measured_counts_no_byte() {
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let measured_directory = root_directory.path().join("20261127T100000Z-3f9a0c1d");
+    std::fs::create_dir(&measured_directory).expect("make a folder");
+    std::fs::write(measured_directory.join("a.txt"), [0u8; 12]).expect("write a file");
+
+    assert_eq!(
+        measure_file_bytes_under(root_directory.path().join(".staging-renamed"))
+            .expect("a path that is gone is measured"),
+        0
+    );
+    assert_eq!(
+        measure_file_bytes_under(measured_directory).expect("the folder is measured"),
+        12
+    );
+}
+
+#[test]
+fn doctor_names_each_attached_client_whose_terminal_focus_is_unreported() {
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let mut doctor_context = build_doctor_context(root_directory.path());
+    doctor_context.attached_clients = Some(Ok(AttachedClientCensus {
+        session_clients: vec![
+            (
+                "work".to_string(),
+                build_attached_client("alice", 0, TerminalFocus::Focused),
+            ),
+            (
+                "work".to_string(),
+                build_attached_client("bob", 1, TerminalFocus::Unreported),
+            ),
+            (
+                "play".to_string(),
+                build_attached_client("bob", 1, TerminalFocus::Focused),
+            ),
+            (
+                "play".to_string(),
+                build_attached_client("host-2", 2, TerminalFocus::Unreported),
+            ),
+        ],
+        incomplete_listing_error: None,
+    }));
+
+    assert_eq!(
+        check_terminal_focus(&doctor_context),
+        vec![
+            DoctorOutcome {
+                verdict: Verdict::Warn,
+                reason: "bob (2) in session work sends no focus reports, so the pane it shows \
+                         can be marked waiting; in tmux: set -g focus-events on"
+                    .to_string(),
+                help: None,
+                detail: None,
+            },
+            DoctorOutcome {
+                verdict: Verdict::Warn,
+                reason: "host-2 (3) in session play sends no focus reports, so the pane it \
+                         shows can be marked waiting; in tmux: set -g focus-events on"
+                    .to_string(),
+                help: None,
+                detail: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn doctor_terminal_focus_names_the_sessions_that_did_not_answer() {
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let mut doctor_context = build_doctor_context(root_directory.path());
+    doctor_context.attached_clients = Some(Ok(AttachedClientCensus {
+        session_clients: vec![(
+            "work".to_string(),
+            build_attached_client("alice", 0, TerminalFocus::Focused),
+        )],
+        incomplete_listing_error: Some(
+            "this listing is incomplete: 1 running session did not answer".to_string(),
+        ),
+    }));
+
+    assert_eq!(
+        check_terminal_focus(&doctor_context),
+        vec![DoctorOutcome::build_warning_outcome(
+            "this listing is incomplete: 1 running session did not answer; the clients of those \
+             sessions were not checked"
+                .to_string(),
+            "run: koshi doctor",
+        )]
+    );
+}
+
+#[test]
+fn doctor_terminal_focus_says_no_router_runs_when_none_answered() {
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let mut doctor_context = build_doctor_context(root_directory.path());
+    doctor_context.attached_clients = None;
+
+    assert_eq!(
+        check_terminal_focus(&doctor_context),
+        vec![DoctorOutcome::build_success_outcome(
+            "no router runs; no client to check".to_string(),
+        )]
     );
 }

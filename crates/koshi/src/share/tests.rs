@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use clap::Parser;
-use koshi_core::client::ClientOrigin;
+use koshi_core::client::{ClientOrigin, TerminalFocus};
 use koshi_core::discovery::{ClientDiscovery, SessionDiscovery, SessionOverview};
 use koshi_core::geometry::Size;
 use koshi_core::ids::{ClientId, OwnedSessionId, PaneId, SessionId, TabId};
@@ -421,6 +421,24 @@ fn a_listing_renders_one_table_row_per_grant_with_absent_times_as_a_dash() {
         "identity  scope                                         issued                expires               last_used             revoked\n\
          alice     host                                          1970-01-01T00:16:40Z  1970-01-02T00:16:40Z  1970-01-01T00:33:20Z  -\n\
          bob       session-0192f0c1-2345-7000-8000-000000000001  1970-01-01T00:50:00Z  -                     -                     1970-01-01T01:06:40Z\n"
+    );
+}
+
+#[test]
+fn share_list_table_shows_an_identity_with_a_tab_on_one_line() {
+    let token_entry = TokenEntry {
+        identity: "bob\tsmith".to_string(),
+        scope: TokenScope::HostWide,
+        issued_at: build_timestamp_at_seconds(1_000),
+        expires_at: None,
+        last_used_at: None,
+        revoked_at: None,
+    };
+
+    assert_eq!(
+        output::render_share_list(&[token_entry], OutputFormat::Table),
+        "identity  scope  issued                expires  last_used  revoked\n\
+         bobsmith  host   1970-01-01T00:16:40Z  -        -          -\n"
     );
 }
 
@@ -1519,6 +1537,7 @@ fn build_client_discovery(client_id: ClientId, client_origin: ClientOrigin) -> C
         lock_mode: LockMode::Normal,
         origin: client_origin,
         pane_area: None,
+        terminal_focus: TerminalFocus::Unreported,
     }
 }
 

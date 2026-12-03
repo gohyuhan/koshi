@@ -19,7 +19,7 @@
 //! Ctrl+q  Quit
 //!
 //! Normal › Ctrl+p PANE
-//! ←↓↑→  Focus Pane    x  Close Pane
+//! ←|↓|↑|→  Focus Pane    x  Close Pane
 //! n     New Pane
 //! ```
 
@@ -178,7 +178,7 @@ pub struct BindingColumns {
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindingCell {
-    /// The keys with their modifiers: `Ctrl+p`, `←↓↑→`, `Shift+Tab`. Empty
+    /// The keys with their modifiers: `Ctrl+p`, `←|↓|↑|→`, `Shift+Tab`. Empty
     /// on a wrapped row past the last row of the keys.
     pub key_text: String,
     /// The action label, or the prefix label: `New Pane`, `PANE`, `+3`.

@@ -608,7 +608,7 @@ const SHARE_HEADERS: &[&str] = &[
 /// One [`GrantRow`] as table cells, in [`SHARE_HEADERS`] order.
 fn render_share_row_cells(grant_row: &GrantRow) -> Vec<String> {
     vec![
-        grant_row.identity.clone(),
+        sanitize_reported_text(&grant_row.identity),
         grant_row.scope.clone(),
         grant_row.issued_at.clone(),
         format_optional_cell(grant_row.expires_at.as_ref()),

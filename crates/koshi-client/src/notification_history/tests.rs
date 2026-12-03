@@ -380,7 +380,7 @@ fn a_post_above_the_revision_taken_that_carries_an_older_entry_changes_no_entry(
         list_merged_texts_with_repeat_counts(&notification_history),
         vec![("older".to_string(), 1), ("newer".to_string(), 1)]
     );
-    assert_eq!(notification_history.get_unread_entry_count(), 2);
+    assert_eq!(notification_history.get_unread_entry_count(), 0);
 }
 
 #[test]
@@ -926,15 +926,15 @@ fn a_local_session_queue_holding_the_viewers_warning_replaces_the_viewers_entry(
         list_merged_owners_severities_and_texts(&notification_history),
         vec![
             (
+                NotificationQueueOwner::Session(session_id),
+                NotificationSeverity::Warning,
+                SHARED_CONFIG_WARNING.to_owned()
+            ),
+            (
                 NotificationQueueOwner::Client(client_id),
                 NotificationSeverity::Warning,
                 "/home/user/.config/koshi/keybinding.kdl: unknown action core:frobnicate"
                     .to_owned()
-            ),
-            (
-                NotificationQueueOwner::Session(session_id),
-                NotificationSeverity::Warning,
-                SHARED_CONFIG_WARNING.to_owned()
             ),
         ]
     );
@@ -2824,5 +2824,121 @@ fn a_toast_about_no_pane_and_an_entry_the_history_does_not_hold_name_no_focus_pa
     assert_eq!(
         notification_history.find_entry_focus_pane_id(missing_entry_id),
         None
+    );
+}
+
+#[test]
+fn the_first_queue_of_a_session_enters_as_read_history() {
+    let mut notification_history = NotificationHistory::from_client_id(ClientId::new());
+    let (session_id, mut session_queue) = create_session_queue();
+    let expected_notification_ids: Vec<NotificationId> = (0..12)
+        .map(|entry_index| {
+            let (_, posted_entry) =
+                post_to_session(&mut session_queue, &format!("entry {entry_index}"));
+            posted_entry.notification_id
+        })
+        .collect();
+
+    notification_history
+        .take_session_queue(session_id, &session_queue, &[], &|_| false, true)
+        .expect("take the first queue");
+
+    assert_eq!(notification_history.get_unread_entry_count(), 0);
+    assert_eq!(
+        notification_history
+            .list_merged_entries()
+            .map(|merged_entry| merged_entry.notification_id)
+            .collect::<Vec<NotificationId>>(),
+        expected_notification_ids
+    );
+}
+
+#[test]
+fn an_own_entry_posted_before_the_first_queue_stays_unread_and_newest() {
+    let mut notification_history = NotificationHistory::from_client_id(ClientId::new());
+    let (session_id, mut session_queue) = create_session_queue();
+    notification_history.post_core_entry(
+        NotificationSeverity::Info,
+        "own",
+        NonZeroU32::MIN,
+        compute_time_after_unix_epoch(1),
+        true,
+    );
+    for entry_index in 0..3 {
+        post_to_session(&mut session_queue, &format!("entry {entry_index}"));
+    }
+
+    notification_history
+        .take_session_queue(session_id, &session_queue, &[], &|_| false, true)
+        .expect("take the first queue");
+
+    assert_eq!(notification_history.get_unread_entry_count(), 1);
+    assert_eq!(
+        list_merged_texts_with_repeat_counts(&notification_history),
+        vec![
+            ("entry 0".to_string(), 1),
+            ("entry 1".to_string(), 1),
+            ("entry 2".to_string(), 1),
+            ("own".to_string(), 1),
+        ]
+    );
+}
+
+#[test]
+fn a_rejoin_queue_counts_only_its_new_entries_as_unread() {
+    let mut notification_history = NotificationHistory::from_client_id(ClientId::new());
+    let (session_id, mut session_queue) = create_session_queue();
+    for entry_index in 0..3 {
+        post_to_session(&mut session_queue, &format!("entry {entry_index}"));
+    }
+    notification_history
+        .take_session_queue(session_id, &session_queue, &[], &|_| false, true)
+        .expect("take the first queue");
+    for entry_index in 3..5 {
+        post_to_session(&mut session_queue, &format!("entry {entry_index}"));
+    }
+
+    notification_history
+        .take_session_queue(session_id, &session_queue, &[], &|_| false, true)
+        .expect("take the rejoin queue");
+
+    assert_eq!(notification_history.get_unread_entry_count(), 2);
+    assert_eq!(
+        list_merged_texts_with_repeat_counts(&notification_history),
+        vec![
+            ("entry 0".to_string(), 1),
+            ("entry 1".to_string(), 1),
+            ("entry 2".to_string(), 1),
+            ("entry 3".to_string(), 1),
+            ("entry 4".to_string(), 1),
+        ]
+    );
+}
+
+#[test]
+fn a_new_epoch_of_the_same_session_counts_its_entries_as_unread() {
+    let mut notification_history = NotificationHistory::from_client_id(ClientId::new());
+    let (session_id, mut session_queue) = create_session_queue();
+    post_to_session(&mut session_queue, "before the restart");
+    notification_history
+        .take_session_queue(session_id, &session_queue, &[], &|_| false, true)
+        .expect("take the first queue");
+    let mut restarted_queue =
+        NotificationQueue::from_owner(NotificationQueueOwner::Session(session_id));
+    post_to_session(&mut restarted_queue, "after the restart 0");
+    post_to_session(&mut restarted_queue, "after the restart 1");
+
+    notification_history
+        .take_session_queue(session_id, &restarted_queue, &[], &|_| false, true)
+        .expect("take the new epoch");
+
+    assert_eq!(notification_history.get_unread_entry_count(), 2);
+    assert_eq!(
+        list_merged_texts_with_repeat_counts(&notification_history),
+        vec![
+            ("before the restart".to_string(), 1),
+            ("after the restart 0".to_string(), 1),
+            ("after the restart 1".to_string(), 1),
+        ]
     );
 }

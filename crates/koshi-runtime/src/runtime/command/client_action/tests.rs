@@ -7,6 +7,7 @@ use super::*;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::SystemTime;
 
+use koshi_core::event::SEVERAL_CLIENTS_ATTACHED_HELP;
 use koshi_core::geometry::Size;
 use koshi_renderer::snapshot::Delivery;
 
@@ -252,7 +253,7 @@ fn several_clients_and_no_client_named_is_refused_as_ambiguous() {
         Ok(build_rejected_answer(
             command_id,
             RejectReason::TargetAmbiguous,
-            "several clients are attached; name the target client",
+            SEVERAL_CLIENTS_ATTACHED_HELP,
         ))
     );
 }

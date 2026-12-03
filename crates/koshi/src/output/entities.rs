@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 
 use super::*;
 use koshi_core::attention::AttentionReasonKind;
-use koshi_core::client::{compute_client_number, ClientOrigin};
+use koshi_core::client::{compute_client_number, ClientOrigin, TerminalFocus};
 use koshi_core::geometry::PaneArea;
 use koshi_core::ids::LayoutAreaId;
 use koshi_core::program_status::{BlockedKind, ProgramStatusState};
@@ -393,6 +393,9 @@ struct ClientReport {
     /// Where the client connected from, as [`format_client_origin`] names
     /// it.
     origin: &'static str,
+    /// What the client's terminal last reported about its focus, as
+    /// [`format_terminal_focus`] names it.
+    terminal_focus: &'static str,
     /// The pane region the client reported, or `None` for no report.
     pane_area: Option<PaneAreaReport>,
 }
@@ -564,6 +567,7 @@ fn build_client_report(client_discovery: &ClientDiscovery) -> ClientReport {
             .map(|focused_pane_id| focused_pane_id.to_string()),
         lock_mode: client_discovery.lock_mode.get_keymap_name(),
         origin: format_client_origin(client_discovery.origin),
+        terminal_focus: format_terminal_focus(client_discovery.terminal_focus),
         pane_area: client_discovery.pane_area.map(|pane_area| match pane_area {
             PaneArea::Starving => PaneAreaReport::Starving,
             PaneArea::Reported(size) => PaneAreaReport::Reported(size),
@@ -626,6 +630,8 @@ const CLIENT_HEADERS: &[&str] = &[
     "active_tab",
     "focused_pane",
     "lock",
+    "origin",
+    "terminal_focus",
 ];
 
 /// One [`SessionListingRow`] as table cells, in [`SESSION_ROW_HEADERS`] order.
@@ -769,6 +775,8 @@ fn render_client_fields(client_report: &ClientReport) -> Vec<String> {
         client_report.active_tab_id.clone(),
         format_optional_cell(client_report.focused_pane_id.as_ref()),
         client_report.lock_mode.to_string(),
+        client_report.origin.to_string(),
+        client_report.terminal_focus.to_string(),
     ]
 }
 
@@ -826,5 +834,15 @@ fn format_client_origin(client_origin: ClientOrigin) -> &'static str {
     match client_origin {
         ClientOrigin::Local { .. } => "local",
         ClientOrigin::Remote { .. } => "remote",
+    }
+}
+
+/// The name `inspect client` prints for `terminal_focus`: `focused`,
+/// `unfocused` or `unreported`.
+fn format_terminal_focus(terminal_focus: TerminalFocus) -> &'static str {
+    match terminal_focus {
+        TerminalFocus::Focused => "focused",
+        TerminalFocus::Unfocused => "unfocused",
+        TerminalFocus::Unreported => "unreported",
     }
 }

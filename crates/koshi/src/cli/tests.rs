@@ -7,6 +7,8 @@ use clap::CommandFactory;
 use clap::Parser;
 use koshi_config::app_config::parse_app_config;
 use koshi_core::action::{build_core_action_seeds, ActionHandlerReference};
+use koshi_core::event::{RejectReason, SEVERAL_CLIENTS_ATTACHED_HELP};
+use koshi_link::error::CliError;
 use std::path::Path;
 
 use super::*;
@@ -5436,6 +5438,88 @@ fn each_action_verb_names_the_flags_that_pick_its_session() {
         parse_cli_command(&["koshi", "list-sessions"]).list_session_choice_flags(),
         &[] as &[&str]
     );
+}
+
+#[test]
+fn move_tab_with_several_clients_names_the_tab_flag() {
+    let command = parse_cli_command(&["koshi", "move-tab", "--index", "2"]);
+    let help = CliCommand::format_command_rejection_help(
+        &command,
+        RejectReason::TargetAmbiguous,
+        Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
+    );
+
+    assert_eq!(
+        CliError::CommandRejected {
+            reason: RejectReason::TargetAmbiguous,
+            help,
+        }
+        .to_string(),
+        "target matched more than one; specify an explicit id\n  several clients are attached; \
+         pass --tab <name-or-id>"
+    );
+}
+
+#[test]
+fn lock_with_several_clients_names_the_client_flag() {
+    let command = parse_cli_command(&["koshi", "lock"]);
+    let help = CliCommand::format_command_rejection_help(
+        &command,
+        RejectReason::TargetAmbiguous,
+        Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
+    );
+
+    assert_eq!(
+        CliError::CommandRejected {
+            reason: RejectReason::TargetAmbiguous,
+            help,
+        }
+        .to_string(),
+        "target matched more than one; specify an explicit id\n  several clients are attached; \
+         pass --client <client-id>"
+    );
+}
+
+#[test]
+fn new_tab_naming_its_session_with_several_clients_names_only_the_client_flag() {
+    let command = parse_cli_command(&["koshi", "new-tab", "--session", "work"]);
+    let help = CliCommand::format_command_rejection_help(
+        &command,
+        RejectReason::TargetAmbiguous,
+        Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
+    );
+
+    assert_eq!(
+        help.as_deref(),
+        Some("several clients are attached; pass --client <client-id>")
+    );
+}
+
+#[test]
+fn each_verb_names_the_flags_that_pick_the_client_it_acts_for() {
+    let client_choice_cases: [(&[&str], &[&str]); 7] = [
+        (&["koshi", "new-pane"], &["--client <client-id>"]),
+        (&["koshi", "new-tab"], &["--client <client-id>"]),
+        (
+            &["koshi", "focus-tab", "--index", "2"],
+            &["--client <client-id>"],
+        ),
+        (
+            &["koshi", "move-tab", "--index", "2"],
+            &["--tab <name-or-id>"],
+        ),
+        (&["koshi", "close-tab"], &["--tab <name-or-id>"]),
+        (&["koshi", "close-pane"], &["--pane <pane-id>"]),
+        (&["koshi", "list-sessions"], &[]),
+    ];
+
+    for (argument_values, client_choice_flags) in client_choice_cases {
+        assert_eq!(
+            parse_cli_command(argument_values).list_client_choice_flags(),
+            client_choice_flags,
+            "{argument_values:?}"
+        );
+    }
 }
 
 #[test]

@@ -130,11 +130,12 @@ struct TransferSending<'transfer> {
 ///    ends the transfer.
 ///
 /// `should_stop` is read before each chunk. `work_progress` gets a step for
-/// each chunk read from a source file, sent or held. A chunk or `EntryDone` that
-/// cannot be written reads the frames the receiver wrote before the
-/// connection ended: a `TransferFailed` among them gives
-/// [`TransferSendError::Failed`], and the end of the connection gives
-/// [`TransferSendError::LinkEnded`].
+/// each chunk read from a source file, sent or held. A chunk or `EntryDone`
+/// write that fails gives that write's error, as a failed frame write on the
+/// transfer connection gives it: a peer that hung up may have sent
+/// `TransferFailed` before it closed, which the frames it sent then carry, and
+/// every other failure, a write that ran out of time included, gives
+/// [`TransferSendError::LinkEnded`] at once.
 ///
 /// # Errors
 /// [`TransferSendError`]: a failure the receiver sent, a frame that breaks
@@ -275,7 +276,9 @@ impl TransferSending<'_> {
                     &chunk_frame_head,
                     &self.chunk_bytes[skipped_byte_count..chunk_byte_count],
                 )
-                .map_err(|_| read_receiver_failure(self.frame_reader))?;
+                .map_err(|write_error| {
+                    classify_frame_write_failure(self.frame_reader, write_error)
+                })?;
             self.unanswered_chunk_count += 1;
             while self.unanswered_chunk_count >= MAX_UNANSWERED_CHUNK_COUNT {
                 if self.read_receiver_frame(report_held_byte_count)?.is_some() {
@@ -301,7 +304,7 @@ impl TransferSending<'_> {
                 entry_index: entry_index as u32,
                 sha256: Sha256Digest::from_hasher(hasher),
             })
-            .map_err(|_| read_receiver_failure(self.frame_reader))?;
+            .map_err(|write_error| classify_frame_write_failure(self.frame_reader, write_error))?;
         self.is_entry_done_sent_by_entry[entry_index] = true;
         Ok(())
     }
@@ -584,8 +587,22 @@ fn read_source_bytes(
     }
 }
 
+/// The send error a failed frame write on the transfer connection gives. A peer that hung up
+/// ([`IpcError::Disconnected`]) may have sent `TransferFailed` before it closed: the frames it sent
+/// are read ([`read_receiver_failure`]). Every other failure, a write that ran out of time included,
+/// gives [`TransferSendError::LinkEnded`] at once and reads nothing.
+fn classify_frame_write_failure(
+    frame_reader: &mut FrameReader,
+    write_error: IpcError,
+) -> TransferSendError {
+    match write_error {
+        IpcError::Disconnected => read_receiver_failure(frame_reader),
+        write_error => build_link_ended(write_error),
+    }
+}
+
 /// Read the frames the receiver wrote before the connection ended, after a
-/// frame could not be written. A `TransferFailed` among them gives
+/// frame write to a peer that hung up failed. A `TransferFailed` among them gives
 /// [`TransferSendError::Failed`]. A read that fails first gives
 /// [`TransferSendError::LinkEnded`]. Every other frame is skipped.
 ///

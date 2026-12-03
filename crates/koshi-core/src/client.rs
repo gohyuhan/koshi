@@ -33,6 +33,20 @@ pub enum ClientOrigin {
     },
 }
 
+/// Whether the terminal a client runs in has keyboard focus, as the client
+/// last reported it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TerminalFocus {
+    /// No report arrived since the client attached: its terminal reports no
+    /// focus change, or the client sends no report.
+    #[default]
+    Unreported,
+    /// The terminal reported `CSI I`: it gained focus.
+    Focused,
+    /// The terminal reported `CSI O`: it lost focus.
+    Unfocused,
+}
+
 /// The label of a client of the host account: `host`.
 pub const HOST_CLIENT_LABEL: &str = "host";
 

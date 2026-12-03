@@ -1813,6 +1813,48 @@ struct FrameSink {
     /// The bytes of every frame written to the half whole, each frame's
     /// 4-byte length prefix included.
     written_byte_count: u64,
+    /// The failure of the first frame write whose bytes did not all go out,
+    /// or `None` while no such write happened. Each later frame write
+    /// returns it and writes nothing, and the half takes no keepalive frame.
+    stream_write_failure: Option<StreamWriteFailure>,
+}
+
+/// A frame write to a [`FrameSink`] whose bytes did not all go out.
+#[derive(Debug)]
+enum StreamWriteFailure {
+    /// The peer hung up: [`IpcError::Disconnected`].
+    PeerGone,
+    /// Any other socket failure, such as a write that ran out of time:
+    /// [`IpcError::Transport`] carrying `error_detail`.
+    Transport {
+        /// The words of the socket failure.
+        error_detail: String,
+    },
+}
+
+impl StreamWriteFailure {
+    /// The failure `write_error` names, or `None` for an error of a frame of
+    /// which nothing was written: a message that does not encode, or a frame
+    /// past [`MAX_FRAME_BYTE_COUNT`].
+    fn from_write_error(write_error: &IpcError) -> Option<StreamWriteFailure> {
+        match write_error {
+            IpcError::Disconnected => Some(StreamWriteFailure::PeerGone),
+            IpcError::Transport { error_detail } => Some(StreamWriteFailure::Transport {
+                error_detail: error_detail.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The error each frame write after this failure returns.
+    fn build_ipc_error(&self) -> IpcError {
+        match self {
+            StreamWriteFailure::PeerGone => IpcError::Disconnected,
+            StreamWriteFailure::Transport { error_detail } => IpcError::Transport {
+                error_detail: error_detail.clone(),
+            },
+        }
+    }
 }
 
 /// How a [`FrameWriter`] holds its [`FrameSink`].
@@ -1840,8 +1882,9 @@ struct KeepaliveThread {
 }
 
 impl Drop for KeepaliveThread {
-    /// Stop the thread and wait for it to return. A thread blocked in a
-    /// keepalive write returns once that write ends.
+    /// Stop the thread and wait for it to return. A frame or keepalive write
+    /// whose bytes did not all go out ends the thread at its next check, and
+    /// it writes nothing more.
     fn drop(&mut self) {
         let _ = self.stop_sender.send(());
         if let Some(join_handle) = self.join_handle.take() {
@@ -1853,9 +1896,11 @@ impl Drop for KeepaliveThread {
 impl FrameSink {
     /// Write `message` as one JSON frame, as [`FrameWriter::send`] states.
     fn send<Message: Serialize>(&mut self, message: &Message) -> Result<(), IpcError> {
-        let frame_byte_count = write_message(&mut self.writer_half, message)?;
-        self.record_frame_written(frame_byte_count);
-        Ok(())
+        if let Some(stream_write_failure) = &self.stream_write_failure {
+            return Err(stream_write_failure.build_ipc_error());
+        }
+        let write_result = write_message(&mut self.writer_half, message);
+        self.record_frame_write(write_result)
     }
 
     /// Write one binary frame, as [`FrameWriter::send_binary_with_head`]
@@ -1865,16 +1910,33 @@ impl FrameSink {
         frame_head: &[u8],
         frame_body: &[u8],
     ) -> Result<(), IpcError> {
-        let frame_byte_count = write_binary_frame(&mut self.writer_half, frame_head, frame_body)?;
-        self.record_frame_written(frame_byte_count);
-        Ok(())
+        if let Some(stream_write_failure) = &self.stream_write_failure {
+            return Err(stream_write_failure.build_ipc_error());
+        }
+        let write_result = write_binary_frame(&mut self.writer_half, frame_head, frame_body);
+        self.record_frame_write(write_result)
     }
 
-    /// Set `last_frame_written_at` to now and add `frame_byte_count` to
-    /// `written_byte_count`.
-    fn record_frame_written(&mut self, frame_byte_count: usize) {
-        self.last_frame_written_at = Instant::now();
-        self.written_byte_count += frame_byte_count as u64;
+    /// Count the frame `write_result` wrote whole: set
+    /// `last_frame_written_at` to now and add its byte count to
+    /// `written_byte_count`. Keep the [`StreamWriteFailure`] of a write whose
+    /// bytes did not all go out. Hands back `write_result` without the byte
+    /// count.
+    fn record_frame_write(
+        &mut self,
+        write_result: Result<usize, IpcError>,
+    ) -> Result<(), IpcError> {
+        match write_result {
+            Ok(frame_byte_count) => {
+                self.last_frame_written_at = Instant::now();
+                self.written_byte_count += frame_byte_count as u64;
+                Ok(())
+            }
+            Err(write_error) => {
+                self.stream_write_failure = StreamWriteFailure::from_write_error(&write_error);
+                Err(write_error)
+            }
+        }
     }
 }
 
@@ -1888,8 +1950,10 @@ fn lock_frame_sink(shared_frame_sink: &Mutex<FrameSink>) -> MutexGuard<'_, Frame
 
 /// Write a keepalive frame, `80 00 00 00`, to `shared_frame_sink` when no
 /// frame went out for `keepalive_interval` and the side still works, until
-/// `stop_receiver` gets a stop or loses its sender, or a keepalive frame
-/// cannot be written.
+/// `stop_receiver` gets a stop or loses its sender, or a frame write to the
+/// half did not get all its bytes out ([`StreamWriteFailure`]). Such a frame
+/// or keepalive write ends the thread at its next check, and it writes
+/// nothing more.
 ///
 /// The side works when its reader waits for a frame, or when
 /// `work_progress` counts a step that the previous check did not see. A
@@ -1919,6 +1983,9 @@ fn write_keepalive_frames(
             return;
         }
         let mut frame_sink = lock_frame_sink(shared_frame_sink);
+        if frame_sink.stream_write_failure.is_some() {
+            return;
+        }
         if frame_sink.last_frame_written_at + keepalive_interval > Instant::now() {
             continue;
         }
@@ -1944,6 +2011,7 @@ impl FrameWriter {
                 writer_half,
                 last_frame_written_at: Instant::now(),
                 written_byte_count: 0,
+                stream_write_failure: None,
             }),
         }
     }
@@ -1987,9 +2055,10 @@ impl FrameWriter {
     /// A frame and a keepalive frame never interleave their bytes.
     ///
     /// Dropping the writer stops the thread and waits for it, then closes the
-    /// half. A keepalive frame that cannot be written ends the thread, and
-    /// the writer's next frame meets the same failure. A writer whose
-    /// keepalive already runs comes back unchanged.
+    /// half. A frame or keepalive write whose bytes do not all go out ends the
+    /// thread at its next check, and it writes nothing more. A writer whose
+    /// keepalive already
+    /// runs comes back unchanged.
     ///
     /// Example: with an interval of 10 seconds, a writer silent for 25
     /// seconds while its reader waits for a frame writes two keepalive
@@ -2072,6 +2141,16 @@ impl FrameWriter {
     /// ([`set_idle_timeout`](Self::set_idle_timeout)). A frame that goes out
     /// whole sets [`get_last_frame_written_at`](Self::get_last_frame_written_at)
     /// to the time it finished; a failed send leaves it as it was.
+    ///
+    /// After a frame whose bytes did not all go out, every later send of this
+    /// half returns that frame's error, [`IpcError::Disconnected`] or
+    /// [`IpcError::Transport`], and writes nothing. A message that does not
+    /// encode and a frame past [`MAX_FRAME_BYTE_COUNT`] write nothing and
+    /// leave later sends as they were.
+    ///
+    /// Example: a send that runs out of time after 30 seconds returns
+    /// `ipc transport error: this step ran out of time`, and the next send
+    /// returns the same error at once.
     pub fn send<Message: Serialize>(&mut self, message: &Message) -> Result<(), IpcError> {
         self.with_frame_sink(|frame_sink| frame_sink.send(message))
     }

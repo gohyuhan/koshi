@@ -21,14 +21,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use koshi_core::byte_count::format_byte_count;
+use koshi_core::client::{compute_client_number, TerminalFocus};
+use koshi_core::discovery::ClientDiscovery;
 use koshi_core::process::SpawnSpec;
-use koshi_core::text::format_counted_noun;
+use koshi_core::text::{format_counted_noun, sanitize_reported_text};
 use koshi_ipc::remote_tokens::TokenStore;
 use koshi_ipc::tls::format_certificate_fingerprint;
 
 use crate::cli::OutputFormat;
 use crate::output::{self, ConfigMismatch};
 use crate::share::find_config_mismatch;
+use crate::targeting;
 use koshi_link::config::{AppConfigOutcome, LoadedAppConfig};
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
@@ -36,7 +39,9 @@ use koshi_link::ipc_client::SERVER_ANSWER_TIMEOUT_DURATION;
 use koshi_link::router_client::{query_running_router_remote_status, RunningRouterRemoteStatus};
 use koshi_observability::logging::{resolve_log_file_path, LogFileOwner};
 use koshi_paths::RuntimeDirectoryRule;
-use koshi_runtime::upload_receiver::{parse_upload_folder_name, UploadFolderName};
+use koshi_runtime::upload_receiver::{
+    parse_upload_folder_name, UploadFolderName, STAGING_FOLDER_LIFETIME_DURATION,
+};
 
 /// What one check concluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,62 +112,74 @@ struct DoctorCheck {
     /// The name printed in the `check` column, e.g. `"runtime directory"`.
     check_name: &'static str,
     /// Runs the check against the gathered context.
-    run_check: fn(&DoctorContext) -> DoctorOutcome,
+    run_check: DoctorCheckRun,
+}
+
+/// How one [`DoctorCheck`] answers.
+enum DoctorCheckRun {
+    /// One row for the check.
+    One(fn(&DoctorContext) -> DoctorOutcome),
+    /// One row for each item the check reports, all named after the check.
+    OnePerItem(fn(&DoctorContext) -> Vec<DoctorOutcome>),
 }
 
 /// Every check `koshi doctor` runs, in print order.
 const DOCTOR_CHECKS: &[DoctorCheck] = &[
     DoctorCheck {
         check_name: "config",
-        run_check: check_config,
+        run_check: DoctorCheckRun::One(check_config),
     },
     DoctorCheck {
         check_name: "shell",
-        run_check: check_shell,
+        run_check: DoctorCheckRun::One(check_shell),
     },
     DoctorCheck {
         check_name: "terminal",
-        run_check: check_terminal,
+        run_check: DoctorCheckRun::One(check_terminal),
     },
     DoctorCheck {
         check_name: "runtime directory",
-        run_check: check_runtime_directory,
+        run_check: DoctorCheckRun::One(check_runtime_directory),
     },
     DoctorCheck {
         check_name: "log directory",
-        run_check: check_log_directory,
+        run_check: DoctorCheckRun::One(check_log_directory),
     },
     DoctorCheck {
         check_name: "session log file",
-        run_check: check_session_log_file,
+        run_check: DoctorCheckRun::One(check_session_log_file),
     },
     DoctorCheck {
         check_name: "router log file",
-        run_check: check_router_log_file,
+        run_check: DoctorCheckRun::One(check_router_log_file),
     },
     DoctorCheck {
         check_name: "router",
-        run_check: check_router,
+        run_check: DoctorCheckRun::One(check_router),
     },
     DoctorCheck {
         check_name: "session directory",
-        run_check: check_session_directory,
+        run_check: DoctorCheckRun::One(check_session_directory),
     },
     DoctorCheck {
         check_name: "remote access",
-        run_check: check_remote_access,
+        run_check: DoctorCheckRun::One(check_remote_access),
     },
     DoctorCheck {
         check_name: "remote listener",
-        run_check: check_remote_listener,
+        run_check: DoctorCheckRun::One(check_remote_listener),
     },
     DoctorCheck {
         check_name: "remote connections",
-        run_check: check_remote_connections,
+        run_check: DoctorCheckRun::One(check_remote_connections),
     },
     DoctorCheck {
         check_name: "uploads",
-        run_check: check_uploads,
+        run_check: DoctorCheckRun::One(check_uploads),
+    },
+    DoctorCheck {
+        check_name: "terminal focus",
+        run_check: DoctorCheckRun::OnePerItem(check_terminal_focus),
     },
 ];
 
@@ -244,24 +261,46 @@ pub struct DoctorContext {
     /// the one the `koshi.kdl` read at start names, as `koshi share grant`
     /// finds it. `None` when they agree, and when no router answered.
     pub remote_config_mismatch: Option<ConfigMismatch>,
-    /// The finished upload folders in the uploads folder of this machine and
-    /// the bytes of every file inside them, or the message naming why a folder
-    /// or a file could not be read. `None` when this machine reports no home
-    /// directory.
-    pub finished_uploads: Option<Result<FinishedUploads, String>>,
+    /// The finished and unfinished upload folders in the uploads folder of
+    /// this machine and the bytes of every file inside them, or the message
+    /// naming why a folder or a file could not be read. `None` when this
+    /// machine reports no home directory.
+    pub upload_folders: Option<Result<UploadFolderUse, String>>,
     /// `koshi.kdl`'s `file-transfer.upload-cleanup-days` as the router's
     /// cleaner reads it ([`koshi_link::config::resolve_upload_cleanup_days`]):
     /// `None` keeps every upload.
     pub upload_cleanup_days: Option<u32>,
+    /// The clients attached to the sessions of this machine that the running
+    /// router serves, with their terminal focus, as one discovery request read
+    /// them. `None` when no router answered. `Some(Err(<reason>))` when the
+    /// request failed.
+    pub attached_clients: Option<Result<AttachedClientCensus, String>>,
 }
 
-/// How many finished uploads the uploads folder holds, and their size.
+/// The clients one discovery request found attached to the sessions of this
+/// machine.
+#[derive(Debug, Clone)]
+pub struct AttachedClientCensus {
+    /// Each attached client, beside the name of the session it is attached
+    /// to.
+    pub session_clients: Vec<(String, ClientDiscovery)>,
+    /// The message naming the sessions that did not answer, or `None` when
+    /// every session answered.
+    pub incomplete_listing_error: Option<String>,
+}
+
+/// How many finished and unfinished uploads the uploads folder holds, and
+/// their sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FinishedUploads {
+pub struct UploadFolderUse {
     /// The finished upload folders.
-    pub folder_count: usize,
-    /// The bytes of every file inside them.
-    pub byte_count: u64,
+    pub finished_folder_count: usize,
+    /// The bytes of every file inside the finished folders.
+    pub finished_byte_count: u64,
+    /// The staging folders of uploads whose bytes still arrive.
+    pub unfinished_folder_count: usize,
+    /// The bytes of every file inside the staging folders.
+    pub unfinished_byte_count: u64,
 }
 
 impl DoctorContext {
@@ -309,6 +348,35 @@ impl DoctorContext {
             | RunningRouterRemoteStatus::PreviousRelease
             | RunningRouterRemoteStatus::NoAnswer { .. } => None,
         };
+        let attached_clients = match (runtime_directory.as_deref(), &router_remote_status) {
+            (None, _) | (Some(_), RunningRouterRemoteStatus::NotRunning) => None,
+            (Some(runtime_directory), _) => Some(
+                targeting::resolve_session_scope(
+                    runtime_directory,
+                    shared_sessions_directory.as_deref(),
+                    None,
+                )
+                .map(|discovered_sessions| AttachedClientCensus {
+                    incomplete_listing_error: discovered_sessions
+                        .find_incomplete_listing_error()
+                        .map(|listing_error| listing_error.to_string()),
+                    session_clients: discovered_sessions
+                        .sessions
+                        .into_iter()
+                        .flat_map(|session_overview| {
+                            let session_name = session_overview.session.session_name;
+                            session_overview
+                                .clients
+                                .into_iter()
+                                .map(move |client_discovery| {
+                                    (session_name.clone(), client_discovery)
+                                })
+                        })
+                        .collect(),
+                })
+                .map_err(|discovery_error| discovery_error.to_string()),
+            ),
+        };
         DoctorContext {
             config_directory,
             app_config_outcome: loaded_app_config.app_config_outcome,
@@ -352,62 +420,97 @@ impl DoctorContext {
             standing_grant_count,
             router_remote_status,
             remote_config_mismatch,
-            finished_uploads: koshi_paths::resolve_uploads_directory().map(|uploads_directory| {
-                measure_finished_uploads(&uploads_directory)
+            upload_folders: koshi_paths::resolve_uploads_directory().map(|uploads_directory| {
+                measure_upload_folders(&uploads_directory)
                     .map_err(|measure_error| measure_error.to_string())
             }),
             upload_cleanup_days,
+            attached_clients,
         }
     }
 }
 
 /// Count the finished upload folders in `uploads_directory`, the names
 /// [`parse_upload_folder_name`] reads as finished, and add up the bytes of
-/// every file inside them. A symbolic link counts its own size and is not
-/// followed. A missing folder holds no upload.
+/// every file inside them. Count the staging folders, whose uploads still
+/// arrive, and add up the bytes inside them. A staging record file counts
+/// toward neither. A missing uploads folder holds no upload.
 ///
 /// # Errors
-/// The OS error of a folder or a file that cannot be read.
-fn measure_finished_uploads(uploads_directory: &Path) -> std::io::Result<FinishedUploads> {
-    let mut finished_uploads = FinishedUploads {
-        folder_count: 0,
-        byte_count: 0,
+/// The OS error of a folder or a file that cannot be read
+/// ([`measure_file_bytes_under`]).
+fn measure_upload_folders(uploads_directory: &Path) -> std::io::Result<UploadFolderUse> {
+    let mut upload_folder_use = UploadFolderUse {
+        finished_folder_count: 0,
+        finished_byte_count: 0,
+        unfinished_folder_count: 0,
+        unfinished_byte_count: 0,
     };
     let directory_entries = match std::fs::read_dir(uploads_directory) {
         Ok(directory_entries) => directory_entries,
         Err(read_error) if read_error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(finished_uploads);
+            return Ok(upload_folder_use);
         }
         Err(read_error) => return Err(read_error),
     };
-    let mut measured_paths = Vec::new();
     for directory_entry in directory_entries {
         let directory_entry = directory_entry?;
-        let is_finished_upload = directory_entry
+        let Some(upload_folder_name) = directory_entry
             .file_name()
             .to_str()
-            .is_some_and(|entry_name| {
-                matches!(
-                    parse_upload_folder_name(entry_name),
-                    Some(UploadFolderName::Finished { .. })
-                )
-            });
-        if is_finished_upload {
-            finished_uploads.folder_count += 1;
-            measured_paths.push(directory_entry.path());
+            .and_then(parse_upload_folder_name)
+        else {
+            continue;
+        };
+        match upload_folder_name {
+            UploadFolderName::Finished { .. } => {
+                upload_folder_use.finished_folder_count += 1;
+                upload_folder_use.finished_byte_count +=
+                    measure_file_bytes_under(directory_entry.path())?;
+            }
+            UploadFolderName::Staging { .. } => {
+                upload_folder_use.unfinished_folder_count += 1;
+                upload_folder_use.unfinished_byte_count +=
+                    measure_file_bytes_under(directory_entry.path())?;
+            }
+            UploadFolderName::StagingRecord { .. } => {}
         }
     }
+    Ok(upload_folder_use)
+}
+
+/// Add up the bytes of every file at or under `top_path`. A symbolic link
+/// counts its own size and is not followed. A path that is gone when it is
+/// read counts no byte: a staging folder that its upload renamed to the
+/// finished name, or a finished folder that the cleaner deleted, during the
+/// walk.
+///
+/// # Errors
+/// The OS error of a folder or a file that cannot be read for any other
+/// reason.
+fn measure_file_bytes_under(top_path: PathBuf) -> std::io::Result<u64> {
+    let mut byte_count = 0;
+    let mut measured_paths = vec![top_path];
     while let Some(measured_path) = measured_paths.pop() {
-        let entry_metadata = measured_path.symlink_metadata()?;
+        let entry_metadata = match measured_path.symlink_metadata() {
+            Ok(entry_metadata) => entry_metadata,
+            Err(read_error) if read_error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(read_error) => return Err(read_error),
+        };
         if !entry_metadata.is_dir() {
-            finished_uploads.byte_count += entry_metadata.len();
+            byte_count += entry_metadata.len();
             continue;
         }
-        for child_entry in std::fs::read_dir(&measured_path)? {
+        let child_entries = match std::fs::read_dir(&measured_path) {
+            Ok(child_entries) => child_entries,
+            Err(read_error) if read_error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(read_error) => return Err(read_error),
+        };
+        for child_entry in child_entries {
             measured_paths.push(child_entry?.path());
         }
     }
-    Ok(finished_uploads)
+    Ok(byte_count)
 }
 
 fn load_standing_grant_count(
@@ -433,9 +536,15 @@ pub struct DoctorCheckRow {
 pub fn build_doctor_check_rows(doctor_context: &DoctorContext) -> Vec<DoctorCheckRow> {
     DOCTOR_CHECKS
         .iter()
-        .map(|doctor_check| DoctorCheckRow {
-            check_name: doctor_check.check_name,
-            outcome: (doctor_check.run_check)(doctor_context),
+        .flat_map(|doctor_check| {
+            let outcomes = match doctor_check.run_check {
+                DoctorCheckRun::One(run_check) => vec![run_check(doctor_context)],
+                DoctorCheckRun::OnePerItem(run_check) => run_check(doctor_context),
+            };
+            outcomes.into_iter().map(|outcome| DoctorCheckRow {
+                check_name: doctor_check.check_name,
+                outcome,
+            })
         })
         .collect()
 }
@@ -1065,17 +1174,22 @@ fn format_single_line(message_text: String) -> String {
     message_text.replace(['\n', '\r'], " ")
 }
 
-/// The uploads check: how many finished uploads this machine holds, their
-/// size, and how long each stays.
+/// The uploads check: how many finished and unfinished uploads this machine
+/// holds, their sizes, and how long each finished one stays.
 ///
-/// 14 folders of 312 MB with `upload-cleanup-days 30` give the reason
-/// `14 folders, 312 MB; each is deleted 30 days after it arrived`.
+/// The finished folders follow `upload-cleanup-days`. The unfinished ones
+/// follow [`STAGING_FOLDER_LIFETIME_DURATION`].
+///
+/// 14 finished folders of 312 MB, 2 unfinished folders of 12 MB, and
+/// `upload-cleanup-days 30` give the reason `14 folders, 312 MB; each is
+/// deleted 30 days after it arrived; 2 unfinished (12 MB), each deleted 1 day
+/// after it started unless an upload is sending to it`.
 fn check_uploads(doctor_context: &DoctorContext) -> DoctorOutcome {
-    let Some(finished_uploads) = &doctor_context.finished_uploads else {
+    let Some(upload_folders) = &doctor_context.upload_folders else {
         return build_no_home_directory_outcome("uploads");
     };
-    let finished_uploads = match finished_uploads {
-        Ok(finished_uploads) => finished_uploads,
+    let upload_folders = match upload_folders {
+        Ok(upload_folders) => upload_folders,
         Err(measure_error) => {
             return DoctorOutcome::build_warning_outcome(
                 format!("the uploads folder could not be read: {measure_error}"),
@@ -1090,11 +1204,90 @@ fn check_uploads(doctor_context: &DoctorContext) -> DoctorOutcome {
         ),
         None => "each is kept until you delete it".to_string(),
     };
+    let unfinished_description = if upload_folders.unfinished_folder_count > 0 {
+        let staging_lifetime_day_count =
+            (STAGING_FOLDER_LIFETIME_DURATION.as_secs() / (24 * 60 * 60)) as usize;
+        format!(
+            "; {} unfinished ({}), each deleted {} after it started unless an upload is sending \
+             to it",
+            upload_folders.unfinished_folder_count,
+            format_byte_count(upload_folders.unfinished_byte_count),
+            format_counted_noun(staging_lifetime_day_count, "day", "days")
+        )
+    } else {
+        String::new()
+    };
     DoctorOutcome::build_success_outcome(format!(
-        "{}, {}; {cleanup_description}",
-        format_counted_noun(finished_uploads.folder_count, "folder", "folders"),
-        format_byte_count(finished_uploads.byte_count)
+        "{}, {}; {cleanup_description}{unfinished_description}",
+        format_counted_noun(upload_folders.finished_folder_count, "folder", "folders"),
+        format_byte_count(upload_folders.finished_byte_count)
     ))
+}
+
+/// The terminal focus check: `no router runs; no client to check` when no
+/// router answered, `no client is attached` with no attached client,
+/// `every attached client reports its terminal focus` when each reports
+/// `Focused` or `Unfocused`, and one warning per client that reports
+/// `Unreported`, naming its session. A listing that some sessions did not
+/// answer adds one warning that names them.
+///
+/// Example: `bob` at color index `1` in session `work` sends no focus
+/// reports, and gives the reason `bob (2) in session work sends no focus
+/// reports, so the pane it shows can be marked waiting; in tmux: set -g
+/// focus-events on`.
+fn check_terminal_focus(doctor_context: &DoctorContext) -> Vec<DoctorOutcome> {
+    let Some(attached_clients) = &doctor_context.attached_clients else {
+        return vec![DoctorOutcome::build_success_outcome(
+            "no router runs; no client to check".to_string(),
+        )];
+    };
+    let attached_client_census = match attached_clients {
+        Ok(attached_client_census) => attached_client_census,
+        Err(discovery_error) => {
+            return vec![DoctorOutcome::build_warning_outcome(
+                format!("could not ask the sessions: {discovery_error}"),
+                "run: koshi doctor",
+            )]
+        }
+    };
+    let mut focus_outcomes: Vec<DoctorOutcome> = attached_client_census
+        .session_clients
+        .iter()
+        .filter(|(_, client_discovery)| {
+            client_discovery.terminal_focus == TerminalFocus::Unreported
+        })
+        .map(|(session_name, client_discovery)| DoctorOutcome {
+            verdict: Verdict::Warn,
+            reason: format_single_line(format!(
+                "{} ({}) in session {} sends no focus reports, so the pane it shows can be marked \
+                 waiting; in tmux: set -g focus-events on",
+                sanitize_reported_text(&client_discovery.label),
+                compute_client_number(client_discovery.color_index),
+                sanitize_reported_text(session_name),
+            )),
+            help: None,
+            detail: None,
+        })
+        .collect();
+    if let Some(incomplete_listing_error) = &attached_client_census.incomplete_listing_error {
+        focus_outcomes.push(DoctorOutcome::build_warning_outcome(
+            format_single_line(format!(
+                "{incomplete_listing_error}; the clients of those sessions were not checked"
+            )),
+            "run: koshi doctor",
+        ));
+    }
+    if !focus_outcomes.is_empty() {
+        return focus_outcomes;
+    }
+    if attached_client_census.session_clients.is_empty() {
+        return vec![DoctorOutcome::build_success_outcome(
+            "no client is attached".to_string(),
+        )];
+    }
+    vec![DoctorOutcome::build_success_outcome(
+        "every attached client reports its terminal focus".to_string(),
+    )]
 }
 
 /// The answer a check gives when this machine reports no home directory, so

@@ -852,6 +852,47 @@ fn a_hidden_label_takes_one_column_after_the_widest_hidden_label() {
 }
 
 #[test]
+fn hidden_client_rows_start_every_origin_in_one_column_for_one_and_two_digit_numbers() {
+    let mut bob_peer = build_peer_snapshot(2, None);
+    bob_peer.label = "bob".to_string();
+    bob_peer.origin = ClientOrigin::Remote {
+        has_whole_machine_grant: false,
+    };
+    let mut carol_peer = build_peer_snapshot(11, None);
+    carol_peer.label = "carol-long".to_string();
+    carol_peer.origin = ClientOrigin::Remote {
+        has_whole_machine_grant: false,
+    };
+
+    let hidden_client_rows = build_hidden_client_rows(
+        &[
+            TooltipClient::Peer(&bob_peer),
+            TooltipClient::Peer(&carol_peer),
+        ],
+        &Theme::default(),
+    );
+    let origin_start_column = |line: &Line<'_>| {
+        line.spans
+            .iter()
+            .take(line.spans.len() - 1)
+            .map(|span| compute_text_display_width(&span.content))
+            .sum::<usize>()
+    };
+
+    assert_eq!(hidden_client_rows.len(), 2);
+    assert_eq!(
+        format_line_text(&hidden_client_rows[0]),
+        " 3 bob         remote"
+    );
+    assert_eq!(
+        format_line_text(&hidden_client_rows[1]),
+        " 12 carol-long remote"
+    );
+    assert_eq!(origin_start_column(&hidden_client_rows[0]), 15);
+    assert_eq!(origin_start_column(&hidden_client_rows[1]), 15);
+}
+
+#[test]
 fn a_hidden_list_cuts_its_rows_and_counts_the_clients_left_out() {
     let (render_snapshot, _, _) =
         build_tooltip_frame(20, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
@@ -949,9 +990,10 @@ fn a_pane_of_102_peers_lists_nine_hidden_clients_and_counts_ninety_more() {
         .map(|color_index| {
             let client_number = color_index + 1;
             let label = format!("peer-{color_index}");
+            let chip_cell_count = usize::from(compute_client_chip_width(color_index));
             format!(
                 " {client_number} {label}{}remote",
-                " ".repeat(8 - label.len())
+                " ".repeat(12 - chip_cell_count - label.len())
             )
         })
         .chain(std::iter::once(

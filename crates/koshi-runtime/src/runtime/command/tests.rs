@@ -64,6 +64,7 @@ use super::*;
 use koshi_core::event::{
     FloatingPaneMinimizedChanged, PaneClosing, PaneCreated, PaneFocused, PaneRemoved, QuitCause,
     TabClosed, TabFocused, TerminalTooSmallCause, TerminalTooSmallEntered,
+    SEVERAL_CLIENTS_ATTACHED_HELP,
 };
 use koshi_test_support::fixtures::{build_new_pane_args, build_spawn_spec};
 
@@ -5054,7 +5055,7 @@ fn focus_from_a_clientless_source_with_two_clients_is_ambiguous() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::TargetAmbiguous,
-            help: Some("several clients are attached; name the target client".to_string()),
+            help: Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
         }
     );
 }
@@ -5446,7 +5447,7 @@ fn mouse_select_from_the_cli_naming_no_client_among_two_is_ambiguous() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::TargetAmbiguous,
-            help: Some("several clients are attached; name the target client".to_string()),
+            help: Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
         }
     );
 }
@@ -6727,7 +6728,7 @@ fn new_pane_external_naming_no_client_and_no_pane_with_two_clients_is_ambiguous(
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::TargetAmbiguous,
-            help: Some("several clients are attached; name the target client".to_string()),
+            help: Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
         }
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);
@@ -12826,7 +12827,7 @@ fn new_tab_external_source_with_two_clients_is_ambiguous() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::TargetAmbiguous,
-            help: Some("several clients are attached; name the target client".to_string()),
+            help: Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
         }
     );
     assert!(fake_pty_backend.list_spawned_pane_ids().is_empty());
@@ -14281,7 +14282,7 @@ fn focus_tab_external_source_with_two_clients_is_ambiguous() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::TargetAmbiguous,
-            help: Some("several clients are attached; name the target client".to_string()),
+            help: Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
         }
     );
 }
@@ -19410,7 +19411,7 @@ fn lock_from_a_detached_client_with_two_attached_is_ambiguous() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::TargetAmbiguous,
-            help: Some("several clients are attached; name the target client".to_string()),
+            help: Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
         }
     );
     assert_eq!(
@@ -20001,7 +20002,7 @@ fn external_pane_default_with_two_clients_is_ambiguous() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::TargetAmbiguous,
-            help: Some("several clients are attached; name the target client".to_string()),
+            help: Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
         }
     );
 }
@@ -22808,7 +22809,7 @@ fn a_floating_new_pane_from_an_external_cli_with_two_clients_and_none_named_is_a
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::TargetAmbiguous,
-            help: Some("several clients are attached; name the target client".to_string()),
+            help: Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
         }
     );
     assert_eq!(
@@ -25721,7 +25722,7 @@ fn an_external_floating_pane_resize_acts_for_the_named_client() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::TargetAmbiguous,
-            help: Some("several clients are attached; name the target client".to_string()),
+            help: Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
         }
     );
     let stranger_client_id = ClientId::new();
@@ -27336,7 +27337,7 @@ fn an_external_move_and_pin_change_only_the_named_clients_view() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::TargetAmbiguous,
-            help: Some("several clients are attached; name the target client".to_string()),
+            help: Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
         }
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);
@@ -28618,7 +28619,7 @@ fn an_external_minimize_acts_for_the_named_client_only() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::TargetAmbiguous,
-            help: Some("several clients are attached; name the target client".to_string()),
+            help: Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
         }
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);

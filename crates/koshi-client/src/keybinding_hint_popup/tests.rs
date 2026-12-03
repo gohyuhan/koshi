@@ -180,7 +180,7 @@ fn the_toggle_opens_the_popup_over_normal_mode_with_its_keys_first_and_closes_it
     );
     assert_eq!(
         get_first_popup_binding(&client),
-        build_binding_cell("Ctrl+l", "Lock")
+        build_binding_cell("Tab", "Next Tab")
     );
     assert_eq!(
         client
@@ -452,8 +452,8 @@ fn a_resize_builds_the_rows_again_for_the_new_text_width_and_scrolls_over_them()
         vec![
             build_mode_heading_row("Normal", true),
             build_mode_heading_row("(current)", true),
-            build_one_binding_row(build_binding_cell("Ctrl+", "Lock")),
-            build_one_binding_row(build_binding_cell("l", "")),
+            build_one_binding_row(build_binding_cell("Tab", "Next")),
+            build_one_binding_row(build_binding_cell("", "Tab")),
         ]
     );
     let narrow_row_count = count_popup_rows(&client);

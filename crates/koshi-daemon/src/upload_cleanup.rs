@@ -22,11 +22,8 @@ use koshi_ipc::transfer::TransferId;
 use koshi_runtime::upload_receiver::{
     delete_upload_record, find_finished_folder_name, format_staging_folder_name,
     format_staging_record_name, parse_upload_folder_name, UploadFolderName,
+    STAGING_FOLDER_LIFETIME_DURATION,
 };
-
-/// How long a staging folder that no connection locks stays after its record
-/// was written: 1 day.
-pub(crate) const STAGING_FOLDER_LIFETIME_DURATION: Duration = Duration::from_secs(86_400);
 
 /// The seconds in one day of `upload-cleanup-days`.
 const SECONDS_PER_DAY: u64 = 86_400;

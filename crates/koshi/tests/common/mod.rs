@@ -953,7 +953,10 @@ pub fn read_client_output_text(running_client: &mut RunningClient) -> String {
 /// thread of its own. For each frame of `answer_frames`, in order, the thread
 /// reads one client frame, then sends that answer frame. A connection ends
 /// after the last answer, or at the first handshake, read or write that fails,
-/// and the thread then accepts the next one. The thread ends when an accept
+/// and the thread then accepts the next one. After the last answer, a thread
+/// of the connection's own closes it with
+/// [`tls::close_tcp_stream_after_last_frame`], waiting at most
+/// [`WAIT_DURATION`] for the client to close. The thread ends when an accept
 /// fails.
 ///
 /// Returns the server's address and the fingerprint of its certificate.
@@ -1009,7 +1012,8 @@ pub fn spawn_scripted_remote_server(
 /// Run the TLS handshake on `socket` with `server_config`, then, for each frame
 /// of `answer_frames` in order, read one client frame and send that answer
 /// frame. Returns after the last answer, or at the first handshake, read or
-/// write that fails.
+/// write that fails. After the last answer, a thread of its own closes the
+/// connection with [`tls::close_tcp_stream_after_last_frame`].
 fn serve_stand_in_connection(
     mut socket: TcpStream,
     server_config: &Arc<ServerConfig>,
@@ -1022,6 +1026,7 @@ fn serve_stand_in_connection(
     if tls::run_tls_handshake(&mut tls_connection, &mut socket, handshake_deadline).is_err() {
         return;
     }
+    let closing_socket = socket.try_clone().expect("the test socket is duplicated");
     let (tls_reader, tls_writer) =
         tls::split_tls_stream(tls_connection, socket).expect("the TLS stream splits");
     let (mut frame_reader, mut frame_writer) =
@@ -1033,6 +1038,9 @@ fn serve_stand_in_connection(
             return;
         }
     }
+    std::thread::spawn(move || {
+        tls::close_tcp_stream_after_last_frame(&closing_socket, WAIT_DURATION);
+    });
 }
 
 /// A saved server named `server_name` at `server_address`, holding

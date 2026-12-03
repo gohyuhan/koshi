@@ -3,14 +3,13 @@
 //!
 //! Idle view groups every top-level hint under one human modifier header such
 //! as `Ctrl +` or `Alt +`; keys with the same action label fold into one ribbon.
-//! One-character key names in a ribbon join with nothing (`←↓↑→`, `hjkl`); a
-//! ribbon that holds a longer name puts `|` between every two (`ENTER|f`).
-//! A modifier-less key (bare `Tab`) is its own opener and wears the header
-//! style itself.
-//! Groups read `Ctrl`, `Alt`, no modifier, `Ctrl+Shift`, `Shift`, `Super`,
+//! Every two key names in a ribbon are separated by `|`: `h|j|k|l`, `←|→`,
+//! `ENTER|f`. A modifier-less key (bare `Tab`) is its own opener and wears the
+//! header style itself.
+//! Groups read no modifier, `Ctrl`, `Alt`, `Ctrl+Shift`, `Shift`, `Super`,
 //! then every other set; a group holding a pinned hint reads first. Inside a
 //! group, keys read pinned first, then by hint tier (`Essential`,
-//! `Navigation`, `Other`), then arrows `←↓↑→`, then by key name. A prefix
+//! `Navigation`, `Other`), then arrows `←`, `↓`, `↑`, `→`, then by key name. A prefix
 //! key takes the first tier among the bindings under it: `<C-p>` reads
 //! `Essential` because `<C-p> n` fires `core:new-pane`.
 //! Pending view paints the pressed prefix as an accent breadcrumb, then shows
@@ -576,28 +575,24 @@ fn build_action_ribbon(
     ])
 }
 
-/// Every key name of a ribbon in one text. When each name is one character,
-/// the names join with nothing: `←↓↑→`, `hjkl`. When any name is longer, a
-/// `|` separates every two names: `ENTER` and `f` read `ENTER|f`.
+/// Every key name of a ribbon in one text, with `|` between every two names.
+/// `h`, `j`, `k` and `l` give `h|j|k|l`; `←` and `→` give `←|→`; `/` and `h`
+/// give `/|h`; `PageUp` and `PageDown` give `PageUp|PageDown`.
 pub(crate) fn format_ribbon_key_text(keys: &[Key]) -> String {
     list_ribbon_key_text_pieces(keys).concat()
 }
 
 /// The key names of `keys` as [`format_ribbon_key_text`] joins them, one
-/// piece per key: each name but the last ends in `|`, and no name does when
-/// every name is one character. `PageUp` and `PageDown` give `PageUp|` and
-/// `PageDown`; `←` and `→` give `←` and `→`.
+/// piece per key: each name but the last ends in `|`. `PageUp` and `PageDown`
+/// give `PageUp|` and `PageDown`; `←` and `→` give `←|` and `→`.
 pub(crate) fn list_ribbon_key_text_pieces(keys: &[Key]) -> Vec<String> {
     let key_names: Vec<String> = keys.iter().map(|key| format_key_name(*key)).collect();
-    let is_every_key_name_one_character = key_names
-        .iter()
-        .all(|key_name| key_name.chars().count() == 1);
     let last_key_name_index = key_names.len().saturating_sub(1);
     key_names
         .into_iter()
         .enumerate()
         .map(|(key_name_index, key_name)| {
-            if is_every_key_name_one_character || key_name_index == last_key_name_index {
+            if key_name_index == last_key_name_index {
                 key_name
             } else {
                 format!("{key_name}|")
@@ -643,15 +638,15 @@ pub(crate) fn format_key_name(key: Key) -> String {
     }
 }
 
-/// Orders modifier groups: `Ctrl`, `Alt`, no modifier, `Ctrl+Shift`,
-/// `Shift`, `Super`, then every other set by its bit pattern.
+/// Orders modifier groups: no modifier, `Ctrl`, `Alt`, `Ctrl+Shift`, `Shift`,
+/// `Super`, then every other set by its bit pattern.
 fn compute_modifier_sort_rank(modifier_flags: BindingModifierFlags) -> u16 {
     const CTRL_SHIFT: BindingModifierFlags =
         BindingModifierFlags::CTRL.union(BindingModifierFlags::SHIFT);
     match modifier_flags {
-        BindingModifierFlags::CTRL => 0,
-        BindingModifierFlags::ALT => 1,
-        BindingModifierFlags::NONE => 2,
+        BindingModifierFlags::NONE => 0,
+        BindingModifierFlags::CTRL => 1,
+        BindingModifierFlags::ALT => 2,
         CTRL_SHIFT => 3,
         BindingModifierFlags::SHIFT => 4,
         BindingModifierFlags::SUPER => 5,

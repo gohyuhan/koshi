@@ -825,7 +825,7 @@ then left to right. Three blank cells separate two columns:
  Ctrl+q  Quit
 
  Normal › Ctrl+p PANE
- ←↓↑→  Focus Pane    x  Close Pane
+ ←|↓|↑|→  Focus Pane    x  Close Pane
  n     New Pane
 ```
  The popup lists keys that the hint bar
@@ -848,7 +848,10 @@ While the popup is open, the tabline shows the tag `KEYBINDINGS`, and the
 - A paste closes the popup, and no pane gets the text.
 - A click outside the popup closes it. The same click then acts as it does
   with no popup. A click inside the popup does nothing.
-- Any other client action, such as `<A-n>`, closes the popup first.
+- A key that the popup binds nothing to closes the popup and does nothing
+  else: `<A-n>` closes the popup, and the notification center stays closed.
+- A client action that `koshi actions run` requests, such as `koshi actions
+  run core:toggle-notification-center`, closes the popup, then runs.
 
 The popup stays open when the lock mode changes, when the link to the session
 is lost, and when the terminal loses focus. Its sections then follow the new

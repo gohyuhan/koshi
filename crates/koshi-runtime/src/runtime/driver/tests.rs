@@ -16,6 +16,7 @@ use crate::runtime::pty_inbox::InboxSink;
 use koshi_core::action::ActionReference;
 use koshi_core::attention::AttentionReason;
 use koshi_core::client::ClientOrigin;
+use koshi_core::client::TerminalFocus;
 use koshi_core::command::{
     ClosePaneArgs, Command, CommandEnvelope, CommandSource, FocusPaneArgs, FocusTarget,
     LockModeArgs, MoveFloatingPaneArgs, ScrollPaneArgs, ToggleLockModeArgs, WriteToPaneArgs,
@@ -33,7 +34,6 @@ use koshi_core::mouse::{MouseButton, MouseInput, MouseKind};
 use koshi_core::process::{PtySize, SpawnSpec};
 use koshi_ipc::protocol::{FiredAction, PaintedInputView};
 use koshi_pty::backend::state::PtyBackend;
-use koshi_session::client::TerminalFocus;
 use koshi_terminal::engine::TerminalEngine;
 use koshi_test_support::fake_pty::FakePtyBackend;
 use koshi_test_support::fixtures::build_key_input_for_chord;

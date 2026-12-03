@@ -2,7 +2,7 @@
 //! frame that names several files, and for the receiver failure a sender
 //! reads after a write fails.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use koshi_ipc::transfer::decode_transfer_chunk_frame;
 use koshi_ipc::transport::ReceivedFrame;
@@ -312,4 +312,38 @@ fn two_readers_of_one_held_file_each_read_their_own_bytes() {
     assert_eq!(&first_bytes, b"ab");
     assert_eq!(&second_bytes, b"abc");
     assert_eq!(&next_first_bytes, b"cd");
+}
+
+#[test]
+fn a_chunk_write_that_runs_out_of_time_ends_the_transfer_without_reading_the_receiver() {
+    let transfer_inventory = build_held_bytes_inventory("report.bin", vec![7u8; 32 * 1024 * 1024])
+        .expect("an inventory");
+    let (_receiver_connection, sender_connection) =
+        koshi_test_support::fixtures::connect_test_socket_pair();
+    let (mut frame_reader, mut frame_writer) = sender_connection.split();
+    frame_writer.set_idle_timeout(Some(Duration::from_millis(300)));
+    frame_reader.set_idle_timeout(Some(Duration::from_secs(5)));
+
+    let send_started_at = Instant::now();
+    let send_result = send_transfer_files(
+        &mut frame_reader,
+        &mut frame_writer,
+        &transfer_inventory,
+        vec![0],
+        &AtomicBool::new(false),
+        &WorkProgress::default(),
+        |_| {},
+    );
+    let send_duration = send_started_at.elapsed();
+
+    assert_eq!(
+        send_result,
+        Err(TransferSendError::LinkEnded {
+            error_detail: "ipc transport error: this step ran out of time".to_string(),
+        })
+    );
+    assert!(
+        send_duration < Duration::from_secs(2),
+        "the send returned after {send_duration:?}"
+    );
 }

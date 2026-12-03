@@ -121,6 +121,9 @@ pub struct Surface {
 ///   it fails to decode. Its `Local` arm carries `is_same_user`: whether the
 ///   client runs as the user who started the session. 5 wrote `Local` with no
 ///   field.
+/// - Each client of a `Discovery` answer carries `terminal_focus`:
+///   `Unreported`, `Focused` or `Unfocused`, and a row without it fails to
+///   decode. 5 has no such field.
 /// - The Hello carries `remote_caller`: the caller on another machine the
 ///   router opened the connection for, with `granted_identity`,
 ///   `grant_token_hash`, `has_whole_machine_grant` and `transfer_ticket`, or
