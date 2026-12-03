@@ -1,6 +1,7 @@
 //! The cell grid: the 2-D array of [`Cell`]s backing one screen buffer.
 
 use std::cmp::min;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -638,6 +639,26 @@ impl GridRow {
         self.row_metadata = RowMetadata::default();
     }
 
+    /// The cells that carry a Kitty placeholder or a native image fragment, as
+    /// `(column, continuation tail)` pairs by rising column. A plain-text row
+    /// gives none. A row that keeps a snapshot reads them from the snapshot, and
+    /// any other row reads its written cells.
+    fn list_image_cell_extras(&self) -> Vec<(u16, &CellExtra)> {
+        if self.plain_row_style.is_some() {
+            return Vec::new();
+        }
+        if let Some(row_snapshot) = self.published_row_snapshot.get() {
+            return row_snapshot.list_image_cell_extras();
+        }
+        self.cells[..self.written_cell_count]
+            .iter()
+            .enumerate()
+            .filter_map(|(column_index, cell)| {
+                Some((column_index as u16, cell.get_image_cell_extra()?))
+            })
+            .collect()
+    }
+
     /// The row's snapshot: the one the last frame took when nothing changed
     /// the row since, or a new one, which the row keeps.
     fn get_row_snapshot(&self) -> Arc<RowSnapshot> {
@@ -658,10 +679,17 @@ impl GridRow {
     }
 
     /// A new snapshot of the row's cells and metadata, encoded into
-    /// `encoded_row_bytes`.
+    /// `encoded_row_bytes`. A row whose blanks are in the default style passes
+    /// only its written cells to the encoder, which pads the row with default
+    /// blanks to its column count.
     fn encode_row_snapshot(&self, encoded_row_bytes: Vec<u8>) -> RowSnapshot {
+        let encoded_cells = if self.blank_fill_style == Style::default() {
+            &self.cells[..self.written_cell_count]
+        } else {
+            &self.cells[..]
+        };
         RowSnapshot::from_padded_row_cells(
-            &self.cells,
+            encoded_cells,
             u16::try_from(self.cells.len()).expect("a row holds at most 65 535 cells"),
             self.plain_row_style,
             self.row_metadata,
@@ -684,7 +712,7 @@ impl Eq for GridRow {}
 pub struct Grid {
     /// The rows, top to bottom. Every operation that adds, removes, or
     /// reorders rows moves each row's metadata with its cells.
-    rows: Vec<GridRow>,
+    rows: VecDeque<GridRow>,
 }
 
 impl Grid {
@@ -764,7 +792,7 @@ impl Grid {
     pub fn get_grid_dimensions(&self) -> (u16, u16) {
         (
             self.rows.len() as u16,
-            self.rows.first().map_or(0, |grid_row| grid_row.cells.len()) as u16,
+            self.rows.front().map_or(0, |grid_row| grid_row.cells.len()) as u16,
         )
     }
 
@@ -809,6 +837,14 @@ impl Grid {
         self.rows
             .get(row_index as usize)
             .map(GridRow::get_row_snapshot)
+    }
+
+    /// Every row's image cells, top to bottom, as `(column, continuation tail)`
+    /// pairs by rising column.
+    pub(crate) fn list_row_image_cell_extras(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Vec<(u16, &CellExtra)>> {
+        self.rows.iter().map(GridRow::list_image_cell_extras)
     }
 
     /// Every row's snapshot, top to bottom, as
@@ -991,7 +1027,8 @@ impl Grid {
         if removed_row_count == 0 {
             return;
         }
-        let band_rows = &mut self.rows[usize::from(first_row_index)..=usize::from(last_row_index)];
+        let band_rows = &mut self.rows.make_contiguous()
+            [usize::from(first_row_index)..=usize::from(last_row_index)];
         let band_row_count = band_rows.len();
         for source_row_index in removed_row_count..band_row_count {
             let (upper_rows, lower_rows) = band_rows.split_at_mut(source_row_index);
@@ -1039,7 +1076,8 @@ impl Grid {
         if inserted_row_count == 0 {
             return;
         }
-        let band_rows = &mut self.rows[usize::from(first_row_index)..=usize::from(last_row_index)];
+        let band_rows = &mut self.rows.make_contiguous()
+            [usize::from(first_row_index)..=usize::from(last_row_index)];
         let band_row_count = band_rows.len();
         for destination_row_index in (inserted_row_count..band_row_count).rev() {
             let (upper_rows, lower_rows) = band_rows.split_at_mut(destination_row_index);
@@ -1082,10 +1120,18 @@ impl Grid {
 
         // Never remove more lines than the band holds.
         let removed_line_count = min(delete_row_count, last_row_index - first_row_index + 1);
-        let band_rows = &mut self.rows[usize::from(first_row_index)..=usize::from(last_row_index)];
-        let band_row_count = band_rows.len();
-        band_rows.rotate_left(usize::from(removed_line_count));
-        for recycled_row in &mut band_rows[band_row_count - usize::from(removed_line_count)..] {
+        let removed_row_count = usize::from(removed_line_count);
+        let band_row_range = usize::from(first_row_index)..=usize::from(last_row_index);
+        if first_row_index == 0 && usize::from(last_row_index) + 1 == self.rows.len() {
+            self.rows.rotate_left(removed_row_count);
+        } else {
+            self.rows.make_contiguous()[band_row_range].rotate_left(removed_row_count);
+        }
+        let first_recycled_row_index = usize::from(last_row_index) + 1 - removed_row_count;
+        for recycled_row in self
+            .rows
+            .range_mut(first_recycled_row_index..=usize::from(last_row_index))
+        {
             recycled_row.reset_to_blank(fill_style);
         }
         if removed_line_count > 0 {
@@ -1125,9 +1171,18 @@ impl Grid {
 
         // Never insert more lines than the band can hold.
         let inserted_line_count = min(insert_row_count, last_row_index - first_row_index + 1);
-        let band_rows = &mut self.rows[usize::from(first_row_index)..=usize::from(last_row_index)];
-        band_rows.rotate_right(usize::from(inserted_line_count));
-        for recycled_row in &mut band_rows[..usize::from(inserted_line_count)] {
+        let inserted_row_count = usize::from(inserted_line_count);
+        let band_row_range = usize::from(first_row_index)..=usize::from(last_row_index);
+        if first_row_index == 0 && usize::from(last_row_index) + 1 == self.rows.len() {
+            self.rows.rotate_right(inserted_row_count);
+        } else {
+            self.rows.make_contiguous()[band_row_range].rotate_right(inserted_row_count);
+        }
+        let first_recycled_row_index = usize::from(first_row_index);
+        for recycled_row in self
+            .rows
+            .range_mut(first_recycled_row_index..first_recycled_row_index + inserted_row_count)
+        {
             recycled_row.reset_to_blank(fill_style);
         }
         // The row above the band and the band's bottom row both end hard:
@@ -1171,7 +1226,7 @@ impl<'de> Deserialize<'de> for Grid {
         Deserializer: DeserializerTrait<'de>,
     {
         let grid_fields = GridFields::deserialize(deserializer)?;
-        let rows: Vec<GridRow> = grid_fields
+        let rows: VecDeque<GridRow> = grid_fields
             .rows
             .into_iter()
             .map(|row_snapshot| {
@@ -1183,7 +1238,7 @@ impl<'de> Deserialize<'de> for Grid {
                 grid_row
             })
             .collect();
-        let column_count = rows.first().map_or(0, |grid_row| grid_row.cells.len());
+        let column_count = rows.front().map_or(0, |grid_row| grid_row.cells.len());
         if rows
             .iter()
             .any(|grid_row| grid_row.cells.len() != column_count)

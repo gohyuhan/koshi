@@ -61,7 +61,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 
-use koshi_core::varint::{read_varint, write_varint, VarintError, MAX_VARINT_BYTE_COUNT};
+use koshi_core::varint::{read_varint, write_varint, VarintError};
 
 use crate::grid::state::{count_row_content_cells, Cell, RowEnd, MAX_GRAPHEME_CONTINUATION_COUNT};
 use crate::style::{AttributeFlags, Color, Style};
@@ -467,7 +467,8 @@ fn encode_row_cells_with_buffers(
 
     let body_byte_count = head_bytes.len() + run_bytes.len();
     encoded_row_bytes.clear();
-    encoded_row_bytes.reserve(MAX_VARINT_BYTE_COUNT + body_byte_count);
+    encoded_row_bytes
+        .reserve_exact(compute_varint_byte_count(body_byte_count as u64) + body_byte_count);
     write_varint(body_byte_count as u64, encoded_row_bytes);
     encoded_row_bytes.extend_from_slice(head_bytes);
     encoded_row_bytes.extend_from_slice(run_bytes);
@@ -956,7 +957,8 @@ pub(crate) fn repad_encoded_row(
         + compute_varint_byte_count(u64::from(repadded_trailing_blank_count))
         + style_and_run_bytes.len();
     repadded_row_bytes.clear();
-    repadded_row_bytes.reserve(MAX_VARINT_BYTE_COUNT + body_byte_count);
+    repadded_row_bytes
+        .reserve_exact(compute_varint_byte_count(body_byte_count as u64) + body_byte_count);
     write_varint(body_byte_count as u64, repadded_row_bytes);
     write_varint(u64::from(column_count), repadded_row_bytes);
     write_varint(row_end_code, repadded_row_bytes);

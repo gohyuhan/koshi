@@ -18,7 +18,6 @@ use crate::graphics::{
     DecodedAnimation, GraphicsProtocol, ImageAction, ImageDimension, ImageRecord,
     MAX_IMAGE_SIDE_PIXEL_COUNT,
 };
-use crate::grid::row_snapshot::RowSnapshot;
 use crate::grid::state::{Cell, CellExtra, Grid, ImagePlaceholder};
 use crate::style::Style;
 
@@ -3150,8 +3149,8 @@ impl TerminalState {
         history
             .iter()
             .skip(history.len().saturating_sub(scrolled_row_count))
-            .map(|row_snapshot| list_history_row_image_cells(row_snapshot))
-            .chain(self.primary.list_row_cells().map(list_live_row_image_cells))
+            .map(|row_snapshot| row_snapshot.list_image_cell_extras())
+            .chain(self.primary.list_row_image_cell_extras())
             .take(usize::from(row_count))
             .collect()
     }
@@ -4338,33 +4337,9 @@ impl ResolvedPlaceholder {
     }
 }
 
-/// The cells of `row_cells` that carry image data, as `(column, continuation
-/// tail)` pairs by rising column.
-fn list_live_row_image_cells(row_cells: &[Cell]) -> Vec<(u16, &CellExtra)> {
-    row_cells
-        .iter()
-        .enumerate()
-        .filter_map(|(column_index, cell)| {
-            Some((column_index as u16, cell.get_image_cell_extra()?))
-        })
-        .collect()
-}
-
-/// The image cells of the history row `row_snapshot`, as `(column,
-/// continuation tail)` pairs by rising column.
-fn list_history_row_image_cells(row_snapshot: &RowSnapshot) -> Vec<(u16, &CellExtra)> {
-    row_snapshot
-        .list_image_cells()
-        .iter()
-        .map(|image_cell| (image_cell.column_index, &image_cell.cell_extra))
-        .collect()
-}
-
 /// The image cells of every row of `grid`, top to bottom.
 fn list_grid_image_rows(grid: &Grid) -> Vec<Vec<(u16, &CellExtra)>> {
-    grid.list_row_cells()
-        .map(list_live_row_image_cells)
-        .collect()
+    grid.list_row_image_cell_extras().collect()
 }
 
 /// The resolved placeholder of each cell of `row_image_cells` that holds one,
@@ -4472,10 +4447,7 @@ fn find_primary_placeholder_anchor(
                 i128::from(absolute_scrollback_line_count) - i128::from(live_scrollback_line_count),
             )
             .ok()?;
-            Some((
-                relative_row_index,
-                list_history_row_image_cells(row_snapshot),
-            ))
+            Some((relative_row_index, row_snapshot.list_image_cell_extras()))
         });
     let live_rows = (0_i64..).zip(list_grid_image_rows(&terminal_state.primary));
     find_placeholder_anchor_in_rows(kitty_image, retained_history_rows.chain(live_rows))
