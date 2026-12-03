@@ -549,11 +549,44 @@ fn a_stop_before_the_upload_ends_its_connection_before_the_open_request_goes_out
 
     assert_eq!(
         send_result,
-        Err(UploadSendError::Sending(TransferSendError::LinkEnded {
-            error_detail: "ipc peer disconnected".to_string(),
-        }))
+        Err(UploadSendError::Sending(TransferSendError::Stopped))
     );
     assert_eq!(received_upload, ReceivedUpload::default());
+}
+
+#[test]
+fn a_stop_while_the_sender_waits_for_the_open_answer_gives_stopped() {
+    let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
+    let upload_inventory = build_single_file_inventory(drop_root.path(), b"abc");
+    let (sender_connection, mut receiver_connection) = connect_test_socket_pair();
+    let transfer_stop = TransferStop::default();
+    transfer_stop.register_attempt_connection_closer(
+        sender_connection
+            .create_connection_closer()
+            .expect("take the connection closer"),
+    );
+    let (mut frame_reader, frame_writer) = sender_connection.split();
+
+    let send_result = std::thread::scope(|thread_scope| {
+        thread_scope.spawn(|| {
+            let _: IncomingRequest = receiver_connection.recv().expect("read the OpenUpload");
+            transfer_stop.stop();
+        });
+        send_upload(
+            &mut frame_reader,
+            frame_writer,
+            TransferId::from_bytes([7; 32]),
+            &upload_inventory,
+            None,
+            &transfer_stop,
+            |_| {},
+        )
+    });
+
+    assert_eq!(
+        send_result,
+        Err(UploadSendError::Sending(TransferSendError::Stopped))
+    );
 }
 
 #[test]
