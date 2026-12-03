@@ -254,7 +254,7 @@ fn list_server_version_rows_in_runtime_directory(
     let answer_deadline = Instant::now() + ipc_client::SERVER_ANSWER_TIMEOUT_DURATION;
     let census_plan =
         discovery::plan_session_census(runtime_directory, shared_sessions_base_directory);
-    discovery::print_census_gap_notes(&census_plan);
+    discovery::print_gap_notes(&discovery::list_census_gap_notes(&census_plan));
     for duplicated_session in &census_plan.duplicated_sessions {
         server_version_rows.push(ServerVersionRow::from_version_probe(
             ServerKind::Session,

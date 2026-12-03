@@ -1949,12 +1949,19 @@ fn every_two_key_names_of_a_ribbon_are_separated_by_a_bar() {
         "PageUp|PageDown"
     );
     assert_eq!(
-        list_ribbon_key_text_pieces(&[
-            Key::Named(NamedKey::PageUp),
-            Key::Named(NamedKey::PageDown),
-            Key::Char('f'),
-        ]),
+        list_ribbon_key_text_pieces(
+            "",
+            &[
+                Key::Named(NamedKey::PageUp),
+                Key::Named(NamedKey::PageDown),
+                Key::Char('f'),
+            ]
+        ),
         vec!["PageUp|", "PageDown|", "f"]
+    );
+    assert_eq!(
+        list_ribbon_key_text_pieces("Alt", &[Key::Char('/'), Key::Char('h')]),
+        vec!["Alt+", "/|", "Alt+", "h"]
     );
 }
 

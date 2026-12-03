@@ -463,6 +463,27 @@ fn bindings_fill_every_column_that_fits_top_to_bottom_then_left_to_right() {
 }
 
 #[test]
+fn each_key_of_a_ribbon_shows_its_own_modifiers() {
+    let keymap_hints = build_keymap_hints(
+        vec![
+            build_hint_binding(&[build_chord(BindingModifierFlags::ALT, '/')], "Toggle"),
+            build_hint_binding(&[build_chord(BindingModifierFlags::ALT, 'h')], "Toggle"),
+        ],
+        &[],
+    );
+
+    let popup_content = build_keybinding_hint_popup_content(&[("normal", &keymap_hints)], 40);
+
+    assert_eq!(
+        popup_content.rows,
+        vec![
+            build_mode_heading_row("Normal (current)", true),
+            build_bindings_row(11, 19, vec![build_binding_cell("Alt+/|Alt+h", "Toggle")]),
+        ]
+    );
+}
+
+#[test]
 fn a_binding_wider_than_the_text_width_puts_its_section_in_one_wrapped_column() {
     let keymap_hints = build_keymap_hints(
         vec![
@@ -490,7 +511,8 @@ fn a_binding_wider_than_the_text_width_puts_its_section_in_one_wrapped_column() 
             build_bindings_row(5, 12, vec![build_binding_cell("BACKS", "e")]),
             build_bindings_row(5, 12, vec![build_binding_cell("PACE", "Word")]),
             build_bindings_row(5, 12, vec![build_binding_cell("Alt+", "Focus")]),
-            build_bindings_row(5, 12, vec![build_binding_cell("h|l", "")]),
+            build_bindings_row(5, 12, vec![build_binding_cell("h|", "")]),
+            build_bindings_row(5, 12, vec![build_binding_cell("Alt+l", "")]),
         ]
     );
 }

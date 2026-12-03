@@ -2393,7 +2393,7 @@ fn a_path_gone_when_it_is_measured_counts_no_byte() {
 fn doctor_names_each_attached_client_whose_terminal_focus_is_unreported() {
     let root_directory = TempDir::new().expect("make a temporary folder");
     let mut doctor_context = build_doctor_context(root_directory.path());
-    doctor_context.attached_clients = Some(Ok(AttachedClientCensus {
+    doctor_context.attached_clients = Some(AttachedClientCensus {
         session_clients: vec![
             (
                 "work".to_string(),
@@ -2412,8 +2412,9 @@ fn doctor_names_each_attached_client_whose_terminal_focus_is_unreported() {
                 build_attached_client("host-2", 2, TerminalFocus::Unreported),
             ),
         ],
-        incomplete_listing_error: None,
-    }));
+        unasked_session_count: 0,
+        unread_path_count: 0,
+    });
 
     assert_eq!(
         check_terminal_focus(&doctor_context),
@@ -2439,28 +2440,66 @@ fn doctor_names_each_attached_client_whose_terminal_focus_is_unreported() {
 }
 
 #[test]
-fn doctor_terminal_focus_names_the_sessions_that_did_not_answer() {
+fn doctor_terminal_focus_counts_the_one_session_that_did_not_answer_with_no_help() {
     let root_directory = TempDir::new().expect("make a temporary folder");
     let mut doctor_context = build_doctor_context(root_directory.path());
-    doctor_context.attached_clients = Some(Ok(AttachedClientCensus {
+    doctor_context.attached_clients = Some(AttachedClientCensus {
         session_clients: vec![(
             "work".to_string(),
             build_attached_client("alice", 0, TerminalFocus::Focused),
         )],
-        incomplete_listing_error: Some(
-            "this listing is incomplete: 1 running session did not answer".to_string(),
-        ),
-    }));
+        unasked_session_count: 1,
+        unread_path_count: 0,
+    });
 
     assert_eq!(
         check_terminal_focus(&doctor_context),
-        vec![DoctorOutcome::build_warning_outcome(
-            "this listing is incomplete: 1 running session did not answer; the clients of those \
-             sessions were not checked"
+        vec![DoctorOutcome {
+            verdict: Verdict::Warn,
+            reason: "1 running session did not answer, so the clients attached to it were not \
+                     checked"
                 .to_string(),
-            "run: koshi doctor",
-        )]
+            help: None,
+            detail: None,
+        }]
     );
+}
+
+#[test]
+fn doctor_terminal_focus_counts_unanswered_sessions_and_unread_paths_in_one_warning() {
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let mut doctor_context = build_doctor_context(root_directory.path());
+    doctor_context.attached_clients = Some(AttachedClientCensus {
+        session_clients: Vec::new(),
+        unasked_session_count: 2,
+        unread_path_count: 3,
+    });
+
+    assert_eq!(
+        check_terminal_focus(&doctor_context),
+        vec![DoctorOutcome {
+            verdict: Verdict::Warn,
+            reason: "2 running sessions did not answer, so the clients attached to them were \
+                     not checked; 3 paths could not be read, so the sessions under them and \
+                     their clients were not checked"
+                .to_string(),
+            help: None,
+            detail: None,
+        }]
+    );
+}
+
+#[test]
+fn unchecked_client_clauses_name_one_unread_path_alone() {
+    assert_eq!(
+        list_unchecked_client_clauses(0, 1),
+        vec![
+            "1 path could not be read, so the sessions under it and their clients were not \
+              checked"
+                .to_string()
+        ]
+    );
+    assert_eq!(list_unchecked_client_clauses(0, 0), Vec::<String>::new());
 }
 
 #[test]

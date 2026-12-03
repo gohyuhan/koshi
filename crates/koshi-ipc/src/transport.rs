@@ -67,6 +67,8 @@
 //! the stream. A caller that writes and closes its end before the listener
 //! accepts still has its bytes read once the listener accepts.
 
+#[cfg(windows)]
+use std::cell::{Cell, RefCell};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::net::Shutdown;
@@ -75,6 +77,8 @@ use std::ops::Deref;
 use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+#[cfg(windows)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
@@ -104,8 +108,8 @@ use serde::Serialize;
 use widestring::{U16CStr, U16CString};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
-    LocalFree, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
+    DuplicateHandle, LocalFree, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
@@ -130,11 +134,11 @@ use windows_sys::Win32::System::Pipes::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, QueueUserAPC,
+    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_SET_CONTEXT,
 };
 #[cfg(windows)]
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 
 use crate::error::IpcError;
 use crate::wire::{has_exactly_json_fields, Answer};
@@ -1252,52 +1256,242 @@ fn run_socket_step_until<StepOutput>(
     }
 }
 
-/// How often [`PipeStepCanceller`]'s thread cancels a pipe's waiting reads and
-/// writes again while a step past its deadline still runs: every 10 ms.
+/// The id the next pipe step on any thread of this process takes. Ids start
+/// at 1 and count up.
 #[cfg(windows)]
-const PIPE_CANCEL_REPEAT_INTERVAL_DURATION: Duration = Duration::from_millis(10);
+static NEXT_PIPE_STEP_ID: AtomicUsize = AtomicUsize::new(1);
+
+#[cfg(windows)]
+thread_local! {
+    /// The pipe step running on this thread, or `None` between steps.
+    static RUNNING_PIPE_STEP: Cell<Option<PipeStep>> = const { Cell::new(None) };
+    /// This thread's own handle with the `THREAD_SET_CONTEXT` right, opened
+    /// at the thread's first pipe step and closed when the thread ends.
+    static PIPE_STEP_THREAD_HANDLE: RefCell<Option<OwnedHandle>> = const { RefCell::new(None) };
+}
 
 /// A named pipe's handle, carried to the thread of a [`PipeStepCanceller`]
-/// and held by a [`PipeReadWatch`].
+/// and held by a [`PipeReadWatch`] and by the pipe step running on a thread.
 #[cfg(windows)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PipeHandle(HANDLE);
 
 // SAFETY: a pipe handle names a kernel object; any thread of the process may
-// pass it to `CancelIoEx`.
+// hold it. Only the thread that runs a step on the pipe passes it to
+// `CancelIo`.
 #[cfg(windows)]
 unsafe impl Send for PipeHandle {}
 
-// SAFETY: the handle is only ever passed by value to `CancelIoEx`, which any
-// thread may call at the same time as another.
+// SAFETY: the handle is only ever copied and passed by value to `CancelIo`.
 #[cfg(windows)]
 unsafe impl Sync for PipeHandle {}
+
+/// A thread's own handle with the `THREAD_SET_CONTEXT` right, as
+/// `PIPE_STEP_THREAD_HANDLE` holds it.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PipeStepThreadHandle(HANDLE);
+
+// SAFETY: a thread handle names a kernel object; any thread of the process
+// may pass it to `QueueUserAPC`.
+#[cfg(windows)]
+unsafe impl Send for PipeStepThreadHandle {}
+
+// SAFETY: the handle is only ever passed by value to `QueueUserAPC`, which
+// any thread may call at the same time as another.
+#[cfg(windows)]
+unsafe impl Sync for PipeStepThreadHandle {}
+
+/// One read or write on a named pipe, as `RUNNING_PIPE_STEP` holds it on the
+/// thread that runs it.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PipeStep {
+    /// The pipe the step reads or writes.
+    pipe_handle: PipeHandle,
+    /// The step's id, from `NEXT_PIPE_STEP_ID`.
+    step_id: usize,
+}
+
+/// What another thread cancels one pipe step with
+/// ([`queue_pipe_step_cancel`]): the thread that runs the step, and the
+/// step's id.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PipeStepTarget {
+    /// The thread that runs the step.
+    thread_handle: PipeStepThreadHandle,
+    /// The step's id, from `NEXT_PIPE_STEP_ID`.
+    step_id: usize,
+}
+
+/// The pipe step recorded as running on this thread from [`start_pipe_step`]
+/// until the guard that recorded it drops.
+#[cfg(windows)]
+struct PipeStepGuard {
+    /// What cancels the step.
+    pipe_step_target: PipeStepTarget,
+    /// Whether this guard recorded the step, and clears it when it drops.
+    is_recording_guard: bool,
+}
+
+#[cfg(windows)]
+impl Drop for PipeStepGuard {
+    /// Clear the step this guard recorded. A guard that found the step
+    /// already running clears nothing.
+    fn drop(&mut self) {
+        if self.is_recording_guard {
+            RUNNING_PIPE_STEP.with(|running_pipe_step| running_pipe_step.set(None));
+        }
+    }
+}
+
+/// Record a step on `pipe_handle` as running on this thread, and return the
+/// guard that holds what cancels it. A step already running on this thread
+/// keeps its id: a read under a deadline that also runs through the pipe's
+/// read direction is one step.
+///
+/// # Errors
+/// The failure of `DuplicateHandle` when this thread's own handle is opened,
+/// at the thread's first pipe step.
+#[cfg(windows)]
+fn start_pipe_step(pipe_handle: PipeHandle) -> io::Result<PipeStepGuard> {
+    let thread_handle = resolve_pipe_step_thread_handle()?;
+    if let Some(running_pipe_step) = RUNNING_PIPE_STEP.with(Cell::get) {
+        return Ok(PipeStepGuard {
+            pipe_step_target: PipeStepTarget {
+                thread_handle,
+                step_id: running_pipe_step.step_id,
+            },
+            is_recording_guard: false,
+        });
+    }
+    let step_id = NEXT_PIPE_STEP_ID.fetch_add(1, Ordering::Relaxed);
+    RUNNING_PIPE_STEP.with(|running_pipe_step| {
+        running_pipe_step.set(Some(PipeStep {
+            pipe_handle,
+            step_id,
+        }));
+    });
+    Ok(PipeStepGuard {
+        pipe_step_target: PipeStepTarget {
+            thread_handle,
+            step_id,
+        },
+        is_recording_guard: true,
+    })
+}
+
+/// This thread's own handle with the `THREAD_SET_CONTEXT` right, from
+/// `PIPE_STEP_THREAD_HANDLE`, opened with `DuplicateHandle` on the first
+/// call on this thread.
+///
+/// # Errors
+/// The failure of `DuplicateHandle`.
+#[cfg(windows)]
+fn resolve_pipe_step_thread_handle() -> io::Result<PipeStepThreadHandle> {
+    PIPE_STEP_THREAD_HANDLE.with(|pipe_step_thread_handle| {
+        let mut opened_thread_handle = pipe_step_thread_handle.borrow_mut();
+        if let Some(thread_handle) = opened_thread_handle.as_ref() {
+            return Ok(PipeStepThreadHandle(thread_handle.as_raw_handle()));
+        }
+        let mut duplicated_thread_handle: HANDLE = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess` and `GetCurrentThread` give pseudo
+        // handles that are always valid, and `duplicated_thread_handle` is a
+        // valid place for the new handle.
+        let is_duplicated = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                GetCurrentThread(),
+                GetCurrentProcess(),
+                &mut duplicated_thread_handle,
+                THREAD_SET_CONTEXT,
+                0,
+                0,
+            )
+        };
+        if is_duplicated == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `DuplicateHandle` succeeded, so the handle is open and
+        // owned by nothing else.
+        let thread_handle = unsafe { OwnedHandle::from_raw_handle(duplicated_thread_handle) };
+        let raw_thread_handle = PipeStepThreadHandle(thread_handle.as_raw_handle());
+        *opened_thread_handle = Some(thread_handle);
+        Ok(raw_thread_handle)
+    })
+}
+
+/// Queue [`cancel_running_pipe_step`] on the thread of `pipe_step_target`,
+/// with the step's id. The call runs when that thread next waits in an
+/// alertable wait, the wait each pipe read and write runs in.
+///
+/// The caller holds the lock under which the step is recorded as running.
+#[cfg(windows)]
+fn queue_pipe_step_cancel(pipe_step_target: PipeStepTarget) {
+    // SAFETY: the step is recorded as running under the lock the caller
+    // holds, so its thread runs, and the thread's handle in
+    // `PIPE_STEP_THREAD_HANDLE` is open.
+    unsafe {
+        QueueUserAPC(
+            Some(cancel_running_pipe_step),
+            pipe_step_target.thread_handle.0,
+            pipe_step_target.step_id,
+        )
+    };
+}
+
+/// The call [`queue_pipe_step_cancel`] queues. When the step running on this
+/// thread has the id `step_id`, `CancelIo` cancels the reads and writes this
+/// thread started on that step's pipe, and they end with
+/// `ERROR_OPERATION_ABORTED`. Any other step, or no step, is left running.
+#[cfg(windows)]
+unsafe extern "system" fn cancel_running_pipe_step(step_id: usize) {
+    let Ok(Some(running_pipe_step)) = RUNNING_PIPE_STEP.try_with(Cell::get) else {
+        return;
+    };
+    if running_pipe_step.step_id == step_id {
+        // SAFETY: the step runs on this thread, so the half that owns its
+        // pipe is borrowed, and the handle is open.
+        unsafe { CancelIo(running_pipe_step.pipe_handle.0) };
+    }
+}
 
 /// What a [`PipeStepCanceller`] and its thread share.
 #[cfg(windows)]
 #[derive(Default)]
 struct PipeStepWatch {
-    /// The deadline of the step running now, or `None` while no step under a
-    /// deadline runs.
-    running_step_deadline: Option<Instant>,
+    /// The step running now under a deadline, or `None` while no step under
+    /// a deadline runs.
+    running_deadlined_step: Option<DeadlinedPipeStep>,
     /// Set when the half is dropped; the thread then ends without touching the
     /// pipe again.
     is_half_dropped: bool,
 }
 
-/// The canceller of one named pipe half's steps: a thread that calls
-/// `CancelIoEx` on the pipe once the deadline of the step running on it
-/// passes, and again every [`PIPE_CANCEL_REPEAT_INTERVAL_DURATION`] while that
-/// step still runs.
+/// A pipe step under a deadline, as [`PipeStepWatch`] holds it.
+#[cfg(windows)]
+struct DeadlinedPipeStep {
+    /// When the step must be finished by.
+    deadline: Instant,
+    /// What cancels the step.
+    pipe_step_target: PipeStepTarget,
+    /// Set once the thread has queued the step's cancel.
+    is_cancel_queued: bool,
+}
+
+/// The canceller of one named pipe half's steps: a thread that queues the
+/// cancel of the step running on the half ([`queue_pipe_step_cancel`]) once
+/// its deadline passes.
 ///
-/// Both halves of one pipe share one handle: a cancel ends every read and
-/// write waiting on the pipe at that moment, whichever half started it.
+/// The cancel ends only that step's read or write. A read or write the other
+/// half of the same pipe waits in keeps waiting.
 ///
 /// The thread starts with the first step under a deadline, and ends once the
 /// half is dropped.
 #[cfg(windows)]
 struct PipeStepCanceller {
-    /// The pipe the thread cancels steps on.
+    /// The pipe the half's steps run on.
     pipe_handle: PipeHandle,
     /// The step running now and whether the half is dropped, with the signal
     /// that wakes the thread when either changes.
@@ -1323,8 +1517,8 @@ impl PipeStepCanceller {
     /// # Errors
     /// [`io::ErrorKind::TimedOut`] with the text `this step ran out of time`
     /// when less than 1 ms is left before the step, or when the step fails with
-    /// less than 1 ms left; otherwise the failure of starting the thread, or the
-    /// step's own failure.
+    /// less than 1 ms left; otherwise the failure of starting the thread or of
+    /// recording the step ([`start_pipe_step`]), or the step's own failure.
     fn run_pipe_step_until<StepOutput>(
         &mut self,
         deadline: Instant,
@@ -1332,9 +1526,15 @@ impl PipeStepCanceller {
     ) -> io::Result<StepOutput> {
         compute_remaining_duration_until(deadline)?;
         self.start_canceller_thread()?;
-        self.set_running_step_deadline(Some(deadline));
+        let pipe_step_guard = start_pipe_step(self.pipe_handle)?;
+        self.set_running_deadlined_step(Some(DeadlinedPipeStep {
+            deadline,
+            pipe_step_target: pipe_step_guard.pipe_step_target,
+            is_cancel_queued: false,
+        }));
         let step_outcome = run_step();
-        self.set_running_step_deadline(None);
+        self.set_running_deadlined_step(None);
+        drop(pipe_step_guard);
         if step_outcome.is_err() {
             compute_remaining_duration_until(deadline)?;
         }
@@ -1349,23 +1549,22 @@ impl PipeStepCanceller {
         if self.is_thread_started {
             return Ok(());
         }
-        let pipe_handle = self.pipe_handle;
         let shared_step_watch = Arc::clone(&self.shared_step_watch);
         std::thread::Builder::new()
             .name("koshi-pipe-deadline".to_string())
-            .spawn(move || run_pipe_step_canceller(pipe_handle, &shared_step_watch))?;
+            .spawn(move || run_pipe_step_canceller(&shared_step_watch))?;
         self.is_thread_started = true;
         Ok(())
     }
 
-    /// Record `running_step_deadline` as the deadline of the step running now,
-    /// and wake the thread.
-    fn set_running_step_deadline(&self, running_step_deadline: Option<Instant>) {
+    /// Record `running_deadlined_step` as the step running now under a
+    /// deadline, and wake the thread.
+    fn set_running_deadlined_step(&self, running_deadlined_step: Option<DeadlinedPipeStep>) {
         let (step_watch, step_watch_changed) = &*self.shared_step_watch;
         step_watch
             .lock()
             .expect("pipe step watch")
-            .running_step_deadline = running_step_deadline;
+            .running_deadlined_step = running_deadlined_step;
         step_watch_changed.notify_one();
     }
 }
@@ -1382,39 +1581,37 @@ impl Drop for PipeStepCanceller {
 }
 
 /// The body of a [`PipeStepCanceller`]'s thread: wait for a step under a
-/// deadline, then call `CancelIoEx` on `pipe_handle` once its deadline has
-/// passed, and again every [`PIPE_CANCEL_REPEAT_INTERVAL_DURATION`] while it
-/// still runs. Ends once the half is dropped.
+/// deadline, then queue its cancel ([`queue_pipe_step_cancel`]) once its
+/// deadline has passed, once per step. Ends once the half is dropped.
 ///
-/// `CancelIoEx` runs while the watch is locked, so it never runs after the
-/// half's drop has marked the watch.
+/// The cancel is queued while the watch is locked, so it is never queued for
+/// a step that has already ended.
 #[cfg(windows)]
-fn run_pipe_step_canceller(
-    pipe_handle: PipeHandle,
-    shared_step_watch: &(Mutex<PipeStepWatch>, Condvar),
-) {
+fn run_pipe_step_canceller(shared_step_watch: &(Mutex<PipeStepWatch>, Condvar)) {
     let (step_watch, step_watch_changed) = shared_step_watch;
     let mut step_watch_guard = step_watch.lock().expect("pipe step watch");
     while !step_watch_guard.is_half_dropped {
-        let Some(running_step_deadline) = step_watch_guard.running_step_deadline else {
-            step_watch_guard = step_watch_changed
+        let mut wait_duration = None;
+        if let Some(running_deadlined_step) = &mut step_watch_guard.running_deadlined_step {
+            let now = Instant::now();
+            if now < running_deadlined_step.deadline {
+                wait_duration = Some(running_deadlined_step.deadline - now);
+            } else if !running_deadlined_step.is_cancel_queued {
+                queue_pipe_step_cancel(running_deadlined_step.pipe_step_target);
+                running_deadlined_step.is_cancel_queued = true;
+            }
+        }
+        step_watch_guard = match wait_duration {
+            None => step_watch_changed
                 .wait(step_watch_guard)
-                .expect("pipe step watch");
-            continue;
+                .expect("pipe step watch"),
+            Some(wait_duration) => {
+                step_watch_changed
+                    .wait_timeout(step_watch_guard, wait_duration)
+                    .expect("pipe step watch")
+                    .0
+            }
         };
-        let now = Instant::now();
-        let wait_duration = if now < running_step_deadline {
-            running_step_deadline - now
-        } else {
-            // SAFETY: the half that owns the pipe is not dropped while the
-            // watch is locked and unmarked, so the handle is open.
-            unsafe { CancelIoEx(pipe_handle.0, std::ptr::null()) };
-            PIPE_CANCEL_REPEAT_INTERVAL_DURATION
-        };
-        step_watch_guard = step_watch_changed
-            .wait_timeout(step_watch_guard, wait_duration)
-            .expect("pipe step watch")
-            .0;
     }
 }
 
@@ -1434,8 +1631,8 @@ fn run_pipe_step_canceller(
 struct PipeReadWatch {
     /// The pipe the reads run on.
     pipe_handle: PipeHandle,
-    /// Whether the read direction is closed and whether a read runs, under
-    /// one lock.
+    /// Whether the read direction is closed and which read runs, under one
+    /// lock.
     read_state: Mutex<PipeReadState>,
     /// Notified each time a read ends.
     read_ended: Condvar,
@@ -1447,8 +1644,9 @@ struct PipeReadWatch {
 struct PipeReadState {
     /// Set by [`PipeReadWatch::close_read_direction`]; never cleared.
     is_read_closed: bool,
-    /// Set while a read runs on the pipe.
-    is_read_running: bool,
+    /// What cancels the read that runs on the pipe, or `None` while no read
+    /// runs.
+    running_read: Option<PipeStepTarget>,
 }
 
 #[cfg(windows)]
@@ -1467,17 +1665,24 @@ impl PipeReadWatch {
     /// the read starts gives `Ok(0)` and runs no read. A read that ends while
     /// the read direction is closed gives `Ok(0)`, whatever it read or failed
     /// with.
+    ///
+    /// # Errors
+    /// The failure of recording the read as a pipe step
+    /// ([`start_pipe_step`]), or the read's own failure.
     fn run_pipe_read(&self, run_read: impl FnOnce() -> io::Result<usize>) -> io::Result<usize> {
-        {
+        let pipe_step_guard = {
             let mut read_state = self.lock_read_state();
             if read_state.is_read_closed {
                 return Ok(0);
             }
-            read_state.is_read_running = true;
-        }
+            let pipe_step_guard = start_pipe_step(self.pipe_handle)?;
+            read_state.running_read = Some(pipe_step_guard.pipe_step_target);
+            pipe_step_guard
+        };
         let read_outcome = run_read();
         let mut read_state = self.lock_read_state();
-        read_state.is_read_running = false;
+        read_state.running_read = None;
+        drop(pipe_step_guard);
         self.read_ended.notify_all();
         if read_state.is_read_closed {
             return Ok(0);
@@ -1486,21 +1691,16 @@ impl PipeReadWatch {
     }
 
     /// Close the read direction, and return once no read runs on the pipe.
-    /// A read that runs is cancelled with `CancelIoEx`, again every
-    /// [`PIPE_CANCEL_REPEAT_INTERVAL_DURATION`] until it ends. The cancel also
-    /// ends a write waiting on the pipe at that moment.
+    /// A read that runs is cancelled ([`queue_pipe_step_cancel`]). A write
+    /// waiting on the pipe keeps waiting.
     fn close_read_direction(&self) {
         let mut read_state = self.lock_read_state();
         read_state.is_read_closed = true;
-        while read_state.is_read_running {
-            // SAFETY: a read runs, so the reader that holds the pipe is not
-            // dropped, and the handle is open.
-            unsafe { CancelIoEx(self.pipe_handle.0, std::ptr::null()) };
-            read_state = self
-                .read_ended
-                .wait_timeout(read_state, PIPE_CANCEL_REPEAT_INTERVAL_DURATION)
-                .expect("pipe read watch")
-                .0;
+        if let Some(running_read) = read_state.running_read {
+            queue_pipe_step_cancel(running_read);
+        }
+        while read_state.running_read.is_some() {
+            read_state = self.read_ended.wait(read_state).expect("pipe read watch");
         }
     }
 
@@ -1789,8 +1989,8 @@ impl ReadCloser {
     ///
     /// On Unix the socket's read direction is shut. On Windows the read
     /// waiting on the pipe is cancelled, and the close returns once it has
-    /// ended, as `PipeReadWatch::close_read_direction` states. That cancel
-    /// also ends a write waiting on the pipe at that moment.
+    /// ended, as `PipeReadWatch::close_read_direction` states. A write waiting
+    /// on the pipe keeps waiting.
     ///
     /// The writing direction stays open: a write that starts after the close
     /// returns goes out.

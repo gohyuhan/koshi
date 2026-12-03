@@ -243,6 +243,100 @@ fn shutting_down_a_socket_whose_peer_closed_its_end_ends_a_waiting_write_at_once
 }
 
 #[test]
+fn shutting_down_a_socket_ends_its_writes_while_the_peer_stays_open() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let mut writing_socket =
+        TcpStream::connect(listener.local_addr().expect("read the bound address"))
+            .expect("connect");
+    let (mut peer_socket, _) = listener.accept().expect("accept");
+    writing_socket
+        .set_write_timeout(Some(LOOPBACK_TIMEOUT_DURATION))
+        .expect("bound the writes");
+    let control_socket = writing_socket.try_clone().expect("clone the socket");
+    let writing_thread = std::thread::spawn(move || {
+        let chunk_bytes = vec![7u8; 64 * 1024 * 1024];
+        loop {
+            if let Err(write_error) = writing_socket.write(&chunk_bytes) {
+                return write_error;
+            }
+        }
+    });
+    let mut first_byte = [0u8; 1];
+    peer_socket
+        .read_exact(&mut first_byte)
+        .expect("the write starts");
+
+    let shutdown_started_at = Instant::now();
+    shut_down_tcp_stream(&control_socket);
+    let write_error = writing_thread.join().expect("the writing thread ends");
+    let write_end_duration = shutdown_started_at.elapsed();
+
+    #[cfg(unix)]
+    assert_eq!(write_error.kind(), io::ErrorKind::BrokenPipe);
+    // WSAEINTR (10004) or WSAESHUTDOWN (10058): the waiting send was
+    // cancelled, and the next send fails with one of the two.
+    #[cfg(windows)]
+    assert!(
+        [Some(10004), Some(10058)].contains(&write_error.raw_os_error()),
+        "the write failed with {write_error}"
+    );
+    assert!(
+        write_end_duration < DEADLINE_SLACK_DURATION,
+        "the write ended {write_end_duration:?} after the shutdown"
+    );
+    drop(peer_socket);
+}
+
+#[test]
+fn shutting_down_a_socket_ends_a_read_waiting_on_it_with_the_end_of_the_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let mut reading_socket =
+        TcpStream::connect(listener.local_addr().expect("read the bound address"))
+            .expect("connect");
+    let (peer_socket, _) = listener.accept().expect("accept");
+    reading_socket
+        .set_read_timeout(Some(LOOPBACK_TIMEOUT_DURATION))
+        .expect("bound the reads");
+    let control_socket = reading_socket.try_clone().expect("clone the socket");
+    let (read_started_sender, read_started_receiver) = mpsc::channel();
+    let reading_thread = std::thread::spawn(move || {
+        let mut read_bytes = [0u8; 16];
+        let mut read_error_codes = Vec::new();
+        read_started_sender.send(()).expect("the test waits");
+        loop {
+            match reading_socket.read(&mut read_bytes) {
+                Ok(0) => return read_error_codes,
+                Ok(read_byte_count) => panic!("the silent peer sent {read_byte_count} bytes"),
+                Err(read_error) => read_error_codes.push(read_error.raw_os_error()),
+            }
+        }
+    });
+    read_started_receiver
+        .recv()
+        .expect("the reading thread starts");
+
+    let shutdown_started_at = Instant::now();
+    shut_down_tcp_stream(&control_socket);
+    let read_error_codes = reading_thread.join().expect("the reading thread ends");
+    let read_end_duration = shutdown_started_at.elapsed();
+
+    #[cfg(unix)]
+    assert_eq!(read_error_codes, Vec::new());
+    // WSAEINTR (10004): a recv already waiting is cancelled. A recv that
+    // starts after the shutdown returns the end of the stream.
+    #[cfg(windows)]
+    assert!(
+        read_error_codes == vec![Some(10004)] || read_error_codes.is_empty(),
+        "the reads failed with {read_error_codes:?}"
+    );
+    assert!(
+        read_end_duration < DEADLINE_SLACK_DURATION,
+        "the read ended {read_end_duration:?} after the shutdown"
+    );
+    drop(peer_socket);
+}
+
+#[test]
 fn a_dial_hands_back_its_socket_with_tcp_nodelay_set() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let listening_address = listener.local_addr().expect("read the bound address");
@@ -563,7 +657,7 @@ fn build_server_config_with_provider(
 /// machine's own certificate is served, and the fingerprint of that
 /// certificate.
 fn build_fresh_server_config() -> (ServerConfig, String) {
-    build_server_config_with_provider(build_crypto_provider())
+    build_server_config_with_provider(build_remote_crypto_provider())
 }
 
 /// A server configuration whose key exchange list holds `X25519` alone, and
@@ -619,7 +713,6 @@ fn negotiate_key_exchange_group(
 
 /// Two koshi peers settle on `X25519MLKEM768`: the X25519 elliptic curve
 /// combined with ML-KEM-768, the post-quantum key encapsulation mechanism.
-/// koshi offers that group ahead of every classical one.
 #[test]
 fn a_loopback_handshake_settles_on_the_hybrid_post_quantum_key_exchange() {
     let (server_config, certificate_fingerprint) = build_fresh_server_config();
@@ -630,15 +723,99 @@ fn a_loopback_handshake_settles_on_the_hybrid_post_quantum_key_exchange() {
     );
 }
 
-/// A server whose key exchange list holds `X25519` alone accepts the dial,
-/// and the handshake settles on `X25519` rather than failing.
+/// A dial to a server whose key exchange list holds `X25519` alone fails:
+/// the server finds no group in common and answers `HandshakeFailure`.
 #[test]
-fn a_server_that_offers_only_classical_key_exchange_still_accepts_a_dial() {
+fn a_dial_to_a_server_that_offers_only_classical_key_exchange_fails_the_handshake() {
     let (server_config, certificate_fingerprint) = build_classical_only_server_config();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let server_address = listener.local_addr().expect("read the bound address");
+    let server_thread = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept the client");
+        let server_connection =
+            ServerConnection::new(Arc::new(server_config)).expect("a server connection");
+        let mut tls_connection = rustls::Connection::Server(server_connection);
+        run_tls_handshake(
+            &mut tls_connection,
+            &mut socket,
+            Instant::now() + LOOPBACK_TIMEOUT_DURATION,
+        )
+        .map_err(|handshake_error| handshake_error.to_string())
+    });
+
+    let dial_result = connect_tls_stream(
+        &server_address.to_string(),
+        &certificate_fingerprint,
+        LOOPBACK_TIMEOUT_DURATION,
+    );
+
+    let Err(IpcError::TlsHandshakeFailed {
+        server_address: reported_server_address,
+        error_detail,
+    }) = dial_result
+    else {
+        panic!("the dial fails its handshake");
+    };
+    assert_eq!(reported_server_address, server_address.to_string());
+    assert_eq!(error_detail, "received fatal alert: HandshakeFailure");
+    assert_eq!(
+        server_thread.join().expect("the server thread finishes"),
+        Err("peer is incompatible: NoKxGroupsInCommon".to_string())
+    );
+}
+
+/// A client whose key exchange list holds `X25519` alone fails its handshake
+/// with a server built on [`build_remote_crypto_provider`].
+#[test]
+fn a_server_built_on_the_remote_provider_refuses_a_client_that_offers_only_classical_key_exchange()
+{
+    let (server_config, certificate_fingerprint) =
+        build_server_config_with_provider(build_remote_crypto_provider());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let server_address = listener.local_addr().expect("read the bound address");
+    let server_thread = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept the client");
+        let server_connection =
+            ServerConnection::new(Arc::new(server_config)).expect("a server connection");
+        let mut tls_connection = rustls::Connection::Server(server_connection);
+        run_tls_handshake(
+            &mut tls_connection,
+            &mut socket,
+            Instant::now() + LOOPBACK_TIMEOUT_DURATION,
+        )
+        .map_err(|handshake_error| handshake_error.to_string())
+    });
+    let mut classical_crypto_provider = rustls::crypto::aws_lc_rs::default_provider();
+    classical_crypto_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let client_config = ClientConfig::builder_with_provider(Arc::new(classical_crypto_provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("aws-lc-rs supports TLS 1.3")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(
+            FingerprintVerifier::from_expected_certificate_fingerprint(&certificate_fingerprint),
+        ))
+        .with_no_client_auth();
+    let client_connection =
+        ClientConnection::new(Arc::new(client_config), build_test_server_name())
+            .expect("a client connection");
+    let mut tls_connection = rustls::Connection::Client(client_connection);
+    let mut socket = TcpStream::connect(server_address).expect("connect to the server");
+
+    let client_handshake_result = run_tls_handshake(
+        &mut tls_connection,
+        &mut socket,
+        Instant::now() + LOOPBACK_TIMEOUT_DURATION,
+    );
 
     assert_eq!(
-        negotiate_key_exchange_group(server_config, &certificate_fingerprint),
-        Some(NamedGroup::X25519)
+        client_handshake_result
+            .expect_err("the client handshake fails")
+            .to_string(),
+        "received fatal alert: HandshakeFailure"
+    );
+    assert_eq!(
+        server_thread.join().expect("the server thread finishes"),
+        Err("peer is incompatible: NoKxGroupsInCommon".to_string())
     );
 }
 
@@ -1332,6 +1509,17 @@ fn a_fingerprint_a_user_reads_starts_with_sha256() {
         format_certificate_fingerprint(&compute_certificate_fingerprint(b"abc")),
         "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+}
+
+#[test]
+fn the_remote_provider_offers_the_hybrid_post_quantum_group_alone() {
+    let offered_key_exchange_groups: Vec<NamedGroup> = build_remote_crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|group| group.name())
+        .collect();
+
+    assert_eq!(offered_key_exchange_groups, [NamedGroup::X25519MLKEM768]);
 }
 
 #[test]

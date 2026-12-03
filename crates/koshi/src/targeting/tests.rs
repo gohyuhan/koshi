@@ -107,6 +107,7 @@ fn build_complete_discovery<const N: usize>(session_overviews: [SessionOverview;
         unasked_session_count: 0,
         unread_path_count: 0,
         owner_user_id_by_session_id: std::collections::HashMap::new(),
+        gap_notes: Vec::new(),
     }
 }
 
@@ -121,6 +122,7 @@ fn build_incomplete_discovery<const N: usize>(
         unasked_session_count,
         unread_path_count: 0,
         owner_user_id_by_session_id: std::collections::HashMap::new(),
+        gap_notes: Vec::new(),
     }
 }
 

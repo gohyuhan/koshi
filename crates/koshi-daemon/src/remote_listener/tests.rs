@@ -3765,3 +3765,21 @@ fn a_bridge_to_a_session_that_is_not_replacing_its_image_and_advertises_nothing_
 
     assert!(session_bridge.is_none(), "nothing is advertised");
 }
+
+#[test]
+fn the_remote_server_offers_the_hybrid_post_quantum_key_exchange_alone() {
+    let server_config =
+        build_remote_server_tls_config(&build_test_certificate()).expect("the TLS config builds");
+
+    let offered_key_exchange_groups: Vec<rustls::NamedGroup> = server_config
+        .crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|key_exchange_group| key_exchange_group.name())
+        .collect();
+
+    assert_eq!(
+        offered_key_exchange_groups,
+        [rustls::NamedGroup::X25519MLKEM768]
+    );
+}

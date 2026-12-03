@@ -815,7 +815,9 @@ A blank row separates two sections. The colors come from the theme
   under the popup, and of `on-ramp` text on `ramp-end` for every other mode.
 - A prefix heading, such as `Normal › Ctrl+p PANE`, is bold `accent` text.
 - A key is a key cap: a block of bold `on-ramp` text on `ramp-start`, with
-  one blank cell on each side: ` Ctrl+p `.
+  one blank cell on each side: ` Ctrl+p `. Keys that run one action share a
+  cap, with `|` between them, and each key shows its own modifiers:
+  ` Alt+/|Alt+h `.
 - The label of a key that starts longer keys, such as `PANE`, is bold
   `accent` text. Every other label has the terminal's default colors.
 

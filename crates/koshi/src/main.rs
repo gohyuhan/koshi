@@ -949,6 +949,7 @@ fn run_dump_state(
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
     let mut discovered_sessions =
         discovery::fetch_all_session_overviews(&runtime_directory, shared_sessions_base_directory);
+    discovery::print_gap_notes(&discovered_sessions.gap_notes);
     discovery::redact_pane_commands(&mut discovered_sessions.sessions);
     print!(
         "{}",

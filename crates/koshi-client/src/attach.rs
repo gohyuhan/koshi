@@ -5933,6 +5933,7 @@ fn select_session(
 ) -> Result<SessionSelection, CliError> {
     let discovered_sessions =
         discovery::fetch_all_session_overviews(runtime_directory, shared_sessions_base_directory);
+    discovery::print_gap_notes(&discovered_sessions.gap_notes);
     let mut session_rows = discovery::build_session_rows(&discovered_sessions);
     if session_rows.len() < 2 && !discovered_sessions.is_complete() {
         return Err(

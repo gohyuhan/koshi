@@ -344,13 +344,14 @@ impl BoundRemoteListener {
 }
 
 /// The TLS configuration this machine serves with: TLS 1.3 only,
-/// `certificate_file`'s certificate and private key, and no client certificate
-/// asked for.
+/// `X25519MLKEM768` as the only key exchange group
+/// ([`koshi_ipc::tls::build_remote_crypto_provider`]), `certificate_file`'s
+/// certificate and private key, and no client certificate asked for.
 fn build_remote_server_tls_config(certificate_file: &CertificateFile) -> io::Result<ServerConfig> {
     let certificate_chain = vec![CertificateDer::from(certificate_file.cert_der.clone())];
     let private_key =
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certificate_file.key_der.clone()));
-    ServerConfig::builder_with_provider(koshi_ipc::tls::build_crypto_provider())
+    ServerConfig::builder_with_provider(koshi_ipc::tls::build_remote_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("aws-lc-rs supports TLS 1.3")
         .with_no_client_auth()

@@ -28,6 +28,8 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,6 +39,10 @@ use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::HANDLE;
+#[cfg(windows)]
+use windows_sys::Win32::System::IO::CancelIoEx;
 
 use crate::error::IpcError;
 use crate::transport::{
@@ -521,9 +527,16 @@ pub fn run_tls_handshake(
 }
 
 /// End both directions of the connection on `tcp_stream`, from any thread:
-/// shut the write direction, then the read direction. A write that waits on
-/// the socket fails at once, and a read that waits on it returns the end of
-/// the stream. A shutdown that fails is skipped.
+/// shut the write direction, then the read direction. On Windows,
+/// `CancelIoEx` then cancels every read and write waiting on the socket. A
+/// shutdown that fails is skipped.
+///
+/// On Unix a write that waits on the socket fails with `EPIPE` at once, and
+/// a read that waits on it returns the end of the stream. On Windows the
+/// waiting write returns at once, and the next write fails with `WSAEINTR`
+/// (10004) or `WSAESHUTDOWN` (10058); the waiting read fails with `WSAEINTR`
+/// at once, and the next read returns the end of the stream. A write or read
+/// that starts after the shutdown ends at once on every platform.
 ///
 /// Example: the peer closed its end, and macOS refuses a read-direction
 /// shutdown of that socket with `ENOTCONN`. The write direction is still
@@ -531,6 +544,12 @@ pub fn run_tls_handshake(
 pub fn shut_down_tcp_stream(tcp_stream: &TcpStream) {
     let _ = tcp_stream.shutdown(Shutdown::Write);
     let _ = tcp_stream.shutdown(Shutdown::Read);
+    #[cfg(windows)]
+    // SAFETY: `tcp_stream` is borrowed, so its socket is open. A socket
+    // handle is a file handle that `CancelIoEx` takes.
+    unsafe {
+        CancelIoEx(tcp_stream.as_raw_socket() as HANDLE, std::ptr::null())
+    };
 }
 
 /// Close the connection on `tcp_stream` once its last frame is written.
@@ -597,12 +616,25 @@ pub fn format_certificate_fingerprint(certificate_fingerprint: &str) -> String {
 /// offers are `X25519MLKEM768`, `X25519`, `SECP256R1` and `SECP384R1`, in that
 /// order. With the feature off, `X25519MLKEM768` moves last.
 ///
-/// [`connect_tls_stream`] builds its client configuration from this value. A caller that
-/// builds a [`rustls::ServerConfig`], or hands a provider to an HTTP client,
-/// passes this value in.
+/// A caller that hands a provider to an HTTP client passes this value in.
 #[must_use]
 pub fn build_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// The aws-lc-rs cryptography provider of a remote connection between two
+/// koshi builds, built fresh on each call: [`build_crypto_provider`] with
+/// `X25519MLKEM768` as its only key exchange group. A peer that offers no
+/// `X25519MLKEM768` fails the handshake with the alert `HandshakeFailure`.
+///
+/// [`connect_tls_stream`] builds its client configuration from this value,
+/// and the remote listener its server configuration.
+#[must_use]
+pub fn build_remote_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    })
 }
 
 /// The signature algorithms [`build_crypto_provider`] verifies handshake signatures
@@ -927,7 +959,7 @@ pub fn connect_tls_stream(
         Arc::new(FingerprintVerifier::from_expected_certificate_fingerprint(
             expected_certificate_fingerprint,
         ));
-    let client_config = ClientConfig::builder_with_provider(build_crypto_provider())
+    let client_config = ClientConfig::builder_with_provider(build_remote_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("aws-lc-rs supports TLS 1.3")
         .dangerous()
