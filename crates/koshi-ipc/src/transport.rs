@@ -46,6 +46,9 @@
 //! hands out a [`ReadCloser`](crate::transport::ReadCloser): the handle another
 //! thread holds to end the reading side of a connection while the thread
 //! serving it is blocked reading. The writing side is left alone.
+//! [`Connection::create_connection_closer`](crate::transport::Connection::create_connection_closer)
+//! hands out a [`ConnectionCloser`](crate::transport::ConnectionCloser), which
+//! ends both sides.
 //!
 //! [`FrameReader::set_deadline`](crate::transport::FrameReader::set_deadline) and
 //! [`FrameWriter::set_deadline`](crate::transport::FrameWriter::set_deadline)
@@ -527,7 +530,7 @@ pub struct Connection {
     /// The pipe's read direction, shared with the reading half this
     /// connection splits into and with every [`ReadCloser`] taken from it.
     #[cfg(windows)]
-    pipe_read_watch: Arc<PipeReadWatch>,
+    pipe_read_watch: Arc<PipeDirectionWatch>,
 }
 
 impl Connection {
@@ -536,7 +539,7 @@ impl Connection {
         #[cfg(windows)]
         let socket::Stream::NamedPipe(pipe_stream) = &socket_stream;
         #[cfg(windows)]
-        let pipe_read_watch = Arc::new(PipeReadWatch::from_pipe_handle(PipeHandle(
+        let pipe_read_watch = Arc::new(PipeDirectionWatch::from_pipe_handle(PipeHandle(
             pipe_stream.inner().as_handle().as_raw_handle(),
         )));
         Connection {
@@ -675,7 +678,7 @@ impl Connection {
 
     /// The reader this connection's frames are read through: the socket on
     /// Unix, and on Windows the pipe with each read run through the
-    /// connection's `PipeReadWatch`.
+    /// connection's `PipeDirectionWatch`.
     fn build_frame_source(&mut self) -> impl Read + '_ {
         #[cfg(unix)]
         {
@@ -706,6 +709,21 @@ impl Connection {
             duplicated_socket: duplicate_unix_socket(&self.socket_stream)?,
             #[cfg(windows)]
             pipe_read_watch: Arc::clone(&self.pipe_read_watch),
+        })
+    }
+
+    /// Take the handle on both directions of this connection, for another
+    /// thread to close with while this connection reads or writes, as
+    /// [`create_read_closer`](Self::create_read_closer) takes the handle on
+    /// its read direction.
+    ///
+    /// # Errors
+    /// Returns the failure of duplicating the socket.
+    pub fn create_connection_closer(&self) -> Result<ConnectionCloser, IpcError> {
+        Ok(ConnectionCloser {
+            read_closer: self.create_read_closer()?,
+            #[cfg(windows)]
+            pipe_write_watch: Arc::clone(&self.socket_stream.pipe_write_watch),
         })
     }
 
@@ -869,13 +887,25 @@ impl Connection {
 struct WritableSocketEnd {
     /// The socket. `None` only once [`split`](Self::split) took it.
     socket_stream: Option<Arc<socket::Stream>>,
+    /// The pipe's write direction, shared with every [`ConnectionCloser`].
+    /// Each write runs through it ([`PipeDirectionWatch::run_pipe_step`]).
+    #[cfg(windows)]
+    pipe_write_watch: Arc<PipeDirectionWatch>,
 }
 
 impl WritableSocketEnd {
-    /// Hold `socket_stream`.
+    /// Hold `socket_stream`, with its write direction open.
     fn from_socket_stream(socket_stream: socket::Stream) -> Self {
+        #[cfg(windows)]
+        let socket::Stream::NamedPipe(pipe_stream) = &socket_stream;
+        #[cfg(windows)]
+        let pipe_write_watch = Arc::new(PipeDirectionWatch::from_pipe_handle(PipeHandle(
+            pipe_stream.inner().as_handle().as_raw_handle(),
+        )));
         WritableSocketEnd {
             socket_stream: Some(Arc::new(socket_stream)),
+            #[cfg(windows)]
+            pipe_write_watch,
         }
     }
 
@@ -890,6 +920,8 @@ impl WritableSocketEnd {
             recv_stream,
             WritableSocketEnd {
                 socket_stream: Some(socket_stream),
+                #[cfg(windows)]
+                pipe_write_watch: Arc::clone(&self.pipe_write_watch),
             },
         )
     }
@@ -906,10 +938,9 @@ impl Deref for WritableSocketEnd {
 }
 
 impl Write for WritableSocketEnd {
-    /// Write `write_bytes` to the socket.
+    /// Write `write_bytes` to the socket, as [`write_to_socket_end`] states.
     fn write(&mut self, write_bytes: &[u8]) -> io::Result<usize> {
-        let mut socket_stream: &socket::Stream = self;
-        socket_stream.write(write_bytes)
+        write_to_socket_end(self, write_bytes)
     }
 
     /// Return `Ok` at once: a write hands its bytes to the OS, and this end
@@ -920,16 +951,35 @@ impl Write for WritableSocketEnd {
 }
 
 impl Write for &WritableSocketEnd {
-    /// Write `write_bytes` to the socket.
+    /// Write `write_bytes` to the socket, as [`write_to_socket_end`] states.
     fn write(&mut self, write_bytes: &[u8]) -> io::Result<usize> {
-        let mut socket_stream: &socket::Stream = self;
-        socket_stream.write(write_bytes)
+        write_to_socket_end(self, write_bytes)
     }
 
     /// Return `Ok` at once: a write hands its bytes to the OS, and this end
     /// holds none of them.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// Write `write_bytes` to the socket of `socket_end`. On Windows the write
+/// runs through the pipe's write direction
+/// ([`PipeDirectionWatch::run_pipe_step`]): a write direction a
+/// [`ConnectionCloser`] closed fails with
+/// [`build_write_direction_closed_error`].
+fn write_to_socket_end(socket_end: &WritableSocketEnd, write_bytes: &[u8]) -> io::Result<usize> {
+    let mut socket_stream: &socket::Stream = socket_end;
+    #[cfg(unix)]
+    {
+        socket_stream.write(write_bytes)
+    }
+    #[cfg(windows)]
+    {
+        socket_end.pipe_write_watch.run_pipe_step(
+            || socket_stream.write(write_bytes),
+            build_write_direction_closed_error,
+        )
     }
 }
 
@@ -1024,7 +1074,7 @@ struct LocalSocketReader {
     /// The pipe's read direction, shared with the connection's
     /// [`ReadCloser`]s.
     #[cfg(windows)]
-    pipe_read_watch: Arc<PipeReadWatch>,
+    pipe_read_watch: Arc<PipeDirectionWatch>,
     /// The socket, shared with the connection's writing half.
     socket_stream: Arc<socket::Stream>,
     /// When every read must be finished by, or `None` for no limit.
@@ -1039,7 +1089,7 @@ impl LocalSocketReader {
     /// the pipe `socket_stream` reads.
     fn from_socket_stream(
         socket_stream: Arc<socket::Stream>,
-        #[cfg(windows)] pipe_read_watch: Arc<PipeReadWatch>,
+        #[cfg(windows)] pipe_read_watch: Arc<PipeDirectionWatch>,
     ) -> LocalSocketReader {
         LocalSocketReader {
             #[cfg(windows)]
@@ -1083,7 +1133,7 @@ impl Read for LocalSocketReader {
     /// time left; a timed-out attempt is tried again with the new time left
     /// until less than 1 ms is left. On Windows the read runs while
     /// `PipeStepCanceller` watches that instant, and runs through the pipe's
-    /// `PipeReadWatch`: a read direction a [`ReadCloser`] closed gives
+    /// `PipeDirectionWatch`: a read direction a [`ReadCloser`] closed gives
     /// `Ok(0)`.
     ///
     /// # Errors
@@ -1097,10 +1147,13 @@ impl Read for LocalSocketReader {
                 return socket_stream.read(read_buffer);
             }
             #[cfg(windows)]
-            return self.pipe_read_watch.run_pipe_read(|| {
-                let mut socket_stream = &*self.socket_stream;
-                socket_stream.read(read_buffer)
-            });
+            return self.pipe_read_watch.run_pipe_step(
+                || {
+                    let mut socket_stream = &*self.socket_stream;
+                    socket_stream.read(read_buffer)
+                },
+                || Ok(0),
+            );
         };
         let socket_stream = &*self.socket_stream;
         #[cfg(unix)]
@@ -1119,10 +1172,13 @@ impl Read for LocalSocketReader {
             let pipe_read_watch = &self.pipe_read_watch;
             self.pipe_step_canceller
                 .run_pipe_step_until(step_deadline, || {
-                    pipe_read_watch.run_pipe_read(|| {
-                        let mut socket_stream_reference = socket_stream;
-                        socket_stream_reference.read(read_buffer)
-                    })
+                    pipe_read_watch.run_pipe_step(
+                        || {
+                            let mut socket_stream_reference = socket_stream;
+                            socket_stream_reference.read(read_buffer)
+                        },
+                        || Ok(0),
+                    )
                 })
         }
     }
@@ -1271,7 +1327,7 @@ thread_local! {
 }
 
 /// A named pipe's handle, carried to the thread of a [`PipeStepCanceller`]
-/// and held by a [`PipeReadWatch`] and by the pipe step running on a thread.
+/// and held by a [`PipeDirectionWatch`] and by the pipe step running on a thread.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PipeHandle(HANDLE);
@@ -1615,92 +1671,104 @@ fn run_pipe_step_canceller(shared_step_watch: &(Mutex<PipeStepWatch>, Condvar)) 
     }
 }
 
-/// The read direction of one named pipe, shared by the [`Connection`], the
-/// reading half it splits into, and every [`ReadCloser`] taken from it.
+/// One direction of a named pipe, its reads or its writes, shared by every
+/// handle that runs a step in that direction or closes it. The read
+/// direction is shared by the [`Connection`], the reading half it splits into,
+/// and every [`ReadCloser`] and [`ConnectionCloser`] taken from it. The write
+/// direction is shared by the connection's writing end and every
+/// [`ConnectionCloser`].
 ///
-/// Each read on the pipe runs through [`run_pipe_read`](Self::run_pipe_read).
-/// [`close_read_direction`](Self::close_read_direction) ends the read that
-/// runs at that moment, and every read from then on gives `Ok(0)`, the end of
-/// the stream.
+/// Each step on the pipe in this direction runs through
+/// [`run_pipe_step`](Self::run_pipe_step).
+/// [`close_direction`](Self::close_direction) ends the step that runs at that
+/// moment, and every step from then on gives the closed outcome its caller
+/// names: `Ok(0)`, the end of the stream, for a read, and a `BrokenPipe`
+/// failure for a write ([`build_write_direction_closed_error`]).
 ///
 /// Example: a session's reading thread waits in a read on a client's pipe, and
 /// the session's writing thread closes the read direction. The read ends with
 /// `Ok(0)`, and the reading thread sees the end of the stream.
 #[cfg(windows)]
 #[derive(Debug)]
-struct PipeReadWatch {
-    /// The pipe the reads run on.
+struct PipeDirectionWatch {
+    /// The pipe the steps run on.
     pipe_handle: PipeHandle,
-    /// Whether the read direction is closed and which read runs, under one
-    /// lock.
-    read_state: Mutex<PipeReadState>,
-    /// Notified each time a read ends.
-    read_ended: Condvar,
+    /// Whether the direction is closed and which step runs, under one lock.
+    direction_state: Mutex<PipeDirectionState>,
+    /// Notified each time a step ends.
+    step_ended: Condvar,
 }
 
-/// What a [`PipeReadWatch`] holds under its lock.
+/// What a [`PipeDirectionWatch`] holds under its lock.
 #[cfg(windows)]
 #[derive(Debug, Default)]
-struct PipeReadState {
-    /// Set by [`PipeReadWatch::close_read_direction`]; never cleared.
-    is_read_closed: bool,
-    /// What cancels the read that runs on the pipe, or `None` while no read
-    /// runs.
-    running_read: Option<PipeStepTarget>,
+struct PipeDirectionState {
+    /// Set by [`PipeDirectionWatch::close_direction`]; never cleared.
+    is_direction_closed: bool,
+    /// What cancels the step that runs on the pipe in this direction, or
+    /// `None` while no step runs.
+    running_step: Option<PipeStepTarget>,
 }
 
 #[cfg(windows)]
-impl PipeReadWatch {
-    /// A watch over `pipe_handle`, with the read direction open and no read
+impl PipeDirectionWatch {
+    /// A watch over one direction of `pipe_handle`, open and with no step
     /// running.
-    fn from_pipe_handle(pipe_handle: PipeHandle) -> PipeReadWatch {
-        PipeReadWatch {
+    fn from_pipe_handle(pipe_handle: PipeHandle) -> PipeDirectionWatch {
+        PipeDirectionWatch {
             pipe_handle,
-            read_state: Mutex::new(PipeReadState::default()),
-            read_ended: Condvar::new(),
+            direction_state: Mutex::new(PipeDirectionState::default()),
+            step_ended: Condvar::new(),
         }
     }
 
-    /// Run `run_read`, one read on the pipe. A read direction closed before
-    /// the read starts gives `Ok(0)` and runs no read. A read that ends while
-    /// the read direction is closed gives `Ok(0)`, whatever it read or failed
-    /// with.
+    /// Run `run_step`, one read or write on the pipe. A direction closed
+    /// before the step starts gives `build_closed_outcome()` and runs no step.
+    /// A step that ends while the direction is closed gives
+    /// `build_closed_outcome()`, whatever it read, wrote or failed with.
     ///
     /// # Errors
-    /// The failure of recording the read as a pipe step
-    /// ([`start_pipe_step`]), or the read's own failure.
-    fn run_pipe_read(&self, run_read: impl FnOnce() -> io::Result<usize>) -> io::Result<usize> {
+    /// The failure of recording the step ([`start_pipe_step`]), the closed
+    /// outcome, or the step's own failure.
+    fn run_pipe_step(
+        &self,
+        run_step: impl FnOnce() -> io::Result<usize>,
+        build_closed_outcome: impl Fn() -> io::Result<usize>,
+    ) -> io::Result<usize> {
         let pipe_step_guard = {
-            let mut read_state = self.lock_read_state();
-            if read_state.is_read_closed {
-                return Ok(0);
+            let mut direction_state = self.lock_direction_state();
+            if direction_state.is_direction_closed {
+                return build_closed_outcome();
             }
             let pipe_step_guard = start_pipe_step(self.pipe_handle)?;
-            read_state.running_read = Some(pipe_step_guard.pipe_step_target);
+            direction_state.running_step = Some(pipe_step_guard.pipe_step_target);
             pipe_step_guard
         };
-        let read_outcome = run_read();
-        let mut read_state = self.lock_read_state();
-        read_state.running_read = None;
+        let step_outcome = run_step();
+        let mut direction_state = self.lock_direction_state();
+        direction_state.running_step = None;
         drop(pipe_step_guard);
-        self.read_ended.notify_all();
-        if read_state.is_read_closed {
-            return Ok(0);
+        self.step_ended.notify_all();
+        if direction_state.is_direction_closed {
+            return build_closed_outcome();
         }
-        read_outcome
+        step_outcome
     }
 
-    /// Close the read direction, and return once no read runs on the pipe.
-    /// A read that runs is cancelled ([`queue_pipe_step_cancel`]). A write
-    /// waiting on the pipe keeps waiting.
-    fn close_read_direction(&self) {
-        let mut read_state = self.lock_read_state();
-        read_state.is_read_closed = true;
-        if let Some(running_read) = read_state.running_read {
-            queue_pipe_step_cancel(running_read);
+    /// Close the direction, and return once no step runs on the pipe in it.
+    /// A step that runs is cancelled ([`queue_pipe_step_cancel`]). A step in
+    /// the other direction keeps running.
+    fn close_direction(&self) {
+        let mut direction_state = self.lock_direction_state();
+        direction_state.is_direction_closed = true;
+        if let Some(running_step) = direction_state.running_step {
+            queue_pipe_step_cancel(running_step);
         }
-        while read_state.running_read.is_some() {
-            read_state = self.read_ended.wait(read_state).expect("pipe read watch");
+        while direction_state.running_step.is_some() {
+            direction_state = self
+                .step_ended
+                .wait(direction_state)
+                .expect("pipe direction watch");
         }
     }
 
@@ -1708,29 +1776,43 @@ impl PipeReadWatch {
     ///
     /// # Panics
     /// When a thread panicked while it held the lock.
-    fn lock_read_state(&self) -> MutexGuard<'_, PipeReadState> {
-        self.read_state.lock().expect("pipe read watch")
+    fn lock_direction_state(&self) -> MutexGuard<'_, PipeDirectionState> {
+        self.direction_state.lock().expect("pipe direction watch")
     }
 }
 
+/// The failure of a write on a pipe whose write direction a
+/// [`ConnectionCloser`] closed: `BrokenPipe` with the text `the write
+/// direction is closed`.
+#[cfg(windows)]
+fn build_write_direction_closed_error() -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "the write direction is closed",
+    ))
+}
+
 /// A whole [`Connection`]'s pipe, read with each read run through the
-/// connection's [`PipeReadWatch`].
+/// connection's [`PipeDirectionWatch`].
 #[cfg(windows)]
 struct WatchedPipeReader<'connection> {
     /// The connection's pipe.
     socket_stream: &'connection socket::Stream,
     /// The connection's read direction.
-    pipe_read_watch: &'connection PipeReadWatch,
+    pipe_read_watch: &'connection PipeDirectionWatch,
 }
 
 #[cfg(windows)]
 impl Read for WatchedPipeReader<'_> {
-    /// Read from the pipe, as [`PipeReadWatch::run_pipe_read`] states.
+    /// Read from the pipe, as [`PipeDirectionWatch::run_pipe_step`] states.
     fn read(&mut self, read_buffer: &mut [u8]) -> io::Result<usize> {
-        self.pipe_read_watch.run_pipe_read(|| {
-            let mut socket_stream = self.socket_stream;
-            socket_stream.read(read_buffer)
-        })
+        self.pipe_read_watch.run_pipe_step(
+            || {
+                let mut socket_stream = self.socket_stream;
+                socket_stream.read(read_buffer)
+            },
+            || Ok(0),
+        )
     }
 }
 
@@ -1978,7 +2060,7 @@ pub struct ReadCloser {
     /// The pipe's read direction, shared with the connection and the reading
     /// half it splits into.
     #[cfg(windows)]
-    pipe_read_watch: Arc<PipeReadWatch>,
+    pipe_read_watch: Arc<PipeDirectionWatch>,
 }
 
 impl ReadCloser {
@@ -1989,7 +2071,7 @@ impl ReadCloser {
     ///
     /// On Unix the socket's read direction is shut. On Windows the read
     /// waiting on the pipe is cancelled, and the close returns once it has
-    /// ended, as `PipeReadWatch::close_read_direction` states. A write waiting
+    /// ended, as `PipeDirectionWatch::close_direction` states. A write waiting
     /// on the pipe keeps waiting.
     ///
     /// The writing direction stays open: a write that starts after the close
@@ -2001,7 +2083,46 @@ impl ReadCloser {
         #[cfg(unix)]
         let _ = self.duplicated_socket.shutdown(Shutdown::Read);
         #[cfg(windows)]
-        self.pipe_read_watch.close_read_direction();
+        self.pipe_read_watch.close_direction();
+    }
+}
+
+/// The handle on both directions of one connection, held by a thread other
+/// than the ones reading and writing that connection. Taken with
+/// [`Connection::create_connection_closer`].
+///
+/// The handle keeps working after the connection is split, as a
+/// [`ReadCloser`] does.
+#[derive(Debug)]
+pub struct ConnectionCloser {
+    /// The handle on the connection's read direction.
+    read_closer: ReadCloser,
+    /// The pipe's write direction, shared with the connection's writing end.
+    #[cfg(windows)]
+    pipe_write_watch: Arc<PipeDirectionWatch>,
+}
+
+impl ConnectionCloser {
+    /// Close the connection's read direction, as [`ReadCloser::close`] states,
+    /// then its write direction: every write from here fails, and a
+    /// [`FrameWriter`] send reports [`IpcError::Disconnected`]. A write that
+    /// waits on the connection ends the same way.
+    ///
+    /// On Unix the socket's write direction is shut, and a write fails with
+    /// `EPIPE`. On Windows the write waiting on the pipe is cancelled, the
+    /// close returns once it has ended, and a write fails with `BrokenPipe`
+    /// and the text `the write direction is closed`.
+    ///
+    /// Example: an upload's chunk write waits on a session that reads
+    /// nothing, and the user stops the upload. The write fails at once.
+    ///
+    /// Closing an already-closed connection changes nothing.
+    pub fn close(&self) {
+        self.read_closer.close();
+        #[cfg(unix)]
+        let _ = self.read_closer.duplicated_socket.shutdown(Shutdown::Write);
+        #[cfg(windows)]
+        self.pipe_write_watch.close_direction();
     }
 }
 
@@ -2426,13 +2547,13 @@ pub struct RawReader {
     /// The pipe's read direction, shared with the connection's
     /// [`ReadCloser`]s.
     #[cfg(windows)]
-    pipe_read_watch: Arc<PipeReadWatch>,
+    pipe_read_watch: Arc<PipeDirectionWatch>,
 }
 
 impl Read for RawReader {
     /// Read the bytes that arrived. A read direction a [`ReadCloser`] closed
     /// gives `Ok(0)`, the end of the stream. On Windows the read runs through
-    /// the pipe's `PipeReadWatch`.
+    /// the pipe's `PipeDirectionWatch`.
     fn read(&mut self, raw_buffer: &mut [u8]) -> io::Result<usize> {
         #[cfg(unix)]
         {
@@ -2441,10 +2562,13 @@ impl Read for RawReader {
         }
         #[cfg(windows)]
         {
-            self.pipe_read_watch.run_pipe_read(|| {
-                let mut socket_stream = &*self.socket_stream;
-                socket_stream.read(raw_buffer)
-            })
+            self.pipe_read_watch.run_pipe_step(
+                || {
+                    let mut socket_stream = &*self.socket_stream;
+                    socket_stream.read(raw_buffer)
+                },
+                || Ok(0),
+            )
         }
     }
 }

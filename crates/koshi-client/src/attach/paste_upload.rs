@@ -1942,8 +1942,9 @@ fn send_upload_bytes(
 
 /// Open a transfer connection to the session `session_id` that the account
 /// `owner_user_id` runs, through its socket and endpoint token, and send the
-/// Hello. `transfer_stop` keeps the handle on the connection's read direction
-/// from before the Hello ([`TransferStop::register_attempt_read_closer`]). A session that replaces its process image meanwhile is reached
+/// Hello. `transfer_stop` keeps the handle on both directions of the
+/// connection from before the Hello
+/// ([`TransferStop::register_attempt_connection_closer`]). A session that replaces its process image meanwhile is reached
 /// through its new endpoint ([`ipc_client::run_session_exchange_across_restart`]).
 ///
 /// # Errors
@@ -1969,9 +1970,9 @@ fn open_other_account_transfer_connection(
                     detail: ipc_error.to_string(),
                 };
             let session_connection = ipc_client::connect_to_session(endpoint, session_id, None)?;
-            transfer_stop.register_attempt_read_closer(
+            transfer_stop.register_attempt_connection_closer(
                 session_connection
-                    .create_read_closer()
+                    .create_connection_closer()
                     .map_err(build_unavailable)?,
             );
             let (mut frame_reader, mut frame_writer) = session_connection.split();

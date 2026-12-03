@@ -1,8 +1,9 @@
 //! Tests for the held prefixes a resumed download keeps, for the restart
 //! frame that names several files, for the receiver failure a sender reads
 //! after a write fails, for a receiver that closes its end or goes silent
-//! while a chunk write waits on it, for a set stop flag, and for when the
-//! sender is marked waiting for the receiver.
+//! while a chunk write waits on it, for a set stop flag, for a stop while a
+//! chunk write waits, and for when the sender is marked waiting for the
+//! receiver.
 
 use std::io::Write;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -678,6 +679,56 @@ fn a_set_stop_flag_ends_the_send_before_it_hashes_a_held_chunk() {
 
     assert_eq!(send_result, Err(TransferSendError::Stopped));
     assert_eq!(send_work_progress.get_finished_step_count(), 0);
+}
+
+#[test]
+fn a_stop_while_a_local_chunk_write_waits_ends_the_write_at_once_and_gives_stopped() {
+    use std::io::Read as _;
+
+    // 4 MiB, nothing held. The receiver reads the first 4 bytes of the first
+    // chunk frame, then reads nothing more.
+    let transfer_inventory =
+        build_held_bytes_inventory("disk.img", vec![7; 4 * MAX_TRANSFER_CHUNK_BYTE_COUNT])
+            .expect("an inventory");
+    let (receiver_connection, sender_connection) =
+        koshi_test_support::fixtures::connect_test_socket_pair();
+    let sender_connection_closer = sender_connection
+        .create_connection_closer()
+        .expect("take the connection closer");
+    let (mut frame_reader, mut frame_writer) = sender_connection.split();
+    frame_reader.set_idle_timeout(Some(Duration::from_secs(10)));
+    frame_writer.set_idle_timeout(Some(Duration::from_secs(10)));
+    let (mut receiver_reader, _receiver_writer) = receiver_connection.split_raw();
+    let should_stop = AtomicBool::new(false);
+
+    let send_started_at = Instant::now();
+    let send_result = std::thread::scope(|thread_scope| {
+        thread_scope.spawn(|| {
+            let mut frame_head_bytes = [0u8; 4];
+            receiver_reader
+                .read_exact(&mut frame_head_bytes)
+                .expect("the first chunk frame starts");
+            should_stop.store(true, Ordering::SeqCst);
+            sender_connection_closer.close();
+        });
+        send_transfer_files(
+            &mut frame_reader,
+            &mut frame_writer,
+            &transfer_inventory,
+            vec![0],
+            &should_stop,
+            &|| sender_connection_closer.close(),
+            &WorkProgress::default(),
+            |_| {},
+        )
+    });
+    let send_duration = send_started_at.elapsed();
+
+    assert_eq!(send_result, Err(TransferSendError::Stopped));
+    assert!(
+        send_duration < Duration::from_secs(5),
+        "the send returned after {send_duration:?}"
+    );
 }
 
 #[test]

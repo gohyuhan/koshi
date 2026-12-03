@@ -50,7 +50,9 @@ use koshi_core::text::is_refused_character;
 
 use crate::bytes::format_hex;
 use crate::error::IpcError;
-use crate::transport::{FrameReader, FrameWriter, ReadCloser, WorkProgress, MAX_FRAME_BYTE_COUNT};
+use crate::transport::{
+    ConnectionCloser, FrameReader, FrameWriter, WorkProgress, MAX_FRAME_BYTE_COUNT,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The kind byte of a binary frame that holds one transfer chunk.
@@ -1185,10 +1187,10 @@ pub fn decode_transfer_chunk_frame(
 /// read, and the connection its running attempt holds.
 ///
 /// [`TransferStop::stop`] sets the flag and ends that connection, as
-/// [`TransferStop::end_attempt_connection`] states. A read that waits on
-/// either kind of connection ends at once, such as the wait for a free place
-/// among the grant's transfer connections. A write that waits ends at once on
-/// a remote connection only: a local connection's write direction stays open.
+/// [`TransferStop::end_attempt_connection`] states. A read or a write that
+/// waits on either kind of connection ends at once, such as the wait for a
+/// free place among the grant's transfer connections, or a chunk write to a
+/// receiver that reads nothing.
 #[derive(Debug, Default)]
 pub struct TransferStop {
     /// Set by [`TransferStop::stop`].
@@ -1203,20 +1205,20 @@ pub struct TransferStop {
 enum AttemptConnection {
     /// The socket of a remote connection.
     RemoteSocket(TcpStream),
-    /// The read direction of a local connection.
-    LocalReadDirection(ReadCloser),
+    /// Both directions of a local connection.
+    LocalConnection(ConnectionCloser),
 }
 
 impl AttemptConnection {
-    /// End the connection: a remote socket is shut down in both directions
+    /// End the connection in both directions: a remote socket is shut down
     /// ([`shut_down_tcp_stream`](crate::tls::shut_down_tcp_stream)), and a
-    /// local connection's read direction is closed ([`ReadCloser::close`]).
+    /// local connection is closed ([`ConnectionCloser::close`]).
     fn end_connection(&self) {
         match self {
             AttemptConnection::RemoteSocket(attempt_socket) => {
                 crate::tls::shut_down_tcp_stream(attempt_socket);
             }
-            AttemptConnection::LocalReadDirection(read_closer) => read_closer.close(),
+            AttemptConnection::LocalConnection(connection_closer) => connection_closer.close(),
         }
     }
 }
@@ -1229,12 +1231,11 @@ impl TransferStop {
         self.end_attempt_connection();
     }
 
-    /// End the connection an attempt registered, and leave the stop flag as
-    /// it is. A remote connection's socket is shut down in both directions:
-    /// a read and a write that wait on it end at once. A local connection's
-    /// read direction is closed: a read that waits on it ends at once
-    /// ([`ReadCloser::close`]). With no connection registered, nothing
-    /// happens.
+    /// End the connection an attempt registered in both directions, and
+    /// leave the stop flag as it is: a read and a write that wait on it end at
+    /// once. A remote connection's socket is shut down, and a local connection
+    /// is closed ([`ConnectionCloser::close`]). With no connection
+    /// registered, nothing happens.
     pub fn end_attempt_connection(&self) {
         if let Some(attempt_connection) = &*self.lock_attempt_connection() {
             attempt_connection.end_connection();
@@ -1254,11 +1255,11 @@ impl TransferStop {
         self.register_attempt_connection(AttemptConnection::RemoteSocket(attempt_socket));
     }
 
-    /// Keep `read_closer`, the handle on the read direction of an attempt's
-    /// local connection, in place of the handle kept before. After a stop, the
-    /// read direction is closed at once.
-    pub fn register_attempt_read_closer(&self, read_closer: ReadCloser) {
-        self.register_attempt_connection(AttemptConnection::LocalReadDirection(read_closer));
+    /// Keep `connection_closer`, the handle on both directions of an
+    /// attempt's local connection, in place of the handle kept before. After a
+    /// stop, the connection is closed at once.
+    pub fn register_attempt_connection_closer(&self, connection_closer: ConnectionCloser) {
+        self.register_attempt_connection(AttemptConnection::LocalConnection(connection_closer));
     }
 
     /// Keep `attempt_connection` in place of the handle kept before, and end

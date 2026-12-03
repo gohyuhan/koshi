@@ -156,8 +156,7 @@ struct TransferSending<'transfer> {
 /// thread ends with it. `end_connection` must end a read that waits on the
 /// connection. A chunk write that waits on a receiver that stopped reading
 /// ends at once only when `end_connection` also shuts the write direction, as
-/// [`koshi_ipc::transfer::TransferStop::end_attempt_connection`] does for a
-/// remote connection.
+/// [`koshi_ipc::transfer::TransferStop::end_attempt_connection`] does.
 ///
 /// Example: the receiver closes its end while a chunk write waits on a full
 /// socket. The reading thread reads the end of the stream, `end_connection`
@@ -172,8 +171,10 @@ struct TransferSending<'transfer> {
 /// file, sent or held.
 ///
 /// Before each chunk, sent or held, `should_stop` is read, then whether a
-/// read of the reading thread failed. A set `should_stop` gives
-/// [`TransferSendError::Stopped`]. A failed read gives the failure the
+/// read of the reading thread failed. Right before each chunk write,
+/// `should_stop` is read again. A set `should_stop` gives
+/// [`TransferSendError::Stopped`], and so does every failure the send ends
+/// with once `should_stop` is set. A failed read gives the failure the
 /// queued frames hold, as a failed chunk write to a receiver that hung up
 /// does. Example: the receiver holds 20 GiB of a file and closes its end. The
 /// send ends before the next chunk of those 20 GiB is hashed.
@@ -243,7 +244,10 @@ pub fn send_transfer_files(
         if !transfer_sending.has_reading_ended {
             end_connection();
         }
-        send_result
+        match send_result {
+            Err(_) if should_stop.load(Ordering::SeqCst) => Err(TransferSendError::Stopped),
+            send_result => send_result,
+        }
     })
 }
 
@@ -393,6 +397,9 @@ impl TransferSending<'_> {
             if chunk_end <= held_byte_count {
                 byte_offset = chunk_end;
                 continue;
+            }
+            if should_stop.load(Ordering::SeqCst) {
+                return Err(TransferSendError::Stopped);
             }
             let skipped_byte_count = held_byte_count.saturating_sub(byte_offset) as usize;
             let chunk_frame_head = build_transfer_chunk_frame_head(

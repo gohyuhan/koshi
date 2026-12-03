@@ -75,7 +75,9 @@ fn spawn_fake_receiver(
 ) -> JoinHandle<ReceivedUpload> {
     std::thread::spawn(move || {
         let mut received_upload = ReceivedUpload::default();
-        let open_request: IncomingRequest = connection.recv().expect("read the OpenUpload");
+        let Ok(open_request) = connection.recv::<IncomingRequest>() else {
+            return received_upload;
+        };
         assert_eq!(open_request.request_id, 2);
         let MaybeKnown::Known(IpcRequestKind::OpenUpload {
             transfer_entries, ..
@@ -212,8 +214,8 @@ fn build_fresh_receiver_script(entry_count: usize) -> ReceiverScript {
 }
 
 /// Send `upload_inventory` to a stand-in receiver run under
-/// `receiver_script`, under a [`TransferStop`] holding the sender's read
-/// direction and stopped first when `is_stopped` is true, and hand back the sender's result,
+/// `receiver_script`, under a [`TransferStop`] holding the sender's
+/// connection and stopped first when `is_stopped` is true, and hand back the sender's result,
 /// every held count it reported, and what the receiver saw.
 fn run_upload_against_fake_receiver(
     upload_inventory: &TransferInventory,
@@ -227,10 +229,10 @@ fn run_upload_against_fake_receiver(
     let (sender_connection, receiver_connection) = connect_test_socket_pair();
     let receiver_thread = spawn_fake_receiver(receiver_connection, receiver_script);
     let transfer_stop = TransferStop::default();
-    transfer_stop.register_attempt_read_closer(
+    transfer_stop.register_attempt_connection_closer(
         sender_connection
-            .create_read_closer()
-            .expect("take the read direction"),
+            .create_connection_closer()
+            .expect("take the connection closer"),
     );
     if is_stopped {
         transfer_stop.stop();
@@ -538,7 +540,7 @@ fn the_sender_waits_once_sixteen_chunks_are_unanswered() {
 }
 
 #[test]
-fn a_stop_before_the_upload_ends_its_connection_with_no_chunk_sent() {
+fn a_stop_before_the_upload_ends_its_connection_before_the_open_request_goes_out() {
     let drop_root = tempfile::TempDir::new().expect("make a temporary folder");
     let upload_inventory = build_single_file_inventory(drop_root.path(), b"abc");
 
@@ -551,7 +553,7 @@ fn a_stop_before_the_upload_ends_its_connection_with_no_chunk_sent() {
             error_detail: "ipc peer disconnected".to_string(),
         }))
     );
-    assert_eq!(received_upload.chunk_rows, Vec::new());
+    assert_eq!(received_upload, ReceivedUpload::default());
 }
 
 #[test]
