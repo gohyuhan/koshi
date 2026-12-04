@@ -165,7 +165,7 @@ fn state_missing_any_field_the_writer_emits_is_refused() {
         .keys()
         .cloned()
         .collect();
-    assert_eq!(serialized_field_names.len(), 30);
+    assert_eq!(serialized_field_names.len(), 31);
 
     for serialized_field_name in serialized_field_names {
         let mut incomplete_state = serialized_state.clone();

@@ -874,8 +874,8 @@ tab shows `Terminal too small — enlarge window` in place of every pane.
   while none shows it. Each axis is cut to 90% of that pane area, rounded
   down: `--cols 100% --rows 100%` on an `80x22` pane area gives `72x19`. A
   client with a pane area smaller than `5x5` does not count. Example: a
-  `120x40` terminal shows a `60%` floating pane and an `80x22` terminal
-  holds it minimized: the floating pane is `72x24`. Once the `80x22`
+  `120x42` terminal shows a `60%` floating pane and an `80x24` terminal
+  holds it minimized: the floating pane is `72x24`. Once the `80x24`
   terminal shows it too, it is `48x13`, and it fits inside both. The size counts the whole box: the titlebar strip on its top
   row, then the pane with its border and its title in the top border. A
   `40x12` box gives the program `38x9` cells.
@@ -1407,6 +1407,13 @@ nothing is retyped:
 koshi attach --remote work web
 ```
 
+`koshi attach --remote` draws one line on standard error while it connects,
+when standard error is a terminal. The line reads `connecting to work…` while
+the TCP connection and the TLS handshake run, `authenticating…` while the
+server checks the secret, and `attaching…` while the session joins this
+terminal. Each text replaces the one before it, and the line is erased when
+the attach ends.
+
 The secret never appears on a command line. koshi reads it from the
 environment variable `KOSHI_REMOTE_SECRET`, and with that unset asks for it at
 the terminal without printing what is typed. No flag takes a secret.
@@ -1426,8 +1433,8 @@ koshi: invalid arguments: a certificate fingerprint is sha256: followed by 64 lo
 Both machines speak TLS 1.3 only, and a peer that offers
 TLS 1.2 alone is refused during the handshake. The key exchange is
 `X25519MLKEM768` only: X25519 combined with ML-KEM-768, a post-quantum key
-exchange. A peer that offers only `X25519` is refused during the handshake
-with `received fatal alert: HandshakeFailure`.
+exchange. A peer that offers only `X25519` is refused during the handshake:
+``desk.local:7654 refused koshi's TLS key exchange. koshi connects only with the X25519MLKEM768 key exchange, and every koshi server offers it. check that desk.local:7654 is the address and port that `koshi share open` prints on that machine``.
 
 koshi 0.5.0 and older print no fingerprint, so a first connection from this
 koshi to a machine that runs one of them has no fingerprint to give. Update
@@ -1797,7 +1804,7 @@ copies in its download folder.
    prints `report.pdf is already on this machine: /home/user/report.pdf`
    and exits 0.
 4. The terminal that receives asks first: `desk sends report.pdf (2.1 MB) to
-   your Downloads folder`, with Save and Decline
+   /home/user/Downloads`, with Save and Decline
    ([keybinding.md](keybinding.md)). While it asks, the verb prints
    `waiting for alice (laptop) to accept report.pdf` on standard error when
    standard error is a terminal.

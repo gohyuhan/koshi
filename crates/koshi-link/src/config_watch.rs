@@ -2,10 +2,10 @@
 //! one changes.
 //!
 //! [`ConfigFileWatch::start`] starts the thread `koshi-config-watch`. The
-//! thread places one watch per file that [`WatchedConfigFiles`] lists: on the
-//! file when it exists, and on the nearest folder above it that exists when
-//! the file is absent. On Windows, `notify` places a watch on a file on the
-//! file's folder, and reports the events of that file alone.
+//! thread places a watch on each file that [`WatchedConfigFiles`] lists when
+//! it exists, and on the nearest folder at or above its parent that exists.
+//! On Windows, `notify` places a watch on a file on the file's folder, and
+//! reports the events of that file alone.
 //!
 //! An event counts when it is not an access, and one of its paths is a listed
 //! file or a folder above one. An event with no path, and an error the watch
@@ -299,7 +299,7 @@ fn place_watches(
     };
     let watch_targets: BTreeSet<PathBuf> = watched_file_paths
         .iter()
-        .filter_map(|watched_file_path| find_watch_target(watched_file_path))
+        .flat_map(|watched_file_path| list_watch_targets(watched_file_path))
         .collect();
     let mut watch_failure_texts = Vec::new();
     for watch_target in &watch_targets {
@@ -313,16 +313,20 @@ fn place_watches(
     (Some(watcher), watch_failure_texts)
 }
 
-/// Where the watch for `config_file_path` goes: the file when it exists, and
-/// the nearest folder above it that exists otherwise. `None` when no folder
-/// above it exists.
-fn find_watch_target(config_file_path: &Path) -> Option<PathBuf> {
+/// Where the watches for `config_file_path` go: the file when it exists, and
+/// the nearest folder at or above its parent that exists, in that order.
+/// Empty when no folder above it exists.
+fn list_watch_targets(config_file_path: &Path) -> Vec<PathBuf> {
+    let mut watch_targets = Vec::new();
     if config_file_path.is_file() {
-        return Some(config_file_path.to_path_buf());
+        watch_targets.push(config_file_path.to_path_buf());
     }
-    config_file_path
+    if let Some(folder_path) = config_file_path
         .ancestors()
         .skip(1)
         .find(|folder_path| folder_path.is_dir())
-        .map(Path::to_path_buf)
+    {
+        watch_targets.push(folder_path.to_path_buf());
+    }
+    watch_targets
 }

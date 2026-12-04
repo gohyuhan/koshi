@@ -691,14 +691,18 @@ fn migrate_previous_pane_state(
     ancillary_pane_fields: &BTreeMap<&str, BTreeMap<String, &RawValue>>,
 ) -> Result<CarriedPaneState, StorageError> {
     if source_resume_format >= OLDEST_FORMAT_WITH_CURRENT_TERMINAL_STATE {
-        return serde_json::from_str::<ResumeFormat5CarriedPaneState>(raw_pane_state.get())
+        let pane_state_bytes =
+            add_last_printed_character_to_pane_state(raw_pane_state.get(), pane_key)?;
+        return serde_json::from_slice::<ResumeFormat5CarriedPaneState>(&pane_state_bytes)
             .map(ResumeFormat5CarriedPaneState::into_carried_pane_state)
             .map_err(|parse_error| {
                 build_invalid_resume_error(format!("pane {pane_key} is unreadable: {parse_error}"))
             });
     }
     if source_resume_format >= OLDEST_FORMAT_WITH_CURRENT_PANE_FIELDS {
-        return serde_json::from_str::<ResumeFormat4CarriedPaneState>(raw_pane_state.get())
+        let pane_state_bytes =
+            add_last_printed_character_to_pane_state(raw_pane_state.get(), pane_key)?;
+        return serde_json::from_slice::<ResumeFormat4CarriedPaneState>(&pane_state_bytes)
             .map(ResumeFormat4CarriedPaneState::into_carried_pane_state)
             .map_err(|parse_error| {
                 build_invalid_resume_error(format!("pane {pane_key} is unreadable: {parse_error}"))
@@ -770,12 +774,13 @@ fn migrate_previous_pane_json(
         "carried_pane_state_by_pane_id",
         "body",
     )?
-    .get(pane_key)
+    .get_mut(pane_key)
     .ok_or_else(|| {
         build_invalid_resume_error(format!(
             "body.carried_pane_state_by_pane_id.{pane_key} is missing"
         ))
     })?;
+    insert_last_printed_character(migrated_pane, pane_key)?;
     let mut migrated_pane_bytes = Vec::new();
     write_migrated_json(
         &mut migrated_pane_bytes,
@@ -785,6 +790,47 @@ fn migrate_previous_pane_json(
         },
     )?;
     Ok(migrated_pane_bytes)
+}
+
+/// Reads a pane state written before resume format 6, adds the last printed
+/// character that format 6 carries, and writes the state back as JSON bytes.
+fn add_last_printed_character_to_pane_state(
+    raw_pane_state: &str,
+    pane_key: &str,
+) -> Result<Vec<u8>, StorageError> {
+    let mut opaque_byte_arrays = Vec::new();
+    let mut pane_state_json = parse_json_fragment(raw_pane_state, &mut opaque_byte_arrays)
+        .map_err(|parse_error| {
+            build_invalid_resume_error(format!("pane {pane_key} is unreadable: {parse_error}"))
+        })?;
+    insert_last_printed_character(&mut pane_state_json, pane_key)?;
+    let mut pane_state_bytes = Vec::new();
+    write_migrated_json(
+        &mut pane_state_bytes,
+        &JsonWithOpaqueByteArrays {
+            json_value: &pane_state_json,
+            opaque_byte_arrays: &opaque_byte_arrays,
+        },
+    )?;
+    Ok(pane_state_bytes)
+}
+
+/// Adds the last printed character that resume format 6 carries to the
+/// terminal state of `pane_state`, when that state holds none.
+fn insert_last_printed_character(
+    pane_state: &mut Value,
+    pane_key: &str,
+) -> Result<(), StorageError> {
+    let pane_state_path = format!("pane {pane_key}");
+    let terminal_state = get_required_json_field(
+        get_json_object(pane_state, &pane_state_path)?,
+        "terminal_state",
+        &pane_state_path,
+    )?;
+    get_json_object(terminal_state, &format!("{pane_state_path}.terminal_state"))?
+        .entry("last_printed_character".to_string())
+        .or_insert(Value::Null);
+    Ok(())
 }
 
 fn parse_json_object_fields<'a>(

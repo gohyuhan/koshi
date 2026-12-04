@@ -220,8 +220,8 @@ there for 5 s.
 
 ## `attention`
 
-The session reads this block when it starts and when it restarts into a new
-build. It sets which signals from a program make its pane wait for a person.
+The session applies a new reading of this block as soon as the config file
+changes. It sets which signals from a program make its pane wait for a person.
 
 Four signals make a pane wait:
 
@@ -281,10 +281,12 @@ its theme ([theme.md](theme.md)):
   its ring while the tile is not selected.
 
 A terminal that sends no focus reports keeps the client's focus `unreported`.
-A signal on the pane you type into then makes it wait, but your own client
-does not mark that pane: its border, its tab, its tray tile and the count stay
-plain. Every other client marks it, and the notification still posts. Your
-client marks it from your terminal's first focus report on. `koshi inspect client` shows `terminal_focus: unreported` for such a
+A signal on the pane you type into then makes it wait, but a client whose
+focus is `unreported` leaves unmarked the pane its input is on: its border,
+its tab, its tray tile and the count stay plain. Every other client marks it,
+including a client whose focus is
+`unreported` and whose input is on another pane, and the notification still
+posts. Your client marks it from your terminal's first focus report on. `koshi inspect client` shows `terminal_focus: unreported` for such a
 terminal. In tmux, turn focus reports on with `set -g focus-events on`.
 
 The mark comes before every other border color: a waiting pane that has the

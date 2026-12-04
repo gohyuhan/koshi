@@ -6,7 +6,7 @@
 //! Each offer this viewer holds is in one [`DownloadStep`]:
 //!
 //! 1. **Ask.** With `ask-before-download #true`, a notification entry asks
-//!    `desk sends report.pdf (2.1 MB) to your Downloads folder` with the save
+//!    `desk sends report.pdf (2.1 MB) to /home/user/Downloads` with the save
 //!    and decline controls. With `#false`, the save starts at once.
 //! 2. **Receive.** A worker opens a transfer connection that presents this
 //!    attach's ticket and receives the files ([`receive_offered_download`]).
@@ -173,7 +173,7 @@ impl Uplink {
     /// changes nothing.
     ///
     /// With `ask-before-download #true`, the offer's entry asks
-    /// `desk sends report.pdf (2.1 MB) to your Downloads folder`. With
+    /// `desk sends report.pdf (2.1 MB) to /home/user/Downloads`. With
     /// `#false`, the save starts at once. While 256 entries already ask
     /// ([`Client::has_room_for_download_question`]), the offer fails with
     /// `the receiving terminal stopped: 256 download questions wait in this

@@ -259,9 +259,9 @@ impl Client {
     /// not open, selects no card, or selects a card about anything but a
     /// download offer.
     ///
-    /// Example: the selected card asks `work sends report.pdf (2 MB) to your
-    /// Downloads folder`. `<CR>` queues `Save` for that offer, and the card
-    /// goes.
+    /// Example: the selected card asks `work sends report.pdf (2 MB) to
+    /// /home/user/Downloads`. `<CR>` queues `Save` for that offer, and the
+    /// card goes.
     pub(crate) fn answer_selected_download(
         &mut self,
         download_answer: DownloadAnswer,
