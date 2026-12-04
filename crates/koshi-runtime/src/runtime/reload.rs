@@ -52,7 +52,7 @@ impl Server {
         if self.config.pane_clipboard_writes != previous_pane_clipboard_writes {
             let maximum_pane_copy_byte_count = self.find_maximum_pane_copy_byte_count();
             for terminal_engine in self.terminal_engine_by_pane_id.values_mut() {
-                terminal_engine.set_clipboard_copy_reading(maximum_pane_copy_byte_count);
+                terminal_engine.update_clipboard_copy_limit(maximum_pane_copy_byte_count);
             }
         }
         let mut emitted_events = self.update_every_session_pane_sizing();

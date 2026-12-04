@@ -425,16 +425,18 @@ impl Server {
     /// ([`refresh_pane_render_deadlines`](Self::refresh_pane_render_deadlines)),
     /// and mark the views that show the pane changed
     /// ([`mark_views_showing_pane`](Self::mark_views_showing_pane)).
-    /// The engine first reads the `OSC 52` copies of at most the limit
-    /// [`find_maximum_pane_copy_byte_count`](Self::find_maximum_pane_copy_byte_count)
-    /// gives, and no copy while it gives `None`
-    /// ([`TerminalEngine::set_clipboard_copy_reading`]).
+    /// While `pane-clipboard-writes` allows writes, the engine first starts
+    /// reading the `OSC 52` copies of at most `max-copy-bytes` decoded bytes in
+    /// the pane's output
+    /// ([`TerminalEngine::start_reading_clipboard_copies`]).
     pub(crate) fn insert_terminal_engine(
         &mut self,
         pane_id: PaneId,
         mut terminal_engine: TerminalEngine,
     ) {
-        terminal_engine.set_clipboard_copy_reading(self.find_maximum_pane_copy_byte_count());
+        if let Some(maximum_pane_copy_byte_count) = self.find_maximum_pane_copy_byte_count() {
+            terminal_engine.start_reading_clipboard_copies(maximum_pane_copy_byte_count);
+        }
         self.terminal_engine_by_pane_id
             .insert(pane_id, terminal_engine);
         self.refresh_pane_render_deadlines(pane_id, Instant::now());
