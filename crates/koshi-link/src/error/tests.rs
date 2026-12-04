@@ -128,6 +128,14 @@ fn list_every_error_class() -> Vec<(CliError, &'static str, i32)> {
             "update failed: the download stopped halfway",
             1,
         ),
+        (
+            CliError::Interrupted {
+                detail: "stopped uploading shot.png after 1.0 MB of 2.1 MB; run it again to start over"
+                    .into(),
+            },
+            "stopped uploading shot.png after 1.0 MB of 2.1 MB; run it again to start over",
+            130,
+        ),
     ]
 }
 

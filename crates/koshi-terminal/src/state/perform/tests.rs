@@ -9,7 +9,7 @@ use super::*;
 use crate::graphics::{
     DecodedImage, GraphicsProtocol, ImageAction, ImageDimension, ImageDisplay, ImageRecord,
 };
-use crate::grid::state::{RowMetadata, MAX_GRAPHEME_CONTINUATION_COUNT};
+use crate::grid::state::{RowEnd, RowMetadata, MAX_GRAPHEME_CONTINUATION_COUNT};
 use crate::scrollback::tests::list_line_texts;
 use crate::scrollback::{Scrollback, ScrollbackLimit};
 use crate::state::tests::{process_terminal_bytes, switch_to_alternate_screen};
@@ -7415,20 +7415,152 @@ fn ris_returns_the_shell_marker_state_to_prompt_and_keeps_pending_facts() {
 // --- ESC / DCS edges ---
 
 #[test]
-fn decaln_is_ignored() {
+fn decaln_fills_every_cell_with_e_in_the_default_style_and_homes_the_cursor() {
     let mut terminal_state = build_terminal_state(3, 2);
+    process_terminal_bytes(&mut terminal_state, b"\x1b[31m");
     print_text(&mut terminal_state, "ab");
-    process_terminal_bytes(&mut terminal_state, b"\x1b#8"); // DECALN: an ESC with an unhandled intermediate
-    assert_eq!(get_row_text(&terminal_state, 0), "ab ");
-    assert_eq!(get_row_text(&terminal_state, 1), "   ");
-    assert_eq!(terminal_state.get_active_cursor_position(), (0, 2));
+    process_terminal_bytes(&mut terminal_state, b"\x1b#8");
+    assert_eq!(get_row_text(&terminal_state, 0), "EEE");
+    assert_eq!(get_row_text(&terminal_state, 1), "EEE");
+    assert_eq!(terminal_state.get_active_cursor_position(), (0, 0));
+    for row_index in 0..2 {
+        for column_index in 0..3 {
+            let cell = terminal_state
+                .get_active_grid()
+                .get_cell(row_index, column_index)
+                .expect("in bounds");
+            assert_eq!(cell.get_style(), Style::default());
+            assert_eq!(cell.get_display_width(), 1);
+        }
+    }
+    print_text(&mut terminal_state, "x");
+    let printed_cell = terminal_state
+        .get_active_grid()
+        .get_cell(0, 0)
+        .expect("in bounds");
+    assert_eq!(printed_cell.get_character(), 'x');
+    assert_eq!(printed_cell.get_style(), Style::default());
+}
+
+#[test]
+fn decaln_turns_origin_mode_off_and_removes_the_scroll_region() {
+    let mut terminal_state = build_terminal_state(3, 4);
+    process_terminal_bytes(&mut terminal_state, b"\x1b[2;3r\x1b[?6h");
+    process_terminal_bytes(&mut terminal_state, b"\x1b#8");
+    assert!(!terminal_state.get_active_cursor().is_origin_mode_enabled);
+    assert_eq!(terminal_state.primary_scroll_region, None);
+    process_terminal_bytes(&mut terminal_state, b"\x1b[4;1H");
+    assert_eq!(terminal_state.get_active_cursor_position(), (3, 0));
+}
+
+#[test]
+fn decaln_removes_the_horizontal_margins_and_keeps_declrmm() {
+    let mut terminal_state = build_terminal_state(4, 2);
+    process_terminal_bytes(&mut terminal_state, b"\x1b[?69h\x1b[2;3s");
+    assert_eq!(terminal_state.primary_horizontal_margins, Some((1, 2)));
+    process_terminal_bytes(&mut terminal_state, b"\x1b#8");
+    assert_eq!(terminal_state.primary_horizontal_margins, None);
+    assert!(terminal_state.modes.is_left_right_margin_mode_enabled);
+}
+
+#[test]
+fn decaln_clears_the_wrap_latch() {
+    let mut terminal_state = build_terminal_state(3, 2);
+    print_text(&mut terminal_state, "abc");
+    assert!(terminal_state.get_active_cursor().is_wrap_pending);
+    process_terminal_bytes(&mut terminal_state, b"\x1b#8");
+    assert!(!terminal_state.get_active_cursor().is_wrap_pending);
+}
+
+#[test]
+fn decaln_moves_the_cursor_home_from_another_row_and_column() {
+    let mut terminal_state = build_terminal_state(4, 3);
+    process_terminal_bytes(&mut terminal_state, b"\x1b[2;3H");
+    assert_eq!(terminal_state.get_active_cursor_position(), (1, 2));
+    process_terminal_bytes(&mut terminal_state, b"\x1b#8");
+    assert_eq!(terminal_state.get_active_cursor_position(), (0, 0));
+}
+
+#[test]
+fn decaln_keeps_the_saved_cursor() {
+    let mut terminal_state = build_terminal_state(4, 3);
+    process_terminal_bytes(&mut terminal_state, b"\x1b[2;2H\x1b7");
+    process_terminal_bytes(&mut terminal_state, b"\x1b#8");
+    assert_eq!(terminal_state.get_active_cursor_position(), (0, 0));
+    process_terminal_bytes(&mut terminal_state, b"\x1b8");
+    assert_eq!(terminal_state.get_active_cursor_position(), (1, 1));
+}
+
+#[test]
+fn decaln_keeps_the_charset_designation() {
+    let mut terminal_state = build_terminal_state(3, 2);
+    process_terminal_bytes(&mut terminal_state, b"\x1b(0");
+    process_terminal_bytes(&mut terminal_state, b"\x1b#8");
+    print_text(&mut terminal_state, "q");
+    let printed_cell = terminal_state
+        .get_active_grid()
+        .get_cell(0, 0)
+        .expect("in bounds");
+    assert_eq!(printed_cell.get_character(), '─');
+}
+
+#[test]
+fn decaln_ends_every_row_hard_and_clears_prompt_marks() {
+    let mut terminal_state = build_terminal_state(3, 2);
+    print_text(&mut terminal_state, "abcd");
+    process_terminal_bytes(&mut terminal_state, b"\x1b]133;A\x07");
+    assert_eq!(
+        terminal_state.get_active_grid().get_row_end(0),
+        RowEnd::Soft
+    );
+    assert!(terminal_state.get_active_grid().has_prompt_mark(1));
+    process_terminal_bytes(&mut terminal_state, b"\x1b#8");
+    assert_eq!(
+        terminal_state.get_active_grid().get_row_end(0),
+        RowEnd::Hard
+    );
+    assert!(!terminal_state.get_active_grid().has_prompt_mark(1));
+}
+
+#[test]
+fn decaln_removes_only_the_active_screen_images() {
+    let mut terminal_state = build_terminal_state(8, 6);
+    let primary_image_record = build_image_record((0, 0), 1, 1);
+    let alternate_image_record = build_image_record((1, 1), 1, 1);
+    terminal_state
+        .apply_image_record(&primary_image_record)
+        .expect("the primary image fits");
+    let primary_placements = terminal_state.list_image_placements().to_vec();
+    process_terminal_bytes(&mut terminal_state, b"\x1b[?47h");
+    terminal_state
+        .apply_image_record(&alternate_image_record)
+        .expect("the alternate image fits");
+    process_terminal_bytes(&mut terminal_state, b"\x1b#8");
+    assert_eq!(terminal_state.list_image_placements(), &[]);
+    process_terminal_bytes(&mut terminal_state, b"\x1b[?47l");
+    assert_eq!(
+        terminal_state.list_image_placements(),
+        primary_placements.as_slice()
+    );
+}
+
+#[test]
+fn esc_hash_finals_other_than_8_are_ignored() {
+    for esc_sequence in [b"\x1b#3", b"\x1b#4", b"\x1b#5", b"\x1b#6"] {
+        let mut terminal_state = build_terminal_state(3, 2);
+        print_text(&mut terminal_state, "ab");
+        process_terminal_bytes(&mut terminal_state, esc_sequence);
+        assert_eq!(get_row_text(&terminal_state, 0), "ab ");
+        assert_eq!(get_row_text(&terminal_state, 1), "   ");
+        assert_eq!(terminal_state.get_active_cursor_position(), (0, 2));
+    }
 }
 
 #[test]
 fn an_ignored_esc_intermediate_breaks_a_cluster_run() {
     let mut terminal_state = build_terminal_state(5, 2);
     terminal_state.print('e'); // base
-    process_terminal_bytes(&mut terminal_state, b"\x1b#8"); // ignored, but ends the run
+    process_terminal_bytes(&mut terminal_state, b"\x1b#3"); // ignored, but ends the run
     terminal_state.print('\u{301}'); // combining acute has no base → dropped
     let cell = terminal_state
         .get_active_grid()

@@ -489,24 +489,30 @@ impl FloatingSet {
         Ok(&self.floating_panes[floating_pane_index])
     }
 
-    /// Solve every floating pane's outer size against
-    /// `shared_floating_viewport` with [`solve_floating_pane_size`] and the
-    /// floating pane's own minimum ([`FloatingPane::compute_minimum_size`]),
-    /// then solve the tree of each floating pane whose outer size changed with
-    /// `pane_sizing` over [`compute_floating_layout_size`] of it.
+    /// Solve the outer size of each floating pane for which
+    /// `find_floating_viewport` gives a floating viewport against that viewport
+    /// with [`solve_floating_pane_size`] and the floating pane's own minimum
+    /// ([`FloatingPane::compute_minimum_size`]), then solve the tree of each
+    /// floating pane whose outer size changed with `pane_sizing` over
+    /// [`compute_floating_layout_size`] of it. A floating pane for which it
+    /// gives `None` keeps its outer size.
     ///
     /// Returns each floating pane whose solved size changed, with the solve
     /// its tree held before, in the order the floating panes were created.
     fn update_floating_pane_sizes(
         &mut self,
-        shared_floating_viewport: Size,
+        find_floating_viewport: impl Fn(FloatingPaneId) -> Option<Size>,
         pane_sizing: PaneSizing,
     ) -> Vec<(FloatingPaneId, LayoutSolve)> {
         let mut previous_layout_solves = Vec::new();
         for floating_pane in &mut self.floating_panes {
+            let Some(floating_viewport) = find_floating_viewport(floating_pane.floating_pane_id)
+            else {
+                continue;
+            };
             let solved_size = solve_floating_pane_size(
                 floating_pane.desired_size,
-                shared_floating_viewport,
+                floating_viewport,
                 floating_pane.compute_minimum_size(pane_sizing),
             );
             if floating_pane.solved_size == solved_size {
@@ -831,9 +837,9 @@ impl Session {
         }
     }
 
-    /// Solve every floating pane's outer size against
-    /// `shared_floating_viewport` ([`solve_floating_pane_size`]) with its own
-    /// minimum under [`Session::get_pane_sizing`]
+    /// Solve every floating pane's outer size against its floating viewport
+    /// ([`Session::compute_floating_pane_viewport`], [`solve_floating_pane_size`])
+    /// with its own minimum under [`Session::get_pane_sizing`]
     /// ([`FloatingPane::compute_minimum_size`]), and solve the tree of each
     /// floating pane whose outer size changed with that pane sizing. When a
     /// solved size changed, record a floating set change and empty every
@@ -848,10 +854,14 @@ impl Session {
     /// on `htop` in `[vim | htop]`, solved so narrow that `htop` is
     /// suppressed, focuses `vim` here.
     #[must_use]
-    pub fn update_floating_pane_sizes(&mut self, shared_floating_viewport: Size) -> Vec<Event> {
+    pub fn update_floating_pane_sizes(&mut self) -> Vec<Event> {
+        let clients = &self.clients;
         let mut previous_layout_solve_by_floating_pane_id: HashMap<FloatingPaneId, LayoutSolve> =
             self.floating_set
-                .update_floating_pane_sizes(shared_floating_viewport, self.pane_sizing)
+                .update_floating_pane_sizes(
+                    |floating_pane_id| find_floating_pane_viewport(clients, floating_pane_id),
+                    self.pane_sizing,
+                )
                 .into_iter()
                 .collect();
         if !previous_layout_solve_by_floating_pane_id.is_empty() {
@@ -1525,26 +1535,48 @@ impl Session {
     /// `80x22`; a third client with a `4x40` pane area keeps `80x22`.
     #[must_use]
     pub fn get_shared_floating_viewport(&self) -> Option<Size> {
-        self.clients
-            .list_attached_clients()
-            .filter_map(Client::get_floating_viewport)
-            .reduce(Size::compute_minimum_axes)
+        find_shared_floating_viewport(&self.clients)
+    }
+
+    /// The pane region to size the floating pane `floating_pane_id` against:
+    /// the per-axis minimum of the floating viewports
+    /// ([`Client::get_floating_viewport`]) of the attached clients that show it
+    /// ([`Client::is_floating_pane_shown`]). While no client with a floating
+    /// viewport shows it, every attached client counts
+    /// ([`Session::get_shared_floating_viewport`]). `None` when no attached
+    /// client has a floating viewport.
+    ///
+    /// A `120x40` client that shows the floating pane and an `80x22` client
+    /// that holds it minimized → `120x40`. Once the `80x22` client shows it
+    /// too → `80x22`. When neither shows it → `80x22`.
+    #[must_use]
+    pub fn compute_floating_pane_viewport(&self, floating_pane_id: FloatingPaneId) -> Option<Size> {
+        find_floating_pane_viewport(&self.clients, floating_pane_id)
     }
 
     /// The outer size a new floating pane that holds one pane and asks for
     /// `desired_size` takes in this session: [`solve_floating_pane_size`]
-    /// against [`Session::get_shared_floating_viewport`], or the floating
-    /// minimum while no attached client has a floating viewport. The floating
-    /// minimum is that of one pane under [`Session::get_pane_sizing`]
+    /// against the floating viewport of `showing_client_id`, the client that
+    /// shows the new floating pane, else against
+    /// [`Session::get_shared_floating_viewport`], else the floating minimum
+    /// while no attached client has a floating viewport. The floating minimum
+    /// is that of one pane under [`Session::get_pane_sizing`]
     /// ([`compute_floating_pane_minimum_size`]). `Percent(60)` by
-    /// `Percent(60)` with an `80x22` shared viewport → `48x13`; with no client
+    /// `Percent(60)` with an `80x22` viewport → `48x13`; with no client
     /// attached and a `2x1` pane minimum → `4x4`.
     #[must_use]
-    pub fn compute_new_floating_pane_size(&self, desired_size: FloatingPaneSize) -> Size {
+    pub fn compute_new_floating_pane_size(
+        &self,
+        desired_size: FloatingPaneSize,
+        showing_client_id: Option<ClientId>,
+    ) -> Size {
         let floating_pane_minimum_size = compute_floating_pane_minimum_size(
             compute_border_inclusive_minimum(self.pane_sizing.minimum_size),
         );
-        match self.get_shared_floating_viewport() {
+        let showing_client_floating_viewport = showing_client_id
+            .and_then(|showing_client_id| self.clients.get_client_by_id(showing_client_id))
+            .and_then(Client::get_floating_viewport);
+        match showing_client_floating_viewport.or_else(|| self.get_shared_floating_viewport()) {
             Some(shared_floating_viewport) => solve_floating_pane_size(
                 desired_size,
                 shared_floating_viewport,
@@ -2072,15 +2104,56 @@ impl Session {
     }
 }
 
-/// The cell size of the earliest-attached of `clients` that reported one,
-/// ties broken by the lower client id. `None` when none of `clients` reported
-/// a cell size.
+/// The per-axis minimum of the floating viewports
+/// ([`Client::get_floating_viewport`]) of every client attached in
+/// `client_registry`, whichever tab each one views. `None` when no attached
+/// client has a floating viewport. A `120x40` client and an `80x22` client →
+/// `80x22`; a third client with a `4x40` pane area keeps `80x22`.
+fn find_shared_floating_viewport(client_registry: &ClientRegistry) -> Option<Size> {
+    client_registry
+        .list_attached_clients()
+        .filter_map(Client::get_floating_viewport)
+        .reduce(Size::compute_minimum_axes)
+}
+
+/// The floating viewport of the floating pane `floating_pane_id` among the
+/// clients attached in `client_registry`: the per-axis minimum of the
+/// floating viewports of the clients that show it
+/// ([`Client::is_floating_pane_shown`]), else
+/// [`find_shared_floating_viewport`] while no client with a floating
+/// viewport shows it.
+fn find_floating_pane_viewport(
+    client_registry: &ClientRegistry,
+    floating_pane_id: FloatingPaneId,
+) -> Option<Size> {
+    client_registry
+        .list_attached_clients()
+        .filter(|client| client.is_floating_pane_shown(floating_pane_id))
+        .filter_map(Client::get_floating_viewport)
+        .reduce(Size::compute_minimum_axes)
+        .or_else(|| find_shared_floating_viewport(client_registry))
+}
+
+/// The cell size of the earliest-attached of `clients` that reported one and
+/// paints native images, ties broken by the lower client id. With no such
+/// client, the cell size of the earliest-attached client that reported one.
+/// `None` when none of `clients` reported a cell size.
+///
+/// Example — client `1` paints no images and reports `9x18`, and client `2`,
+/// attached later, paints images and reports `10x20`: `10x20`. Client `1`
+/// alone: `9x18`.
 fn find_earliest_reported_cell_size<'a>(
     clients: impl Iterator<Item = &'a Client>,
 ) -> Option<PixelCellSize> {
     clients
         .filter(|client| client.get_cell_size().is_some())
-        .min_by_key(|client| (client.get_attached_at(), client.get_client_id()))
+        .min_by_key(|client| {
+            (
+                !client.supports_native_images(),
+                client.get_attached_at(),
+                client.get_client_id(),
+            )
+        })
         .and_then(Client::get_cell_size)
 }
 

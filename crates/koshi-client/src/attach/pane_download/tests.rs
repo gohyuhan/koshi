@@ -182,7 +182,7 @@ fn an_offer_with_ask_before_download_posts_its_question_entry() {
 
     assert_eq!(
         list_notice_texts(&client),
-        vec!["desk sends report.pdf (2.4 MB) to your Downloads folder".to_string()]
+        vec!["desk sends report.pdf (2.4 MB) to /home/user/Downloads".to_string()]
     );
     assert_eq!(
         list_test_download_offer_ids(&client),
@@ -204,7 +204,7 @@ fn an_offer_of_three_entries_names_the_first_and_counts_the_rest() {
 
     assert_eq!(
         list_notice_texts(&client),
-        vec!["desk sends report.pdf and 2 more (2.4 MB) to your Downloads folder".to_string()]
+        vec!["desk sends report.pdf and 2 more (2.4 MB) to /home/user/Downloads".to_string()]
     );
 }
 
@@ -393,7 +393,7 @@ fn a_resync_ends_offers_it_does_not_name_and_takes_offers_it_names() {
         list_notice_texts(&client),
         vec![
             "desk stopped sending report.pdf".to_string(),
-            "desk sends photos (1.5 kB) to your Downloads folder".to_string(),
+            "desk sends photos (1.5 kB) to /home/user/Downloads".to_string(),
         ]
     );
     assert_eq!(
@@ -647,7 +647,7 @@ fn an_offer_that_arrives_while_256_questions_wait_is_declined_and_asks_nothing()
     let mut test_pane_download = TestPaneDownload::new(true);
     for download_id_byte in 0..=255 {
         client.post_download_offer_notification(
-            "desk sends other.pdf (1.5 kB) to your Downloads folder",
+            "desk sends other.pdf (1.5 kB) to /home/user/Downloads",
             TransferId::from_bytes([download_id_byte; 32]),
             SystemTime::UNIX_EPOCH,
         );
@@ -682,5 +682,23 @@ fn format_download_subject_counts_the_entries_after_the_first() {
     assert_eq!(
         format_download_subject("report.pdf", 2),
         "report.pdf and 1 more"
+    );
+}
+
+#[test]
+fn the_download_question_names_the_folder_in_full_or_the_setting_when_none_is_known() {
+    assert_eq!(
+        format_download_question_text(
+            "desk",
+            "report.pdf",
+            1500,
+            Some(Path::new("/home/user/Downloads"))
+        ),
+        "desk sends report.pdf (1.5 kB) to /home/user/Downloads"
+    );
+    assert_eq!(
+        format_download_question_text("desk", "report.pdf", 1500, None),
+        "desk sends report.pdf (1.5 kB), and no download folder is known: set download-folder \
+         in koshi.kdl"
     );
 }

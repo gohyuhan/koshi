@@ -2796,7 +2796,7 @@ fn build_test_floating_pane_layouts() -> Vec<FloatingPaneLayout> {
     vec![
         FloatingPaneLayout {
             floating_pane_id: build_test_floating_pane_id(11),
-            pane_ids: vec![build_test_percent_pane_id()],
+            layout_tree: LayoutNode::Pane(build_test_percent_pane_id()),
             desired_size: FloatingPaneSize {
                 width: sixty_percent,
                 height: sixty_percent,
@@ -2823,10 +2823,13 @@ fn build_test_floating_pane_layouts() -> Vec<FloatingPaneLayout> {
         },
         FloatingPaneLayout {
             floating_pane_id: build_test_floating_pane_id(12),
-            pane_ids: vec![
-                build_test_cells_first_pane_id(),
-                build_test_cells_second_pane_id(),
-            ],
+            layout_tree: LayoutNode::Split(SplitNode::with_equal_weights(
+                SplitDirection::Vertical,
+                vec![
+                    LayoutNode::Pane(build_test_cells_first_pane_id()),
+                    LayoutNode::Pane(build_test_cells_second_pane_id()),
+                ],
+            )),
             desired_size: FloatingPaneSize {
                 width: FloatingPaneDimension::Cells(
                     std::num::NonZeroU16::new(30).expect("not zero"),
@@ -2882,9 +2885,15 @@ session session-00000000-0000-0000-0000-000000000001 quiet-lake
     no client views this tab
   floating panes
     floating-pane-00000000-0000-0000-0000-000000000011 pane pane-00000000-0000-0000-0000-000000000006 asks 60%x60% size 48x13
+      tree
+        pane pane-00000000-0000-0000-0000-000000000006
       client client-00000000-0000-0000-0000-000000000003 rect 16,4 48x13 layer 0 position default
       client client-00000000-0000-0000-0000-000000000007 minimized position pinned 20,5
     floating-pane-00000000-0000-0000-0000-000000000012 panes pane-00000000-0000-0000-0000-000000000008, pane-00000000-0000-0000-0000-000000000010 asks 30x50% size 30x11
+      tree
+        vertical split
+          pane pane-00000000-0000-0000-0000-000000000008, weight 1
+          pane pane-00000000-0000-0000-0000-000000000010, weight 1
       client client-00000000-0000-0000-0000-000000000003 rect 2,1 30x11 layer 1 position moved 2,1
       client client-00000000-0000-0000-0000-000000000007 minimized position default
   clients
@@ -2907,6 +2916,8 @@ session session-00000000-0000-0000-0000-000000000001 quiet-lake
     no client views this tab
   floating panes
     floating-pane-00000000-0000-0000-0000-000000000011 pane pane-00000000-0000-0000-0000-000000000006 asks 60%x60% size 48x13
+      tree
+        pane pane-00000000-0000-0000-0000-000000000006
   clients
 ";
     let mut floating_pane_layouts = build_test_floating_pane_layouts();
@@ -2925,7 +2936,7 @@ session session-00000000-0000-0000-0000-000000000001 quiet-lake
 }
 
 #[test]
-fn dump_layout_json_carries_each_floating_pane_and_each_client_view() {
+fn dump_layout_json_carries_each_floating_pane_its_split_tree_and_each_client_view() {
     let rendered_text = render_layouts(&[build_test_floating_session_layout()], OutputFormat::Json);
     let parsed_json: serde_json::Value =
         serde_json::from_str(&rendered_text).expect("the dump is JSON");
@@ -2950,6 +2961,11 @@ fn dump_layout_json_carries_each_floating_pane_and_each_client_view() {
                 {
                     "floating_pane_id": "floating-pane-00000000-0000-0000-0000-000000000011",
                     "pane_ids": ["pane-00000000-0000-0000-0000-000000000006"],
+                    "layout_tree": {
+                        "node": "pane",
+                        "pane_id": "pane-00000000-0000-0000-0000-000000000006",
+                        "is_collapsed": false
+                    },
                     "desired_size": { "width": "60%", "height": "60%" },
                     "solved_size": { "column_count": 48, "row_count": 13 },
                     "client_views": [
@@ -2974,6 +2990,25 @@ fn dump_layout_json_carries_each_floating_pane_and_each_client_view() {
                         "pane-00000000-0000-0000-0000-000000000008",
                         "pane-00000000-0000-0000-0000-000000000010"
                     ],
+                    "layout_tree": {
+                        "node": "split",
+                        "split_direction": "vertical",
+                        "active_child_index": null,
+                        "weights": ["weight 1", "weight 1"],
+                        "is_collapsed": false,
+                        "children": [
+                            {
+                                "node": "pane",
+                                "pane_id": "pane-00000000-0000-0000-0000-000000000008",
+                                "is_collapsed": false
+                            },
+                            {
+                                "node": "pane",
+                                "pane_id": "pane-00000000-0000-0000-0000-000000000010",
+                                "is_collapsed": false
+                            }
+                        ]
+                    },
                     "desired_size": { "width": "30", "height": "50%" },
                     "solved_size": { "column_count": 30, "row_count": 11 },
                     "client_views": [

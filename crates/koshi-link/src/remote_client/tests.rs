@@ -117,6 +117,37 @@ fn an_empty_saved_name_is_refused() {
 }
 
 #[test]
+fn a_saved_name_holding_a_control_or_invisible_formatting_character_is_refused_without_repeating_it(
+) {
+    for saved_server_name in ["desk\u{1b}[2J", "desk\u{7}", "\u{202E}ksed", "desk\u{2028}"] {
+        let refusal = validate_saved_server_name(saved_server_name)
+            .expect_err("a name with a refused character is refused");
+
+        let CliError::InvalidArgs { detail } = refusal else {
+            panic!("a name that cannot be saved is a bad argument, not a runtime failure");
+        };
+        assert_eq!(
+            detail,
+            "a saved name must not hold a control character or an invisible formatting \
+             character. Pick a plain name."
+        );
+    }
+}
+
+#[test]
+fn a_saved_server_label_takes_out_each_refused_character_of_the_name_or_the_address() {
+    let mut saved_server = build_saved_server();
+    saved_server.server_name = Some("desk\u{1b}[2J\u{202E}".to_string());
+    assert_eq!(format_saved_server_label(&saved_server), "desk[2J");
+
+    saved_server.server_name = None;
+    saved_server.server_address = "desk\u{7}.local:7654".to_string();
+    assert_eq!(format_saved_server_label(&saved_server), "desk.local:7654");
+
+    assert_eq!(format_saved_server_label(&build_saved_server()), "work");
+}
+
+#[test]
 fn a_plain_saved_name_is_taken() {
     validate_saved_server_name("work").expect("a plain name is fine");
     validate_saved_server_name("desk").expect("a plain name is fine");
@@ -587,6 +618,7 @@ fn naming_a_saved_server_that_holds_another_name_is_refused_before_any_dial() {
         Some("home"),
         None,
         None,
+        None,
     )
     .expect_err("another name for a saved server that holds one is refused");
 
@@ -626,9 +658,14 @@ fn a_secret_given_as_the_saved_name_is_refused_before_any_branch_and_never_repea
         ];
 
         for server_reference in server_references {
-            let refusal =
-                connect_saved_server(&server_reference, Some(&secret_shaped_name), None, None)
-                    .expect_err("a name with the shape of a secret is refused");
+            let refusal = connect_saved_server(
+                &server_reference,
+                Some(&secret_shaped_name),
+                None,
+                None,
+                None,
+            )
+            .expect_err("a name with the shape of a secret is refused");
 
             let DialError::Refused(CliError::InvalidArgs { detail }) = refusal else {
                 panic!("a name that cannot be given is a bad argument, not a runtime failure");
@@ -898,8 +935,14 @@ fn a_saved_server_holding_no_fingerprint_is_refused_before_any_dial() {
     // exact refusal below proves no dial was made.
     saved_server.server_address = "127.0.0.1:1".to_string();
 
-    let refusal = connect_saved_server(&ServerReference::Saved(saved_server), None, None, None)
-        .expect_err("a saved server with no fingerprint is refused");
+    let refusal = connect_saved_server(
+        &ServerReference::Saved(saved_server),
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect_err("a saved server with no fingerprint is refused");
 
     let DialError::Refused(CliError::InvalidArgs { detail }) = refusal else {
         panic!("a saved server with no fingerprint is a bad argument, not an unreachable one");
@@ -916,6 +959,7 @@ fn a_refusal_naming_the_settled_version_names_expiry_and_no_old_koshi() {
     let server_frame = RemoteServerFrame::Refused {
         message: remote_wire::REMOTE_REFUSED.to_string(),
         remote_protocol_version: Some(2),
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
@@ -936,10 +980,50 @@ fn a_refusal_naming_the_settled_version_names_expiry_and_no_old_koshi() {
 }
 
 #[test]
+fn a_version_refusal_with_the_server_range_names_the_server_both_ranges_and_the_step() {
+    let server_frame = RemoteServerFrame::Refused {
+        message: "any sentence the server wrote".to_string(),
+        remote_protocol_version: None,
+        server_remote_protocol_versions: Some((4, 5)),
+    };
+    let Err(DialError::Refused(CliError::Runtime { detail })) =
+        validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    else {
+        panic!("a version refusal is refused");
+    };
+    assert_eq!(
+        detail,
+        "the koshi on desk.local:7654 speaks remote protocol versions 4 to 5, and the koshi on \
+         this machine speaks 3 to 3. install the same koshi version on both machines"
+    );
+}
+
+#[test]
+fn a_version_refusal_without_the_server_range_prints_the_servers_sentence() {
+    let server_frame = RemoteServerFrame::Refused {
+        message: "the caller speaks remote protocol versions 3 to 3, this koshi speaks 2 to 2"
+            .to_string(),
+        remote_protocol_version: None,
+        server_remote_protocol_versions: None,
+    };
+    let Err(DialError::Refused(CliError::Runtime { detail })) =
+        validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    else {
+        panic!("a refusal is refused");
+    };
+    assert_eq!(
+        detail,
+        "the caller speaks remote protocol versions 3 to 3, this koshi speaks 2 to 2 \
+         (server desk.local:7654)"
+    );
+}
+
+#[test]
 fn a_refusal_naming_the_settled_version_to_a_saved_server_names_set_secret_with_its_label() {
     let server_frame = RemoteServerFrame::Refused {
         message: remote_wire::REMOTE_REFUSED.to_string(),
         remote_protocol_version: Some(2),
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", Some("work"), &server_frame)
@@ -963,6 +1047,7 @@ fn a_refusal_naming_no_version_names_the_token_first_and_an_old_koshi_last() {
     let server_frame = RemoteServerFrame::Refused {
         message: remote_wire::REMOTE_REFUSED.to_string(),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
@@ -988,6 +1073,7 @@ fn a_refusal_naming_no_version_to_a_saved_server_names_set_secret_with_its_label
     let server_frame = RemoteServerFrame::Refused {
         message: remote_wire::REMOTE_REFUSED.to_string(),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", Some("work"), &server_frame)
@@ -1013,6 +1099,7 @@ fn any_other_refusal_keeps_the_servers_own_sentence_and_names_the_server() {
     let server_frame = RemoteServerFrame::Refused {
         message: "the session is gone".to_string(),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
@@ -1409,6 +1496,7 @@ fn a_refused_listing_carries_the_sentence_the_server_sent() {
     let mut remote_link = build_link_with_server_response(&RemoteServerFrame::Refused {
         message: "the session is gone".to_string(),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     });
 
     let refusal = list_remote_sessions(&mut remote_link).expect_err("the listing is refused");
@@ -1813,6 +1901,7 @@ fn a_refused_listing_loses_what_a_terminal_would_act_on() {
     let mut remote_link = build_link_with_server_response(&RemoteServerFrame::Refused {
         message: "\u{1b}[2Jthe session\u{7f} is gone".to_string(),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     });
 
     let refusal = list_remote_sessions(&mut remote_link).expect_err("the listing is refused");
@@ -1828,6 +1917,7 @@ fn a_refused_dial_loses_what_a_terminal_would_act_on() {
     let server_frame = RemoteServerFrame::Refused {
         message: "\u{1b}[2Jthe session\u{7f} is gone".to_string(),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
@@ -1844,6 +1934,7 @@ fn a_refusal_longer_than_the_cap_is_cut_to_it() {
     let server_frame = RemoteServerFrame::Refused {
         message: "n".repeat(MAX_REPORTED_TEXT_BYTE_COUNT + 100),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
@@ -1906,6 +1997,7 @@ fn a_forwarded_answer_carrying_the_restarting_sentence_reads_as_restarting() {
         build_frame_reader(serialize_server_frame(&RemoteServerFrame::Refused {
             message: ROUTER_RESTARTING_MESSAGE.to_string(),
             remote_protocol_version: None,
+            server_remote_protocol_versions: None,
         }));
 
     let forwarded_answer_result = read_forwarded_hello_answer(
@@ -1927,6 +2019,7 @@ fn a_forwarded_refusal_carrying_the_not_answering_sentence_names_that_session() 
         build_frame_reader(serialize_server_frame(&RemoteServerFrame::Refused {
             message: remote_wire::SESSION_NOT_ANSWERING_MESSAGE.to_string(),
             remote_protocol_version: None,
+            server_remote_protocol_versions: None,
         }));
 
     let forwarded_answer_result = read_forwarded_hello_answer(
@@ -1950,6 +2043,7 @@ fn any_other_forwarded_refusal_reads_as_the_token_not_reaching_the_session() {
         build_frame_reader(serialize_server_frame(&RemoteServerFrame::Refused {
             message: remote_wire::REMOTE_REFUSED.to_string(),
             remote_protocol_version: None,
+            server_remote_protocol_versions: None,
         }));
 
     let forwarded_answer_result = read_forwarded_hello_answer(
@@ -2308,60 +2402,64 @@ fn build_previous_release_store_text(secret_text: &str) -> String {
 }
 
 #[test]
-fn a_saved_name_with_the_shape_of_a_secret_is_dropped_on_load_and_written_back() {
-    let test_directory = tempfile::tempdir().expect("a temp directory");
-    let saved_server_store_path = test_directory.path().join("servers.json");
+fn a_saved_name_with_the_shape_of_a_secret_or_a_refused_character_is_dropped_on_load_and_written_back(
+) {
     let secret_text = ConnectionToken::generate().expose_secret().to_string();
-    std::fs::write(
-        &saved_server_store_path,
-        build_previous_release_store_text(&secret_text),
-    )
-    .expect("the previous release's store is written");
+    // `\u001b` is the JSON escape of the escape character `ESC`.
+    for dropped_name_json_text in [secret_text.as_str(), "desk\\u001b[2J"] {
+        let test_directory = tempfile::tempdir().expect("a temp directory");
+        let saved_server_store_path = test_directory.path().join("servers.json");
+        std::fs::write(
+            &saved_server_store_path,
+            build_previous_release_store_text(dropped_name_json_text),
+        )
+        .expect("the previous release's store is written");
 
-    let loaded_server_store =
-        load_locked_saved_server_store(&saved_server_store_path).expect("the store loads");
+        let loaded_server_store =
+            load_locked_saved_server_store(&saved_server_store_path).expect("the store loads");
 
-    let expected_server_store = ServerStore {
-        saved_servers: vec![
-            SavedServer {
-                server_name: None,
-                server_address: "desk.local:7654".to_string(),
-                connection_token: ConnectionToken::from_secret("first-secret"),
-                certificate_fingerprint: None,
-                added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
-                last_used_at: None,
-            },
-            SavedServer {
-                server_name: None,
-                server_address: "laptop.local:7654".to_string(),
-                connection_token: ConnectionToken::from_secret("second-secret"),
-                certificate_fingerprint: Some("ab".repeat(32)),
-                added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
-                last_used_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(30)),
-            },
-            SavedServer {
-                server_name: Some("work".to_string()),
-                server_address: "work.local:7654".to_string(),
-                connection_token: ConnectionToken::from_secret("third-secret"),
-                certificate_fingerprint: Some("cd".repeat(32)),
-                added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(40),
-                last_used_at: None,
-            },
-        ],
-        ..ServerStore::new()
-    };
-    assert_eq!(loaded_server_store, expected_server_store);
-    let expected_store_path = test_directory.path().join("expected-servers.json");
-    expected_server_store
-        .write_server_store_to_path(&expected_store_path)
-        .expect("the expected store is written");
-    let written_store_bytes =
-        std::fs::read(&saved_server_store_path).expect("the store is read back");
-    assert_eq!(
-        written_store_bytes,
-        std::fs::read(&expected_store_path).expect("the expected store is read back")
-    );
-    assert!(!String::from_utf8_lossy(&written_store_bytes).contains(&secret_text));
+        let expected_server_store = ServerStore {
+            saved_servers: vec![
+                SavedServer {
+                    server_name: None,
+                    server_address: "desk.local:7654".to_string(),
+                    connection_token: ConnectionToken::from_secret("first-secret"),
+                    certificate_fingerprint: None,
+                    added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
+                    last_used_at: None,
+                },
+                SavedServer {
+                    server_name: None,
+                    server_address: "laptop.local:7654".to_string(),
+                    connection_token: ConnectionToken::from_secret("second-secret"),
+                    certificate_fingerprint: Some("ab".repeat(32)),
+                    added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
+                    last_used_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(30)),
+                },
+                SavedServer {
+                    server_name: Some("work".to_string()),
+                    server_address: "work.local:7654".to_string(),
+                    connection_token: ConnectionToken::from_secret("third-secret"),
+                    certificate_fingerprint: Some("cd".repeat(32)),
+                    added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(40),
+                    last_used_at: None,
+                },
+            ],
+            ..ServerStore::new()
+        };
+        assert_eq!(loaded_server_store, expected_server_store);
+        let expected_store_path = test_directory.path().join("expected-servers.json");
+        expected_server_store
+            .write_server_store_to_path(&expected_store_path)
+            .expect("the expected store is written");
+        let written_store_bytes =
+            std::fs::read(&saved_server_store_path).expect("the store is read back");
+        assert_eq!(
+            written_store_bytes,
+            std::fs::read(&expected_store_path).expect("the expected store is read back")
+        );
+        assert!(!String::from_utf8_lossy(&written_store_bytes).contains(dropped_name_json_text));
+    }
 }
 
 #[test]
@@ -2488,6 +2586,7 @@ fn a_transfer_ticket_no_live_attach_holds_is_refused_naming_the_ended_attach() {
         RemoteServerFrame::Refused {
             message: remote_wire::REMOTE_REFUSED.to_string(),
             remote_protocol_version: Some(REMOTE_PROTOCOL_VERSION),
+            server_remote_protocol_versions: None,
         },
         "desk.local:7654",
         &build_transfer_session_selector(),
@@ -2514,6 +2613,7 @@ fn a_transfer_connection_refused_while_the_router_restarts_reads_as_restarting()
         RemoteServerFrame::Refused {
             message: ROUTER_RESTARTING_MESSAGE.to_string(),
             remote_protocol_version: None,
+            server_remote_protocol_versions: None,
         },
         "desk.local:7654",
         &build_transfer_session_selector(),
@@ -2533,6 +2633,7 @@ fn a_transfer_connection_whose_session_does_not_answer_after_the_welcome_names_t
         build_frame_reader(serialize_server_frame(&RemoteServerFrame::Refused {
             message: SESSION_NOT_ANSWERING_MESSAGE.to_string(),
             remote_protocol_version: None,
+            server_remote_protocol_versions: None,
         }));
 
     let refusal = read_transfer_connection_answers(

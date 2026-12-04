@@ -1,7 +1,7 @@
 //! Renderer for `koshi debug dump-layout`: each tab's split tree, the
 //! rectangles every viewing client solves that tree to, the panes with no
-//! room, the stack header strips, each floating pane with what each client
-//! draws for it, and each client's focus.
+//! room, the stack header strips, each floating pane with its split tree and
+//! what each client draws for it, and each client's focus.
 //!
 //! Each session layout is built once into the reports below. The JSON form
 //! serializes them, and the table lines read them.
@@ -35,6 +35,8 @@ use koshi_layout::tree::LayoutNode;
 ///       pane pane-…5 rect 40,0 40x22
 ///   floating panes
 ///     floating-pane-… pane pane-…6 asks 60%x60% size 48x13
+///       tree
+///         pane pane-…6
 ///       client client-… rect 16,4 48x13 layer 0 position default
 ///   clients
 ///     client-… tab tab-… focus pane-…6
@@ -229,6 +231,8 @@ struct FloatingPaneReport {
     floating_pane_id: String,
     /// The id of every pane of the floating pane, in layout order.
     pane_ids: Vec<String>,
+    /// The floating pane's split tree, unsolved.
+    layout_tree: LayoutNodeReport,
     /// The size the floating pane asks for, per axis.
     desired_size: FloatingPaneSizeReport,
     /// The floating pane's outer size in cells, its chrome included.
@@ -429,10 +433,12 @@ fn build_floating_pane_report(floating_pane_layout: &FloatingPaneLayout) -> Floa
     FloatingPaneReport {
         floating_pane_id: floating_pane_layout.floating_pane_id.to_string(),
         pane_ids: floating_pane_layout
-            .pane_ids
+            .layout_tree
+            .list_leaf_pane_ids()
             .iter()
             .map(ToString::to_string)
             .collect(),
+        layout_tree: build_layout_node_report(&floating_pane_layout.layout_tree, false),
         desired_size: FloatingPaneSizeReport {
             width: format_floating_pane_dimension_cell(floating_pane_layout.desired_size.width),
             height: format_floating_pane_dimension_cell(floating_pane_layout.desired_size.height),
@@ -520,8 +526,9 @@ fn render_solved_tab(rendered_output: &mut String, solved_tab_report: &SolvedTab
 }
 
 /// Append one floating pane: the line with its id, its panes in layout order,
-/// the size it asks for and the size it holds, then one line per client view with what
-/// the client draws and the position it stored. A floating pane of one pane
+/// the size it asks for and the size it holds, then its split tree under a
+/// `tree` line as [`render_layout_tree`] writes it, then one line per client
+/// view with what the client draws and the position it stored. A floating pane of one pane
 /// prints as `floating-pane-… pane pane-…6 asks 60%x60% size 48x13`, and one of
 /// two panes as `floating-pane-… panes pane-…6, pane-…7 asks 60%x60% size 48x13`.
 ///
@@ -542,6 +549,8 @@ fn render_floating_pane(rendered_output: &mut String, floating_pane_report: &Flo
         floating_pane_report.desired_size.height,
         format_size_cell(floating_pane_report.solved_size)
     ));
+    rendered_output.push_str("      tree\n");
+    render_layout_tree(rendered_output, &floating_pane_report.layout_tree, 4, None);
     for client_view_report in &floating_pane_report.client_views {
         let visibility_cell = match client_view_report.visibility {
             FloatingPaneVisibilityReport::Drawn {

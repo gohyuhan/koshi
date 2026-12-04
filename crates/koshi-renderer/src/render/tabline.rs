@@ -518,7 +518,7 @@ fn format_right_block_text(tabline_inputs: TablineInputs<'_>) -> String {
         build_mode_tags(
             tabline_inputs.lock_mode,
             tabline_inputs.is_mouse_selection_enabled,
-            tabline_inputs.reconnecting,
+            tabline_inputs.link_tag,
         )
     )
 }

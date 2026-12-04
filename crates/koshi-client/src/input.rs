@@ -41,7 +41,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use koshi_config::types::BoundAction;
-use koshi_core::action::{ActionReference, ClientActionKind};
+use koshi_core::action::{ActionHandlerReference, ActionReference, ClientActionKind};
 use koshi_core::command::{
     Command, FocusPaneArgs, FocusTarget, MoveFloatingPaneArgs, PanePlacementAnchor,
     TiledPlacementTarget,
@@ -1542,7 +1542,11 @@ impl Client {
     /// any open key sequence, and yields `Discard`. A chord that binds nothing
     /// in the open keybinding hint popup, with no sequence open, closes the
     /// popup and yields `Discard`: a plain `a` over normal mode closes the
-    /// popup, and no pane gets `a`. Under a file upload card, a sequence whose
+    /// popup, and no pane gets `a`. A chord that continues no binding of an
+    /// open sequence but toggles the keybinding hint popup on its own fires
+    /// that toggle and keeps the sequence open, which the popup reads when it
+    /// opens: `<C-p>` then `<A-/>` fires
+    /// `core:toggle-keybinding-hint-popup`. Under a file upload card, a sequence whose
     /// first chord the card's mode binds resolves in the card's mode, and every
     /// other sequence resolves in the base mode: `Esc` on the progress card fires
     /// `core:stop-file-upload`, and `a` over normal mode yields
@@ -1649,11 +1653,20 @@ impl Client {
                 // Escape leaves an open sequence: the held chords are dropped
                 // and the Escape itself is consumed rather than typed.
                 Some(_) if chord == ESCAPE_KEY_CHORD => KeyOutcome::Pending,
-                // A key that continues nothing is discarded, and the sequence
-                // stands unchanged, both deadlines included.
+                // A key that continues nothing leaves the sequence unchanged,
+                // both deadlines included. A key that toggles the keybinding
+                // hint popup on its own fires; every other such key is
+                // discarded.
                 Some(held_key_sequence) => {
                     self.pending_key_sequence = Some(held_key_sequence);
-                    KeyOutcome::Pending
+                    match self.find_keybinding_hint_popup_toggle_action(active_input_mode, chord) {
+                        Some(action_reference) => KeyOutcome::Fire(FiredAction {
+                            action_reference,
+                            painted_input_pane_moved_by_others_count: input_read_stamp
+                                .painted_input_pane_moved_by_others_count,
+                        }),
+                        None => KeyOutcome::Pending,
+                    }
                 }
                 // No sequence is open: a key the keybinding hint popup binds
                 // nothing to closes it, and nothing else.
@@ -1670,6 +1683,27 @@ impl Client {
         }
     }
 
+    /// The action `chord` fires on its own in `lock_mode` when the registry
+    /// maps that action to `ClientActionKind::ToggleKeybindingHintPopup`, and
+    /// `None` otherwise. Example: in normal mode `<A-/>` gives
+    /// `core:toggle-keybinding-hint-popup`, and `n` gives `None`.
+    fn find_keybinding_hint_popup_toggle_action(
+        &self,
+        lock_mode: LockMode,
+        chord: KeyChord,
+    ) -> Option<ActionReference> {
+        let bound_action = self
+            .keymap_catalog
+            .match_sequence(lock_mode, &KeySequence::from(chord))
+            .exact_bound_action?;
+        let action_metadata = self
+            .registry
+            .find_action_metadata(&bound_action.action_reference)?;
+        let is_popup_toggle = action_metadata.handler
+            == ActionHandlerReference::CoreClient(ClientActionKind::ToggleKeybindingHintPopup);
+        is_popup_toggle.then_some(bound_action.action_reference)
+    }
+
     /// The keymap mode that resolves a key sequence whose first chord is
     /// `first_chord`: the mode that owns the keyboard
     /// ([`get_active_input_mode`](Self::get_active_input_mode)), except under a
@@ -1678,7 +1712,7 @@ impl Client {
     /// sequence resolves in the stored base mode. Example: on the question card,
     /// `Enter` resolves in `file-upload-question`, and `<C-t>` resolves in
     /// `normal`, where it fires `core:new-tab`.
-    fn find_key_resolution_mode(&self, first_chord: KeyChord) -> LockMode {
+    pub(crate) fn find_key_resolution_mode(&self, first_chord: KeyChord) -> LockMode {
         let active_input_mode = self.get_active_input_mode();
         if !matches!(
             active_input_mode,

@@ -39,6 +39,7 @@ const POPUP_COLUMNS: std::ops::Range<u16> = 4..36;
 /// heading.
 fn build_eight_row_content() -> KeybindingHintPopupContent {
     KeybindingHintPopupContent {
+        prefix_section_starts: Vec::new(),
         rows: vec![
             build_mode_heading_row("Normal (current)", true),
             build_bindings_row(
@@ -230,6 +231,7 @@ fn a_scrolled_popup_draws_its_rows_from_the_scrolled_row() {
 #[test]
 fn rows_that_fit_the_body_draw_no_row_count_and_leave_the_rest_blank() {
     let popup_content = KeybindingHintPopupContent {
+        prefix_section_starts: Vec::new(),
         rows: vec![
             build_mode_heading_row("Locked (current)", true),
             build_bindings_row(6, 14, vec![build_binding_cell("Ctrl+g", "Unlock", false)]),
@@ -257,6 +259,7 @@ fn rows_that_fit_the_body_draw_no_row_count_and_leave_the_rest_blank() {
 #[test]
 fn a_label_wider_than_its_cells_ends_in_an_ellipsis() {
     let popup_content = KeybindingHintPopupContent {
+        prefix_section_starts: Vec::new(),
         rows: vec![build_bindings_row(
             5,
             28,
@@ -279,6 +282,7 @@ fn a_label_wider_than_its_cells_ends_in_an_ellipsis() {
 #[test]
 fn a_binding_past_the_body_is_cut_at_the_body_edge() {
     let popup_content = KeybindingHintPopupContent {
+        prefix_section_starts: Vec::new(),
         rows: vec![build_bindings_row(
             1,
             12,
@@ -404,6 +408,7 @@ fn a_popup_draws_over_the_too_small_overlay() {
 fn a_key_drawn_over_the_too_small_overlay_takes_its_display_width() {
     let render_snapshot = build_too_small_render_snapshot(FORTY_BY_TWELVE_SIZE);
     let popup_content = KeybindingHintPopupContent {
+        prefix_section_starts: Vec::new(),
         rows: vec![build_bindings_row(
             1,
             7,

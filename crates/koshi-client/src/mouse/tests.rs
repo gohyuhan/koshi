@@ -63,14 +63,14 @@ fn build_mouse_select_client() -> Client {
 /// A stock client with its `mouse` settings overridden by `mouse_config`.
 fn build_test_client_with_mouse_config(mouse_config: PartialMouseConfig) -> Client {
     let mut client = build_test_client();
-    client.load_startup_config(
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
         Some(PartialKoshiConfig {
             mouse: Some(mouse_config),
             ..PartialKoshiConfig::default()
         }),
         None,
         None,
-    );
+    ));
     client
 }
 

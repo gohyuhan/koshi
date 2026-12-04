@@ -51,17 +51,16 @@ fn build_runtime() -> (Server, ClientId) {
 /// `wheel_scroll`.
 fn build_viewer_with_wheel(client_id: ClientId, wheel_scroll: WheelScroll) -> ViewerClient {
     let mut viewer = build_viewer(client_id);
-    viewer.load_startup_config(
-        Some(PartialKoshiConfig {
+    viewer.apply_config_reading(koshi_config::layer::ViewerConfigReading {
+        app_config_reading: koshi_config::layer::ConfigFileReading::Parsed(PartialKoshiConfig {
             mouse: Some(PartialMouseConfig {
                 wheel_scroll: Some(wheel_scroll),
                 ..PartialMouseConfig::default()
             }),
             ..PartialKoshiConfig::default()
         }),
-        None,
-        None,
-    );
+        ..koshi_config::layer::ViewerConfigReading::default()
+    });
     viewer
 }
 
@@ -1599,17 +1598,16 @@ fn border_resize_off_leaves_a_border_press_inert() {
     let (mut server, client_id) = build_runtime();
     // The setting is the viewer's own: the viewer is built on it.
     let mut viewer = build_viewer(client_id);
-    viewer.load_startup_config(
-        Some(PartialKoshiConfig {
+    viewer.apply_config_reading(koshi_config::layer::ViewerConfigReading {
+        app_config_reading: koshi_config::layer::ConfigFileReading::Parsed(PartialKoshiConfig {
             mouse: Some(PartialMouseConfig {
                 can_resize_pane_border: Some(false),
                 ..PartialMouseConfig::default()
             }),
             ..PartialKoshiConfig::default()
         }),
-        None,
-        None,
-    );
+        ..koshi_config::layer::ViewerConfigReading::default()
+    });
     split_focused_pane(&mut server, client_id);
 
     let (border_cell, pane_id, border_side) = find_vertical_border(&server, client_id);
@@ -4313,6 +4311,7 @@ fn a_token_that_takes_a_client_over_releases_the_button_that_client_held() {
             viewport_size,
             None,
             None,
+            true,
             SystemTime::UNIX_EPOCH,
             ClientOrigin::Remote {
                 has_whole_machine_grant: false,
@@ -4340,6 +4339,7 @@ fn a_token_that_takes_a_client_over_releases_the_button_that_client_held() {
             viewport_size,
             None,
             None,
+            true,
             SystemTime::UNIX_EPOCH,
             ClientOrigin::Remote {
                 has_whole_machine_grant: false,

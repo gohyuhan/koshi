@@ -207,6 +207,12 @@ pub struct Surface {
 ///   the blocked kind, the progress and the app name of the pane's root
 ///   program status record, or `null`. A row without it fails to decode. 5
 ///   has no such field.
+/// - A notification entry's `source` can be `Program { pane_label }`: an
+///   entry a program in a pane raised, shown under its pane label. 5 has only
+///   `Core`.
+/// - Each floating pane of a `Layout` answer carries `layout_tree`, its
+///   split tree, in place of `pane_ids`. An entry without it fails to
+///   decode. 5 carries `pane_ids` alone.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A
@@ -298,6 +304,11 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// admit carries `remote_protocol_version`, the version settled from that
 /// Hello. A `v0.5.0` dialer ignores the field, and a `v0.5.0` listener leaves
 /// it out, which reads as `None`.
+///
+/// The `Refused` that answers a Hello whose versions the listener does not
+/// speak carries `server_remote_protocol_versions`, the lowest and the highest
+/// version the listener speaks. A `v0.6.0` dialer ignores the field and reads
+/// the sentence, and a `v0.6.0` listener leaves it out, which reads as `None`.
 ///
 /// An Attach to a session the secret reaches that cannot be opened is refused
 /// with `the session did not answer`. A `v0.5.0` listener refuses it with
@@ -395,15 +406,17 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// takes `has_whole_machine_grant: false` until its connection comes back and
 /// sets the value its grant holds. Each queued notification entry holds
 /// `subject`, the client a join or leave notice reports on or the pane an
-/// attention raise reports on, and a format 5 entry takes `null`. Each client and each saved view holds
+/// attention raise reports on, and a format 5 entry takes `null`. A queued
+/// entry's `source` can be `Program { pane_label }`, and every format 5 entry
+/// is `Core`. Each client and each saved view holds
 /// `unannounced_arrival`, the arrival notice the session has not posted for
 /// that client, and a format 5 client or saved view takes `null`. The saved
 /// view store holds `presented_token_hash_by_client_id`, the presented token
 /// hash that still stands for each client, and a format 5 store takes an
 /// empty map. Each saved view record holds `connection_token_hashes`, where
 /// format 5 held one `connection_token_hash`. Each pane record holds
-/// `attention`, what the pane last asked a person to look at and since when,
-/// and a format 5 pane record takes `null`. Each pane record holds
+/// `attention`, the reasons the pane waits for a person, one of each kind in
+/// priority order, and since when, and a format 5 pane record takes `null`. Each pane record holds
 /// `program_status_records`, the OSC 7501 records its programs reported, and
 /// a format 5 pane record takes `[]`. Each pane record holds
 /// `notified_attention_kinds`, the attention reason kinds the pane posted a

@@ -125,12 +125,13 @@ pub struct PaneProgramStatusDiscovery {
 }
 
 /// A pane's wait for a person, as `list-panes` reports it: the kind of
-/// the reason and the time the pane began to wait, and no title, body or exit
-/// code. A pane that waits since 14:02:11 on a notification titled
+/// the reason the pane shows, its most important one, and the time the pane
+/// began to wait, and no title, body or exit code. A pane that waits since 14:02:11 on a notification titled
 /// `build done` reports `{ reason_kind: Notify, raised_at: 14:02:11 }`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneAttentionDiscovery {
-    /// The kind of the reason the pane waits for.
+    /// The kind of the reason the pane shows
+    /// ([`Attention::get_shown_reason`](crate::attention::Attention::get_shown_reason)).
     pub reason_kind: AttentionReasonKind,
     /// The read time of the first signal since the last clear.
     pub raised_at: SystemTime,

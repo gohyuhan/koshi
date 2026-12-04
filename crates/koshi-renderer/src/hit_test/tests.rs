@@ -2477,7 +2477,7 @@ fn an_open_tray_hits_over_a_notification_center_that_slides_out() {
 }
 
 #[test]
-fn a_toast_hits_only_its_drawn_close_control_and_leaves_its_body_to_what_lies_under_it() {
+fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_what_lies_under_it() {
     use crate::floating_pane_tray::tests::{
         build_tray_test_render_snapshot, EIGHTY_BY_TWENTY_FOUR_SIZE,
     };
@@ -2507,16 +2507,10 @@ fn a_toast_hits_only_its_drawn_close_control_and_leaves_its_body_to_what_lies_un
     for (screen_point, expected_hit_region) in [
         (build_screen_point(75, 1), HitRegion::NotificationToastClose),
         (build_screen_point(77, 1), HitRegion::NotificationToastClose),
+        (build_screen_point(74, 1), HitRegion::NotificationToast),
+        (build_screen_point(60, 3), HitRegion::NotificationToast),
         (
-            build_screen_point(74, 1),
-            HitRegion::PaneBorder {
-                pane_id: tiled_pane_id,
-                side: Direction::Up,
-                corner_horizontal_side: None,
-            },
-        ),
-        (
-            build_screen_point(60, 3),
+            build_screen_point(10, 10),
             HitRegion::PaneContent {
                 pane_id: tiled_pane_id,
             },
@@ -2551,14 +2545,7 @@ fn a_toast_hits_only_its_drawn_close_control_and_leaves_its_body_to_what_lies_un
             HitRegion::NotificationToastFocusPane,
         ),
         (build_screen_point(75, 1), HitRegion::NotificationToastClose),
-        (
-            build_screen_point(71, 1),
-            HitRegion::PaneBorder {
-                pane_id: tiled_pane_id,
-                side: Direction::Up,
-                corner_horizontal_side: None,
-            },
-        ),
+        (build_screen_point(71, 1), HitRegion::NotificationToast),
     ] {
         assert_eq!(
             resolve_hit_region(focus_toast_frame_layout, screen_point),
@@ -2597,14 +2584,7 @@ fn a_toast_hits_only_its_drawn_close_control_and_leaves_its_body_to_what_lies_un
             HitRegion::NotificationToastDeclineDownload,
         ),
         (build_screen_point(75, 1), HitRegion::NotificationToastClose),
-        (
-            build_screen_point(61, 1),
-            HitRegion::PaneBorder {
-                pane_id: tiled_pane_id,
-                side: Direction::Up,
-                corner_horizontal_side: None,
-            },
-        ),
+        (build_screen_point(61, 1), HitRegion::NotificationToast),
     ] {
         assert_eq!(
             resolve_hit_region(download_toast_frame_layout, screen_point),
@@ -2617,11 +2597,8 @@ fn a_toast_hits_only_its_drawn_close_control_and_leaves_its_body_to_what_lies_un
         .build_painted_frame_layout(build_toast_viewer_chrome(500), &committed_regions);
     assert_eq!(
         resolve_hit_region(half_hidden_frame_layout, build_screen_point(76, 1)),
-        HitRegion::PaneBorder {
-            pane_id: tiled_pane_id,
-            side: Direction::Up,
-            corner_horizontal_side: None,
-        }
+        HitRegion::NotificationToast,
+        "the close control past the side edge is not drawn"
     );
 
     let toast_over_center_viewer_chrome = ViewerChrome {
@@ -2640,10 +2617,10 @@ fn a_toast_hits_only_its_drawn_close_control_and_leaves_its_body_to_what_lies_un
     );
     assert_eq!(
         resolve_hit_region(toast_over_center_frame_layout, build_screen_point(60, 3)),
-        HitRegion::NotificationCenter
+        HitRegion::NotificationToast
     );
     assert_eq!(
-        resolve_hit_region(toast_over_center_frame_layout, build_screen_point(60, 5)),
+        resolve_hit_region(toast_over_center_frame_layout, build_screen_point(60, 10)),
         HitRegion::NotificationCenterBody
     );
 }

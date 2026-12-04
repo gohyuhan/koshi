@@ -6302,7 +6302,7 @@ fn a_terminal_resize_moves_the_viewers_own_size_and_tells_the_session() {
             request_kind: IpcRequestKind::Resize {
                 viewport_size: resized_viewport_size,
                 pane_area: Some(compute_core_pane_area(resized_viewport_size)),
-                cell_size: None,
+                cell_size: Some(measured_cell_size),
             },
         }
     );
@@ -10097,6 +10097,36 @@ fn locking_the_client_moves_what_the_viewer_paints() {
 }
 
 #[test]
+fn a_config_reading_that_changes_a_layer_moves_what_the_viewer_paints() {
+    let mut client = build_test_client();
+    let render_snapshot = build_render_snapshot(&build_received_painted_frame(
+        build_test_painted_frame_with_lock_mode(LockMode::Normal),
+    ));
+    let active_tab_id = render_snapshot.client_snapshot.active_tab_id;
+    let committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0);
+    let paint_before_reading =
+        ViewerPaint::from_client(&client, active_tab_id, &render_snapshot, &committed_regions);
+
+    let _ = client.apply_reloaded_config_reading(crate::tests::build_viewer_config_reading(
+        Some(koshi_config::layer::PartialKoshiConfig {
+            mouse: Some(koshi_config::layer::PartialMouseConfig {
+                scroll_line_count: Some(7),
+                ..koshi_config::layer::PartialMouseConfig::default()
+            }),
+            ..koshi_config::layer::PartialKoshiConfig::default()
+        }),
+        None,
+        None,
+    ));
+
+    let paint_after_reading =
+        ViewerPaint::from_client(&client, active_tab_id, &render_snapshot, &committed_regions);
+    assert_eq!(paint_before_reading.config_revision, 0);
+    assert_eq!(paint_after_reading.config_revision, 1);
+    assert_ne!(paint_after_reading, paint_before_reading);
+}
+
+#[test]
 fn opening_a_key_sequence_moves_what_the_viewer_paints_at_its_hint_deadline() {
     // An opened sequence reaches no session, and no frame comes back. Until
     // its hint deadline `ViewerPaint` stays as it was. From the deadline on,
@@ -10411,19 +10441,24 @@ fn assert_joined_connection_leaves_then_closes(session_connection: &mut Connecti
 /// `RECONNECTING` through its closing parenthesis, or `None` when the tabline
 /// carries no tag.
 fn find_drawn_reconnecting_tag(screen: &Screen<TestBackend>) -> Option<String> {
+    let tabline_text = find_drawn_tabline_text(screen);
+    let tag_start_index = tabline_text.find("RECONNECTING")?;
+    let tag_byte_count = tabline_text[tag_start_index..].find(')')? + 1;
+    Some(tabline_text[tag_start_index..tag_start_index + tag_byte_count].to_string())
+}
+
+/// The text of the top row `screen` drew last: its tabline.
+fn find_drawn_tabline_text(screen: &Screen<TestBackend>) -> String {
     let screen_buffer = screen.paint_driver.backend.buffer();
     let column_count = screen_buffer.area.width as usize;
-    let tabline_text = screen_buffer
+    screen_buffer
         .content()
         .chunks(column_count)
         .next()
         .expect("a drawn frame has at least one row")
         .iter()
         .map(|buffer_cell| buffer_cell.symbol())
-        .collect::<String>();
-    let tag_start_index = tabline_text.find("RECONNECTING")?;
-    let tag_byte_count = tabline_text[tag_start_index..].find(')')? + 1;
-    Some(tabline_text[tag_start_index..tag_start_index + tag_byte_count].to_string())
+        .collect::<String>()
 }
 
 /// Bind `key_sequence` to `core:quit` in `client`'s normal mode, on top of the
@@ -10454,7 +10489,7 @@ fn bind_core_actions_in_normal_mode(
             removed_key_sequences: BTreeSet::new(),
         },
     );
-    client.load_startup_config(
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
         None,
         None,
         Some(PartialKeybindingsConfig {
@@ -10462,7 +10497,7 @@ fn bind_core_actions_in_normal_mode(
             chord_timeout_ms,
             ..PartialKeybindingsConfig::default()
         }),
-    );
+    ));
 }
 
 /// The schedule of a link that dropped one redial wait ago: its first dial is
@@ -11157,8 +11192,16 @@ fn a_redial_that_joins_hands_back_the_session_and_holds_nothing_typed() {
     assert_eq!(
         find_drawn_reconnecting_tag(&viewer.screen),
         None,
-        "the join draws the screen once more without the tag"
+        "the join draws the screen once more without the reconnecting tag"
     );
+    assert!(
+        find_drawn_tabline_text(&viewer.screen).contains(" RECONNECTED "),
+        "the join draws the reconnected tag"
+    );
+    assert!(viewer
+        .client
+        .compute_next_reconnected_tag_wakeup(Instant::now())
+        .is_some_and(|wakeup_duration| wakeup_duration <= crate::RECONNECTED_TAG_DURATION));
     // The loop took the join: closing it sends no `Leaving`.
     drop(joined_session);
     let Err(IpcError::Disconnected) = session_connection.recv::<IpcRequest>() else {

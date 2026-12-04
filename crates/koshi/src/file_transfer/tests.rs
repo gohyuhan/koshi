@@ -1,5 +1,5 @@
-//! Tests for the text the file transfer verbs print, and for the check of
-//! the paths a pane download offers.
+//! Tests for the text the file transfer verbs print, for the check of the
+//! paths a pane download offers, and for the end of an upload on Ctrl+C.
 
 use super::*;
 
@@ -230,4 +230,101 @@ fn an_attempt_that_moved_bytes_starts_a_new_schedule_past_the_redial_window() {
     let mut new_redial_schedule = redial_schedule.expect("a new schedule");
     assert_ne!(new_redial_schedule, running_redial_schedule);
     assert!(new_redial_schedule.schedule_next_dial(Instant::now()));
+}
+
+#[test]
+fn a_stopped_upload_names_what_it_sent_of_the_total_and_that_a_new_run_starts_over() {
+    assert_eq!(
+        format_upload_stop_text("shot.png", 1_000_000, 2_100_000),
+        "stopped uploading shot.png after 1.0 MB of 2.1 MB; run it again to start over"
+    );
+}
+
+/// The line the child process of
+/// `a_ctrl_c_during_an_upload_prints_what_the_server_holds_and_ends_with_code_130`
+/// prints once it watches for Ctrl+C.
+const UPLOAD_INTERRUPT_WATCHED_MARKER: &str = "upload interrupt watched";
+
+/// How long the child process waits for the Ctrl+C before it ends with code
+/// `0`.
+const UPLOAD_INTERRUPT_WAIT_LIMIT: Duration = Duration::from_secs(60);
+
+/// Run in a child process by
+/// `a_ctrl_c_during_an_upload_prints_what_the_server_holds_and_ends_with_code_130`:
+/// watch for Ctrl+C for an upload of `shot.png` whose server holds
+/// 1000000 of 2100000 bytes, print [`UPLOAD_INTERRUPT_WATCHED_MARKER`], and
+/// wait [`UPLOAD_INTERRUPT_WAIT_LIMIT`].
+#[test]
+#[ignore = "runs only as the child process of another test"]
+fn wait_for_ctrl_c_during_an_upload_for_the_parent_process() {
+    watch_for_upload_interrupt(UploadInterrupt {
+        upload_subject: "shot.png".to_string(),
+        total_byte_count: 2_100_000,
+        held_byte_count: Arc::new(AtomicU64::new(1_000_000)),
+        transfer_stop: Arc::new(TransferStop::default()),
+    })
+    .expect("the Ctrl+C watch starts");
+    println!("{UPLOAD_INTERRUPT_WATCHED_MARKER}");
+    std::io::stdout().flush().expect("flush the marker");
+    std::thread::sleep(UPLOAD_INTERRUPT_WAIT_LIMIT);
+}
+
+#[test]
+fn a_ctrl_c_during_an_upload_prints_what_the_server_holds_and_ends_with_code_130() {
+    let mut child_command =
+        std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    child_command
+        .args([
+            "--ignored",
+            "--exact",
+            "file_transfer::tests::wait_for_ctrl_c_during_an_upload_for_the_parent_process",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        child_command
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+    }
+    let mut child_process = child_command.spawn().expect("start the child process");
+    let child_output =
+        std::io::BufReader::new(child_process.stdout.take().expect("the output pipe"));
+    let mut child_lines = std::io::BufRead::lines(child_output);
+    while !child_lines
+        .next()
+        .expect("the child prints its marker")
+        .expect("a line")
+        .ends_with(UPLOAD_INTERRUPT_WATCHED_MARKER)
+    {}
+
+    #[cfg(unix)]
+    {
+        let child_process_id = libc::pid_t::try_from(child_process.id()).expect("a process id");
+        // SAFETY: `kill` reads only its two integer arguments.
+        let kill_status = unsafe { libc::kill(child_process_id, libc::SIGINT) };
+        assert_eq!(kill_status, 0, "SIGINT reaches the child");
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: `GenerateConsoleCtrlEvent` reads only its two integer
+        // arguments.
+        let is_sent = unsafe {
+            windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent(
+                windows_sys::Win32::System::Console::CTRL_BREAK_EVENT,
+                child_process.id(),
+            )
+        };
+        assert_ne!(is_sent, 0, "Ctrl+Break reaches the child's process group");
+    }
+
+    let child_result = child_process.wait_with_output().expect("the child ends");
+    assert_eq!(child_result.status.code(), Some(130));
+    assert_eq!(
+        String::from_utf8(child_result.stderr).expect("UTF-8 standard error"),
+        "koshi: stopped uploading shot.png after 1.0 MB of 2.1 MB; run it again to start over\n"
+    );
 }

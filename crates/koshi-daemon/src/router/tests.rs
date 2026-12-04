@@ -7888,6 +7888,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
         DIAL_TIMEOUT_DURATION,
         None,
         None,
+        || {},
     )
     .expect("the secret is admitted");
     let (mut bridged_connection, _bridged_writer) = remote_client::attach_remote_session(
@@ -7917,6 +7918,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
         DIAL_TIMEOUT_DURATION,
         None,
         None,
+        || {},
     )
     .expect("the secret is admitted");
     let remote_session_rows = remote_client::list_remote_sessions(&mut listing_connection)
@@ -8535,12 +8537,14 @@ fn a_caller_speaking_no_remote_protocol_version_this_build_has_is_told_both_rang
             DIAL_TIMEOUT_DURATION,
             None,
             None,
+            || {},
         )
         .expect("the server answers the opening frame");
 
     let RemoteServerFrame::Refused {
         message,
         remote_protocol_version,
+        server_remote_protocol_versions,
     } = remote_server_response
     else {
         panic!(
@@ -8550,10 +8554,15 @@ fn a_caller_speaking_no_remote_protocol_version_this_build_has_is_told_both_rang
     assert_eq!(
         message,
         format!(
-            "the caller speaks remote protocol versions {offered_remote_protocol_version} to {}, \
-             this koshi speaks {MIN_REMOTE_PROTOCOL_VERSION} to {REMOTE_PROTOCOL_VERSION}",
+            "this server speaks remote protocol versions {MIN_REMOTE_PROTOCOL_VERSION} to \
+             {REMOTE_PROTOCOL_VERSION} and your koshi speaks {offered_remote_protocol_version} to \
+             {}; install the same koshi version on both machines",
             offered_remote_protocol_version + 1
         )
+    );
+    assert_eq!(
+        server_remote_protocol_versions,
+        Some((MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION))
     );
     assert_ne!(
         message, REMOTE_REFUSED,
@@ -8624,6 +8633,7 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
             DIAL_TIMEOUT_DURATION,
             None,
             None,
+            || {},
         )
         .expect("the server answers the opening frame");
 

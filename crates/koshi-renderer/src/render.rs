@@ -68,7 +68,7 @@ use crate::notification::{
     find_drawn_notification_center_layout, find_drawn_notification_toast_layout,
     NotificationCenterLayout, NotificationToastLayout, NotificationView,
 };
-use crate::region::StatuslineInputs;
+use crate::region::{LinkTag, StatuslineInputs};
 use crate::snapshot::{
     CommittedRegions, CursorStyle, GridView, KeymapHints, LayoutAreaSnapshot,
     PanePlacementPresentation, PaneSnapshot, PlacementHandleHover, Reconnecting, RenderSnapshot,
@@ -2179,38 +2179,37 @@ pub(super) fn compute_stack_header_indicator_start_column(
 
 /// The mode indicator shown in the tabline: every active mode label joined with
 /// ` · `, or `BASE` when the client is in plain mode with the mouse ungrabbed
-/// and `reconnecting` is `None`.
+/// and `link_tag` is `None`.
 ///
 /// The labels compose from independent axes, always in this order:
-/// `reconnecting` adds `RECONNECTING (attempt 4, retry in 8s)` from a
-/// `Reconnecting { attempt: 4, retry_in_seconds: Some(8) }` and
+/// `link_tag` adds `RECONNECTING (attempt 4, retry in 8s)` from a
+/// `LinkTag::Reconnecting(Reconnecting { attempt: 4, retry_in_seconds: Some(8) })`,
 /// `RECONNECTING (attempt 4, dialing)` from a
-/// `Reconnecting { attempt: 4, retry_in_seconds: None }`, the `lock_mode` layer
+/// `LinkTag::Reconnecting(Reconnecting { attempt: 4, retry_in_seconds: None })`,
+/// and `RECONNECTED` from `LinkTag::Reconnected`, the `lock_mode` layer
 /// contributes at most one tag (nothing when `Normal`), and mouse-selection mode adds
 /// `SELECT`. So that same client, locked and grabbing the mouse, reads
 /// `RECONNECTING (attempt 4, retry in 8s) · LOCK · SELECT`, and a plain one
-/// grabbing it reads `SELECT`. A client with `reconnecting` set never reads
+/// grabbing it reads `SELECT`. A client with `link_tag` set never reads
 /// `BASE`.
 fn build_mode_tags(
     lock_mode: LockMode,
     is_mouse_selection_enabled: bool,
-    reconnecting: Option<Reconnecting>,
+    link_tag: Option<LinkTag>,
 ) -> String {
-    let reconnect_tag =
-        reconnecting.map(
-            |reconnecting_state| match reconnecting_state.retry_in_seconds {
-                Some(retry_in_seconds) => format!(
-                    "RECONNECTING (attempt {}, retry in {retry_in_seconds}s)",
-                    reconnecting_state.attempt
-                ),
-                None => format!(
-                    "RECONNECTING (attempt {}, dialing)",
-                    reconnecting_state.attempt
-                ),
-            },
-        );
+    let link_tag_label = link_tag.map(|link_tag| match link_tag {
+        LinkTag::Reconnecting(Reconnecting {
+            attempt,
+            retry_in_seconds: Some(retry_in_seconds),
+        }) => format!("RECONNECTING (attempt {attempt}, retry in {retry_in_seconds}s)"),
+        LinkTag::Reconnecting(Reconnecting {
+            attempt,
+            retry_in_seconds: None,
+        }) => format!("RECONNECTING (attempt {attempt}, dialing)"),
+        LinkTag::Reconnected => "RECONNECTED".to_string(),
+    });
     let mut mode_tag_labels: Vec<&str> = Vec::new();
-    if let Some(mode_tag) = reconnect_tag.as_deref() {
+    if let Some(mode_tag) = link_tag_label.as_deref() {
         mode_tag_labels.push(mode_tag);
     }
     if let Some(mode_tag) = lock_mode_tag(lock_mode) {

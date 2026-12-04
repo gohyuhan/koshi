@@ -233,6 +233,7 @@ fn a_pane_lists_every_client_focused_on_it_in_client_id_order() {
         None,
         tab_id,
         None,
+        true,
         attachment_time,
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -274,6 +275,7 @@ fn the_overview_carries_each_clients_label_and_index() {
         None,
         tab_id,
         None,
+        true,
         attachment_time,
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -323,6 +325,7 @@ fn a_discovery_answer_carries_each_clients_terminal_focus() {
         None,
         tab_id,
         None,
+        true,
         attachment_time,
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -381,6 +384,7 @@ fn the_overview_reports_where_each_client_connected_from() {
         None,
         tab_id,
         None,
+        true,
         attachment_time,
         ClientOrigin::Remote {
             has_whole_machine_grant: false,
@@ -444,6 +448,7 @@ fn discovery_reports_the_raw_pane_area() {
         Some(reported_pane_area),
         tab_id,
         None,
+        true,
         attachment_time,
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -686,14 +691,16 @@ fn a_waiting_pane_reports_the_kind_and_the_start_of_its_wait_and_a_quiet_pane_no
     let raised_at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
     let _ = session.set_pane_attention(
         build_pane_id,
-        Some(Attention {
+        Some(Attention::from_pending_reason(
             raised_at,
-            reason: AttentionReason::CommandFinished {
-                exit_code: Some(1),
-                elapsed_secs: Some(12),
+            koshi_core::attention::PendingAttentionReason {
+                reason: AttentionReason::CommandFinished {
+                    exit_code: Some(1),
+                    elapsed_secs: Some(12),
+                },
+                withdrawable_notification_id: None,
             },
-            withdrawable_notification_id: None,
-        }),
+        )),
     );
     let mut server = build_test_runtime();
     server.session_by_id.insert(session_id, session);

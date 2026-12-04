@@ -1760,10 +1760,17 @@ fn a_floating_pane_shrunk_below_its_tree_hands_each_tiled_viewers_focus_to_a_sho
 
     // An `8x22` floating viewport caps the floating pane at `7` columns, under
     // the `8` that `[vim | htop]` needs: the trailing `htop` is suppressed.
-    let emitted_events = session.update_floating_pane_sizes(Size {
-        column_count: 8,
-        row_count: 22,
-    });
+    for client_id in [alice_client_id, bob_client_id] {
+        session
+            .clients
+            .get_client_mut_by_id(client_id)
+            .expect("the client is attached")
+            .update_pane_area(Some(PaneArea::Reported(Size {
+                column_count: 8,
+                row_count: 22,
+            })));
+    }
+    let emitted_events = session.update_floating_pane_sizes();
 
     assert_eq!(
         emitted_events,

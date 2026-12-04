@@ -434,10 +434,8 @@ impl Server {
         pane_id: PaneId,
         mut terminal_engine: TerminalEngine,
     ) {
-        let pane_clipboard_writes = self.config.pane_clipboard_writes;
-        if pane_clipboard_writes.should_allow_writes {
-            terminal_engine
-                .start_reading_clipboard_copies(pane_clipboard_writes.maximum_copy_byte_count);
+        if let Some(maximum_pane_copy_byte_count) = self.find_maximum_pane_copy_byte_count() {
+            terminal_engine.start_reading_clipboard_copies(maximum_pane_copy_byte_count);
         }
         self.terminal_engine_by_pane_id
             .insert(pane_id, terminal_engine);

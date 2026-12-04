@@ -11,6 +11,7 @@ use std::time::{Instant, SystemTime};
 
 use crate::runtime::command::tests::create_session_with_attached_client;
 use crate::runtime::pty_inbox::InboxSink;
+use koshi_config::layer::{PartialKoshiConfig, PartialPaneClipboardWriteConfig};
 use koshi_config::types::PaneClipboardWriteConfig;
 use koshi_core::client::ClientOrigin;
 use koshi_core::geometry::Size;
@@ -295,6 +296,7 @@ fn build_clipboard_routing_fixture(
         None,
         active_tab_id,
         None,
+        true,
         SystemTime::UNIX_EPOCH,
         ClientOrigin::Remote {
             has_whole_machine_grant: false,
@@ -463,6 +465,100 @@ fn pane_output_with_an_osc_52_copy_reaches_each_focusing_client_while_writes_are
             .server
             .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
         Some(encode_osc52_copy("c", b"hi"))
+    );
+}
+
+/// The `koshi.kdl` layer whose `pane-clipboard-writes` block sets
+/// `allow-writes` to `should_allow_writes` and `max-copy-bytes` to 8.
+fn build_pane_clipboard_writes_layer(should_allow_writes: bool) -> PartialKoshiConfig {
+    PartialKoshiConfig {
+        pane_clipboard_writes: Some(PartialPaneClipboardWriteConfig {
+            should_allow_writes: Some(should_allow_writes),
+            maximum_copy_byte_count: Some(8),
+        }),
+        ..PartialKoshiConfig::default()
+    }
+}
+
+#[test]
+fn a_reload_that_allows_writes_makes_a_running_panes_osc_52_copy_reach_the_focusing_clients() {
+    let mut fixture = build_clipboard_routing_fixture(PaneClipboardWriteConfig::default());
+
+    let _ = fixture
+        .server
+        .reload_app_config(build_pane_clipboard_writes_layer(true));
+    fixture.server.handle_pty_output(
+        fixture.pane_id,
+        b"a\x1b]52;c;aGk=\x07b",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
+        Some(encode_osc52_copy("c", b"hi"))
+    );
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        Some(encode_osc52_copy("c", b"hi"))
+    );
+}
+
+#[test]
+fn a_reload_that_turns_writes_off_stops_a_running_panes_osc_52_copy() {
+    let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+
+    let _ = fixture
+        .server
+        .reload_app_config(build_pane_clipboard_writes_layer(false));
+    fixture.server.handle_pty_output(
+        fixture.pane_id,
+        b"a\x1b]52;c;aGk=\x07b",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
+        None
+    );
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        None
+    );
+}
+
+#[test]
+fn a_reload_that_lowers_the_copy_limit_drops_a_running_panes_copy_past_it() {
+    let mut fixture = build_clipboard_routing_fixture(PaneClipboardWriteConfig {
+        should_allow_writes: true,
+        maximum_copy_byte_count: 64,
+    });
+
+    let _ = fixture
+        .server
+        .reload_app_config(build_pane_clipboard_writes_layer(true));
+    // `aGVsbG8gd29ybGQ=` is the 11 bytes `hello world`, past the 8-byte limit.
+    fixture.server.handle_pty_output(
+        fixture.pane_id,
+        b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
+        None
     );
 }
 
@@ -653,6 +749,7 @@ fn a_tool_copy_that_one_client_on_another_machine_cannot_take_still_reaches_the_
         None,
         active_tab_id,
         None,
+        true,
         SystemTime::UNIX_EPOCH,
         ClientOrigin::Remote {
             has_whole_machine_grant: false,

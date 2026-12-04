@@ -589,23 +589,7 @@ impl Server {
         resume_events.extend(
             server.close_undriven_panes(session_id_by_pane_id.into_keys(), exit_status_by_pane_id),
         );
-        let pty_backend = Arc::clone(&server.pty_backend);
-        let tab_ids_by_session_id: Vec<(SessionId, Vec<TabId>)> = server
-            .session_by_id
-            .iter()
-            .map(|(&session_id, session)| (session_id, session.tabs.keys().copied().collect()))
-            .collect();
-        for (session_id, tab_ids) in tab_ids_by_session_id {
-            for tab_id in tab_ids {
-                server.reflow_tab_if_viewed(
-                    pty_backend.as_ref(),
-                    session_id,
-                    tab_id,
-                    &mut resume_events,
-                );
-            }
-            server.reflow_floating_panes(pty_backend.as_ref(), session_id, &mut resume_events);
-        }
+        server.reflow_every_session(&mut resume_events);
         server.publish_events(&resume_events);
         server
     }
@@ -1315,9 +1299,45 @@ impl Server {
         }
         .clone();
         let revision = notification_queue.get_revision();
+        self.publish_notification_post(revision, &posted_entry);
+    }
+
+    /// Post `text` from the program in the pane labelled `pane_label` at
+    /// `severity` to session `session_id`'s notification queue, at the
+    /// current wall-clock time, with `subject` as what it reports on
+    /// ([`NotificationQueue::post_program_entry`](koshi_core::notification::NotificationQueue::post_program_entry)),
+    /// and deliver the post as [`post_session_notification`](Self::post_session_notification)
+    /// does. Does nothing when this process holds no session `session_id`.
+    pub(crate) fn post_session_program_notification(
+        &mut self,
+        session_id: SessionId,
+        pane_label: &str,
+        severity: NotificationSeverity,
+        text: &str,
+        subject: Option<NotificationSubject>,
+    ) {
+        let Some(session) = self.session_by_id.get_mut(&session_id) else {
+            return;
+        };
+        let notification_queue = &mut session.notification_queue;
+        let posted_entry = notification_queue
+            .post_program_entry(pane_label, severity, text, subject, SystemTime::now())
+            .clone();
+        let revision = notification_queue.get_revision();
+        self.publish_notification_post(revision, &posted_entry);
+    }
+
+    /// Deliver `posted_entry`, the post that brought its queue to `revision`,
+    /// to every client subscribed now as one `NotificationPosted`, and drop
+    /// each subscription the delivery found closed.
+    fn publish_notification_post(
+        &mut self,
+        revision: u64,
+        posted_entry: &koshi_core::notification::NotificationEntry,
+    ) {
         let removed_subscriber_ids = self
             .event_bus
-            .publish_notification_post(revision, &posted_entry);
+            .publish_notification_post(revision, posted_entry);
         self.remove_subscriptions(&removed_subscriber_ids);
     }
 
@@ -1618,6 +1638,27 @@ impl Server {
             }
         }
         emitted_events
+    }
+
+    /// Resize the PTYs of every session to the content rects of its solves,
+    /// session by session in session-id order: each tab a client views
+    /// ([`reflow_tab_if_viewed`](Self::reflow_tab_if_viewed)), then the
+    /// floating panes ([`reflow_floating_panes`](Self::reflow_floating_panes)).
+    /// Appends the events of those solves and one [`Event::PtyResized`] per
+    /// resized pane to `emitted_events`.
+    pub(crate) fn reflow_every_session(&mut self, emitted_events: &mut Vec<Event>) {
+        let pty_backend = Arc::clone(&self.pty_backend);
+        for session_id in self.list_session_ids() {
+            let tab_ids: Vec<TabId> = self.session_by_id[&session_id]
+                .tabs
+                .keys()
+                .copied()
+                .collect();
+            for tab_id in tab_ids {
+                self.reflow_tab_if_viewed(pty_backend.as_ref(), session_id, tab_id, emitted_events);
+            }
+            self.reflow_floating_panes(pty_backend.as_ref(), session_id, emitted_events);
+        }
     }
 
     /// Borrow the shared PTY backend.

@@ -418,6 +418,7 @@ fn check_saved_server_connection(
         DIAL_TIMEOUT_DURATION,
         Some(REPLY_TIMEOUT_DURATION),
         None,
+        || {},
     ) {
         Ok(_) => Ok(ServerCheckOutcome::Passed),
         Err(connection_error) => {

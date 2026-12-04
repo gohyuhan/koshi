@@ -238,7 +238,7 @@ fn an_app_file_with_an_unsupported_version_is_refused_with_a_warning() {
             },
             config_warnings: vec![format!(
                 "koshi.kdl not applied ({}): line 1, column 1: config schema version 999 is newer \
-                 than this koshi supports (2); using defaults",
+                 than this koshi supports (2)",
                 config_file_path.display()
             )],
         }
@@ -264,7 +264,7 @@ fn an_app_file_from_a_newer_koshi_is_refused_naming_only_its_version() {
             },
             config_warnings: vec![format!(
                 "koshi.kdl not applied ({}): line 1, column 1: config schema version 3 is newer \
-                 than this koshi supports (2); using defaults",
+                 than this koshi supports (2)",
                 config_file_path.display()
             )],
         }
@@ -288,8 +288,7 @@ fn an_empty_app_file_is_refused_with_a_warning() {
                 },
             },
             config_warnings: vec![format!(
-                "koshi.kdl not applied ({}): line 1, column 1: file must declare `version`; using \
-                 defaults",
+                "koshi.kdl not applied ({}): line 1, column 1: file must declare `version`",
                 config_file_path.display()
             )],
         }
@@ -321,7 +320,7 @@ fn an_app_file_with_a_bad_update_value_is_refused_naming_every_problem() {
             config_warnings: vec![format!(
                 "koshi.kdl not applied ({}): line 2, column 1: ignored unknown key `frobnicate`; \
                  did you mean `update`?; line 5, column 10: invalid config key \
-                 `update.auto-check`: expected a boolean (#true or #false); using defaults",
+                 `update.auto-check`: expected a boolean (#true or #false)",
                 config_file_path.display()
             )],
         }
@@ -343,8 +342,7 @@ fn an_app_file_that_is_not_kdl_is_refused_naming_its_path_once() {
                 },
             },
             config_warnings: vec![format!(
-                "koshi.kdl not applied ({}): line 2, column 6: No closing '}}' for child block; \
-                 using defaults",
+                "koshi.kdl not applied ({}): line 2, column 6: No closing '}}' for child block",
                 config_file_path.display()
             )],
         }
@@ -385,7 +383,7 @@ fn an_unknown_app_field_is_kept_as_a_path_prefixed_skip_warning() {
     );
 }
 
-// --- load_theme_config: selecting a `themes/<name>.kdl` by name ---
+// --- read_theme_file: selecting a `themes/<name>.kdl` by name ---
 
 /// Writes `theme_source` to `themes/<theme_name>.kdl` under `config_directory`,
 /// creates the theme directory, and returns the theme file path.
@@ -406,9 +404,13 @@ fn a_selected_theme_is_read_from_the_themes_directory_and_named_after_its_file()
         "version 1\ncolors {\n    accent \"#f5c2ff\"\n}\n",
     );
     let mut config_warnings = Vec::new();
-    let theme_config_layer =
-        load_theme_config(test_directory.path(), "midnight", &mut config_warnings)
-            .expect("theme loads");
+    let ConfigFileReading::Parsed(theme_config_layer) = read_theme_file(
+        test_directory.path(),
+        Some("midnight"),
+        &mut config_warnings,
+    ) else {
+        panic!("the theme loads");
+    };
     assert_eq!(theme_config_layer.theme_name, Some("midnight".to_string()));
     assert_eq!(
         theme_config_layer.colors.expect("colors set").accent,
@@ -428,12 +430,12 @@ fn selecting_the_default_theme_by_name_keeps_the_built_in_colors_silently() {
     let test_directory = tempfile::tempdir().expect("temp dir");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_theme_config(
+        read_theme_file(
             test_directory.path(),
-            DEFAULT_THEME_NAME,
+            Some(DEFAULT_THEME_NAME),
             &mut config_warnings
         ),
-        None
+        ConfigFileReading::Absent
     );
     assert_eq!(config_warnings, Vec::<String>::new());
 }
@@ -450,12 +452,12 @@ fn a_default_named_theme_file_is_ignored_in_favor_of_the_built_in_theme() {
     );
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_theme_config(
+        read_theme_file(
             test_directory.path(),
-            DEFAULT_THEME_NAME,
+            Some(DEFAULT_THEME_NAME),
             &mut config_warnings
         ),
-        None
+        ConfigFileReading::Absent
     );
     assert_eq!(config_warnings, Vec::<String>::new());
 }
@@ -465,8 +467,8 @@ fn a_theme_with_no_file_falls_back_to_the_default_with_a_warning() {
     let test_directory = tempfile::tempdir().expect("temp dir");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_theme_config(test_directory.path(), "missing", &mut config_warnings),
-        None
+        read_theme_file(test_directory.path(), Some("missing"), &mut config_warnings),
+        ConfigFileReading::Absent
     );
     assert_eq!(
         config_warnings,
@@ -487,8 +489,12 @@ fn a_path_traversing_theme_name_is_rejected_before_any_file_is_read() {
     let test_directory = tempfile::tempdir().expect("temp dir");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_theme_config(test_directory.path(), "../../secret", &mut config_warnings),
-        None
+        read_theme_file(
+            test_directory.path(),
+            Some("../../secret"),
+            &mut config_warnings
+        ),
+        ConfigFileReading::Absent
     );
     assert_eq!(
         config_warnings,
@@ -502,8 +508,8 @@ fn an_empty_theme_name_is_rejected_before_any_file_is_read() {
     let test_directory = tempfile::tempdir().expect("temp dir");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_theme_config(test_directory.path(), "", &mut config_warnings),
-        None
+        read_theme_file(test_directory.path(), Some(""), &mut config_warnings),
+        ConfigFileReading::Absent
     );
     assert_eq!(
         config_warnings,
@@ -522,9 +528,13 @@ fn an_unknown_theme_field_is_kept_as_a_path_prefixed_skip_warning() {
         "version 1\ncolors {\n    foreground \"#ffffff\"\n}\n",
     );
     let mut config_warnings = Vec::new();
-    let theme_config_layer =
-        load_theme_config(test_directory.path(), "midnight", &mut config_warnings)
-            .expect("the theme loads");
+    let ConfigFileReading::Parsed(theme_config_layer) = read_theme_file(
+        test_directory.path(),
+        Some("midnight"),
+        &mut config_warnings,
+    ) else {
+        panic!("the theme loads");
+    };
     assert_eq!(theme_config_layer.theme_name, Some("midnight".to_string()));
     assert_eq!(
         config_warnings,
@@ -542,14 +552,18 @@ fn a_theme_file_with_an_unsupported_version_falls_back_to_the_default_with_a_war
     let theme_file_path = write_theme_file(test_directory.path(), "midnight", "version 999\n");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_theme_config(test_directory.path(), "midnight", &mut config_warnings),
-        None
+        read_theme_file(
+            test_directory.path(),
+            Some("midnight"),
+            &mut config_warnings
+        ),
+        ConfigFileReading::Refused
     );
     assert_eq!(
         config_warnings,
         vec![format!(
             "theme `midnight` not applied ({}): line 1, column 1: config schema version 999 is \
-             newer than this koshi supports (2); using the default theme",
+             newer than this koshi supports (2)",
             theme_file_path.display()
         )]
     );
@@ -562,15 +576,18 @@ fn a_theme_file_with_two_refusals_names_both_and_falls_back_to_the_default() {
         write_theme_file(test_directory.path(), "midnight", "version 0\nversion 2\n");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_theme_config(test_directory.path(), "midnight", &mut config_warnings),
-        None
+        read_theme_file(
+            test_directory.path(),
+            Some("midnight"),
+            &mut config_warnings
+        ),
+        ConfigFileReading::Refused
     );
     assert_eq!(
         config_warnings,
         vec![format!(
             "theme `midnight` not applied ({}): line 1, column 1: config schema version must be \
-             at least 1; line 2, column 1: `version` is declared more than once; using the \
-             default theme",
+             at least 1; line 2, column 1: `version` is declared more than once",
             theme_file_path.display()
         )]
     );
@@ -583,14 +600,18 @@ fn a_theme_file_that_is_not_kdl_names_its_path_once_and_falls_back_to_the_defaul
         write_theme_file(test_directory.path(), "midnight", "version 2\ncolors {\n");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_theme_config(test_directory.path(), "midnight", &mut config_warnings),
-        None
+        read_theme_file(
+            test_directory.path(),
+            Some("midnight"),
+            &mut config_warnings
+        ),
+        ConfigFileReading::Refused
     );
     assert_eq!(
         config_warnings,
         vec![format!(
             "theme `midnight` not applied ({}): line 2, column 8: No closing '}}' for child \
-             block; using the default theme",
+             block",
             theme_file_path.display()
         )]
     );
@@ -608,13 +629,17 @@ fn an_unreadable_theme_file_reports_the_cause_and_the_fallback_in_one_line() {
         fs::read_to_string(&theme_file_path).expect_err("a directory reads as no string");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_theme_config(test_directory.path(), "midnight", &mut config_warnings),
-        None
+        read_theme_file(
+            test_directory.path(),
+            Some("midnight"),
+            &mut config_warnings
+        ),
+        ConfigFileReading::Refused
     );
     assert_eq!(
         config_warnings,
         vec![format!(
-            "theme `midnight` could not be read ({}): {read_error}; using the default theme",
+            "theme `midnight` could not be read ({}): {read_error}",
             theme_file_path.display()
         )]
     );
@@ -628,8 +653,12 @@ fn a_theme_missing_from_an_existing_themes_directory_is_reported_as_not_found() 
     fs::create_dir_all(test_directory.path().join("themes")).expect("create themes dir");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_theme_config(test_directory.path(), "midnight", &mut config_warnings),
-        None
+        read_theme_file(
+            test_directory.path(),
+            Some("midnight"),
+            &mut config_warnings
+        ),
+        ConfigFileReading::Absent
     );
     assert_eq!(
         config_warnings,
@@ -644,7 +673,7 @@ fn a_theme_missing_from_an_existing_themes_directory_is_reported_as_not_found() 
     );
 }
 
-// --- load_keybindings_config: valid and unparseable files ---
+// --- read_keybinding_file: valid and unparseable files ---
 
 #[test]
 fn loading_a_valid_keybinding_file_returns_a_layer_without_warnings() {
@@ -656,8 +685,11 @@ fn loading_a_valid_keybinding_file_returns_a_layer_without_warnings() {
     )
     .expect("write");
     let mut config_warnings = Vec::new();
-    let keybindings_config_layer =
-        load_keybindings_config(&config_file_path, &mut config_warnings).expect("the file loads");
+    let ConfigFileReading::Parsed(keybindings_config_layer) =
+        read_keybinding_file(&config_file_path, &mut config_warnings)
+    else {
+        panic!("the file loads");
+    };
     assert_eq!(keybindings_config_layer.chord_timeout_ms, None);
     assert_eq!(keybindings_config_layer.which_key_delay_ms, None);
     assert_eq!(keybindings_config_layer.maximum_chord_depth, None);
@@ -686,15 +718,15 @@ fn loading_a_valid_keybinding_file_returns_a_layer_without_warnings() {
 }
 
 #[test]
-fn loading_an_absent_keybinding_file_is_none_without_a_warning() {
+fn reading_an_absent_keybinding_file_gives_absent_without_a_warning() {
     let test_directory = tempfile::tempdir().expect("temp dir");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_keybindings_config(
+        read_keybinding_file(
             &test_directory.path().join("keybinding.kdl"),
             &mut config_warnings
         ),
-        None
+        ConfigFileReading::Absent
     );
     assert_eq!(config_warnings, Vec::<String>::new());
 }
@@ -710,15 +742,14 @@ fn an_unparseable_keybinding_file_drops_the_whole_file_with_a_warning() {
     fs::write(&config_file_path, keybinding_source).expect("write");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_keybindings_config(&config_file_path, &mut config_warnings),
-        None
+        read_keybinding_file(&config_file_path, &mut config_warnings),
+        ConfigFileReading::Refused
     );
     assert_eq!(
         config_warnings,
         vec![format!(
             "keybinding.kdl not applied ({}): line 1, column 1: keybinding file must \
-             declare `version`; line 2, column 10: invalid key `<C-`: missing closing `>`; \
-             using defaults",
+             declare `version`; line 2, column 10: invalid key `<C-`: missing closing `>`",
             config_file_path.display()
         )]
     );
@@ -731,14 +762,14 @@ fn a_keybinding_file_that_is_not_kdl_warns_with_its_line_and_column() {
     fs::write(&config_file_path, "version 2\nmode \"normal\" {\n").expect("write");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_keybindings_config(&config_file_path, &mut config_warnings),
-        None
+        read_keybinding_file(&config_file_path, &mut config_warnings),
+        ConfigFileReading::Refused
     );
     assert_eq!(
         config_warnings,
         vec![format!(
             "keybinding.kdl not applied ({}): line 2, column 15: No closing '}}' for child \
-             block; using defaults",
+             block",
             config_file_path.display()
         )]
     );
@@ -754,8 +785,8 @@ fn an_unreadable_keybinding_file_gives_no_layer_with_a_warning() {
         fs::read_to_string(&config_file_path).expect_err("a directory does not read as text");
     let mut config_warnings = Vec::new();
     assert_eq!(
-        load_keybindings_config(&config_file_path, &mut config_warnings),
-        None
+        read_keybinding_file(&config_file_path, &mut config_warnings),
+        ConfigFileReading::Refused
     );
     assert_eq!(
         config_warnings,
@@ -1183,15 +1214,14 @@ fn build_config_directory_with_app_config(app_config_text: &str) -> tempfile::Te
 
 #[test]
 fn no_config_directory_reads_no_file_and_keeps_every_default() {
-    let (loaded_config, config_warnings) =
-        load_config_files_on_app_config(None, load_app_config_file(None));
+    let viewer_config_reading = read_viewer_config_files(None, load_app_config_file(None), None);
 
-    assert_eq!(loaded_config.app_config_layer, None);
-    assert_eq!(loaded_config.theme_config_layer, None);
-    assert_eq!(loaded_config.keybindings_config_layer, None);
     assert_eq!(
-        config_warnings,
-        vec!["no config directory found; using built-in defaults".to_string()]
+        viewer_config_reading,
+        ViewerConfigReading {
+            config_warnings: vec!["no config directory found; using built-in defaults".to_string()],
+            ..ViewerConfigReading::default()
+        }
     );
     assert_eq!(find_shared_sessions_base_directory(None), None);
 }
@@ -1435,13 +1465,17 @@ fn a_config_turning_the_switch_on_loads_with_no_warning() {
         "version 2\nallow-other-users #true\nshared-sessions-dir \"/var/run/koshi\"\n",
     );
 
-    let (loaded_config, config_warnings) = load_config_files_on_app_config(
+    let viewer_config_reading = read_viewer_config_files(
         Some(config_directory.path()),
         load_app_config_file(Some(config_directory.path())),
+        None,
     );
 
-    assert_eq!(config_warnings, Vec::<String>::new());
-    let app_config_layer = loaded_config.app_config_layer.expect("koshi.kdl applies");
+    assert_eq!(viewer_config_reading.config_warnings, Vec::<String>::new());
+    let ConfigFileReading::Parsed(app_config_layer) = viewer_config_reading.app_config_reading
+    else {
+        panic!("koshi.kdl applies");
+    };
     assert_eq!(
         (
             app_config_layer.should_allow_other_users,
@@ -1686,19 +1720,24 @@ fn config_files_build_on_the_koshi_kdl_already_read_and_read_its_theme() {
         config_warnings: vec!["koshi.kdl: line 3, column 1: a warning of the read".to_string()],
     };
 
-    let (loaded_config, config_warnings) =
-        load_config_files_on_app_config(Some(config_directory.path()), loaded_app_config);
+    let viewer_config_reading =
+        read_viewer_config_files(Some(config_directory.path()), loaded_app_config, None);
 
     assert_eq!(
-        loaded_config.app_config_layer,
-        Some(PartialKoshiConfig {
+        viewer_config_reading.app_config_reading,
+        ConfigFileReading::Parsed(PartialKoshiConfig {
             should_allow_other_users: Some(true),
             ..PartialKoshiConfig::default()
         })
     );
-    let theme_config_layer = loaded_config
-        .theme_config_layer
-        .expect("the passed theme loads");
+    assert_eq!(
+        viewer_config_reading.selected_theme_name,
+        Some("passed".to_string())
+    );
+    let ConfigFileReading::Parsed(theme_config_layer) = viewer_config_reading.theme_config_reading
+    else {
+        panic!("the passed theme loads");
+    };
     assert_eq!(theme_config_layer.theme_name, Some("passed".to_string()));
     assert_eq!(
         theme_config_layer.colors.expect("colors set").accent,
@@ -1708,9 +1747,12 @@ fn config_files_build_on_the_koshi_kdl_already_read_and_read_its_theme() {
             blue: 0xff
         })
     );
-    assert_eq!(loaded_config.keybindings_config_layer, None);
     assert_eq!(
-        config_warnings,
+        viewer_config_reading.keybindings_config_reading,
+        ConfigFileReading::Absent
+    );
+    assert_eq!(
+        viewer_config_reading.config_warnings,
         vec!["koshi.kdl: line 3, column 1: a warning of the read".to_string()]
     );
 }
@@ -1760,5 +1802,86 @@ fn the_upload_cleanup_days_come_from_a_parsed_file_and_an_unread_file_keeps_ever
     assert_eq!(
         resolve_upload_cleanup_days(&load_app_config_file(None)),
         Some(30)
+    );
+}
+
+#[test]
+fn a_refused_app_file_keeps_the_running_theme_name_and_reads_that_theme_again() {
+    let config_directory = build_config_directory_with_app_config("version 2\npane {\n");
+    write_theme_file(
+        config_directory.path(),
+        "midnight",
+        "version 1\ncolors {\n    accent \"#f5c2ff\"\n}\n",
+    );
+
+    let viewer_config_reading = read_viewer_config_files(
+        Some(config_directory.path()),
+        load_app_config_file(Some(config_directory.path())),
+        Some("midnight".to_string()),
+    );
+
+    assert_eq!(
+        viewer_config_reading.app_config_reading,
+        ConfigFileReading::Refused
+    );
+    assert_eq!(
+        viewer_config_reading.selected_theme_name,
+        Some("midnight".to_string())
+    );
+    let ConfigFileReading::Parsed(theme_config_layer) = viewer_config_reading.theme_config_reading
+    else {
+        panic!("the running theme loads");
+    };
+    assert_eq!(theme_config_layer.theme_name, Some("midnight".to_string()));
+    assert_eq!(
+        viewer_config_reading.config_warnings,
+        vec![format!(
+            "koshi.kdl not applied ({}): line 2, column 6: No closing '}}' for child block",
+            config_directory.path().join("koshi.kdl").display()
+        )]
+    );
+}
+
+#[test]
+fn an_absent_app_file_selects_no_theme_whatever_ran_before() {
+    let config_directory = tempfile::tempdir().expect("temp dir");
+    write_theme_file(config_directory.path(), "midnight", "version 1\n");
+
+    let viewer_config_reading = read_viewer_config_files(
+        Some(config_directory.path()),
+        load_app_config_file(Some(config_directory.path())),
+        Some("midnight".to_string()),
+    );
+
+    assert_eq!(viewer_config_reading, ViewerConfigReading::default());
+}
+
+#[test]
+fn the_viewer_file_list_names_a_theme_file_only_for_a_plain_name_other_than_default() {
+    let config_directory = Path::new("/home/user/.config/koshi");
+    let fixed_file_paths = vec![
+        config_directory.join("koshi.kdl"),
+        config_directory.join("keybinding.kdl"),
+    ];
+
+    assert_eq!(
+        list_viewer_config_file_paths(config_directory, None),
+        fixed_file_paths
+    );
+    assert_eq!(
+        list_viewer_config_file_paths(config_directory, Some(DEFAULT_THEME_NAME)),
+        fixed_file_paths
+    );
+    assert_eq!(
+        list_viewer_config_file_paths(config_directory, Some("../../secret")),
+        fixed_file_paths
+    );
+    assert_eq!(
+        list_viewer_config_file_paths(config_directory, Some("midnight")),
+        vec![
+            config_directory.join("koshi.kdl"),
+            config_directory.join("keybinding.kdl"),
+            config_directory.join("themes").join("midnight.kdl"),
+        ]
     );
 }

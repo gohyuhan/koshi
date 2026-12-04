@@ -8,7 +8,7 @@
 
 use std::time::SystemTime;
 
-use koshi_core::attention::AttentionReason;
+use koshi_core::attention::{Attention, AttentionReason};
 use koshi_core::program_status::{
     ProgramStatusRecord, ProgramStatusState, PROGRAM_STATUS_RECORDS_MAX,
 };
@@ -25,8 +25,8 @@ use koshi_terminal::state::ProgramStatusFact;
 ///   the record's reason
 ///   ([`ProgramStatusRecord::build_attention_reason`]) when the record moves
 ///   into `blocked`, `done` or `error` from another state or from no record,
-///   and when it rewrites the record that raised `outstanding_reason`, the
-///   reason the pane waits on, in the same state.
+///   and when it rewrites, in the same state, the record that raised a
+///   pending reason of `outstanding_attention`, what the pane waits on.
 /// - `Cleared` removes the record with its id and every record beneath it:
 ///   `deploy` removes `deploy` and `deploy/us-east`, and keeps `deploy-old`.
 ///   An empty id removes every record.
@@ -39,7 +39,7 @@ pub(crate) fn apply_program_status_fact(
     program_status_fact: ProgramStatusFact,
     read_at: SystemTime,
     is_seen: bool,
-    outstanding_reason: Option<&AttentionReason>,
+    outstanding_attention: Option<&Attention>,
 ) -> Option<AttentionReason> {
     match program_status_fact {
         ProgramStatusFact::Reported {
@@ -67,9 +67,15 @@ pub(crate) fn apply_program_status_fact(
                     None
                 }
             };
-            let is_outstanding_record_rewritten = outstanding_reason
-                .and_then(AttentionReason::find_raising_program_status_record)
-                == Some((record_id.as_str(), program_status_state));
+            let is_outstanding_record_rewritten = outstanding_attention.is_some_and(|attention| {
+                attention
+                    .list_pending_reasons()
+                    .iter()
+                    .any(|pending_reason| {
+                        pending_reason.reason.find_raising_program_status_record()
+                            == Some((record_id.as_str(), program_status_state))
+                    })
+            });
             let program_status_record = ProgramStatusRecord {
                 record_id,
                 program_status_state,

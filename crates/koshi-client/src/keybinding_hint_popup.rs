@@ -6,7 +6,8 @@
 //! (`SetViewerLocalInputMode`), so no other client shows this viewer typing
 //! in a pane. It lists the keys of the mode under it first, then the keys of
 //! every other mode ([`build_keybinding_hint_popup_content`]), in rows that
-//! fit its text width. It stays open while the lock mode changes, the link to
+//! fit its text width. Opened while a key sequence is open, it shows the keys
+//! that continue the sequence first. It stays open while the lock mode changes, the link to
 //! the session drops, and the outer terminal loses focus. A key it binds
 //! nothing to and a paste close it, and no pane gets them. A press outside it
 //! closes it, and then acts in the mode under it.
@@ -75,12 +76,17 @@ impl Client {
         }
     }
 
-    /// Open the popup scrolled to its first row, with the rows of every mode
-    /// as the hint bar lists them while the focused pane is floating or not
-    /// (`is_focused_pane_floating`), in the popup's text width on the
-    /// viewport. It drops an open key sequence and every gesture a held
-    /// button drives
+    /// Open the popup with the rows of every mode as the hint bar lists them
+    /// while the focused pane is floating or not (`is_focused_pane_floating`),
+    /// in the popup's text width on the viewport. It drops an open key
+    /// sequence and every gesture a held button drives
     /// ([`end_held_mouse_gestures`](Self::end_held_mouse_gestures)).
+    ///
+    /// With a key sequence open, the popup opens scrolled to the section of
+    /// the keys that continue the sequence in the mode that resolves it
+    /// ([`find_key_resolution_mode`](Self::find_key_resolution_mode)), and
+    /// else to its first row. Example: `<A-/>` after `<C-p>` in normal mode
+    /// opens the popup on `Normal › Ctrl+p PANE`.
     ///
     /// Opens nothing when the viewport has no room for the popup
     /// ([`find_keybinding_hint_popup_layout`]): a `12x30` viewport opens
@@ -91,11 +97,23 @@ impl Client {
         };
         let text_column_count = popup_layout.get_text_column_count();
         let hint_selection = self.build_popup_hint_selection(is_focused_pane_floating);
+        let content = self.build_popup_content(hint_selection, text_column_count);
+        let first_shown_row_index = self
+            .pending_key_sequence
+            .take()
+            .and_then(|pending_key_sequence| {
+                let held_chords = pending_key_sequence.sequence.list_chords();
+                let key_resolution_mode = self.find_key_resolution_mode(held_chords[0]);
+                content.find_prefix_section_row_index(
+                    key_resolution_mode.get_keymap_name(),
+                    held_chords,
+                )
+            })
+            .unwrap_or(0);
         self.end_held_mouse_gestures();
-        self.pending_key_sequence = None;
         self.keybinding_hint_popup = Some(KeybindingHintPopupState {
-            first_shown_row_index: 0,
-            content: Arc::new(self.build_popup_content(hint_selection, text_column_count)),
+            first_shown_row_index,
+            content: Arc::new(content),
             text_column_count,
             hint_selection,
         });
@@ -229,6 +247,22 @@ impl Client {
         if let Some(keybinding_hint_popup) = self.keybinding_hint_popup.as_mut() {
             keybinding_hint_popup.content = content;
             keybinding_hint_popup.hint_selection = hint_selection;
+        }
+    }
+
+    /// Build the rows of the open popup again from the running keymap, for the
+    /// hint selection and the text width it was built for. Changes nothing
+    /// while the popup is closed.
+    pub(crate) fn rebuild_keybinding_hint_popup_content(&mut self) {
+        let Some(keybinding_hint_popup) = self.keybinding_hint_popup.as_ref() else {
+            return;
+        };
+        let content = Arc::new(self.build_popup_content(
+            keybinding_hint_popup.hint_selection,
+            keybinding_hint_popup.text_column_count,
+        ));
+        if let Some(keybinding_hint_popup) = self.keybinding_hint_popup.as_mut() {
+            keybinding_hint_popup.content = content;
         }
     }
 

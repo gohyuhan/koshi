@@ -113,3 +113,7 @@ and marks the failed file as possibly changed.
   `koshi config check` treats that typo as an error even though normal startup
   can keep the other field-partial settings.
 - **A missing or invalid theme** uses built-in `default` colors and logs why.
+- **A file that changes while koshi runs is read again.** If the new text has
+  a mistake that refuses the file, the settings already running stay, and a
+  toast names the line and column. See
+  [`koshi.kdl`](koshi.md) under "Changes apply while koshi runs".

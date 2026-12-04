@@ -4,6 +4,14 @@ use super::*;
 use crate::graphics::{DecodedImage, MAX_IMAGE_SIDE_PIXEL_COUNT};
 use koshi_core::geometry::PixelCellSize;
 
+/// The cell width in pixels that a Sixel or iTerm2 image naming no cell
+/// counts takes while the terminal has no cell size.
+const ASSUMED_CELL_PIXEL_WIDTH: u16 = 16;
+
+/// The cell height in pixels that a Sixel or iTerm2 image naming no cell
+/// counts takes while the terminal has no cell size.
+const ASSUMED_CELL_PIXEL_HEIGHT: u16 = 32;
+
 pub(super) struct PreparedRaster {
     pub(super) column_count: u32,
     pub(super) row_count: u32,
@@ -11,6 +19,14 @@ pub(super) struct PreparedRaster {
     pub(super) raster: Option<Arc<DecodedImage>>,
 }
 
+/// The cell rectangle and raster plan of `image_record` on a grid of
+/// `grid_dimensions` cells of `pixel_cell_size` pixels. With no
+/// `pixel_cell_size`, a Sixel or iTerm2 image that names no column count or no
+/// row count takes cells of [`ASSUMED_CELL_PIXEL_WIDTH`] by
+/// [`ASSUMED_CELL_PIXEL_HEIGHT`] pixels.
+///
+/// Example — with no cell size, a Sixel image 17 pixels wide and 6 pixels
+/// tall takes 2 columns and 1 row.
 pub(super) fn prepare_image_with_raster_plan(
     image_record: &ImageRecord,
     pixel_cell_size: Option<PixelCellSize>,
@@ -55,6 +71,18 @@ pub(super) fn prepare_image_with_raster_plan(
             raster: None,
         });
     }
+    let has_requested_cell_counts =
+        requested_column_count.is_some() && requested_row_count.is_some();
+    let pixel_cell_size = pixel_cell_size.or_else(|| {
+        if is_kitty_protocol || has_requested_cell_counts {
+            None
+        } else {
+            PixelCellSize::from_pixel_dimensions(
+                ASSUMED_CELL_PIXEL_WIDTH,
+                ASSUMED_CELL_PIXEL_HEIGHT,
+            )
+        }
+    });
     let Some(pixel_cell_size) = pixel_cell_size else {
         if is_kitty_protocol && (requested_column_count.is_none() || requested_row_count.is_none())
         {

@@ -162,6 +162,21 @@ fn tls_handshake_failed_display_names_the_address_and_detail() {
 }
 
 #[test]
+fn tls_key_exchange_refused_display_names_the_address_the_group_and_the_next_step() {
+    let ipc_error = IpcError::TlsKeyExchangeRefused {
+        server_address: "laptop.local:7654".to_string(),
+    };
+    assert_eq!(
+        ipc_error.to_string(),
+        "laptop.local:7654 refused koshi's TLS key exchange. koshi connects only with the \
+         X25519MLKEM768 key exchange, and every koshi server offers it. check that \
+         laptop.local:7654 is the address and port that `koshi share open` prints on that \
+         machine"
+    );
+    assert_eq!(ipc_error.render_sanitized_message(), ipc_error.to_string());
+}
+
+#[test]
 fn tls_handshake_closed_display_names_the_address_every_cause_and_the_next_step() {
     let ipc_error = IpcError::TlsHandshakeClosed {
         server_address: "laptop.local:7654".to_string(),

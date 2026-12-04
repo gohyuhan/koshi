@@ -99,10 +99,13 @@ pub struct SolvedPane {
 pub struct FloatingPaneLayout {
     /// The floating pane's id inside its session.
     pub floating_pane_id: FloatingPaneId,
-    /// Every pane of the floating pane, in layout order.
-    pub pane_ids: Vec<PaneId>,
+    /// The floating pane's split tree, unsolved. A floating pane of one pane
+    /// holds `Pane(<pane id>)`.
+    pub layout_tree: LayoutNode,
     /// The size the floating pane asks for, per axis: a number of cells, or a
-    /// percent of the smallest floating viewport of the attached clients.
+    /// percent of the floating viewport of the clients that show it: the
+    /// smallest pane area among them, or among every attached client while
+    /// none shows it.
     /// `60%` by `60%` for a floating pane that `koshi new-pane --floating`
     /// opened with no `--cols` and no `--rows`.
     pub desired_size: FloatingPaneSize,

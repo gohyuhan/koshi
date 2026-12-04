@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use crate::runtime::pty_inbox::InboxSink;
 use koshi_core::geometry::{
     FloatingPaneDimension, FloatingPanePosition, FloatingPaneSize, PaneArea, Point, Rect, Size,
-    DEFAULT_FLOATING_PANE_SIZE,
+    SplitDirection, DEFAULT_FLOATING_PANE_SIZE,
 };
 use koshi_core::ids::{ClientId, FloatingPaneId, PaneId, SessionId};
 use koshi_layout::mode::LayoutMode;
@@ -1199,7 +1199,7 @@ fn build_expected_floating_pane_layouts(session: &Session) -> Vec<FloatingPaneLa
     vec![
         FloatingPaneLayout {
             floating_pane_id: get_floating_pane_id_holding(session, build_percent_pane_id()),
-            pane_ids: vec![build_percent_pane_id()],
+            layout_tree: LayoutNode::Pane(build_percent_pane_id()),
             desired_size: DEFAULT_FLOATING_PANE_SIZE,
             solved_size: Size {
                 column_count: 48,
@@ -1228,7 +1228,7 @@ fn build_expected_floating_pane_layouts(session: &Session) -> Vec<FloatingPaneLa
         },
         FloatingPaneLayout {
             floating_pane_id: get_floating_pane_id_holding(session, build_cells_pane_id()),
-            pane_ids: vec![build_cells_pane_id()],
+            layout_tree: LayoutNode::Pane(build_cells_pane_id()),
             desired_size: build_cells_floating_pane_size(20, 6),
             solved_size: Size {
                 column_count: 20,
@@ -1326,7 +1326,7 @@ fn narrowing_to_one_tab_or_to_a_missing_tab_still_lists_every_floating_pane() {
 }
 
 #[test]
-fn a_floating_pane_of_two_panes_lists_its_panes_in_layout_order() {
+fn a_floating_pane_of_two_panes_carries_its_split_tree() {
     let session_id = SessionId::new();
     let tab_id = TabId::new();
     let mut session = build_empty_session(session_id);
@@ -1355,7 +1355,13 @@ fn a_floating_pane_of_two_panes_lists_its_panes_in_layout_order() {
         session_layout.floating_panes,
         vec![FloatingPaneLayout {
             floating_pane_id,
-            pane_ids: vec![build_cells_pane_id(), build_percent_pane_id()],
+            layout_tree: LayoutNode::Split(SplitNode::with_equal_weights(
+                SplitDirection::Horizontal,
+                vec![
+                    LayoutNode::Pane(build_cells_pane_id()),
+                    LayoutNode::Pane(build_percent_pane_id()),
+                ],
+            )),
             desired_size: build_cells_floating_pane_size(20, 6),
             solved_size: Size {
                 column_count: 20,
@@ -1395,7 +1401,7 @@ fn a_floating_pane_with_no_attached_client_lists_no_client_view() {
         session_layout.floating_panes,
         vec![FloatingPaneLayout {
             floating_pane_id,
-            pane_ids: vec![build_percent_pane_id()],
+            layout_tree: LayoutNode::Pane(build_percent_pane_id()),
             desired_size: DEFAULT_FLOATING_PANE_SIZE,
             solved_size: Size {
                 column_count: 48,

@@ -113,14 +113,16 @@ fn a_program_blocked_reason_missing_its_kind_is_refused() {
 
 #[test]
 fn attention_survives_a_json_round_trip() {
-    let attention = Attention {
-        raised_at: SystemTime::UNIX_EPOCH,
-        reason: AttentionReason::Notify {
-            title: None,
-            body: "Waiting for input".to_string(),
+    let attention = Attention::from_pending_reason(
+        SystemTime::UNIX_EPOCH,
+        PendingAttentionReason {
+            reason: AttentionReason::Notify {
+                title: None,
+                body: "Waiting for input".to_string(),
+            },
+            withdrawable_notification_id: Some("build-1".to_string()),
         },
-        withdrawable_notification_id: Some("build-1".to_string()),
-    };
+    );
     let attention_json = serde_json::to_string(&attention).expect("attention serializes");
     assert_eq!(
         serde_json::from_str::<Attention>(&attention_json).expect("attention deserializes"),
@@ -129,14 +131,147 @@ fn attention_survives_a_json_round_trip() {
 }
 
 #[test]
-fn attention_missing_its_withdrawable_id_is_refused() {
-    let attention_json =
-        r#"{"raised_at":{"secs_since_epoch":0,"nanos_since_epoch":0},"reason":"Bell"}"#;
-    let parse_error = serde_json::from_str::<Attention>(attention_json)
+fn a_pending_reason_missing_its_withdrawable_id_is_refused() {
+    let pending_reason_json = r#"{"reason":"Bell"}"#;
+    let parse_error = serde_json::from_str::<PendingAttentionReason>(pending_reason_json)
         .expect_err("a record without withdrawable_notification_id is refused");
     assert_eq!(
         parse_error.to_string(),
-        "missing field `withdrawable_notification_id` at line 1 column 74"
+        "missing field `withdrawable_notification_id` at line 1 column 17"
+    );
+}
+
+/// The stored attention raised at the Unix epoch whose pending reasons are
+/// `pending_reasons_json`.
+fn build_attention_json(pending_reasons_json: &str) -> String {
+    format!(
+        r#"{{"raised_at":{{"secs_since_epoch":0,"nanos_since_epoch":0}},"pending_reasons":{pending_reasons_json}}}"#
+    )
+}
+
+#[test]
+fn attention_with_no_reason_two_of_one_kind_or_reasons_out_of_order_is_refused() {
+    let bell_json = r#"{"reason":"Bell","withdrawable_notification_id":null}"#;
+    let notify_json =
+        r#"{"reason":{"Notify":{"title":null,"body":"x"}},"withdrawable_notification_id":null}"#;
+    for (pending_reasons_json, expected_error) in [
+        ("[]".to_owned(), "an attention holds no pending reason"),
+        (
+            format!("[{bell_json},{bell_json}]"),
+            "an attention lists two reasons of one kind, or a reason before a more important one",
+        ),
+        (
+            format!("[{bell_json},{notify_json}]"),
+            "an attention lists two reasons of one kind, or a reason before a more important one",
+        ),
+    ] {
+        let parse_error =
+            serde_json::from_str::<Attention>(&build_attention_json(&pending_reasons_json))
+                .expect_err("the record is refused");
+        assert_eq!(
+            parse_error.to_string(),
+            expected_error,
+            "{pending_reasons_json}"
+        );
+    }
+    let attention = serde_json::from_str::<Attention>(&build_attention_json(&format!(
+        "[{notify_json},{bell_json}]"
+    )))
+    .expect("reasons in priority order are read");
+    assert_eq!(
+        attention.get_shown_reason().get_reason_kind(),
+        AttentionReasonKind::Notify
+    );
+}
+
+/// A pending reason of `reason` that no OSC 99 id withdraws.
+fn build_pending_reason(reason: AttentionReason) -> PendingAttentionReason {
+    PendingAttentionReason {
+        reason,
+        withdrawable_notification_id: None,
+    }
+}
+
+/// The kinds of `attention`'s pending reasons, most important first.
+fn list_pending_reason_kinds(attention: &Attention) -> Vec<AttentionReasonKind> {
+    attention
+        .list_pending_reasons()
+        .iter()
+        .map(|pending_reason| pending_reason.reason.get_reason_kind())
+        .collect()
+}
+
+#[test]
+fn reasons_sort_by_priority_one_per_kind_and_the_most_important_shows() {
+    let program_done = AttentionReason::ProgramDone {
+        record_id: "deploy".to_string(),
+        message: None,
+    };
+    let mut attention = Attention::from_pending_reason(
+        SystemTime::UNIX_EPOCH,
+        build_pending_reason(AttentionReason::Bell),
+    );
+    for reason in [
+        program_done.clone(),
+        AttentionReason::CommandFinished {
+            exit_code: Some(1),
+            elapsed_secs: Some(9),
+        },
+        AttentionReason::Notify {
+            title: None,
+            body: "first".to_string(),
+        },
+        AttentionReason::ProgramFailed {
+            record_id: String::new(),
+            message: None,
+        },
+        AttentionReason::ProgramBlocked {
+            record_id: String::new(),
+            blocked_kind: None,
+            message: None,
+        },
+        AttentionReason::Notify {
+            title: None,
+            body: "second".to_string(),
+        },
+    ] {
+        attention.add_pending_reason(build_pending_reason(reason));
+    }
+
+    assert_eq!(
+        list_pending_reason_kinds(&attention),
+        [
+            AttentionReasonKind::ProgramBlocked,
+            AttentionReasonKind::ProgramFailed,
+            AttentionReasonKind::Notify,
+            AttentionReasonKind::CommandFinished,
+            AttentionReasonKind::ProgramDone,
+            AttentionReasonKind::Bell,
+        ]
+    );
+    assert_eq!(
+        attention.list_pending_reasons()[2].reason,
+        AttentionReason::Notify {
+            title: None,
+            body: "second".to_string(),
+        },
+        "a second reason of one kind replaces the first"
+    );
+    assert_eq!(attention.raised_at, SystemTime::UNIX_EPOCH);
+
+    let attention = attention
+        .remove_pending_reasons(|pending_reason| {
+            pending_reason.reason.get_reason_kind() == AttentionReasonKind::ProgramBlocked
+        })
+        .expect("five reasons stay");
+    assert_eq!(
+        attention.get_shown_reason().get_reason_kind(),
+        AttentionReasonKind::ProgramFailed
+    );
+    assert_eq!(
+        attention.remove_pending_reasons(|_| true),
+        None,
+        "removing every reason ends the attention"
     );
 }
 

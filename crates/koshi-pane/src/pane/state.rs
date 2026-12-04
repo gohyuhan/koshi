@@ -27,9 +27,10 @@ pub struct PaneRecord {
     pub spawn_spec: Option<SpawnSpec>,
     /// The working directory that the pane starts in, when it is known.
     pub working_directory: Option<PathBuf>,
-    /// What this pane last asked a person to look at, and since when. `None`
-    /// for a pane that waits for nobody: it never asked, or a client attended
-    /// it since. A record without `attention` is refused.
+    /// What this pane asks a person to look at, one reason of each kind, and
+    /// since when. `None` for a pane that waits for nobody: it never asked, a
+    /// client attended it since, or its program withdrew every reason. A
+    /// record without `attention` is refused.
     #[serde(deserialize_with = "Option::deserialize")]
     pub attention: Option<Attention>,
     /// The program status records the pane's programs reported through

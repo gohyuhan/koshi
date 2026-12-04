@@ -1321,10 +1321,50 @@ fn the_progress_card_reads_the_percentage_and_its_note() {
             45,
             Some(100),
             ProgressNote::Rate {
-                byte_rate_per_second: Some(2_100_000)
+                byte_rate_per_second: Some(2_100_000),
+                is_resumed: false,
             }
         ),
-        "Uploading a.png to desk · 45% · 2.1 MB/s"
+        "Uploading a.png to desk · 45% · 2.1 MB/s · 1s left"
+    );
+    assert_eq!(
+        format_progress_card_text(
+            "a.png",
+            "desk",
+            4_500_000,
+            Some(10_000_000),
+            ProgressNote::Rate {
+                byte_rate_per_second: Some(10_000),
+                is_resumed: true,
+            }
+        ),
+        "Uploading a.png to desk · 45% · 10.0 kB/s · 9m 10s left"
+    );
+    assert_eq!(
+        format_progress_card_text(
+            "a.png",
+            "desk",
+            45,
+            Some(100),
+            ProgressNote::Rate {
+                byte_rate_per_second: Some(0),
+                is_resumed: false,
+            }
+        ),
+        "Uploading a.png to desk · 45% · 0 B/s"
+    );
+    assert_eq!(
+        format_progress_card_text(
+            "a.png",
+            "desk",
+            45,
+            Some(100),
+            ProgressNote::Rate {
+                byte_rate_per_second: None,
+                is_resumed: true,
+            }
+        ),
+        "Uploading a.png to desk · 45% · resumed after link drop"
     );
     assert_eq!(
         format_progress_card_text(
@@ -1333,7 +1373,8 @@ fn the_progress_card_reads_the_percentage_and_its_note() {
             99,
             Some(100),
             ProgressNote::Rate {
-                byte_rate_per_second: None
+                byte_rate_per_second: None,
+                is_resumed: false,
             }
         ),
         "Uploading a.png to desk · 99%"
@@ -1345,7 +1386,8 @@ fn the_progress_card_reads_the_percentage_and_its_note() {
             0,
             Some(0),
             ProgressNote::Rate {
-                byte_rate_per_second: None
+                byte_rate_per_second: None,
+                is_resumed: false,
             }
         ),
         "Uploading a.png to desk · 100%"
@@ -1581,4 +1623,14 @@ fn a_mouse_event_while_the_paste_classifies_changes_nothing() {
         list_wheel_actions(&mut classifying_paste_upload),
         Vec::new()
     );
+}
+
+#[test]
+fn the_time_left_reads_seconds_then_minutes_then_hours() {
+    assert_eq!(format_time_left(0), "0s");
+    assert_eq!(format_time_left(59), "59s");
+    assert_eq!(format_time_left(60), "1m 0s");
+    assert_eq!(format_time_left(3599), "59m 59s");
+    assert_eq!(format_time_left(3600), "1h 0m");
+    assert_eq!(format_time_left(7380), "2h 3m");
 }

@@ -18,7 +18,9 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use koshi_core::byte_count::format_byte_count;
 use koshi_core::client::{compute_client_number, TerminalFocus};
@@ -36,6 +38,7 @@ use koshi_link::discovery;
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client::SERVER_ANSWER_TIMEOUT_DURATION;
+use koshi_link::progress_line::ProgressLine;
 use koshi_link::router_client::{query_running_router_remote_status, RunningRouterRemoteStatus};
 use koshi_observability::logging::{resolve_log_file_path, LogFileOwner};
 use koshi_paths::RuntimeDirectoryRule;
@@ -355,7 +358,7 @@ impl DoctorContext {
         let attached_clients = match (runtime_directory.as_deref(), &router_remote_status) {
             (None, _) | (Some(_), RunningRouterRemoteStatus::NotRunning) => None,
             (Some(runtime_directory), _) => {
-                let discovered_sessions = discovery::fetch_all_session_overviews(
+                let discovered_sessions = fetch_session_overviews_with_waiting_line(
                     runtime_directory,
                     shared_sessions_directory.as_deref(),
                 );
@@ -521,6 +524,65 @@ fn load_standing_grant_count(
     let token_store = koshi_ipc::remote_migration::load_token_store_for_diagnostics(data_directory)
         .map_err(|store_error| store_error.to_string())?;
     Ok(count_standing_grants(&token_store, current_time))
+}
+
+/// How long the census of attached clients runs before `koshi doctor` says
+/// that it waits for it: 500 milliseconds.
+const WAITING_LINE_DELAY_DURATION: Duration = Duration::from_millis(500);
+
+/// Ask every session this machine advertises to describe itself, as
+/// [`discovery::fetch_all_session_overviews`] does.
+///
+/// When the answers take longer than [`WAITING_LINE_DELAY_DURATION`], a line
+/// on stderr reads [`format_waiting_line_text`] for the sessions asked until
+/// the last answer arrives or the deadline passes. The line is erased before
+/// this returns. A census that asks no session draws no line.
+fn fetch_session_overviews_with_waiting_line(
+    runtime_directory: &Path,
+    shared_sessions_base_directory: Option<&Path>,
+) -> discovery::Discovered {
+    let answer_deadline = Instant::now() + SERVER_ANSWER_TIMEOUT_DURATION;
+    let census_plan =
+        discovery::plan_session_census(runtime_directory, shared_sessions_base_directory);
+    let asked_session_count = census_plan.session_asks.len();
+    if asked_session_count == 0 {
+        return discovery::fetch_planned_session_overviews(
+            runtime_directory,
+            census_plan,
+            answer_deadline,
+        );
+    }
+    let (census_end_sender, census_end_receiver) = mpsc::channel::<()>();
+    thread::scope(|census_scope| {
+        census_scope.spawn(move || {
+            if census_end_receiver.recv_timeout(WAITING_LINE_DELAY_DURATION)
+                != Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                return;
+            }
+            let mut waiting_line = ProgressLine::from_stderr();
+            waiting_line.show_text(&format_waiting_line_text(asked_session_count));
+            let _ = census_end_receiver.recv();
+        });
+        let discovered_sessions = discovery::fetch_planned_session_overviews(
+            runtime_directory,
+            census_plan,
+            answer_deadline,
+        );
+        drop(census_end_sender);
+        discovered_sessions
+    })
+}
+
+/// The text of the line `koshi doctor` draws while `asked_session_count`
+/// sessions have not all answered: `1` gives
+/// `waiting for 1 session to answer…`, and `3` gives
+/// `waiting for 3 sessions to answer…`.
+fn format_waiting_line_text(asked_session_count: usize) -> String {
+    format!(
+        "waiting for {} to answer…",
+        format_counted_noun(asked_session_count, "session", "sessions")
+    )
 }
 
 /// One row of the answer.

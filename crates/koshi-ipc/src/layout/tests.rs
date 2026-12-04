@@ -94,7 +94,7 @@ fn build_populated_floating_pane_layouts() -> Vec<FloatingPaneLayout> {
     vec![
         FloatingPaneLayout {
             floating_pane_id: build_test_percent_floating_pane_id(),
-            pane_ids: vec![build_test_pane_id_in_percent_floating_pane()],
+            layout_tree: LayoutNode::Pane(build_test_pane_id_in_percent_floating_pane()),
             desired_size: FloatingPaneSize {
                 width: build_percent_dimension(60),
                 height: build_percent_dimension(60),
@@ -121,7 +121,7 @@ fn build_populated_floating_pane_layouts() -> Vec<FloatingPaneLayout> {
         },
         FloatingPaneLayout {
             floating_pane_id: build_test_cells_floating_pane_id(),
-            pane_ids: vec![build_test_pane_id_in_cells_floating_pane()],
+            layout_tree: LayoutNode::Pane(build_test_pane_id_in_cells_floating_pane()),
             desired_size: FloatingPaneSize {
                 width: build_cells_dimension(30),
                 height: build_percent_dimension(50),
@@ -301,7 +301,7 @@ fn build_populated_layout_json() -> serde_json::Value {
         "floating_panes": [
             {
                 "floating_pane_id": "00000000-0000-0000-0000-000000000009",
-                "pane_ids": ["00000000-0000-0000-0000-000000000006"],
+                "layout_tree": { "Pane": "00000000-0000-0000-0000-000000000006" },
                 "desired_size": { "width": { "Percent": 60 }, "height": { "Percent": 60 } },
                 "solved_size": { "column_count": 48, "row_count": 13 },
                 "client_views": [
@@ -324,7 +324,7 @@ fn build_populated_layout_json() -> serde_json::Value {
             },
             {
                 "floating_pane_id": "00000000-0000-0000-0000-000000000010",
-                "pane_ids": ["00000000-0000-0000-0000-000000000008"],
+                "layout_tree": { "Pane": "00000000-0000-0000-0000-000000000008" },
                 "desired_size": { "width": { "Cells": 30 }, "height": { "Percent": 50 } },
                 "solved_size": { "column_count": 30, "row_count": 11 },
                 "client_views": [
@@ -653,7 +653,7 @@ fn a_layout_missing_its_floating_panes_is_refused() {
 #[test]
 fn a_floating_pane_carrying_an_unknown_field_ignores_it() {
     let decoded_floating_pane_layout: FloatingPaneLayout = serde_json::from_str(
-        r#"{"floating_pane_id":"00000000-0000-0000-0000-000000000009","pane_ids":["00000000-0000-0000-0000-000000000006"],"desired_size":{"width":{"Percent":60},"height":{"Percent":60}},"solved_size":{"column_count":48,"row_count":13},"client_views":[],"junk":5}"#,
+        r#"{"floating_pane_id":"00000000-0000-0000-0000-000000000009","layout_tree":{"Pane":"00000000-0000-0000-0000-000000000006"},"desired_size":{"width":{"Percent":60},"height":{"Percent":60}},"solved_size":{"column_count":48,"row_count":13},"client_views":[],"junk":5}"#,
     )
     .expect("a field this build does not know is ignored");
 
@@ -661,7 +661,7 @@ fn a_floating_pane_carrying_an_unknown_field_ignores_it() {
         decoded_floating_pane_layout,
         FloatingPaneLayout {
             floating_pane_id: build_test_percent_floating_pane_id(),
-            pane_ids: vec![build_test_pane_id_in_percent_floating_pane()],
+            layout_tree: LayoutNode::Pane(build_test_pane_id_in_percent_floating_pane()),
             desired_size: FloatingPaneSize {
                 width: build_percent_dimension(60),
                 height: build_percent_dimension(60),
@@ -678,14 +678,14 @@ fn a_floating_pane_carrying_an_unknown_field_ignores_it() {
 #[test]
 fn a_floating_pane_missing_its_floating_pane_id_is_refused() {
     let decoded_floating_pane_result: Result<FloatingPaneLayout, _> = serde_json::from_str(
-        r#"{"pane_ids":["00000000-0000-0000-0000-000000000006"],"desired_size":{"width":{"Percent":60},"height":{"Percent":60}},"solved_size":{"column_count":48,"row_count":13},"client_views":[]}"#,
+        r#"{"layout_tree":{"Pane":"00000000-0000-0000-0000-000000000006"},"desired_size":{"width":{"Percent":60},"height":{"Percent":60}},"solved_size":{"column_count":48,"row_count":13},"client_views":[]}"#,
     );
 
     assert_eq!(
         decoded_floating_pane_result
             .expect_err("a missing field is refused")
             .to_string(),
-        "missing field `floating_pane_id` at line 1 column 184"
+        "missing field `floating_pane_id` at line 1 column 194"
     );
 }
 
@@ -726,13 +726,13 @@ fn a_floating_pane_visibility_this_build_does_not_have_is_refused() {
 #[test]
 fn a_floating_pane_asking_for_zero_percent_is_refused() {
     let decoded_floating_pane_result: Result<FloatingPaneLayout, _> = serde_json::from_str(
-        r#"{"pane_ids":["00000000-0000-0000-0000-000000000006"],"desired_size":{"width":{"Percent":0},"height":{"Percent":60}},"solved_size":{"column_count":48,"row_count":13},"client_views":[],"floating_pane_id":"00000000-0000-0000-0000-000000000009"}"#,
+        r#"{"layout_tree":{"Pane":"00000000-0000-0000-0000-000000000006"},"desired_size":{"width":{"Percent":0},"height":{"Percent":60}},"solved_size":{"column_count":48,"row_count":13},"client_views":[],"floating_pane_id":"00000000-0000-0000-0000-000000000009"}"#,
     );
 
     assert_eq!(
         decoded_floating_pane_result
             .expect_err("a percent of 0 is refused")
             .to_string(),
-        "percent 0 is outside 1 to 100 at line 1 column 90"
+        "percent 0 is outside 1 to 100 at line 1 column 100"
     );
 }

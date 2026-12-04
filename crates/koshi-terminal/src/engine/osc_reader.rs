@@ -189,6 +189,45 @@ impl OscReader {
         }
     }
 
+    /// Keep the next copies within `clipboard_copy_limit`, and none with
+    /// `None`. The reader keeps where it stands. An open copy that the new
+    /// limit refuses makes no copy: one past its targets with `None`, and one
+    /// whose payload so far holds more than the new `maximum_payload_byte_count`.
+    /// A copy that started while the reader kept none stays without a copy.
+    ///
+    /// Example: after `ESC ] 52 ; c ; aGk= ESC` under a limit of 1024 bytes, a
+    /// limit of 2048 bytes keeps the copy open, and `\` gives the copy `hi`.
+    pub(crate) fn update_clipboard_copy_limit(
+        &mut self,
+        clipboard_copy_limit: Option<ClipboardCopyLimit>,
+    ) {
+        self.clipboard_copy_limit = clipboard_copy_limit;
+        let maximum_payload_byte_count = clipboard_copy_limit
+            .map(|clipboard_copy_limit| clipboard_copy_limit.maximum_payload_byte_count);
+        let is_open_copy_refused = match &self.reader_state {
+            OscReaderState::ClipboardTargets { .. } => maximum_payload_byte_count.is_none(),
+            OscReaderState::ClipboardPayload { payload_bytes, .. }
+            | OscReaderState::ClipboardPayloadEscape { payload_bytes, .. } => {
+                match maximum_payload_byte_count {
+                    Some(maximum_payload_byte_count) => {
+                        payload_bytes.len() > maximum_payload_byte_count
+                    }
+                    None => true,
+                }
+            }
+            _ => false,
+        };
+        if !is_open_copy_refused {
+            return;
+        }
+        self.reader_state = match self.reader_state {
+            OscReaderState::ClipboardPayloadEscape {
+                has_skipped_byte, ..
+            } => OscReaderState::Escape { has_skipped_byte },
+            _ => OscReaderState::SkippedCommand,
+        };
+    }
+
     /// Read `terminal_bytes`, the next bytes the VTE parser reads, and keep
     /// each copy and each text they finish.
     pub(crate) fn process_terminal_bytes(&mut self, terminal_bytes: &[u8]) {

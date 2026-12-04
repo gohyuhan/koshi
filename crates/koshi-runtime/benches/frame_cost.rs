@@ -137,6 +137,7 @@ fn build_pane_grid_server(grid_side_pane_count: u16) -> (Server, ClientId, Vec<P
         None,
         tab_id,
         None,
+        true,
         SystemTime::UNIX_EPOCH,
         ClientOrigin::Local { is_same_user: true },
         None,

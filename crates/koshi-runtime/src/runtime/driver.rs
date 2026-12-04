@@ -330,6 +330,14 @@ impl Server {
             RuntimeEvent::ClientAttachAnswerReceived { client_id } => {
                 self.handle_attach_answer_received(client_id);
             }
+            RuntimeEvent::AppConfigFileRead {
+                app_config_reading,
+                new_config_warnings,
+            } => {
+                let reload_events =
+                    self.apply_app_config_reading(*app_config_reading, &new_config_warnings);
+                self.publish_events(&reload_events);
+            }
             RuntimeEvent::Resize {
                 client_id,
                 viewport_size,
@@ -433,6 +441,7 @@ impl Server {
                 viewport_size,
                 pane_area,
                 cell_size,
+                supports_native_images,
                 attached_at,
                 client_origin,
                 granted_identity,
@@ -452,6 +461,7 @@ impl Server {
                     viewport_size,
                     pane_area,
                     cell_size,
+                    supports_native_images,
                     attached_at,
                     client_origin,
                     granted_identity.as_deref(),

@@ -65,8 +65,8 @@ pub(crate) struct TablineInputs<'a> {
     pub(crate) lock_mode: LockMode,
     /// Whether the viewing client is selecting with the mouse.
     pub(crate) is_mouse_selection_enabled: bool,
-    /// The reconnect state shown in the mode tag, if the viewer has no link.
-    pub(crate) reconnecting: Option<Reconnecting>,
+    /// The link tag shown first in the mode tag, or `None` for no link tag.
+    pub(crate) link_tag: Option<LinkTag>,
     /// The first tab index the viewer is peeking at, if one is set.
     pub(crate) tabline_offset: Option<usize>,
     /// The notification button the tabline draws left of the tray button.
@@ -78,6 +78,18 @@ pub(crate) struct TablineInputs<'a> {
     /// Empty while the viewing client is the only one, and then the tabline
     /// draws no client chip.
     pub(crate) peers: &'a [PeerSnapshot],
+}
+
+/// The link tag a viewer's mode tag starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkTag {
+    /// The viewer dials its server again, drawn as
+    /// `RECONNECTING (attempt 4, retry in 8s)` or
+    /// `RECONNECTING (attempt 4, dialing)`.
+    Reconnecting(Reconnecting),
+    /// The viewer joined its session again after a redial, drawn as
+    /// `RECONNECTED`.
+    Reconnected,
 }
 
 #[cfg(test)]

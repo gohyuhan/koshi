@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::protocol::{IncomingResponse, IpcRequest, IpcRequestKind, IpcResult};
 use koshi_ipc::transfer::{
-    format_numbered_name, start_transfer_keepalives, validate_transfer_entries, DownloadRefusal,
+    format_copy_name, start_transfer_keepalives, validate_transfer_entries, DownloadRefusal,
     HeldPrefix, OsFamily, TransferEntry, TransferEntryKind, TransferFailure, TransferId,
     TransferReceiverFrame, TransferSenderFrame,
 };
@@ -67,8 +67,8 @@ const REPLACED_NAME_SUFFIX: &str = ".koshi-replaced";
 /// How a finished top-level entry takes its saved name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveRule {
-    /// The first free name of `report.pdf`, `report (1).pdf`,
-    /// `report (2).pdf`, …
+    /// The first free name of `report.pdf`, `report (2).pdf`,
+    /// `report (3).pdf`, …
     FirstFreeName,
     /// The entry's own name. An entry already there refuses the download
     /// before any file is written, or is replaced when `should_replace` is
@@ -405,6 +405,9 @@ impl DownloadReceiving {
 
     /// Check the entries a download answer named, for one attempt.
     ///
+    /// Every entry's `is_owner_executable` is cleared first: a downloaded file
+    /// is `0600` on Unix, whatever the session's copy allows.
+    ///
     /// Before the partial files are made:
     ///
     /// 1. The entries pass [`validate_transfer_entries`].
@@ -434,6 +437,13 @@ impl DownloadReceiving {
         frame_writer: &mut FrameWriter,
         transfer_entries: Vec<TransferEntry>,
     ) -> Result<CheckedListing, DownloadReceiveError> {
+        let transfer_entries: Vec<TransferEntry> = transfer_entries
+            .into_iter()
+            .map(|mut transfer_entry| {
+                transfer_entry.is_owner_executable = false;
+                transfer_entry
+            })
+            .collect();
         let Some(download_directory) = self.download_directory.clone() else {
             return Err(fail_transfer(
                 frame_writer,
@@ -1395,9 +1405,9 @@ fn create_partial_file(partial_path: &Path) -> io::Result<()> {
 }
 
 /// Move `partial_path` to the first free name of `received_name` in
-/// `download_directory`: `report.pdf`, then `report (1).pdf`,
-/// `report (2).pdf`, … ([`koshi_paths::rename_without_replacing`]), and hand
-/// back the name it took.
+/// `download_directory`: `report.pdf`, then `report (2).pdf`,
+/// `report (3).pdf`, … ([`format_copy_name`],
+/// [`koshi_paths::rename_without_replacing`]), and hand back the name it took.
 ///
 /// # Errors
 /// [`TransferFailure::WriteFailed`] for a move that fails for any reason
@@ -1407,13 +1417,9 @@ fn move_to_first_free_name(
     download_directory: &Path,
     received_name: &str,
 ) -> Result<String, TransferFailure> {
-    let mut copy_number = 0u64;
+    let mut copy_number = 1u64;
     loop {
-        let candidate_name = if copy_number == 0 {
-            received_name.to_string()
-        } else {
-            format_numbered_name(received_name, copy_number)
-        };
+        let candidate_name = format_copy_name(received_name, copy_number);
         match koshi_paths::rename_without_replacing(
             partial_path,
             &download_directory.join(&candidate_name),

@@ -11,7 +11,7 @@
 //! default blanks.
 
 use std::fmt::{self, Display, Formatter};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -20,8 +20,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::grid::state::{Cell, CellExtra, RowEnd, RowMetadata};
 use crate::row_encoding::{
-    self, compute_text_byte_count, encode_padded_row_cells, DecodedRow, EncodedRowShape,
-    RowDecodeError,
+    self, encode_padded_row_cells, DecodedRow, EncodedRowShape, RowDecodeError,
 };
 use crate::style::Style;
 
@@ -55,9 +54,6 @@ pub struct RowSnapshot {
     /// How the row ends, and whether a shell marked a prompt on it. The row
     /// end equals the one `encoded_row_bytes` holds.
     row_metadata: RowMetadata,
-    /// The text byte count [`row_encoding::encode_row_cells`] gives for the
-    /// row.
-    text_byte_count: usize,
     /// The cells that carry a Kitty placeholder or a native image fragment, by
     /// rising column. Empty for a row with no image cell.
     image_cells: Box<[RowImageCell]>,
@@ -166,7 +162,7 @@ impl RowSnapshot {
         row_metadata: RowMetadata,
         mut encoded_row_bytes: Vec<u8>,
     ) -> Self {
-        let text_byte_count = encode_padded_row_cells(
+        encode_padded_row_cells(
             row_cells,
             column_count,
             plain_row_style,
@@ -193,7 +189,6 @@ impl RowSnapshot {
         RowSnapshot {
             encoded_row_bytes,
             row_metadata,
-            text_byte_count,
             image_cells: image_cells.into_boxed_slice(),
             decoded_row_cells: OnceLock::new(),
         }
@@ -221,14 +216,12 @@ impl RowSnapshot {
             });
         }
         let DecodedRow { row_cells, row_end } = row_encoding::decode_row_cells(&encoded_row_bytes)?;
-        let text_byte_count = compute_text_byte_count(&row_cells, row_end);
         Ok(RowSnapshot {
             encoded_row_bytes,
             row_metadata: RowMetadata {
                 row_end,
                 has_prompt_mark: false,
             },
-            text_byte_count,
             image_cells: Box::default(),
             decoded_row_cells: OnceLock::from(row_cells.into_boxed_slice()),
         })
@@ -301,12 +294,20 @@ impl RowSnapshot {
         self.row_metadata
     }
 
-    /// The text byte count of the row as history counts it: the UTF-8 length
-    /// of each base character and its continuation code points, over every
-    /// cell of width 1 or 2 that history keeps. A hard-ended row keeps no
-    /// trailing default blank.
-    pub(crate) fn get_text_byte_count(&self) -> usize {
-        self.text_byte_count
+    /// The bytes this row holds as one history line: its slot in the history
+    /// queue, the `Arc` allocation (the strong count, the weak count and the
+    /// snapshot), the capacity of the encoded bytes, and the image cells. The
+    /// decoded cells that [`list_row_cells`](Self::list_row_cells) keeps are
+    /// not counted, so the count never changes once the row is built.
+    ///
+    /// Example — on a 64-bit target the empty hard row `05 00 00 00 00 00`,
+    /// encoded into a new buffer, counts the fixed cost plus 6.
+    pub(crate) fn compute_history_byte_count(&self) -> usize {
+        std::mem::size_of::<Arc<RowSnapshot>>()
+            + 2 * std::mem::size_of::<usize>()
+            + std::mem::size_of::<RowSnapshot>()
+            + self.encoded_row_bytes.capacity()
+            + std::mem::size_of_val::<[RowImageCell]>(&self.image_cells)
     }
 
     /// The cells that carry a Kitty placeholder or a native image fragment, by
@@ -363,7 +364,6 @@ impl RowSnapshot {
             row_snapshot: RowSnapshot {
                 encoded_row_bytes: repadded_row_bytes,
                 row_metadata: self.row_metadata,
-                text_byte_count: self.text_byte_count,
                 image_cells: self.image_cells.clone(),
                 decoded_row_cells: OnceLock::new(),
             },

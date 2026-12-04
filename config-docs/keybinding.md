@@ -10,7 +10,10 @@ same key. Unchanged keys keep built-in actions.
 [README](README.md#where-the-files-go).
 
 **Any error drops the whole file.** `koshi keys conflicts` reports problems,
-and exits 2 when koshi drops the file.
+and exits 2 when koshi drops the file. Each terminal reads the file again when
+it changes. A new file that has an error leaves the running keymap in place,
+and a toast names the first problem. A key sequence you are typing stays open
+unless the keymap changes.
 `koshi keys list` prints the active keymap.
 
 ## Top-level settings
@@ -86,6 +89,15 @@ The prefix that opens again is an open sequence like any other:
 A one-key shortcut opens no prefix. With `bind "<A-h>" "core:focus-pane-left"`,
 each `<A-h>` focuses the pane on the left once, and the next key goes where it
 went before.
+
+### Key names in the hint bar
+
+The hint bar and the keybinding hint popup name keys in words: `Enter`,
+`Esc`, `Space`, `Backspace`, `Tab`. A key that starts longer keys shows
+the built-in name of its group, such as `PANE` for `<C-p>`. If your own
+`bind` or `remove` changes a key under it, the name adds the count of the
+keys under it: `PANE +7`. A key with no built-in name shows the count alone:
+`+3`.
 
 ## `mode` blocks
 
@@ -678,8 +690,11 @@ frame.
 The center's top row holds the title `Notifications` and the close button
 `✕`, and its last row holds `Clear all`. Between them, the center lists one
 card per notification, newest first. A card shows a header above the text:
-`[Koshi] Error` above `pane …a1b2 killed by signal 9`. A notification that
-repeats shows the count in its header: `[Koshi] Warning ×3`. Each card holds
+`[Koshi] Error` above `pane …a1b2 killed by signal 9`. Only koshi's own
+notifications show `[Koshi]`. A notification from a program in a pane shows
+the pane's title, with every `[` and `]` removed, then ` · ` and the level:
+`cargo test · Warning` above `build · failed — exit 101 after 2m 14s`. A
+notification that repeats shows the count in its header: `[Koshi] Warning ×3`. Each card holds
 a dismiss button `✕` on its top border. A card about a pane also holds `↗`
 left of `✕` while the session holds that pane, and `pane closed` after the
 pane closes. When this client held more
@@ -698,8 +713,10 @@ and the center consumes every key it does not bind. No key reaches a pane.
 - `x` (`core:dismiss-selected-notification`) and a click on a card's `✕`
   remove that notification. If the removed card was selected, the next older
   card is selected, or the next newer card when no older card is left.
-- A card that asks about a download, `desk sends report.pdf (2.1 MB) to your
-  Downloads folder`, holds `Save` and `Decline` in its top border and has no
+- A card that asks about a download, `desk sends report.pdf (2.1 MB) to
+  /home/user/Downloads`, names the folder the files save to. With no
+  download folder known, it reads `desk sends report.pdf (2.1 MB), and no
+  download folder is known: set download-folder in koshi.kdl`. The card holds `Save` and `Decline` in its top border and has no
   `✕`. Enter (`core:save-selected-download`) and a click on `Save` save the
   files to this client's download folder. Delete
   (`core:decline-selected-download`) and a click on `Decline` decline them.
@@ -750,8 +767,10 @@ session's answer, and while the link to the session is lost. A click on ` ↗ ` 
 ends the wait, as any other click does. A toast that asks about a download
 shows ` Save` and ` Decline` left of ` ✕ `. A click on either answers the
 download and removes its notification. A click on ` ✕ ` hides the toast, and
-the question stays in the center. The toast takes no key, so a key typed
-for the pane never answers it. A question stays in the center until it is
+the question stays in the center. A click anywhere else on a toast opens the
+center with that toast's notification selected. A click on the toast that
+counts notifications opens the center with the newest one selected. The toast
+takes no key, so a key typed for the pane never answers it. A question stays in the center until it is
 answered or its sender stops. The center holds 256 notifications, and a full
 center removes its oldest notification that asks no question. While 256
 questions wait, a new download is declined with `256 download questions wait
@@ -780,7 +799,10 @@ The hint bar shows only the keys that fit on its row. `<A-/>`
 (`core:toggle-keybinding-hint-popup`) opens the keybinding hint popup, which
 lists every key of this client's keymap. Every mode binds `<A-/>`, locked mode
 included, so the popup opens over every mode. A program in a pane does not get
-`<A-/>`. To give `<A-/>` back to programs in one mode, remove it there:
+`<A-/>`. While a key sequence waits for its next key, `<A-/>` opens the popup
+on the keys that can come next: `<C-p>` then `<A-/>` opens it on
+`Normal › Ctrl+p PANE`, and the sequence ends. To give `<A-/>` back to
+programs in one mode, remove it there:
 
 ```kdl
 mode "locked" {
@@ -905,8 +927,12 @@ and koshi never fetches the URL. koshi refuses these drops:
 
 A paste that is not a list of paths goes to the pane at once. A list of paths
 that names a missing path goes to the pane as text. If koshi cannot tell
-within 2 seconds, it shows the question card. A paste into an own session on
-this machine always goes to the pane as text.
+within 2 seconds, it shows the question card. On Linux and macOS, koshi
+compares the paste with the clipboard through a clipboard reader: `pbpaste`
+on macOS, and `wl-paste` or `xclip` on Linux. With no reader installed, or
+with neither `WAYLAND_DISPLAY` nor `DISPLAY` set on Linux, koshi cannot tell,
+and a pasted list of paths always shows the question card. A paste into an own
+session on this machine always goes to the pane as text.
 
 With `ask-before-upload #true` in `koshi.kdl` ([koshi.md](koshi.md)), koshi
 shows the question card at the bottom of the pane area:
@@ -926,8 +952,12 @@ With `ask-before-upload #false`, the default, the upload starts at once, and
 the progress card shows:
 
 ```text
-Uploading shot.png to desk · 45% · 2.1 MB/s  [Stop]
+Uploading shot.png to desk · 45% · 2.1 MB/s · 1s left  [Stop]
 ```
+
+The time left counts the bytes the session does not hold yet at the rate of
+the running attempt. An attempt that starts after the link dropped reads
+`resumed after link drop` until its rate is known.
 
 While the progress card shows, the `file-upload-progress` keymap applies.
 Escape (`core:stop-file-upload`) and a click on `[Stop]` stop the upload, and

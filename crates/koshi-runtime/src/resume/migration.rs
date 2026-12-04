@@ -1853,10 +1853,10 @@ fn migrate_scrollback(scrollback: &mut Value) -> Result<(), StorageError> {
             ("lines", "retained_lines"),
             ("max_lines", "maximum_line_count"),
             ("max_bytes", "maximum_byte_count"),
-            ("byte_total", "retained_byte_count"),
             ("total_pushed", "total_pushed_line_count"),
         ],
     );
+    json_fields.remove("byte_total");
     json_fields.remove("dropped_lines");
     json_fields.remove("dropped_bytes");
     let retained_lines = get_required_json_field(json_fields, "retained_lines", "scrollback")?;

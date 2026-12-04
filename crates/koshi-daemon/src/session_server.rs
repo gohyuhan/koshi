@@ -61,7 +61,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(unix)]
 use koshi_config::layer::merge_server;
-use koshi_config::layer::PartialKoshiConfig;
+use koshi_config::layer::{ConfigFileReading, PartialKoshiConfig};
 #[cfg(unix)]
 use koshi_config::types::ServerConfig;
 use koshi_core::geometry::Size;
@@ -97,7 +97,10 @@ use koshi_runtime::server::{
 use koshi_storage::error::StorageError;
 use serde::{Deserialize, Serialize};
 
-use koshi_link::config::{load_app_config_file, LoadedAppConfig, LoadedProfile};
+use koshi_link::config::{
+    load_app_config_file, LoadedAppConfig, LoadedProfile, APP_CONFIG_FILE_NAME,
+};
+use koshi_link::config_watch::{list_new_config_warnings, ConfigFileWatch, WatchedConfigFiles};
 use koshi_link::error::CliError;
 use koshi_link::router_client::RUNTIME_DIRECTORY_FLAG;
 
@@ -369,8 +372,10 @@ enum ServeOutcome {
 /// is written to the session log at warn level and, once the session serves,
 /// posted as a `Warning` to the session's notification queue. `config_directory` holds
 /// the profiles the session reads and the `koshi.kdl` it reads again: at every
-/// in-process rebuild, and for `allow-other-users` at each connection and each
-/// request on a shared socket. `None` runs the session on the built-in config.
+/// in-process rebuild, for `allow-other-users` at each connection and each
+/// request on a shared socket, and each time the file changes
+/// (`start_session_config_watch`). `None` runs the session on the built-in
+/// config.
 #[allow(clippy::too_many_arguments)]
 pub fn run_session_server(
     runtime_directory: &Path,
@@ -385,8 +390,8 @@ pub fn run_session_server(
     supervisor_process_id: Option<u32>,
     config_migration_error: Option<&CliError>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (app_config_layer, config_warnings) =
-        loaded_app_config.into_app_config_layer_and_warnings();
+    let (app_config_reading, _, config_warnings) = loaded_app_config.into_app_config_reading();
+    let app_config_layer = app_config_reading.clone().resolve_running_layer(None);
     let logging_parameters = koshi_link::config::build_logging_parameters(
         app_config_layer.as_ref(),
         LogFileOwner::Session { session_id },
@@ -464,7 +469,11 @@ pub fn run_session_server(
     };
     // The stand-in clipboard tools are in place before the first pane starts.
     #[cfg(unix)]
-    refresh_session_clipboard_tools(&session_start, app_config_layer.as_ref());
+    refresh_session_clipboard_tools(
+        &resolve_clipboard_tool_directory_path(runtime_directory, session_id),
+        session_start.executable_watch.get_executable_path(),
+        app_config_layer.as_ref(),
+    );
 
     let built_session = match resume_file_path {
         Some(resume_file_path) => resume_from_file(
@@ -507,6 +516,19 @@ pub fn run_session_server(
         }
     };
     post_config_warnings(&mut session_server, session_id, &config_warnings);
+    let _config_file_watch = match start_session_config_watch(
+        &session_start,
+        app_config_reading,
+        config_warnings,
+        &runtime_event_sender,
+    ) {
+        Ok(config_file_watch) => config_file_watch,
+        Err(watch_start_failure_text) => {
+            tracing::warn!("{watch_start_failure_text}");
+            post_config_warnings(&mut session_server, session_id, &[watch_start_failure_text]);
+            None
+        }
+    };
     #[cfg(unix)]
     let mut runtime_file_keeper = start_session_file_keeper(&session_start, &ipc_server);
 
@@ -565,18 +587,18 @@ pub fn run_session_server(
     Ok(())
 }
 
-/// Make the folder of stand-in clipboard tools of `session_start`'s session
-/// hold one link to the program that `session_start.executable_watch` watches
-/// for each clipboard tool installed on this process's `PATH`, as
-/// [`refresh_clipboard_tool_directory`] states, while `pane-clipboard-writes`
-/// in `app_config` allows writes.
+/// Make the folder of stand-in clipboard tools at `clipboard_tool_directory`
+/// hold one link to `program_path` for each clipboard tool installed on this
+/// process's `PATH`, as [`refresh_clipboard_tool_directory`] states, while
+/// `pane-clipboard-writes` in `app_config` allows writes.
 ///
 /// While it does not allow writes, nothing changes: a folder already there
 /// stays as it is. A failure is logged at warn level, and the session runs
 /// with the links that were made before it.
 #[cfg(unix)]
 fn refresh_session_clipboard_tools(
-    session_start: &SessionStart,
+    clipboard_tool_directory: &Path,
+    program_path: &Path,
     app_config: Option<&PartialKoshiConfig>,
 ) {
     let server_config = merge_server(
@@ -587,11 +609,8 @@ fn refresh_session_clipboard_tools(
         return;
     }
     if let Err(refresh_error) = refresh_clipboard_tool_directory(
-        &resolve_clipboard_tool_directory_path(
-            &session_start.runtime_directory,
-            session_start.session_id,
-        ),
-        session_start.executable_watch.get_executable_path(),
+        clipboard_tool_directory,
+        program_path,
         std::env::var_os("PATH").as_deref(),
     ) {
         tracing::warn!(
@@ -599,6 +618,109 @@ fn refresh_session_clipboard_tools(
             "the stand-in clipboard tools could not be set up"
         );
     }
+}
+
+/// The session's `koshi.kdl`, and the last reading of it.
+struct SessionConfigFiles {
+    /// The folder that holds `koshi.kdl`.
+    config_directory: PathBuf,
+    /// What the last read of `koshi.kdl` gave.
+    last_app_config_reading: ConfigFileReading<PartialKoshiConfig>,
+    /// The warnings of the last read, with the texts of the watches that
+    /// could not be placed.
+    last_config_warnings: Vec<String>,
+    /// The folder of stand-in clipboard tools of the session.
+    #[cfg(unix)]
+    clipboard_tool_directory: PathBuf,
+    /// The program file the stand-in clipboard tools link to.
+    #[cfg(unix)]
+    program_path: PathBuf,
+    /// The session's event loop.
+    runtime_event_sender: Sender<RuntimeEvent>,
+}
+
+impl WatchedConfigFiles for SessionConfigFiles {
+    fn list_watched_file_paths(&self) -> Vec<PathBuf> {
+        vec![self.config_directory.join(APP_CONFIG_FILE_NAME)]
+    }
+
+    /// Read `koshi.kdl` again. A read that differs from the last one, its
+    /// warnings and `watch_failure_texts` included, goes to the event loop
+    /// as one [`RuntimeEvent::AppConfigFileRead`] that carries the warnings
+    /// the last read did not give. On Unix, a file that parsed first
+    /// refreshes the stand-in clipboard tools
+    /// ([`refresh_session_clipboard_tools`]).
+    fn reload_config_files(&mut self, watch_failure_texts: Vec<String>) -> bool {
+        let (app_config_reading, _, mut config_warnings) =
+            load_app_config_file(Some(&self.config_directory)).into_app_config_reading();
+        config_warnings.extend(watch_failure_texts);
+        if app_config_reading == self.last_app_config_reading
+            && config_warnings == self.last_config_warnings
+        {
+            return true;
+        }
+        let new_config_warnings =
+            list_new_config_warnings(&self.last_config_warnings, &config_warnings);
+        #[cfg(unix)]
+        if let ConfigFileReading::Parsed(app_config_layer) = &app_config_reading {
+            refresh_session_clipboard_tools(
+                &self.clipboard_tool_directory,
+                &self.program_path,
+                Some(app_config_layer),
+            );
+        }
+        self.last_app_config_reading = app_config_reading.clone();
+        self.last_config_warnings = config_warnings;
+        self.runtime_event_sender
+            .send(RuntimeEvent::AppConfigFileRead {
+                app_config_reading: Box::new(app_config_reading),
+                new_config_warnings,
+            })
+            .is_ok()
+    }
+}
+
+/// Start the watch of the `koshi.kdl` of `session_start`'s session, which
+/// started on `startup_app_config_reading` and `startup_config_warnings`.
+/// Each later read that differs goes to `runtime_event_sender`
+/// ([`SessionConfigFiles`]). `Ok(None)` when the session has no config
+/// directory.
+///
+/// # Errors
+/// The text `could not start the config watch: <error>; config changes apply
+/// at the next session start` when the watch thread cannot start.
+fn start_session_config_watch(
+    session_start: &SessionStart,
+    startup_app_config_reading: ConfigFileReading<PartialKoshiConfig>,
+    startup_config_warnings: Vec<String>,
+    runtime_event_sender: &Sender<RuntimeEvent>,
+) -> Result<Option<ConfigFileWatch>, String> {
+    let Some(config_directory) = session_start.config_directory.clone() else {
+        return Ok(None);
+    };
+    ConfigFileWatch::start(SessionConfigFiles {
+        config_directory,
+        last_app_config_reading: startup_app_config_reading,
+        last_config_warnings: startup_config_warnings,
+        #[cfg(unix)]
+        clipboard_tool_directory: resolve_clipboard_tool_directory_path(
+            &session_start.runtime_directory,
+            session_start.session_id,
+        ),
+        #[cfg(unix)]
+        program_path: session_start
+            .executable_watch
+            .get_executable_path()
+            .to_path_buf(),
+        runtime_event_sender: runtime_event_sender.clone(),
+    })
+    .map(Some)
+    .map_err(|watch_start_error| {
+        format!(
+            "could not start the config watch: {watch_start_error}; config changes apply at the \
+             next session start"
+        )
+    })
 }
 
 /// Start the keeper of the runtime files of `session_start`'s session, as

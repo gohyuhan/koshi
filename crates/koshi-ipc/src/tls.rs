@@ -28,6 +28,8 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -57,8 +59,9 @@ const TLS_READ_BUFFER_BYTE_COUNT: usize = 16 * 1024;
 /// the time left until `deadline`. The other timeout stays as it is. `None`
 /// returns at once and leaves both timeouts as they are.
 ///
-/// Every blocking read sets the read timeout this way first, and every
-/// blocking write the write timeout; each call reads the time left again.
+/// The handshake sets one before each of its reads and writes; on Windows,
+/// each read and write of a split stream does too. Each call reads the time
+/// left again.
 ///
 /// # Errors
 /// [`io::ErrorKind::TimedOut`] with the text `this step ran out of time` when
@@ -115,28 +118,35 @@ fn decrypt_pending_tls_records(tls_connection: &mut rustls::Connection) -> io::R
 /// out at the start of the writing half's next write, ahead of its own
 /// plaintext.
 ///
-/// The reading half sets only the read timeout of its own handle, and the
-/// writing half only the write timeout of its own handle. A half with a
-/// deadline or an idle timeout sets its timeout before each of its socket
-/// calls, to the time left until the instant [`compute_step_deadline`] gives.
-/// A half with neither sets nothing, and its socket calls run under the
-/// timeout its own handle carries. The limits of one half never limit the
-/// other half's socket calls.
+/// Each socket call of a half with a deadline or an idle timeout gets the
+/// time left until the instant [`compute_step_deadline`] gives when it
+/// starts. The limits of one half never limit the other half's socket calls.
 ///
-/// Both handles start with the timeouts `socket` carries at the split, such
-/// as the ones [`run_tls_handshake`] left on it. On Unix the two handles
-/// share one read timeout and one write timeout. On Windows each handle
-/// carries its own, and a timeout set through one handle does not reach the
-/// other.
+/// On Unix the split makes `socket` non-blocking, and both handles share that
+/// mode with every other handle on the socket. Each socket call waits with
+/// `poll` (`wait_for_socket_ready`) and takes or puts only the bytes
+/// that are ready. A half with neither limit waits for as long as it takes.
+/// The socket timeouts play no part.
+///
+/// On Windows the socket stays blocking. The reading half sets only the read
+/// timeout of its own handle, and the writing half only the write timeout of
+/// its own handle, before each socket call. A half with neither limit sets
+/// nothing, and its socket calls run under the timeout its own handle
+/// carries. Both handles start with the timeouts `socket` carries at the
+/// split, such as the ones [`run_tls_handshake`] left on it, and a timeout
+/// set through one handle does not reach the other.
 ///
 /// Neither half starts with a deadline or an idle timeout.
 ///
 /// # Errors
-/// Returns the failure of duplicating the socket handle.
+/// Returns the failure of making `socket` non-blocking on Unix, or of
+/// duplicating the socket handle.
 pub fn split_tls_stream(
     tls_connection: rustls::Connection,
     socket: TcpStream,
 ) -> io::Result<(TlsReader, TlsWriter)> {
+    #[cfg(unix)]
+    socket.set_nonblocking(true)?;
     let read_socket = socket.try_clone()?;
     let shared_connection = Arc::new(Mutex::new(tls_connection));
     Ok((
@@ -212,6 +222,7 @@ impl TlsReader {
     /// ignored; a read after it with no idle timeout blocks for as long as it
     /// takes.
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        #[cfg(windows)]
         if deadline.is_none() {
             let _ = self.socket.set_read_timeout(None);
         }
@@ -231,6 +242,7 @@ impl TlsReader {
     /// 200 ms apart over 2 seconds is read whole, and a peer that sends
     /// nothing for 1 second ends the read.
     pub fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
+        #[cfg(windows)]
         if idle_timeout.is_none() {
             let _ = self.socket.set_read_timeout(None);
         }
@@ -253,10 +265,10 @@ impl Read for TlsReader {
     ///
     /// With a deadline or an idle timeout set, each socket read is given the
     /// time left until the instant [`compute_step_deadline`] gives when that
-    /// socket read starts. No time left before a socket read ends the read with
-    /// [`io::ErrorKind::TimedOut`]; that instant passing during a socket read
-    /// ends it with the socket's own timeout error, which [`is_io_timeout`]
-    /// recognises on every platform.
+    /// socket read starts (`read_socket_bytes_before`). No time left before a
+    /// socket read ends the read with [`io::ErrorKind::TimedOut`]; that instant
+    /// passing during a socket read ends it with a timeout error that
+    /// [`is_io_timeout`] recognises on every platform.
     ///
     /// The read writes nothing to the socket. The mutex is held while bytes are
     /// handed to the decryption state, never during the socket read.
@@ -282,14 +294,13 @@ impl Read for TlsReader {
                 decrypt_pending_tls_records(&mut tls_connection)?;
                 continue;
             }
-            set_socket_timeout_until(
-                &self.socket,
-                compute_step_deadline(self.deadline, self.idle_timeout),
-                TcpStream::set_read_timeout,
-            )?;
             // No lock is held during the socket read; the writing half keeps
             // working while this half waits.
-            self.encrypted_byte_count = self.socket.read(&mut self.encrypted_read_buffer[..])?;
+            self.encrypted_byte_count = read_socket_bytes_before(
+                &self.socket,
+                &mut self.encrypted_read_buffer[..],
+                compute_step_deadline(self.deadline, self.idle_timeout),
+            )?;
             self.encrypted_bytes_consumed = 0;
             if self.encrypted_byte_count == 0 {
                 // End of stream: the empty read is handed to the decryption
@@ -326,11 +337,12 @@ impl TlsWriter {
     /// Give this half a deadline, or `None` to take its deadline away.
     ///
     /// Every socket write this half makes ends by `deadline`, however many
-    /// writes it takes to put one helping of plaintext on the socket. `None`
-    /// clears the write timeout on this half's handle, and a failure to clear
-    /// it is ignored; a write after it with no idle timeout blocks for as long
-    /// as it takes.
+    /// writes it takes to put one helping of plaintext on the socket. A write
+    /// after `None` with no idle timeout blocks for as long as it takes. On
+    /// Windows, `None` also clears the write timeout on this half's handle, and
+    /// a failure to clear it is ignored.
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        #[cfg(windows)]
         if deadline.is_none() {
             let _ = self.socket.set_write_timeout(None);
         }
@@ -341,15 +353,16 @@ impl TlsWriter {
     /// socket to take a byte, or `None` to take the idle timeout away. One
     /// write that takes many socket writes to put its records on the socket
     /// gives each socket write its own `idle_timeout`, and the deadline still
-    /// applies to each one. `None` clears the write timeout on this half's
-    /// handle, and a failure to clear it is ignored; a write after it with no
-    /// deadline blocks for as long as it takes. A zero `idle_timeout` ends
-    /// every socket write before it starts.
+    /// applies to each one. A write after `None` with no deadline blocks for
+    /// as long as it takes. On Windows, `None` also clears the write timeout
+    /// on this half's handle, and a failure to clear it is ignored. A zero
+    /// `idle_timeout` ends every socket write before it starts.
     ///
     /// Example: with a 1-second idle timeout, 64 KiB that the peer takes 4 KiB
     /// every 200 ms goes out whole, and a peer that takes no byte for 1 second
-    /// ends the write.
+    /// ends the write 1 second after the last byte it took.
     pub fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
+        #[cfg(windows)]
         if idle_timeout.is_none() {
             let _ = self.socket.set_write_timeout(None);
         }
@@ -376,10 +389,10 @@ impl Write for TlsWriter {
     ///
     /// With a deadline or an idle timeout set, each socket write is given the
     /// time left until the instant [`compute_step_deadline`] gives when that
-    /// socket write starts. No time left before a socket write ends the call
-    /// with [`io::ErrorKind::TimedOut`]; that instant passing during one ends
-    /// it with the socket's own timeout error, which [`is_io_timeout`]
-    /// recognises on every platform.
+    /// socket write starts (`send_socket_bytes_before`). No time left before
+    /// a socket write ends the call with [`io::ErrorKind::TimedOut`]; that
+    /// instant passing during one ends it with a timeout error that
+    /// [`is_io_timeout`] recognises on every platform.
     fn write(&mut self, plaintext_bytes: &[u8]) -> io::Result<usize> {
         self.send_unsent_encrypted_bytes()?;
         let written_plaintext_byte_count = {
@@ -404,29 +417,195 @@ impl Write for TlsWriter {
 impl TlsWriter {
     /// Put `unsent_encrypted_bytes` on the socket, front first, and remove each
     /// byte the socket takes. Each socket write is given the time left until
-    /// the instant [`compute_step_deadline`] gives when it starts; with no
-    /// deadline and no idle timeout it blocks for as long as it takes.
+    /// the instant [`compute_step_deadline`] gives when it starts, right after
+    /// the socket took the bytes before it (`send_socket_bytes_before`); with
+    /// no deadline and no idle timeout it blocks for as long as it takes.
     ///
     /// # Errors
-    /// [`io::ErrorKind::TimedOut`] when no time is left before a write,
-    /// [`io::ErrorKind::NotConnected`] when the socket can neither read nor
-    /// write any more, [`io::ErrorKind::WriteZero`] when the socket takes no
-    /// byte, and
+    /// [`io::ErrorKind::TimedOut`] when no time is left before a write or the
+    /// socket takes no byte in time, [`io::ErrorKind::NotConnected`] when the
+    /// socket can neither read nor write any more,
+    /// [`io::ErrorKind::WriteZero`] when the socket takes no byte, and
     /// otherwise the socket write's own failure. The bytes not taken stay.
     fn send_unsent_encrypted_bytes(&mut self) -> io::Result<()> {
         while !self.unsent_encrypted_bytes.is_empty() {
-            set_socket_timeout_until(
+            let sent_byte_count = send_socket_bytes_before(
                 &self.socket,
+                &self.unsent_encrypted_bytes,
                 compute_step_deadline(self.deadline, self.idle_timeout),
-                TcpStream::set_write_timeout,
             )?;
-            let sent_byte_count = self.socket.write(&self.unsent_encrypted_bytes)?;
             if sent_byte_count == 0 {
                 return Err(io::Error::from(io::ErrorKind::WriteZero));
             }
             self.unsent_encrypted_bytes.drain(..sent_byte_count);
         }
         Ok(())
+    }
+}
+
+/// Wait until `socket` is ready for `poll_events`, `POLLIN` or `POLLOUT`, or
+/// until `wait_deadline`; `None` waits for as long as it takes. A peer that
+/// closed or reset the connection makes the socket ready: the read or write
+/// after the wait reports it. A wait that a signal interrupts starts again
+/// under the same `wait_deadline`.
+///
+/// # Errors
+/// [`io::ErrorKind::TimedOut`] when less than 1 ms is left before
+/// `wait_deadline` or the socket is not ready before it, and otherwise the
+/// failure of `poll`.
+#[cfg(unix)]
+fn wait_for_socket_ready(
+    socket: &TcpStream,
+    poll_events: libc::c_short,
+    wait_deadline: Option<Instant>,
+) -> io::Result<()> {
+    loop {
+        let poll_timeout_ms = match wait_deadline {
+            None => -1,
+            Some(wait_deadline) => {
+                let remaining_duration = compute_remaining_duration_until(wait_deadline)?;
+                libc::c_int::try_from(remaining_duration.as_micros().div_ceil(1_000))
+                    .unwrap_or(libc::c_int::MAX)
+            }
+        };
+        let mut socket_poll = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: poll_events,
+            revents: 0,
+        };
+        // SAFETY: `socket_poll` is one valid `pollfd` that lives through the
+        // call, and `socket` is borrowed, so its descriptor is open.
+        let ready_socket_count = unsafe { libc::poll(&mut socket_poll, 1, poll_timeout_ms) };
+        if ready_socket_count > 0 {
+            return Ok(());
+        }
+        if ready_socket_count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the socket was not ready before the deadline",
+            ));
+        }
+        let poll_error = io::Error::last_os_error();
+        if poll_error.kind() != io::ErrorKind::Interrupted {
+            return Err(poll_error);
+        }
+    }
+}
+
+/// Read what `socket` holds into `socket_read_bytes`, giving the socket until
+/// `read_deadline` to hold a byte, or as long as it takes with `None`.
+/// Returns how many bytes it read: `0` at the end of the stream.
+///
+/// On Unix the socket is non-blocking ([`split_tls_stream`]): `poll` waits
+/// for a byte (`wait_for_socket_ready`), and a read that finds none after
+/// all waits again under the same `read_deadline`. On Windows the read
+/// timeout of `socket` is set to the time left until `read_deadline` first
+/// ([`set_socket_timeout_until`]); `None` leaves it as it is.
+///
+/// # Errors
+/// [`io::ErrorKind::TimedOut`] when less than 1 ms is left before
+/// `read_deadline` or no byte comes before it; on Windows, the socket's own
+/// timeout error when `read_deadline` passes during the read. Otherwise the
+/// read's own failure.
+fn read_socket_bytes_before(
+    socket: &TcpStream,
+    socket_read_bytes: &mut [u8],
+    read_deadline: Option<Instant>,
+) -> io::Result<usize> {
+    let mut socket_reader = socket;
+    #[cfg(unix)]
+    loop {
+        wait_for_socket_ready(socket, libc::POLLIN, read_deadline)?;
+        match socket_reader.read(socket_read_bytes) {
+            Err(read_error)
+                if matches!(
+                    read_error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            read_result => return read_result,
+        }
+    }
+    #[cfg(windows)]
+    {
+        set_socket_timeout_until(socket, read_deadline, TcpStream::set_read_timeout)?;
+        socket_reader.read(socket_read_bytes)
+    }
+}
+
+/// Put the front of `socket_write_bytes` on `socket` and return how many
+/// bytes it took, giving the socket until `send_deadline` to take a byte, or
+/// as long as it takes with `None`.
+///
+/// On Unix the socket is non-blocking ([`split_tls_stream`]): `poll` waits
+/// for room (`wait_for_socket_ready`), and the write puts as many bytes on
+/// the socket as it has room for and returns at once. A write that finds no
+/// room after all waits again under the same `send_deadline`.
+///
+/// On Windows the write timeout of `socket` is set to the time left until
+/// `send_deadline` first ([`set_socket_timeout_until`]); `None` leaves it as
+/// it is. A write that runs out of time shuts the connection down both ways
+/// ([`shut_down_tcp_stream`]) before it returns: Windows leaves a socket
+/// whose send timed out in a state no later call may rely on. The reading
+/// half's next read then returns the end of the stream or an error.
+///
+/// Example: a peer that stops reading takes the bytes its socket buffers have
+/// room for at once. On Unix the write after that ends when `send_deadline`
+/// passes, one idle timeout after those bytes.
+///
+/// # Errors
+/// [`io::ErrorKind::TimedOut`] when less than 1 ms is left before
+/// `send_deadline` or the socket has no room before it; on Windows, the
+/// socket's own timeout error when `send_deadline` passes during the write.
+/// Otherwise the write's own failure, such as
+/// [`io::ErrorKind::BrokenPipe`] for a socket whose write direction is shut.
+fn send_socket_bytes_before(
+    socket: &TcpStream,
+    socket_write_bytes: &[u8],
+    send_deadline: Option<Instant>,
+) -> io::Result<usize> {
+    let mut socket_writer = socket;
+    #[cfg(unix)]
+    loop {
+        wait_for_socket_ready(socket, libc::POLLOUT, send_deadline)?;
+        match socket_writer.write(socket_write_bytes) {
+            Err(write_error)
+                if matches!(
+                    write_error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            write_result => return write_result,
+        }
+    }
+    #[cfg(windows)]
+    {
+        set_socket_timeout_until(socket, send_deadline, TcpStream::set_write_timeout)?;
+        socket_writer
+            .write(socket_write_bytes)
+            .inspect_err(|write_error| {
+                if is_io_timeout(write_error) {
+                    shut_down_tcp_stream(socket);
+                }
+            })
+    }
+}
+
+/// Wait until `tcp_stream` holds a byte to read, reaches the end of its
+/// stream, or fails, for as long as it takes. No byte is taken off the
+/// socket. On Unix `poll` waits (`wait_for_socket_ready`); on Windows a
+/// `peek` with no read timeout does.
+///
+/// # Errors
+/// The failure of `poll`, or of clearing the read timeout or the `peek` on
+/// Windows.
+pub fn wait_for_socket_byte(tcp_stream: &TcpStream) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        wait_for_socket_ready(tcp_stream, libc::POLLIN, None)
+    }
+    #[cfg(windows)]
+    {
+        tcp_stream.set_read_timeout(None)?;
+        tcp_stream.peek(&mut [0u8; 1]).map(|_| ())
     }
 }
 
@@ -557,7 +736,9 @@ pub fn shut_down_tcp_stream(tcp_stream: &TcpStream) {
 /// 1. Shuts the socket's write direction. The peer reads every byte written
 ///    before it, then the end of the stream.
 /// 2. Reads and drops the bytes the peer sends until the peer closes its own
-///    direction, a read fails, or `drain_duration` passes.
+///    direction, a read fails, or `drain_duration` passes
+///    (`read_socket_bytes_before`). This works on a blocking socket and on
+///    the non-blocking socket a split stream leaves on Unix.
 /// 3. Shuts both directions ([`shut_down_tcp_stream`]).
 ///
 /// Example — a client sends an `Attach` and a `Prepare` together, and the
@@ -566,19 +747,9 @@ pub fn shut_down_tcp_stream(tcp_stream: &TcpStream) {
 pub fn close_tcp_stream_after_last_frame(tcp_stream: &TcpStream, drain_duration: Duration) {
     let _ = tcp_stream.shutdown(Shutdown::Write);
     let drain_deadline = Instant::now() + drain_duration;
-    let mut stream_reader = tcp_stream;
     let mut dropped_bytes = [0u8; 1024];
     loop {
-        if set_socket_timeout_until(
-            tcp_stream,
-            Some(drain_deadline),
-            TcpStream::set_read_timeout,
-        )
-        .is_err()
-        {
-            break;
-        }
-        match stream_reader.read(&mut dropped_bytes) {
+        match read_socket_bytes_before(tcp_stream, &mut dropped_bytes, Some(drain_deadline)) {
             Ok(0) => break,
             Ok(_) => {}
             Err(read_error) if read_error.kind() == io::ErrorKind::Interrupted => {}
@@ -918,7 +1089,9 @@ fn order_addresses_by_family(resolved_server_addresses: Vec<SocketAddr>) -> Vec<
 /// [`IpcError::ConnectTimedOut`] when `connection_timeout` names an instant the
 /// clock cannot reach, when no time is left after the lookup, or when no
 /// address connects by the deadline, [`IpcError::TlsHandshakeClosed`] when
-/// the open connection closes before its handshake finishes, and
+/// the open connection closes before its handshake finishes,
+/// [`IpcError::TlsKeyExchangeRefused`] when the server answers the handshake with
+/// the alert `handshake_failure`, and
 /// [`IpcError::TlsHandshakeFailed`] when the handshake on an open connection
 /// does not finish for another reason, carrying [`run_tls_handshake`]'s own
 /// words. A certificate whose fingerprint is not
@@ -1001,6 +1174,11 @@ pub fn connect_tls_stream(
                 _ if is_peer_gone_error(&handshake_error) => IpcError::TlsHandshakeClosed {
                     server_address: server_address.to_string(),
                 },
+                _ if is_handshake_failure_alert(&handshake_error) => {
+                    IpcError::TlsKeyExchangeRefused {
+                        server_address: server_address.to_string(),
+                    }
+                }
                 _ => IpcError::TlsHandshakeFailed {
                     server_address: server_address.to_string(),
                     error_detail: handshake_error.to_string(),
@@ -1017,6 +1195,18 @@ pub fn connect_tls_stream(
     reader.set_deadline(Some(deadline));
     writer.set_deadline(Some(deadline));
     Ok((reader, writer))
+}
+
+/// Whether `handshake_error` carries the TLS alert `handshake_failure` that
+/// the server sent.
+fn is_handshake_failure_alert(handshake_error: &io::Error) -> bool {
+    let received_tls_error = handshake_error
+        .get_ref()
+        .and_then(|error_source| error_source.downcast_ref::<rustls::Error>());
+    received_tls_error
+        == Some(&rustls::Error::AlertReceived(
+            rustls::AlertDescription::HandshakeFailure,
+        ))
 }
 
 /// Build a transport error for a connection step that did not open.

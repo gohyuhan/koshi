@@ -18,7 +18,7 @@ use koshi_core::key::{
     BindingModifierFlags, Key, KeyEventKind, KeyIdentity, KeyInput, KeyModifierFlags, NamedKey,
 };
 use koshi_core::mouse::{MouseButton, MouseKind};
-use koshi_core::notification::NotificationSeverity;
+use koshi_core::notification::{NotificationSeverity, NotificationSource};
 use koshi_core::process::{ExitStatus, PtySize};
 use koshi_core::program_status::{
     BlockedKind, ProgramStatusRecord, ProgramStatusState, PROGRAM_STATUS_RECORDS_MAX,
@@ -55,7 +55,7 @@ type SessionEntrySummary = (
     u32,
 );
 
-/// The severity, the text after `<place> › <pane>` and the reason kind of the
+/// The severity, the text after `<place>` and the reason kind of the
 /// one entry a raise posts, or `None` for a raise that posts no entry.
 type ExpectedPostedEntry = Option<(NotificationSeverity, &'static str, AttentionReasonKind)>;
 
@@ -196,6 +196,16 @@ impl AttentionFixture {
             .collect()
     }
 
+    /// The source of each entry of the session's notification queue, oldest
+    /// first.
+    fn list_session_entry_sources(&self) -> Vec<NotificationSource> {
+        self.server.session_by_id[&self.session_id]
+            .notification_queue
+            .list_queued_entries()
+            .map(|queued_entry| queued_entry.source.clone())
+            .collect()
+    }
+
     /// The reason kinds `build_pane_id` posted an entry for since its last
     /// visit.
     fn list_build_pane_notified_kinds(&self) -> Vec<AttentionReasonKind> {
@@ -332,12 +342,34 @@ fn build_cleared_delivery(pane_id: PaneId, tab_id: TabId, client_id: Option<Clie
     })
 }
 
-fn build_bell_attention(raised_at: SystemTime) -> Attention {
-    Attention {
+/// An attention raised at `raised_at` whose pending reasons are `reasons`,
+/// none withdrawable.
+fn build_attention_with_reasons(raised_at: SystemTime, reasons: Vec<AttentionReason>) -> Attention {
+    let mut pending_reasons =
+        reasons
+            .into_iter()
+            .map(|reason| koshi_core::attention::PendingAttentionReason {
+                reason,
+                withdrawable_notification_id: None,
+            });
+    let mut attention = Attention::from_pending_reason(
         raised_at,
-        reason: AttentionReason::Bell,
-        withdrawable_notification_id: None,
+        pending_reasons.next().expect("at least one reason"),
+    );
+    for pending_reason in pending_reasons {
+        attention.add_pending_reason(pending_reason);
     }
+    attention
+}
+
+fn build_bell_attention(raised_at: SystemTime) -> Attention {
+    Attention::from_pending_reason(
+        raised_at,
+        koshi_core::attention::PendingAttentionReason {
+            reason: AttentionReason::Bell,
+            withdrawable_notification_id: None,
+        },
+    )
 }
 
 /// A fixture whose `build_pane_id` waits on a bell read at `raised_at`, with
@@ -605,11 +637,13 @@ fn a_bell_between_program_status_facts_raises_as_it_does_alone() {
     );
     assert_eq!(
         fixture.find_pane_attention(fixture.build_pane_id),
-        Some(Attention {
-            raised_at: read_at,
-            reason: AttentionReason::Bell,
-            withdrawable_notification_id: None,
-        })
+        Some(Attention::from_pending_reason(
+            read_at,
+            koshi_core::attention::PendingAttentionReason {
+                reason: AttentionReason::Bell,
+                withdrawable_notification_id: None
+            }
+        ))
     );
 }
 
@@ -709,11 +743,13 @@ fn a_command_that_ran_twelve_seconds_raises_with_its_exit_code_and_whole_seconds
     );
     assert_eq!(
         fixture.find_pane_attention(build_pane_id),
-        Some(Attention {
-            raised_at: finished_read_at,
-            reason: finished_reason,
-            withdrawable_notification_id: None,
-        })
+        Some(Attention::from_pending_reason(
+            finished_read_at,
+            koshi_core::attention::PendingAttentionReason {
+                reason: finished_reason,
+                withdrawable_notification_id: None
+            }
+        ))
     );
     assert_eq!(
         fixture
@@ -761,7 +797,8 @@ fn a_finish_whose_start_this_server_never_saw_raises_with_no_elapsed_time() {
 }
 
 #[test]
-fn five_hundred_bells_raise_once_and_a_notification_after_them_keeps_the_first_raise_time() {
+fn five_hundred_bells_raise_once_and_a_notification_after_them_shows_over_them_from_the_first_raise_time(
+) {
     let first_read_at = build_wall_time(1_000);
     let mut fixture = build_fixture_with_waiting_build_pane(first_read_at);
 
@@ -785,11 +822,10 @@ fn five_hundred_bells_raise_once_and_a_notification_after_them_keeps_the_first_r
     );
     assert_eq!(
         fixture.find_pane_attention(fixture.build_pane_id),
-        Some(Attention {
-            raised_at: first_read_at,
-            reason: notify_reason,
-            withdrawable_notification_id: None,
-        })
+        Some(build_attention_with_reasons(
+            first_read_at,
+            vec![notify_reason, AttentionReason::Bell]
+        ))
     );
 }
 
@@ -812,7 +848,7 @@ fn a_run_of_bells_in_one_read_raises_once() {
 }
 
 #[test]
-fn alternating_bells_and_notifications_in_one_read_raise_once_with_the_newest_reason() {
+fn alternating_bells_and_notifications_in_one_read_raise_once_and_show_the_notification() {
     let mut fixture = build_attention_fixture();
     let read_at = build_wall_time(1_000);
     let alternating_signal_bytes = b"\x07\x1b]9;tests passed\x1b\\".repeat(250);
@@ -834,11 +870,10 @@ fn alternating_bells_and_notifications_in_one_read_raise_once_with_the_newest_re
     );
     assert_eq!(
         fixture.find_pane_attention(fixture.build_pane_id),
-        Some(Attention {
-            raised_at: read_at,
-            reason: notify_reason,
-            withdrawable_notification_id: None,
-        })
+        Some(build_attention_with_reasons(
+            read_at,
+            vec![notify_reason, AttentionReason::Bell]
+        ))
     );
 }
 
@@ -921,35 +956,36 @@ fn withdrawing_the_notification_by_its_id_clears_with_no_client() {
 }
 
 #[test]
-fn a_bell_after_the_notification_takes_its_withdrawal_away() {
+fn a_withdrawn_notification_leaves_the_bell_beneath_it_pending() {
     let first_read_at = build_wall_time(1_000);
     let mut fixture = build_attention_fixture();
     fixture.write_build_pane_output(b"\x1b]99;i=7:p=body;deploy done\x1b\\", first_read_at);
     fixture.write_build_pane_output(b"\x07", build_wall_time(1_001));
     assert_eq!(
         fixture.take_alice_deliveries(),
-        [
-            build_raised_delivery(
-                fixture.build_pane_id,
-                fixture.code_tab_id,
-                AttentionReason::Notify {
-                    title: None,
-                    body: "deploy done".to_string(),
-                },
-                first_read_at
-            ),
-            build_raised_delivery(
-                fixture.build_pane_id,
-                fixture.code_tab_id,
-                AttentionReason::Bell,
-                first_read_at
-            ),
-        ]
+        [build_raised_delivery(
+            fixture.build_pane_id,
+            fixture.code_tab_id,
+            AttentionReason::Notify {
+                title: None,
+                body: "deploy done".to_string(),
+            },
+            first_read_at
+        )],
+        "the bell does not show over the notification"
     );
 
     fixture.write_build_pane_output(b"\x1b]99;i=7:p=close;\x1b\\", build_wall_time(1_002));
 
-    assert_eq!(fixture.take_alice_deliveries(), Vec::new());
+    assert_eq!(
+        fixture.take_alice_deliveries(),
+        [build_raised_delivery(
+            fixture.build_pane_id,
+            fixture.code_tab_id,
+            AttentionReason::Bell,
+            first_read_at
+        )]
+    );
     assert_eq!(
         fixture.find_pane_attention(fixture.build_pane_id),
         Some(build_bell_attention(first_read_at))
@@ -1011,14 +1047,16 @@ fn the_same_notification_again_raises_nothing_and_takes_the_new_id() {
     assert_eq!(fixture.take_alice_deliveries(), Vec::new());
     assert_eq!(
         fixture.find_pane_attention(fixture.build_pane_id),
-        Some(Attention {
-            raised_at: first_read_at,
-            reason: AttentionReason::Notify {
-                title: None,
-                body: "deploy done".to_string(),
-            },
-            withdrawable_notification_id: Some("8".to_string()),
-        })
+        Some(Attention::from_pending_reason(
+            first_read_at,
+            koshi_core::attention::PendingAttentionReason {
+                reason: AttentionReason::Notify {
+                    title: None,
+                    body: "deploy done".to_string(),
+                },
+                withdrawable_notification_id: Some("8".to_string())
+            }
+        ))
     );
 }
 
@@ -1503,7 +1541,7 @@ fn a_bell_released_when_a_synchronized_output_group_times_out_marks_the_frame_of
     assert_eq!(
         fixture
             .find_pane_attention(build_pane_id)
-            .map(|attention| attention.reason),
+            .map(|attention| attention.get_shown_reason().clone()),
         Some(AttentionReason::Bell)
     );
     assert_eq!(
@@ -1512,6 +1550,85 @@ fn a_bell_released_when_a_synchronized_output_group_times_out_marks_the_frame_of
             vec![("code".to_string(), true), ("docs".to_string(), false)],
             1
         )]
+    );
+}
+
+/// The waiting marks Alice's frame shows now, and whether it marks
+/// `docs_pane_id` as waiting.
+fn list_alice_frame_waiting_marks(
+    fixture: &AttentionFixture,
+) -> ((Vec<(String, bool)>, usize), bool) {
+    let render_snapshot = fixture
+        .server
+        .build_snapshot(fixture.alice_client_id)
+        .expect("Alice has a frame");
+    let is_docs_pane_waiting = render_snapshot.pane_snapshots.iter().any(|pane_snapshot| {
+        pane_snapshot.pane_id == fixture.docs_pane_id && pane_snapshot.is_waiting
+    });
+    (list_waiting_marks(&render_snapshot), is_docs_pane_waiting)
+}
+
+/// Alice's terminal reports no focus, and her input is on `docs_pane_id`. A
+/// bell there makes the pane wait, but her own frame marks nothing. Her
+/// first focus report, `CSI O`, repaints her frame with the mark.
+#[test]
+fn a_client_whose_terminal_reports_no_focus_sees_no_mark_on_its_own_input_pane_until_it_reports() {
+    let mut fixture = build_attention_fixture();
+    let alice_client_id = fixture.alice_client_id;
+    let first_frame_time = Instant::now();
+    fixture.server.push_due_frames(first_frame_time);
+    let _ = fixture.take_alice_deliveries();
+
+    fixture.server.handle_pty_output(
+        fixture.docs_pane_id,
+        b"\x07",
+        build_wall_time(1_000),
+        Instant::now(),
+    );
+
+    assert_eq!(
+        fixture
+            .find_pane_attention(fixture.docs_pane_id)
+            .map(|attention| attention.get_shown_reason().clone()),
+        Some(AttentionReason::Bell)
+    );
+    assert_eq!(
+        list_alice_frame_waiting_marks(&fixture),
+        (
+            (
+                vec![("code".to_string(), false), ("docs".to_string(), false)],
+                0
+            ),
+            false
+        )
+    );
+    fixture
+        .server
+        .push_due_frames(first_frame_time + DEFAULT_FRAME_INTERVAL_DURATION);
+    let _ = fixture.take_alice_deliveries();
+    let second_frame_time = first_frame_time + DEFAULT_FRAME_INTERVAL_DURATION;
+
+    fixture
+        .server
+        .handle_terminal_focus_change(alice_client_id, false);
+
+    assert_eq!(
+        mark_changed_views_then_compute_frame_wait(
+            &mut fixture.server,
+            alice_client_id,
+            second_frame_time
+        ),
+        Some(DEFAULT_FRAME_INTERVAL_DURATION)
+    );
+    assert_eq!(
+        list_alice_frame_waiting_marks(&fixture),
+        (
+            (
+                vec![("code".to_string(), false), ("docs".to_string(), true)],
+                1
+            ),
+            true
+        )
     );
 }
 
@@ -1661,11 +1778,13 @@ fn a_blocked_report_in_a_pane_nobody_watches_raises_and_keeps_the_record() {
     );
     assert_eq!(
         fixture.find_pane_attention(fixture.build_pane_id),
-        Some(Attention {
-            raised_at: read_at,
-            reason: expected_reason,
-            withdrawable_notification_id: None,
-        })
+        Some(Attention::from_pending_reason(
+            read_at,
+            koshi_core::attention::PendingAttentionReason {
+                reason: expected_reason,
+                withdrawable_notification_id: None
+            }
+        ))
     );
     assert_eq!(
         fixture.list_program_status_records(fixture.build_pane_id),
@@ -1872,7 +1991,7 @@ fn a_rewrite_in_the_same_state_of_a_pane_that_waits_for_nobody_raises_nothing() 
 }
 
 #[test]
-fn a_blocked_report_on_a_pane_that_waits_on_a_bell_replaces_the_reason() {
+fn a_blocked_report_on_a_pane_that_waits_on_a_bell_shows_over_the_bell_and_keeps_it() {
     let raised_at = build_wall_time(1_000);
     let mut fixture = build_fixture_with_waiting_build_pane(raised_at);
 
@@ -1887,6 +2006,79 @@ fn a_blocked_report_on_a_pane_that_waits_on_a_bell_replaces_the_reason() {
             &fixture,
             build_root_blocked_reason(None),
             raised_at
+        )]
+    );
+    assert_eq!(
+        fixture.find_pane_attention(fixture.build_pane_id),
+        Some(build_attention_with_reasons(
+            raised_at,
+            vec![build_root_blocked_reason(None), AttentionReason::Bell]
+        ))
+    );
+}
+
+#[test]
+fn a_record_leaving_its_state_removes_only_its_reason_and_the_bell_beneath_shows_again() {
+    let raised_at = build_wall_time(1_000);
+    let mut fixture = build_fixture_with_waiting_build_pane(raised_at);
+    fixture.apply_build_pane_facts(
+        vec![build_report_fact("", ProgramStatusState::Blocked, None)],
+        build_wall_time(1_030),
+    );
+
+    let emitted_events = fixture.apply_build_pane_facts(
+        vec![build_report_fact("", ProgramStatusState::Working, None)],
+        build_wall_time(1_040),
+    );
+
+    assert_eq!(
+        emitted_events,
+        [build_build_pane_raised_event(
+            &fixture,
+            AttentionReason::Bell,
+            raised_at
+        )]
+    );
+    assert_eq!(
+        fixture.find_pane_attention(fixture.build_pane_id),
+        Some(build_bell_attention(raised_at))
+    );
+}
+
+#[test]
+fn a_done_report_under_a_blocked_wait_posts_its_entry_and_the_blocked_reason_keeps_showing() {
+    let raised_at = build_wall_time(1_000);
+    let mut fixture = build_fixture_with_blocked_build_pane(raised_at);
+    let entry_count_before = fixture.list_session_entries().len();
+
+    let emitted_events = fixture.apply_build_pane_facts(
+        vec![build_report_fact(
+            "deploy",
+            ProgramStatusState::Done,
+            Some("Applied"),
+        )],
+        build_wall_time(1_010),
+    );
+
+    assert_eq!(emitted_events, Vec::new());
+    let done_reason = AttentionReason::ProgramDone {
+        record_id: "deploy".to_string(),
+        message: Some("Applied".to_string()),
+    };
+    assert_eq!(
+        fixture.find_pane_attention(fixture.build_pane_id),
+        Some(build_attention_with_reasons(
+            raised_at,
+            vec![build_root_blocked_reason(None), done_reason]
+        ))
+    );
+    assert_eq!(
+        fixture.list_session_entries()[entry_count_before..],
+        [(
+            NotificationSeverity::Info,
+            "code · done — Applied".to_string(),
+            build_pane_subject(fixture.build_pane_id, AttentionReasonKind::ProgramDone),
+            1,
         )]
     );
 }
@@ -1910,7 +2102,7 @@ fn a_change_to_another_record_that_raises_nothing_keeps_the_wait() {
     assert_eq!(
         fixture
             .find_pane_attention(fixture.build_pane_id)
-            .map(|attention| attention.reason),
+            .map(|attention| attention.get_shown_reason().clone()),
         Some(build_root_blocked_reason(None))
     );
 }
@@ -1969,7 +2161,7 @@ fn a_prompt_start_ends_a_blocked_wait_and_keeps_a_done_wait() {
     assert_eq!(
         done_fixture
             .find_pane_attention(done_fixture.build_pane_id)
-            .map(|attention| attention.reason),
+            .map(|attention| attention.get_shown_reason().clone()),
         Some(AttentionReason::ProgramDone {
             record_id: String::new(),
             message: None,
@@ -2351,13 +2543,12 @@ fn each_raise_posts_one_entry_with_the_severity_and_text_of_its_reason() {
 
         fixture.apply_build_pane_facts(program_facts, read_at);
 
-        let pane_place = format!("code › {}", build_pane_id.format_short_label());
         let expected_entries: Vec<SessionEntrySummary> = expected_entry
             .into_iter()
             .map(|(severity, reason_text, attention_reason_kind)| {
                 (
                     severity,
-                    format!("{pane_place}{reason_text}"),
+                    format!("code{reason_text}"),
                     build_pane_subject(build_pane_id, attention_reason_kind),
                     1,
                 )
@@ -2417,10 +2608,7 @@ fn a_finished_command_names_its_exit_code_and_its_whole_running_time() {
             fixture.list_session_entries(),
             [(
                 expected_severity,
-                format!(
-                    "code › {} · {expected_reason_text}",
-                    build_pane_id.format_short_label()
-                ),
+                format!("code · {expected_reason_text}"),
                 build_pane_subject(build_pane_id, AttentionReasonKind::CommandFinished),
                 1,
             )]
@@ -2440,10 +2628,16 @@ fn an_entry_names_the_pane_by_its_border_title_and_by_its_short_label_when_the_t
         fixture.list_session_entries(),
         [(
             NotificationSeverity::Warning,
-            "code › cargo test · failed — exit 101 after 2m 14s".to_string(),
+            "code · failed — exit 101 after 2m 14s".to_string(),
             build_pane_subject(build_pane_id, AttentionReasonKind::CommandFinished),
             1,
         )]
+    );
+    assert_eq!(
+        fixture.list_session_entry_sources(),
+        [NotificationSource::Program {
+            pane_label: "cargo test".to_string()
+        }]
     );
 
     let mut untitled_fixture = build_attention_fixture();
@@ -2456,13 +2650,16 @@ fn an_entry_names_the_pane_by_its_border_title_and_by_its_short_label_when_the_t
         untitled_fixture.list_session_entries(),
         [(
             NotificationSeverity::Info,
-            format!(
-                "code › {} · Done",
-                untitled_fixture.build_pane_id.format_short_label()
-            ),
+            "code · Done".to_string(),
             build_pane_subject(untitled_fixture.build_pane_id, AttentionReasonKind::Notify),
             1,
         )]
+    );
+    assert_eq!(
+        untitled_fixture.list_session_entry_sources(),
+        [NotificationSource::Program {
+            pane_label: untitled_fixture.build_pane_id.format_short_label()
+        }]
     );
 }
 
@@ -2497,10 +2694,7 @@ fn a_child_record_is_labelled_with_its_inherited_app_name_and_its_title() {
         fixture.list_session_entries(),
         [(
             NotificationSeverity::Warning,
-            format!(
-                "code › {} · deploy / EU West: blocked (permission) — Approve deploy to eu-west (production)?",
-                build_pane_id.format_short_label()
-            ),
+            "code · deploy / EU West: blocked (permission) — Approve deploy to eu-west (production)?".to_string(),
             build_pane_subject(build_pane_id, AttentionReasonKind::ProgramBlocked),
             1,
         )]
@@ -2536,10 +2730,7 @@ fn a_floating_pane_posts_its_entry_under_the_place_floating() {
         fixture.list_session_entries(),
         [(
             NotificationSeverity::Info,
-            format!(
-                "floating › {} · Claude Code: Waiting for input",
-                floating_pane_id.format_short_label()
-            ),
+            "floating · Claude Code: Waiting for input".to_string(),
             build_pane_subject(floating_pane_id, AttentionReasonKind::Notify),
             1,
         )]
@@ -2569,10 +2760,7 @@ fn a_program_that_loops_through_blocked_with_no_visit_posts_one_entry() {
         fixture.list_session_entries(),
         [(
             NotificationSeverity::Warning,
-            format!(
-                "code › {} · blocked — Which branch?",
-                build_pane_id.format_short_label()
-            ),
+            "code · blocked — Which branch?".to_string(),
             build_pane_subject(build_pane_id, AttentionReasonKind::ProgramBlocked),
             1,
         )]
@@ -2587,7 +2775,6 @@ fn a_program_that_loops_through_blocked_with_no_visit_posts_one_entry() {
 fn blocked_then_done_with_no_visit_posts_one_entry_for_each_kind() {
     let mut fixture = build_attention_fixture();
     let build_pane_id = fixture.build_pane_id;
-    let pane_label = build_pane_id.format_short_label();
 
     fixture.apply_build_pane_facts(
         vec![build_report_fact(
@@ -2613,19 +2800,19 @@ fn blocked_then_done_with_no_visit_posts_one_entry_for_each_kind() {
         [
             (
                 NotificationSeverity::Warning,
-                format!("code › {pane_label} · blocked — Apply?"),
+                "code · blocked — Apply?".to_string(),
                 build_pane_subject(build_pane_id, AttentionReasonKind::ProgramBlocked),
                 1,
             ),
             (
                 NotificationSeverity::Info,
-                format!("code › {pane_label} · done — Applied"),
+                "code · done — Applied".to_string(),
                 build_pane_subject(build_pane_id, AttentionReasonKind::ProgramDone),
                 1,
             ),
             (
                 NotificationSeverity::Info,
-                format!("code › {pane_label} · first"),
+                "code · first".to_string(),
                 build_pane_subject(build_pane_id, AttentionReasonKind::Notify),
                 1,
             ),
@@ -2646,10 +2833,7 @@ fn a_visit_between_two_blocked_reports_posts_the_second_one() {
     let mut fixture = build_attention_fixture();
     let build_pane_id = fixture.build_pane_id;
     let alice_client_id = fixture.alice_client_id;
-    let blocked_text = format!(
-        "code › {} · blocked — Which branch?",
-        build_pane_id.format_short_label()
-    );
+    let blocked_text = "code · blocked — Which branch?".to_string();
     fixture.apply_build_pane_facts(
         vec![build_report_fact(
             "",
@@ -2696,7 +2880,6 @@ fn a_visit_to_a_pane_whose_wait_the_program_withdrew_still_empties_its_notified_
     let mut fixture = build_attention_fixture();
     let build_pane_id = fixture.build_pane_id;
     let alice_client_id = fixture.alice_client_id;
-    let pane_label = build_pane_id.format_short_label();
     fixture.apply_build_pane_facts(
         vec![build_report_fact(
             "",
@@ -2732,13 +2915,13 @@ fn a_visit_to_a_pane_whose_wait_the_program_withdrew_still_empties_its_notified_
         [
             (
                 NotificationSeverity::Warning,
-                format!("code › {pane_label} · blocked — Apply?"),
+                "code · blocked — Apply?".to_string(),
                 build_pane_subject(build_pane_id, AttentionReasonKind::ProgramBlocked),
                 1,
             ),
             (
                 NotificationSeverity::Warning,
-                format!("code › {pane_label} · blocked — Overwrite?"),
+                "code · blocked — Overwrite?".to_string(),
                 build_pane_subject(build_pane_id, AttentionReasonKind::ProgramBlocked),
                 1,
             ),
@@ -2796,7 +2979,7 @@ fn five_hundred_bells_and_notifications_in_one_read_post_one_entry() {
         fixture.list_session_entries(),
         [(
             NotificationSeverity::Info,
-            format!("code › {} · x", build_pane_id.format_short_label()),
+            "code · x".to_string(),
             build_pane_subject(build_pane_id, AttentionReasonKind::Notify),
             1,
         )]
@@ -2828,7 +3011,7 @@ fn a_new_reason_of_a_kind_already_posted_since_the_last_visit_posts_no_entry() {
         fixture.list_session_entries(),
         [(
             NotificationSeverity::Info,
-            format!("code › {} · first", build_pane_id.format_short_label()),
+            "code · first".to_string(),
             build_pane_subject(build_pane_id, AttentionReasonKind::Notify),
             1,
         )]
@@ -2873,7 +3056,7 @@ fn every_subscribed_client_receives_the_posted_entry() {
     let expected_posted_entries = [(
         1,
         build_pane_subject(build_pane_id, AttentionReasonKind::Notify),
-        format!("code › {} · x", build_pane_id.format_short_label()),
+        "code · x".to_string(),
     )];
     for (client_name, delivery_receiver) in [
         ("alice", &fixture.alice_delivery_receiver),

@@ -40,6 +40,7 @@ use crate::graphics::{
 use crate::scrollback::ScrollbackLimit;
 use crate::state::{ProgramFact, TerminalState};
 pub use clipboard_copy::ClipboardCopy;
+use clipboard_copy::ClipboardCopyLimit;
 use osc_reader::{OscReader, ProgramStatusSequence};
 
 /// The byte every escape sequence starts with: `ESC`, `0x1b`.
@@ -1159,10 +1160,11 @@ pub struct TerminalEngine {
     /// Reads the bytes `parser` reads, before `parser` reads them, and keeps
     /// the whole text of each OSC whose command is an
     /// [`OscTextCommand`](crate::state::OscTextCommand), each `OSC 7501`
-    /// program status sequence, and the `OSC 52` clipboard copies. It keeps no
-    /// copy until
-    /// [`start_reading_clipboard_copies`](Self::start_reading_clipboard_copies)
-    /// runs.
+    /// program status sequence, and the `OSC 52` clipboard copies. It keeps a
+    /// copy only while it holds a copy limit: from
+    /// [`start_reading_clipboard_copies`](Self::start_reading_clipboard_copies),
+    /// or from [`update_clipboard_copy_limit`](Self::update_clipboard_copy_limit)
+    /// with `Some`, until `update_clipboard_copy_limit` with `None`.
     osc_reader: OscReader,
 }
 
@@ -1647,6 +1649,20 @@ impl TerminalEngine {
         let mut osc_reader = OscReader::with_maximum_copy_byte_count(maximum_copy_byte_count);
         osc_reader.process_terminal_bytes(&self.undecoded_terminal_bytes);
         self.osc_reader = osc_reader;
+    }
+
+    /// Read the next `OSC 52` clipboard copies of this pane with a limit of
+    /// `maximum_copy_byte_count` decoded bytes each, and read no copy with
+    /// `None`. The OSC reader keeps where it stands, and an open copy that the
+    /// new limit refuses makes no copy.
+    ///
+    /// Example: after `ESC ] 52 ; c ; aGk= ESC` read with a limit of 1024
+    /// bytes, a limit of 2048 bytes, then `\`, gives the copy `hi`. `None`
+    /// instead gives no copy.
+    pub fn update_clipboard_copy_limit(&mut self, maximum_copy_byte_count: Option<usize>) {
+        self.osc_reader.update_clipboard_copy_limit(
+            maximum_copy_byte_count.map(ClipboardCopyLimit::with_maximum_copy_byte_count),
+        );
     }
 
     /// Hand back the clipboard copies finished since the last call, in the

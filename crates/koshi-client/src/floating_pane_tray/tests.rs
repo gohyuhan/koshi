@@ -1214,14 +1214,15 @@ fn a_tile_activation_bound_to_x_fires_from_x() {
             removed_key_sequences: BTreeSet::new(),
         },
     );
-    let keymap_conflict_report = client.load_startup_config(
-        None,
-        None,
-        Some(PartialKeybindingsConfig {
-            mode_bindings_by_name: Some(mode_bindings_by_name),
-            ..PartialKeybindingsConfig::default()
-        }),
-    );
+    let keymap_conflict_report =
+        client.apply_config_reading(crate::tests::build_viewer_config_reading(
+            None,
+            None,
+            Some(PartialKeybindingsConfig {
+                mode_bindings_by_name: Some(mode_bindings_by_name),
+                ..PartialKeybindingsConfig::default()
+            }),
+        ));
     assert_eq!(
         keymap_conflict_report
             .expect("a keybinding file was given")

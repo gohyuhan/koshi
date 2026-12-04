@@ -1,14 +1,16 @@
 //! Pane attention: what a pane's program last asked a person to look at,
 //! and since when.
 //!
-//! A pane holds at most one [`Attention`]. A bell, a desktop notification, a
-//! finished command that ran for [`MIN_ATTENTION_COMMAND_SECONDS`] or more, or
-//! a program status record that moves into `blocked`, `done` or `error` sets
-//! it while no person watches the pane, and the first visit clears it.
-//! Example: `cargo test` fails with exit code `101` after 12 seconds in a hidden
-//! pane, and the pane holds
+//! A pane holds at most one [`Attention`], with one pending reason for each
+//! reason kind. A bell, a desktop notification, a finished command that ran
+//! for [`MIN_ATTENTION_COMMAND_SECONDS`] or more, or a program status record
+//! that moves into `blocked`, `done` or `error` adds its reason while no
+//! person watches the pane, and the first visit clears every reason. The pane
+//! shows its most important reason: blocked, failed, notify, command finished,
+//! done, then bell. Example: `cargo test` fails with exit code `101` after 12
+//! seconds in a hidden pane that rang its bell, and the pane shows
 //! `AttentionReason::CommandFinished { exit_code: Some(101), elapsed_secs: Some(12) }`
-//! until a client focuses it.
+//! and holds `AttentionReason::Bell` beneath it until a client focuses it.
 
 use std::time::SystemTime;
 
@@ -22,20 +24,133 @@ use crate::program_status::{BlockedKind, ProgramStatusRecord, ProgramStatusState
 /// attention: `5`. A command that finishes after 4 seconds raises nothing.
 pub const MIN_ATTENTION_COMMAND_SECONDS: u32 = 5;
 
-/// A pane's outstanding request for a person, with the moment it was made.
+/// A pane's outstanding requests for a person: one pending reason for each
+/// reason kind, most important first, with the moment the first was made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "AttentionFields")]
 pub struct Attention {
     /// The read time of the first signal since the last clear. Each signal
     /// after it keeps it.
     pub raised_at: SystemTime,
-    /// What the program sent most recently.
+    /// The pending reasons, one for each reason kind, in the order of
+    /// [`AttentionReasonKind::get_priority_rank`]. Never empty.
+    pending_reasons: Vec<PendingAttentionReason>,
+}
+
+/// The fields of a stored [`Attention`], before their checks.
+#[derive(Deserialize)]
+struct AttentionFields {
+    raised_at: SystemTime,
+    pending_reasons: Vec<PendingAttentionReason>,
+}
+
+impl TryFrom<AttentionFields> for Attention {
+    type Error = String;
+
+    /// Refuses `pending_reasons` when it is empty, holds two reasons of one
+    /// kind, or lists a reason before a more important one.
+    fn try_from(attention_fields: AttentionFields) -> Result<Self, Self::Error> {
+        if attention_fields.pending_reasons.is_empty() {
+            return Err("an attention holds no pending reason".to_owned());
+        }
+        let is_in_priority_order = attention_fields
+            .pending_reasons
+            .windows(2)
+            .all(|reason_pair| {
+                reason_pair[0].get_priority_rank() < reason_pair[1].get_priority_rank()
+            });
+        if !is_in_priority_order {
+            return Err(
+                "an attention lists two reasons of one kind, or a reason before a more \
+                 important one"
+                    .to_owned(),
+            );
+        }
+        Ok(Self {
+            raised_at: attention_fields.raised_at,
+            pending_reasons: attention_fields.pending_reasons,
+        })
+    }
+}
+
+impl Attention {
+    /// An attention raised at `raised_at` with `pending_reason` alone.
+    #[must_use]
+    pub fn from_pending_reason(
+        raised_at: SystemTime,
+        pending_reason: PendingAttentionReason,
+    ) -> Self {
+        Self {
+            raised_at,
+            pending_reasons: vec![pending_reason],
+        }
+    }
+
+    /// The reason the pane shows: the most important pending reason.
+    #[must_use]
+    pub fn get_shown_reason(&self) -> &AttentionReason {
+        &self.pending_reasons[0].reason
+    }
+
+    /// The pending reasons, most important first.
+    #[must_use]
+    pub fn list_pending_reasons(&self) -> &[PendingAttentionReason] {
+        &self.pending_reasons
+    }
+
+    /// Add `pending_reason` in its place by priority. It replaces the pending
+    /// reason of its kind. Example: `Notify` added to `[ProgramBlocked, Bell]`
+    /// gives `[ProgramBlocked, Notify, Bell]`, and a second `Notify` replaces
+    /// the first.
+    pub fn add_pending_reason(&mut self, pending_reason: PendingAttentionReason) {
+        let priority_rank = pending_reason.get_priority_rank();
+        self.pending_reasons
+            .retain(|held_reason| held_reason.get_priority_rank() != priority_rank);
+        let insert_index = self
+            .pending_reasons
+            .iter()
+            .position(|held_reason| held_reason.get_priority_rank() > priority_rank)
+            .unwrap_or(self.pending_reasons.len());
+        self.pending_reasons.insert(insert_index, pending_reason);
+    }
+
+    /// This attention without the pending reasons `should_remove` selects,
+    /// with the same `raised_at`. `None` when no reason is left. Example:
+    /// removing `Notify` from `[ProgramBlocked, Notify]` gives
+    /// `[ProgramBlocked]`, and removing it from `[Notify]` gives `None`.
+    #[must_use]
+    pub fn remove_pending_reasons(
+        mut self,
+        should_remove: impl Fn(&PendingAttentionReason) -> bool,
+    ) -> Option<Self> {
+        self.pending_reasons
+            .retain(|pending_reason| !should_remove(pending_reason));
+        if self.pending_reasons.is_empty() {
+            return None;
+        }
+        Some(self)
+    }
+}
+
+/// One reason a pane waits on, with the OSC 99 id that withdraws it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAttentionReason {
+    /// What the program sent most recently for this reason kind.
     pub reason: AttentionReason,
     /// The OSC 99 id of the notification that set `reason`, when an OSC 99
     /// notification with an id set it. `OSC 99 ; i=<id> : p=close` for this id
-    /// clears the attention. `None` for every other signal. A record without
+    /// removes this reason. `None` for every other signal. A record without
     /// this field is refused.
     #[serde(deserialize_with = "Option::deserialize")]
     pub withdrawable_notification_id: Option<String>,
+}
+
+impl PendingAttentionReason {
+    /// The priority rank of this reason's kind
+    /// ([`AttentionReasonKind::get_priority_rank`]).
+    fn get_priority_rank(&self) -> u8 {
+        self.reason.get_reason_kind().get_priority_rank()
+    }
 }
 
 /// One pane a session holds, as an attach answer and a `Resync` list it: the
@@ -129,6 +244,23 @@ pub enum AttentionReasonKind {
     ProgramDone,
     /// [`AttentionReason::ProgramFailed`].
     ProgramFailed,
+}
+
+impl AttentionReasonKind {
+    /// The rank of this kind when a pane shows one reason, `0` the most
+    /// important: `ProgramBlocked` `0`, `ProgramFailed` `1`, `Notify` `2`,
+    /// `CommandFinished` `3`, `ProgramDone` `4`, `Bell` `5`.
+    #[must_use]
+    pub fn get_priority_rank(self) -> u8 {
+        match self {
+            AttentionReasonKind::ProgramBlocked => 0,
+            AttentionReasonKind::ProgramFailed => 1,
+            AttentionReasonKind::Notify => 2,
+            AttentionReasonKind::CommandFinished => 3,
+            AttentionReasonKind::ProgramDone => 4,
+            AttentionReasonKind::Bell => 5,
+        }
+    }
 }
 
 impl AttentionReason {

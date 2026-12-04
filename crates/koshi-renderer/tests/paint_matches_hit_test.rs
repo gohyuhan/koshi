@@ -493,7 +493,8 @@ fn every_cell_classifies_as_what_was_painted() {
                 | HitRegion::NotificationToastClose
                 | HitRegion::NotificationToastFocusPane
                 | HitRegion::NotificationToastSaveDownload
-                | HitRegion::NotificationToastDeclineDownload => {
+                | HitRegion::NotificationToastDeclineDownload
+                | HitRegion::NotificationToast => {
                     panic!(
                         "notification region at ({column_index}, {row_index}) in a frame with no notification"
                     );
@@ -556,6 +557,7 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
         ..ViewerChrome::default()
     };
     let popup_content = KeybindingHintPopupContent {
+        prefix_section_starts: Vec::new(),
         rows: vec![KeybindingHintPopupRow::Bindings {
             binding_columns: BindingColumns {
                 key_column_count: 5,
@@ -1191,7 +1193,7 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
 
     // The toast is 24x4 at (0, 9): its focus control at columns 16 to 18 of
     // row 9, and its close control at columns 19 to 21. Every other toast
-    // cell hits what lies under the toast.
+    // cell hits the toast.
     let expected_toast_rows = vec![
         format!("┌{} ↗  ✕ ─┐", "─".repeat(15)),
         format!("│ [Koshi] Error{}│", " ".repeat(8)),
@@ -1224,14 +1226,9 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
                     "({column_index}, {row_index})"
                 );
             } else {
-                assert_ne!(
+                assert_eq!(
                     hit_region,
-                    HitRegion::NotificationToastClose,
-                    "({column_index}, {row_index})"
-                );
-                assert_ne!(
-                    hit_region,
-                    HitRegion::NotificationToastFocusPane,
+                    HitRegion::NotificationToast,
                     "({column_index}, {row_index})"
                 );
             }

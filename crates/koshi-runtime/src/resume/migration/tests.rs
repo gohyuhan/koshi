@@ -106,8 +106,9 @@ fn write_stored_rows_as_format_four_cells(decoded_pane_json: &mut Value) {
     .expect("encode the history lines");
 }
 
-/// Formats 4 and 5 store `device_query_replies` and `shell_integration_facts`
-/// in each carried terminal state, and the decoded pane holds neither. The
+/// Formats 4 and 5 store `device_query_replies`, `shell_integration_facts`
+/// and `scrollback.retained_byte_count` in each carried terminal state, and
+/// the decoded pane writes none of them. The
 /// format-4 fixture carries 4 panes and the format-5 fixture carries 6.
 #[test]
 fn every_migrated_field_of_each_released_fixture_survives_decoding() {
@@ -204,7 +205,11 @@ fn every_migrated_field_of_each_released_fixture_survives_decoding() {
     let mut expected_lost_json_paths = Vec::new();
     for (source_resume_format, carried_pane_count) in [(4, 4), (5, 6)] {
         for _ in 0..carried_pane_count {
-            for field_name in ["device_query_replies", "shell_integration_facts"] {
+            for field_name in [
+                "device_query_replies",
+                "shell_integration_facts",
+                "scrollback.retained_byte_count",
+            ] {
                 expected_lost_json_paths.push(format!(
                     "format {source_resume_format} pane.terminal_state.{field_name}"
                 ));

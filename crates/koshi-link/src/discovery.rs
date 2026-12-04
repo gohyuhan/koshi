@@ -485,7 +485,7 @@ pub fn fetch_all_session_overviews(
 /// unread path counts in [`unread_path_count`](Discovered::unread_path_count).
 /// Example: a plan of 2 sessions past the caps and nothing to ask gives no
 /// sessions and an `unasked_session_count` of 2.
-fn fetch_planned_session_overviews(
+pub fn fetch_planned_session_overviews(
     runtime_directory: &Path,
     census_plan: SessionCensusPlan,
     answer_deadline: Instant,

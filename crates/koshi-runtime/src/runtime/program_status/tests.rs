@@ -7,6 +7,17 @@ use koshi_core::program_status::BlockedKind;
 
 use super::*;
 
+/// An attention raised at the Unix epoch with `reason` alone.
+fn build_outstanding_attention(reason: AttentionReason) -> Attention {
+    Attention::from_pending_reason(
+        SystemTime::UNIX_EPOCH,
+        koshi_core::attention::PendingAttentionReason {
+            reason,
+            withdrawable_notification_id: None,
+        },
+    )
+}
+
 /// `seconds` after the Unix epoch.
 fn build_wall_time(seconds: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
@@ -397,6 +408,47 @@ fn a_report_into_idle_or_working_raises_nothing() {
 }
 
 #[test]
+fn a_rewrite_raises_for_a_pending_reason_beneath_a_more_important_one() {
+    let mut program_status_records = Vec::new();
+    apply_unseen_fact(
+        &mut program_status_records,
+        build_report("build", ProgramStatusState::Blocked),
+        1,
+    );
+    apply_unseen_fact(
+        &mut program_status_records,
+        build_report("deploy", ProgramStatusState::Done),
+        1,
+    );
+    let mut outstanding_attention = build_outstanding_attention(AttentionReason::ProgramBlocked {
+        record_id: "build".to_string(),
+        blocked_kind: None,
+        message: None,
+    });
+    outstanding_attention.add_pending_reason(koshi_core::attention::PendingAttentionReason {
+        reason: AttentionReason::ProgramDone {
+            record_id: "deploy".to_string(),
+            message: None,
+        },
+        withdrawable_notification_id: None,
+    });
+
+    assert_eq!(
+        apply_program_status_fact(
+            &mut program_status_records,
+            build_report("deploy", ProgramStatusState::Done),
+            build_wall_time(2),
+            false,
+            Some(&outstanding_attention),
+        ),
+        Some(AttentionReason::ProgramDone {
+            record_id: "deploy".to_string(),
+            message: None,
+        })
+    );
+}
+
+#[test]
 fn a_rewrite_in_the_same_state_raises_only_for_the_record_of_the_outstanding_reason() {
     let mut program_status_records = Vec::new();
     for record_id in ["deploy", "build"] {
@@ -427,7 +479,7 @@ fn a_rewrite_in_the_same_state_raises_only_for_the_record_of_the_outstanding_rea
             rewritten_blocked_report.clone(),
             build_wall_time(2),
             false,
-            Some(&outstanding_reason),
+            Some(&build_outstanding_attention(outstanding_reason.clone())),
         ),
         Some(AttentionReason::ProgramBlocked {
             record_id: "deploy".to_string(),
@@ -441,7 +493,7 @@ fn a_rewrite_in_the_same_state_raises_only_for_the_record_of_the_outstanding_rea
             build_report("build", ProgramStatusState::Blocked),
             build_wall_time(3),
             false,
-            Some(&outstanding_reason),
+            Some(&build_outstanding_attention(outstanding_reason.clone())),
         ),
         None
     );
@@ -451,7 +503,7 @@ fn a_rewrite_in_the_same_state_raises_only_for_the_record_of_the_outstanding_rea
             rewritten_blocked_report,
             build_wall_time(4),
             false,
-            Some(&AttentionReason::Bell),
+            Some(&build_outstanding_attention(AttentionReason::Bell)),
         ),
         None
     );
@@ -461,10 +513,10 @@ fn a_rewrite_in_the_same_state_raises_only_for_the_record_of_the_outstanding_rea
             build_report("deploy", ProgramStatusState::Blocked),
             build_wall_time(5),
             false,
-            Some(&AttentionReason::ProgramDone {
+            Some(&build_outstanding_attention(AttentionReason::ProgramDone {
                 record_id: "deploy".to_string(),
                 message: None,
-            }),
+            })),
         ),
         None
     );

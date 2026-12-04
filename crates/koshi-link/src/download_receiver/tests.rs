@@ -239,6 +239,31 @@ fn create_session_report(report_bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
     (session_directory, report_path)
 }
 
+#[cfg(unix)]
+#[test]
+fn a_downloaded_file_is_readable_by_its_owner_alone_even_when_its_source_runs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_session_directory, report_path) = create_session_report(b"#!/bin/sh\n");
+    std::fs::set_permissions(&report_path, std::fs::Permissions::from_mode(0o755))
+        .expect("make the source runnable");
+    let download_directory = tempfile::tempdir().expect("a download folder");
+    let mut download_receiving = DownloadReceiving::for_offered_download(
+        Some(download_directory.path().to_path_buf()),
+        build_download_id(),
+    );
+
+    let (receive_result, _session_side) =
+        run_offered_download(&mut download_receiving, vec![report_path], None);
+
+    assert_eq!(receive_result, Ok(vec!["report.pdf".to_string()]));
+    let saved_mode = std::fs::metadata(download_directory.path().join("report.pdf"))
+        .expect("the saved file")
+        .permissions()
+        .mode();
+    assert_eq!(saved_mode & 0o777, 0o600);
+}
+
 #[test]
 fn an_offered_file_takes_the_first_free_name_and_leaves_no_partial_file() {
     let (_session_directory, report_path) = create_session_report(b"new report");
@@ -252,11 +277,11 @@ fn an_offered_file_takes_the_first_free_name_and_leaves_no_partial_file() {
     let (receive_result, session_side) =
         run_offered_download(&mut download_receiving, vec![report_path], None);
 
-    assert_eq!(receive_result, Ok(vec!["report (1).pdf".to_string()]));
+    assert_eq!(receive_result, Ok(vec!["report (2).pdf".to_string()]));
     assert_eq!(
         session_side.send_result,
         Some(Ok(FinishedTransfer::Download {
-            saved_names: vec!["report (1).pdf".to_string()]
+            saved_names: vec!["report (2).pdf".to_string()]
         }))
     );
     assert_eq!(
@@ -269,10 +294,10 @@ fn an_offered_file_takes_the_first_free_name_and_leaves_no_partial_file() {
     );
     assert_eq!(
         list_directory_names(download_directory.path()),
-        ["report (1).pdf", "report.pdf"]
+        ["report (2).pdf", "report.pdf"]
     );
     assert_eq!(
-        std::fs::read(download_directory.path().join("report (1).pdf")).expect("the copy"),
+        std::fs::read(download_directory.path().join("report (2).pdf")).expect("the copy"),
         b"new report"
     );
     assert_eq!(
@@ -281,7 +306,7 @@ fn an_offered_file_takes_the_first_free_name_and_leaves_no_partial_file() {
     );
     assert_eq!(
         download_receiving.list_saved_paths(),
-        [download_directory.path().join("report (1).pdf")]
+        [download_directory.path().join("report (2).pdf")]
     );
     assert_eq!(
         download_receiving.work_progress.get_finished_step_count(),
@@ -306,8 +331,8 @@ fn an_offered_folder_is_saved_whole_under_its_first_free_name() {
     let (receive_result, _) =
         run_offered_download(&mut download_receiving, vec![photos_path], None);
 
-    assert_eq!(receive_result, Ok(vec!["photos (1)".to_string()]));
-    let saved_folder = download_directory.path().join("photos (1)");
+    assert_eq!(receive_result, Ok(vec!["photos (2)".to_string()]));
+    let saved_folder = download_directory.path().join("photos (2)");
     assert_eq!(list_directory_names(&saved_folder), ["a.txt", "trip"]);
     assert_eq!(std::fs::read(saved_folder.join("a.txt")).expect("a"), b"aa");
     assert_eq!(
@@ -316,7 +341,7 @@ fn an_offered_folder_is_saved_whole_under_its_first_free_name() {
     );
     assert_eq!(
         list_directory_names(download_directory.path()),
-        ["photos", "photos (1)"]
+        ["photos", "photos (2)"]
     );
 }
 

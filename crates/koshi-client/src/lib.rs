@@ -47,11 +47,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi_config::conflict::{
-    build_keymap_layers, detect_conflicts, ConflictReport, KeymapVerdict,
+    build_keymap_layers, detect_conflicts, ConflictReport, KeymapLayer, KeymapVerdict,
 };
 use koshi_config::hints::KeymapHintCatalog;
 use koshi_config::layer::{
-    ConfigLayers, PartialKeybindingsConfig, PartialKoshiConfig, PartialThemeConfig,
+    ConfigFileReading, ConfigLayers, PartialKeybindingsConfig, ViewerConfigReading,
 };
 use koshi_config::types::ClientConfig;
 use koshi_core::action::ActionReference;
@@ -103,6 +103,10 @@ pub(crate) fn compute_core_pane_area(viewport_size: Size) -> PaneArea {
 
 /// How long the pointer must remain over a placement tab before it is previewed.
 pub(crate) const PLACEMENT_TAB_HOVER_DELAY_DURATION: Duration = Duration::from_millis(200);
+
+/// How long the tabline draws `RECONNECTED` after a redial joins the
+/// session again: 2 seconds.
+pub(crate) const RECONNECTED_TAG_DURATION: Duration = Duration::from_secs(2);
 
 /// The warning a viewer posts to its own notification queue for each key or
 /// paste request the session dropped: each one typed against a frame older
@@ -394,9 +398,17 @@ pub struct Client {
     /// every viewer's report; this copy is the client's alone.
     viewport_size: Size,
     /// This viewer's stored config overrides, one layer per config file, as
-    /// [`load_startup_config`](Self::load_startup_config) last left them. A
-    /// refused `keybinding.kdl` leaves its layer empty.
+    /// [`apply_config_reading`](Self::apply_config_reading) last left them. A
+    /// refused file keeps the layer it had before.
     config_layers: ConfigLayers,
+    /// The count of changes to [`config_layers`](Self::config_layers), which a
+    /// frame compares to repaint the colors, the hint bar and the keybinding
+    /// hint popup after a change.
+    config_revision: u64,
+    /// The `keybinding.kdl` layer whose conflict check failed last, or `None`.
+    /// A reading that parses into this same layer runs no check again. A
+    /// reading that parses into the running layer clears it.
+    refused_keybindings_config_layer: Option<PartialKeybindingsConfig>,
     /// The settings this viewer owns, folded from [`config_layers`](Self::config_layers).
     client_config: ClientConfig,
     /// The chrome colors [`client_config`](Self::client_config)'s theme
@@ -504,6 +516,10 @@ pub struct Client {
     /// `RECONNECTING (attempt 4, retry in 8s)` while it holds
     /// `LinkStatus::Redialing(Reconnecting { attempt: 4, retry_in_seconds: Some(8) })`.
     link_status: LinkStatus,
+    /// When the tabline stops drawing `RECONNECTED`, or `None` while it
+    /// does not draw it. A redial that joins the session again sets it to
+    /// [`RECONNECTED_TAG_DURATION`] after the join.
+    reconnected_tag_hidden_at: Option<Instant>,
     /// This viewer's pane placement mode and the placement preview it holds.
     placement_state: PlacementState,
     /// The active tab in the newest painted frame.
@@ -557,7 +573,7 @@ impl Client {
     ///
     /// It starts on the built-in defaults: no stored config layers, the stock
     /// palette, and the shipped keymap. The files the user wrote arrive
-    /// through [`load_startup_config`](Self::load_startup_config).
+    /// through [`apply_config_reading`](Self::apply_config_reading).
     #[must_use]
     pub fn from_client_id_and_viewport_size(
         client_id: ClientId,
@@ -574,6 +590,8 @@ impl Client {
             session_id: None,
             viewport_size,
             config_layers,
+            config_revision: 0,
+            refused_keybindings_config_layer: None,
             client_config,
             theme,
             keymap_catalog,
@@ -596,6 +614,7 @@ impl Client {
             is_tooltip_closed_until_mouse_event: false,
             pressed_chrome_button: None,
             link_status: LinkStatus::Linked,
+            reconnected_tag_hidden_at: None,
             placement_state: PlacementState::default(),
             active_tab_id: None,
             focused_pane_id: None,
@@ -613,46 +632,75 @@ impl Client {
         }
     }
 
-    /// Apply the config files this viewer read at startup: `koshi.kdl`'s
-    /// viewer-owned sections, the color theme, and `keybinding.kdl`. Each is
-    /// `None` when its file is absent or failed to load, and its defaults then
-    /// stand — a `None` `keybindings_config_layer` puts the keymap back on the
-    /// built-ins and drops any sequence being typed.
+    /// Apply one reading of this viewer's config files: `koshi.kdl`'s
+    /// viewer-owned sections, the color theme, and `keybinding.kdl`. Each
+    /// file's reading resolves against the layer of that file that runs now
+    /// ([`ConfigFileReading::resolve_running_layer`]): an absent file gives
+    /// its built-in defaults, and a refused file keeps the running layer.
     ///
-    /// App settings and colors are typed values and always apply. Keybindings
-    /// are all-or-nothing: conflict detection runs over the candidate against
-    /// this viewer's action table, and it commits only on a
-    /// [`KeymapVerdict::Apply`] — storing the layer, rebuilding the keymap,
-    /// and dropping any sequence being typed. A [`KeymapVerdict::Reject`]
-    /// keeps the running keymap, and puts the stored layer and the folded
-    /// keybinding settings back on the built-ins.
+    /// App settings and colors are typed values and always apply. A
+    /// `keybinding.kdl` that parsed into a layer other than the running one,
+    /// and other than the layer this viewer refused last, is checked for
+    /// conflicts against this viewer's action table. A `keybinding.kdl` that
+    /// parsed into the running layer clears the refused layer, so the next
+    /// reading of that refused layer is checked again. A
+    /// [`KeymapVerdict::Apply`] runs it: the keymap is built again from it,
+    /// and the sequence being typed is dropped. Any other verdict keeps the
+    /// running keymap, and the layer is refused from then on. An absent
+    /// `keybinding.kdl` puts the keymap back on the built-ins, and drops the
+    /// sequence being typed when the running keymap was the user's.
     ///
-    /// Returns the conflict report when `keybindings_config_layer` is `Some`,
-    /// and `None` when it is `None`.
-    pub fn load_startup_config(
+    /// Returns the conflict report of the check, and `None` when no check ran.
+    pub fn apply_config_reading(
         &mut self,
-        app_config_layer: Option<PartialKoshiConfig>,
-        theme_config_layer: Option<PartialThemeConfig>,
-        keybindings_config_layer: Option<PartialKeybindingsConfig>,
+        viewer_config_reading: ViewerConfigReading,
     ) -> Option<ConflictReport> {
-        self.config_layers = ConfigLayers::from_config_file_layers(
-            app_config_layer.clone(),
-            theme_config_layer.clone(),
-            None,
-        );
-        self.client_config = self.config_layers.resolve_effective_client_config();
-        self.theme = theme::resolve_theme(&self.client_config.theme);
-
-        let Some(keybindings_config_layer) = keybindings_config_layer else {
-            self.keymap_catalog = KeymapHintCatalog::from_registry(&self.registry);
-            self.pending_key_sequence = None;
-            return None;
+        let ViewerConfigReading {
+            app_config_reading,
+            theme_config_reading,
+            keybindings_config_reading,
+            ..
+        } = viewer_config_reading;
+        if let ConfigFileReading::Parsed(keybindings_config_layer) = &keybindings_config_reading {
+            if Some(keybindings_config_layer) == self.config_layers.find_keybindings_config_layer()
+            {
+                self.refused_keybindings_config_layer = None;
+            }
+        }
+        let keybindings_config_layer = match keybindings_config_reading {
+            ConfigFileReading::Parsed(keybindings_config_layer)
+                if Some(&keybindings_config_layer)
+                    != self.config_layers.find_keybindings_config_layer()
+                    && Some(&keybindings_config_layer)
+                        != self.refused_keybindings_config_layer.as_ref() =>
+            {
+                keybindings_config_layer
+            }
+            ConfigFileReading::Parsed(_) | ConfigFileReading::Refused => {
+                let config_layers = self.config_layers.resolve_running_layers(
+                    app_config_reading,
+                    theme_config_reading,
+                    ConfigFileReading::Refused,
+                );
+                self.set_config_layers(config_layers, None);
+                return None;
+            }
+            ConfigFileReading::Absent => {
+                self.refused_keybindings_config_layer = None;
+                let config_layers = self.config_layers.resolve_running_layers(
+                    app_config_reading,
+                    theme_config_reading,
+                    ConfigFileReading::Absent,
+                );
+                self.set_config_layers(config_layers, None);
+                return None;
+            }
         };
         let user_mode_bindings_by_name = keybindings_config_layer.mode_bindings_by_name.clone();
-        let tentative_config_layers = ConfigLayers::from_config_file_layers(
-            app_config_layer,
-            theme_config_layer,
-            Some(keybindings_config_layer),
+        let tentative_config_layers = self.config_layers.resolve_running_layers(
+            app_config_reading.clone(),
+            theme_config_reading.clone(),
+            ConfigFileReading::Parsed(keybindings_config_layer.clone()),
         );
         let tentative_client_config = tentative_config_layers.resolve_effective_client_config();
         let keymap_layers = build_keymap_layers(
@@ -667,19 +715,81 @@ impl Client {
             &self.registry,
         );
         if conflict_report.get_verdict() != KeymapVerdict::Apply {
+            self.refused_keybindings_config_layer = Some(keybindings_config_layer);
+            let config_layers = self.config_layers.resolve_running_layers(
+                app_config_reading,
+                theme_config_reading,
+                ConfigFileReading::Refused,
+            );
+            self.set_config_layers(config_layers, None);
             return Some(conflict_report);
         }
-        self.config_layers = tentative_config_layers;
-        self.client_config = tentative_client_config;
-        self.keymap_catalog = KeymapHintCatalog::from_keymap_layers_config_and_registry(
-            &keymap_layers,
-            &self.client_config.keybindings,
-            &self.registry,
-        );
-        // The new keymap drops the sequence being typed: it resolves to
-        // nothing.
-        self.pending_key_sequence = None;
+        self.refused_keybindings_config_layer = None;
+        self.set_config_layers(tentative_config_layers, Some(keymap_layers));
         Some(conflict_report)
+    }
+
+    /// [`apply_config_reading`](Self::apply_config_reading) for a reading
+    /// taken while this viewer is attached. `image-support`,
+    /// `max-frames-per-second` and `remote-link-timeout-ms` keep the values
+    /// this attachment started with.
+    pub(crate) fn apply_reloaded_config_reading(
+        &mut self,
+        viewer_config_reading: ViewerConfigReading,
+    ) -> Option<ConflictReport> {
+        let supports_image_protocols = self.client_config.supports_image_protocols;
+        let max_frames_per_second = self.client_config.max_frames_per_second;
+        let remote_link_timeout_ms = self.client_config.remote_link_timeout_ms;
+        let conflict_report = self.apply_config_reading(viewer_config_reading);
+        self.client_config.supports_image_protocols = supports_image_protocols;
+        self.client_config.max_frames_per_second = max_frames_per_second;
+        self.client_config.remote_link_timeout_ms = remote_link_timeout_ms;
+        conflict_report
+    }
+
+    /// Run on `config_layers`: fold the viewer settings from them and resolve
+    /// the chrome colors. `applied_keymap_layers` are the keymap layers of a
+    /// `keybinding.kdl` that passed its conflict check: the keymap is built
+    /// from them, and the sequence being typed is dropped. With `None`, a
+    /// keybinding layer that went away puts the keymap back on the built-ins
+    /// and drops the sequence being typed, and an unchanged one keeps both.
+    /// Layers that differ from the running ones add one to the config
+    /// revision ([`get_config_revision`](Self::get_config_revision)) and
+    /// build the rows of an open keybinding hint popup again
+    /// ([`rebuild_keybinding_hint_popup_content`](Self::rebuild_keybinding_hint_popup_content)).
+    fn set_config_layers(
+        &mut self,
+        config_layers: ConfigLayers,
+        applied_keymap_layers: Option<Vec<KeymapLayer>>,
+    ) {
+        let is_config_changed = config_layers != self.config_layers;
+        let has_keybindings_layer_gone = config_layers.find_keybindings_config_layer().is_none()
+            && self.config_layers.find_keybindings_config_layer().is_some();
+        self.client_config = config_layers.resolve_effective_client_config();
+        self.theme = theme::resolve_theme(&self.client_config.theme);
+        self.config_layers = config_layers;
+        if let Some(keymap_layers) = applied_keymap_layers {
+            self.keymap_catalog = KeymapHintCatalog::from_keymap_layers_config_and_registry(
+                &keymap_layers,
+                &self.client_config.keybindings,
+                &self.registry,
+            );
+            self.pending_key_sequence = None;
+        } else if has_keybindings_layer_gone {
+            self.keymap_catalog = KeymapHintCatalog::from_registry(&self.registry);
+            self.pending_key_sequence = None;
+        }
+        if is_config_changed {
+            self.config_revision += 1;
+            self.rebuild_keybinding_hint_popup_content();
+        }
+    }
+
+    /// The count of changes to this viewer's config layers: `0` at start, and
+    /// one more for each reading that changes a layer.
+    #[must_use]
+    pub(crate) fn get_config_revision(&self) -> u64 {
+        self.config_revision
     }
 
     /// This client's identifier.
@@ -713,6 +823,7 @@ impl Client {
     /// keyboard between one of their keymaps and the base keymap drops an open
     /// key sequence, and no pane receives its chords.
     pub(crate) fn set_link_status(&mut self, link_status: LinkStatus) {
+        self.reconnected_tag_hidden_at = None;
         let previous_active_input_mode = self.get_active_input_mode();
         self.link_status = link_status;
         if link_status != LinkStatus::Linked {
@@ -721,6 +832,35 @@ impl Client {
         if self.get_active_input_mode() != previous_active_input_mode {
             self.pending_key_sequence = None;
         }
+    }
+
+    /// Draw `RECONNECTED` on the tabline from `joined_at` until
+    /// [`RECONNECTED_TAG_DURATION`] after it. A later
+    /// [`set_link_status`](Self::set_link_status) takes the tag away.
+    pub(crate) fn show_reconnected_tag(&mut self, joined_at: Instant) {
+        self.reconnected_tag_hidden_at = Some(joined_at + RECONNECTED_TAG_DURATION);
+    }
+
+    /// Take the `RECONNECTED` tag away once `current_time` reaches the time
+    /// [`show_reconnected_tag`](Self::show_reconnected_tag) set.
+    pub(crate) fn hide_expired_reconnected_tag(&mut self, current_time: Instant) {
+        if self
+            .reconnected_tag_hidden_at
+            .is_some_and(|hidden_at| hidden_at <= current_time)
+        {
+            self.reconnected_tag_hidden_at = None;
+        }
+    }
+
+    /// How long from `current_time` until the `RECONNECTED` tag goes, or
+    /// `None` while the tabline does not draw it.
+    #[must_use]
+    pub(crate) fn compute_next_reconnected_tag_wakeup(
+        &self,
+        current_time: Instant,
+    ) -> Option<Duration> {
+        self.reconnected_tag_hidden_at
+            .map(|hidden_at| hidden_at.saturating_duration_since(current_time))
     }
 
     /// Close the floating pane tray and the notification center

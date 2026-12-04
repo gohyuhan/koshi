@@ -4,7 +4,7 @@
 
 use super::*;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{mpsc, Arc};
 use std::time::SystemTime;
 
@@ -17,11 +17,15 @@ use koshi_config::layer::{
     PartialTerminalConfig, PartialThemeConfig,
 };
 use koshi_config::types::RgbColor;
+use koshi_core::command::{Command, CommandEnvelope, CommandSource};
+use koshi_core::event::PtyResized;
 use koshi_core::geometry::Size;
-use koshi_core::ids::{ClientId, SessionId};
+use koshi_core::ids::{ClientId, CommandId, PaneId, SessionId};
+use koshi_core::process::PtySize;
 use koshi_layout::solver::PaneSizing;
 use koshi_session::session::state::SessionViewChanges;
 use koshi_test_support::fake_pty::FakePtyBackend;
+use koshi_test_support::fixtures::build_new_pane_args;
 
 fn build_test_server() -> (Server, ClientId) {
     let mut server = build_test_server_without_sessions();
@@ -280,6 +284,58 @@ fn a_reload_solves_every_tab_of_a_live_session_with_the_new_pane_sizing() {
 }
 
 #[test]
+fn a_reload_that_widens_the_gap_resizes_the_pty_of_each_pane_whose_content_rect_changed() {
+    let (mut runtime, client_id) = build_test_server();
+    let _ = runtime.dispatch(CommandEnvelope::from_parts(
+        CommandId::new(),
+        CommandSource::from_key_binding(client_id),
+        Command::NewPane(build_new_pane_args()),
+    ));
+    let session_id = get_only_session_id(&runtime);
+    let pty_size_before_reload_by_pane_id = runtime.pty_size_by_pane_id.clone();
+    assert_eq!(pty_size_before_reload_by_pane_id.len(), 2);
+
+    let reloaded_events = runtime.reload_app_config(PartialKoshiConfig {
+        pane: Some(PartialPaneConfig {
+            minimum_column_count: None,
+            minimum_row_count: None,
+            gap_cell_count: Some(1),
+        }),
+        ..PartialKoshiConfig::default()
+    });
+
+    let count_columns = |pty_size_by_pane_id: &HashMap<PaneId, PtySize>| -> u16 {
+        pty_size_by_pane_id
+            .values()
+            .map(|pty_size| pty_size.column_count)
+            .sum()
+    };
+    assert_eq!(
+        count_columns(&runtime.pty_size_by_pane_id),
+        count_columns(&pty_size_before_reload_by_pane_id) - 1,
+        "the one-cell gap between the two side-by-side panes takes one column"
+    );
+    let mut expected_events: Vec<Event> = Vec::new();
+    for (pane_id, pty_size_before_reload) in &pty_size_before_reload_by_pane_id {
+        let pty_size = runtime.pty_size_by_pane_id[pane_id];
+        assert_eq!(pty_size.row_count, pty_size_before_reload.row_count);
+        if pty_size != *pty_size_before_reload {
+            expected_events.push(Event::PtyResized(PtyResized {
+                pane_id: *pane_id,
+                pty_size,
+            }));
+        }
+    }
+    assert_eq!(
+        expected_events.len(),
+        1,
+        "one of the two panes gives up the column"
+    );
+    expected_events.push(Event::ConfigReloaded(ConfigReloaded { session_id }));
+    assert_eq!(reloaded_events, expected_events);
+}
+
+#[test]
 fn a_reload_that_keeps_the_pane_sizing_changes_no_view() {
     let (mut runtime, _client_id) = build_test_server();
     let session_id = get_only_session_id(&runtime);
@@ -324,4 +380,73 @@ fn reload_with_no_live_sessions_emits_no_events_but_still_applies() {
     // No session means no one to notify, but the config still swaps.
     assert_eq!(reloaded_events, Vec::new());
     assert_eq!(runtime.config.pane.minimum_column_count, 9);
+}
+
+fn build_pane_floor_layer(minimum_column_count: u16) -> PartialKoshiConfig {
+    PartialKoshiConfig {
+        pane: Some(PartialPaneConfig {
+            minimum_column_count: Some(minimum_column_count),
+            minimum_row_count: None,
+            gap_cell_count: None,
+        }),
+        ..PartialKoshiConfig::default()
+    }
+}
+
+#[test]
+fn a_changed_file_applies_and_an_equal_or_refused_one_keeps_the_running_settings() {
+    let (mut runtime, _client_id) = build_test_server();
+    let session_id = get_only_session_id(&runtime);
+
+    let changed_events =
+        runtime.apply_app_config_reading(ConfigFileReading::Parsed(build_pane_floor_layer(7)), &[]);
+    let equal_events =
+        runtime.apply_app_config_reading(ConfigFileReading::Parsed(build_pane_floor_layer(7)), &[]);
+    let refused_events = runtime.apply_app_config_reading(ConfigFileReading::Refused, &[]);
+
+    assert_eq!(
+        changed_events,
+        vec![Event::ConfigReloaded(ConfigReloaded { session_id })]
+    );
+    assert_eq!(equal_events, Vec::new());
+    assert_eq!(refused_events, Vec::new());
+    assert_eq!(runtime.config.pane.minimum_column_count, 7);
+
+    let absent_events = runtime.apply_app_config_reading(ConfigFileReading::Absent, &[]);
+
+    assert_eq!(
+        absent_events,
+        vec![Event::ConfigReloaded(ConfigReloaded { session_id })]
+    );
+    assert_eq!(runtime.config.pane.minimum_column_count, 2);
+}
+
+#[test]
+fn each_new_warning_of_a_reading_posts_one_warning_to_every_session() {
+    let (mut runtime, _client_id) = build_test_server();
+    let session_id = get_only_session_id(&runtime);
+
+    runtime.apply_app_config_reading(
+        ConfigFileReading::Refused,
+        &[
+            "koshi.kdl not applied (/home/user/.config/koshi/koshi.kdl): line 2, column 6: No \
+           closing '}' for child block"
+                .to_string(),
+        ],
+    );
+
+    let posted_entries: Vec<(NotificationSeverity, String)> = runtime.session_by_id[&session_id]
+        .notification_queue
+        .list_queued_entries()
+        .map(|notification_entry| (notification_entry.severity, notification_entry.text.clone()))
+        .collect();
+    assert_eq!(
+        posted_entries,
+        vec![(
+            NotificationSeverity::Warning,
+            "koshi.kdl not applied (/home/user/.config/koshi/koshi.kdl): line 2, column 6: No \
+             closing '}' for child block"
+                .to_string()
+        )]
+    );
 }

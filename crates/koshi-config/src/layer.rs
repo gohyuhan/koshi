@@ -128,6 +128,30 @@ impl ConfigLayers {
         }
     }
 
+    /// The layers that run after one read of the three files: each reading
+    /// resolved against the layer of its file that runs now
+    /// ([`ConfigFileReading::resolve_running_layer`]).
+    #[must_use]
+    pub fn resolve_running_layers(
+        &self,
+        app_config_reading: ConfigFileReading<PartialKoshiConfig>,
+        theme_config_reading: ConfigFileReading<PartialThemeConfig>,
+        keybindings_config_reading: ConfigFileReading<PartialKeybindingsConfig>,
+    ) -> ConfigLayers {
+        ConfigLayers::from_config_file_layers(
+            app_config_reading.resolve_running_layer(Some(self.app_config_layer.clone())),
+            theme_config_reading.resolve_running_layer(self.theme_config_layer.theme.clone()),
+            keybindings_config_reading
+                .resolve_running_layer(self.keybindings_config_layer.keybindings.clone()),
+        )
+    }
+
+    /// The `keybinding.kdl` layer, or `None` when no `keybinding.kdl` runs.
+    #[must_use]
+    pub fn find_keybindings_config_layer(&self) -> Option<&PartialKeybindingsConfig> {
+        self.keybindings_config_layer.keybindings.as_ref()
+    }
+
     /// Fold the stored layers onto the built-in defaults, keeping the sections
     /// one viewer owns.
     ///
@@ -143,6 +167,85 @@ impl ConfigLayers {
                 self.keybindings_config_layer.clone(),
             ],
         )
+    }
+}
+
+/// What one read of one config file gives the process that reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigFileReading<Layer> {
+    /// The file does not exist. The built-in defaults of its sections apply.
+    Absent,
+    /// The file parsed into this layer.
+    Parsed(Layer),
+    /// The file exists, and it cannot be read or does not parse. The layer
+    /// that ran before the read stays.
+    Refused,
+}
+
+impl<Layer> ConfigFileReading<Layer> {
+    /// The layer that runs after this reading, where `running_layer` is the
+    /// layer that ran before it, and `None` stands for the built-in defaults.
+    ///
+    /// [`Absent`](Self::Absent) gives `None`, [`Parsed`](Self::Parsed) gives
+    /// its layer, and [`Refused`](Self::Refused) gives `running_layer`. A
+    /// process that starts runs on `None`, so a refused file starts it on the
+    /// built-in defaults.
+    #[must_use]
+    pub fn resolve_running_layer(self, running_layer: Option<Layer>) -> Option<Layer> {
+        match self {
+            ConfigFileReading::Absent => None,
+            ConfigFileReading::Parsed(parsed_layer) => Some(parsed_layer),
+            ConfigFileReading::Refused => running_layer,
+        }
+    }
+}
+
+/// What one read of a viewer's config files gives: `koshi.kdl`, the color
+/// theme it selects, and `keybinding.kdl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewerConfigReading {
+    /// What the read of `koshi.kdl` gave.
+    pub app_config_reading: ConfigFileReading<PartialKoshiConfig>,
+    /// The theme name the read selected: the `theme` line of a `koshi.kdl`
+    /// that parsed, `None` for a `koshi.kdl` that is absent or names no
+    /// theme, and the name the viewer ran on before the read for a
+    /// `koshi.kdl` that is refused.
+    pub selected_theme_name: Option<String>,
+    /// What the read of `themes/<selected_theme_name>.kdl` gave.
+    /// [`ConfigFileReading::Absent`] for no theme name, for
+    /// [`DEFAULT_THEME_NAME`](crate::types::DEFAULT_THEME_NAME), and for a
+    /// name that is not a plain file name.
+    pub theme_config_reading: ConfigFileReading<PartialThemeConfig>,
+    /// What the read of `keybinding.kdl` gave.
+    pub keybindings_config_reading: ConfigFileReading<PartialKeybindingsConfig>,
+    /// One warning per file that is skipped or refused and per field that is
+    /// skipped, in file order: `koshi.kdl`'s, then the theme's, then
+    /// `keybinding.kdl`'s.
+    pub config_warnings: Vec<String>,
+}
+
+impl Default for ViewerConfigReading {
+    /// Every file absent and no warning: the built-in defaults.
+    fn default() -> Self {
+        ViewerConfigReading {
+            app_config_reading: ConfigFileReading::Absent,
+            selected_theme_name: None,
+            theme_config_reading: ConfigFileReading::Absent,
+            keybindings_config_reading: ConfigFileReading::Absent,
+            config_warnings: Vec::new(),
+        }
+    }
+}
+
+impl ViewerConfigReading {
+    /// The `koshi.kdl` layer a viewer that starts on this reading runs on:
+    /// the parsed layer, or `None` for a file that is absent or refused.
+    #[must_use]
+    pub fn find_startup_app_config_layer(&self) -> Option<&PartialKoshiConfig> {
+        match &self.app_config_reading {
+            ConfigFileReading::Parsed(app_config_layer) => Some(app_config_layer),
+            ConfigFileReading::Absent | ConfigFileReading::Refused => None,
+        }
     }
 }
 

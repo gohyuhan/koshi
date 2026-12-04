@@ -1408,9 +1408,9 @@ impl Server {
     ///   ([`Self::resolve_view_client`]). With `client_id` unset and no client
     ///   attached, there is none.
     /// - The desired size is `size`, or [`DEFAULT_FLOATING_PANE_SIZE`]. It is
-    ///   solved against the shared floating viewport; with no shared floating
-    ///   viewport the pane takes the floating minimum
-    ///   ([`Session::compute_new_floating_pane_size`]).
+    ///   solved against the designated client's floating viewport, else the
+    ///   shared floating viewport; with neither the pane takes the floating
+    ///   minimum ([`Session::compute_new_floating_pane_size`]).
     /// - The PTY takes [`compute_one_pane_floating_content_size`] of the
     ///   solved outer size: `40x12` → `38x9`.
     /// - The designated client's position is `Moved(top_left_cell)`,
@@ -1453,7 +1453,8 @@ impl Server {
             )?)
         };
         let desired_size = size.unwrap_or(DEFAULT_FLOATING_PANE_SIZE);
-        let solved_size = session.compute_new_floating_pane_size(desired_size);
+        let solved_size =
+            session.compute_new_floating_pane_size(desired_size, designated_client_id);
         let content_size = compute_one_pane_floating_content_size(solved_size);
         let designated_position = match (top_left_cell, is_pinned, designated_client_id) {
             (None, false, _) => FloatingPanePosition::Default,
@@ -1574,7 +1575,8 @@ impl Server {
         let floating_pane_id = floating_pane.get_floating_pane_id();
         let mut desired_size = floating_pane.get_desired_size();
         let outer_size = floating_pane.get_solved_size();
-        let Some(shared_floating_viewport) = session.get_shared_floating_viewport() else {
+        let Some(floating_viewport) = session.compute_floating_pane_viewport(floating_pane_id)
+        else {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
                 "no attached terminal has a pane area to size floating panes in",
@@ -1593,7 +1595,7 @@ impl Server {
             ));
         }
         let is_width = matches!(direction, Direction::Left | Direction::Right);
-        let floating_pane_size_cap = compute_floating_pane_size_cap(shared_floating_viewport);
+        let floating_pane_size_cap = compute_floating_pane_size_cap(floating_viewport);
         let (current_cell_count, minimum_cell_count, cap_cell_count) = if is_width {
             (
                 outer_size.column_count,

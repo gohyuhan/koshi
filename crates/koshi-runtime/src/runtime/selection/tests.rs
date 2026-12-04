@@ -73,14 +73,13 @@ fn build_selection_runtime_with_outer_terminal() -> (Server, ViewerClient, PaneI
 /// `copy_config`.
 fn build_copying_viewer(client_id: ClientId, copy_config: PartialCopyConfig) -> ViewerClient {
     let mut viewer = build_viewer(client_id);
-    viewer.load_startup_config(
-        Some(PartialKoshiConfig {
+    viewer.apply_config_reading(koshi_config::layer::ViewerConfigReading {
+        app_config_reading: koshi_config::layer::ConfigFileReading::Parsed(PartialKoshiConfig {
             copy: Some(copy_config),
             ..PartialKoshiConfig::default()
         }),
-        None,
-        None,
-    );
+        ..koshi_config::layer::ViewerConfigReading::default()
+    });
     viewer
 }
 

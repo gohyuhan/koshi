@@ -28,6 +28,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -213,17 +214,11 @@ impl Uplink {
             .clone()
             .or_else(koshi_paths::resolve_download_directory);
         let should_ask_before_download = file_transfer_config.should_ask_before_download;
-        let question_text = format!(
-            "{} sends {download_subject} ({}) to your {} folder",
-            self.session_name,
-            format_byte_count(offer_summary.total_byte_count),
-            download_directory
-                .as_deref()
-                .and_then(|download_directory| download_directory.file_name())
-                .map_or_else(
-                    || "download".to_string(),
-                    |folder_name| folder_name.to_string_lossy().into_owned(),
-                ),
+        let question_text = format_download_question_text(
+            &self.session_name,
+            &download_subject,
+            offer_summary.total_byte_count,
+            download_directory.as_deref(),
         );
         self.pane_download.offered_download_by_id.insert(
             download_id,
@@ -704,6 +699,33 @@ impl Uplink {
             download_id,
             receive_failure: Some(transfer_failure),
         });
+    }
+}
+
+/// The question a download offer asks: who sends what, how large, and the
+/// folder it saves to, `download_directory` in full. With no folder, the
+/// question names the `download-folder` setting instead.
+///
+/// - `desk`, `report.pdf`, 1500 bytes, `/home/user/Downloads` →
+///   `desk sends report.pdf (1.5 kB) to /home/user/Downloads`
+/// - the same with no folder → `desk sends report.pdf (1.5 kB), and no
+///   download folder is known: set download-folder in koshi.kdl`
+fn format_download_question_text(
+    session_name: &str,
+    download_subject: &str,
+    total_byte_count: u64,
+    download_directory: Option<&Path>,
+) -> String {
+    let byte_count_text = format_byte_count(total_byte_count);
+    match download_directory {
+        Some(download_directory) => format!(
+            "{session_name} sends {download_subject} ({byte_count_text}) to {}",
+            sanitize_reported_text(&download_directory.display().to_string())
+        ),
+        None => format!(
+            "{session_name} sends {download_subject} ({byte_count_text}), and no download folder \
+             is known: set download-folder in koshi.kdl"
+        ),
     }
 }
 

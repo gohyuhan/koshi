@@ -1148,6 +1148,7 @@ fn attach_laptop_again(
             },
             None,
             None,
+            true,
             attached_at,
             WHOLE_MACHINE_REMOTE,
             Some("alice"),
@@ -1209,7 +1210,7 @@ fn a_dropped_link_keeps_the_offer_and_the_terminal_that_comes_back_holds_it() {
     let returned_client_id = attach_laptop_again(&mut runtime, resume_token, detached_at);
     runtime.end_unreturned_client_offers(detached_at);
 
-    assert_ne!(returned_client_id, laptop_client_id);
+    assert_eq!(returned_client_id, laptop_client_id);
     assert_eq!(
         offer_caller.update_receiver.try_recv(),
         Ok(DownloadOfferUpdate::ReceiverReturned {
@@ -1219,10 +1220,6 @@ fn a_dropped_link_keeps_the_offer_and_the_terminal_that_comes_back_holds_it() {
     assert_eq!(
         runtime.list_client_download_offers(returned_client_id),
         vec![build_report_resync_offer()]
-    );
-    assert_eq!(
-        runtime.list_client_download_offers(laptop_client_id),
-        Vec::new()
     );
     assert_eq!(
         runtime.find_earliest_offer_return_deadline(detached_at),

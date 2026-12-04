@@ -24,6 +24,34 @@ Settings use blocks. `theme`, `image-support`, `reduced-motion`,
 `max-frames-per-second`, `shared-sessions-dir` and `auto-close-session` are
 top-level.
 
+**Changes apply while koshi runs:** each terminal reads its own `koshi.kdl`,
+the theme it names, and `keybinding.kdl` again each time one of them changes,
+and each session reads its `koshi.kdl` again in the same way. Every setting
+applies at once, except these:
+
+- `image-support`, `max-frames-per-second`, `remote-link-timeout-ms` and
+  `logging` apply at the next attach.
+- `term`, `colorterm`, `default-shell`, `max-lines` and `max-bytes` apply to
+  each pane opened after the change. A running pane keeps the values it
+  started with.
+- A pane started while `pane-clipboard-writes` did not allow writes runs the
+  real clipboard tools until it ends. Its `OSC 52` copies follow the change at
+  once.
+- The router reads `remote-listen` when it starts.
+
+1. If a file is deleted, its built-in defaults apply.
+2. If a file cannot be read or does not parse, the settings already running
+   stay. A toast names the file, the line and the column, such as
+   ``koshi.kdl not applied (/home/user/.config/koshi/koshi.kdl): line 2,
+   column 6: No closing '}' for child block``. A koshi that starts on such a
+   file runs on the built-in defaults.
+3. If a folder of the config directory does not exist yet, koshi watches the
+   nearest folder above it, and reads the file once it is created.
+
+A toast shows once for each problem. It shows again only after the problem
+goes away and comes back. Writes to other files, such as the log and upload
+folders, read nothing.
+
 **Whose settings they are:** some belong to the session and are shared by every
 terminal looking at it; the rest belong to the terminal you are sitting at,
 which reads its own `koshi.kdl`, `themes/<name>.kdl`, and `keybinding.kdl`. Two
@@ -62,7 +90,7 @@ what one terminal's view does, but the session applies it from its own
 | Key | Value / type | Default | Since |
 |---|---|---|---|
 | `max-lines` | integer — lines of history kept per pane (a negative value means `0`: no scrollback) | `10000` | ≥ 0.1.0 |
-| `max-bytes` | integer — byte ceiling on that history (negative means `0`) | `33554432` (32 MiB) | ≥ 0.1.0 |
+| `max-bytes` | integer — bytes the history of one pane may hold in memory. Each line counts its stored bytes plus a fixed cost, so blank lines count too (negative means `0`) | `33554432` (32 MiB) | ≥ 0.1.0 |
 | `scroll-on-input` | boolean — when you have scrolled up into history, typing or pasting into the pane snaps the view back to the newest line (`#false` keeps it parked while the input still goes through). Only the primary screen follows; the alternate screen is left to the full-screen program on it | `#true` | ≥ 0.1.0 |
 
 ## `layout`
@@ -209,21 +237,26 @@ Four signals make a pane wait:
   report that repeats the state its record holds.
 
 A signal raises nothing when a client whose terminal has keyboard focus types
-into that pane. A pane that waits holds one reason. A new signal replaces the
-reason and keeps the time of the first signal. Each signal takes the time
+into that pane. A pane that waits holds one reason of each kind, and keeps
+the time of the first signal. A new signal replaces the reason of its own kind
+and keeps the reasons of other kinds. The pane shows its most important
+reason, in this order: `blocked`, `error`, desktop notification, finished
+command, `done`, bell. Example: a bell, then a `blocked` report, makes the
+pane show `blocked` and keep the bell beneath it. Each signal takes the time
 koshi read it, also when synchronized output (`CSI ? 2026 h`) held it.
 
-The wait ends at the first of these:
+The wait ends at the first of the first three below. The last two remove only
+the reason they name, and the wait ends when no reason is left:
 
 1. A client moves its own input onto the pane with a key binding or a mouse
    click, from a pane that still exists.
 2. The terminal of a client that types into the pane gets keyboard focus.
 3. A client types or pastes into the pane, or clicks in it while the program
    reads the mouse.
-4. The program closes the `OSC 99` notification that set the reason, with
-   `p=close`.
-5. The program status record that set the reason leaves the state that set
-   it: a report into another state, a `state=clear`, a new shell prompt
+4. The program closes an `OSC 99` notification with `p=close`. The
+   reason that notification set goes.
+5. A program status record leaves the state that set a reason, and that
+   reason goes: a report into another state, a `state=clear`, a new shell prompt
    (`OSC 133 ; A`) for a `blocked` record, a terminal reset, or the removal
    of the record a program wrote longest ago when a pane holds 64 records.
 
@@ -247,24 +280,28 @@ its theme ([theme.md](theme.md)):
 - The tray tile of a floating pane that holds a waiting pane: its text, and
   its ring while the tile is not selected.
 
-A terminal that sends no focus reports keeps the client's focus `unreported`,
-and a signal on the pane you look at then marks it as waiting until you type
-there. `koshi inspect client` shows `terminal_focus: unreported` for such a
+A terminal that sends no focus reports keeps the client's focus `unreported`.
+A signal on the pane you type into then makes it wait, but your own client
+does not mark that pane: its border, its tab, its tray tile and the count stay
+plain. Every other client marks it, and the notification still posts. Your
+client marks it from your terminal's first focus report on. `koshi inspect client` shows `terminal_focus: unreported` for such a
 terminal. In tmux, turn focus reports on with `set -g focus-events on`.
 
 The mark comes before every other border color: a waiting pane that has the
 focus or the pointer shows the attention color. `koshi list-panes` names the
-reason each pane waits in its `attention` column ([cli.md](cli.md)).
+reason each pane shows in its `attention` column ([cli.md](cli.md)).
 
-A pane that starts to wait, or waits with a new reason, also posts one
-notification to the session. Every attached client lists it in its
-notification center ([`notifications`](#notifications)). A bell posts no
-notification. The text reads `<place> › <pane> · <what>`:
+Each reason a pane takes also posts one notification to the session. Every
+attached client lists it in its notification center
+([`notifications`](#notifications)). A bell posts no notification. The
+notification's header reads `<pane> · <level>`, and its text reads
+`<place> · <what>`:
 
+- `<pane>` is the title on the pane's border, or `pane …a1b2` (the last four
+  hex digits of the pane id) when the pane has no title. The header drops
+  every `[` and `]` of it, so only koshi's own notifications read `[Koshi]`.
 - `<place>` is the name of the tab that holds the pane, or `floating` for a
   floating pane.
-- `<pane>` is the title on the pane's border, or `pane …a1b2` (the last four
-  hex digits of the pane id) when the pane has no title.
 - `<what>` is what the program sent:
 
 | Reason | Level | `<what>` |
@@ -284,9 +321,9 @@ has one.
 Examples:
 
 ```text
-agents › pane …a1b2 · codex: blocked (question) — Which branch?
-build › cargo test · failed — exit 101 after 2m 14s
-floating › pane …09f3 · Claude Code: Waiting for input
+pane …a1b2 · Warning     agents · codex: blocked (question) — Which branch?
+cargo test · Warning      build · failed — exit 101 after 2m 14s
+pane …09f3 · Info         floating · Claude Code: Waiting for input
 ```
 
 A pane posts each reason at most once between two visits. A visit is one of
@@ -297,7 +334,7 @@ times while nobody visits the pane posts one notification. A visit, then
 
 Example: a program writes `BEL` and `ESC ] 9 ; tests passed ESC \` 500 times
 in one write. Each client receives one start of a wait, with the reason
-`Notify`.
+`Notify`, and the pane keeps the bell beneath it.
 
 A key set to `#false` drops new signals of its kind. A pane that already waits
 keeps waiting. A value that is not a boolean is skipped with a warning, and the
@@ -370,8 +407,9 @@ A program in a pane can copy text to the clipboard in two ways:
 
 This block decides whether koshi passes those copies on to your terminal. The
 session reads it: the session server takes it from the `koshi.kdl` it read when
-the session started, and reads it again when the session restarts into a new
-build, such as the one `koshi update` starts.
+the session started, reads it again each time `koshi.kdl` changes, and reads it
+again when the session restarts into a new build, such as the one `koshi update`
+starts.
 
 With `allow #false`, the default, an `OSC 52` copy reaches no clipboard, and a
 clipboard tool runs as it does outside koshi.
@@ -683,13 +721,14 @@ Example: a panic at 2026-08-08 12:00:00 UTC writes `crash-1786190400.txt`.
 Self-update settings. Each installed koshi reads these from its own
 `koshi.kdl`. `koshi update` installs a newer release the way that koshi was
 installed: a Homebrew install runs `brew upgrade`, and a build from source
-downloads nothing. A bad value here drops the whole `koshi.kdl` for that
-launch. The log names every problem of the file in file order, each with its
+downloads nothing. A bad value here drops the whole `koshi.kdl`: a koshi that starts
+runs on the built-in defaults, and a running koshi keeps the settings it runs
+on. The log names every problem of the file in file order, each with its
 line and column, joined by `; `. `frobnicate #true` on line 2 and `update {
 auto-check "yes" }` on line 5 give ``koshi.kdl not applied (<path>): line 2,
 column 1: ignored unknown key `frobnicate`; did you mean `update`?; line 5,
 column 10: invalid config key `update.auto-check`: expected a boolean (#true or
-#false); using defaults``. `koshi config check` names the same problems.
+#false)``. `koshi config check` names the same problems.
 
 | Key | Value / type | Default | Since |
 |---|---|---|---|

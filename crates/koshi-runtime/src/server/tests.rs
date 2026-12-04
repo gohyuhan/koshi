@@ -447,6 +447,7 @@ fn every_fresh_client_takes_the_label_its_origin_and_grant_identity_give() {
                 None,
                 active_tab_id,
                 None,
+                true,
                 SystemTime::UNIX_EPOCH,
                 client_origin,
                 granted_identity,
@@ -497,6 +498,7 @@ fn every_fresh_client_takes_the_label_its_origin_and_grant_identity_give() {
         None,
         active_tab_id,
         None,
+        true,
         SystemTime::UNIX_EPOCH,
         ClientOrigin::Remote {
             has_whole_machine_grant: false,
@@ -551,6 +553,7 @@ fn detaching_a_client_leaves_the_server_healthy_with_panes_alive() {
         None,
         active_tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -1819,6 +1822,7 @@ fn an_attach_claiming_a_carried_client_keeps_its_id_zoom_focus_and_tab() {
             REMOTE_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -1854,11 +1858,13 @@ fn handle_ipc_attach_lists_every_pane_the_session_holds_with_whether_it_waits() 
         .expect("the booted session")
         .set_pane_attention(
             pane_id,
-            Some(Attention {
-                raised_at: SystemTime::UNIX_EPOCH,
-                reason: AttentionReason::Bell,
-                withdrawable_notification_id: None,
-            }),
+            Some(Attention::from_pending_reason(
+                SystemTime::UNIX_EPOCH,
+                koshi_core::attention::PendingAttentionReason {
+                    reason: AttentionReason::Bell,
+                    withdrawable_notification_id: None,
+                },
+            )),
         );
 
     let attachment = server
@@ -1868,6 +1874,7 @@ fn handle_ipc_attach_lists_every_pane_the_session_holds_with_whether_it_waits() 
             REMOTE_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -1899,6 +1906,7 @@ fn handle_ipc_attach_echoes_the_stored_pane_area() {
             REMOTE_VIEWPORT_SIZE,
             Some(PaneArea::Starving),
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -1917,6 +1925,7 @@ fn handle_ipc_attach_echoes_the_stored_pane_area() {
             REMOTE_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -1942,6 +1951,7 @@ fn an_attach_claiming_a_client_this_session_does_not_hold_mints_a_new_one() {
             REMOTE_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -1978,6 +1988,7 @@ fn an_attach_claiming_a_client_a_connection_is_streaming_for_mints_a_new_one() {
             TEST_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -1996,6 +2007,7 @@ fn an_attach_claiming_a_client_a_connection_is_streaming_for_mints_a_new_one() {
             REMOTE_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -2059,6 +2071,7 @@ fn an_attach_naming_no_client_to_come_back_as_mints_one_on_the_first_tab() {
             REMOTE_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -2185,6 +2198,7 @@ fn attach_from_origin_with_lost_answer(
             TEST_VIEWPORT_SIZE,
             None,
             None,
+            true,
             attached_at,
             client_origin,
             granted_identity,
@@ -2301,6 +2315,7 @@ fn a_re_attach_keeps_its_index_and_label_whatever_saved_view_it_names() {
         None,
         booted_tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -2571,6 +2586,7 @@ fn a_client_awaiting_its_reconnect_keeps_its_index_from_fresh_clients_and_takes_
             TEST_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -2625,7 +2641,7 @@ fn a_token_takes_back_the_tab_focus_zoom_and_scroll_the_client_left() {
         detached_at,
     );
 
-    assert_ne!(returning_attachment.client_id, leaving_attachment.client_id);
+    assert_eq!(returning_attachment.client_id, leaving_attachment.client_id);
     let client = server.session_by_id[&session_id]
         .clients
         .get_client_by_id(returning_attachment.client_id)
@@ -2731,6 +2747,8 @@ fn a_restored_view_announces_the_focus_it_puts_back() {
     server.save_client_view(leaving_attachment.client_id, detached_at);
     let _ = server.handle_client_detach(leaving_attachment.client_id);
 
+    let recorded_focus_count_before_return =
+        list_recorded_pane_focus(&server, leaving_attachment.client_id).len();
     let returning_attachment = attach_with_token(
         &mut server,
         Some(leaving_attachment.resume_token),
@@ -2738,7 +2756,8 @@ fn a_restored_view_announces_the_focus_it_puts_back() {
     );
 
     assert_eq!(
-        list_recorded_pane_focus(&server, returning_attachment.client_id),
+        list_recorded_pane_focus(&server, returning_attachment.client_id)
+            [recorded_focus_count_before_return..],
         vec![
             (Some(booted_tab_id), root_pane_id),
             (Some(booted_tab_id), split_pane_id),
@@ -2789,6 +2808,8 @@ fn a_token_takes_back_the_floating_view_and_the_floating_pane_that_takes_the_inp
     server.save_client_view(leaving_attachment.client_id, detached_at);
     let _ = server.handle_client_detach(leaving_attachment.client_id);
 
+    let recorded_focus_count_before_return =
+        list_recorded_pane_focus(&server, leaving_attachment.client_id).len();
     let returning_attachment = attach_with_token(
         &mut server,
         Some(leaving_attachment.resume_token),
@@ -2846,7 +2867,8 @@ fn a_token_takes_back_the_floating_view_and_the_floating_pane_that_takes_the_inp
         Some(focused_pane_id)
     );
     assert_eq!(
-        list_recorded_pane_focus(&server, returning_attachment.client_id),
+        list_recorded_pane_focus(&server, returning_attachment.client_id)
+            [recorded_focus_count_before_return..],
         vec![(Some(booted_tab_id), root_pane_id), (None, focused_pane_id),],
         "the attach lands on the tab's pane, then the restored floating pane takes the input"
     );
@@ -3303,6 +3325,7 @@ fn an_attach_that_finds_no_session_spends_no_token() {
         TEST_VIEWPORT_SIZE,
         None,
         None,
+        true,
         now,
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -3425,6 +3448,7 @@ fn closing_the_grace_window_detaches_only_the_clients_that_never_came_back() {
             TEST_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -3781,6 +3805,7 @@ fn after_a_swap_a_carried_client_comes_back_only_with_the_token_its_last_attach_
             REMOTE_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Remote {
                 has_whole_machine_grant: false,
@@ -3799,6 +3824,7 @@ fn after_a_swap_a_carried_client_comes_back_only_with_the_token_its_last_attach_
             REMOTE_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Remote {
                 has_whole_machine_grant: false,
@@ -3829,6 +3855,7 @@ fn after_a_swap_a_carried_client_comes_back_only_with_the_token_its_last_attach_
             TEST_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -3871,6 +3898,7 @@ fn after_a_swap_a_carried_client_with_no_token_hash_is_not_handed_back_by_its_id
             TEST_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -4005,6 +4033,7 @@ fn a_carried_client_whose_tab_is_gone_is_taken_over_by_its_token_and_keeps_its_v
             TEST_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -4015,7 +4044,7 @@ fn a_carried_client_whose_tab_is_gone_is_taken_over_by_its_token_and_keeps_its_v
         )
         .expect("the session mints a client");
 
-    assert_ne!(attachment.client_id, client_id);
+    assert_eq!(attachment.client_id, client_id);
     assert_eq!(server.client_ids_awaiting_reconnect, HashSet::new());
     let clients = &server.session_by_id[&session_id].clients;
     assert_eq!(clients.count_clients(), 1);
@@ -4045,6 +4074,7 @@ fn a_token_proven_claim_on_a_client_a_connection_is_streaming_for_takes_that_cli
             TEST_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             ClientOrigin::Remote {
                 has_whole_machine_grant: false,
@@ -5542,6 +5572,7 @@ fn claim_client_from_origin(
             TEST_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::now(),
             client_origin,
             None,
@@ -5609,7 +5640,7 @@ fn a_resume_claim_and_a_token_takeover_of_a_record_awaiting_its_reattach_post_no
     );
 
     assert_eq!(claimed_bob_attachment.client_id, bob_attachment.client_id);
-    assert_ne!(
+    assert_eq!(
         carol_takeover_attachment.client_id,
         carol_attachment.client_id
     );

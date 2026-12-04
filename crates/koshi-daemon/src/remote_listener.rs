@@ -777,10 +777,10 @@ fn serve_remote_connection(
             minimum_remote_version,
             maximum_remote_version,
         } => {
-            send_refusal_message(
+            send_version_refusal(
                 &mut writer,
-                &format_version_refusal(minimum_remote_version, maximum_remote_version),
-                None,
+                minimum_remote_version,
+                maximum_remote_version,
                 admission_deadline,
             );
             return;
@@ -800,10 +800,10 @@ fn serve_remote_connection(
         MIN_REMOTE_PROTOCOL_VERSION,
         REMOTE_PROTOCOL_VERSION,
     ) else {
-        send_refusal_message(
+        send_version_refusal(
             &mut writer,
-            &format_version_refusal(minimum_remote_version, maximum_remote_version),
-            None,
+            minimum_remote_version,
+            maximum_remote_version,
             admission_deadline,
         );
         return;
@@ -915,10 +915,10 @@ fn serve_transfer_hello(
         MIN_REMOTE_PROTOCOL_VERSION,
         REMOTE_PROTOCOL_VERSION,
     ) else {
-        send_refusal_message(
+        send_version_refusal(
             &mut writer,
-            &format_version_refusal(minimum_remote_version, maximum_remote_version),
-            None,
+            minimum_remote_version,
+            maximum_remote_version,
             admission_deadline,
         );
         return;
@@ -1013,8 +1013,9 @@ fn serve_transfer_hello(
 /// [`RemoteServerFrame::TransferWaiting`] to `writer`, then block until the
 /// dispatcher hands the place over.
 ///
-/// While the connection waits, a thread peeks at `control_stream` with no
-/// read timeout. The end of the stream, a read error, or a byte the client
+/// While the connection waits, a thread waits on `control_stream` with no
+/// time limit ([`tls::wait_for_socket_byte`]). The end of the stream, a read
+/// error, or a byte the client
 /// sends before the wait ends reports the connection numbered
 /// `remote_connection_id` ended, and the dispatcher drops it, which ends the
 /// wait. After the wait ends, that thread reports nothing and ends at the
@@ -1054,9 +1055,7 @@ fn wait_for_transfer_place(
     let spawn_result = std::thread::Builder::new()
         .name("koshi-transfer-wait".to_string())
         .spawn(move || {
-            let _ = watched_stream.set_read_timeout(None);
-            let mut peeked_byte = [0u8; 1];
-            let _ = watched_stream.peek(&mut peeked_byte);
+            let _ = tls::wait_for_socket_byte(&watched_stream);
             if !watcher_wait_over.load(Ordering::SeqCst) {
                 report_remote_connection_ended(&watcher_events_sender, remote_connection_id);
             }
@@ -1622,6 +1621,34 @@ fn send_refusal_message(
         &RemoteServerFrame::Refused {
             message: refusal_message.to_string(),
             remote_protocol_version: settled_remote_protocol_version,
+            server_remote_protocol_versions: None,
+        },
+    );
+}
+
+/// Write one [`RemoteServerFrame::Refused`] frame carrying
+/// [`format_version_refusal`] for the caller's range and this build's range
+/// as `server_remote_protocol_versions`, giving the write until
+/// `refusal_deadline`.
+fn send_version_refusal(
+    writer: &mut (impl Write + Deadlined),
+    caller_minimum_remote_version: u32,
+    caller_maximum_remote_version: u32,
+    refusal_deadline: Instant,
+) {
+    writer.set_deadline(Some(refusal_deadline));
+    let _ = send_remote_frame(
+        writer,
+        &RemoteServerFrame::Refused {
+            message: format_version_refusal(
+                caller_minimum_remote_version,
+                caller_maximum_remote_version,
+            ),
+            remote_protocol_version: None,
+            server_remote_protocol_versions: Some((
+                MIN_REMOTE_PROTOCOL_VERSION,
+                REMOTE_PROTOCOL_VERSION,
+            )),
         },
     );
 }

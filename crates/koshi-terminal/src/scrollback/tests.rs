@@ -12,7 +12,6 @@ use koshi_test_support::output_workloads::{
 use crate::engine::TerminalEngine;
 use crate::grid::state::tests::{build_line_cells, build_padded_line_cells};
 use crate::grid::state::{Cell, RowEnd, RowMetadata};
-use crate::row_encoding::compute_text_byte_count;
 use crate::style::Style;
 
 impl Scrollback {
@@ -37,6 +36,22 @@ fn build_row_snapshot(row_cells: &[Cell], row_metadata: RowMetadata) -> Arc<RowS
         row_metadata,
         Vec::new(),
     ))
+}
+
+/// The bytes a push charges for the hard-ended line `line_text`.
+fn compute_line_byte_count(line_text: &str) -> usize {
+    build_row_snapshot(&build_line_cells(line_text), RowMetadata::default())
+        .compute_history_byte_count()
+}
+
+/// The bytes a push charges for the hard-ended line `line_text` padded with
+/// default blanks to `column_count` cells.
+fn compute_padded_line_byte_count(line_text: &str, column_count: usize) -> usize {
+    build_row_snapshot(
+        &build_padded_line_cells(line_text, column_count),
+        RowMetadata::default(),
+    )
+    .compute_history_byte_count()
 }
 
 /// Replace the retained rows with `retained_lines`, encoded, with the current
@@ -78,35 +93,6 @@ fn a_new_buffer_is_empty() {
 }
 
 #[test]
-fn a_line_counts_base_and_combining_characters_as_utf8_lengths() {
-    // 'a' (1 byte) + '世' (3 bytes) + 'e' carrying a combining acute (1 + 2).
-    let mut accented_character_cell = Cell::from_character('e', 1, Style::default());
-    accented_character_cell.push_combining('\u{0301}'); // U+0301, two UTF-8 bytes
-    let line_cells = vec![
-        Cell::from_character('a', 1, Style::default()),
-        Cell::from_character('世', 2, Style::default()),
-        accented_character_cell,
-    ];
-    let mut scrollback = build_bounded_scrollback(10, 1000);
-    scrollback.push_row_cells(&line_cells, RowMetadata::default());
-    assert_eq!(scrollback.retained_byte_count, 1 + 3 + (1 + 2));
-}
-
-#[test]
-fn a_line_counts_no_byte_for_a_wide_glyph_continuation_placeholder() {
-    // A wide glyph occupies two cells: a width-2 base carrying '世' (3 bytes)
-    // and a width-0 continuation placeholder (a blank space). Only the base
-    // carries text; the placeholder adds nothing.
-    let line_cells = vec![
-        Cell::from_character('世', 2, Style::default()),
-        Cell::from_character(' ', 0, Style::default()),
-    ];
-    let mut scrollback = build_bounded_scrollback(10, 1000);
-    scrollback.push_row_cells(&line_cells, RowMetadata::default());
-    assert_eq!(scrollback.retained_byte_count, 3); // the space placeholder is skipped
-}
-
-#[test]
 fn pushing_within_both_caps_retains_every_row_in_order() {
     let mut scrollback = build_bounded_scrollback(10, 1000);
     scrollback.push_row_cells(&build_line_cells("one"), RowMetadata::default());
@@ -117,7 +103,12 @@ fn pushing_within_both_caps_retains_every_row_in_order() {
         list_line_texts(scrollback.list_retained_lines()),
         vec!["one", "two", "three"]
     );
-    assert_eq!(scrollback.retained_byte_count, 3 + 3 + 5);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        compute_line_byte_count("one")
+            + compute_line_byte_count("two")
+            + compute_line_byte_count("three")
+    );
 }
 
 #[test]
@@ -132,14 +123,19 @@ fn exceeding_the_line_cap_drops_oldest_first() {
         list_line_texts(scrollback.list_retained_lines()),
         vec!["L1", "L2", "L3"]
     );
-    assert_eq!(scrollback.retained_byte_count, 6); // three two-byte rows remain
+    assert_eq!(
+        scrollback.retained_byte_count,
+        compute_line_byte_count("L1")
+            + compute_line_byte_count("L2")
+            + compute_line_byte_count("L3")
+    );
 }
 
 #[test]
 fn exceeding_the_byte_cap_drops_oldest_until_within_budget() {
-    // Four-byte rows, a ten-byte cap: a third row pushes the total to 12 and
-    // forces exactly one drop back to 8.
-    let mut scrollback = build_bounded_scrollback(100_000, 10);
+    // Equal rows, a cap one byte over two of them: a third row forces exactly
+    // one drop.
+    let mut scrollback = build_bounded_scrollback(100_000, 2 * compute_line_byte_count("aaaa") + 1);
     scrollback.push_row_cells(&build_line_cells("aaaa"), RowMetadata::default());
     scrollback.push_row_cells(&build_line_cells("bbbb"), RowMetadata::default());
     scrollback.push_row_cells(&build_line_cells("cccc"), RowMetadata::default());
@@ -148,29 +144,36 @@ fn exceeding_the_byte_cap_drops_oldest_until_within_budget() {
         list_line_texts(scrollback.list_retained_lines()),
         vec!["bbbb", "cccc"]
     );
-    assert_eq!(scrollback.retained_byte_count, 8);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        2 * compute_line_byte_count("aaaa")
+    );
 }
 
 #[test]
 fn a_lone_row_larger_than_the_byte_cap_is_kept_not_dropped() {
     // The `len > 1` guard means the byte cap never empties the buffer: a single
     // oversized row is retained even though it busts the budget.
-    let mut scrollback = build_bounded_scrollback(100_000, 2);
+    let mut scrollback =
+        build_bounded_scrollback(100_000, compute_line_byte_count("oversized") - 1);
     scrollback.push_row_cells(&build_line_cells("oversized"), RowMetadata::default());
     assert_eq!(scrollback.get_retained_line_count(), 1);
-    assert_eq!(scrollback.retained_byte_count, 9);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        compute_line_byte_count("oversized")
+    );
 }
 
 #[test]
 fn a_subsequent_push_drops_the_retained_oversized_row() {
     // With a second row present the guard no longer applies: the oversized
     // row is dropped and the total falls back under the cap.
-    let mut scrollback = build_bounded_scrollback(100_000, 2);
-    scrollback.push_row_cells(&build_line_cells("oversized"), RowMetadata::default()); // 9 bytes, kept by the guard
-    scrollback.push_row_cells(&build_line_cells("x"), RowMetadata::default()); // 1 byte: total 10, len 2 -> drop the front
+    let mut scrollback = build_bounded_scrollback(100_000, compute_line_byte_count("x"));
+    scrollback.push_row_cells(&build_line_cells("oversized"), RowMetadata::default());
+    scrollback.push_row_cells(&build_line_cells("x"), RowMetadata::default());
     assert_eq!(scrollback.get_retained_line_count(), 1);
     assert_eq!(list_line_texts(scrollback.list_retained_lines()), vec!["x"]);
-    assert_eq!(scrollback.retained_byte_count, 1);
+    assert_eq!(scrollback.retained_byte_count, compute_line_byte_count("x"));
 }
 
 #[test]
@@ -191,12 +194,7 @@ fn retained_byte_count_stays_equal_to_the_sum_of_retained_rows() {
     let expected_retained_byte_count: usize = scrollback
         .list_retained_lines()
         .iter()
-        .map(|row_snapshot| {
-            compute_text_byte_count(
-                &row_snapshot.decode_row_cells(),
-                row_snapshot.get_row_metadata().row_end,
-            )
-        })
+        .map(|row_snapshot| row_snapshot.compute_history_byte_count())
         .sum();
     assert_eq!(scrollback.retained_byte_count, expected_retained_byte_count);
 }
@@ -204,9 +202,9 @@ fn retained_byte_count_stays_equal_to_the_sum_of_retained_rows() {
 #[test]
 fn a_one_line_cap_keeps_only_the_newest_row() {
     let mut scrollback = build_bounded_scrollback(1, 100_000); // every push past the first drops one row
-    scrollback.push_row_cells(&build_line_cells("aa"), RowMetadata::default()); // 2 bytes
-    scrollback.push_row_cells(&build_line_cells("bbb"), RowMetadata::default()); // 3 bytes, drops "aa"
-    scrollback.push_row_cells(&build_line_cells("c"), RowMetadata::default()); // 1 byte, drops "bbb"
+    scrollback.push_row_cells(&build_line_cells("aa"), RowMetadata::default());
+    scrollback.push_row_cells(&build_line_cells("bbb"), RowMetadata::default()); // drops "aa"
+    scrollback.push_row_cells(&build_line_cells("c"), RowMetadata::default()); // drops "bbb"
     assert_eq!(scrollback.get_retained_line_count(), 1);
     assert_eq!(list_line_texts(scrollback.list_retained_lines()), vec!["c"]);
 }
@@ -216,7 +214,10 @@ fn clear_scrollback_empties_the_buffer_and_zeroes_the_byte_count() {
     let mut scrollback = build_bounded_scrollback(10, 100_000);
     scrollback.push_row_cells(&build_line_cells("aa"), RowMetadata::default());
     scrollback.push_row_cells(&build_line_cells("bbb"), RowMetadata::default());
-    assert_eq!(scrollback.retained_byte_count, 5);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        compute_line_byte_count("aa") + compute_line_byte_count("bbb")
+    );
 
     scrollback.clear_scrollback();
     assert_eq!(scrollback.get_retained_line_count(), 0);
@@ -239,7 +240,7 @@ fn total_pushed_line_count_counts_every_push_and_survives_clear_scrollback() {
 }
 
 #[test]
-fn a_hard_row_counts_only_its_text_and_decodes_to_its_padded_width() {
+fn a_hard_row_decodes_to_its_padded_width() {
     let mut scrollback = build_bounded_scrollback(10, 1_000_000);
     scrollback.push_row_cells(
         &build_padded_line_cells("README.md", 200),
@@ -250,7 +251,6 @@ fn a_hard_row_counts_only_its_text_and_decodes_to_its_padded_width() {
         list_line_texts(scrollback.list_retained_lines()),
         vec!["README.md".to_string()]
     );
-    assert_eq!(scrollback.retained_byte_count, 9);
     assert_eq!(
         scrollback.list_retained_lines()[0].decode_row_cells(),
         build_padded_line_cells("README.md", 200)
@@ -328,7 +328,6 @@ fn a_background_colored_blank_is_content_and_survives() {
         scrollback.list_retained_lines()[0].decode_text_cells(),
         expected_line_cells
     );
-    assert_eq!(scrollback.retained_byte_count, 3);
 }
 
 #[test]
@@ -351,11 +350,10 @@ fn a_wide_glyphs_continuation_cell_is_content_and_survives() {
             Cell::from_character(' ', 0, Style::default()),
         ]
     );
-    assert_eq!(scrollback.retained_byte_count, 3);
 }
 
 #[test]
-fn a_row_of_nothing_but_padding_counts_no_byte_and_is_still_a_line() {
+fn a_blank_line_counts_its_stored_bytes_and_a_fixed_cost() {
     let mut scrollback = build_bounded_scrollback(10, 1_000_000);
     scrollback.push_row_cells(&build_padded_line_cells("", 200), RowMetadata::default());
 
@@ -363,14 +361,26 @@ fn a_row_of_nothing_but_padding_counts_no_byte_and_is_still_a_line() {
         list_line_texts(scrollback.list_retained_lines()),
         vec![String::new()]
     );
-    assert_eq!(scrollback.retained_byte_count, 0);
-    assert_eq!(scrollback.get_retained_line_count(), 1); // the blank line itself is still a line
+    let blank_line_byte_count = compute_padded_line_byte_count("", 200);
+    assert!(blank_line_byte_count > std::mem::size_of::<RowSnapshot>());
+    assert_eq!(scrollback.retained_byte_count, blank_line_byte_count);
+}
+
+#[test]
+fn the_byte_cap_bounds_a_flood_of_blank_lines() {
+    let blank_line_byte_count = compute_padded_line_byte_count("", 200);
+    let mut scrollback = build_bounded_scrollback(100_000, 3 * blank_line_byte_count);
+    for _push_number in 1..=1000 {
+        scrollback.push_row_cells(&build_padded_line_cells("", 200), RowMetadata::default());
+    }
+    assert_eq!(scrollback.get_retained_line_count(), 3);
+    assert_eq!(scrollback.retained_byte_count, 3 * blank_line_byte_count);
+    assert_eq!(scrollback.get_total_pushed_line_count(), 1000);
 }
 
 #[test]
 fn a_reflow_rebuild_counts_bytes_the_same_way_a_push_does() {
-    // A replacement counts a hard-ended row without its padding, the same way
-    // a push does, and a soft row whole.
+    // A replacement charges each row what a push of the same row charges.
     let mut scrollback = build_bounded_scrollback(10, 1_000_000);
     replace_retained_lines(
         &mut scrollback,
@@ -386,7 +396,18 @@ fn a_reflow_rebuild_counts_bytes_the_same_way_a_push_does() {
         ],
     );
 
-    assert_eq!(scrollback.retained_byte_count, 3 + 200);
+    assert_eq!(
+        scrollback.list_retained_lines()[0].compute_history_byte_count(),
+        compute_padded_line_byte_count("one", 200)
+    );
+    assert_eq!(
+        scrollback.retained_byte_count,
+        scrollback
+            .list_retained_lines()
+            .iter()
+            .map(|row_snapshot| row_snapshot.compute_history_byte_count())
+            .sum::<usize>()
+    );
     assert_eq!(
         list_line_texts(scrollback.list_retained_lines()),
         vec!["one".to_string(), format!("ab{}", " ".repeat(198))]
@@ -394,15 +415,14 @@ fn a_reflow_rebuild_counts_bytes_the_same_way_a_push_does() {
 }
 
 #[test]
-fn the_byte_cap_counts_only_the_text_of_a_padded_hard_row() {
-    // The cap counts retained characters: a 200-column row of `hi` charges 2,
-    // and ten of them fit a cap of 20.
-    let mut scrollback = build_bounded_scrollback(1000, 20);
+fn the_byte_cap_charges_each_padded_hard_row_its_stored_bytes() {
+    let line_byte_count = compute_padded_line_byte_count("hi", 200);
+    let mut scrollback = build_bounded_scrollback(1000, 4 * line_byte_count);
     for _push_number in 1..=10 {
         scrollback.push_row_cells(&build_padded_line_cells("hi", 200), RowMetadata::default());
     }
-    assert_eq!(scrollback.get_retained_line_count(), 10);
-    assert_eq!(scrollback.retained_byte_count, 20);
+    assert_eq!(scrollback.get_retained_line_count(), 4);
+    assert_eq!(scrollback.retained_byte_count, 4 * line_byte_count);
 }
 
 #[test]
@@ -535,11 +555,14 @@ fn from_scrollback_limit_copies_both_caps_from_the_limit() {
 }
 
 #[test]
-fn pushing_an_empty_row_counts_a_line_of_zero_bytes() {
+fn pushing_an_empty_row_charges_its_stored_bytes() {
     let mut scrollback = build_bounded_scrollback(10, 1000);
     scrollback.push_row_cells(&[], RowMetadata::default());
     assert_eq!(scrollback.get_retained_line_count(), 1);
-    assert_eq!(scrollback.retained_byte_count, 0);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        build_row_snapshot(&[], RowMetadata::default()).compute_history_byte_count()
+    );
     assert_eq!(scrollback.get_total_pushed_line_count(), 1);
     assert_eq!(
         list_line_texts(scrollback.list_retained_lines()),
@@ -549,18 +572,24 @@ fn pushing_an_empty_row_counts_a_line_of_zero_bytes() {
 
 #[test]
 fn a_retained_byte_count_exactly_at_the_cap_keeps_every_row() {
-    let mut scrollback = build_bounded_scrollback(100, 8);
+    let mut scrollback = build_bounded_scrollback(100, 2 * compute_line_byte_count("aaaa"));
     scrollback.push_row_cells(&build_line_cells("aaaa"), RowMetadata::default());
-    scrollback.push_row_cells(&build_line_cells("bbbb"), RowMetadata::default()); // total 8: at the cap, not past it
+    scrollback.push_row_cells(&build_line_cells("bbbb"), RowMetadata::default()); // at the cap, not past it
     assert_eq!(scrollback.get_retained_line_count(), 2);
-    assert_eq!(scrollback.retained_byte_count, 8);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        2 * compute_line_byte_count("aaaa")
+    );
 
-    scrollback.push_row_cells(&build_line_cells("c"), RowMetadata::default()); // total 9: one past, drops "aaaa"
+    scrollback.push_row_cells(&build_line_cells("c"), RowMetadata::default()); // past the cap, drops "aaaa"
     assert_eq!(
         list_line_texts(scrollback.list_retained_lines()),
         vec!["bbbb", "c"]
     );
-    assert_eq!(scrollback.retained_byte_count, 5);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        compute_line_byte_count("bbbb") + compute_line_byte_count("c")
+    );
 }
 
 #[test]
@@ -573,28 +602,21 @@ fn a_row_count_exactly_at_the_line_cap_keeps_every_row() {
 
 #[test]
 fn one_push_can_drop_for_the_line_cap_and_then_the_byte_cap() {
-    let mut scrollback = build_bounded_scrollback(2, 2);
+    let mut scrollback = build_bounded_scrollback(
+        2,
+        compute_line_byte_count("a") + compute_line_byte_count("b"),
+    );
     scrollback.push_row_cells(&build_line_cells("a"), RowMetadata::default());
-    scrollback.push_row_cells(&build_line_cells("b"), RowMetadata::default()); // len 2, bytes 2: both caps hold
-    scrollback.push_row_cells(&build_line_cells("cc"), RowMetadata::default()); // len 3 drops "a"; bytes 3 then drops "b"
+    scrollback.push_row_cells(&build_line_cells("b"), RowMetadata::default()); // len 2, both caps hold
+    scrollback.push_row_cells(&build_line_cells("cc"), RowMetadata::default()); // len 3 drops "a"; the byte cap then drops "b"
     assert_eq!(
         list_line_texts(scrollback.list_retained_lines()),
         vec!["cc"]
     );
-    assert_eq!(scrollback.retained_byte_count, 2);
-}
-
-#[test]
-fn a_soft_row_charges_its_padding_against_the_byte_cap() {
-    let mut scrollback = build_bounded_scrollback(10, 1_000_000);
-    scrollback.push_row_cells(
-        &build_padded_line_cells("ab", 6),
-        RowMetadata {
-            row_end: RowEnd::Soft,
-            has_prompt_mark: false,
-        },
+    assert_eq!(
+        scrollback.retained_byte_count,
+        compute_line_byte_count("cc")
     );
-    assert_eq!(scrollback.retained_byte_count, 6);
 }
 
 #[test]
@@ -611,7 +633,10 @@ fn replacing_with_fewer_rows_leaves_total_pushed_line_count_unchanged() {
         list_line_texts(scrollback.list_retained_lines()),
         vec!["only"]
     );
-    assert_eq!(scrollback.retained_byte_count, 4);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        compute_line_byte_count("only")
+    );
     assert_eq!(scrollback.get_total_pushed_line_count(), 3);
 }
 
@@ -631,7 +656,10 @@ fn replacing_with_more_rows_grows_total_pushed_line_count_by_the_difference() {
         list_line_texts(scrollback.list_retained_lines()),
         vec!["a", "b", "c"]
     );
-    assert_eq!(scrollback.retained_byte_count, 3);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        3 * compute_line_byte_count("a")
+    );
     assert_eq!(scrollback.get_total_pushed_line_count(), 3);
 }
 
@@ -651,14 +679,17 @@ fn replacing_past_the_line_cap_evicts_the_oldest() {
         list_line_texts(scrollback.list_retained_lines()),
         vec!["c", "dd"]
     );
-    assert_eq!(scrollback.retained_byte_count, 3);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        compute_line_byte_count("c") + compute_line_byte_count("dd")
+    );
     // The increase is counted after eviction: two rows retained, none before.
     assert_eq!(scrollback.get_total_pushed_line_count(), 2);
 }
 
 #[test]
 fn replacing_past_the_byte_cap_keeps_the_newest_rows_within_budget() {
-    let mut scrollback = build_bounded_scrollback(100, 4);
+    let mut scrollback = build_bounded_scrollback(100, 2 * compute_line_byte_count("bb"));
     replace_retained_lines(
         &mut scrollback,
         vec![
@@ -671,7 +702,10 @@ fn replacing_past_the_byte_cap_keeps_the_newest_rows_within_budget() {
         list_line_texts(scrollback.list_retained_lines()),
         vec!["bb", "cc"]
     );
-    assert_eq!(scrollback.retained_byte_count, 4);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        2 * compute_line_byte_count("bb")
+    );
 }
 
 #[test]
@@ -721,7 +755,10 @@ fn a_push_after_clear_scrollback_starts_the_retained_byte_count_from_zero() {
         list_line_texts(scrollback.list_retained_lines()),
         vec!["de"]
     );
-    assert_eq!(scrollback.retained_byte_count, 2);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        compute_line_byte_count("de")
+    );
     assert_eq!(scrollback.get_total_pushed_line_count(), 2);
 }
 
@@ -759,7 +796,25 @@ fn a_buffer_with_drops_round_trips_through_serde_field_for_field() {
     assert_eq!(restored_scrollback, scrollback);
     assert_eq!(restored_scrollback.maximum_line_count, 2);
     assert_eq!(restored_scrollback.maximum_byte_count, 1000);
-    assert_eq!(restored_scrollback.retained_byte_count, 7);
+    assert_eq!(
+        restored_scrollback.retained_byte_count,
+        build_row_snapshot(
+            &build_line_cells("c"),
+            RowMetadata {
+                row_end: RowEnd::Soft,
+                has_prompt_mark: false,
+            },
+        )
+        .compute_history_byte_count()
+            + build_row_snapshot(
+                &build_line_cells("prompt"),
+                RowMetadata {
+                    row_end: RowEnd::Hard,
+                    has_prompt_mark: true,
+                },
+            )
+            .compute_history_byte_count()
+    );
     assert_eq!(restored_scrollback.get_total_pushed_line_count(), 4);
 }
 
@@ -788,9 +843,8 @@ fn a_stored_buffer_carrying_a_dropped_line_count_key_still_reads() {
 
 #[test]
 fn a_stored_retained_byte_count_that_does_not_match_the_rows_is_recomputed() {
-    // The byte total is derived from the rows on the way in: a stored total
-    // of 0 reads back as the rows' 3 bytes, and the first eviction subtracts
-    // from 3.
+    // The byte total is derived from the rows on the way in: a stored total of
+    // 0 reads back as the row's own count.
     let mut scrollback = build_bounded_scrollback(1, 1_000_000);
     scrollback.push_row_cells(&build_line_cells("abc"), RowMetadata::default());
     let mut serialized_scrollback =
@@ -799,11 +853,17 @@ fn a_stored_retained_byte_count_that_does_not_match_the_rows_is_recomputed() {
 
     let mut restored_scrollback: Scrollback =
         serde_json::from_value(serialized_scrollback).expect("scrollback deserializes");
-    assert_eq!(restored_scrollback.retained_byte_count, 3);
+    assert_eq!(
+        restored_scrollback.retained_byte_count,
+        compute_line_byte_count("abc")
+    );
 
     restored_scrollback.push_row_cells(&build_line_cells("d"), RowMetadata::default());
 
-    assert_eq!(restored_scrollback.retained_byte_count, 1);
+    assert_eq!(
+        restored_scrollback.retained_byte_count,
+        compute_line_byte_count("d")
+    );
     assert_eq!(
         list_line_texts(restored_scrollback.list_retained_lines()),
         vec!["d"]
@@ -831,7 +891,10 @@ fn stored_rows_over_the_line_cap_are_dropped_on_the_way_in() {
         vec!["ccc", "dddd"]
     );
     assert_eq!(restored_scrollback.get_retained_line_count(), 2);
-    assert_eq!(restored_scrollback.retained_byte_count, 7);
+    assert_eq!(
+        restored_scrollback.retained_byte_count,
+        compute_line_byte_count("ccc") + compute_line_byte_count("dddd")
+    );
     assert_eq!(restored_scrollback.get_total_pushed_line_count(), 4);
 }
 
@@ -843,7 +906,8 @@ fn stored_rows_over_the_byte_cap_are_dropped_on_the_way_in() {
     }
     let mut serialized_scrollback =
         serde_json::to_value(&scrollback).expect("scrollback serializes");
-    serialized_scrollback["maximum_byte_count"] = serde_json::json!(6);
+    serialized_scrollback["maximum_byte_count"] =
+        serde_json::json!(compute_line_byte_count("bbbb") + compute_line_byte_count("cc"));
 
     let restored_scrollback: Scrollback =
         serde_json::from_value(serialized_scrollback).expect("scrollback deserializes");
@@ -852,7 +916,10 @@ fn stored_rows_over_the_byte_cap_are_dropped_on_the_way_in() {
         list_line_texts(restored_scrollback.list_retained_lines()),
         vec!["bbbb", "cc"]
     );
-    assert_eq!(restored_scrollback.retained_byte_count, 6);
+    assert_eq!(
+        restored_scrollback.retained_byte_count,
+        compute_line_byte_count("bbbb") + compute_line_byte_count("cc")
+    );
 }
 
 #[test]
@@ -877,7 +944,7 @@ fn take_retained_lines_empties_the_buffer_and_keeps_total_pushed_line_count() {
 
 #[test]
 fn pushes_after_take_retained_lines_start_from_a_zero_retained_byte_count() {
-    let mut scrollback = build_bounded_scrollback(10, 10);
+    let mut scrollback = build_bounded_scrollback(10, 2 * compute_line_byte_count("1234"));
     scrollback.push_row_cells(&build_line_cells("12345678"), RowMetadata::default());
 
     let _ = scrollback.take_retained_lines();
@@ -888,16 +955,6 @@ fn pushes_after_take_retained_lines_start_from_a_zero_retained_byte_count() {
         list_line_texts(scrollback.list_retained_lines()),
         vec!["1234", "1234"]
     );
-}
-
-/// The heap bytes one history line costs: its slot in the line queue, the
-/// `Arc` allocation that holds the strong count, the weak count and the
-/// snapshot, and the snapshot's own heap bytes.
-fn compute_history_line_heap_byte_count(row_snapshot: &RowSnapshot) -> usize {
-    std::mem::size_of::<Arc<RowSnapshot>>()
-        + 2 * std::mem::size_of::<usize>()
-        + std::mem::size_of::<RowSnapshot>()
-        + row_snapshot.compute_heap_byte_count()
 }
 
 /// The heap bytes the same line costs as cells: its slot in a queue of
@@ -945,7 +1002,7 @@ fn ten_thousand_history_lines_take_a_quarter_of_their_cell_bytes_and_a_tenth_on_
             .list_retained_lines();
         let history_heap_byte_count: usize = retained_lines
             .iter()
-            .map(|row_snapshot| compute_history_line_heap_byte_count(row_snapshot))
+            .map(|row_snapshot| row_snapshot.compute_history_byte_count())
             .sum();
         let history_cell_byte_count: usize = retained_lines
             .iter()
@@ -995,7 +1052,13 @@ fn fitting_lines_pads_a_short_line_cuts_a_long_one_and_keeps_a_fitting_one() {
         &scrollback.list_retained_lines()[2],
         &fitting_line
     ));
-    assert_eq!(scrollback.retained_byte_count, 3 + 5 + 5);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        compute_padded_line_byte_count("abc", 5)
+            + build_row_snapshot(&build_line_cells("abcde"), soft_row_metadata)
+                .compute_history_byte_count()
+            + compute_line_byte_count("vwxyz")
+    );
     assert!(scrollback.has_only_lines_of_column_count(5));
     assert!(!scrollback.has_only_lines_of_column_count(4));
 }
@@ -1021,7 +1084,11 @@ fn fitting_lines_blanks_a_wide_glyph_whose_right_half_falls_past_the_column_coun
             soft_row_metadata
         )])
     );
-    assert_eq!(scrollback.retained_byte_count, 5);
+    assert_eq!(
+        scrollback.retained_byte_count,
+        build_row_snapshot(&build_padded_line_cells("abcd", 5), soft_row_metadata)
+            .compute_history_byte_count()
+    );
 }
 
 #[test]

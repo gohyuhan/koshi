@@ -3,6 +3,8 @@
 //! slots each client shows with their pane content, the per-client invariants
 //! the renderer relies on, and the engine-less and dead-pane paths.
 
+use koshi_core::client::TerminalFocus;
+
 use super::*;
 
 use std::sync::mpsc;
@@ -2343,11 +2345,13 @@ fn a_floating_pane_carries_its_content_at_the_clients_scroll_offset() {
 
 /// A bell attention raised at the Unix epoch.
 fn build_bell_attention() -> Attention {
-    Attention {
-        raised_at: SystemTime::UNIX_EPOCH,
-        reason: AttentionReason::Bell,
-        withdrawable_notification_id: None,
-    }
+    Attention::from_pending_reason(
+        SystemTime::UNIX_EPOCH,
+        koshi_core::attention::PendingAttentionReason {
+            reason: AttentionReason::Bell,
+            withdrawable_notification_id: None,
+        },
+    )
 }
 
 /// Each tab of `render_snapshot`'s tab bar as its name and whether a pane of
@@ -2383,6 +2387,8 @@ fn a_waiting_pane_in_the_viewed_tab_marks_its_snapshot_its_tab_and_the_count_wit
             session.set_pane_attention(pane_id, Some(build_bell_attention())),
             None
         );
+        get_attached_client_mut(&mut session, client_id)
+            .set_terminal_focus(TerminalFocus::Unfocused);
         server.session_by_id.insert(session_id, session);
         if has_terminal_engine {
             server.terminal_engine_by_pane_id.insert(
@@ -2502,6 +2508,7 @@ fn a_waiting_pane_in_a_shown_floating_pane_marks_its_pane_snapshot_and_no_tab() 
         );
     let client = get_attached_client_mut(&mut session, client_id);
     assert!(client.focus_floating_pane(htop_floating_pane_id));
+    client.set_terminal_focus(TerminalFocus::Unfocused);
     let _ = session.set_pane_attention(htop_pane_id, Some(build_bell_attention()));
     server.session_by_id.insert(session_id, session);
 

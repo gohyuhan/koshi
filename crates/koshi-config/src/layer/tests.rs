@@ -1255,3 +1255,60 @@ fn a_file_with_no_file_transfer_block_gives_the_four_defaults() {
         }
     );
 }
+
+#[test]
+fn a_reading_runs_the_parsed_layer_the_defaults_for_an_absent_file_and_the_running_layer_for_a_refused_one(
+) {
+    assert_eq!(
+        ConfigFileReading::Parsed(7).resolve_running_layer(Some(3)),
+        Some(7)
+    );
+    assert_eq!(
+        ConfigFileReading::<u8>::Absent.resolve_running_layer(Some(3)),
+        None
+    );
+    assert_eq!(
+        ConfigFileReading::<u8>::Refused.resolve_running_layer(Some(3)),
+        Some(3)
+    );
+    assert_eq!(
+        ConfigFileReading::<u8>::Refused.resolve_running_layer(None),
+        None
+    );
+}
+
+#[test]
+fn running_layers_keep_a_refused_file_and_drop_an_absent_one() {
+    let keybindings_config_layer = PartialKeybindingsConfig {
+        chord_timeout_ms: Some(900),
+        ..PartialKeybindingsConfig::default()
+    };
+    let theme_config_layer = PartialThemeConfig {
+        theme_name: Some("midnight".to_string()),
+        ..PartialThemeConfig::default()
+    };
+    let running_config_layers = ConfigLayers::from_config_file_layers(
+        None,
+        Some(theme_config_layer.clone()),
+        Some(keybindings_config_layer.clone()),
+    );
+
+    let kept_config_layers = running_config_layers.resolve_running_layers(
+        ConfigFileReading::Absent,
+        ConfigFileReading::Refused,
+        ConfigFileReading::Refused,
+    );
+    let dropped_config_layers = running_config_layers.resolve_running_layers(
+        ConfigFileReading::Absent,
+        ConfigFileReading::Absent,
+        ConfigFileReading::Absent,
+    );
+
+    assert_eq!(kept_config_layers, running_config_layers);
+    assert_eq!(
+        kept_config_layers.find_keybindings_config_layer(),
+        Some(&keybindings_config_layer)
+    );
+    assert_eq!(dropped_config_layers, ConfigLayers::default());
+    assert_eq!(dropped_config_layers.find_keybindings_config_layer(), None);
+}

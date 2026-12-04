@@ -1460,6 +1460,7 @@ impl Uplink {
                                         .saturating_sub(*attempt_start_held_byte_count);
                                     (sent_byte_count as f64 / attempt_duration.as_secs_f64()) as u64
                                 }),
+                            is_resumed: *attempt_start_held_byte_count > 0,
                         }
                     }
                     UploadAttempt::WaitingForLink { .. } => ProgressNote::WaitingForLink,
@@ -1509,6 +1510,9 @@ enum ProgressNote {
     Rate {
         /// Bytes a second.
         byte_rate_per_second: Option<u64>,
+        /// Whether the attempt started with bytes the server held from an
+        /// attempt whose link dropped.
+        is_resumed: bool,
     },
     /// The server holds the connection back: `waiting: 4 transfers from this
     /// token are running`.
@@ -1650,11 +1654,13 @@ fn format_question_card_text(
 
 /// The progress card's text for `upload_subject` going to `session_name`, with
 /// `held_byte_count` of `total_byte_count` bytes held:
-/// `Uploading shot.png to desk · 45% · 2.1 MB/s`. The percentage is
-/// rounded down, and an upload of no bytes reads `100%`. `progress_note` adds
-/// `· 2.1 MB/s`, nothing before the rate is known,
-/// `· waiting: 4 transfers from this token are running`, or
-/// `· waiting for the link`; `Counting` reads `Uploading My Docs to desk ·
+/// `Uploading shot.png to desk · 45% · 2.1 MB/s · 12s left`. The percentage
+/// is rounded down, and an upload of no bytes reads `100%`. `progress_note`
+/// adds `· 2.1 MB/s · 12s left` ([`format_time_left`]), with no time left at
+/// a rate of `0`; before the rate is known, `· resumed after link drop` for
+/// an attempt that resumed and nothing otherwise;
+/// `· waiting: 4 transfers from this token are running`; or
+/// `· waiting for the link`. `Counting` reads `Uploading My Docs to desk ·
 /// counting…`.
 fn format_progress_card_text(
     upload_subject: &str,
@@ -1677,11 +1683,24 @@ fn format_progress_card_text(
     };
     match progress_note {
         ProgressNote::Rate {
+            byte_rate_per_second: Some(0),
+            ..
+        } => format!("{card_head} · {held_percent}% · 0 B/s"),
+        ProgressNote::Rate {
             byte_rate_per_second: Some(byte_rate_per_second),
-        } => format!(
-            "{card_head} · {held_percent}% · {}/s",
-            format_byte_count(byte_rate_per_second)
-        ),
+            ..
+        } => {
+            let left_byte_count = total_byte_count.saturating_sub(held_byte_count);
+            format!(
+                "{card_head} · {held_percent}% · {}/s · {} left",
+                format_byte_count(byte_rate_per_second),
+                format_time_left(left_byte_count.div_ceil(byte_rate_per_second))
+            )
+        }
+        ProgressNote::Rate {
+            byte_rate_per_second: None,
+            is_resumed: true,
+        } => format!("{card_head} · {held_percent}% · resumed after link drop"),
         ProgressNote::TransferWaiting {
             running_transfer_count,
         } => format!(
@@ -1693,9 +1712,24 @@ fn format_progress_card_text(
         }
         ProgressNote::Rate {
             byte_rate_per_second: None,
+            is_resumed: false,
         }
         | ProgressNote::Counting => format!("{card_head} · {held_percent}%"),
     }
+}
+
+/// `left_second_count` as a card shows the time an upload has left: `12s`
+/// under a minute, `3m 5s` under an hour, and `1h 2m` from an hour on.
+fn format_time_left(left_second_count: u64) -> String {
+    let left_minute_count = left_second_count / 60;
+    if left_minute_count == 0 {
+        return format!("{left_second_count}s");
+    }
+    let left_hour_count = left_minute_count / 60;
+    if left_hour_count == 0 {
+        return format!("{left_minute_count}m {}s", left_second_count % 60);
+    }
+    format!("{left_hour_count}h {}m", left_minute_count % 60)
 }
 
 /// The notice of a flow that ends with nothing pasted, for `upload_subject`

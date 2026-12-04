@@ -36,6 +36,9 @@ allow = [
     # Permissive data license (no redistribution conditions in 2.0), covering
     # the Mozilla CA root bundle in `webpki-roots` pulled by `ureq`'s TLS.
     "CDLA-Permissive-2.0",
+    # Public-domain dedication, covering `notify`, the file watch behind the
+    # config reload.
+    "CC0-1.0",
 ]
 confidence-threshold = 0.8
 # Allow-list entries not matched by the current tree are intentional

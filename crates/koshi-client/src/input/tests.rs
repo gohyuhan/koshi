@@ -983,14 +983,15 @@ fn a_user_bound_locked_opener_opens_placement_and_keeps_the_client_locked() {
             removed_key_sequences: BTreeSet::new(),
         },
     );
-    let keymap_conflict_report = client.load_startup_config(
-        None,
-        None,
-        Some(PartialKeybindingsConfig {
-            mode_bindings_by_name: Some(mode_bindings_by_name),
-            ..PartialKeybindingsConfig::default()
-        }),
-    );
+    let keymap_conflict_report =
+        client.apply_config_reading(crate::tests::build_viewer_config_reading(
+            None,
+            None,
+            Some(PartialKeybindingsConfig {
+                mode_bindings_by_name: Some(mode_bindings_by_name),
+                ..PartialKeybindingsConfig::default()
+            }),
+        ));
     assert_eq!(
         keymap_conflict_report
             .expect("a keybinding file was given")

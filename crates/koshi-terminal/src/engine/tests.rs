@@ -477,12 +477,12 @@ fn queued_graphics_events_are_readable_without_draining() {
         row_count: 4,
     });
     assert_eq!(
-        engine.process_pty_output(&build_sixel_image_registration(100, 0, 0)),
+        engine.process_pty_output(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,q=2;/wAA/w==\x1b\\"),
         b""
     );
 
     let expected_graphics_error = Err(GraphicsError::PlacementRejected {
-        protocol: GraphicsProtocol::Sixel,
+        protocol: GraphicsProtocol::Kitty,
         placement_error: ImagePlacementError::MissingCellDimensions {
             requested_width: None,
             requested_height: None,
@@ -503,10 +503,10 @@ fn dropped_graphics_errors_are_counted_separately_from_dropped_images() {
         column_count: 4,
         row_count: 4,
     });
-    let sixel_image_bytes = build_sixel_image_registration(100, 0, 0);
+    let rejected_kitty_image_bytes = b"\x1b_Ga=T,f=32,s=1,v=1,i=7,q=2;/wAA/w==\x1b\\";
 
     for _ in 0..=MAX_GRAPHICS_EVENT_COUNT {
-        assert_eq!(engine.process_pty_output(&sixel_image_bytes), b"");
+        assert_eq!(engine.process_pty_output(rejected_kitty_image_bytes), b"");
     }
 
     assert_eq!(
@@ -555,16 +555,16 @@ fn rejected_graphics_placements_do_not_consume_the_image_byte_budget() {
         vec![
             Err(GraphicsError::PlacementRejected {
                 protocol: GraphicsProtocol::Sixel,
-                placement_error: ImagePlacementError::MissingCellDimensions {
-                    requested_width: None,
-                    requested_height: None,
+                placement_error: ImagePlacementError::DimensionsTooLarge {
+                    column_count: 1,
+                    row_count: 1,
                 },
             }),
             Err(GraphicsError::PlacementRejected {
                 protocol: GraphicsProtocol::Sixel,
-                placement_error: ImagePlacementError::MissingCellDimensions {
-                    requested_width: None,
-                    requested_height: None,
+                placement_error: ImagePlacementError::DimensionsTooLarge {
+                    column_count: 1,
+                    row_count: 1,
                 },
             }),
         ]
@@ -3427,6 +3427,78 @@ fn a_clipboard_copy_cut_before_the_reader_started_completes_in_the_next_chunk() 
 }
 
 #[test]
+fn a_clipboard_copy_open_when_the_reading_stops_makes_no_copy_and_later_output_reads_on() {
+    let mut engine = build_test_terminal_engine();
+    engine.start_reading_clipboard_copies(1024);
+    let _ = engine.process_pty_output(b"\x1b]52;c;aG");
+
+    engine.update_clipboard_copy_limit(None);
+    let _ = engine.process_pty_output(b"k=\x07ab\x1b]52;c;aGk=\x07");
+
+    assert_eq!(engine.take_clipboard_copies(), Vec::new());
+    assert_eq!(get_terminal_cell_character(&engine, 0, 0), 'a');
+    assert_eq!(get_terminal_cell_character(&engine, 0, 1), 'b');
+}
+
+#[test]
+fn a_clipboard_copy_waiting_for_its_terminator_completes_after_the_copy_limit_rises() {
+    let mut engine = build_test_terminal_engine();
+    engine.start_reading_clipboard_copies(1024);
+    let _ = engine.process_pty_output(b"\x1b]52;c;aGk=\x1b");
+
+    engine.update_clipboard_copy_limit(Some(2048));
+    let _ = engine.process_pty_output(b"\\");
+
+    assert_eq!(
+        engine.take_clipboard_copies(),
+        vec![build_clipboard_copy("c", b"hi")]
+    );
+}
+
+#[test]
+fn a_clipboard_copy_waiting_for_its_terminator_makes_no_copy_once_the_reading_stops_and_the_next_one_reads(
+) {
+    let mut engine = build_test_terminal_engine();
+    engine.start_reading_clipboard_copies(1024);
+    let _ = engine.process_pty_output(b"\x1b]52;c;aGk=\x1b");
+
+    engine.update_clipboard_copy_limit(None);
+    let _ = engine.process_pty_output(b"\\");
+    assert_eq!(engine.take_clipboard_copies(), Vec::new());
+
+    engine.update_clipboard_copy_limit(Some(1024));
+    let _ = engine.process_pty_output(b"\x1b]52;c;aGk=\x07");
+    assert_eq!(
+        engine.take_clipboard_copies(),
+        vec![build_clipboard_copy("c", b"hi")]
+    );
+}
+
+#[test]
+fn a_clipboard_copy_whose_open_payload_passes_a_lowered_copy_limit_makes_no_copy() {
+    let mut engine = build_test_terminal_engine();
+    engine.start_reading_clipboard_copies(1024);
+    // `aGVsbG8=` is 8 payload bytes; a 3-byte limit holds at most 4.
+    let _ = engine.process_pty_output(b"\x1b]52;c;aGVsbG8=");
+
+    engine.update_clipboard_copy_limit(Some(3));
+    let _ = engine.process_pty_output(b"aGk=\x07");
+
+    assert_eq!(engine.take_clipboard_copies(), Vec::new());
+}
+
+#[test]
+fn a_clipboard_copy_open_while_the_reading_starts_through_a_new_limit_makes_no_copy() {
+    let mut engine = build_test_terminal_engine();
+    let _ = engine.process_pty_output(b"\x1b]52;c;aG");
+
+    engine.update_clipboard_copy_limit(Some(1024));
+    let _ = engine.process_pty_output(b"k=\x07");
+
+    assert_eq!(engine.take_clipboard_copies(), Vec::new());
+}
+
+#[test]
 fn a_carried_engine_completes_a_clipboard_copy_the_swap_cut_in_half() {
     let mut engine = TerminalEngine::from_terminal_state(
         TerminalState::from_pty_size(PtySize {
@@ -4495,4 +4567,21 @@ fn a_program_status_report_that_synchronized_output_holds_keeps_the_read_instant
             ),
         })
     );
+}
+
+#[test]
+fn a_sixel_image_with_no_cell_size_known_takes_cells_of_16_by_32_pixels() {
+    let mut engine = TerminalEngine::from_pty_size(PtySize {
+        column_count: 4,
+        row_count: 4,
+    });
+
+    assert_eq!(
+        engine.process_pty_output(b"\x1bPq#1;2;100;0;0#1!17~\x1b\\"),
+        b""
+    );
+
+    let image_placements = engine.get_terminal_state().list_image_placements();
+    assert_eq!(image_placements.len(), 1);
+    assert_eq!(image_placements[0].get_image_cell_dimensions(), (1, 2));
 }
