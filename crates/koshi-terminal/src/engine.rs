@@ -1160,10 +1160,11 @@ pub struct TerminalEngine {
     /// Reads the bytes `parser` reads, before `parser` reads them, and keeps
     /// the whole text of each OSC whose command is an
     /// [`OscTextCommand`](crate::state::OscTextCommand), each `OSC 7501`
-    /// program status sequence, and the `OSC 52` clipboard copies. It keeps no
-    /// copy until
-    /// [`start_reading_clipboard_copies`](Self::start_reading_clipboard_copies)
-    /// runs.
+    /// program status sequence, and the `OSC 52` clipboard copies. It keeps a
+    /// copy only while it holds a copy limit: from
+    /// [`start_reading_clipboard_copies`](Self::start_reading_clipboard_copies),
+    /// or from [`update_clipboard_copy_limit`](Self::update_clipboard_copy_limit)
+    /// with `Some`, until `update_clipboard_copy_limit` with `None`.
     osc_reader: OscReader,
 }
 
