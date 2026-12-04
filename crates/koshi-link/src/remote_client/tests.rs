@@ -117,6 +117,37 @@ fn an_empty_saved_name_is_refused() {
 }
 
 #[test]
+fn a_saved_name_holding_a_control_or_invisible_formatting_character_is_refused_without_repeating_it(
+) {
+    for saved_server_name in ["desk\u{1b}[2J", "desk\u{7}", "\u{202E}ksed", "desk\u{2028}"] {
+        let refusal = validate_saved_server_name(saved_server_name)
+            .expect_err("a name with a refused character is refused");
+
+        let CliError::InvalidArgs { detail } = refusal else {
+            panic!("a name that cannot be saved is a bad argument, not a runtime failure");
+        };
+        assert_eq!(
+            detail,
+            "a saved name must not hold a control character or an invisible formatting \
+             character. Pick a plain name."
+        );
+    }
+}
+
+#[test]
+fn a_saved_server_label_takes_out_each_refused_character_of_the_name_or_the_address() {
+    let mut saved_server = build_saved_server();
+    saved_server.server_name = Some("desk\u{1b}[2J\u{202E}".to_string());
+    assert_eq!(format_saved_server_label(&saved_server), "desk[2J");
+
+    saved_server.server_name = None;
+    saved_server.server_address = "desk\u{7}.local:7654".to_string();
+    assert_eq!(format_saved_server_label(&saved_server), "desk.local:7654");
+
+    assert_eq!(format_saved_server_label(&build_saved_server()), "work");
+}
+
+#[test]
 fn a_plain_saved_name_is_taken() {
     validate_saved_server_name("work").expect("a plain name is fine");
     validate_saved_server_name("desk").expect("a plain name is fine");
@@ -2371,60 +2402,64 @@ fn build_previous_release_store_text(secret_text: &str) -> String {
 }
 
 #[test]
-fn a_saved_name_with_the_shape_of_a_secret_is_dropped_on_load_and_written_back() {
-    let test_directory = tempfile::tempdir().expect("a temp directory");
-    let saved_server_store_path = test_directory.path().join("servers.json");
+fn a_saved_name_with_the_shape_of_a_secret_or_a_refused_character_is_dropped_on_load_and_written_back(
+) {
     let secret_text = ConnectionToken::generate().expose_secret().to_string();
-    std::fs::write(
-        &saved_server_store_path,
-        build_previous_release_store_text(&secret_text),
-    )
-    .expect("the previous release's store is written");
+    // `\u001b` is the JSON escape of the escape character `ESC`.
+    for dropped_name_json_text in [secret_text.as_str(), "desk\\u001b[2J"] {
+        let test_directory = tempfile::tempdir().expect("a temp directory");
+        let saved_server_store_path = test_directory.path().join("servers.json");
+        std::fs::write(
+            &saved_server_store_path,
+            build_previous_release_store_text(dropped_name_json_text),
+        )
+        .expect("the previous release's store is written");
 
-    let loaded_server_store =
-        load_locked_saved_server_store(&saved_server_store_path).expect("the store loads");
+        let loaded_server_store =
+            load_locked_saved_server_store(&saved_server_store_path).expect("the store loads");
 
-    let expected_server_store = ServerStore {
-        saved_servers: vec![
-            SavedServer {
-                server_name: None,
-                server_address: "desk.local:7654".to_string(),
-                connection_token: ConnectionToken::from_secret("first-secret"),
-                certificate_fingerprint: None,
-                added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
-                last_used_at: None,
-            },
-            SavedServer {
-                server_name: None,
-                server_address: "laptop.local:7654".to_string(),
-                connection_token: ConnectionToken::from_secret("second-secret"),
-                certificate_fingerprint: Some("ab".repeat(32)),
-                added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
-                last_used_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(30)),
-            },
-            SavedServer {
-                server_name: Some("work".to_string()),
-                server_address: "work.local:7654".to_string(),
-                connection_token: ConnectionToken::from_secret("third-secret"),
-                certificate_fingerprint: Some("cd".repeat(32)),
-                added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(40),
-                last_used_at: None,
-            },
-        ],
-        ..ServerStore::new()
-    };
-    assert_eq!(loaded_server_store, expected_server_store);
-    let expected_store_path = test_directory.path().join("expected-servers.json");
-    expected_server_store
-        .write_server_store_to_path(&expected_store_path)
-        .expect("the expected store is written");
-    let written_store_bytes =
-        std::fs::read(&saved_server_store_path).expect("the store is read back");
-    assert_eq!(
-        written_store_bytes,
-        std::fs::read(&expected_store_path).expect("the expected store is read back")
-    );
-    assert!(!String::from_utf8_lossy(&written_store_bytes).contains(&secret_text));
+        let expected_server_store = ServerStore {
+            saved_servers: vec![
+                SavedServer {
+                    server_name: None,
+                    server_address: "desk.local:7654".to_string(),
+                    connection_token: ConnectionToken::from_secret("first-secret"),
+                    certificate_fingerprint: None,
+                    added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
+                    last_used_at: None,
+                },
+                SavedServer {
+                    server_name: None,
+                    server_address: "laptop.local:7654".to_string(),
+                    connection_token: ConnectionToken::from_secret("second-secret"),
+                    certificate_fingerprint: Some("ab".repeat(32)),
+                    added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
+                    last_used_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(30)),
+                },
+                SavedServer {
+                    server_name: Some("work".to_string()),
+                    server_address: "work.local:7654".to_string(),
+                    connection_token: ConnectionToken::from_secret("third-secret"),
+                    certificate_fingerprint: Some("cd".repeat(32)),
+                    added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(40),
+                    last_used_at: None,
+                },
+            ],
+            ..ServerStore::new()
+        };
+        assert_eq!(loaded_server_store, expected_server_store);
+        let expected_store_path = test_directory.path().join("expected-servers.json");
+        expected_server_store
+            .write_server_store_to_path(&expected_store_path)
+            .expect("the expected store is written");
+        let written_store_bytes =
+            std::fs::read(&saved_server_store_path).expect("the store is read back");
+        assert_eq!(
+            written_store_bytes,
+            std::fs::read(&expected_store_path).expect("the expected store is read back")
+        );
+        assert!(!String::from_utf8_lossy(&written_store_bytes).contains(dropped_name_json_text));
+    }
 }
 
 #[test]

@@ -375,6 +375,10 @@ pub(crate) struct ViewerPaint {
     /// the notification button draw
     /// ([`NotificationHistory::get_revision`](crate::notification_history::NotificationHistory::get_revision)).
     pub(crate) notification_revision: u64,
+    /// The count of changes to the viewer's config layers, whose colors, hint
+    /// bar and keybinding hint popup the frame draws
+    /// ([`Client::get_config_revision`]).
+    pub(crate) config_revision: u64,
     /// The rows of the open keybinding hint popup, or `None` while it is
     /// closed ([`Client::get_keybinding_hint_popup_content`]).
     pub(crate) keybinding_hint_popup_content: Option<Arc<KeybindingHintPopupContent>>,
@@ -573,6 +577,7 @@ impl ViewerPaint {
             placement_target: client.get_placement_target().cloned(),
             placement_presentation: build_pane_placement_presentation(client, render_snapshot),
             notification_revision: client.get_notification_history().get_revision(),
+            config_revision: client.get_config_revision(),
             keybinding_hint_popup_content: client.get_keybinding_hint_popup_content().cloned(),
             file_upload_card_text: client.get_file_upload_card_text().map(str::to_owned),
         }

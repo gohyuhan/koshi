@@ -154,7 +154,8 @@ fn exceeding_the_byte_cap_drops_oldest_until_within_budget() {
 fn a_lone_row_larger_than_the_byte_cap_is_kept_not_dropped() {
     // The `len > 1` guard means the byte cap never empties the buffer: a single
     // oversized row is retained even though it busts the budget.
-    let mut scrollback = build_bounded_scrollback(100_000, compute_line_byte_count("oversized"));
+    let mut scrollback =
+        build_bounded_scrollback(100_000, compute_line_byte_count("oversized") - 1);
     scrollback.push_row_cells(&build_line_cells("oversized"), RowMetadata::default());
     assert_eq!(scrollback.get_retained_line_count(), 1);
     assert_eq!(

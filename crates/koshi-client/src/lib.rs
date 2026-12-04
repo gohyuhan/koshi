@@ -401,8 +401,13 @@ pub struct Client {
     /// [`apply_config_reading`](Self::apply_config_reading) last left them. A
     /// refused file keeps the layer it had before.
     config_layers: ConfigLayers,
+    /// The count of changes to [`config_layers`](Self::config_layers), which a
+    /// frame compares to repaint the colors, the hint bar and the keybinding
+    /// hint popup after a change.
+    config_revision: u64,
     /// The `keybinding.kdl` layer whose conflict check failed last, or `None`.
-    /// A reading that parses into this same layer runs no check again.
+    /// A reading that parses into this same layer runs no check again. A
+    /// reading that parses into the running layer clears it.
     refused_keybindings_config_layer: Option<PartialKeybindingsConfig>,
     /// The settings this viewer owns, folded from [`config_layers`](Self::config_layers).
     client_config: ClientConfig,
@@ -585,6 +590,7 @@ impl Client {
             session_id: None,
             viewport_size,
             config_layers,
+            config_revision: 0,
             refused_keybindings_config_layer: None,
             client_config,
             theme,
@@ -635,7 +641,9 @@ impl Client {
     /// App settings and colors are typed values and always apply. A
     /// `keybinding.kdl` that parsed into a layer other than the running one,
     /// and other than the layer this viewer refused last, is checked for
-    /// conflicts against this viewer's action table. A
+    /// conflicts against this viewer's action table. A `keybinding.kdl` that
+    /// parsed into the running layer clears the refused layer, so the next
+    /// reading of that refused layer is checked again. A
     /// [`KeymapVerdict::Apply`] runs it: the keymap is built again from it,
     /// and the sequence being typed is dropped. Any other verdict keeps the
     /// running keymap, and the layer is refused from then on. An absent
@@ -653,6 +661,12 @@ impl Client {
             keybindings_config_reading,
             ..
         } = viewer_config_reading;
+        if let ConfigFileReading::Parsed(keybindings_config_layer) = &keybindings_config_reading {
+            if Some(keybindings_config_layer) == self.config_layers.find_keybindings_config_layer()
+            {
+                self.refused_keybindings_config_layer = None;
+            }
+        }
         let keybindings_config_layer = match keybindings_config_reading {
             ConfigFileReading::Parsed(keybindings_config_layer)
                 if Some(&keybindings_config_layer)
@@ -739,11 +753,16 @@ impl Client {
     /// from them, and the sequence being typed is dropped. With `None`, a
     /// keybinding layer that went away puts the keymap back on the built-ins
     /// and drops the sequence being typed, and an unchanged one keeps both.
+    /// Layers that differ from the running ones add one to the config
+    /// revision ([`get_config_revision`](Self::get_config_revision)) and
+    /// build the rows of an open keybinding hint popup again
+    /// ([`rebuild_keybinding_hint_popup_content`](Self::rebuild_keybinding_hint_popup_content)).
     fn set_config_layers(
         &mut self,
         config_layers: ConfigLayers,
         applied_keymap_layers: Option<Vec<KeymapLayer>>,
     ) {
+        let is_config_changed = config_layers != self.config_layers;
         let has_keybindings_layer_gone = config_layers.find_keybindings_config_layer().is_none()
             && self.config_layers.find_keybindings_config_layer().is_some();
         self.client_config = config_layers.resolve_effective_client_config();
@@ -760,6 +779,17 @@ impl Client {
             self.keymap_catalog = KeymapHintCatalog::from_registry(&self.registry);
             self.pending_key_sequence = None;
         }
+        if is_config_changed {
+            self.config_revision += 1;
+            self.rebuild_keybinding_hint_popup_content();
+        }
+    }
+
+    /// The count of changes to this viewer's config layers: `0` at start, and
+    /// one more for each reading that changes a layer.
+    #[must_use]
+    pub(crate) fn get_config_revision(&self) -> u64 {
+        self.config_revision
     }
 
     /// This client's identifier.

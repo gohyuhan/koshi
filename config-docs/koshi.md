@@ -27,9 +27,17 @@ top-level.
 **Changes apply while koshi runs:** each terminal reads its own `koshi.kdl`,
 the theme it names, and `keybinding.kdl` again each time one of them changes,
 and each session reads its `koshi.kdl` again in the same way. Every setting
-applies at once, except four that apply at the next attach:
-`image-support`, `max-frames-per-second`, `remote-link-timeout-ms` and
-`logging`. The router reads `remote-listen` when it starts.
+applies at once, except these:
+
+- `image-support`, `max-frames-per-second`, `remote-link-timeout-ms` and
+  `logging` apply at the next attach.
+- `term`, `colorterm`, `default-shell`, `max-lines` and `max-bytes` apply to
+  each pane opened after the change. A running pane keeps the values it
+  started with.
+- A pane started while `pane-clipboard-writes` did not allow writes runs the
+  real clipboard tools until it ends. Its `OSC 52` copies follow the change at
+  once.
+- The router reads `remote-listen` when it starts.
 
 1. If a file is deleted, its built-in defaults apply.
 2. If a file cannot be read or does not parse, the settings already running
@@ -399,8 +407,9 @@ A program in a pane can copy text to the clipboard in two ways:
 
 This block decides whether koshi passes those copies on to your terminal. The
 session reads it: the session server takes it from the `koshi.kdl` it read when
-the session started, and reads it again when the session restarts into a new
-build, such as the one `koshi update` starts.
+the session started, reads it again each time `koshi.kdl` changes, and reads it
+again when the session restarts into a new build, such as the one `koshi update`
+starts.
 
 With `allow #false`, the default, an `OSC 52` copy reaches no clipboard, and a
 clipboard tool runs as it does outside koshi.

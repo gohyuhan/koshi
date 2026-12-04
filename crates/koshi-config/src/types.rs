@@ -204,7 +204,8 @@ impl AttentionConfig {
 /// the clipboard, through an `OSC 52` sequence or through a clipboard tool
 /// such as `pbcopy`, and the largest copy it may write.
 ///
-/// The session reads it when it starts and when it restarts into a new build.
+/// The session reads it when it starts, each time `koshi.kdl` changes, and
+/// when it restarts into a new build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaneClipboardWriteConfig {
     /// Whether the session reads the `OSC 52` copies of every pane, and whether

@@ -3396,7 +3396,7 @@ fn an_engine_that_does_not_read_clipboard_copies_hands_back_none() {
 #[test]
 fn an_engine_reading_clipboard_copies_hands_back_each_copy_once() {
     let mut engine = build_test_terminal_engine();
-    engine.start_reading_clipboard_copies(1024);
+    engine.set_clipboard_copy_reading(Some(1024));
 
     let _ = engine.process_pty_output(b"ab\x1b]52;c;aGk=\x07cd\x1b]52;p;aGVsbG8=\x1b\\");
 
@@ -3417,13 +3417,27 @@ fn a_clipboard_copy_cut_before_the_reader_started_completes_in_the_next_chunk() 
     let mut engine = build_test_terminal_engine();
     let _ = engine.process_pty_output(b"\x1b]52;c;aG");
 
-    engine.start_reading_clipboard_copies(1024);
+    engine.set_clipboard_copy_reading(Some(1024));
     let _ = engine.process_pty_output(b"k=\x07");
 
     assert_eq!(
         engine.take_clipboard_copies(),
         vec![build_clipboard_copy("c", b"hi")]
     );
+}
+
+#[test]
+fn a_clipboard_copy_open_when_the_reading_stops_makes_no_copy_and_later_output_reads_on() {
+    let mut engine = build_test_terminal_engine();
+    engine.set_clipboard_copy_reading(Some(1024));
+    let _ = engine.process_pty_output(b"\x1b]52;c;aG");
+
+    engine.set_clipboard_copy_reading(None);
+    let _ = engine.process_pty_output(b"k=\x07ab\x1b]52;c;aGk=\x07");
+
+    assert_eq!(engine.take_clipboard_copies(), Vec::new());
+    assert_eq!(get_terminal_cell_character(&engine, 0, 0), 'a');
+    assert_eq!(get_terminal_cell_character(&engine, 0, 1), 'b');
 }
 
 #[test]
@@ -3436,7 +3450,7 @@ fn a_carried_engine_completes_a_clipboard_copy_the_swap_cut_in_half() {
         b"\x1b]52;c;aG",
     );
 
-    engine.start_reading_clipboard_copies(1024);
+    engine.set_clipboard_copy_reading(Some(1024));
     let _ = engine.process_pty_output(b"k=\x07");
 
     assert_eq!(
@@ -3448,7 +3462,7 @@ fn a_carried_engine_completes_a_clipboard_copy_the_swap_cut_in_half() {
 #[test]
 fn a_clipboard_copy_inside_synchronized_output_arrives_when_the_update_ends() {
     let mut engine = build_test_terminal_engine();
-    engine.start_reading_clipboard_copies(1024);
+    engine.set_clipboard_copy_reading(Some(1024));
 
     let _ = engine.process_pty_output(b"\x1b[?2026h\x1b]52;c;aGk=\x07");
     assert_eq!(engine.take_clipboard_copies(), Vec::new());
@@ -3463,7 +3477,7 @@ fn a_clipboard_copy_inside_synchronized_output_arrives_when_the_update_ends() {
 #[test]
 fn an_eight_bit_clipboard_copy_reads_as_its_seven_bit_form() {
     let mut engine = build_test_terminal_engine();
-    engine.start_reading_clipboard_copies(1024);
+    engine.set_clipboard_copy_reading(Some(1024));
 
     let _ = engine.process_pty_output(b"\x9d52;c;aGk=\x9c");
 
@@ -4033,7 +4047,7 @@ fn an_osc_text_cut_by_a_process_swap_completes_in_the_next_engine() {
             &terminal_undecoded_bytes,
         );
         if should_read_clipboard_copies {
-            restored_engine.start_reading_clipboard_copies(1024);
+            restored_engine.set_clipboard_copy_reading(Some(1024));
         }
 
         assert_eq!(
@@ -4372,7 +4386,7 @@ fn a_program_status_report_cut_before_its_backslash_is_carried_whole() {
             &terminal_undecoded_bytes,
         );
         if should_read_clipboard_copies {
-            restored_engine.start_reading_clipboard_copies(1024);
+            restored_engine.set_clipboard_copy_reading(Some(1024));
         }
 
         assert_eq!(

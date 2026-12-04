@@ -250,6 +250,22 @@ impl Client {
         }
     }
 
+    /// Build the rows of the open popup again from the running keymap, for the
+    /// hint selection and the text width it was built for. Changes nothing
+    /// while the popup is closed.
+    pub(crate) fn rebuild_keybinding_hint_popup_content(&mut self) {
+        let Some(keybinding_hint_popup) = self.keybinding_hint_popup.as_ref() else {
+            return;
+        };
+        let content = Arc::new(self.build_popup_content(
+            keybinding_hint_popup.hint_selection,
+            keybinding_hint_popup.text_column_count,
+        ));
+        if let Some(keybinding_hint_popup) = self.keybinding_hint_popup.as_mut() {
+            keybinding_hint_popup.content = content;
+        }
+    }
+
     /// The rows of the open popup, or `None` while it is closed.
     #[must_use]
     pub(crate) fn get_keybinding_hint_popup_content(

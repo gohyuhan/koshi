@@ -4,7 +4,7 @@
 
 use super::*;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{mpsc, Arc};
 use std::time::SystemTime;
 
@@ -17,11 +17,15 @@ use koshi_config::layer::{
     PartialTerminalConfig, PartialThemeConfig,
 };
 use koshi_config::types::RgbColor;
+use koshi_core::command::{Command, CommandEnvelope, CommandSource};
+use koshi_core::event::PtyResized;
 use koshi_core::geometry::Size;
-use koshi_core::ids::{ClientId, SessionId};
+use koshi_core::ids::{ClientId, CommandId, PaneId, SessionId};
+use koshi_core::process::PtySize;
 use koshi_layout::solver::PaneSizing;
 use koshi_session::session::state::SessionViewChanges;
 use koshi_test_support::fake_pty::FakePtyBackend;
+use koshi_test_support::fixtures::build_new_pane_args;
 
 fn build_test_server() -> (Server, ClientId) {
     let mut server = build_test_server_without_sessions();
@@ -277,6 +281,58 @@ fn a_reload_solves_every_tab_of_a_live_session_with_the_new_pane_sizing() {
         BTreeSet::new(),
         "the one pane fills its tab at a gap of 0 cells and of 1 cell"
     );
+}
+
+#[test]
+fn a_reload_that_widens_the_gap_resizes_the_pty_of_each_pane_whose_content_rect_changed() {
+    let (mut runtime, client_id) = build_test_server();
+    let _ = runtime.dispatch(CommandEnvelope::from_parts(
+        CommandId::new(),
+        CommandSource::from_key_binding(client_id),
+        Command::NewPane(build_new_pane_args()),
+    ));
+    let session_id = get_only_session_id(&runtime);
+    let pty_size_before_reload_by_pane_id = runtime.pty_size_by_pane_id.clone();
+    assert_eq!(pty_size_before_reload_by_pane_id.len(), 2);
+
+    let reloaded_events = runtime.reload_app_config(PartialKoshiConfig {
+        pane: Some(PartialPaneConfig {
+            minimum_column_count: None,
+            minimum_row_count: None,
+            gap_cell_count: Some(1),
+        }),
+        ..PartialKoshiConfig::default()
+    });
+
+    let count_columns = |pty_size_by_pane_id: &HashMap<PaneId, PtySize>| -> u16 {
+        pty_size_by_pane_id
+            .values()
+            .map(|pty_size| pty_size.column_count)
+            .sum()
+    };
+    assert_eq!(
+        count_columns(&runtime.pty_size_by_pane_id),
+        count_columns(&pty_size_before_reload_by_pane_id) - 1,
+        "the one-cell gap between the two side-by-side panes takes one column"
+    );
+    let mut expected_events: Vec<Event> = Vec::new();
+    for (pane_id, pty_size_before_reload) in &pty_size_before_reload_by_pane_id {
+        let pty_size = runtime.pty_size_by_pane_id[pane_id];
+        assert_eq!(pty_size.row_count, pty_size_before_reload.row_count);
+        if pty_size != *pty_size_before_reload {
+            expected_events.push(Event::PtyResized(PtyResized {
+                pane_id: *pane_id,
+                pty_size,
+            }));
+        }
+    }
+    assert_eq!(
+        expected_events.len(),
+        1,
+        "one of the two panes gives up the column"
+    );
+    expected_events.push(Event::ConfigReloaded(ConfigReloaded { session_id }));
+    assert_eq!(reloaded_events, expected_events);
 }
 
 #[test]

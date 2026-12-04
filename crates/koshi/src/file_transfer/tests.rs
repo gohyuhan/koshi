@@ -233,10 +233,10 @@ fn an_attempt_that_moved_bytes_starts_a_new_schedule_past_the_redial_window() {
 }
 
 #[test]
-fn a_stopped_upload_names_what_it_sent_of_the_total_and_how_to_go_on() {
+fn a_stopped_upload_names_what_it_sent_of_the_total_and_that_a_new_run_starts_over() {
     assert_eq!(
         format_upload_stop_text("shot.png", 1_000_000, 2_100_000),
-        "stopped uploading shot.png after 1.0 MB of 2.1 MB; run the same command again to continue"
+        "stopped uploading shot.png after 1.0 MB of 2.1 MB; run it again to start over"
     );
 }
 
@@ -325,7 +325,6 @@ fn a_ctrl_c_during_an_upload_prints_what_the_server_holds_and_ends_with_code_130
     assert_eq!(child_result.status.code(), Some(130));
     assert_eq!(
         String::from_utf8(child_result.stderr).expect("UTF-8 standard error"),
-        "koshi: stopped uploading shot.png after 1.0 MB of 2.1 MB; run the same command again \
-         to continue\n"
+        "koshi: stopped uploading shot.png after 1.0 MB of 2.1 MB; run it again to start over\n"
     );
 }

@@ -51,7 +51,7 @@ use koshi_core::action::ActionReference;
 use koshi_core::command::{Command, CommandEnvelope, CommandResult, CommandSource};
 use koshi_core::discovery::SessionOverview;
 use koshi_core::ids::{ClientId, CommandId, SessionId};
-use koshi_core::text::sanitize_reported_text;
+use koshi_core::text::{is_refused_character, remove_refused_characters, sanitize_reported_text};
 use koshi_ipc::error::IpcError;
 use koshi_ipc::protocol::{
     ConnectionToken, IncomingResponse, IpcRequest, IpcRequestKind, IpcResult, MIN_PROTOCOL_VERSION,
@@ -172,14 +172,15 @@ fn format_missing_fingerprint_refusal(saved_server_label: &str) -> String {
 }
 
 /// How one saved server is named in a message: the name the user chose when
-/// they chose one, else the address it listens on. Either way it is a word
-/// `koshi remote` takes.
+/// they chose one, else the address it listens on, with every character
+/// [`remove_refused_characters`] removes taken out. Example — the address
+/// `"desk\u{7}.local:7654"` gives `desk.local:7654`.
 #[must_use]
 pub fn format_saved_server_label(saved_server: &SavedServer) -> String {
-    saved_server
-        .server_name
-        .clone()
-        .unwrap_or_else(|| saved_server.server_address.clone())
+    match &saved_server.server_name {
+        Some(server_name) => remove_refused_characters(server_name),
+        None => remove_refused_characters(&saved_server.server_address),
+    }
 }
 
 /// An open connection to a server, past the secret exchange.
@@ -292,7 +293,9 @@ pub fn load_saved_server_store() -> Result<(PathBuf, ServerStore), CliError> {
 ///
 /// A format 1 store is converted first. Then every saved name that is 64
 /// lowercase hex characters once its surrounding whitespace is trimmed, the
-/// shape of a secret, is dropped, and the store is written back once. The
+/// shape of a secret, and every saved name that holds a character
+/// [`is_refused_character`] names, is dropped, and the store is written back
+/// once. The
 /// server keeps its address, its secret, its fingerprint and its times. A
 /// store holding no such name is not written.
 ///
@@ -312,7 +315,9 @@ fn load_locked_saved_server_store(saved_server_store_path: &Path) -> Result<Serv
         if saved_server
             .server_name
             .as_deref()
-            .is_some_and(is_secret_shaped)
+            .is_some_and(|server_name| {
+                is_secret_shaped(server_name) || server_name.chars().any(is_refused_character)
+            })
         {
             saved_server.server_name = None;
             has_dropped_server_name = true;
@@ -803,8 +808,10 @@ pub fn is_server_address(server_selector_text: &str) -> bool {
         && port_text.parse::<u16>().is_ok()
 }
 
-/// Refuse a saved name that is empty, that has the shape of a secret, or that
-/// has the `host:port` shape.
+/// Refuse a saved name that is empty, that has the shape of a secret, that
+/// holds a character [`is_refused_character`] names, or that has the
+/// `host:port` shape. The refusal of a refused character does not repeat the
+/// name.
 ///
 /// A name has the shape of a secret when it is 64 lowercase hex characters
 /// once its surrounding whitespace is trimmed. Its refusal does not repeat it.
@@ -821,6 +828,13 @@ pub fn validate_saved_server_name(saved_server_name: &str) -> Result<(), CliErro
         return Err(CliError::InvalidArgs {
             detail: "a saved name must not be 64 hex characters, the shape of a secret. Pick a \
                      plain name."
+                .to_string(),
+        });
+    }
+    if saved_server_name.chars().any(is_refused_character) {
+        return Err(CliError::InvalidArgs {
+            detail: "a saved name must not hold a control character or an invisible \
+                     formatting character. Pick a plain name."
                 .to_string(),
         });
     }

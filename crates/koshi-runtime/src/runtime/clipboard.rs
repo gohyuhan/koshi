@@ -183,6 +183,17 @@ impl Server {
             && copied_byte_count <= pane_clipboard_writes.maximum_copy_byte_count
     }
 
+    /// The most decoded bytes one `OSC 52` copy of a pane may carry:
+    /// `max-copy-bytes` while `pane-clipboard-writes` allows writes, and
+    /// `None` while it does not.
+    pub(crate) fn find_maximum_pane_copy_byte_count(&self) -> Option<usize> {
+        let pane_clipboard_writes = self.config.pane_clipboard_writes;
+        if !pane_clipboard_writes.should_allow_writes {
+            return None;
+        }
+        Some(pane_clipboard_writes.maximum_copy_byte_count)
+    }
+
     /// Every attached client whose focused pane is `pane_id`, with where it
     /// connected from. The clients of one session come in client-id order.
     fn list_clients_focusing_pane(&self, pane_id: PaneId) -> Vec<(ClientId, ClientOrigin)> {

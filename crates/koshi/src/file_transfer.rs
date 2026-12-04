@@ -359,10 +359,10 @@ pub fn run_remote_download(
 /// the drop end the run with their error.
 ///
 /// A Ctrl+C from the start of the first dial on stops the running attempt,
-/// prints `koshi: stopped uploading <name> after <sent> of <total>; run the
-/// same command again to continue` with the bytes the server holds, and ends
-/// the process with exit code `130` (`watch_for_upload_interrupt`). The
-/// server keeps the bytes it holds, and the same command sends only the rest.
+/// prints `koshi: stopped uploading <name> after <sent> of <total>; run it
+/// again to start over` with the bytes the server holds, and ends the process
+/// with exit code `130` (`watch_for_upload_interrupt`). The next run sends
+/// every byte again.
 pub fn run_remote_upload(
     server_reference: &str,
     certificate_fingerprint_text: Option<&str>,
@@ -697,11 +697,15 @@ struct UploadInterrupt {
 }
 
 impl UploadInterrupt {
-    /// Stop the running attempt ([`TransferStop::stop`]), erase the progress
-    /// line, print `koshi: stopped uploading <name> after <sent> of <total>;
-    /// run the same command again to continue` on standard error, and end
-    /// the process with exit code `130` ([`CliExitCode::Interrupted`]).
+    /// Lock standard error, stop the running attempt
+    /// ([`TransferStop::stop`]), erase the progress line, print `koshi:
+    /// stopped uploading <name> after <sent> of <total>; run it again to start
+    /// over` on standard error, and end the process with exit code `130`
+    /// ([`CliExitCode::Interrupted`]). The lock on standard error is held
+    /// through the exit: a write to standard error from another thread waits
+    /// until the process ends.
     fn end_process(&self) -> ! {
+        let mut standard_error = std::io::stderr().lock();
         self.transfer_stop.stop();
         let interrupt_error = CliError::Interrupted {
             detail: format_upload_stop_text(
@@ -710,27 +714,24 @@ impl UploadInterrupt {
                 self.total_byte_count,
             ),
         };
-        let mut standard_error = std::io::stderr().lock();
         if standard_error.is_terminal() {
             let _ = standard_error.write_all(ERASE_LINE_BYTES);
         }
         let _ = writeln!(standard_error, "koshi: {interrupt_error}");
-        drop(standard_error);
         std::process::exit(CliExitCode::from(&interrupt_error).get_exit_code());
     }
 }
 
 /// The sentence a Ctrl+C during `koshi upload --remote` prints:
 /// `shot.png`, 1000000 and 2100000 give `stopped uploading shot.png after
-/// 1.0 MB of 2.1 MB; run the same command again to continue`.
+/// 1.0 MB of 2.1 MB; run it again to start over`.
 fn format_upload_stop_text(
     upload_subject: &str,
     held_byte_count: u64,
     total_byte_count: u64,
 ) -> String {
     format!(
-        "stopped uploading {upload_subject} after {} of {}; run the same command again to \
-         continue",
+        "stopped uploading {upload_subject} after {} of {}; run it again to start over",
         format_byte_count(held_byte_count),
         format_byte_count(total_byte_count)
     )

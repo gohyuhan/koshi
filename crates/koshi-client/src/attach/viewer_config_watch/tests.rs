@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use koshi_config::conflict::{ConflictReport, KeymapVerdict};
 use koshi_config::keybinding::parse_keybindings;
 use koshi_config::layer::{
     ConfigFileReading, PartialKeybindingsConfig, PartialKoshiConfig, PartialMouseConfig,
@@ -351,4 +352,119 @@ fn a_change_that_leaves_keybinding_kdl_the_same_keeps_the_sequence_being_typed()
 
     assert_eq!(client.pending_key_sequence, Some(pending_key_sequence));
     assert_eq!(client.get_client_config().mouse.scroll_line_count, 7);
+}
+
+/// A `keybinding.kdl` layer that passes its conflict check: normal mode
+/// binds `<A-z>` to `core:new-tab`.
+fn build_applied_keybindings_config_layer() -> PartialKeybindingsConfig {
+    parse_keybindings(
+        Path::new("keybinding.kdl"),
+        "version 2\nmode \"normal\" {\n    bind \"<A-z>\" \"core:new-tab\"\n}\n",
+    )
+    .expect("the keymap parses")
+}
+
+#[test]
+fn a_reading_that_changes_a_layer_adds_one_to_the_config_revision_and_an_equal_or_refused_one_adds_none(
+) {
+    let mut client = build_test_client();
+    assert_eq!(client.get_config_revision(), 0);
+
+    apply_config_files_read(
+        &mut client,
+        build_config_files_read(
+            crate::tests::build_viewer_config_reading(
+                Some(build_app_config_layer(7, 60)),
+                None,
+                None,
+            ),
+            &[],
+        ),
+    );
+    assert_eq!(client.get_config_revision(), 1);
+
+    apply_config_files_read(
+        &mut client,
+        build_config_files_read(
+            crate::tests::build_viewer_config_reading(
+                Some(build_app_config_layer(7, 60)),
+                None,
+                None,
+            ),
+            &[],
+        ),
+    );
+    assert_eq!(client.get_config_revision(), 1);
+
+    apply_config_files_read(
+        &mut client,
+        build_config_files_read(
+            crate::tests::build_viewer_config_reading(
+                Some(build_app_config_layer(7, 60)),
+                None,
+                Some(build_refused_keybindings_config_layer()),
+            ),
+            &[],
+        ),
+    );
+    assert_eq!(client.get_config_revision(), 1);
+}
+
+#[test]
+fn a_keymap_reload_builds_the_rows_of_the_open_keybinding_hint_popup_again() {
+    let mut client = build_test_client();
+    client.open_keybinding_hint_popup(false);
+    let content_before_reload = client.get_keybinding_hint_popup_content().cloned();
+
+    apply_config_files_read(
+        &mut client,
+        build_config_files_read(
+            crate::tests::build_viewer_config_reading(
+                None,
+                None,
+                Some(build_applied_keybindings_config_layer()),
+            ),
+            &[],
+        ),
+    );
+    let content_after_reload = client.get_keybinding_hint_popup_content().cloned();
+    client.close_keybinding_hint_popup();
+    client.open_keybinding_hint_popup(false);
+
+    assert_ne!(content_after_reload, content_before_reload);
+    assert_eq!(
+        content_after_reload,
+        client.get_keybinding_hint_popup_content().cloned()
+    );
+}
+
+#[test]
+fn a_keymap_refused_again_after_the_running_keymap_came_back_is_checked_again() {
+    let mut client = build_test_client();
+    let running_keybindings_config_layer = build_applied_keybindings_config_layer();
+    let running_reading = crate::tests::build_viewer_config_reading(
+        None,
+        None,
+        Some(running_keybindings_config_layer.clone()),
+    );
+    let refused_reading = crate::tests::build_viewer_config_reading(
+        None,
+        None,
+        Some(build_refused_keybindings_config_layer()),
+    );
+    let _ = client.apply_config_reading(running_reading.clone());
+    let first_refusal = client.apply_config_reading(refused_reading.clone());
+    assert_eq!(
+        first_refusal.as_ref().map(ConflictReport::get_verdict),
+        Some(KeymapVerdict::Reject)
+    );
+
+    assert_eq!(client.apply_config_reading(running_reading), None);
+    let second_refusal = client.apply_config_reading(refused_reading);
+
+    assert_eq!(second_refusal, first_refusal);
+    assert_eq!(
+        client.config_layers.find_keybindings_config_layer(),
+        Some(&running_keybindings_config_layer)
+    );
 }

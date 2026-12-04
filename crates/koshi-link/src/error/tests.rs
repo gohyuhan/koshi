@@ -130,12 +130,10 @@ fn list_every_error_class() -> Vec<(CliError, &'static str, i32)> {
         ),
         (
             CliError::Interrupted {
-                detail: "stopped uploading shot.png after 1.0 MB of 2.1 MB; run the same command \
-                         again to continue"
+                detail: "stopped uploading shot.png after 1.0 MB of 2.1 MB; run it again to start over"
                     .into(),
             },
-            "stopped uploading shot.png after 1.0 MB of 2.1 MB; run the same command again to \
-             continue",
+            "stopped uploading shot.png after 1.0 MB of 2.1 MB; run it again to start over",
             130,
         ),
     ]

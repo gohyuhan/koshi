@@ -589,23 +589,7 @@ impl Server {
         resume_events.extend(
             server.close_undriven_panes(session_id_by_pane_id.into_keys(), exit_status_by_pane_id),
         );
-        let pty_backend = Arc::clone(&server.pty_backend);
-        let tab_ids_by_session_id: Vec<(SessionId, Vec<TabId>)> = server
-            .session_by_id
-            .iter()
-            .map(|(&session_id, session)| (session_id, session.tabs.keys().copied().collect()))
-            .collect();
-        for (session_id, tab_ids) in tab_ids_by_session_id {
-            for tab_id in tab_ids {
-                server.reflow_tab_if_viewed(
-                    pty_backend.as_ref(),
-                    session_id,
-                    tab_id,
-                    &mut resume_events,
-                );
-            }
-            server.reflow_floating_panes(pty_backend.as_ref(), session_id, &mut resume_events);
-        }
+        server.reflow_every_session(&mut resume_events);
         server.publish_events(&resume_events);
         server
     }
@@ -1654,6 +1638,27 @@ impl Server {
             }
         }
         emitted_events
+    }
+
+    /// Resize the PTYs of every session to the content rects of its solves,
+    /// session by session in session-id order: each tab a client views
+    /// ([`reflow_tab_if_viewed`](Self::reflow_tab_if_viewed)), then the
+    /// floating panes ([`reflow_floating_panes`](Self::reflow_floating_panes)).
+    /// Appends the events of those solves and one [`Event::PtyResized`] per
+    /// resized pane to `emitted_events`.
+    pub(crate) fn reflow_every_session(&mut self, emitted_events: &mut Vec<Event>) {
+        let pty_backend = Arc::clone(&self.pty_backend);
+        for session_id in self.list_session_ids() {
+            let tab_ids: Vec<TabId> = self.session_by_id[&session_id]
+                .tabs
+                .keys()
+                .copied()
+                .collect();
+            for tab_id in tab_ids {
+                self.reflow_tab_if_viewed(pty_backend.as_ref(), session_id, tab_id, emitted_events);
+            }
+            self.reflow_floating_panes(pty_backend.as_ref(), session_id, emitted_events);
+        }
     }
 
     /// Borrow the shared PTY backend.

@@ -10097,6 +10097,36 @@ fn locking_the_client_moves_what_the_viewer_paints() {
 }
 
 #[test]
+fn a_config_reading_that_changes_a_layer_moves_what_the_viewer_paints() {
+    let mut client = build_test_client();
+    let render_snapshot = build_render_snapshot(&build_received_painted_frame(
+        build_test_painted_frame_with_lock_mode(LockMode::Normal),
+    ));
+    let active_tab_id = render_snapshot.client_snapshot.active_tab_id;
+    let committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0);
+    let paint_before_reading =
+        ViewerPaint::from_client(&client, active_tab_id, &render_snapshot, &committed_regions);
+
+    let _ = client.apply_reloaded_config_reading(crate::tests::build_viewer_config_reading(
+        Some(koshi_config::layer::PartialKoshiConfig {
+            mouse: Some(koshi_config::layer::PartialMouseConfig {
+                scroll_line_count: Some(7),
+                ..koshi_config::layer::PartialMouseConfig::default()
+            }),
+            ..koshi_config::layer::PartialKoshiConfig::default()
+        }),
+        None,
+        None,
+    ));
+
+    let paint_after_reading =
+        ViewerPaint::from_client(&client, active_tab_id, &render_snapshot, &committed_regions);
+    assert_eq!(paint_before_reading.config_revision, 0);
+    assert_eq!(paint_after_reading.config_revision, 1);
+    assert_ne!(paint_after_reading, paint_before_reading);
+}
+
+#[test]
 fn opening_a_key_sequence_moves_what_the_viewer_paints_at_its_hint_deadline() {
     // An opened sequence reaches no session, and no frame comes back. Until
     // its hint deadline `ViewerPaint` stays as it was. From the deadline on,
