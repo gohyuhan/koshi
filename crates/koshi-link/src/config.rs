@@ -1,4 +1,5 @@
-//! Reading the config files at startup.
+//! Reading the config files: at startup, and each time [`crate::config_watch`]
+//! sees one change.
 //!
 //! Every loader reads the config directory its caller names. A process entry
 //! resolves that directory through `koshi_paths::resolve_config_directory`
@@ -10,18 +11,20 @@
 //!
 //! Themes are a folder, not a file: each one is a `themes/<name>.kdl`, and
 //! `koshi.kdl`'s `theme "<name>"` line picks which. The name `default`, a
-//! missing line, and a name whose file cannot be loaded all leave koshi's
-//! built-in colors in place.
+//! missing line, and a name whose file is absent all give koshi's built-in
+//! colors.
 //!
-//! A file that is absent, unreadable, or fails to parse is skipped and leaves
-//! the built-in defaults in place. `koshi.kdl` and the theme file are
+//! Each read gives a [`ConfigFileReading`] per file. A file that is absent
+//! gives the built-in defaults. A file that exists and cannot be read or fails
+//! to parse is refused: the layer that ran before the read stays, which is the
+//! built-in defaults for a process that starts. `koshi.kdl` and the theme file are
 //! field-partial: a single bad field is skipped and the rest of the file still
-//! applies. `keybinding.kdl` is all-or-nothing: any parse error drops the whole
-//! file to defaults. [`load_keybinding_file`] reads and parses that file alone
+//! applies. `keybinding.kdl` is all-or-nothing: any parse error refuses the
+//! whole file. [`load_keybinding_file`] reads and parses that file alone
 //! and names why a file gives no layer. A conflict in a `keybinding.kdl` that
 //! *parses* is caught where the viewer applies it, not here.
 //!
-//! [`load_app_config_file`] and [`load_config_files_on_app_config`] write no
+//! [`load_app_config_file`] and [`read_viewer_config_files`] write no
 //! log line of their own. They run before the tracing subscriber is installed,
 //! and return each skip reason as a string the caller replays once tracing is
 //! up.
@@ -38,7 +41,8 @@ use koshi_config::app_config::AppConfigFile;
 use koshi_config::error::ConfigError;
 use koshi_config::keybinding::{parse_keybindings, KeybindingParseError};
 use koshi_config::layer::{
-    merge_client, merge_server, PartialKeybindingsConfig, PartialKoshiConfig, PartialThemeConfig,
+    merge_client, merge_server, ConfigFileReading, PartialKeybindingsConfig, PartialKoshiConfig,
+    PartialThemeConfig, ViewerConfigReading,
 };
 use koshi_config::parser::ParsedConfigFile;
 use koshi_config::profile::{parse_profile, ProfileError};
@@ -52,17 +56,11 @@ use koshi_runtime::ipc_server::{OtherUsers, OtherUsersSetting};
 #[cfg(test)]
 mod tests;
 
-/// The user's parsed config layers, each `None` when its file is absent or
-/// could not be loaded.
-#[derive(Debug, Default)]
-pub struct LoadedConfig {
-    /// The `koshi.kdl` app-settings layer.
-    pub app_config_layer: Option<PartialKoshiConfig>,
-    /// The layer of the `themes/<name>.kdl` `koshi.kdl` selected.
-    pub theme_config_layer: Option<PartialThemeConfig>,
-    /// The `keybinding.kdl` layer.
-    pub keybindings_config_layer: Option<PartialKeybindingsConfig>,
-}
+/// The name of the app-settings file in the config directory.
+pub const APP_CONFIG_FILE_NAME: &str = "koshi.kdl";
+
+/// The name of the key-bindings file in the config directory.
+pub const KEYBINDING_FILE_NAME: &str = "keybinding.kdl";
 
 /// `koshi.kdl` as one read of it left it.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -102,6 +100,31 @@ pub enum AppConfigOutcome {
 }
 
 impl LoadedAppConfig {
+    /// What this read of `koshi.kdl` gives the process that reads it, the
+    /// theme name of a file that parsed, and the warnings the read produced,
+    /// in file order. [`AppConfigOutcome::Unreadable`] and
+    /// [`AppConfigOutcome::Refused`] give [`ConfigFileReading::Refused`].
+    #[must_use]
+    pub fn into_app_config_reading(
+        self,
+    ) -> (
+        ConfigFileReading<PartialKoshiConfig>,
+        Option<String>,
+        Vec<String>,
+    ) {
+        let (app_config_reading, theme_name) = match self.app_config_outcome {
+            AppConfigOutcome::Parsed { app_config_file } => (
+                ConfigFileReading::Parsed(app_config_file.layer),
+                app_config_file.theme_name,
+            ),
+            AppConfigOutcome::Absent => (ConfigFileReading::Absent, None),
+            AppConfigOutcome::Unreadable { .. } | AppConfigOutcome::Refused { .. } => {
+                (ConfigFileReading::Refused, None)
+            }
+        };
+        (app_config_reading, theme_name, self.config_warnings)
+    }
+
     /// The layer of a `koshi.kdl` that parsed. `None` for one that was not
     /// read or does not parse.
     #[must_use]
@@ -159,7 +182,7 @@ pub fn load_app_config_file_for_migration(
     config_directory: Option<&Path>,
 ) -> (LoadedAppConfig, Option<ParsedConfigFile>) {
     match config_directory {
-        Some(config_directory) => load_app_config_at(&config_directory.join("koshi.kdl")),
+        Some(config_directory) => load_app_config_at(&config_directory.join(APP_CONFIG_FILE_NAME)),
         None => (
             LoadedAppConfig {
                 app_config_outcome: AppConfigOutcome::Absent,
@@ -204,7 +227,7 @@ fn load_app_config_at(app_config_path: &Path) -> (LoadedAppConfig, Option<Parsed
 /// field-partial skip, prefixed with the file's path. A file that does not
 /// parse (bad syntax, unknown version, bad `update`) gives
 /// [`AppConfigOutcome::Refused`] and the one warning
-/// `koshi.kdl not applied (<path>): <problems>; using defaults`, where
+/// `koshi.kdl not applied (<path>): <problems>`, where
 /// `<problems>` is every problem of the file in file order, joined by `; `.
 /// Both outcomes keep what [`ParsedConfigFile::parse_app_config`] gives.
 #[must_use]
@@ -227,7 +250,7 @@ pub fn build_loaded_app_config(app_config_file: &ParsedConfigFile) -> LoadedAppC
         }
         Err(config_error) => {
             let config_warnings = vec![format!(
-                "koshi.kdl not applied ({}): {config_error}; using defaults",
+                "koshi.kdl not applied ({}): {config_error}",
                 app_config_path.display()
             )];
             LoadedAppConfig {
@@ -238,50 +261,84 @@ pub fn build_loaded_app_config(app_config_file: &ParsedConfigFile) -> LoadedAppC
     }
 }
 
-/// The config layers in `config_directory`, built on `loaded_app_config`, the
-/// `koshi.kdl` already read from it. Reads the theme `loaded_app_config` names
-/// and `keybinding.kdl`. Missing, unreadable, or unparseable files are skipped
-/// and leave the defaults in place.
+/// Read the viewer's config files in `config_directory`, on
+/// `loaded_app_config`, the `koshi.kdl` already read from it: the theme the
+/// read selects, then `keybinding.kdl`.
 ///
-/// Returns the layers together with a warning per skip, in file order:
-/// `loaded_app_config`'s, then the theme's, then `keybinding.kdl`'s. The
-/// caller replays the warnings through the log once the tracing subscriber is
-/// up. A `config_directory` of `None` reads no file.
+/// `running_theme_name` is the theme name the viewer runs on, and the read
+/// selects it when `loaded_app_config` is refused. A viewer that starts
+/// passes `None`.
+///
+/// A file that exists and cannot be read or does not parse gives
+/// [`ConfigFileReading::Refused`] and one warning. The caller replays the
+/// warnings through the log once the tracing subscriber is up. A
+/// `config_directory` of `None` reads no theme and no `keybinding.kdl`.
 #[must_use]
-pub fn load_config_files_on_app_config(
+pub fn read_viewer_config_files(
     config_directory: Option<&Path>,
     loaded_app_config: LoadedAppConfig,
-) -> (LoadedConfig, Vec<String>) {
-    let LoadedAppConfig {
-        app_config_outcome,
-        mut config_warnings,
-    } = loaded_app_config;
-    let (app_config_layer, theme_name) = match app_config_outcome {
-        AppConfigOutcome::Parsed { app_config_file } => {
-            (Some(app_config_file.layer), app_config_file.theme_name)
-        }
-        AppConfigOutcome::Absent
-        | AppConfigOutcome::Unreadable { .. }
-        | AppConfigOutcome::Refused { .. } => (None, None),
+    running_theme_name: Option<String>,
+) -> ViewerConfigReading {
+    let (app_config_reading, parsed_theme_name, mut config_warnings) =
+        loaded_app_config.into_app_config_reading();
+    let selected_theme_name = match app_config_reading {
+        ConfigFileReading::Parsed(_) => parsed_theme_name,
+        ConfigFileReading::Absent => None,
+        ConfigFileReading::Refused => running_theme_name,
     };
     let Some(config_directory) = config_directory else {
-        let loaded_config = LoadedConfig {
-            app_config_layer,
-            ..LoadedConfig::default()
+        return ViewerConfigReading {
+            app_config_reading,
+            selected_theme_name,
+            config_warnings,
+            ..ViewerConfigReading::default()
         };
-        return (loaded_config, config_warnings);
     };
-    let loaded_config = LoadedConfig {
-        app_config_layer,
-        theme_config_layer: theme_name.and_then(|theme_name| {
-            load_theme_config(config_directory, &theme_name, &mut config_warnings)
-        }),
-        keybindings_config_layer: load_keybindings_config(
-            &config_directory.join("keybinding.kdl"),
-            &mut config_warnings,
-        ),
-    };
-    (loaded_config, config_warnings)
+    let theme_config_reading = read_theme_file(
+        config_directory,
+        selected_theme_name.as_deref(),
+        &mut config_warnings,
+    );
+    let keybindings_config_reading = read_keybinding_file(
+        &config_directory.join(KEYBINDING_FILE_NAME),
+        &mut config_warnings,
+    );
+    ViewerConfigReading {
+        app_config_reading,
+        selected_theme_name,
+        theme_config_reading,
+        keybindings_config_reading,
+        config_warnings,
+    }
+}
+
+/// The paths of the files a viewer that runs on `selected_theme_name` reads
+/// in `config_directory`: `koshi.kdl`, `keybinding.kdl`, then
+/// `themes/<selected_theme_name>.kdl` when `read_theme_file` reads that
+/// file.
+#[must_use]
+pub fn list_viewer_config_file_paths(
+    config_directory: &Path,
+    selected_theme_name: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut config_file_paths = vec![
+        config_directory.join(APP_CONFIG_FILE_NAME),
+        config_directory.join(KEYBINDING_FILE_NAME),
+    ];
+    if let Some(theme_name) = selected_theme_name {
+        if theme_name != DEFAULT_THEME_NAME && is_plain_file_name(theme_name) {
+            config_file_paths.push(resolve_theme_file_path(config_directory, theme_name));
+        }
+    }
+    config_file_paths
+}
+
+/// The path of the theme `theme_name` names: `themes/<theme_name>.kdl` under
+/// `config_directory`.
+fn resolve_theme_file_path(config_directory: &Path, theme_name: &str) -> PathBuf {
+    config_directory
+        .join("themes")
+        .join(format!("{theme_name}.kdl"))
 }
 
 /// The tracing subscriber's settings for the process `log_file_owner` names:
@@ -338,7 +395,7 @@ pub fn resolve_other_users_policy(
         Arc::new(|| true)
     } else {
         let config_path =
-            config_directory.map(|config_directory| config_directory.join("koshi.kdl"));
+            config_directory.map(|config_directory| config_directory.join(APP_CONFIG_FILE_NAME));
         let last_access_answer = Mutex::new(None);
         Arc::new(move || {
             config_path.as_deref().is_some_and(|config_path| {
@@ -484,7 +541,7 @@ pub fn resolve_upload_cleanup_days(loaded_app_config: &LoadedAppConfig) -> Optio
 pub fn find_shared_sessions_base_directory(config_directory: Option<&Path>) -> Option<PathBuf> {
     let config_directory = config_directory?;
     compute_shared_sessions_base_directory(&load_server_config_file(
-        &config_directory.join("koshi.kdl"),
+        &config_directory.join(APP_CONFIG_FILE_NAME),
     ))
 }
 
@@ -558,53 +615,58 @@ fn format_config_read_warning(config_path: &Path, read_error: &io::Error) -> Str
     )
 }
 
-/// Parses the theme `theme_name` selects — `themes/<theme_name>.kdl` under
-/// `config_directory` — into its color layer, naming the layer after the file
+/// Read the theme `theme_name` selects, `themes/<theme_name>.kdl` under
+/// `config_directory`, into its color layer, naming the layer after the file
 /// it came from and recording every field-partial skip.
 ///
-/// Returns `None`, which leaves koshi's built-in colors in place, when
-/// `theme_name` is [`DEFAULT_THEME_NAME`], is not a plain file name, or names a
-/// file that is absent, unreadable, or fails to parse. Every one of those but
-/// the first is recorded in `config_warnings`. A file that fails to parse
-/// gives one warning that names every problem of the file in file order,
-/// joined by `; `.
-fn load_theme_config(
+/// - `None` and [`DEFAULT_THEME_NAME`] give [`ConfigFileReading::Absent`]
+///   and no warning.
+/// - A name that is not a plain file name, and a file that is absent, give
+///   [`ConfigFileReading::Absent`] and one warning that ends in `; using the
+///   default theme`. Example — `theme "../../x"` gives `theme name \`../../x\`
+///   must be a plain name; using the default theme`.
+/// - A file that cannot be read gives [`ConfigFileReading::Refused`] and the
+///   warning `theme \`<name>\` could not be read (<path>): <read error>`.
+/// - A file that fails to parse gives [`ConfigFileReading::Refused`] and the
+///   warning `theme \`<name>\` not applied (<path>): <problems>`, which names
+///   every problem of the file in file order, joined by `; `.
+fn read_theme_file(
     config_directory: &Path,
-    theme_name: &str,
+    theme_name: Option<&str>,
     config_warnings: &mut Vec<String>,
-) -> Option<PartialThemeConfig> {
+) -> ConfigFileReading<PartialThemeConfig> {
+    let Some(theme_name) = theme_name else {
+        return ConfigFileReading::Absent;
+    };
     if theme_name == DEFAULT_THEME_NAME {
-        return None;
+        return ConfigFileReading::Absent;
     }
     // A theme name is a single file stem under `themes/`, held to the same
     // rule as a profile name: `theme "../../secret"` stops here, before any
     // file is opened.
     if !is_plain_file_name(theme_name) {
-        return resolve_default_theme_fallback(
-            config_warnings,
-            format!("theme name `{theme_name}` must be a plain name"),
-        );
+        config_warnings.push(format!(
+            "theme name `{theme_name}` must be a plain name; using the {DEFAULT_THEME_NAME} theme"
+        ));
+        return ConfigFileReading::Absent;
     }
-    let theme_path = config_directory
-        .join("themes")
-        .join(format!("{theme_name}.kdl"));
+    let theme_path = resolve_theme_file_path(config_directory, theme_name);
     // One read: an absent file and an unreadable one give different warnings.
     let theme_source_text = match fs::read_to_string(&theme_path) {
         Ok(theme_source_text) => theme_source_text,
         Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => {
-            return resolve_default_theme_fallback(
-                config_warnings,
-                format!("theme `{theme_name}` not found at {}", theme_path.display()),
-            );
+            config_warnings.push(format!(
+                "theme `{theme_name}` not found at {}; using the {DEFAULT_THEME_NAME} theme",
+                theme_path.display()
+            ));
+            return ConfigFileReading::Absent;
         }
         Err(read_error) => {
-            return resolve_default_theme_fallback(
-                config_warnings,
-                format!(
-                    "theme `{theme_name}` could not be read ({}): {read_error}",
-                    theme_path.display()
-                ),
-            );
+            config_warnings.push(format!(
+                "theme `{theme_name}` could not be read ({}): {read_error}",
+                theme_path.display()
+            ));
+            return ConfigFileReading::Refused;
         }
     };
     match parse_theme(&theme_path, &theme_source_text) {
@@ -613,32 +675,16 @@ fn load_theme_config(
             // The file carries no name of its own. The layer takes the `name`
             // that selected it.
             theme_config_layer.theme_name = Some(theme_name.to_string());
-            Some(theme_config_layer)
+            ConfigFileReading::Parsed(theme_config_layer)
         }
-        Err(parse_error) => resolve_default_theme_fallback(
-            config_warnings,
-            format!(
+        Err(parse_error) => {
+            config_warnings.push(format!(
                 "theme `{theme_name}` not applied ({}): {parse_error}",
                 theme_path.display()
-            ),
-        ),
+            ));
+            ConfigFileReading::Refused
+        }
     }
-}
-
-/// Records `fallback_reason` as the warning for a theme that could not be
-/// used, saying which theme stands instead, and yields the `None` that leaves
-/// the built-in colors in place.
-///
-/// Example — `theme "../../x"` gives "theme name `../../x` must be a plain
-/// name; using the default theme".
-fn resolve_default_theme_fallback(
-    config_warnings: &mut Vec<String>,
-    fallback_reason: String,
-) -> Option<PartialThemeConfig> {
-    config_warnings.push(format!(
-        "{fallback_reason}; using the {DEFAULT_THEME_NAME} theme"
-    ));
-    None
 }
 
 /// Why a `keybinding.kdl` that exists gives no keybinding layer.
@@ -670,29 +716,33 @@ pub fn load_keybinding_file(
         .map_err(KeybindingFileError::Unparseable)
 }
 
-/// The [`load_keybinding_file`] layer, or `None` when the file is absent or
-/// gives no layer. A file that gives no layer records one warning in
-/// `config_warnings`. The warning for a file that does not parse names every
-/// problem with its line and column, joined by `; `, such as
+/// Read the `keybinding.kdl` at `config_path` all-or-nothing
+/// ([`load_keybinding_file`]).
+///
+/// An absent file gives [`ConfigFileReading::Absent`]. A file that cannot be
+/// read or does not parse gives [`ConfigFileReading::Refused`] and one
+/// warning in `config_warnings`. The warning for a file that does not parse
+/// names every problem with its line and column, joined by `; `, such as
 /// ``keybinding.kdl not applied (<path>): line 2, column 1: unknown key
-/// `unlock_alternative`; did you mean `unlock-alternative`?; using defaults``.
-fn load_keybindings_config(
+/// \`unlock_alternative\`; did you mean \`unlock-alternative\`?``.
+fn read_keybinding_file(
     config_path: &Path,
     config_warnings: &mut Vec<String>,
-) -> Option<PartialKeybindingsConfig> {
+) -> ConfigFileReading<PartialKeybindingsConfig> {
     match load_keybinding_file(config_path) {
-        Ok(keybindings_config_layer) => keybindings_config_layer,
+        Ok(Some(keybindings_config_layer)) => ConfigFileReading::Parsed(keybindings_config_layer),
+        Ok(None) => ConfigFileReading::Absent,
         Err(KeybindingFileError::Unreadable(read_error)) => {
             config_warnings.push(format_config_read_warning(config_path, &read_error));
-            None
+            ConfigFileReading::Refused
         }
         Err(KeybindingFileError::Unparseable(parse_error)) => {
             config_warnings.push(format!(
-                "keybinding.kdl not applied ({}): {}; using defaults",
+                "keybinding.kdl not applied ({}): {}",
                 config_path.display(),
                 parse_error.list_problem_messages().join("; ")
             ));
-            None
+            ConfigFileReading::Refused
         }
     }
 }

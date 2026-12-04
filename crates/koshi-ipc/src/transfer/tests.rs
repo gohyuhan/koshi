@@ -534,14 +534,12 @@ fn pick_free_name_adds_the_first_free_number_before_the_extension() {
 }
 
 #[test]
-fn format_numbered_name_puts_the_number_before_the_extension() {
-    assert_eq!(format_numbered_name("report.pdf", 1), "report (1).pdf");
-    assert_eq!(
-        format_numbered_name("archive.tar.gz", 2),
-        "archive.tar (2).gz"
-    );
-    assert_eq!(format_numbered_name(".bashrc", 2), ".bashrc (2)");
-    assert_eq!(format_numbered_name("photos", 1), "photos (1)");
+fn format_copy_name_keeps_the_first_copy_and_numbers_the_next_from_two() {
+    assert_eq!(format_copy_name("report.pdf", 1), "report.pdf");
+    assert_eq!(format_copy_name("report.pdf", 2), "report (2).pdf");
+    assert_eq!(format_copy_name("archive.tar.gz", 2), "archive.tar (2).gz");
+    assert_eq!(format_copy_name(".bashrc", 2), ".bashrc (2)");
+    assert_eq!(format_copy_name("photos", 3), "photos (3)");
 }
 
 /// A connected pair of TCP sockets on the loopback address: the dialing end

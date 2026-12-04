@@ -1288,6 +1288,62 @@ fn tab_cell_size_uses_the_oldest_measured_viewer_and_changes_on_detach() {
 }
 
 #[test]
+fn a_tab_takes_the_cell_size_of_a_client_that_paints_images_before_an_earlier_one_that_does_not() {
+    let tab_id = TabId::new();
+    let mut session = build_empty_session();
+    let mut clients = [
+        build_test_client(
+            ClientId::new(),
+            session.session_id,
+            tab_id,
+            Size {
+                column_count: 80,
+                row_count: 24,
+            },
+            None,
+        ),
+        build_test_client(
+            ClientId::new(),
+            session.session_id,
+            tab_id,
+            Size {
+                column_count: 80,
+                row_count: 24,
+            },
+            None,
+        ),
+    ];
+    clients.sort_by_key(Client::get_client_id);
+    let later_client_id = clients[1].get_client_id();
+    clients[0].update_active_tab_id(tab_id);
+    clients[1].update_active_tab_id(tab_id);
+    clients[0].update_native_image_support(false);
+    clients[0].update_cell_size(PixelCellSize::from_pixel_dimensions(9, 18));
+    clients[1].update_cell_size(PixelCellSize::from_pixel_dimensions(10, 20));
+    for client in clients {
+        session.clients.attach_client(client);
+    }
+    assert_eq!(
+        session.get_tab_cell_size(tab_id),
+        PixelCellSize::from_pixel_dimensions(10, 20)
+    );
+    assert_eq!(
+        session.get_floating_cell_size(),
+        PixelCellSize::from_pixel_dimensions(10, 20)
+    );
+
+    session
+        .clients
+        .get_client_mut_by_id(later_client_id)
+        .expect("client")
+        .update_native_image_support(false);
+    assert_eq!(
+        session.get_tab_cell_size(tab_id),
+        PixelCellSize::from_pixel_dimensions(9, 18)
+    );
+}
+
+#[test]
 fn floating_cell_size_uses_the_earliest_measured_client_whichever_tab_it_views() {
     let mut session = build_empty_session();
     let (db_tab_id, web_tab_id) = (TabId::new(), TabId::new());
@@ -2771,10 +2827,10 @@ fn update_floating_pane_sizes_resolves_a_percent_against_the_shared_viewport_rou
 
     assert_eq!(
         floating_set.update_floating_pane_sizes(
-            Size {
+            |_| Some(Size {
                 column_count: 80,
                 row_count: 22,
-            },
+            }),
             PaneSizing {
                 minimum_size: Size {
                     column_count: 2,
@@ -2816,7 +2872,7 @@ fn update_floating_pane_sizes_solves_each_changed_tree_over_its_new_size_less_th
 
     assert_eq!(
         floating_set.update_floating_pane_sizes(
-            shared_floating_viewport,
+            |_| Some(shared_floating_viewport),
             PaneSizing {
                 minimum_size: pane_minimum_size,
                 ..PaneSizing::default()
@@ -2853,7 +2909,7 @@ fn update_floating_pane_sizes_solves_each_changed_tree_over_its_new_size_less_th
     }
     assert_eq!(
         floating_set.update_floating_pane_sizes(
-            shared_floating_viewport,
+            |_| Some(shared_floating_viewport),
             PaneSizing {
                 minimum_size: pane_minimum_size,
                 ..PaneSizing::default()
@@ -2878,10 +2934,10 @@ fn update_floating_pane_sizes_raises_each_floating_pane_to_the_minimum_and_cuts_
 
     assert_eq!(
         floating_set.update_floating_pane_sizes(
-            Size {
+            |_| Some(Size {
                 column_count: 80,
                 row_count: 22,
-            },
+            }),
             PaneSizing {
                 minimum_size: Size {
                     column_count: 20,
@@ -2925,9 +2981,11 @@ fn update_floating_pane_sizes_shrinks_a_floating_pane_below_the_floating_minimum
 
     // A 25x11 viewport caps a floating pane at 22x9, the floating minimum.
     floating_set.update_floating_pane_sizes(
-        Size {
-            column_count: 25,
-            row_count: 11,
+        |_| {
+            Some(Size {
+                column_count: 25,
+                row_count: 11,
+            })
         },
         PaneSizing {
             minimum_size: pane_minimum_size,
@@ -2946,9 +3004,11 @@ fn update_floating_pane_sizes_shrinks_a_floating_pane_below_the_floating_minimum
     // A 24-column viewport caps a floating pane at 21 columns, one short of
     // the 22-column floating minimum: each floating pane takes the 21 columns.
     floating_set.update_floating_pane_sizes(
-        Size {
-            column_count: 24,
-            row_count: 30,
+        |_| {
+            Some(Size {
+                column_count: 24,
+                row_count: 30,
+            })
         },
         PaneSizing {
             minimum_size: pane_minimum_size,
@@ -2972,9 +3032,11 @@ fn update_floating_pane_sizes_shrinks_a_floating_pane_below_the_floating_minimum
     // A 9-row viewport caps a floating pane at 8 rows, one short of the
     // 9-row floating minimum: each floating pane takes the 8 rows.
     floating_set.update_floating_pane_sizes(
-        Size {
-            column_count: 34,
-            row_count: 9,
+        |_| {
+            Some(Size {
+                column_count: 34,
+                row_count: 9,
+            })
         },
         PaneSizing {
             minimum_size: pane_minimum_size,
@@ -3018,7 +3080,7 @@ fn update_floating_pane_sizes_restores_the_desired_size_after_a_shrink_and_a_reg
     };
 
     floating_set.update_floating_pane_sizes(
-        roomy_viewport,
+        |_| Some(roomy_viewport),
         PaneSizing {
             minimum_size: pane_minimum_size,
             ..PaneSizing::default()
@@ -3026,9 +3088,11 @@ fn update_floating_pane_sizes_restores_the_desired_size_after_a_shrink_and_a_reg
     );
     assert_eq!(list_solved_sizes(&floating_set), [solved_on_roomy_viewport]);
     floating_set.update_floating_pane_sizes(
-        Size {
-            column_count: 24,
-            row_count: 30,
+        |_| {
+            Some(Size {
+                column_count: 24,
+                row_count: 30,
+            })
         },
         PaneSizing {
             minimum_size: pane_minimum_size,
@@ -3043,7 +3107,7 @@ fn update_floating_pane_sizes_restores_the_desired_size_after_a_shrink_and_a_reg
         }]
     );
     floating_set.update_floating_pane_sizes(
-        roomy_viewport,
+        |_| Some(roomy_viewport),
         PaneSizing {
             minimum_size: pane_minimum_size,
             ..PaneSizing::default()
@@ -3067,9 +3131,11 @@ fn update_floating_pane_sizes_cuts_a_floating_minimum_past_u16_max_to_the_cap() 
     // 65534 content columns plus 2 border columns stop at 65535 columns. The
     // 65535x22 viewport caps a floating pane at 58981x19.
     floating_set.update_floating_pane_sizes(
-        Size {
-            column_count: u16::MAX,
-            row_count: 22,
+        |_| {
+            Some(Size {
+                column_count: u16::MAX,
+                row_count: 22,
+            })
         },
         PaneSizing {
             minimum_size: Size {
@@ -3925,10 +3991,16 @@ fn a_floating_pane_its_panes_held_above_the_size_it_asks_for_shrinks_when_a_pane
     session
         .add_floating_pane(floating_pane, &[])
         .expect("the floating set has room");
-    let shared_floating_viewport = Size {
-        column_count: 10,
-        row_count: 10,
-    };
+    let _ = attach_viewer_with_pane_area(
+        &mut session,
+        TabId::new(),
+        10,
+        12,
+        Some(PaneArea::Reported(Size {
+            column_count: 10,
+            row_count: 10,
+        })),
+    );
     let read_solved_size = |session: &Session| {
         let (_, floating_pane) = session
             .floating_set
@@ -3938,7 +4010,7 @@ fn a_floating_pane_its_panes_held_above_the_size_it_asks_for_shrinks_when_a_pane
     };
 
     // `60%` of 10 columns asks for 6; `[A | B]` needs 8.
-    let _ = session.update_floating_pane_sizes(shared_floating_viewport);
+    let _ = session.update_floating_pane_sizes();
     assert_eq!(
         read_solved_size(&session),
         Size {
@@ -3948,7 +4020,7 @@ fn a_floating_pane_its_panes_held_above_the_size_it_asks_for_shrinks_when_a_pane
     );
 
     let _ = session.update_floating_pane_layout(floating_pane_id, a_layout_tree);
-    let _ = session.update_floating_pane_sizes(shared_floating_viewport);
+    let _ = session.update_floating_pane_sizes();
 
     assert_eq!(
         read_solved_size(&session),
@@ -5187,7 +5259,8 @@ fn update_pane_sizing_records_only_a_real_change() {
 fn floating_set_changes_are_recorded_once_per_real_change() {
     let mut session = build_empty_session();
     let tab_id = get_created_tab_id(&commit_test_tab(&mut session, "code".to_owned()));
-    let _ = attach_viewer(&mut session, tab_id, 80, 24);
+    // The `40x10` pane is cut to the `27x9` cap of a `30x10` viewport.
+    let _ = attach_viewer(&mut session, tab_id, 30, 12);
     let floating_pane = build_floating_pane(PaneId::new());
     let floating_pane_id = floating_pane.get_floating_pane_id();
     let _ = session.take_view_changes();
@@ -5197,20 +5270,9 @@ fn floating_set_changes_are_recorded_once_per_real_change() {
         .expect("the floating set has room");
     assert!(session.take_view_changes().is_floating_set_changed);
 
-    // The `40x10` pane is cut to the `27x9` cap of a `30x10` viewport.
-    let shared_floating_viewport = Size {
-        column_count: 30,
-        row_count: 10,
-    };
-    assert_eq!(
-        session.update_floating_pane_sizes(shared_floating_viewport),
-        vec![]
-    );
+    assert_eq!(session.update_floating_pane_sizes(), vec![]);
     assert!(session.take_view_changes().is_floating_set_changed);
-    assert_eq!(
-        session.update_floating_pane_sizes(shared_floating_viewport),
-        vec![]
-    );
+    assert_eq!(session.update_floating_pane_sizes(), vec![]);
     assert!(!session.take_view_changes().is_floating_set_changed);
 
     assert!(session.remove_floating_pane(floating_pane_id).is_some());
@@ -5544,7 +5606,7 @@ fn one_clients_focus_history_and_zoom_inside_a_floating_pane_leave_the_other_cli
 
 #[test]
 fn a_floating_panes_new_size_and_the_new_pane_sizing_reach_each_clients_next_solve() {
-    let (mut session, floating_pane_id, [alice_client_id, _], pane_ids) =
+    let (mut session, floating_pane_id, [alice_client_id, bob_client_id], pane_ids) =
         build_two_client_floating_stack_session();
     let [_, second_stack_pane_id, _] = pane_ids;
     let second_member_tree = build_stack_beside_pane_tree(pane_ids, 1);
@@ -5561,13 +5623,15 @@ fn a_floating_panes_new_size_and_the_new_pane_sizing_reach_each_clients_next_sol
 
     // A `30x10` floating viewport caps the `40x10` floating pane at `27x9`:
     // its tree is solved at `27x8`.
-    assert_eq!(
-        session.update_floating_pane_sizes(Size {
-            column_count: 30,
-            row_count: 10,
-        }),
-        vec![]
-    );
+    for client_id in [alice_client_id, bob_client_id] {
+        get_attached_client_mut(&mut session, client_id).update_pane_area(Some(
+            PaneArea::Reported(Size {
+                column_count: 30,
+                row_count: 10,
+            }),
+        ));
+    }
+    assert_eq!(session.update_floating_pane_sizes(), vec![]);
     let small_layout_size = Size {
         column_count: 27,
         row_count: 8,
@@ -5662,11 +5726,13 @@ fn merge_view_changes_joins_both_sets_and_keeps_each_flag_either_side_set() {
 
 /// A bell attention raised `raised_at_seconds` seconds after the Unix epoch.
 fn build_bell_attention(raised_at_seconds: u64) -> Attention {
-    Attention {
-        raised_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(raised_at_seconds),
-        reason: AttentionReason::Bell,
-        withdrawable_notification_id: None,
-    }
+    Attention::from_pending_reason(
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(raised_at_seconds),
+        koshi_core::attention::PendingAttentionReason {
+            reason: AttentionReason::Bell,
+            withdrawable_notification_id: None,
+        },
+    )
 }
 
 /// A session with tab `a` and tab `b`, each holding the one pane it was
@@ -5864,4 +5930,96 @@ fn closing_a_tab_that_holds_a_waiting_pane_records_an_attention_change() {
 
     let _ = close_tab(&mut session, a_tab_id);
     assert!(session.take_view_changes().is_attention_changed);
+}
+
+#[test]
+fn a_floating_pane_takes_the_size_of_the_clients_that_show_it_and_of_every_client_while_none_does()
+{
+    let mut session = build_empty_session();
+    let mut floating_pane = build_floating_pane(PaneId::new());
+    floating_pane.desired_size = FloatingPaneSize {
+        width: build_percent_dimension(60),
+        height: build_percent_dimension(60),
+    };
+    let floating_pane_id = floating_pane.get_floating_pane_id();
+    let wide_client_id = attach_viewer(&mut session, TabId::new(), 120, 42);
+    let narrow_client_id = attach_viewer(&mut session, TabId::new(), 80, 24);
+    session
+        .add_floating_pane(floating_pane, &[])
+        .expect("the floating set has room");
+    let read_solved_size = |session: &Session| {
+        let (_, floating_pane) = session
+            .floating_set
+            .find_floating_pane_by_id(floating_pane_id)
+            .expect("the floating pane");
+        floating_pane.get_solved_size()
+    };
+
+    // No client shows it: the narrow `80x22` pane area of every client counts.
+    let _ = session.update_floating_pane_sizes();
+    assert_eq!(
+        read_solved_size(&session),
+        Size {
+            column_count: 48,
+            row_count: 13,
+        }
+    );
+
+    // Only the wide client shows it: its `120x40` pane area alone counts.
+    assert!(
+        get_attached_client_mut(&mut session, wide_client_id).focus_floating_pane(floating_pane_id)
+    );
+    let _ = session.update_floating_pane_sizes();
+    assert_eq!(
+        read_solved_size(&session),
+        Size {
+            column_count: 72,
+            row_count: 24,
+        }
+    );
+    assert_eq!(
+        session.compute_floating_pane_viewport(floating_pane_id),
+        Some(Size {
+            column_count: 120,
+            row_count: 40,
+        })
+    );
+
+    // The narrow client shows it too: the floating pane fits inside both.
+    assert!(get_attached_client_mut(&mut session, narrow_client_id)
+        .focus_floating_pane(floating_pane_id));
+    let _ = session.update_floating_pane_sizes();
+    assert_eq!(
+        read_solved_size(&session),
+        Size {
+            column_count: 48,
+            row_count: 13,
+        }
+    );
+}
+
+#[test]
+fn a_new_floating_pane_takes_the_size_of_the_client_that_shows_it() {
+    let mut session = build_empty_session();
+    let wide_client_id = attach_viewer(&mut session, TabId::new(), 120, 42);
+    let _ = attach_viewer(&mut session, TabId::new(), 80, 24);
+    let sixty_percent_size = FloatingPaneSize {
+        width: build_percent_dimension(60),
+        height: build_percent_dimension(60),
+    };
+
+    assert_eq!(
+        session.compute_new_floating_pane_size(sixty_percent_size, Some(wide_client_id)),
+        Size {
+            column_count: 72,
+            row_count: 24,
+        }
+    );
+    assert_eq!(
+        session.compute_new_floating_pane_size(sixty_percent_size, None),
+        Size {
+            column_count: 48,
+            row_count: 13,
+        }
+    );
 }

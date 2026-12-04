@@ -499,13 +499,15 @@ fn find_prefix_label(keymap_hints: &KeymapHints, opening_chord: KeyChord) -> Opt
     ))
 }
 
-/// The text a prefix chord shows: its shipped label, or a `+N` marker counting
-/// the `deeper_binding_count` bindings under it.
+/// The text a prefix chord shows: its shipped label, a `+N` marker counting
+/// the `deeper_binding_count` bindings under it, or both.
 ///
-/// The shipped label comes from `keymap_hints.prefix_labels`. The `+N` marker
-/// stands when that map has no entry for `opening_chord`, when
-/// `has_user_binding` says a user surface authored a binding under the prefix,
-/// or when [`has_removed_binding_under_prefix`] says one was removed there.
+/// The shipped label comes from `keymap_hints.prefix_labels`. A prefix with no
+/// entry there shows `+N`. A prefix with an entry shows the label alone,
+/// and `<label> +N` when `has_user_binding` says a user surface authored a
+/// binding under the prefix, or when [`has_removed_binding_under_prefix`]
+/// says one was removed there. Example: `PANE` with a user binding and 7
+/// bindings under it reads `PANE +7`.
 fn format_prefix_label(
     keymap_hints: &KeymapHints,
     pending_chords: &[KeyChord],
@@ -513,16 +515,21 @@ fn format_prefix_label(
     deeper_binding_count: usize,
     has_user_binding: bool,
 ) -> String {
-    if !has_user_binding
-        && !has_removed_binding_under_prefix(keymap_hints, pending_chords, opening_chord)
+    let Some(prefix_label) = keymap_hints.prefix_labels.get(&opening_chord) else {
+        return format!("+{deeper_binding_count}");
+    };
+    if has_user_binding
+        || has_removed_binding_under_prefix(keymap_hints, pending_chords, opening_chord)
     {
-        if let Some(prefix_label) = keymap_hints.prefix_labels.get(&opening_chord) {
-            return prefix_label.clone();
-        }
+        return format!("{prefix_label} +{deeper_binding_count}");
     }
-    format!("+{deeper_binding_count}")
+    prefix_label.clone()
 }
 
+/// Whether `keymap_hints.removed_key_sequences` holds a sequence that starts
+/// with `pending_chords` then `opening_chord`, and has a chord after them.
+/// Example: a removed `<C-p> x` with no chord pending and `<C-p>` opening
+/// gives `true`.
 fn has_removed_binding_under_prefix(
     keymap_hints: &KeymapHints,
     pending_chords: &[KeyChord],
@@ -624,7 +631,7 @@ pub(crate) fn format_modifier_names(modifier_flags: BindingModifierFlags) -> Str
 }
 
 /// The name the hint bar shows for `key`: the character itself, an arrow for
-/// an arrow key, `ENTER`, `BACKSPACE`, `ESC` or `SPACE`, else the named
+/// an arrow key, `Enter`, `Backspace`, `Esc` or `Space`, else the named
 /// key's own name (`Tab`).
 pub(crate) fn format_key_name(key: Key) -> String {
     match key {
@@ -633,10 +640,10 @@ pub(crate) fn format_key_name(key: Key) -> String {
         Key::Named(NamedKey::Down) => "↓".to_owned(),
         Key::Named(NamedKey::Up) => "↑".to_owned(),
         Key::Named(NamedKey::Right) => "→".to_owned(),
-        Key::Named(NamedKey::Enter) => "ENTER".to_owned(),
-        Key::Named(NamedKey::Backspace) => "BACKSPACE".to_owned(),
-        Key::Named(NamedKey::Esc) => "ESC".to_owned(),
-        Key::Named(NamedKey::Space) => "SPACE".to_owned(),
+        Key::Named(NamedKey::Enter) => "Enter".to_owned(),
+        Key::Named(NamedKey::Backspace) => "Backspace".to_owned(),
+        Key::Named(NamedKey::Esc) => "Esc".to_owned(),
+        Key::Named(NamedKey::Space) => "Space".to_owned(),
         Key::Named(named_key) => named_key.to_string(),
     }
 }

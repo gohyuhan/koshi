@@ -72,7 +72,7 @@ fn main() -> ExitCode {
         }
     };
 
-    // Exit codes are 0..=4, always in u8 range.
+    // Exit codes are 0..=4 and 130, always in u8 range.
     ExitCode::from(cli_exit_code.get_exit_code() as u8)
 }
 
@@ -780,6 +780,7 @@ fn run_discovery(
             &saved_server_argument,
             None,
             Some(remote_client::REPLY_TIMEOUT_DURATION),
+            None,
             None,
         )?;
         let remote_session_rows = remote_client::list_remote_sessions(&mut remote_link)?;

@@ -1200,8 +1200,8 @@ impl Server {
         }
     }
 
-    /// Solve every floating pane of `session_id` against the session's shared
-    /// floating viewport, then resize each live PTY whose size changed,
+    /// Solve every floating pane of `session_id` against its floating
+    /// viewport, then resize each live PTY whose size changed,
     /// appending the events of the solve, then one [`Event::PtyResized`] per
     /// resized pane: the floating panes in the order they were created, and
     /// each one's panes in layout order.
@@ -1209,13 +1209,13 @@ impl Server {
     /// First sets [`Session::get_floating_cell_size`] on each floating pane's
     /// terminal engine ([`Self::update_pane_cell_sizes`]); with no reported
     /// cell size, each engine keeps its own.
-    /// With a [`Session::get_shared_floating_viewport`],
     /// [`Session::update_floating_pane_sizes`] solves each floating pane and
-    /// its tree with the session's pane sizing, and returns the events of
-    /// each client focus that moves off a pane the solve of its floating pane
-    /// suppresses, whether or not that solve changed. With none — no client
-    /// attached, or no client with a floating viewport — every solved size
-    /// stays as it is.
+    /// its tree with the session's pane sizing against the floating viewports
+    /// of the clients that show it ([`Session::compute_floating_pane_viewport`]),
+    /// and returns the events of each client focus that moves off a pane the
+    /// solve of its floating pane suppresses, whether or not that solve
+    /// changed. With no client attached, or no client with a floating
+    /// viewport, every solved size stays as it is.
     ///
     /// Then the PTY of each pane of a floating pane takes the smallest content
     /// rect that an attached client with a floating viewport, and that shows
@@ -1252,9 +1252,7 @@ impl Server {
         let Some(session) = self.session_by_id.get_mut(&session_id) else {
             return;
         };
-        if let Some(shared_floating_viewport) = session.get_shared_floating_viewport() {
-            emitted_events.extend(session.update_floating_pane_sizes(shared_floating_viewport));
-        }
+        emitted_events.extend(session.update_floating_pane_sizes());
         let session = &*session;
         let floating_viewers: Vec<&Client> = session
             .clients

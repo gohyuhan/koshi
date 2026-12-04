@@ -158,6 +158,7 @@ pub fn create_session_with_attached_client(server: &mut Server) -> ClientId {
         None,
         tab_id,
         None,
+        true,
         SystemTime::UNIX_EPOCH,
         ClientOrigin::Local { is_same_user: true },
         None,

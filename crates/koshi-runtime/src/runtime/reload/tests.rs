@@ -325,3 +325,72 @@ fn reload_with_no_live_sessions_emits_no_events_but_still_applies() {
     assert_eq!(reloaded_events, Vec::new());
     assert_eq!(runtime.config.pane.minimum_column_count, 9);
 }
+
+fn build_pane_floor_layer(minimum_column_count: u16) -> PartialKoshiConfig {
+    PartialKoshiConfig {
+        pane: Some(PartialPaneConfig {
+            minimum_column_count: Some(minimum_column_count),
+            minimum_row_count: None,
+            gap_cell_count: None,
+        }),
+        ..PartialKoshiConfig::default()
+    }
+}
+
+#[test]
+fn a_changed_file_applies_and_an_equal_or_refused_one_keeps_the_running_settings() {
+    let (mut runtime, _client_id) = build_test_server();
+    let session_id = get_only_session_id(&runtime);
+
+    let changed_events =
+        runtime.apply_app_config_reading(ConfigFileReading::Parsed(build_pane_floor_layer(7)), &[]);
+    let equal_events =
+        runtime.apply_app_config_reading(ConfigFileReading::Parsed(build_pane_floor_layer(7)), &[]);
+    let refused_events = runtime.apply_app_config_reading(ConfigFileReading::Refused, &[]);
+
+    assert_eq!(
+        changed_events,
+        vec![Event::ConfigReloaded(ConfigReloaded { session_id })]
+    );
+    assert_eq!(equal_events, Vec::new());
+    assert_eq!(refused_events, Vec::new());
+    assert_eq!(runtime.config.pane.minimum_column_count, 7);
+
+    let absent_events = runtime.apply_app_config_reading(ConfigFileReading::Absent, &[]);
+
+    assert_eq!(
+        absent_events,
+        vec![Event::ConfigReloaded(ConfigReloaded { session_id })]
+    );
+    assert_eq!(runtime.config.pane.minimum_column_count, 2);
+}
+
+#[test]
+fn each_new_warning_of_a_reading_posts_one_warning_to_every_session() {
+    let (mut runtime, _client_id) = build_test_server();
+    let session_id = get_only_session_id(&runtime);
+
+    runtime.apply_app_config_reading(
+        ConfigFileReading::Refused,
+        &[
+            "koshi.kdl not applied (/home/user/.config/koshi/koshi.kdl): line 2, column 6: No \
+           closing '}' for child block"
+                .to_string(),
+        ],
+    );
+
+    let posted_entries: Vec<(NotificationSeverity, String)> = runtime.session_by_id[&session_id]
+        .notification_queue
+        .list_queued_entries()
+        .map(|notification_entry| (notification_entry.severity, notification_entry.text.clone()))
+        .collect();
+    assert_eq!(
+        posted_entries,
+        vec![(
+            NotificationSeverity::Warning,
+            "koshi.kdl not applied (/home/user/.config/koshi/koshi.kdl): line 2, column 6: No \
+             closing '}' for child block"
+                .to_string()
+        )]
+    );
+}

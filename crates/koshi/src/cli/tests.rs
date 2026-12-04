@@ -5481,6 +5481,24 @@ fn lock_with_several_clients_names_the_client_flag() {
 }
 
 #[test]
+fn a_bare_new_pane_with_several_clients_names_every_flag_that_picks_its_target() {
+    let command = parse_cli_command(&["koshi", "new-pane"]);
+    let help = CliCommand::format_command_rejection_help(
+        &command,
+        RejectReason::TargetAmbiguous,
+        Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
+    );
+
+    assert_eq!(
+        help.as_deref(),
+        Some(
+            "several clients are attached; pass --pane <pane-id> or --tab <name-or-id> or \
+             --client <client-id>"
+        )
+    );
+}
+
+#[test]
 fn new_tab_naming_its_session_with_several_clients_names_only_the_client_flag() {
     let command = parse_cli_command(&["koshi", "new-tab", "--session", "work"]);
     let help = CliCommand::format_command_rejection_help(
@@ -5497,8 +5515,19 @@ fn new_tab_naming_its_session_with_several_clients_names_only_the_client_flag() 
 
 #[test]
 fn each_verb_names_the_flags_that_pick_the_client_it_acts_for() {
-    let client_choice_cases: [(&[&str], &[&str]); 7] = [
-        (&["koshi", "new-pane"], &["--client <client-id>"]),
+    let client_choice_cases: [(&[&str], &[&str]); 8] = [
+        (
+            &["koshi", "new-pane"],
+            &[
+                "--pane <pane-id>",
+                "--tab <name-or-id>",
+                "--client <client-id>",
+            ],
+        ),
+        (
+            &["koshi", "new-pane", "--floating"],
+            &["--client <client-id>"],
+        ),
         (&["koshi", "new-tab"], &["--client <client-id>"]),
         (
             &["koshi", "focus-tab", "--index", "2"],

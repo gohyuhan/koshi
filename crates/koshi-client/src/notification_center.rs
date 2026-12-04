@@ -479,11 +479,15 @@ impl Client {
         }
     }
 
-    /// Answer a press on the toast's close control ` ✕ ` or focus control
-    /// ` ↗ ` as `mouse_frame`, the frame this viewer last painted, drew it.
-    /// Each left press acts on the toast that frame drew
-    /// ([`DrawnNotifications::toast_number`]) while it still shows:
+    /// Answer a press on the toast as `mouse_frame`, the frame this viewer
+    /// last painted, drew it. Each left press acts on the toast that frame
+    /// drew ([`DrawnNotifications::toast_number`]) while it still shows:
     ///
+    /// - Off the toast's controls, the press opens the notification center
+    ///   ([`open_notification_center`](Self::open_notification_center)) with
+    ///   the toast's entry selected and in view
+    ///   ([`reveal_notification_card`](Self::reveal_notification_card)). A
+    ///   summary toast opens the center with its newest entry selected.
     /// - On ` ✕ `, the toast withdraws, and its entry stays in the center.
     /// - On ` ↗ `, the press returns a `FocusPane` for the pane the toast's
     ///   entry is about and this viewer
@@ -519,6 +523,7 @@ impl Client {
                 | HitRegion::NotificationToastFocusPane
                 | HitRegion::NotificationToastSaveDownload
                 | HitRegion::NotificationToastDeclineDownload
+                | HitRegion::NotificationToast
         ) {
             return None;
         }
@@ -534,6 +539,16 @@ impl Client {
             HitRegion::NotificationToastClose => {
                 self.notification_history
                     .request_toast_withdraw(toast_number);
+                return Some(Vec::new());
+            }
+            HitRegion::NotificationToast => {
+                let toast_notification_id = self.notification_history.find_toast_notification_id();
+                self.open_notification_center(Some(mouse_frame));
+                if let Some(toast_notification_id) = toast_notification_id {
+                    self.notification_history
+                        .select_entry(toast_notification_id);
+                    self.reveal_notification_card(toast_notification_id, Some(mouse_frame));
+                }
                 return Some(Vec::new());
             }
             HitRegion::NotificationToastSaveDownload => Some(DownloadAnswer::Save),

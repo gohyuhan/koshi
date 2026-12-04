@@ -196,6 +196,69 @@ fn a_post_about_a_pane_merges_only_into_an_entry_about_the_same_pane_and_kind() 
 }
 
 #[test]
+fn a_program_post_carries_its_sanitized_pane_label_and_merges_only_under_the_same_label() {
+    let mut notification_queue = create_session_queue();
+    let long_label = "t".repeat(MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT + 10);
+    for pane_label in [
+        "cargo\u{1b}[31m test",
+        "cargo\u{1b}[31m test",
+        "htop",
+        &long_label,
+    ] {
+        notification_queue.post_program_entry(
+            pane_label,
+            NotificationSeverity::Info,
+            "code · Done",
+            None,
+            compute_time_after_unix_epoch(10),
+        );
+    }
+    notification_queue.post_core_entry(
+        NotificationSeverity::Info,
+        "code · Done",
+        None,
+        NonZeroU32::MIN,
+        compute_time_after_unix_epoch(11),
+    );
+
+    let sources_and_repeat_counts: Vec<(NotificationSource, u32)> = notification_queue
+        .list_queued_entries()
+        .map(|queued_entry| (queued_entry.source.clone(), queued_entry.repeat_count))
+        .collect();
+    assert_eq!(
+        sources_and_repeat_counts,
+        [
+            (
+                NotificationSource::Program {
+                    pane_label: sanitize_text_to_byte_count(
+                        "cargo\u{1b}[31m test",
+                        MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT
+                    ),
+                },
+                2
+            ),
+            (
+                NotificationSource::Program {
+                    pane_label: "htop".to_string(),
+                },
+                1
+            ),
+            (
+                NotificationSource::Program {
+                    pane_label: "t".repeat(MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT),
+                },
+                1
+            ),
+            (NotificationSource::Core, 1),
+        ]
+    );
+    let NotificationSource::Program { pane_label } = &sources_and_repeat_counts[0].0 else {
+        panic!("the first entry is a program's");
+    };
+    assert!(!pane_label.contains('\u{1b}'), "{pane_label:?}");
+}
+
+#[test]
 fn an_entry_between_two_equal_posts_keeps_all_three() {
     let mut notification_queue = create_session_queue();
 

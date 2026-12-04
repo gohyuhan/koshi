@@ -62,6 +62,7 @@ fn list_sessions_names_each_saved_server_it_cannot_list_on_standard_error() {
         spawn_stand_in_remote_server(vec![RemoteServerFrame::Refused {
             message: REMOTE_REFUSED.to_string(),
             remote_protocol_version: None,
+            server_remote_protocol_versions: None,
         }]);
     let (reinstalled_server_address, reinstalled_server_certificate_fingerprint) =
         spawn_stand_in_remote_server(Vec::new());

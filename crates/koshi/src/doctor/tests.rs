@@ -2515,3 +2515,20 @@ fn doctor_terminal_focus_says_no_router_runs_when_none_answered() {
         )]
     );
 }
+
+#[test]
+fn the_waiting_line_shows_after_half_a_second() {
+    assert_eq!(WAITING_LINE_DELAY_DURATION, Duration::from_millis(500));
+}
+
+#[test]
+fn the_waiting_line_counts_the_sessions_it_waits_for() {
+    assert_eq!(
+        format_waiting_line_text(1),
+        "waiting for 1 session to answer…"
+    );
+    assert_eq!(
+        format_waiting_line_text(3),
+        "waiting for 3 sessions to answer…"
+    );
+}

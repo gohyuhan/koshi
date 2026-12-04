@@ -138,10 +138,10 @@ fn compute_download_transfer_end_maps_each_sending_result() {
     let cases = [
         (
             Ok(FinishedTransfer::Download {
-                saved_names: vec!["report (1).pdf".to_string()],
+                saved_names: vec!["report (2).pdf".to_string()],
             }),
             DownloadTransferEnd::Saved {
-                saved_names: vec!["report (1).pdf".to_string()],
+                saved_names: vec!["report (2).pdf".to_string()],
             },
         ),
         (

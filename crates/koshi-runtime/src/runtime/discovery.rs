@@ -162,7 +162,7 @@ fn build_pane_discovery(
             .attention
             .as_ref()
             .map(|attention| PaneAttentionDiscovery {
-                reason_kind: attention.reason.get_reason_kind(),
+                reason_kind: attention.get_shown_reason().get_reason_kind(),
                 raised_at: attention.raised_at,
             }),
         program_status: pane_record

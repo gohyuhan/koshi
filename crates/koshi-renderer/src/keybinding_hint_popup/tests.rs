@@ -1,7 +1,7 @@
 //! Tests for the keybinding hint popup's layout and rows: the 80% by 90%
 //! centered box and its parts, the smallest box drawn and the boxes too small
 //! for it, the sections of the current mode first, the prefix sections in
-//! binding order, the nested prefix section, the folded ribbon, the modifier
+//! binding order and the row each one starts on, the nested prefix section, the folded ribbon, the modifier
 //! group order, the prefix keys, the skipped mode with no binding, the binding
 //! kept off the hint bar that the popup still lists, the columns filled top to
 //! bottom, the one-column section wrapped to a narrow text width, and the mode
@@ -234,7 +234,8 @@ fn a_viewer_too_narrow_or_too_short_gives_no_layout() {
 }
 
 #[test]
-fn content_lists_the_current_mode_first_then_its_prefix_sections_then_every_other_mode() {
+fn content_lists_the_current_mode_first_then_its_prefix_sections_then_every_other_mode_and_records_each_prefix_section_row(
+) {
     let ctrl_p = build_chord(BindingModifierFlags::CTRL, 'p');
     let plain_s = build_chord(BindingModifierFlags::NONE, 's');
     let normal_keymap_hints = build_keymap_hints(
@@ -319,7 +320,27 @@ fn content_lists_the_current_mode_first_then_its_prefix_sections_then_every_othe
                 build_mode_heading_row("Locked", false),
                 build_bindings_row(6, 14, vec![build_binding_cell("Ctrl+g", "Unlock")]),
             ],
+            prefix_section_starts: vec![
+                PrefixSectionStart {
+                    mode_keymap_name: "normal".to_owned(),
+                    prefix_chords: vec![ctrl_p],
+                    heading_row_index: 3,
+                },
+                PrefixSectionStart {
+                    mode_keymap_name: "normal".to_owned(),
+                    prefix_chords: vec![ctrl_p, plain_s],
+                    heading_row_index: 6,
+                },
+            ],
         }
+    );
+    assert_eq!(
+        popup_content.find_prefix_section_row_index("normal", &[ctrl_p, plain_s]),
+        Some(6)
+    );
+    assert_eq!(
+        popup_content.find_prefix_section_row_index("locked", &[ctrl_p]),
+        None
     );
 }
 
@@ -508,8 +529,8 @@ fn a_binding_wider_than_the_text_width_puts_its_section_in_one_wrapped_column() 
             build_mode_heading_row("Normal", true),
             build_mode_heading_row("(current)", true),
             build_bindings_row(5, 12, vec![build_binding_cell("Ctrl+", "Delet")]),
-            build_bindings_row(5, 12, vec![build_binding_cell("BACKS", "e")]),
-            build_bindings_row(5, 12, vec![build_binding_cell("PACE", "Word")]),
+            build_bindings_row(5, 12, vec![build_binding_cell("Backs", "e")]),
+            build_bindings_row(5, 12, vec![build_binding_cell("pace", "Word")]),
             build_bindings_row(5, 12, vec![build_binding_cell("Alt+", "Focus")]),
             build_bindings_row(5, 12, vec![build_binding_cell("h|", "")]),
             build_bindings_row(5, 12, vec![build_binding_cell("Alt+l", "")]),

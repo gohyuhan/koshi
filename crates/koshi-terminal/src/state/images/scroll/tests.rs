@@ -218,7 +218,17 @@ fn a_rejected_sixel_does_not_scroll_or_move_the_cursor() {
         column_count: 4,
         row_count: 3,
     });
+    engine.set_cell_size(PixelCellSize::from_pixel_dimensions(1, 1).expect("nonzero cell size"));
+    let mut kitty_placement_bytes = Vec::new();
+    for image_id in 1..=crate::state::images::MAX_IMAGE_PLACEMENT_COUNT {
+        kitty_placement_bytes.extend_from_slice(
+            format!("\x1b_Ga=T,f=32,s=1,v=1,c=1,r=1,C=1,i={image_id},q=2;/wAA/w==\x1b\\")
+                .as_bytes(),
+        );
+    }
+    assert_eq!(engine.process_pty_output(&kitty_placement_bytes), b"");
     assert_eq!(engine.process_pty_output(b"\x1b[3;1H"), b"");
+    let _ = engine.take_graphics_events();
     assert_eq!(engine.process_pty_output(SIXEL_TWO_ROW_COMMAND), b"");
 
     assert_eq!(
@@ -233,19 +243,18 @@ fn a_rejected_sixel_does_not_scroll_or_move_the_cursor() {
         engine.get_terminal_state().get_active_cursor_position(),
         (2, 0)
     );
-    assert!(engine
-        .get_terminal_state()
-        .list_image_placements()
-        .is_empty());
+    assert_eq!(
+        engine.get_terminal_state().list_image_placements().len(),
+        crate::state::images::MAX_IMAGE_PLACEMENT_COUNT
+    );
     assert!(matches!(
         engine.take_graphics_events().as_slice(),
         [Err(GraphicsError::PlacementRejected {
             protocol: GraphicsProtocol::Sixel,
-            placement_error: ImagePlacementError::MissingCellDimensions { .. },
+            placement_error: ImagePlacementError::TooManyPlacements { .. },
         })]
     ));
 }
-
 #[test]
 fn fixed_sixel_output_uses_the_home_anchor_without_moving_the_cursor() {
     let mut engine = TerminalEngine::from_pty_size(PtySize {

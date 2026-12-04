@@ -1,7 +1,7 @@
 //! The row encoding: one terminal row as a compact byte string. History keeps
 //! rows in this form, and the wire carries the same bytes.
 //!
-//! [`encode_row_cells`] writes a row and [`decode_row_cells`] reads it back,
+//! `encode_padded_row_cells` writes a row and [`decode_row_cells`] reads it back,
 //! cell for cell. A soft-ended 200-column row of ASCII text in the default
 //! style, with no character 4 times in a row, encodes to 219 bytes: the
 //! header, one style entry, and one run that holds the 200 characters as text.
@@ -334,30 +334,8 @@ thread_local! {
     static ROW_ENCODER_BUFFERS: RefCell<RowEncoderBuffers> = RefCell::new(RowEncoderBuffers::default());
 }
 
-/// Write `row_cells` with `row_end` into `encoded_row_bytes`, which is cleared
-/// first, and return the row's text byte count: the UTF-8 length of each base
-/// character and its continuation code points, over every cell of width 1 or 2
-/// that history keeps. A hard-ended row keeps no trailing default blank; a
-/// soft-ended row keeps every cell. A Kitty placeholder cell counts its base
-/// character alone.
-///
-/// Example — the hard-ended 200-column row `README.md` returns `9`; the same
-/// cells soft-ended return `200`.
-///
-/// # Panics
-/// Panics when `row_cells` holds more than 65 535 cells.
-pub fn encode_row_cells(
-    row_cells: &[Cell],
-    row_end: RowEnd,
-    encoded_row_bytes: &mut Vec<u8>,
-) -> usize {
-    let column_count = u16::try_from(row_cells.len()).expect("a row holds at most 65 535 cells");
-    encode_padded_row_cells(row_cells, column_count, None, row_end, encoded_row_bytes)
-}
-
 /// Write `row_cells` followed by default blanks up to `column_count` cells,
-/// with `row_end`, into `encoded_row_bytes`, which is cleared first. Return
-/// the text byte count [`encode_row_cells`] returns for the padded row.
+/// with `row_end`, into `encoded_row_bytes`, which is cleared first.
 ///
 /// `plain_row_style` is `Some(style)` only when every cell of `row_cells` is
 /// a narrow ASCII character in `style` with no continuation code point: the
@@ -365,8 +343,8 @@ pub fn encode_row_cells(
 /// With `None`, every field of each cell is read. Both give the same bytes for
 /// the same cells.
 ///
-/// Example — the cells `ab` with `column_count` 4 write the bytes that
-/// [`encode_row_cells`] writes for `ab` and 2 default blanks.
+/// Example — the cells `ab` with `column_count` 4 and a hard end write the 17
+/// bytes `10 04 00 02 01 04 00 00 00 00 01 00 02 02 61 62 00`.
 ///
 /// # Panics
 /// Panics when `row_cells` holds more than `column_count` cells.
@@ -376,7 +354,7 @@ pub(crate) fn encode_padded_row_cells(
     plain_row_style: Option<Style>,
     row_end: RowEnd,
     encoded_row_bytes: &mut Vec<u8>,
-) -> usize {
+) {
     assert!(
         row_cells.len() <= usize::from(column_count),
         "a padded row holds at most its column count of cells"
@@ -400,7 +378,7 @@ pub(crate) fn encode_padded_row_cells(
             encoded_row_bytes,
             &mut encoder_buffers,
         )
-    })
+    });
 }
 
 fn encode_row_cells_with_buffers(
@@ -410,7 +388,7 @@ fn encode_row_cells_with_buffers(
     row_end: RowEnd,
     encoded_row_bytes: &mut Vec<u8>,
     encoder_buffers: &mut RowEncoderBuffers,
-) -> usize {
+) {
     let content_cell_count = count_row_content_cells(row_cells);
     let trailing_blank_count = usize::from(column_count) - content_cell_count;
     let content_cells = &row_cells[..content_cell_count];
@@ -425,11 +403,6 @@ fn encode_row_cells_with_buffers(
     row_style_table.clear_styles();
     run_bytes.clear();
     let mut run_count = 0u64;
-    let mut text_byte_count = if row_end == RowEnd::Hard {
-        0
-    } else {
-        trailing_blank_count
-    };
     let mut run_start_index = 0usize;
     while run_start_index < content_cells.len() {
         let following_cells = &content_cells[run_start_index..];
@@ -443,7 +416,7 @@ fn encode_row_cells_with_buffers(
                 .unwrap_or(following_cells.len())
         };
         let style_index = row_style_table.find_or_add_style(run_style);
-        text_byte_count += encode_run(
+        encode_run(
             &following_cells[..run_cell_count],
             style_index,
             is_plain_row,
@@ -472,28 +445,6 @@ fn encode_row_cells_with_buffers(
     write_varint(body_byte_count as u64, encoded_row_bytes);
     encoded_row_bytes.extend_from_slice(head_bytes);
     encoded_row_bytes.extend_from_slice(run_bytes);
-    text_byte_count
-}
-
-/// The text byte count [`encode_row_cells`] returns for `row_cells` ending
-/// with `row_end`, counted without encoding the row.
-///
-/// Example — the hard-ended 200-column row `README.md` gives `9`; the same
-/// cells soft-ended give `200`.
-pub fn compute_text_byte_count(row_cells: &[Cell], row_end: RowEnd) -> usize {
-    let retained_cell_count = if row_end == RowEnd::Hard {
-        count_row_content_cells(row_cells)
-    } else {
-        row_cells.len()
-    };
-    row_cells[..retained_cell_count]
-        .iter()
-        .filter(|cell| cell.get_display_width() != 0)
-        .map(|cell| {
-            cell.get_character().len_utf8()
-                + count_utf8_bytes(list_encoded_combining_characters(cell))
-        })
-        .sum()
 }
 
 /// The UTF-8 byte count of `characters`: `['e', '\u{301}']` gives `3`.
@@ -505,7 +456,7 @@ fn count_utf8_bytes(characters: &[char]) -> usize {
 }
 
 /// Append to `run_bytes` the run that holds `run_cells`, cells of one style,
-/// with `style_index` as its style. Return the run's text byte count.
+/// with `style_index` as its style.
 /// `is_plain_ascii_run` is `true` only when every cell is a narrow ASCII
 /// character with no continuation code point: no cell is then checked for it.
 fn encode_run(
@@ -515,12 +466,11 @@ fn encode_run(
     run_bytes: &mut Vec<u8>,
     run_text: &mut Vec<u8>,
     run_exceptions: &mut Vec<u8>,
-) -> usize {
+) {
     run_text.clear();
     run_exceptions.clear();
     let mut exception_count = 0u64;
     let mut previous_exception_item_index = 0usize;
-    let mut text_byte_count = 0usize;
     let mut item_index = 0usize;
     let mut cell_index = 0usize;
     let mut encoded_character = [0u8; 4];
@@ -572,7 +522,6 @@ fn encode_run(
                 push_ascii_cell_text(&run_cells[unwritten_cell_index..cell_index], run_text);
                 item_index += cell_index - unwritten_cell_index;
             }
-            text_byte_count += cell_index - ascii_first_index;
             continue;
         }
         let is_wide_pair = base_cell.get_display_width() == 2
@@ -605,10 +554,6 @@ fn encode_run(
         );
         let combining_characters = list_encoded_combining_characters(base_cell);
         let combining_byte_count = count_utf8_bytes(combining_characters);
-        if base_cell.get_display_width() != 0 {
-            text_byte_count +=
-                (base_character.len_utf8() + combining_byte_count) * repeat_item_count;
-        }
 
         if is_wide_pair {
             write_exception_header(
@@ -666,7 +611,6 @@ fn encode_run(
     run_bytes.extend_from_slice(run_text);
     write_varint(exception_count, run_bytes);
     run_bytes.extend_from_slice(run_exceptions);
-    text_byte_count
 }
 
 /// Append `ascii_cells`, plain narrow ASCII cells that end in a group of

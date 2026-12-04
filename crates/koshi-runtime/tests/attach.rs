@@ -2267,9 +2267,9 @@ fn attaching_again_with_the_token_brings_back_the_tab_focus_zoom_and_scroll() {
         },
     );
 
-    assert_ne!(
+    assert_eq!(
         resumed_client_id, detached_client_id,
-        "the token attaches as a fresh client"
+        "the token attaches as the client that left the view"
     );
     let session = server
         .list_sessions()

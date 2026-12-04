@@ -40,11 +40,26 @@ pub enum NotificationSeverity {
     Error,
 }
 
-/// Who wrote an entry's text. The queue sets it; no caller supplies it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The longest pane label a [`NotificationSource::Program`] holds, in bytes:
+/// 256. A longer label is cut at the last character boundary that fits.
+pub const MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT: usize = 256;
+
+/// Who wrote an entry's text. The queue sets it from the post call:
+/// [`NotificationQueue::post_core_entry`] or
+/// [`NotificationQueue::post_program_entry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NotificationSource {
     /// Koshi itself. A client shows the entry under the label `[Koshi]`.
     Core,
+    /// A program in a pane, through an attention raise of that pane. A client
+    /// shows the entry under `pane_label` with every `[` and `]` removed.
+    Program {
+        /// The pane's border title, or `pane …a1b2` when the title is
+        /// missing or empty, at most [`MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT`]
+        /// bytes, with no character that [`sanitize_text_to_byte_count`]
+        /// removes.
+        pane_label: String,
+    },
 }
 
 /// The process that keeps a queue, and that the queue's entries reach.
@@ -266,10 +281,59 @@ impl NotificationQueue {
         post_count: NonZeroU32,
         created_at: SystemTime,
     ) -> &NotificationEntry {
+        self.post_entry(
+            NotificationSource::Core,
+            severity,
+            text,
+            subject,
+            post_count,
+            created_at,
+        )
+    }
+
+    /// Post `text` from the program in the pane labelled `pane_label` at
+    /// `severity` once, arriving at `created_at`, and return the entry the
+    /// post made or changed, as [`post_core_entry`](Self::post_core_entry)
+    /// does with the source [`NotificationSource::Program`]. `pane_label`
+    /// loses every character [`sanitize_text_to_byte_count`] removes and is
+    /// cut to [`MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT`] bytes. A post merges
+    /// only into an entry of the same pane label.
+    ///
+    /// Example: `cargo test` posting `build · failed — exit 101` twice gives
+    /// one entry ×2 under the source `Program { pane_label: "cargo test" }`.
+    pub fn post_program_entry(
+        &mut self,
+        pane_label: &str,
+        severity: NotificationSeverity,
+        text: &str,
+        subject: Option<NotificationSubject>,
+        created_at: SystemTime,
+    ) -> &NotificationEntry {
+        let source = NotificationSource::Program {
+            pane_label: sanitize_text_to_byte_count(
+                pane_label,
+                MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT,
+            ),
+        };
+        self.post_entry(source, severity, text, subject, NonZeroU32::MIN, created_at)
+    }
+
+    /// Post `text` from `source` at `severity` `post_count` times in a row,
+    /// as [`post_core_entry`](Self::post_core_entry) states for koshi's own
+    /// posts.
+    fn post_entry(
+        &mut self,
+        source: NotificationSource,
+        severity: NotificationSeverity,
+        text: &str,
+        subject: Option<NotificationSubject>,
+        post_count: NonZeroU32,
+        created_at: SystemTime,
+    ) -> &NotificationEntry {
         let sanitized_text = sanitize_text_to_byte_count(text, MAX_NOTIFICATION_TEXT_BYTE_COUNT);
         self.revision += u64::from(post_count.get());
         let is_repeat = self.queued_entries.back().is_some_and(|newest_entry| {
-            newest_entry.source == NotificationSource::Core
+            newest_entry.source == source
                 && newest_entry.severity == severity
                 && newest_entry.text == sanitized_text
                 && newest_entry.subject == subject
@@ -296,7 +360,7 @@ impl NotificationQueue {
                 epoch: self.epoch,
                 sequence: next_sequence,
             },
-            source: NotificationSource::Core,
+            source,
             severity,
             text: sanitized_text,
             created_at,

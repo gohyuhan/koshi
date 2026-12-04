@@ -260,8 +260,8 @@ pub struct TransferEntry {
     /// The file's size in bytes, as the sender read it. `0` for a folder.
     pub byte_count: u64,
     /// Whether the owner may run the file: the receiver makes the copy `0700`
-    /// on Unix when it is set, else `0600`. Ignored for a folder and on a
-    /// Windows receiver.
+    /// on Unix when it is set, else `0600`. Ignored for a folder, on a
+    /// Windows receiver, and by a download receiver, which always makes `0600`.
     pub is_owner_executable: bool,
     /// The file's modification time in milliseconds since the Unix epoch, as
     /// the sender read it, or `None` when the sender could not read it.
@@ -510,12 +510,9 @@ impl OsFamily {
 /// - `"Makefile"` with `makefile` and `makefile (2)` taken → `"Makefile (3)"`
 #[must_use]
 pub fn pick_free_name(wanted_name: &str, taken_lowercase_names: &HashSet<String>) -> String {
-    if !taken_lowercase_names.contains(&wanted_name.to_lowercase()) {
-        return wanted_name.to_string();
-    }
-    let mut copy_number: u64 = 2;
+    let mut copy_number: u64 = 1;
     loop {
-        let candidate_name = format_numbered_name(wanted_name, copy_number);
+        let candidate_name = format_copy_name(wanted_name, copy_number);
         if !taken_lowercase_names.contains(&candidate_name.to_lowercase()) {
             return candidate_name;
         }
@@ -523,14 +520,20 @@ pub fn pick_free_name(wanted_name: &str, taken_lowercase_names: &HashSet<String>
     }
 }
 
-/// `<stem> (<copy_number>)<extension>` of `wanted_name`. The extension starts
-/// at the last `.` that is not the first character.
+/// The name of copy `copy_number` of `wanted_name`, counting from `1`:
+/// `wanted_name` itself for `1`, and `<stem> (<copy_number>)<extension>` for
+/// every later copy. The extension starts at the last `.` that is not the
+/// first character. An upload and a download name their copies with it.
 ///
-/// - `"report.pdf"`, `1` → `"report (1).pdf"`
+/// - `"report.pdf"`, `1` → `"report.pdf"`
+/// - `"report.pdf"`, `2` → `"report (2).pdf"`
 /// - `".bashrc"`, `2` → `".bashrc (2)"`
-/// - `"photos"`, `1` → `"photos (1)"`
+/// - `"photos"`, `3` → `"photos (3)"`
 #[must_use]
-pub fn format_numbered_name(wanted_name: &str, copy_number: u64) -> String {
+pub fn format_copy_name(wanted_name: &str, copy_number: u64) -> String {
+    if copy_number <= 1 {
+        return wanted_name.to_string();
+    }
     let (name_stem, name_extension) = match wanted_name.rfind('.') {
         Some(dot_index) if dot_index > 0 => wanted_name.split_at(dot_index),
         _ => (wanted_name, ""),

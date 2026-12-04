@@ -295,6 +295,7 @@ fn build_clipboard_routing_fixture(
         None,
         active_tab_id,
         None,
+        true,
         SystemTime::UNIX_EPOCH,
         ClientOrigin::Remote {
             has_whole_machine_grant: false,
@@ -653,6 +654,7 @@ fn a_tool_copy_that_one_client_on_another_machine_cannot_take_still_reaches_the_
         None,
         active_tab_id,
         None,
+        true,
         SystemTime::UNIX_EPOCH,
         ClientOrigin::Remote {
             has_whole_machine_grant: false,

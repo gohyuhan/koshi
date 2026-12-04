@@ -949,16 +949,15 @@ fn the_viewers_configured_split_direction_reaches_the_new_pane() {
     // The viewer folds `layout.new-pane-direction "down"` out of its own
     // `koshi.kdl`. The fired binding carries that direction to the split.
     // Nothing else in the process holds a split direction.
-    viewer.load_startup_config(
-        Some(PartialKoshiConfig {
+    viewer.apply_config_reading(koshi_config::layer::ViewerConfigReading {
+        app_config_reading: koshi_config::layer::ConfigFileReading::Parsed(PartialKoshiConfig {
             layout: Some(PartialLayoutDefaults {
                 new_pane_direction: Some(Direction::Down),
             }),
             ..PartialKoshiConfig::default()
         }),
-        None,
-        None,
-    );
+        ..koshi_config::layer::ViewerConfigReading::default()
+    });
     assert_eq!(
         viewer.get_client_config().layout.new_pane_direction,
         Direction::Down
@@ -1395,14 +1394,15 @@ fn configure_locked_keybinding(
             removed_key_sequences: BTreeSet::new(),
         },
     );
-    let keymap_report = viewer.load_startup_config(
-        None,
-        None,
-        Some(PartialKeybindingsConfig {
-            mode_bindings_by_name: Some(mode_bindings_by_name),
-            ..PartialKeybindingsConfig::default()
-        }),
-    );
+    let keymap_report = viewer.apply_config_reading(koshi_config::layer::ViewerConfigReading {
+        keybindings_config_reading: koshi_config::layer::ConfigFileReading::Parsed(
+            PartialKeybindingsConfig {
+                mode_bindings_by_name: Some(mode_bindings_by_name),
+                ..PartialKeybindingsConfig::default()
+            },
+        ),
+        ..koshi_config::layer::ViewerConfigReading::default()
+    });
     assert_eq!(
         keymap_report
             .expect("a keybinding file was given")
@@ -1482,14 +1482,15 @@ fn configure_normal_keybindings(
             removed_key_sequences: BTreeSet::new(),
         },
     );
-    let keymap_report = viewer.load_startup_config(
-        None,
-        None,
-        Some(PartialKeybindingsConfig {
-            mode_bindings_by_name: Some(mode_bindings_by_name),
-            ..PartialKeybindingsConfig::default()
-        }),
-    );
+    let keymap_report = viewer.apply_config_reading(koshi_config::layer::ViewerConfigReading {
+        keybindings_config_reading: koshi_config::layer::ConfigFileReading::Parsed(
+            PartialKeybindingsConfig {
+                mode_bindings_by_name: Some(mode_bindings_by_name),
+                ..PartialKeybindingsConfig::default()
+            },
+        ),
+        ..koshi_config::layer::ViewerConfigReading::default()
+    });
     assert_eq!(
         keymap_report
             .expect("a keybinding file was given")

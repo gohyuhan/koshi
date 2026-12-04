@@ -222,6 +222,12 @@ pub struct Client {
     viewport_size: Size,
     /// The client's measured terminal cell size in pixels.
     cell_size: Option<PixelCellSize>,
+    /// Whether this client's terminal paints native images: Kitty, iTerm2 or
+    /// Sixel output. Each attach sets it from the viewer's `Attach`. The resume
+    /// file does not carry it: a client carried across a restart reads `true`
+    /// until it attaches again.
+    #[serde(skip, default = "read_native_image_support_before_attach")]
+    supports_native_images: bool,
     /// The pane region this client reported for the tab it views. `None`
     /// when the client reported none.
     pane_area: Option<PaneArea>,
@@ -400,6 +406,7 @@ impl Client {
             attached_at,
             viewport_size,
             cell_size: None,
+            supports_native_images: true,
             pane_area,
             active_tab_id,
             origin,
@@ -501,6 +508,19 @@ impl Client {
     /// clears it.
     pub fn update_cell_size(&mut self, cell_size: Option<PixelCellSize>) {
         self.cell_size = cell_size;
+    }
+
+    /// Whether this client's terminal paints native images. `true` for a
+    /// client built by [`Client::from_attachment`] or carried across a restart
+    /// until an attach sets it.
+    #[must_use]
+    pub fn supports_native_images(&self) -> bool {
+        self.supports_native_images
+    }
+
+    /// Record whether this client's terminal paints native images.
+    pub fn update_native_image_support(&mut self, supports_native_images: bool) {
+        self.supports_native_images = supports_native_images;
     }
 
     /// The tab this client is currently viewing. Once the session's last tab
@@ -1695,6 +1715,12 @@ impl ClientRegistry {
     pub fn has_clients(&self) -> bool {
         !self.client_by_id.is_empty()
     }
+}
+
+/// The value [`Client::supports_native_images`] reads for a client carried
+/// across a restart before it attaches again: `true`.
+fn read_native_image_support_before_attach() -> bool {
+    true
 }
 
 #[cfg(test)]

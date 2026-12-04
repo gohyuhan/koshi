@@ -1444,6 +1444,7 @@ fn serve_connection(
                         viewport_size,
                         pane_area,
                         cell_size,
+                        supports_native_images: graphics_capabilities.has_native_image_protocol(),
                         attached_at: SystemTime::now(),
                         client_origin: handshake.get_client_origin(),
                         granted_identity: handshake.get_granted_identity().map(str::to_string),

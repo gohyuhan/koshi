@@ -291,6 +291,7 @@ pub(crate) fn attach_client_through_server(
         pane_area,
         active_tab_id,
         None,
+        true,
         SystemTime::UNIX_EPOCH,
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -346,6 +347,7 @@ pub(crate) fn attach_client_to_only_tab(
         None,
         tab_id,
         None,
+        true,
         attached_at,
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -1716,6 +1718,7 @@ fn a_client_that_takes_back_a_view_showing_a_floating_pane_sizes_its_panes_again
             },
             None,
             None,
+            true,
             SystemTime::UNIX_EPOCH,
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -1751,6 +1754,7 @@ fn a_client_that_takes_back_a_view_showing_a_floating_pane_sizes_its_panes_again
             },
             None,
             None,
+            true,
             SystemTime::UNIX_EPOCH,
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -15874,6 +15878,7 @@ fn client_attach_records_the_view_of_the_joining_client_only() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -16402,6 +16407,7 @@ fn client_attach_reflows_the_shared_tab_to_the_smaller_effective_size() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -16574,6 +16580,7 @@ fn a_smaller_client_shrinks_every_floating_pane_and_its_detach_regrows_them() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -16640,6 +16647,7 @@ fn dropping_a_client_that_did_not_attach_again_regrows_every_floating_pane() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -16710,6 +16718,7 @@ fn a_client_too_small_for_the_floating_minimum_shrinks_the_pane_to_its_cap() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -16816,6 +16825,7 @@ fn a_starving_client_beside_a_roomy_one_leaves_every_floating_pane_as_it_is() {
         Some(PaneArea::Starving),
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -16924,6 +16934,7 @@ fn detaching_the_last_client_freezes_every_floating_pane_until_a_client_attaches
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -16974,6 +16985,7 @@ fn a_client_viewing_another_tab_still_shrinks_every_floating_pane() {
         None,
         other_tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17035,6 +17047,7 @@ fn a_floating_pane_takes_the_cell_size_of_the_earliest_attached_client_on_any_ta
         None,
         other_tab_id,
         Some(bob_cell_size),
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17071,6 +17084,7 @@ fn attach_applies_cell_measurement_before_reflow_and_resize_can_clear_it() {
         None,
         tab_id,
         Some(cell_size),
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17219,6 +17233,7 @@ fn client_attach_of_a_larger_client_leaves_the_tab_size_unchanged() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17277,6 +17292,7 @@ fn attaching_to_a_session_seeded_with_no_client_lands_on_the_tabs_first_pane() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17330,6 +17346,7 @@ fn reattaching_keeps_the_pane_the_client_already_focused() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17349,6 +17366,7 @@ fn reattaching_keeps_the_pane_the_client_already_focused() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17412,6 +17430,7 @@ fn attaching_passes_over_a_focus_history_entry_collapsed_to_a_stack_header() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17482,6 +17501,7 @@ fn client_detach_reflows_the_shared_tab_back_to_the_remaining_viewport() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17545,6 +17565,7 @@ fn client_detach_records_the_leaving_client_and_its_peer_entry_and_no_other_view
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17666,6 +17687,7 @@ fn auto_close_keeps_the_session_while_another_client_is_still_attached() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17748,6 +17770,7 @@ fn auto_close_ends_the_session_when_detach_all_empties_it() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17799,6 +17822,7 @@ fn detach_all_leaves_the_session_running_while_auto_close_is_off() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -17948,6 +17972,7 @@ fn quit_from_one_of_two_clients_keeps_the_session_under_auto_close() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -18065,6 +18090,7 @@ fn client_attach_to_an_unknown_session_is_dropped() {
         None,
         TabId::new(),
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -18110,6 +18136,7 @@ fn client_attach_to_an_unknown_tab_is_dropped() {
         None,
         TabId::new(),
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -18175,6 +18202,7 @@ fn client_reattach_onto_a_different_tab_reflows_the_tab_it_left() {
         None,
         first_tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -18187,6 +18215,7 @@ fn client_reattach_onto_a_different_tab_reflows_the_tab_it_left() {
         None,
         first_tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -18219,6 +18248,7 @@ fn client_reattach_onto_a_different_tab_reflows_the_tab_it_left() {
         None,
         second_tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -18309,6 +18339,7 @@ fn a_larger_client_attach_changes_only_the_peer_list_of_an_existing_subscribers_
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -18351,6 +18382,7 @@ fn client_detach_marks_the_view_of_every_other_subscriber() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -18552,6 +18584,7 @@ fn same_session_reattach_preserves_client_view_state() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -20756,6 +20789,7 @@ fn detach_all_takes_every_attached_client() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -20876,6 +20910,7 @@ fn detach_with_several_attached_and_none_named_lists_the_ids_to_choose_from() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -21415,6 +21450,7 @@ fn a_client_the_router_bridged_from_another_machine_is_recorded_remote() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Remote {
             has_whole_machine_grant: false,
@@ -21462,6 +21498,7 @@ fn a_client_that_reached_this_machine_directly_is_recorded_local() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -21505,6 +21542,7 @@ fn resuming_a_local_clients_id_over_a_remote_connection_records_it_remote() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -21529,6 +21567,7 @@ fn resuming_a_local_clients_id_over_a_remote_connection_records_it_remote() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Remote {
             has_whole_machine_grant: false,
@@ -21577,6 +21616,7 @@ fn a_remote_client_that_comes_back_on_a_local_connection_records_it_local() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Remote {
             has_whole_machine_grant: false,
@@ -21592,6 +21632,7 @@ fn a_remote_client_that_comes_back_on_a_local_connection_records_it_local() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -22069,6 +22110,7 @@ fn a_re_attach_reporting_no_pane_area_replaces_the_earlier_report() {
         Some(reported_pane_size),
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -22090,6 +22132,7 @@ fn a_re_attach_reporting_no_pane_area_replaces_the_earlier_report() {
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -22320,6 +22363,7 @@ fn attach_bob(
         None,
         tab_id,
         None,
+        true,
         SystemTime::now(),
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -23624,9 +23668,9 @@ fn a_zoom_inside_a_floating_pane_too_small_for_the_pane_is_refused() {
     .expect("bootstrap alice");
     let (session_id, tab_id, _) = get_only_session_slot(&runtime);
     let htop_pane_id = create_alice_floating_pane(&mut runtime, alice_client_id);
-    // bob's `23x22` pane area caps floating panes at `20` columns, under the
-    // `22` that `htop` needs.
-    attach_bob(
+    // Once bob shows the floating pane, bob's `23x22` pane area caps it at
+    // `20` columns, under the `22` that `htop` needs.
+    let bob_client_id = attach_bob(
         &mut runtime,
         session_id,
         tab_id,
@@ -23634,6 +23678,13 @@ fn a_zoom_inside_a_floating_pane_too_small_for_the_pane_is_refused() {
             column_count: 23,
             row_count: 24,
         },
+    );
+    let _ = dispatch_key_binding_command(
+        &mut runtime,
+        bob_client_id,
+        Command::SetAllFloatingPanesMinimized(SetAllFloatingPanesMinimizedArgs {
+            is_minimized: false,
+        }),
     );
     let htop_floating_pane = get_floating_pane_holding(&runtime, session_id, htop_pane_id);
     assert_eq!(htop_floating_pane.get_solved_size().column_count, 20);
@@ -23936,7 +23987,6 @@ fn leaving_a_zoom_on_a_pane_the_floating_panes_tree_suppresses_focuses_a_pane_it
         mut runtime,
         session_id,
         alice_client_id,
-        tab_id,
         ..
     } = build_floating_command_fixture();
     let (htop_pane_id, zsh_pane_id) =
@@ -23944,17 +23994,17 @@ fn leaving_a_zoom_on_a_pane_the_floating_panes_tree_suppresses_focuses_a_pane_it
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
     let _ =
         dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
-    // bob's `8x6` pane area cuts the floating pane to `7x4`: its `7x3` tree
-    // has no room for `zsh` beside `htop`, and alice's zoom of `zsh` still
-    // fits.
-    attach_bob(
-        &mut runtime,
-        session_id,
-        tab_id,
+    // alice's own `8x8` viewport gives an `8x6` pane area, which cuts the
+    // floating pane to `7x4`: its `7x3` tree has no room for `zsh` beside
+    // `htop`, and alice's zoom of `zsh` still fits.
+    let _ = runtime.handle_client_resize(
+        alice_client_id,
         Size {
             column_count: 8,
             row_count: 8,
         },
+        None,
+        None,
     );
     let htop_floating_pane = get_floating_pane_holding(&runtime, session_id, htop_pane_id);
     assert_eq!(
@@ -24355,11 +24405,11 @@ fn a_floating_pane_too_narrow_for_its_tree_hands_the_focus_off_and_refuses_the_h
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
 
-    // bob's `8x24` viewport gives an `8x22` pane area. Its 90% cap of `7x19`
-    // cuts the floating pane to `7` columns, under the `8` that `[htop | zsh]`
+    // bob's `8x24` viewport gives an `8x22` pane area. Once bob shows the
+    // floating pane, its 90% cap of `7x19` cuts the floating pane to `7` columns, under the `8` that `[htop | zsh]`
     // needs: the trailing `zsh` is suppressed, and alice's input goes to
     // `htop`.
-    attach_bob(
+    let bob_client_id = attach_bob(
         &mut runtime,
         session_id,
         tab_id,
@@ -24367,6 +24417,13 @@ fn a_floating_pane_too_narrow_for_its_tree_hands_the_focus_off_and_refuses_the_h
             column_count: 8,
             row_count: 24,
         },
+    );
+    let _ = dispatch_key_binding_command(
+        &mut runtime,
+        bob_client_id,
+        Command::SetAllFloatingPanesMinimized(SetAllFloatingPanesMinimizedArgs {
+            is_minimized: false,
+        }),
     );
     let htop_floating_pane = get_floating_pane_holding(&runtime, session_id, htop_pane_id);
     assert_eq!(htop_floating_pane.get_solved_size().column_count, 7);

@@ -52,9 +52,10 @@ const MAX_SAVED_VIEW_RECORD_COUNT: usize = 32;
 /// What one detached client was looking at, and the index and label it held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedView {
-    /// The id of the client that left the view. The pane downloads offered to
-    /// that client wait for the view to be taken back, and go to the client
-    /// that takes it.
+    /// The id of the client that left the view. The client that takes the view
+    /// back gets this id, except after a takeover of an attached client. The
+    /// pane downloads offered to the client that left the view wait for the
+    /// view to be taken back, and go to the client that takes it.
     pub client_id: ClientId,
     /// The client's index ([`Client::get_color_index`]).
     pub color_index: u32,

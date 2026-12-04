@@ -1771,7 +1771,8 @@ impl Server {
             Some(top_left_cell) => FloatingPanePosition::Moved(top_left_cell),
             None => lifted_position,
         };
-        let solved_size = session.compute_new_floating_pane_size(desired_size);
+        let solved_size =
+            session.compute_new_floating_pane_size(desired_size, Some(undock_target.client_id));
         let source_tab_id = match undock_target.source_layout_area_id {
             LayoutAreaId::Tab(source_tab_id) => Some(source_tab_id),
             LayoutAreaId::FloatingPane(_) => None,

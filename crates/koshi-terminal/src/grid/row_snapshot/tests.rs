@@ -64,7 +64,6 @@ fn a_snapshot_decodes_to_the_cells_it_was_built_from() {
 
     assert_eq!(row_snapshot.decode_row_cells(), row_cells);
     assert_eq!(row_snapshot.get_row_metadata(), SOFT_ROW_METADATA);
-    assert_eq!(row_snapshot.get_text_byte_count(), (1 + 2) + 3 + 1);
     assert!(row_snapshot.list_image_cells().is_empty());
 }
 
@@ -188,7 +187,6 @@ fn wire_bytes_read_their_row_end_and_keep_their_decoded_cells() {
             .expect("the wire bytes decode");
 
     assert_eq!(received_row_snapshot.get_row_metadata(), SOFT_ROW_METADATA);
-    assert_eq!(received_row_snapshot.get_text_byte_count(), 5);
     assert_eq!(
         received_row_snapshot.compute_heap_byte_count(),
         received_row_snapshot.get_encoded_row_bytes().len() + 5 * std::mem::size_of::<Cell>()
@@ -419,10 +417,6 @@ fn repadding_a_hard_row_gives_the_snapshot_of_its_cells_at_the_new_width() {
         repadded_row.row_snapshot,
         RowSnapshot::from_row_cells(&row_cells[..4], row_metadata, Vec::new())
     );
-    assert_eq!(
-        repadded_row.row_snapshot.get_text_byte_count(),
-        row_snapshot.get_text_byte_count()
-    );
 }
 
 #[test]
@@ -462,5 +456,63 @@ fn a_repadded_row_holds_no_spare_capacity() {
     assert_eq!(
         repadded_row.row_snapshot.encoded_row_bytes.capacity(),
         repadded_row.row_snapshot.encoded_row_bytes.len()
+    );
+}
+
+#[test]
+fn a_history_line_counts_its_slot_its_arc_its_snapshot_its_bytes_and_its_image_cells() {
+    let fixed_byte_count = std::mem::size_of::<Arc<RowSnapshot>>()
+        + 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<RowSnapshot>();
+    let text_row_snapshot =
+        RowSnapshot::from_row_cells(&build_line_cells("abc"), RowMetadata::default(), Vec::new());
+    assert_eq!(
+        text_row_snapshot.compute_history_byte_count(),
+        fixed_byte_count + text_row_snapshot.get_encoded_row_bytes().len()
+    );
+
+    let image_row_snapshot = RowSnapshot::from_row_cells(
+        &[build_placeholder_cell()],
+        RowMetadata::default(),
+        Vec::new(),
+    );
+    assert_eq!(image_row_snapshot.list_image_cells().len(), 1);
+    assert_eq!(
+        image_row_snapshot.compute_history_byte_count(),
+        fixed_byte_count
+            + image_row_snapshot.get_encoded_row_bytes().len()
+            + std::mem::size_of::<RowImageCell>()
+    );
+
+    let _ = text_row_snapshot.list_row_cells();
+    assert_eq!(
+        text_row_snapshot.compute_history_byte_count(),
+        fixed_byte_count + text_row_snapshot.get_encoded_row_bytes().len()
+    );
+}
+
+#[test]
+fn a_history_line_counts_the_spare_capacity_its_reused_buffer_keeps() {
+    let fixed_byte_count = std::mem::size_of::<Arc<RowSnapshot>>()
+        + 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<RowSnapshot>();
+    let encoded_byte_count =
+        RowSnapshot::from_row_cells(&build_line_cells("abc"), RowMetadata::default(), Vec::new())
+            .get_encoded_row_bytes()
+            .len();
+    let reused_row_snapshot = RowSnapshot::from_row_cells(
+        &build_line_cells("abc"),
+        RowMetadata::default(),
+        Vec::with_capacity(2 * encoded_byte_count),
+    );
+    let kept_capacity = reused_row_snapshot.encoded_row_bytes.capacity();
+    assert!(kept_capacity >= 2 * encoded_byte_count);
+    assert_eq!(
+        reused_row_snapshot.get_encoded_row_bytes().len(),
+        encoded_byte_count
+    );
+    assert_eq!(
+        reused_row_snapshot.compute_history_byte_count(),
+        fixed_byte_count + kept_capacity
     );
 }

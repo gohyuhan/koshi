@@ -124,6 +124,18 @@ pub enum RuntimeEvent {
         /// The client whose viewer holds its attach answer.
         client_id: ClientId,
     },
+    /// A read of `koshi.kdl`, made after the file changed, that differs from
+    /// the read before it. The server applies it as
+    /// [`Server::apply_app_config_reading`](crate::server::Server::apply_app_config_reading)
+    /// states.
+    AppConfigFileRead {
+        /// What the read gave, boxed.
+        app_config_reading:
+            Box<koshi_config::layer::ConfigFileReading<koshi_config::layer::PartialKoshiConfig>>,
+        /// The warnings of the read that the read before it did not give, in
+        /// file order.
+        new_config_warnings: Vec<String>,
+    },
     /// A request to stop the event loop and shut the process down. Produced
     /// when reading a client's outer terminal fails, which is that terminal
     /// reaching end of stream. An explicit quit travels through
@@ -339,6 +351,9 @@ pub enum RuntimeEvent {
         pane_area: Option<PaneArea>,
         /// The cell dimensions measured before this attach, if available.
         cell_size: Option<koshi_core::geometry::PixelCellSize>,
+        /// Whether the caller's terminal paints native images: Kitty, iTerm2
+        /// or Sixel output.
+        supports_native_images: bool,
         /// When the producer received the request. The handler reads this
         /// value, not the clock.
         attached_at: SystemTime,
@@ -549,8 +564,8 @@ impl RuntimeEvent {
     /// of a held attach answer or detach names, and the client
     /// a command from a key binding or a mouse event names as its source.
     /// `None` for every other event, such as a pane's output, a command or
-    /// request from the CLI, an attach, a clipboard copy, and the session's
-    /// own timers.
+    /// request from the CLI, an attach, a clipboard copy, a read of
+    /// `koshi.kdl`, and the session's own timers.
     ///
     /// Example: `koshi focus-pane --client <bob>` arrives as an
     /// [`Ipc`](Self::Ipc) event with a CLI source, and names no sending client.
@@ -584,6 +599,7 @@ impl RuntimeEvent {
             },
             RuntimeEvent::PtyReadable { .. }
             | RuntimeEvent::Quit
+            | RuntimeEvent::AppConfigFileRead { .. }
             | RuntimeEvent::IpcClientAction { .. }
             | RuntimeEvent::IpcOfferDownload { .. }
             | RuntimeEvent::IpcWithdrawDownloadOffer { .. }

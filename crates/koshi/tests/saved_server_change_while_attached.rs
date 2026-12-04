@@ -17,7 +17,7 @@ mod common;
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use koshi_core::command::CliExitCode;
 use koshi_core::ids::{ClientId, SessionId};
@@ -177,41 +177,63 @@ fn load_saved_servers(home_directory: &Path) -> Vec<SavedServer> {
     .saved_servers
 }
 
+/// The id and the attach time of each client the overview of session
+/// `session_id` lists.
+///
+/// # Panics
+/// When the overview cannot be read.
+fn list_attached_clients(
+    runtime_directory: &Path,
+    session_id: SessionId,
+) -> Vec<(ClientId, SystemTime)> {
+    koshi_link::discovery::fetch_session_overview(runtime_directory, None, session_id, None, None)
+        .expect("the session server describes itself")
+        .clients
+        .into_iter()
+        .map(|client_discovery| (client_discovery.client_id, client_discovery.attached_at))
+        .collect()
+}
+
 /// The ids of the clients the overview of session `session_id` lists.
 ///
 /// # Panics
 /// When the overview cannot be read.
 fn list_attached_client_ids(runtime_directory: &Path, session_id: SessionId) -> Vec<ClientId> {
-    koshi_link::discovery::fetch_session_overview(runtime_directory, None, session_id, None, None)
-        .expect("the session server describes itself")
-        .clients
+    list_attached_clients(runtime_directory, session_id)
         .into_iter()
-        .map(|client_discovery| client_discovery.client_id)
+        .map(|(client_id, _)| client_id)
         .collect()
 }
 
 /// Poll the overview of session `session_id` every [`POLL_INTERVAL_DURATION`]
-/// until it lists one client, and that client is not `replaced_client_id`.
+/// until it lists one client, `client_id`, attached after
+/// `attached_at_before`.
 ///
 /// # Panics
 /// When the overview cannot be read, or lists another set of clients after
 /// [`WAIT_DURATION`]. The message names how `running_client` exited, when it
 /// has.
-fn wait_for_one_client_other_than(
+fn wait_for_client_to_attach_again(
     runtime_directory: &Path,
     session_id: SessionId,
-    replaced_client_id: ClientId,
+    client_id: ClientId,
+    attached_at_before: SystemTime,
     running_client: &mut RunningClient,
 ) {
     let wait_deadline = Instant::now() + WAIT_DURATION;
     loop {
-        let attached_client_ids = list_attached_client_ids(runtime_directory, session_id);
-        if attached_client_ids.len() == 1 && attached_client_ids[0] != replaced_client_id {
+        let attached_clients = list_attached_clients(runtime_directory, session_id);
+        let has_attached_again = matches!(
+            attached_clients.as_slice(),
+            [(attached_client_id, attached_at)]
+                if *attached_client_id == client_id && *attached_at > attached_at_before
+        );
+        if has_attached_again {
             return;
         }
         assert!(
             Instant::now() < wait_deadline,
-            "session {session_id} lists the clients {attached_client_ids:?}; {}",
+            "session {session_id} lists the clients {attached_clients:?}; {}",
             format_client_exit(running_client)
                 .unwrap_or_else(|| "the client is still running".to_string())
         );
@@ -319,6 +341,11 @@ fn a_viewer_dials_again_with_the_secret_its_saved_server_holds_now() {
     let saved_servers = load_saved_servers(&home_directory);
     let replacement_token =
         grant_host_wide_token(&mut attached_viewer.router_connection, "viewer-2");
+    let first_attached_at = list_attached_clients(
+        &attached_viewer.runtime_directory,
+        attached_viewer.session_id,
+    )[0]
+    .1;
 
     // `koshi remote set-secret work` stores the secret granted to `viewer-2`.
     write_saved_server_store(
@@ -331,11 +358,12 @@ fn a_viewer_dials_again_with_the_secret_its_saved_server_holds_now() {
     revoke_every_grant(&mut attached_viewer.router_connection, "viewer");
 
     // The client dials again with the secret the store holds, and the session
-    // lists it under a fresh client id.
-    wait_for_one_client_other_than(
+    // lists it again under its own client id.
+    wait_for_client_to_attach_again(
         &attached_viewer.runtime_directory,
         attached_viewer.session_id,
         attached_viewer.first_client_id,
+        first_attached_at,
         &mut attached_viewer.remote_client,
     );
     assert_eq!(

@@ -390,6 +390,7 @@ impl Client {
                 .filter(|tabline_peek| tabline_peek.active_tab_id == active_tab_id)
                 .map(|tabline_peek| tabline_peek.first_visible_tab_index),
             link_status: self.link_status,
+            is_reconnected_tag_shown: self.reconnected_tag_hidden_at.is_some(),
             floating_pane_move_draft: match (
                 self.left_button_gesture,
                 self.pane_move_mode,
@@ -556,6 +557,7 @@ impl Client {
                 | HitRegion::NotificationToastFocusPane
                 | HitRegion::NotificationToastSaveDownload
                 | HitRegion::NotificationToastDeclineDownload
+                | HitRegion::NotificationToast
                 | HitRegion::KeybindingHintPopupClose
                 | HitRegion::KeybindingHintPopup
                 | HitRegion::KeybindingHintPopupButton
@@ -1422,6 +1424,7 @@ impl Client {
             | HitRegion::NotificationToastFocusPane
             | HitRegion::NotificationToastSaveDownload
             | HitRegion::NotificationToastDeclineDownload
+            | HitRegion::NotificationToast
             | HitRegion::KeybindingHintPopupClose
             | HitRegion::KeybindingHintPopup
             | HitRegion::KeybindingHintPopupButton

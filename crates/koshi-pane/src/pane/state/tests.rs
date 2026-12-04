@@ -201,14 +201,16 @@ fn a_record_keeps_its_program_status_records_through_a_round_trip() {
 #[test]
 fn a_record_keeps_its_attention_through_a_round_trip() {
     let mut pane_record = PaneRecord::from_terminal_pane(build_nil_pane_id());
-    pane_record.attention = Some(Attention {
-        raised_at: std::time::SystemTime::UNIX_EPOCH,
-        reason: koshi_core::attention::AttentionReason::CommandFinished {
-            exit_code: Some(101),
-            elapsed_secs: Some(12),
+    pane_record.attention = Some(Attention::from_pending_reason(
+        std::time::SystemTime::UNIX_EPOCH,
+        koshi_core::attention::PendingAttentionReason {
+            reason: koshi_core::attention::AttentionReason::CommandFinished {
+                exit_code: Some(101),
+                elapsed_secs: Some(12),
+            },
+            withdrawable_notification_id: None,
         },
-        withdrawable_notification_id: None,
-    });
+    ));
 
     let pane_record_json = serde_json::to_string(&pane_record).expect("serialize");
 

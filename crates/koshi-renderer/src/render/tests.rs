@@ -4752,14 +4752,14 @@ fn the_mode_indicator_names_every_lock_mode() {
 
 #[test]
 fn mode_indicator_puts_the_reconnecting_tag_first_and_replaces_base() {
-    let reconnecting = Some(Reconnecting {
+    let reconnecting = Some(LinkTag::Reconnecting(Reconnecting {
         attempt: 3,
         retry_in_seconds: Some(8),
-    });
-    let dialing = Some(Reconnecting {
+    }));
+    let dialing = Some(LinkTag::Reconnecting(Reconnecting {
         attempt: 3,
         retry_in_seconds: None,
-    });
+    }));
 
     // A reconnecting client in plain mode reads the link mode tag, never BASE,
     // and the tag carries the dial it waits for and the seconds left before it.
@@ -4782,6 +4782,16 @@ fn mode_indicator_puts_the_reconnecting_tag_first_and_replaces_base() {
     assert_eq!(
         build_mode_tags(LockMode::Locked, true, dialing),
         "RECONNECTING (attempt 3, dialing) · LOCK · SELECT"
+    );
+
+    // A redial that joined again reads `RECONNECTED` first, never BASE.
+    assert_eq!(
+        build_mode_tags(LockMode::Normal, false, Some(LinkTag::Reconnected)),
+        "RECONNECTED"
+    );
+    assert_eq!(
+        build_mode_tags(LockMode::Locked, true, Some(LinkTag::Reconnected)),
+        "RECONNECTED · LOCK · SELECT"
     );
 }
 

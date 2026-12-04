@@ -551,9 +551,9 @@ pane id. A `--pane` flag finds a floating pane's session from outside koshi
 too: `koshi close-pane --pane pane-…` closes that pane inside its floating
 pane.
 
-The `attention` column names the reason a pane waits for a person: `bell`,
-`notify`, `command-finished`, `program-blocked`, `program-done` or
-`program-failed` ([koshi.md](koshi.md#attention)). A pane that waits for
+The `attention` column names the most important reason a pane waits for a
+person: `bell`, `notify`, `command-finished`, `program-blocked`,
+`program-done` or `program-failed` ([koshi.md](koshi.md#attention)). A pane that waits for
 nobody prints `-`. `--format json` writes `"attention": null` for that pane,
 and else the same kind with the time of the first signal:
 `"attention": {"reason_kind": "notify", "raised_at": "2025-01-01T00:00:00Z"}`.
@@ -813,7 +813,9 @@ Without `--pane` or `--tab`, `new-pane` and `run` split one pane. Inside a koshi
 pane, they split that pane. Outside koshi, they split the pane that takes the
 keys of the client `--client` names, else of the session's only attached
 client. With several attached clients and no `--client`, the command fails
-with `several clients are attached; name the target client`.
+with `several clients are attached; pass --pane <pane-id> or --tab <name-or-id>
+or --client <client-id>`. `new-pane --floating` names `--client <client-id>`
+alone.
 
 The client that `--client` names shows and focuses the new pane. If that client
 views another tab, it moves onto the tab of the new pane first. Without
@@ -867,10 +869,14 @@ tab shows `Terminal too small — enlarge window` in place of every pane.
 
 - `--cols` and `--rows` set its size: a cell count such as `80`, or a percent
   of the pane area such as `60%`. Each needs the other. Without them the pane
-  takes 60% of each axis. Each axis is cut to 90% of the smallest pane area of
-  the attached clients, rounded down: `--cols 100% --rows 100%` on an `80x22`
-  pane area gives `72x19`. A client with a pane area smaller than `5x5` does
-  not count. The size counts the whole box: the titlebar strip on its top
+  takes 60% of each axis. A percent and the cut count the smallest pane area
+  of the clients that show the floating pane, and of every attached client
+  while none shows it. Each axis is cut to 90% of that pane area, rounded
+  down: `--cols 100% --rows 100%` on an `80x22` pane area gives `72x19`. A
+  client with a pane area smaller than `5x5` does not count. Example: a
+  `120x40` terminal shows a `60%` floating pane and an `80x22` terminal
+  holds it minimized: the floating pane is `72x24`. Once the `80x22`
+  terminal shows it too, it is `48x13`, and it fits inside both. The size counts the whole box: the titlebar strip on its top
   row, then the pane with its border and its title in the top border. A
   `40x12` box gives the program `38x9` cells.
 - `--x` and `--y` set its top-left cell, counted from the top-left corner of
@@ -2067,7 +2073,7 @@ holding different values use different directories and do not find each other.
 | Command | Result |
 |---|---|
 | `koshi debug dump-state [--format table\|json]` | Print every running session's sessions, tabs, panes, and clients |
-| `koshi debug dump-layout [--tab <NAME_OR_ID>] [--format table\|json]` | Print each tab's split tree, solved rectangles, panes with no room, stacks, each floating pane with what each client draws for it, and per-client focus |
+| `koshi debug dump-layout [--tab <NAME_OR_ID>] [--format table\|json]` | Print each tab's split tree, solved rectangles, panes with no room, stacks, each floating pane with its split tree and what each client draws for it, and per-client focus |
 | `koshi debug events [--since <LENGTH>] [--filter <NAME>] [--format table\|json]` | Print the events each running session published most recently, oldest first |
 
 A pane's command arguments print as `***`; the program name stays visible.
@@ -2085,8 +2091,9 @@ viewing prints its tree and no rectangles.
 `dump-layout` prints the floating panes after the tabs, in the order the
 floating panes were created. Each floating pane line names the floating pane id,
 its panes in layout order, the size the floating pane asks for and the size it
-holds. Under it, one
-line per attached client says what that client draws:
+holds. Under it, a `tree` line and the floating pane's split tree print the
+way a tab's tree prints. Then one line per attached client says what that
+client draws:
 
 - `rect <x>,<y> <cols>x<rows> layer <n>`: the client draws the floating pane
   there. Layer `0` draws first, and a higher layer draws over a lower one.
@@ -2101,8 +2108,10 @@ still prints: a floating pane draws over every tab.
 
 Example: one 80x24 terminal shows a floating pane that `koshi new-pane
 --floating` opened. The floating pane prints as `floating-pane-… pane pane-…
-asks 60%x60% size 48x13`, and the client line under it prints as `client
-client-… rect 16,4 48x13 layer 0 position default`.
+asks 60%x60% size 48x13`, its tree as the one line `pane pane-…`, and the
+client line under it as `client client-… rect 16,4 48x13 layer 0 position
+default`. A floating pane of two panes side by side prints its tree as
+`horizontal split` over the two panes, each with `weight 1`.
 
 Each line under a split ends with how that child is sized, in the words a
 layout file uses: `weight 2`, `size 30` for 30 cells, or `size 60%`, then
@@ -2116,7 +2125,8 @@ has `"node": "pane"` or `"node": "split"`, and a split has `split_direction`
 (`horizontal`, `vertical` or `stacked`) and `weights`, one sizing per child in
 the words above. Each client solve has `layout_mode`
 (`tiled`, or `fullscreen` with `fullscreen_pane_id`). Each floating pane has
-`floating_pane_id` and `pane_ids`, its panes in layout order. Each client
+`floating_pane_id`, `pane_ids`, its panes in layout order, and `layout_tree`,
+its split tree. Each client
 view of a floating pane has `position` (`default`, or `moved` or `pinned`
 with `stored_cell`) and `visibility` (`drawn` with `top_left_cell` and
 `layer_index`, or `minimized`). `desired_size` writes each axis as `--cols`

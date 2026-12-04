@@ -127,23 +127,23 @@ pub const REMOTE_REFUSED: &str = "this server did not admit the connection";
 pub const SESSION_NOT_ANSWERING_MESSAGE: &str = "the session did not answer";
 
 /// The refusal a caller gets when no remote protocol version suits both ends,
-/// naming both ranges and which end is which. One of the three refusals that
-/// are not [`REMOTE_REFUSED`]; the others are
+/// naming this server's range, then the caller's, then the next step. One of
+/// the three refusals that are not [`REMOTE_REFUSED`]; the others are
 /// [`ROUTER_RESTARTING_MESSAGE`](crate::router::ROUTER_RESTARTING_MESSAGE) and
 /// [`SESSION_NOT_ANSWERING_MESSAGE`].
 ///
-/// Example — a caller speaking 2 to 3 against a build speaking 1 to 1 reads
-/// `"the caller speaks remote protocol versions 2 to 3, this koshi speaks 1 to
-/// 1"`.
+/// Example — a caller speaking 2 to 2 against a build speaking 3 to 3 reads
+/// `"this server speaks remote protocol versions 3 to 3 and your koshi speaks
+/// 2 to 2; install the same koshi version on both machines"`.
 #[must_use]
 pub fn format_version_refusal(
     caller_minimum_remote_version: u32,
     caller_maximum_remote_version: u32,
 ) -> String {
     format!(
-        "the caller speaks remote protocol versions {caller_minimum_remote_version} to \
-         {caller_maximum_remote_version}, this koshi speaks {MIN_REMOTE_PROTOCOL_VERSION} to \
-         {REMOTE_PROTOCOL_VERSION}"
+        "this server speaks remote protocol versions {MIN_REMOTE_PROTOCOL_VERSION} to \
+         {REMOTE_PROTOCOL_VERSION} and your koshi speaks {caller_minimum_remote_version} to \
+         {caller_maximum_remote_version}; install the same koshi version on both machines"
     )
 }
 
@@ -227,9 +227,9 @@ pub enum RemoteClientFrame {
 /// One message from the machine serving a remote client back to it.
 ///
 /// A field this build does not know is ignored. A server that adds one still
-/// decodes here. Every field below but `remote_protocol_version` on `Refused`
-/// is required: a misspelled name is the missing-field error for the name it
-/// displaced.
+/// decodes here. Every field below but `remote_protocol_version` and
+/// `server_remote_protocol_versions` on `Refused` is required: a misspelled
+/// name is the missing-field error for the name it displaced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteServerFrame {
     /// Answers [`RemoteClientFrame::Hello`]: the stream is open.
@@ -253,6 +253,13 @@ pub enum RemoteServerFrame {
         /// `None`; absent, it reads as `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_protocol_version: Option<u32>,
+        /// The lowest and the highest remote protocol version this server
+        /// speaks, on the refusal of a Hello whose versions this server does
+        /// not speak, or `None` on every other refusal. koshi 0.6.0 and
+        /// earlier never send it. Left off the wire when `None`; absent, it
+        /// reads as `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_remote_protocol_versions: Option<(u32, u32)>,
     },
     /// Answers [`RemoteClientFrame::List`]: one row per session this secret
     /// reaches.
@@ -302,13 +309,18 @@ pub enum RemoteServerFrame {
 /// the moment the TLS handshake ends
 /// ([`TransferStop::register_attempt_socket`]).
 ///
+/// `report_tls_handshake_done` runs once the TLS handshake ends and the
+/// certificate passed the check, before the Hello is written.
+///
 /// Returns the two framed halves and the answer.
 ///
 /// # Errors
 /// [`IpcError::ConnectRefused`] when nothing accepts the TCP connection,
 /// [`IpcError::ConnectTimedOut`] when the connect deadline passes,
 /// [`IpcError::TlsHandshakeClosed`] when the connection closes before the
-/// handshake finishes, [`IpcError::TlsHandshakeFailed`] when the handshake
+/// handshake finishes, [`IpcError::TlsKeyExchangeRefused`] when the server
+/// answers the handshake with the alert `handshake_failure`,
+/// [`IpcError::TlsHandshakeFailed`] when the handshake
 /// fails for another reason, and
 /// [`IpcError::CertificateMismatch`] when the presented certificate does not
 /// have `expected_certificate_fingerprint`. [`IpcError::Transport`] naming what failed
@@ -324,6 +336,7 @@ pub fn open_remote_connection(
     connection_timeout: Duration,
     reply_timeout: Option<Duration>,
     transfer_stop: Option<&TransferStop>,
+    report_tls_handshake_done: impl FnOnce(),
 ) -> Result<(FrameReader, FrameWriter, RemoteServerFrame), IpcError> {
     let (mut tls_reader, mut tls_writer) = tls::connect_tls_stream(
         server_address,
@@ -341,6 +354,7 @@ pub fn open_remote_connection(
                 })?;
         transfer_stop.register_attempt_socket(attempt_socket);
     }
+    report_tls_handshake_done();
     write_message(&mut tls_writer, hello_frame)?;
     let server_response = read_message::<RemoteServerFrame>(&mut tls_reader, false)?;
     let reply_deadline = reply_timeout.map(|reply_timeout| Instant::now() + reply_timeout);

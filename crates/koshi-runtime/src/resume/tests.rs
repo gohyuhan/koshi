@@ -164,6 +164,7 @@ fn migrate_format_four_then_an_attach_with_no_token_is_the_client_an_external_ne
             FIRST_CLIENT_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::UNIX_EPOCH,
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -577,6 +578,7 @@ fn migrate_format_five_gives_a_client_sharing_an_index_a_free_one_that_its_recon
                 FIRST_CLIENT_VIEWPORT_SIZE,
                 None,
                 None,
+                true,
                 SystemTime::UNIX_EPOCH,
                 ClientOrigin::Local { is_same_user: true },
                 None,
@@ -641,6 +643,7 @@ fn migrate_format_five_reads_each_local_client_as_another_account_until_its_clai
             FIRST_CLIENT_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::UNIX_EPOCH,
             ClientOrigin::Local { is_same_user: true },
             None,
@@ -1643,6 +1646,7 @@ fn build_populated_server() -> PopulatedServer {
         None,
         first_tab_id,
         None,
+        true,
         SystemTime::UNIX_EPOCH,
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -1971,11 +1975,13 @@ fn a_carried_session_reads_back_with_every_tab_pane_client_and_screen() {
             .panes
             .get_pane_record_by_id(waiting_pane_id)
             .and_then(|pane_record| pane_record.attention.clone()),
-        Some(Attention {
-            raised_at: waiting_raised_at,
-            reason: AttentionReason::Bell,
-            withdrawable_notification_id: None,
-        }),
+        Some(Attention::from_pending_reason(
+            waiting_raised_at,
+            koshi_core::attention::PendingAttentionReason {
+                reason: AttentionReason::Bell,
+                withdrawable_notification_id: None
+            }
+        )),
         "a waiting pane keeps its reason and raise time across the swap"
     );
     assert_eq!(
@@ -3870,6 +3876,7 @@ fn a_profile_session_carried_before_any_attach_keeps_its_starting_tab_and_pane()
             FIRST_CLIENT_VIEWPORT_SIZE,
             None,
             None,
+            true,
             SystemTime::UNIX_EPOCH,
             ClientOrigin::Local { is_same_user: true },
             None,

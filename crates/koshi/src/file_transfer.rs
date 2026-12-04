@@ -16,11 +16,14 @@
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use koshi_client::attach::RedialSchedule;
 use koshi_config::layer::PartialKoshiConfig;
 use koshi_core::byte_count::format_byte_count;
+use koshi_core::command::CliExitCode;
 use koshi_core::ids::ClientId;
 use koshi_ipc::router::SessionSelector;
 use koshi_ipc::transfer::{
@@ -35,6 +38,7 @@ use koshi_link::download_receiver::{
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client;
+use koshi_link::progress_line::{ProgressLine, ERASE_LINE_BYTES};
 use koshi_link::remote_client::{self, DialError, REPLY_TIMEOUT_DURATION};
 use koshi_link::upload_sender::{send_upload, UploadSendError};
 use koshi_paths::name_lock::NameLockFile;
@@ -92,7 +96,7 @@ pub fn run_pane_download(
     let download_subject = format_transfer_subject(&list_path_names(&source_paths));
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
     let download_id = generate_transfer_id()?;
-    let mut progress_line = ProgressLine::for_standard_error();
+    let mut progress_line = TransferProgressLine::for_standard_error();
     let mut has_shown_waiting_line = false;
     loop {
         let offer_answer = open_download_offer(
@@ -276,7 +280,7 @@ pub fn run_remote_download(
         should_replace,
         name_lock_file,
     );
-    let mut progress_line = ProgressLine::for_standard_error();
+    let mut progress_line = TransferProgressLine::for_standard_error();
     let mut redial_schedule: Option<RedialSchedule> = None;
     loop {
         let (mut frame_reader, frame_writer) = match open_remote_attempt(
@@ -353,6 +357,12 @@ pub fn run_remote_download(
 /// refused dial, a first dial that cannot reach the server, and an attempt
 /// that still fails when its next pause would end 120 seconds or more after
 /// the drop end the run with their error.
+///
+/// A Ctrl+C from the start of the first dial on stops the running attempt,
+/// prints `koshi: stopped uploading <name> after <sent> of <total>; run the
+/// same command again to continue` with the bytes the server holds, and ends
+/// the process with exit code `130` (`watch_for_upload_interrupt`). The
+/// server keeps the bytes it holds, and the same command sends only the rest.
 pub fn run_remote_upload(
     server_reference: &str,
     certificate_fingerprint_text: Option<&str>,
@@ -361,7 +371,7 @@ pub fn run_remote_upload(
 ) -> Result<(), CliError> {
     let client_config = resolve_client_config(app_config_layer.cloned());
     let link_timeout = Duration::from_millis(u64::from(client_config.remote_link_timeout_ms));
-    let transfer_stop = TransferStop::default();
+    let transfer_stop = Arc::new(TransferStop::default());
     let upload_inventory = build_transfer_inventory(
         local_paths,
         transfer_stop.get_stop_flag(),
@@ -377,7 +387,17 @@ pub fn run_remote_upload(
             .collect::<Vec<String>>(),
     );
     let upload_id = generate_transfer_id()?;
-    let mut progress_line = ProgressLine::for_standard_error();
+    let held_byte_count = Arc::new(AtomicU64::new(0));
+    watch_for_upload_interrupt(UploadInterrupt {
+        upload_subject: upload_subject.clone(),
+        total_byte_count: upload_inventory.get_total_byte_count(),
+        held_byte_count: Arc::clone(&held_byte_count),
+        transfer_stop: Arc::clone(&transfer_stop),
+    })
+    .map_err(|watch_error| CliError::Runtime {
+        detail: format!("could not watch for Ctrl+C: {watch_error}"),
+    })?;
+    let mut progress_line = TransferProgressLine::for_standard_error();
     let mut redial_schedule: Option<RedialSchedule> = None;
     loop {
         let (mut frame_reader, frame_writer) = match open_remote_attempt(
@@ -403,11 +423,12 @@ pub fn run_remote_upload(
             &upload_inventory,
             Some(client_config.remote_link_timeout_ms),
             &transfer_stop,
-            |held_byte_count| {
-                attempt_progress.record_held_byte_count(held_byte_count);
+            |reported_held_byte_count| {
+                attempt_progress.record_held_byte_count(reported_held_byte_count);
+                held_byte_count.store(reported_held_byte_count, Ordering::SeqCst);
                 progress_line.update_progress(
                     &upload_subject,
-                    held_byte_count,
+                    reported_held_byte_count,
                     upload_inventory.get_total_byte_count(),
                 );
             },
@@ -473,6 +494,7 @@ fn open_remote_attempt(
         None,
         Some(REPLY_TIMEOUT_DURATION),
         transfer_stop,
+        None,
     )?;
     let remote_session_rows = remote_client::list_remote_sessions(&mut remote_link)?;
     let Some(first_session_row) = remote_session_rows.first() else {
@@ -662,37 +684,150 @@ fn format_progress_text(
     )
 }
 
-/// The progress line on standard error, written only when standard error is
-/// a terminal.
-struct ProgressLine {
-    /// Whether standard error is a terminal.
-    is_terminal: bool,
+/// What a Ctrl+C during `koshi upload --remote` reports.
+struct UploadInterrupt {
+    /// The upload's name, such as `shot.png` or `shot.png and 2 more`.
+    upload_subject: String,
+    /// The bytes of every file the upload sends.
+    total_byte_count: u64,
+    /// The bytes the server holds, as the last progress report gave them.
+    held_byte_count: Arc<AtomicU64>,
+    /// The stop of the running attempt.
+    transfer_stop: Arc<TransferStop>,
+}
+
+impl UploadInterrupt {
+    /// Stop the running attempt ([`TransferStop::stop`]), erase the progress
+    /// line, print `koshi: stopped uploading <name> after <sent> of <total>;
+    /// run the same command again to continue` on standard error, and end
+    /// the process with exit code `130` ([`CliExitCode::Interrupted`]).
+    fn end_process(&self) -> ! {
+        self.transfer_stop.stop();
+        let interrupt_error = CliError::Interrupted {
+            detail: format_upload_stop_text(
+                &self.upload_subject,
+                self.held_byte_count.load(Ordering::SeqCst),
+                self.total_byte_count,
+            ),
+        };
+        let mut standard_error = std::io::stderr().lock();
+        if standard_error.is_terminal() {
+            let _ = standard_error.write_all(ERASE_LINE_BYTES);
+        }
+        let _ = writeln!(standard_error, "koshi: {interrupt_error}");
+        drop(standard_error);
+        std::process::exit(CliExitCode::from(&interrupt_error).get_exit_code());
+    }
+}
+
+/// The sentence a Ctrl+C during `koshi upload --remote` prints:
+/// `shot.png`, 1000000 and 2100000 give `stopped uploading shot.png after
+/// 1.0 MB of 2.1 MB; run the same command again to continue`.
+fn format_upload_stop_text(
+    upload_subject: &str,
+    held_byte_count: u64,
+    total_byte_count: u64,
+) -> String {
+    format!(
+        "stopped uploading {upload_subject} after {} of {}; run the same command again to \
+         continue",
+        format_byte_count(held_byte_count),
+        format_byte_count(total_byte_count)
+    )
+}
+
+/// End the process through [`UploadInterrupt::end_process`] on the first
+/// Ctrl+C from here on: `SIGINT` on Linux and macOS, read on a thread of its
+/// own.
+///
+/// # Errors
+/// The error of the `SIGINT` registration.
+#[cfg(unix)]
+fn watch_for_upload_interrupt(upload_interrupt: UploadInterrupt) -> std::io::Result<()> {
+    let mut interrupt_signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT])?;
+    std::thread::Builder::new()
+        .name("koshi-upload-interrupt".to_string())
+        .spawn(move || {
+            if interrupt_signals.forever().next().is_some() {
+                upload_interrupt.end_process();
+            }
+        })?;
+    Ok(())
+}
+
+/// The upload a Ctrl+C ends, read by [`handle_console_control_event`].
+#[cfg(windows)]
+static WATCHED_UPLOAD_INTERRUPT: std::sync::OnceLock<UploadInterrupt> = std::sync::OnceLock::new();
+
+/// End the process through [`UploadInterrupt::end_process`] on the first
+/// Ctrl+C or Ctrl+Break from here on, through a console control handler on
+/// Windows.
+///
+/// # Errors
+/// The error of `SetConsoleCtrlHandler`, and an error when a handler was
+/// already set in this process.
+#[cfg(windows)]
+fn watch_for_upload_interrupt(upload_interrupt: UploadInterrupt) -> std::io::Result<()> {
+    if WATCHED_UPLOAD_INTERRUPT.set(upload_interrupt).is_err() {
+        return Err(std::io::Error::other(
+            "an upload already watches for Ctrl+C",
+        ));
+    }
+    // SAFETY: `handle_console_control_event` has the signature
+    // `SetConsoleCtrlHandler` calls, and stays loaded for the whole process.
+    let is_added = unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(
+            Some(handle_console_control_event),
+            1,
+        )
+    };
+    if is_added == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Answer a console control event on the thread Windows starts for it: a
+/// Ctrl+C or a Ctrl+Break ends the process through
+/// [`UploadInterrupt::end_process`]. Every other event returns `0`, and the
+/// next handler takes it.
+#[cfg(windows)]
+unsafe extern "system" fn handle_console_control_event(control_event: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+
+    if control_event != CTRL_C_EVENT && control_event != CTRL_BREAK_EVENT {
+        return 0;
+    }
+    match WATCHED_UPLOAD_INTERRUPT.get() {
+        Some(upload_interrupt) => upload_interrupt.end_process(),
+        None => 0,
+    }
+}
+
+/// The transfer progress on a [`ProgressLine`] of standard error: the bytes
+/// held, the total, and the rate.
+struct TransferProgressLine {
+    /// The line the progress shows on.
+    progress_line: ProgressLine,
     /// When the rate count started, and the bytes held then.
     rate_start: Option<(Instant, u64)>,
     /// When the last progress line was written.
     last_written_at: Option<Instant>,
-    /// Whether a progress line shows, with no line end after it.
-    is_line_open: bool,
 }
 
-impl ProgressLine {
-    /// The progress line of this process's standard error.
+impl TransferProgressLine {
+    /// The transfer progress on this process's standard error.
     fn for_standard_error() -> Self {
-        ProgressLine {
-            is_terminal: std::io::stderr().is_terminal(),
+        TransferProgressLine {
+            progress_line: ProgressLine::from_stderr(),
             rate_start: None,
             last_written_at: None,
-            is_line_open: false,
         }
     }
 
-    /// Write `line_text` and a line end.
+    /// Erase the progress, then write `line_text` and a line end.
     fn write_line(&mut self, line_text: &str) {
-        if !self.is_terminal {
-            return;
-        }
-        self.clear();
-        eprintln!("{line_text}");
+        self.progress_line.write_line(line_text);
     }
 
     /// Count the rate from the next progress line on, with the bytes held
@@ -710,9 +845,6 @@ impl ProgressLine {
         held_byte_count: u64,
         total_byte_count: u64,
     ) {
-        if !self.is_terminal {
-            return;
-        }
         let current_time = Instant::now();
         if self.last_written_at.is_some_and(|last_written_at| {
             current_time.duration_since(last_written_at) < PROGRESS_LINE_INTERVAL_DURATION
@@ -730,27 +862,17 @@ impl ProgressLine {
             .map_or(0, |bytes_per_second| {
                 u64::try_from(bytes_per_second).unwrap_or(u64::MAX)
             });
-        let progress_text = format_progress_text(
+        self.progress_line.show_text(&format_progress_text(
             progress_label,
             held_byte_count,
             total_byte_count,
             bytes_per_second,
-        );
-        let mut standard_error = std::io::stderr().lock();
-        let _ = write!(standard_error, "\r\x1b[2K{progress_text}");
-        let _ = standard_error.flush();
+        ));
         self.last_written_at = Some(current_time);
-        self.is_line_open = true;
     }
 
-    /// Erase the progress line that shows.
+    /// Erase the progress that shows.
     fn clear(&mut self) {
-        if !self.is_line_open {
-            return;
-        }
-        let mut standard_error = std::io::stderr().lock();
-        let _ = write!(standard_error, "\r\x1b[2K");
-        let _ = standard_error.flush();
-        self.is_line_open = false;
+        self.progress_line.clear();
     }
 }

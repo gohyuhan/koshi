@@ -64,7 +64,7 @@ use koshi_terminal::state::{CursorShape, ImagePlacement, ImagePlacementId};
 use crate::file_upload_card::FileUploadCard;
 use crate::hit_test::{compute_frame_pane_area, compute_viewport_area};
 use crate::notification::NotificationCardRow;
-use crate::region::{solve_core_regions, TablineInputs};
+use crate::region::{solve_core_regions, LinkTag, TablineInputs};
 use crate::render::TooltipHover;
 
 /// The statusline data the renderer draws, re-exported from the keymap crate
@@ -502,6 +502,10 @@ pub struct ViewerChrome {
     /// and `RECONNECTING (attempt 4, dialing)` from a
     /// `Redialing(Reconnecting { attempt: 4, retry_in_seconds: None })`.
     pub link_status: LinkStatus,
+    /// Whether the tabline draws `RECONNECTED` while `link_status` is
+    /// [`LinkStatus::Linked`]. The tabline ignores it under any other
+    /// `link_status`.
+    pub is_reconnected_tag_shown: bool,
     /// The floating pane this viewer is moving, drawn and hit-tested at the
     /// draft's top-left cell, moved inside the pane area, instead of the cell
     /// the frame places it at. A pinned pane stays at the frame's cell. `None`
@@ -832,8 +836,11 @@ impl<'a> FrameLayout<'a> {
                 .active_input_mode
                 .unwrap_or(self.client_snapshot.lock_mode),
             is_mouse_selection_enabled: self.client_snapshot.is_mouse_selection_enabled,
-            reconnecting: match self.viewer_chrome.link_status {
-                LinkStatus::Redialing(reconnecting) => Some(reconnecting),
+            link_tag: match self.viewer_chrome.link_status {
+                LinkStatus::Redialing(reconnecting) => Some(LinkTag::Reconnecting(reconnecting)),
+                LinkStatus::Linked if self.viewer_chrome.is_reconnected_tag_shown => {
+                    Some(LinkTag::Reconnected)
+                }
                 LinkStatus::Linked | LinkStatus::AwaitingRestartedSession => None,
             },
             tabline_offset: self.viewer_chrome.tabline_offset,

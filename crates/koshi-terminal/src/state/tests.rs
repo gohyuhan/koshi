@@ -1172,35 +1172,29 @@ fn kitty_source_rectangle_is_validated_before_placement_mutation() {
 }
 
 #[test]
-fn image_placement_rejects_mixed_iterm_cell_and_pixel_units_without_mutation() {
+fn an_iterm_image_mixing_cell_and_pixel_units_with_no_cell_size_takes_cells_of_16_by_32_pixels() {
     let mut terminal_state = TerminalState::from_pty_size(PtySize {
         column_count: 8,
         row_count: 8,
     });
     let mut image_record = build_image_record(
         ImageDisplay {
-            requested_width: Some(ImageDimension::Pixels(4)),
+            requested_width: Some(ImageDimension::Pixels(17)),
             requested_height: Some(ImageDimension::Cells(2)),
             should_move_cursor: false,
             ..ImageDisplay::default()
         },
         (0, 0),
-        4,
+        17,
         2,
     );
     image_record.protocol = GraphicsProtocol::Iterm2;
-    let state_before_mixed_unit_error = terminal_state.clone();
 
-    assert_eq!(
-        terminal_state.apply_image_record(&image_record),
-        Err(ImagePlacementError::UnsupportedCellDimensions {
-            requested_width: Some(ImageDimension::Pixels(4)),
-            requested_height: Some(ImageDimension::Cells(2)),
-        })
-    );
-    assert_eq!(terminal_state, state_before_mixed_unit_error);
+    assert_eq!(terminal_state.apply_image_record(&image_record), Ok(()));
+    let image_placements = terminal_state.list_image_placements();
+    assert_eq!(image_placements.len(), 1);
+    assert_eq!(image_placements[0].get_image_cell_dimensions(), (2, 2));
 }
-
 #[test]
 fn kitty_transmit_removes_matching_images_from_both_screens() {
     let mut terminal_state = TerminalState::from_pty_size(PtySize {

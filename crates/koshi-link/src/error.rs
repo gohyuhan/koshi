@@ -94,6 +94,10 @@ pub enum CliError {
     /// A self-update check or install failed.
     #[error("update failed: {detail}")]
     Update { detail: String },
+    /// The person stopped the command with Ctrl+C. `detail` says what stopped
+    /// and how to go on.
+    #[error("{detail}")]
+    Interrupted { detail: String },
 }
 
 /// The message for a rejected command: `reason`, then `help` on the next line
@@ -137,6 +141,7 @@ impl From<&CliError> for CliExitCode {
             CliError::Runtime { .. }
             | CliError::CommandRejected { .. }
             | CliError::Update { .. } => CliExitCode::RuntimeAction,
+            CliError::Interrupted { .. } => CliExitCode::Interrupted,
         }
     }
 }

@@ -130,6 +130,40 @@ pub struct KeybindingHintPopupContent {
     /// Every row, top to bottom. Each row's text fits the text width the
     /// content was built for.
     pub rows: Vec<KeybindingHintPopupRow>,
+    /// The first row of each prefix section, in row order.
+    pub prefix_section_starts: Vec<PrefixSectionStart>,
+}
+
+impl KeybindingHintPopupContent {
+    /// The first heading row of the section that lists the keys after
+    /// `prefix_chords` in the mode named `mode_keymap_name`, or `None` when
+    /// the content has no such section. Example: `normal` with `[<C-p>]`
+    /// gives the row of `Normal › Ctrl+p PANE`.
+    #[must_use]
+    pub fn find_prefix_section_row_index(
+        &self,
+        mode_keymap_name: &str,
+        prefix_chords: &[KeyChord],
+    ) -> Option<usize> {
+        self.prefix_section_starts
+            .iter()
+            .find(|prefix_section_start| {
+                prefix_section_start.mode_keymap_name == mode_keymap_name
+                    && prefix_section_start.prefix_chords == prefix_chords
+            })
+            .map(|prefix_section_start| prefix_section_start.heading_row_index)
+    }
+}
+
+/// Where the section of the keys after one prefix starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixSectionStart {
+    /// The keymap name of the mode the section belongs to: `normal`.
+    pub mode_keymap_name: String,
+    /// The keys pressed before the keys the section lists: `[<C-p>]`.
+    pub prefix_chords: Vec<KeyChord>,
+    /// The row of the section's first heading row.
+    pub heading_row_index: usize,
 }
 
 /// One row of the popup.
@@ -211,6 +245,8 @@ enum SectionHeading {
     Prefix {
         /// The heading text.
         heading_text: String,
+        /// The keys pressed before the keys the section lists.
+        prefix_chords: Vec<KeyChord>,
     },
 }
 
@@ -241,7 +277,8 @@ struct PopupBinding {
 ///    entries after that key, then the sections of the keys it opens in turn.
 ///
 /// A blank row separates two sections. A mode with no binding gives no
-/// section. A mode heading wraps at its spaces in `text_column_count` less
+/// section. The content records the first row of each prefix section
+/// ([`KeybindingHintPopupContent::find_prefix_section_row_index`]). A mode heading wraps at its spaces in `text_column_count` less
 /// two cells, and a prefix heading in `text_column_count` cells
 /// ([`wrap_text_rows`]).
 ///
@@ -269,7 +306,8 @@ pub fn build_keybinding_hint_popup_content(
     mode_keymap_hints: &[(&str, &KeymapHints)],
     text_column_count: u16,
 ) -> KeybindingHintPopupContent {
-    let mut popup_sections = Vec::new();
+    let mut rows = Vec::new();
+    let mut prefix_section_starts = Vec::new();
     for (mode_index, (mode_keymap_name, keymap_hints)) in mode_keymap_hints.iter().enumerate() {
         let mode_title = format_mode_title(mode_keymap_name);
         let is_current_mode = mode_index == 0;
@@ -279,8 +317,9 @@ pub fn build_keybinding_hint_popup_content(
             mode_title.clone()
         };
         let prefix_key_sequences = list_prefix_key_sequences(keymap_hints);
+        let mut mode_sections = Vec::new();
         append_key_sections(
-            &mut popup_sections,
+            &mut mode_sections,
             keymap_hints,
             &prefix_key_sequences,
             &mode_title,
@@ -290,16 +329,25 @@ pub fn build_keybinding_hint_popup_content(
             },
             &[],
         );
-    }
-    let mut rows = Vec::new();
-    for (section_index, popup_section) in popup_sections.into_iter().enumerate() {
-        if section_index > 0 {
-            rows.push(KeybindingHintPopupRow::Blank);
+        for popup_section in mode_sections {
+            if !rows.is_empty() {
+                rows.push(KeybindingHintPopupRow::Blank);
+            }
+            if let SectionHeading::Prefix { prefix_chords, .. } = &popup_section.section_heading {
+                prefix_section_starts.push(PrefixSectionStart {
+                    mode_keymap_name: (*mode_keymap_name).to_owned(),
+                    prefix_chords: prefix_chords.clone(),
+                    heading_row_index: rows.len(),
+                });
+            }
+            append_heading_rows(&mut rows, popup_section.section_heading, text_column_count);
+            append_binding_rows(&mut rows, popup_section.popup_bindings, text_column_count);
         }
-        append_heading_rows(&mut rows, popup_section.section_heading, text_column_count);
-        append_binding_rows(&mut rows, popup_section.popup_bindings, text_column_count);
     }
-    KeybindingHintPopupContent { rows }
+    KeybindingHintPopupContent {
+        rows,
+        prefix_section_starts,
+    }
 }
 
 /// Append the rows of `section_heading` wrapped at its spaces: a mode
@@ -325,7 +373,7 @@ fn append_heading_rows(
                 is_current_mode,
             }),
         ),
-        SectionHeading::Prefix { heading_text } => rows.extend(
+        SectionHeading::Prefix { heading_text, .. } => rows.extend(
             wrap_text_rows(&heading_text, text_column_count)
                 .into_iter()
                 .map(|heading_row_text| KeybindingHintPopupRow::PrefixHeading {
@@ -471,7 +519,10 @@ fn append_key_sections(
             keymap_hints,
             prefix_key_sequences,
             mode_title,
-            SectionHeading::Prefix { heading_text },
+            SectionHeading::Prefix {
+                heading_text,
+                prefix_chords: prefix_chords.clone(),
+            },
             &prefix_chords,
         );
     }

@@ -755,15 +755,13 @@ fn a_dial_to_a_server_that_offers_only_classical_key_exchange_fails_the_handshak
         LOOPBACK_TIMEOUT_DURATION,
     );
 
-    let Err(IpcError::TlsHandshakeFailed {
+    let Err(IpcError::TlsKeyExchangeRefused {
         server_address: reported_server_address,
-        error_detail,
     }) = dial_result
     else {
-        panic!("the dial fails its handshake");
+        panic!("the dial refuses the key exchange");
     };
     assert_eq!(reported_server_address, server_address.to_string());
-    assert_eq!(error_detail, "received fatal alert: HandshakeFailure");
     assert_eq!(
         server_thread.join().expect("the server thread finishes"),
         Err("peer is incompatible: NoKxGroupsInCommon".to_string())
@@ -1217,6 +1215,7 @@ fn a_server_that_drips_its_answer_ends_the_opening_exchange_at_the_deadline() {
         OPENING_TIMEOUT_DURATION,
         None,
         None,
+        || {},
     )
     .expect_err("bytes sent one at a time never fill the answer");
     let exchange_elapsed_duration = exchange_started_at.elapsed();
@@ -1271,6 +1270,7 @@ fn a_caller_that_asked_to_wait_reads_however_long_the_server_takes() {
         opening_frame
     });
 
+    let mut tls_handshake_report_count = 0;
     let (mut frame_reader, _frame_writer, opening_response) = open_remote_connection(
         &server_address.to_string(),
         &certificate_fingerprint,
@@ -1278,8 +1278,10 @@ fn a_caller_that_asked_to_wait_reads_however_long_the_server_takes() {
         OPENING_TIMEOUT_DURATION,
         None,
         None,
+        || tls_handshake_report_count += 1,
     )
     .expect("the opening exchange finishes");
+    assert_eq!(tls_handshake_report_count, 1);
     assert_eq!(
         opening_response,
         RemoteServerFrame::Welcome {
@@ -1342,6 +1344,7 @@ fn a_caller_that_asked_for_a_bounded_wait_stops_reading_at_it() {
         OPENING_TIMEOUT_DURATION,
         Some(bounded_wait_duration),
         None,
+        || {},
     )
     .expect("the opening exchange finishes");
     assert_eq!(
@@ -1420,6 +1423,7 @@ fn a_framed_half_keeps_the_deadline_it_was_dialled_with_and_can_be_told_to_drop_
         OPENING_TIMEOUT_DURATION,
         Some(bounded_wait_duration),
         None,
+        || {},
     )
     .expect("the opening exchange finishes");
     assert_eq!(
@@ -1845,7 +1849,7 @@ fn giving_a_half_a_deadline_stores_it_and_leaves_the_socket_timeouts_alone() {
 }
 
 #[test]
-fn taking_a_halfs_deadline_away_clears_only_its_own_timeout_on_its_handle() {
+fn taking_a_halfs_deadline_away_clears_its_own_socket_timeout_only_on_windows() {
     let (mut reader, mut writer, _peer) = build_split_tls_without_handshake();
     for half_socket in [&reader.socket, &writer.socket] {
         half_socket
@@ -1862,7 +1866,11 @@ fn taking_a_halfs_deadline_away_clears_only_its_own_timeout_on_its_handle() {
     assert_eq!(reader.deadline, None);
     assert_eq!(
         reader.socket.read_timeout().expect("read the timeout"),
-        None
+        if cfg!(windows) {
+            None
+        } else {
+            Some(Duration::from_secs(7))
+        }
     );
     assert_eq!(
         reader.socket.write_timeout().expect("read the timeout"),
@@ -1880,7 +1888,11 @@ fn taking_a_halfs_deadline_away_clears_only_its_own_timeout_on_its_handle() {
     assert_eq!(writer.deadline, None);
     assert_eq!(
         writer.socket.write_timeout().expect("read the timeout"),
-        None
+        if cfg!(windows) {
+            None
+        } else {
+            Some(Duration::from_secs(9))
+        }
     );
     assert_eq!(
         writer.socket.read_timeout().expect("read the timeout"),
@@ -1916,7 +1928,7 @@ fn giving_a_half_an_idle_timeout_stores_it_and_leaves_the_socket_timeouts_alone(
 }
 
 #[test]
-fn taking_a_halfs_idle_timeout_away_clears_only_its_own_timeout_on_its_handle() {
+fn taking_a_halfs_idle_timeout_away_clears_its_own_socket_timeout_only_on_windows() {
     let (mut reader, mut writer, _peer) = build_split_tls_without_handshake();
     for half_socket in [&reader.socket, &writer.socket] {
         half_socket
@@ -1933,7 +1945,11 @@ fn taking_a_halfs_idle_timeout_away_clears_only_its_own_timeout_on_its_handle() 
     assert_eq!(reader.idle_timeout, None);
     assert_eq!(
         reader.socket.read_timeout().expect("read the timeout"),
-        None
+        if cfg!(windows) {
+            None
+        } else {
+            Some(Duration::from_secs(7))
+        }
     );
     assert_eq!(
         reader.socket.write_timeout().expect("read the timeout"),
@@ -1951,7 +1967,11 @@ fn taking_a_halfs_idle_timeout_away_clears_only_its_own_timeout_on_its_handle() 
     assert_eq!(writer.idle_timeout, None);
     assert_eq!(
         writer.socket.write_timeout().expect("read the timeout"),
-        None
+        if cfg!(windows) {
+            None
+        } else {
+            Some(Duration::from_secs(9))
+        }
     );
     assert_eq!(
         writer.socket.read_timeout().expect("read the timeout"),
@@ -2298,6 +2318,181 @@ fn a_write_to_a_peer_that_does_not_read_ends_at_the_writers_deadline() {
     server_thread.join().expect("the server thread finished");
 }
 
+/// The 1-second idle timeout counts from the last byte the socket took. A
+/// write whose wait counts from its own start returns about 2 seconds after
+/// the peer stopped reading: the socket took bytes and then waited a full
+/// timeout inside one write, and the next write waited another one.
+#[cfg(unix)]
+#[test]
+fn a_write_to_a_peer_that_stopped_reading_ends_one_idle_timeout_after_the_last_byte_it_took() {
+    let idle_timeout = Duration::from_secs(1);
+    let (server_config, certificate_fingerprint) = build_fresh_server_config();
+    let (given_up_sender, given_up_receiver) = std::sync::mpsc::channel::<()>();
+    let (server_address, server_thread) =
+        serve_after_tls_handshake(server_config, move |_tls_connection, socket| {
+            // Reads nothing, and holds the socket open until the write gave up.
+            let _ = given_up_receiver.recv_timeout(LOOPBACK_TIMEOUT_DURATION * 3);
+            drop(socket);
+        });
+    let (_reader, mut writer) = connect_tls_stream(
+        &server_address,
+        &certificate_fingerprint,
+        LOOPBACK_TIMEOUT_DURATION,
+    )
+    .expect("the dial opens");
+    writer.set_deadline(None);
+    writer.set_idle_timeout(Some(idle_timeout));
+
+    let write_started_at = Instant::now();
+    let timeout_error = writer
+        .write_all(&vec![0u8; UNREAD_BYTE_COUNT])
+        .expect_err("a peer that does not read never takes every byte");
+    let write_elapsed_duration = write_started_at.elapsed();
+    let _ = given_up_sender.send(());
+
+    assert!(
+        is_io_timeout(&timeout_error),
+        "the write ended on the idle timeout: {timeout_error:?}"
+    );
+    assert!(
+        write_elapsed_duration >= idle_timeout
+            && write_elapsed_duration < idle_timeout + idle_timeout * 3 / 5,
+        "the write returned {write_elapsed_duration:?} after it started, one idle timeout after the last byte"
+    );
+    server_thread.join().expect("the server thread finished");
+}
+
+/// The bytes the peer of
+/// `one_drain_of_unsent_bytes_gives_each_socket_write_its_own_idle_timeout`
+/// takes per read.
+#[cfg(unix)]
+const PACED_READ_BYTE_COUNT: usize = 16 * 1024;
+
+/// The pause the same peer takes before each read.
+#[cfg(unix)]
+const PACED_READ_PAUSE_DURATION: Duration = Duration::from_millis(50);
+
+/// The send buffer of the writer's socket in the same test: 8 KiB, which
+/// one read of [`PACED_READ_BYTE_COUNT`] bytes empties. A Linux Unix socket
+/// reports room once at most a quarter of its send buffer is queued.
+#[cfg(unix)]
+const PACED_WRITER_SEND_BUFFER_BYTE_COUNT: libc::c_int = 8 * 1024;
+
+#[cfg(unix)]
+#[test]
+fn one_drain_of_unsent_bytes_gives_each_socket_write_its_own_idle_timeout() {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+
+    let idle_timeout = Duration::from_millis(300);
+    let unsent_byte_count = 384 * 1024;
+    let (writer_socket, peer_socket) = UnixStream::pair().expect("a socket pair");
+    let option_byte_count = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .expect("the size of an int fits a socklen_t");
+    // SAFETY: `PACED_WRITER_SEND_BUFFER_BYTE_COUNT` is one `c_int` that
+    // lives through the call, and `option_byte_count` is its size.
+    let setsockopt_status = unsafe {
+        libc::setsockopt(
+            writer_socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            std::ptr::from_ref(&PACED_WRITER_SEND_BUFFER_BYTE_COUNT).cast(),
+            option_byte_count,
+        )
+    };
+    assert_eq!(setsockopt_status, 0, "the send buffer size is set");
+    let client_connection = ClientConnection::new(
+        Arc::new(build_test_client_config()),
+        build_test_server_name(),
+    )
+    .expect("a client connection");
+    let (_reader, mut writer) = split_tls_stream(
+        rustls::Connection::Client(client_connection),
+        TcpStream::from(OwnedFd::from(writer_socket)),
+    )
+    .expect("split the stream");
+    let peer_thread = std::thread::spawn(move || {
+        let mut socket_read_bytes = [0u8; PACED_READ_BYTE_COUNT];
+        let mut read_byte_count = 0usize;
+        while read_byte_count < unsent_byte_count {
+            std::thread::sleep(PACED_READ_PAUSE_DURATION);
+            match (&peer_socket).read(&mut socket_read_bytes) {
+                Ok(0) | Err(_) => break,
+                Ok(socket_read_byte_count) => read_byte_count += socket_read_byte_count,
+            }
+        }
+        read_byte_count
+    });
+    writer.set_deadline(None);
+    writer.set_idle_timeout(Some(idle_timeout));
+    writer.unsent_encrypted_bytes = vec![7u8; unsent_byte_count];
+
+    let drain_started_at = Instant::now();
+    let drain_result = writer.send_unsent_encrypted_bytes();
+    let drain_elapsed_duration = drain_started_at.elapsed();
+
+    assert!(
+        drain_result.is_ok(),
+        "each socket write took a byte within its idle timeout: {drain_result:?}"
+    );
+    assert_eq!(writer.unsent_encrypted_bytes, Vec::<u8>::new());
+    assert!(
+        drain_elapsed_duration > idle_timeout * 2,
+        "the peer's pace held the drain past two idle timeouts: {drain_elapsed_duration:?}"
+    );
+    assert_eq!(
+        peer_thread.join().expect("the peer thread finished"),
+        unsent_byte_count
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_write_that_runs_out_of_time_on_windows_closes_the_connection() {
+    let (server_config, certificate_fingerprint) = build_fresh_server_config();
+    let (given_up_sender, given_up_receiver) = std::sync::mpsc::channel::<()>();
+    let (server_address, server_thread) =
+        serve_after_tls_handshake(server_config, move |_tls_connection, socket| {
+            // Reads nothing, and holds the socket open until the reader saw the
+            // connection end.
+            let _ = given_up_receiver.recv_timeout(LOOPBACK_TIMEOUT_DURATION * 3);
+            drop(socket);
+        });
+    let (mut reader, mut writer) = connect_tls_stream(
+        &server_address,
+        &certificate_fingerprint,
+        LOOPBACK_TIMEOUT_DURATION,
+    )
+    .expect("the dial opens");
+    writer.set_deadline(None);
+    writer.set_idle_timeout(Some(SHORT_TIMEOUT_DURATION));
+    reader.set_deadline(Some(Instant::now() + LOOPBACK_TIMEOUT_DURATION));
+
+    let timeout_error = writer
+        .write_all(&vec![0u8; UNREAD_BYTE_COUNT])
+        .expect_err("a peer that does not read never takes every byte");
+    assert!(
+        is_io_timeout(&timeout_error),
+        "the write ended on the idle timeout: {timeout_error:?}"
+    );
+
+    let read_started_at = Instant::now();
+    let mut plaintext_buffer = [0u8; 16];
+    let read_result = reader.read(&mut plaintext_buffer);
+    let read_elapsed_duration = read_started_at.elapsed();
+    let _ = given_up_sender.send(());
+
+    assert!(
+        !matches!(&read_result, Err(read_error) if is_io_timeout(read_error)),
+        "the read ends on the closed connection, not on its deadline: {read_result:?}"
+    );
+    assert!(
+        read_elapsed_duration < DEADLINE_SLACK_DURATION,
+        "the read returned {read_elapsed_duration:?} after it started"
+    );
+    server_thread.join().expect("the server thread finished");
+}
+
 #[test]
 fn a_read_whose_bytes_arrive_within_the_idle_timeout_of_each_other_is_read_whole() {
     // The server sends the 16 KiB record in twenty pieces 100 ms apart once
@@ -2363,6 +2558,7 @@ fn a_read_whose_bytes_arrive_within_the_idle_timeout_of_each_other_is_read_whole
     drop(server_thread.join().expect("the server thread finished"));
 }
 
+#[cfg(windows)]
 #[test]
 fn each_socket_write_waits_at_most_the_earlier_of_the_deadline_and_the_idle_timeout() {
     let (server_config, certificate_fingerprint) = build_fresh_server_config();
@@ -2657,13 +2853,20 @@ fn the_deadline_trait_reaches_the_halves_own_deadline_and_idle_timeout() {
     assert_eq!(writer.deadline, None);
     assert_eq!(reader.idle_timeout, None);
     assert_eq!(writer.idle_timeout, Some(idle_timeout));
+    // Windows clears a half's own socket timeout with its limit; Unix waits
+    // with `poll` and leaves the socket timeouts as they are.
+    let expected_cleared_timeout = if cfg!(windows) {
+        None
+    } else {
+        Some(Duration::from_secs(9))
+    };
     assert_eq!(
         reader.socket.read_timeout().expect("read the timeout"),
-        None
+        expected_cleared_timeout
     );
     assert_eq!(
         writer.socket.write_timeout().expect("read the timeout"),
-        None
+        expected_cleared_timeout
     );
 }
 
@@ -2727,6 +2930,43 @@ fn a_server_whose_bytes_are_not_a_handshake_is_a_handshake_failure_carrying_its_
         error_detail,
         "received corrupt message of type InvalidContentType"
     );
+    let _ = server_thread.join();
+}
+
+#[test]
+fn a_server_that_answers_the_client_hello_with_handshake_failure_refused_the_key_exchange() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let server_address = listener.local_addr().expect("read the bound address");
+
+    let server_thread = std::thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else {
+            return;
+        };
+        let mut client_hello_bytes = [0u8; 5];
+        if socket.read_exact(&mut client_hello_bytes).is_err() {
+            return;
+        }
+        // An alert record: type 21, version 3.3, length 2, level fatal (2),
+        // description handshake_failure (40).
+        let _ = socket.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+        let mut remaining_bytes = Vec::new();
+        let _ = socket.read_to_end(&mut remaining_bytes);
+    });
+
+    let ipc_error = connect_tls_stream(
+        &server_address.to_string(),
+        UNMATCHED_CERTIFICATE_FINGERPRINT,
+        LOOPBACK_TIMEOUT_DURATION,
+    )
+    .expect_err("a server that sends handshake_failure never finishes the handshake");
+
+    let IpcError::TlsKeyExchangeRefused {
+        server_address: named_server_address,
+    } = ipc_error
+    else {
+        panic!("a handshake_failure alert is a refused key exchange: {ipc_error}");
+    };
+    assert_eq!(named_server_address, server_address.to_string());
     let _ = server_thread.join();
 }
 

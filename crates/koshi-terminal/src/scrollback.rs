@@ -19,7 +19,7 @@ use crate::style::Style;
 
 /// Default scrollback line cap: 10 000 lines per pane.
 const DEFAULT_MAX_LINE_COUNT: usize = 10_000;
-/// Default scrollback byte cap: 32 MiB of retained text per pane.
+/// Default scrollback byte cap: 32 MiB of history lines per pane.
 const DEFAULT_MAX_BYTE_COUNT: usize = 32 * 1024 * 1024;
 
 /// The line- and byte-count caps bounding one pane's [`Scrollback`].
@@ -40,7 +40,7 @@ impl ScrollbackLimit {
 }
 
 impl Default for ScrollbackLimit {
-    /// 10 000 lines and 32 MiB of retained text.
+    /// 10 000 lines and 32 MiB of history lines.
     fn default() -> Self {
         ScrollbackLimit {
             maximum_line_count: DEFAULT_MAX_LINE_COUNT,
@@ -51,7 +51,7 @@ impl Default for ScrollbackLimit {
 
 /// The scrollback buffer for one pane: a `VecDeque` of row snapshots (oldest
 /// at the front), bounded by a line-count cap and a byte-count cap.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Scrollback {
     /// Retained rows, oldest at the front and newest at the back. Each is the
     /// row's snapshot, with its row end and prompt mark, encoded at the
@@ -59,17 +59,33 @@ pub struct Scrollback {
     retained_lines: VecDeque<Arc<RowSnapshot>>,
     /// Maximum rows retained before the oldest are dropped.
     maximum_line_count: usize,
-    /// Maximum total bytes (UTF-8 text payload) retained before the oldest rows
-    /// are dropped.
+    /// Maximum total bytes of the retained rows, each counted by
+    /// [`RowSnapshot::compute_history_byte_count`], before the oldest rows are
+    /// dropped.
     maximum_byte_count: usize,
-    /// The sum of every retained row's text byte count
-    /// ([`RowSnapshot::get_text_byte_count`]), updated on every push,
-    /// replacement, eviction and clear.
+    /// The sum of every retained row's history byte count
+    /// ([`RowSnapshot::compute_history_byte_count`]), updated on every push,
+    /// replacement, eviction and clear. Not written to the stored form.
+    #[serde(skip_serializing)]
     retained_byte_count: usize,
     /// Count of rows ever pushed into the buffer. It only grows:
     /// [`clear_scrollback`](Self::clear_scrollback) does not reset it.
     total_pushed_line_count: u64,
 }
+
+impl PartialEq for Scrollback {
+    /// Two scrollbacks are equal when their retained rows, both caps and their
+    /// pushed-line counts are equal. The byte total is a cache derived from the
+    /// rows and does not count.
+    fn eq(&self, other_scrollback: &Self) -> bool {
+        self.retained_lines == other_scrollback.retained_lines
+            && self.maximum_line_count == other_scrollback.maximum_line_count
+            && self.maximum_byte_count == other_scrollback.maximum_byte_count
+            && self.total_pushed_line_count == other_scrollback.total_pushed_line_count
+    }
+}
+
+impl Eq for Scrollback {}
 
 impl Scrollback {
     /// An empty buffer bounded by `scrollback_limit`.
@@ -102,7 +118,7 @@ impl Scrollback {
             return Vec::new();
         };
         evicted_line_callback(&oldest_line);
-        self.retained_byte_count -= oldest_line.get_text_byte_count();
+        self.retained_byte_count -= oldest_line.compute_history_byte_count();
         Arc::try_unwrap(oldest_line)
             .map_or_else(|_| Vec::new(), RowSnapshot::into_encoded_row_bytes)
     }
@@ -118,7 +134,7 @@ impl Scrollback {
         row_snapshot: Arc<RowSnapshot>,
         mut evicted_line_callback: impl FnMut(&RowSnapshot),
     ) {
-        self.retained_byte_count += row_snapshot.get_text_byte_count();
+        self.retained_byte_count += row_snapshot.compute_history_byte_count();
         self.retained_lines.push_back(row_snapshot);
         self.total_pushed_line_count += 1;
         self.evict_oldest_lines_to_limits(&mut evicted_line_callback);
@@ -165,7 +181,7 @@ impl Scrollback {
                 return;
             };
             evicted_line_callback(&oldest_line);
-            self.retained_byte_count -= oldest_line.get_text_byte_count();
+            self.retained_byte_count -= oldest_line.compute_history_byte_count();
         }
     }
 
@@ -201,8 +217,9 @@ impl Scrollback {
 
 /// The stored form of a [`Scrollback`], as [`Deserialize`] reads it.
 ///
-/// `retained_byte_count` is not read: the loaded buffer's byte total is the
-/// sum of the text byte counts of `retained_lines`. The caps apply to the rows
+/// A stored `retained_byte_count`, which koshi 0.6.0 writes, is ignored: the
+/// loaded buffer's byte total is the sum of the history byte counts of
+/// `retained_lines`. The caps apply to the rows
 /// that were read: a stored buffer holding more than `maximum_line_count` rows
 /// loses its oldest ones at load.
 #[derive(Deserialize)]
@@ -213,12 +230,13 @@ struct ScrollbackFields {
     total_pushed_line_count: u64,
 }
 
-/// The sum of the text byte counts ([`RowSnapshot::get_text_byte_count`]) of
-/// every row of `retained_lines`.
+/// The sum of the history byte counts
+/// ([`RowSnapshot::compute_history_byte_count`]) of every row of
+/// `retained_lines`.
 fn compute_retained_byte_count(retained_lines: &VecDeque<Arc<RowSnapshot>>) -> usize {
     retained_lines
         .iter()
-        .map(|retained_line| retained_line.get_text_byte_count())
+        .map(|retained_line| retained_line.compute_history_byte_count())
         .sum()
 }
 

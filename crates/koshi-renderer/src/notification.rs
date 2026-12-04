@@ -511,11 +511,20 @@ pub fn format_notification_button_text(
     }
 }
 
-/// The label of the source that wrote an entry: `[Koshi]` for koshi itself.
+/// The label of the source that wrote an entry: `[Koshi]` for koshi itself,
+/// and the pane label with every `[` and `]` removed for a program:
+/// `[Koshi] build` gives `Koshi build`.
 #[must_use]
-pub fn format_notification_source_label(notification_source: NotificationSource) -> &'static str {
+pub fn format_notification_source_label(notification_source: &NotificationSource) -> Cow<'_, str> {
     match notification_source {
-        NotificationSource::Core => "[Koshi]",
+        NotificationSource::Core => Cow::Borrowed("[Koshi]"),
+        NotificationSource::Program { pane_label } => {
+            if pane_label.contains(['[', ']']) {
+                Cow::Owned(pane_label.replace(['[', ']'], ""))
+            } else {
+                Cow::Borrowed(pane_label)
+            }
+        }
     }
 }
 
@@ -529,16 +538,19 @@ pub fn format_notification_severity(notification_severity: NotificationSeverity)
     }
 }
 
-/// An entry's header: its source label and severity, then `×N` when `N`
-/// posts merged into it. `[Koshi] Error` for one post, and
-/// `[Koshi] Warning ×3` for three.
+/// An entry's header: its source label
+/// ([`format_notification_source_label`]) and severity, then `×N` when `N`
+/// posts merged into it. Koshi's own entry reads `[Koshi] Error` for one
+/// post and `[Koshi] Warning ×3` for three. A program's entry puts ` · `
+/// between the label and the severity: `cargo test · Info`.
 #[must_use]
 pub fn format_notification_header(notification_entry: &NotificationEntry) -> String {
-    let header_text = format!(
-        "{} {}",
-        format_notification_source_label(notification_entry.source),
-        format_notification_severity(notification_entry.severity)
-    );
+    let source_label = format_notification_source_label(&notification_entry.source);
+    let severity_word = format_notification_severity(notification_entry.severity);
+    let header_text = match notification_entry.source {
+        NotificationSource::Core => format!("{source_label} {severity_word}"),
+        NotificationSource::Program { .. } => format!("{source_label} · {severity_word}"),
+    };
     if notification_entry.repeat_count > 1 {
         format!("{header_text} ×{}", notification_entry.repeat_count)
     } else {
@@ -1322,7 +1334,7 @@ impl NotificationToastContent<'_> {
             NotificationToastContent::Entry(toast_entry) => format_notification_header(toast_entry),
             NotificationToastContent::Summary { severity, .. } => format!(
                 "{} {}",
-                format_notification_source_label(NotificationSource::Core),
+                format_notification_source_label(&NotificationSource::Core),
                 format_notification_severity(*severity)
             ),
         }

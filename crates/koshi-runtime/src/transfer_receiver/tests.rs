@@ -753,6 +753,48 @@ fn a_file_whose_modification_time_is_out_of_range_is_saved_with_its_write_time()
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn an_uploaded_file_is_0700_when_its_source_runs_and_0600_otherwise() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (is_owner_executable, expected_mode) in [(true, 0o700), (false, 0o600)] {
+        let temporary_directory = tempfile::tempdir().expect("a temporary folder");
+        let mut receiving_file_by_entry_index = build_receiving_files(&temporary_directory);
+        let (sender_connection, receiver_connection) = connect_test_socket_pair();
+        let (_sender_reader, mut sender_writer) = sender_connection.split();
+        sender_writer
+            .send_binary_with_head(&build_transfer_chunk_frame_head(0, 0, true), b"ab")
+            .expect("a chunk");
+        sender_writer
+            .send(&TransferSenderFrame::EntryDone {
+                entry_index: 0,
+                sha256: Sha256Digest::from_hasher(sha2::Sha256::new().chain_update(b"ab")),
+            })
+            .expect("the entry done");
+        let (mut frame_reader, mut frame_writer) = receiver_connection.split();
+        frame_reader.set_deadline(Some(std::time::Instant::now() + Duration::from_secs(5)));
+        let mut report_entry = build_file_entry("report.log", 2);
+        report_entry.is_owner_executable = is_owner_executable;
+
+        let receive_result = receive_transfer_files(
+            &mut frame_reader,
+            &mut frame_writer,
+            &[report_entry],
+            &mut receiving_file_by_entry_index,
+            &WorkProgress::default(),
+            |_| {},
+        );
+
+        assert_eq!(receive_result, Ok(()), "{is_owner_executable}");
+        let saved_mode = std::fs::metadata(temporary_directory.path().join("report.log"))
+            .expect("the file")
+            .permissions()
+            .mode();
+        assert_eq!(saved_mode & 0o777, expected_mode, "{is_owner_executable}");
+    }
+}
+
 #[test]
 fn a_settle_pass_empties_and_closes_every_file_whose_held_bytes_changed() {
     let temporary_directory = tempfile::tempdir().expect("a temporary folder");

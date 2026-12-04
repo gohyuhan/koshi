@@ -175,7 +175,9 @@ use koshi_terminal::style::Style as TerminalStyle;
 use koshi_test_support::fake_pty::FakePtyBackend;
 use koshi_test_support::output_workloads::SeededSequence;
 
-use koshi_link::config::LoadedConfig;
+use koshi_config::layer::ViewerConfigReading;
+
+use crate::tests::build_viewer_config_reading;
 
 use crate::tests::{
     build_floating_pane_slot, build_one_pane_floating_pane_slot,
@@ -292,19 +294,21 @@ fn build_test_server_with_pane() -> (Server, ClientId, PaneId) {
 }
 
 /// A client half for `client_id`, built the way the launch builds it —
-/// through [`build_client_with_loaded_config`].
+/// through [`build_client_with_config_reading`].
 fn build_launch_client(client_id: ClientId) -> Client {
-    build_launch_client_with_config(client_id, LoadedConfig::default())
+    build_launch_client_with_config(client_id, ViewerConfigReading::default())
 }
 
-/// A client half for `client_id`, built from `loaded_config`.
-fn build_launch_client_with_config(client_id: ClientId, loaded_config: LoadedConfig) -> Client {
-    build_client_with_loaded_config(
+/// A client half for `client_id`, built from `viewer_config_reading`.
+fn build_launch_client_with_config(
+    client_id: ClientId,
+    viewer_config_reading: ViewerConfigReading,
+) -> Client {
+    build_client_with_config_reading(
         client_id,
         TEST_VIEWPORT_SIZE,
         TerminalCleanupGuard::new(),
-        loaded_config,
-        &[],
+        viewer_config_reading,
         Arc::default(),
     )
 }
@@ -2037,17 +2041,17 @@ fn the_launch_hands_the_viewer_the_config_files_it_read() {
 
     let client = build_launch_client_with_config(
         client_id,
-        LoadedConfig {
-            app_config_layer: None,
-            theme_config_layer: Some(PartialThemeConfig {
+        build_viewer_config_reading(
+            None,
+            Some(PartialThemeConfig {
                 theme_name: Some("ocean".to_owned()),
                 colors: Some(PartialColorPalette {
                     border_focused: Some(RgbColor::from_channels(0xff, 0, 0)),
                     ..PartialColorPalette::default()
                 }),
             }),
-            keybindings_config_layer: None,
-        },
+            None,
+        ),
     );
 
     assert_eq!(client.get_client_config().theme.theme_name, "ocean");
@@ -2066,15 +2070,15 @@ fn the_launch_hands_the_viewer_the_keymap_file_it_read() {
 
     let client = build_launch_client_with_config(
         client_id,
-        LoadedConfig {
-            app_config_layer: None,
-            theme_config_layer: None,
-            keybindings_config_layer: Some(PartialKeybindingsConfig {
+        build_viewer_config_reading(
+            None,
+            None,
+            Some(PartialKeybindingsConfig {
                 chord_timeout_ms: Some(1234),
                 which_key_delay_ms: Some(40),
                 ..PartialKeybindingsConfig::default()
             }),
-        },
+        ),
     );
 
     assert_eq!(
@@ -2113,13 +2117,12 @@ fn each_warning_of_the_viewers_config_load_posts_one_warning_to_that_viewer() {
         "no config directory found; using built-in defaults".to_owned(),
     ];
 
-    let client = build_client_with_loaded_config(
+    let client = build_launch_client_with_config(
         client_id,
-        TEST_VIEWPORT_SIZE,
-        TerminalCleanupGuard::new(),
-        LoadedConfig::default(),
-        &config_warnings,
-        Arc::default(),
+        ViewerConfigReading {
+            config_warnings: config_warnings.to_vec(),
+            ..ViewerConfigReading::default()
+        },
     );
 
     let client_owner = NotificationQueueOwner::Client(client_id);
@@ -2151,11 +2154,7 @@ fn a_keymap_with_a_fatal_finding_posts_one_warning_naming_that_finding() {
 
     let client = build_launch_client_with_config(
         client_id,
-        LoadedConfig {
-            app_config_layer: None,
-            theme_config_layer: None,
-            keybindings_config_layer: Some(refused_keymap_layer),
-        },
+        build_viewer_config_reading(None, None, Some(refused_keymap_layer)),
     );
 
     assert_eq!(
@@ -2177,14 +2176,14 @@ fn a_keymap_that_applies_posts_nothing() {
 
     let client = build_launch_client_with_config(
         client_id,
-        LoadedConfig {
-            app_config_layer: None,
-            theme_config_layer: None,
-            keybindings_config_layer: Some(PartialKeybindingsConfig {
+        build_viewer_config_reading(
+            None,
+            None,
+            Some(PartialKeybindingsConfig {
                 chord_timeout_ms: Some(1234),
                 ..PartialKeybindingsConfig::default()
             }),
-        },
+        ),
     );
 
     assert_eq!(list_notifications(&client), Vec::new());
@@ -3060,6 +3059,14 @@ fn terminal_probe_without_replies_preserves_unrelated_input_and_reports_unsuppor
 }
 
 #[test]
+fn a_terminal_with_no_image_protocol_draws_the_unavailable_image_text() {
+    assert_eq!(
+        GraphicsSupport::Unsupported.get_image_render_mode(),
+        ImageRenderMode::Placeholder
+    );
+}
+
+#[test]
 fn new_protocols_use_native_image_mode_when_their_writer_is_available() {
     assert_eq!(
         GraphicsSupport::Iterm.get_image_render_mode(),
@@ -3680,32 +3687,36 @@ fn a_window_over_the_viewport_cell_limit_loses_its_rows_past_it_and_its_pixels()
 }
 
 #[test]
-fn initial_cell_size_uses_only_native_image_measurements() {
-    let probed_cell_size =
+fn an_attachment_that_writes_no_queries_keeps_its_measured_cell_size() {
+    let measured_cell_size =
         PixelCellSize::from_pixel_dimensions(10, 20).expect("positive cell dimensions");
-    let local_cell_size =
-        PixelCellSize::from_pixel_dimensions(12, 24).expect("positive cell dimensions");
+    let mut written_query_bytes = Vec::new();
+    let mut cell_size_query =
+        CellSizeQuery::from_current_measurement(Some(measured_cell_size), false, false);
 
     assert_eq!(
-        resolve_initial_cell_size(
-            GraphicsSupport::Unsupported,
-            Some(probed_cell_size),
-            Some(local_cell_size),
-        ),
-        None
+        cell_size_query.get_current_cell_size(),
+        Some(measured_cell_size)
     );
+    cell_size_query
+        .write_cell_size_request(&mut written_query_bytes)
+        .expect("an attachment that writes no queries writes nothing");
+    assert!(written_query_bytes.is_empty());
+}
+
+#[test]
+fn a_resize_of_an_attachment_that_writes_no_queries_keeps_the_new_measurement_and_asks_nothing() {
+    let resized_cell_size =
+        PixelCellSize::from_pixel_dimensions(12, 24).expect("positive cell dimensions");
+    let mut cell_size_query = CellSizeQuery::from_current_measurement(None, false, false);
+
+    assert!(!cell_size_query.update_cell_size_for_resize(Some(resized_cell_size)));
     assert_eq!(
-        resolve_initial_cell_size(GraphicsSupport::Kitty, None, Some(local_cell_size)),
-        Some(local_cell_size)
+        cell_size_query.get_current_cell_size(),
+        Some(resized_cell_size)
     );
-    assert_eq!(
-        resolve_initial_cell_size(
-            GraphicsSupport::Iterm,
-            Some(probed_cell_size),
-            Some(local_cell_size),
-        ),
-        Some(probed_cell_size)
-    );
+    assert!(!cell_size_query.update_cell_size_for_resize(None));
+    assert_eq!(cell_size_query.get_current_cell_size(), None);
 }
 
 #[test]
@@ -6398,6 +6409,7 @@ fn a_host_resize_of_one_client_redraws_its_images_and_writes_no_image_to_another
         None,
         sixel_client_frame.client_snapshot.active_tab_id,
         Some(build_one_pixel_cell_size()),
+        true,
         SystemTime::UNIX_EPOCH,
         ClientOrigin::Local { is_same_user: true },
         None,

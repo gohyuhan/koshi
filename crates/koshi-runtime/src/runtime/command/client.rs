@@ -89,14 +89,19 @@ impl Server {
     /// `resume_token` names the view a caller asks to have back, filed when
     /// that caller's last client detached. A token that proves a
     /// `resume_client_id` claim has no view filed under it: a client's view is
-    /// filed only once its record goes. A view that comes back puts the client on the
-    /// tab it names while the session holds that tab, gives the client the
-    /// `color_index` and the label it names while no attached client holds
-    /// each one ([`Self::handle_client_attach`]), and then
-    /// restores the rest of the view onto the freshly minted client
+    /// filed only once its record goes. A client that takes a view back gets
+    /// the id of the client that left it ([`SavedView::client_id`]). The one
+    /// exception is a takeover of an attached client, described below. The
+    /// view puts the client on the tab it names while the session holds that
+    /// tab, gives the client the `color_index` and the label it names while
+    /// no attached client holds each one ([`Self::handle_client_attach`]),
+    /// and then restores the rest of the view onto the client
     /// ([`Self::restore_saved_view`]). The pane downloads offered to the
-    /// client that left the view go to the fresh client
-    /// ([`Self::move_returned_client_offers`]), before it subscribes. The token
+    /// client that left the view go to the client that takes it back
+    /// ([`Self::move_returned_client_offers`]), before it subscribes.
+    /// Example: remote `bob` drops its link, and the session files its view.
+    /// `bob` dials again with its token and attaches with the same client id.
+    /// The token
     /// is consumed by this one attach: presenting it again restores nothing. A
     /// token the session holds no view under, and a token older than 24
     /// hours, attach with a fresh view instead of failing. An attach that
@@ -105,9 +110,12 @@ impl Server {
     ///
     /// A token minted for a client that is still attached, or for a record
     /// that came across a swap and still awaits reconnect, takes that client
-    /// over: its view is filed under the token ([`Self::save_client_view`])
-    /// and restored onto the fresh client, and its record is removed with no
-    /// quit, before the fresh client registers. Its subscription goes with
+    /// over: its view is filed under the token ([`Self::save_client_view`]),
+    /// its record is removed with no quit, and the view comes back onto the
+    /// client that then registers. A client taken over while attached is
+    /// replaced by a client with a fresh id, and the late detach and input of
+    /// its connection name a client the session no longer holds. A record
+    /// awaiting reconnect is replaced by a client with the same id. Its subscription goes with
     /// the record, and every mouse button it holds is released
     /// ([`Self::release_client_mouse_buttons`]). Example: a viewer on another
     /// machine dials again before the session read that its first link
@@ -158,6 +166,11 @@ impl Server {
     /// newest frame the caller painted on an earlier connection, or `None` on
     /// a first attach.
     ///
+    /// `supports_native_images` says whether the caller's terminal paints
+    /// native images. A tab takes the cell size of the earliest such client
+    /// that reported one before that of any other client
+    /// ([`Session::get_tab_cell_size`](koshi_session::session::state::Session::get_tab_cell_size)).
+    ///
     /// `is_viewer_local_input_mode_on` is recorded on the client before it
     /// subscribes ([`set_viewer_local_input_mode`](Self::set_viewer_local_input_mode)).
     /// The next frame of every other client of the session names the client's
@@ -189,7 +202,7 @@ impl Server {
     /// every other client gets `bob (2) reconnected` once.
     // Carries the whole of one attach request: what it claims back (`resume_client_id`,
     // `resume_token`), the view it arrives with (`viewport_size`, `pane_area`,
-    // `cell_size`, `placement_preview_target`, `painted_input_view`,
+    // `cell_size`, `supports_native_images`, `placement_preview_target`, `painted_input_view`,
     // `is_viewer_local_input_mode_on`), who the connection carries
     // (`client_origin`, `granted_identity`), and how the connection is served
     // (`attached_at`, `max_frames_per_second`).
@@ -201,6 +214,7 @@ impl Server {
         viewport_size: Size,
         pane_area: Option<PaneArea>,
         cell_size: Option<PixelCellSize>,
+        supports_native_images: bool,
         attached_at: SystemTime,
         client_origin: ClientOrigin,
         granted_identity: Option<&str>,
@@ -240,6 +254,7 @@ impl Server {
         // that frames list goes as disconnected when the other clients saw it
         // arrive; a record awaiting its re-attach goes with no notice.
         let mut is_taking_over_waiting_record = false;
+        let mut is_taking_over_attached_record = false;
         if let (None, Some(resume_token)) = (claimed_client_view, resume_token.as_ref()) {
             if let Some(previous_client_id) = self
                 .saved_view_store
@@ -249,6 +264,7 @@ impl Server {
                     .client_ids_awaiting_reconnect
                     .remove(&previous_client_id);
                 is_taking_over_waiting_record = !is_listed_as_peer;
+                is_taking_over_attached_record = is_listed_as_peer;
                 self.save_client_view(previous_client_id, attached_at);
                 self.remove_client_record(
                     previous_client_id,
@@ -287,7 +303,14 @@ impl Server {
                     .filter(is_held_tab)
                     .or_else(|| session.starting_tab_id.filter(is_held_tab))
                     .unwrap_or(first_tab_id);
-                (ClientId::new(), active_tab_id)
+                // A client taken over while attached is replaced by a client
+                // with a fresh id. Every other view that comes back keeps the
+                // id of the client that left it.
+                let client_id = match &saved_view {
+                    Some(saved_view) if !is_taking_over_attached_record => saved_view.client_id,
+                    _ => ClientId::new(),
+                };
+                (client_id, active_tab_id)
             }
         };
         self.client_ids_awaiting_reconnect.remove(&client_id);
@@ -299,6 +322,7 @@ impl Server {
             pane_area,
             active_tab_id,
             cell_size,
+            supports_native_images,
             attached_at,
             client_origin,
             granted_identity,
@@ -558,13 +582,14 @@ impl Server {
     /// a remote client whose grant is `bob` is `bob`.
     ///
     /// Records `pane_area` and `cell_size` on the client, `None` included: a re-attach that reports
-    /// none replaces an earlier report. `cell_size` is recorded before the tab reflows. The viewer
+    /// none replaces an earlier report. `cell_size` and `supports_native_images`, whether the
+    /// client's terminal paints native images, are recorded before the tab reflows. The viewer
     /// joins each affected tab's size ([`Session::get_tab_size`], the per-axis
     /// minimum of every viewing client's pane area; a client reporting [`PaneArea::Starving`]
     /// contributes none), so a smaller client shrinks a tab and a departing one lets it grow: the
     /// tab's live panes reflow to the new size, one [`Event::PtyResized`] each. A tab with no
-    /// tab size keeps its sizes. After the tabs, the session's floating panes reflow to the new
-    /// [`Session::get_shared_floating_viewport`]. An attach naming an unknown session, or a tab the session
+    /// tab size keeps its sizes. After the tabs, the session's floating panes reflow to their
+    /// floating viewports ([`Session::compute_floating_pane_viewport`]). An attach naming an unknown session, or a tab the session
     /// does not hold, is dropped. `attached_at` is supplied by the producer; the handler never
     /// reads the clock itself.
     // Carries the whole of one attach: where it lands (`session_id`,
@@ -581,6 +606,7 @@ impl Server {
         pane_area: Option<PaneArea>,
         active_tab_id: TabId,
         cell_size: Option<PixelCellSize>,
+        supports_native_images: bool,
         attached_at: SystemTime,
         client_origin: ClientOrigin,
         granted_identity: Option<&str>,
@@ -610,6 +636,7 @@ impl Server {
             client.update_pane_area(pane_area);
             client.update_active_tab_id(active_tab_id);
             client.update_cell_size(cell_size);
+            client.update_native_image_support(supports_native_images);
             client.update_origin(client_origin);
             Some(previous_tab_id)
         } else {
@@ -654,6 +681,7 @@ impl Server {
                 color_index,
             );
             client.update_cell_size(cell_size);
+            client.update_native_image_support(supports_native_images);
             // A profile carrying `lock` hands its starting mode to the first
             // client that attaches, and the flag is spent there.
             if session.take_start_lock() {
@@ -720,8 +748,8 @@ impl Server {
     }
 
     /// Update one client's full terminal viewport, reconcile the active tab's
-    /// pane region and PTYs, then reflow the session's floating panes to the
-    /// new [`Session::get_shared_floating_viewport`]. A changed viewport marks
+    /// pane region and PTYs, then reflow the session's floating panes to their
+    /// floating viewports ([`Session::compute_floating_pane_viewport`]). A changed viewport marks
     /// the client's own view changed. A tab solved again at a new size marks
     /// the view of every client viewing it, and a floating pane solved again
     /// marks the view of every client of the session.
@@ -887,8 +915,9 @@ impl Server {
     /// live panes reflow to the new [`Session::get_tab_size`], one
     /// [`Event::PtyResized`] each. When it was the last viewer the tab has no
     /// tab size and keeps its sizes. The session's floating panes then reflow
-    /// to the new [`Session::get_shared_floating_viewport`]: they grow when the
-    /// departing client was the smallest, and keep their sizes when no client
+    /// to their floating viewports ([`Session::compute_floating_pane_viewport`]):
+    /// a floating pane grows when the departing client was the smallest that
+    /// counted for it, and every floating pane keeps its size when no client
     /// is left.
     ///
     /// Every mouse button the client holds is released first

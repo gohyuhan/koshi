@@ -637,8 +637,39 @@ fn tabline_inputs_carry_no_reconnect_tag_while_linked_or_awaiting_a_restarted_se
             render_snapshot
                 .build_frame_layout(viewer_chrome)
                 .get_tabline_inputs()
-                .reconnecting,
+                .link_tag,
             None,
+            "{link_status:?}"
+        );
+    }
+}
+
+#[test]
+fn the_reconnected_tag_shows_only_while_the_viewer_is_linked() {
+    let render_snapshot = build_render_snapshot_fixture(build_render_snapshot_fixture_grid());
+    let reconnecting = Reconnecting {
+        attempt: 2,
+        retry_in_seconds: None,
+    };
+    for (link_status, expected_link_tag) in [
+        (LinkStatus::Linked, Some(LinkTag::Reconnected)),
+        (LinkStatus::AwaitingRestartedSession, None),
+        (
+            LinkStatus::Redialing(reconnecting),
+            Some(LinkTag::Reconnecting(reconnecting)),
+        ),
+    ] {
+        let viewer_chrome = ViewerChrome {
+            link_status,
+            is_reconnected_tag_shown: true,
+            ..ViewerChrome::default()
+        };
+        assert_eq!(
+            render_snapshot
+                .build_frame_layout(viewer_chrome)
+                .get_tabline_inputs()
+                .link_tag,
+            expected_link_tag,
             "{link_status:?}"
         );
     }
@@ -655,6 +686,7 @@ fn viewer_chrome_defaults_to_no_pointer_no_tab_offset_and_no_reconnect() {
             active_input_mode: None,
             tabline_offset: None,
             link_status: LinkStatus::Linked,
+            is_reconnected_tag_shown: false,
             is_pane_placement_visible: false,
             placement_source_pane_id: None,
             floating_pane_move_draft: None,
@@ -775,7 +807,10 @@ fn tabline_inputs_borrow_session_client_and_viewer_fields() {
     );
     assert_eq!(tabline_inputs.lock_mode, LockMode::Locked);
     assert!(tabline_inputs.is_mouse_selection_enabled);
-    assert_eq!(tabline_inputs.reconnecting, Some(reconnecting));
+    assert_eq!(
+        tabline_inputs.link_tag,
+        Some(LinkTag::Reconnecting(reconnecting))
+    );
     assert_eq!(tabline_inputs.tabline_offset, Some(2));
 }
 

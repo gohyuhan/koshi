@@ -23,6 +23,8 @@
 //! that with the store: a server reached for the first time is saved with the
 //! fingerprint it was dialled with, and a saved one has its last-used time
 //! stamped. A saved one that holds no name takes the name `--save-as` gives.
+//! [`dial_stage`] names the stage a dial is in, which a
+//! [`ProgressLine`] draws while a person waits for it.
 //!
 //! From an open link a caller lists the sessions the secret reaches, attaches
 //! to one, submits one command to one, or asks one to describe itself.
@@ -41,6 +43,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use fs4::{FileExt, TryLockError};
+
+use self::dial_stage::{format_dial_stage_text, DialStage};
+use crate::progress_line::ProgressLine;
 
 use koshi_core::action::ActionReference;
 use koshi_core::command::{Command, CommandEnvelope, CommandResult, CommandSource};
@@ -1077,12 +1082,16 @@ fn build_input_ended_error() -> CliError {
 /// from the moment the TLS handshake ends
 /// ([`TransferStop::register_attempt_socket`]).
 ///
+/// `report_tls_handshake_done` runs once the TLS handshake ends and the
+/// certificate passed the check, before `connection_token` is sent.
+///
 /// # Errors
 /// [`DialError::Unreachable`] when the connection could not be opened or the
 /// exchange ran out of time. [`DialError::Refused`] when the certificate is not
 /// the expected one, the server did not admit the secret, the remote protocol
 /// version it settled on is one this build does not speak, or it answered
 /// something else.
+#[allow(clippy::too_many_arguments)]
 pub fn connect_remote_server(
     server_address: &str,
     connection_token: &ConnectionToken,
@@ -1091,6 +1100,7 @@ pub fn connect_remote_server(
     dial_timeout: Duration,
     reply_timeout: Option<Duration>,
     transfer_stop: Option<&TransferStop>,
+    report_tls_handshake_done: impl FnOnce(),
 ) -> Result<RemoteLink, DialError> {
     let remote_hello = RemoteClientFrame::Hello {
         minimum_remote_version: MIN_REMOTE_PROTOCOL_VERSION,
@@ -1106,6 +1116,7 @@ pub fn connect_remote_server(
         dial_timeout,
         reply_timeout,
         transfer_stop,
+        report_tls_handshake_done,
     )
     .map_err(|ipc_error| classify_dial_failure(ipc_error, saved_server_label))?;
     validate_remote_server_answer(server_address, saved_server_label, &remote_server_answer)?;
@@ -1157,6 +1168,10 @@ fn classify_dial_failure(ipc_error: IpcError, saved_server_label: Option<&str>) 
 ///   runs koshi 0.3.0 or 0.4.0, which cannot read this koshi's request.
 ///   Update koshi there.
 ///
+/// A `Refused` frame carrying `server_remote_protocol_versions` gives the
+/// refusal that names `server_address`, the server's range, this build's
+/// range, and the step: install the same koshi version on both machines.
+///
 /// Any other refusal message is the server's own sentence, filtered by
 /// [`sanitize_reported_text`], with `server_address` after it.
 ///
@@ -1190,6 +1205,7 @@ fn validate_remote_server_answer(
         RemoteServerFrame::Refused {
             message: refusal_message,
             remote_protocol_version,
+            ..
         } if refusal_message == remote_wire::REMOTE_REFUSED => {
             let (refusal_causes, previous_release_step) = match remote_protocol_version {
                 Some(_) => (
@@ -1221,6 +1237,18 @@ fn validate_remote_server_answer(
                 ),
             }))
         }
+        RemoteServerFrame::Refused {
+            server_remote_protocol_versions:
+                Some((server_minimum_remote_version, server_maximum_remote_version)),
+            ..
+        } => Err(DialError::Refused(CliError::Runtime {
+            detail: format!(
+                "the koshi on {server_address} speaks remote protocol versions \
+                 {server_minimum_remote_version} to {server_maximum_remote_version}, and the \
+                 koshi on this machine speaks {MIN_REMOTE_PROTOCOL_VERSION} to \
+                 {REMOTE_PROTOCOL_VERSION}. install the same koshi version on both machines"
+            ),
+        })),
         RemoteServerFrame::Refused {
             message: refusal_message,
             ..
@@ -1268,6 +1296,13 @@ fn validate_remote_server_answer(
 /// `reply_timeout` and `transfer_stop` are passed straight to
 /// [`connect_remote_server`].
 ///
+/// `dial_progress_line`, when given, draws
+/// [`DialStage::Connecting`] with
+/// the server's saved name, else its address, right before the dial, after
+/// any secret was asked for, and
+/// [`DialStage::Authenticating`]
+/// once the TLS handshake ends.
+///
 /// The saved record comes back alongside the connection.
 ///
 /// # Errors
@@ -1283,6 +1318,7 @@ pub fn connect_saved_server(
     save_as: Option<&str>,
     reply_timeout: Option<Duration>,
     transfer_stop: Option<&TransferStop>,
+    mut dial_progress_line: Option<&mut ProgressLine>,
 ) -> Result<(RemoteLink, SavedServer), DialError> {
     if let Some(save_as_name) = save_as {
         validate_saved_server_name(save_as_name).map_err(DialError::Refused)?;
@@ -1309,7 +1345,15 @@ pub fn connect_saved_server(
                 // No `save_as`, or `save_as` names the name the record holds.
                 _ => None,
             };
-            let remote_link = dial_saved_server(saved_server_record, reply_timeout, transfer_stop)?;
+            if let Some(dial_progress_line) = dial_progress_line.as_deref_mut() {
+                dial_progress_line.show_text(&format_dial_stage_text(DialStage::Connecting {
+                    server_label: &format_saved_server_label(saved_server_record),
+                }));
+            }
+            let remote_link =
+                dial_saved_server(saved_server_record, reply_timeout, transfer_stop, || {
+                    show_authenticating_stage(dial_progress_line);
+                })?;
             let connection_opened_at = SystemTime::now();
             if let Some(save_as_name) = server_name_to_give {
                 let named_saved_server = update_saved_server_store(|saved_server_store| {
@@ -1345,6 +1389,11 @@ pub fn connect_saved_server(
             }
             let connection_token =
                 resolve_server_connection_token(server_address).map_err(DialError::Refused)?;
+            if let Some(dial_progress_line) = dial_progress_line.as_deref_mut() {
+                dial_progress_line.show_text(&format_dial_stage_text(DialStage::Connecting {
+                    server_label: server_address,
+                }));
+            }
             let remote_link = connect_remote_server(
                 server_address,
                 &connection_token,
@@ -1353,6 +1402,7 @@ pub fn connect_saved_server(
                 DIAL_TIMEOUT_DURATION,
                 reply_timeout,
                 transfer_stop,
+                || show_authenticating_stage(dial_progress_line),
             )?;
             let connection_opened_at = SystemTime::now();
             let new_saved_server = SavedServer {
@@ -1373,6 +1423,14 @@ pub fn connect_saved_server(
             .map_err(DialError::Refused)?;
             Ok((remote_link, new_saved_server))
         }
+    }
+}
+
+/// Draw [`DialStage::Authenticating`] on `dial_progress_line` when it is
+/// given.
+fn show_authenticating_stage(dial_progress_line: Option<&mut ProgressLine>) {
+    if let Some(dial_progress_line) = dial_progress_line {
+        dial_progress_line.show_text(&format_dial_stage_text(DialStage::Authenticating));
     }
 }
 
@@ -1431,8 +1489,9 @@ fn name_saved_server(
 /// Open a connection to the saved server `saved_server_record` names,
 /// presenting the secret its record holds and expecting the fingerprint its
 /// record holds, as [`connect_remote_server`] does with the record's name,
-/// else its address, [`DIAL_TIMEOUT_DURATION`], `reply_timeout` and
-/// `transfer_stop`. The saved-server store is not read or written.
+/// else its address, [`DIAL_TIMEOUT_DURATION`], `reply_timeout`,
+/// `transfer_stop` and `report_tls_handshake_done`. The saved-server store
+/// is not read or written.
 ///
 /// # Errors
 /// [`DialError::Refused`] carrying [`CliError::InvalidArgs`] when the record
@@ -1442,6 +1501,7 @@ fn dial_saved_server(
     saved_server_record: &SavedServer,
     reply_timeout: Option<Duration>,
     transfer_stop: Option<&TransferStop>,
+    report_tls_handshake_done: impl FnOnce(),
 ) -> Result<RemoteLink, DialError> {
     let Some(saved_certificate_fingerprint) =
         saved_server_record.certificate_fingerprint.as_deref()
@@ -1460,6 +1520,7 @@ fn dial_saved_server(
         DIAL_TIMEOUT_DURATION,
         reply_timeout,
         transfer_stop,
+        report_tls_handshake_done,
     )
 }
 
@@ -1775,6 +1836,7 @@ pub fn open_ticket_transfer_connection(
             JOIN_TIMEOUT_DURATION,
             None,
             transfer_stop,
+            || {},
         )
         .map_err(|ipc_error| classify_dial_failure(ipc_error, Some(&saved_server_label)))?;
     read_transfer_connection_answers(
@@ -2175,8 +2237,12 @@ fn run_remote_session_exchange<ExchangeAnswer>(
     let build_link_failure =
         |ipc_error| DialError::Unreachable(build_ipc_unavailable_error(ipc_error));
     dial_through_router_restart(koshi_ipc::endpoint::RESTART_WINDOW_DURATION, || {
-        let remote_link =
-            dial_saved_server(saved_server_record, Some(REPLY_TIMEOUT_DURATION), None)?;
+        let remote_link = dial_saved_server(
+            saved_server_record,
+            Some(REPLY_TIMEOUT_DURATION),
+            None,
+            || {},
+        )?;
         let (mut frame_reader, mut frame_writer) = attach_remote_session(
             remote_link,
             session_selector.clone(),
@@ -2397,6 +2463,7 @@ fn probe_saved_server(saved_server_record: &SavedServer, reach_deadline: Instant
         remaining_wait_duration,
         Some(remaining_wait_duration),
         None,
+        || {},
     )
     .and_then(|mut remote_link| list_remote_sessions(&mut remote_link))
     .map_err(CliError::from);
@@ -2424,6 +2491,8 @@ fn probe_saved_server(saved_server_record: &SavedServer, reach_deadline: Instant
 fn format_unexpected_remote_answer(server_address: &str, remote_frame_name: &str) -> String {
     format!("{server_address} answered with an unexpected {remote_frame_name} reply")
 }
+
+pub mod dial_stage;
 
 #[cfg(test)]
 mod tests;

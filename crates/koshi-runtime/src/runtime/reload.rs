@@ -14,9 +14,10 @@
 //! every tab of every live session again with the new pane sizing, and yields
 //! one [`Event::ConfigReloaded`] per live session.
 
-use koshi_config::layer::{merge_client, merge_server, PartialKoshiConfig};
+use koshi_config::layer::{merge_client, merge_server, ConfigFileReading, PartialKoshiConfig};
 use koshi_config::types::{ClientConfig, ServerConfig};
 use koshi_core::event::{ConfigReloaded, Event};
+use koshi_core::notification::NotificationSeverity;
 
 use crate::server::Server;
 
@@ -45,6 +46,44 @@ impl Server {
         let mut emitted_events = self.update_every_session_pane_sizing();
         emitted_events.extend(self.build_config_reloaded_events());
         emitted_events
+    }
+
+    /// Apply a read of `koshi.kdl` made after the file changed.
+    ///
+    /// Each of `new_config_warnings` posts one `Warning` with its own text to
+    /// every live session's notification queue, in order
+    /// ([`post_session_notification`](Self::post_session_notification)).
+    /// Then the reading resolves against the running app-settings layer
+    /// ([`ConfigFileReading::resolve_running_layer`]): a parsed file gives its
+    /// layer, an absent file gives the built-in defaults, and a refused file
+    /// keeps the running layer. A layer that differs from the running one
+    /// applies through [`reload_app_config`](Self::reload_app_config), whose
+    /// events are returned. A layer equal to the running one returns no event.
+    pub fn apply_app_config_reading(
+        &mut self,
+        app_config_reading: ConfigFileReading<PartialKoshiConfig>,
+        new_config_warnings: &[String],
+    ) -> Vec<Event> {
+        for session_id in self.list_session_ids() {
+            for config_warning in new_config_warnings {
+                self.post_session_notification(
+                    session_id,
+                    NotificationSeverity::Warning,
+                    config_warning,
+                    None,
+                    None,
+                );
+            }
+        }
+        let mut next_app_layer = app_config_reading
+            .resolve_running_layer(Some(self.app_layer.clone()))
+            .unwrap_or_default();
+        next_app_layer.theme = None;
+        next_app_layer.keybindings = None;
+        if next_app_layer == self.app_layer {
+            return Vec::new();
+        }
+        self.reload_app_config(next_app_layer)
     }
 
     /// Apply the `koshi.kdl` settings read at startup, before any session

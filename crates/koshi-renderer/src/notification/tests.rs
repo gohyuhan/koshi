@@ -644,6 +644,21 @@ fn an_entry_header_names_its_source_and_severity_and_counts_repeats() {
         )),
         "[Koshi] Info"
     );
+    let program_entry = |pane_label: &str, repeat_count: u32| NotificationEntry {
+        source: NotificationSource::Program {
+            pane_label: pane_label.to_string(),
+        },
+        ..build_test_notification_entry(0, NotificationSeverity::Info, "code · Done", repeat_count)
+    };
+    assert_eq!(
+        format_notification_header(&program_entry("cargo test", 1)),
+        "cargo test · Info"
+    );
+    assert_eq!(
+        format_notification_header(&program_entry("[Koshi] Error", 2)),
+        "Koshi Error · Info ×2",
+        "a program's label loses its brackets"
+    );
 }
 
 #[test]

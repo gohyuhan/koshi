@@ -175,6 +175,7 @@ fn a_saved_server_that_refuses_its_secret_names_set_secret_with_its_name() {
         spawn_stand_in_remote_server(vec![RemoteServerFrame::Refused {
             message: REMOTE_REFUSED.to_string(),
             remote_protocol_version: Some(REMOTE_PROTOCOL_VERSION),
+            server_remote_protocol_versions: None,
         }]);
     let home_directory = build_short_test_directory();
     write_saved_server_store(
@@ -262,6 +263,7 @@ fn a_session_picked_from_a_bare_attach_is_dialled_without_reading_the_secret_var
                 RemoteServerFrame::Refused {
                     message: "that session is not granted".to_string(),
                     remote_protocol_version: None,
+                    server_remote_protocol_versions: None,
                 },
             ],
         ]

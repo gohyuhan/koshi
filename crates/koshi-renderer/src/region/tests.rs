@@ -248,10 +248,10 @@ fn tabline_inputs_borrow_the_session_and_copy_the_client_and_viewer_state() {
             tabs_metadata: &render_snapshot.session_snapshot.tabs_metadata,
             lock_mode: LockMode::Locked,
             is_mouse_selection_enabled: true,
-            reconnecting: Some(Reconnecting {
+            link_tag: Some(LinkTag::Reconnecting(Reconnecting {
                 attempt: 3,
                 retry_in_seconds: Some(8),
-            }),
+            })),
             tabline_offset: Some(2),
             notification_button: NotificationButton {
                 unread_entry_count: 0,

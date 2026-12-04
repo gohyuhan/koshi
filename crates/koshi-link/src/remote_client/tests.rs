@@ -587,6 +587,7 @@ fn naming_a_saved_server_that_holds_another_name_is_refused_before_any_dial() {
         Some("home"),
         None,
         None,
+        None,
     )
     .expect_err("another name for a saved server that holds one is refused");
 
@@ -626,9 +627,14 @@ fn a_secret_given_as_the_saved_name_is_refused_before_any_branch_and_never_repea
         ];
 
         for server_reference in server_references {
-            let refusal =
-                connect_saved_server(&server_reference, Some(&secret_shaped_name), None, None)
-                    .expect_err("a name with the shape of a secret is refused");
+            let refusal = connect_saved_server(
+                &server_reference,
+                Some(&secret_shaped_name),
+                None,
+                None,
+                None,
+            )
+            .expect_err("a name with the shape of a secret is refused");
 
             let DialError::Refused(CliError::InvalidArgs { detail }) = refusal else {
                 panic!("a name that cannot be given is a bad argument, not a runtime failure");
@@ -898,8 +904,14 @@ fn a_saved_server_holding_no_fingerprint_is_refused_before_any_dial() {
     // exact refusal below proves no dial was made.
     saved_server.server_address = "127.0.0.1:1".to_string();
 
-    let refusal = connect_saved_server(&ServerReference::Saved(saved_server), None, None, None)
-        .expect_err("a saved server with no fingerprint is refused");
+    let refusal = connect_saved_server(
+        &ServerReference::Saved(saved_server),
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect_err("a saved server with no fingerprint is refused");
 
     let DialError::Refused(CliError::InvalidArgs { detail }) = refusal else {
         panic!("a saved server with no fingerprint is a bad argument, not an unreachable one");
@@ -916,6 +928,7 @@ fn a_refusal_naming_the_settled_version_names_expiry_and_no_old_koshi() {
     let server_frame = RemoteServerFrame::Refused {
         message: remote_wire::REMOTE_REFUSED.to_string(),
         remote_protocol_version: Some(2),
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
@@ -936,10 +949,50 @@ fn a_refusal_naming_the_settled_version_names_expiry_and_no_old_koshi() {
 }
 
 #[test]
+fn a_version_refusal_with_the_server_range_names_the_server_both_ranges_and_the_step() {
+    let server_frame = RemoteServerFrame::Refused {
+        message: "any sentence the server wrote".to_string(),
+        remote_protocol_version: None,
+        server_remote_protocol_versions: Some((4, 5)),
+    };
+    let Err(DialError::Refused(CliError::Runtime { detail })) =
+        validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    else {
+        panic!("a version refusal is refused");
+    };
+    assert_eq!(
+        detail,
+        "the koshi on desk.local:7654 speaks remote protocol versions 4 to 5, and the koshi on \
+         this machine speaks 3 to 3. install the same koshi version on both machines"
+    );
+}
+
+#[test]
+fn a_version_refusal_without_the_server_range_prints_the_servers_sentence() {
+    let server_frame = RemoteServerFrame::Refused {
+        message: "the caller speaks remote protocol versions 3 to 3, this koshi speaks 2 to 2"
+            .to_string(),
+        remote_protocol_version: None,
+        server_remote_protocol_versions: None,
+    };
+    let Err(DialError::Refused(CliError::Runtime { detail })) =
+        validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    else {
+        panic!("a refusal is refused");
+    };
+    assert_eq!(
+        detail,
+        "the caller speaks remote protocol versions 3 to 3, this koshi speaks 2 to 2 \
+         (server desk.local:7654)"
+    );
+}
+
+#[test]
 fn a_refusal_naming_the_settled_version_to_a_saved_server_names_set_secret_with_its_label() {
     let server_frame = RemoteServerFrame::Refused {
         message: remote_wire::REMOTE_REFUSED.to_string(),
         remote_protocol_version: Some(2),
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", Some("work"), &server_frame)
@@ -963,6 +1016,7 @@ fn a_refusal_naming_no_version_names_the_token_first_and_an_old_koshi_last() {
     let server_frame = RemoteServerFrame::Refused {
         message: remote_wire::REMOTE_REFUSED.to_string(),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
@@ -988,6 +1042,7 @@ fn a_refusal_naming_no_version_to_a_saved_server_names_set_secret_with_its_label
     let server_frame = RemoteServerFrame::Refused {
         message: remote_wire::REMOTE_REFUSED.to_string(),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", Some("work"), &server_frame)
@@ -1013,6 +1068,7 @@ fn any_other_refusal_keeps_the_servers_own_sentence_and_names_the_server() {
     let server_frame = RemoteServerFrame::Refused {
         message: "the session is gone".to_string(),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
@@ -1409,6 +1465,7 @@ fn a_refused_listing_carries_the_sentence_the_server_sent() {
     let mut remote_link = build_link_with_server_response(&RemoteServerFrame::Refused {
         message: "the session is gone".to_string(),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     });
 
     let refusal = list_remote_sessions(&mut remote_link).expect_err("the listing is refused");
@@ -1813,6 +1870,7 @@ fn a_refused_listing_loses_what_a_terminal_would_act_on() {
     let mut remote_link = build_link_with_server_response(&RemoteServerFrame::Refused {
         message: "\u{1b}[2Jthe session\u{7f} is gone".to_string(),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     });
 
     let refusal = list_remote_sessions(&mut remote_link).expect_err("the listing is refused");
@@ -1828,6 +1886,7 @@ fn a_refused_dial_loses_what_a_terminal_would_act_on() {
     let server_frame = RemoteServerFrame::Refused {
         message: "\u{1b}[2Jthe session\u{7f} is gone".to_string(),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
@@ -1844,6 +1903,7 @@ fn a_refusal_longer_than_the_cap_is_cut_to_it() {
     let server_frame = RemoteServerFrame::Refused {
         message: "n".repeat(MAX_REPORTED_TEXT_BYTE_COUNT + 100),
         remote_protocol_version: None,
+        server_remote_protocol_versions: None,
     };
 
     let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
@@ -1906,6 +1966,7 @@ fn a_forwarded_answer_carrying_the_restarting_sentence_reads_as_restarting() {
         build_frame_reader(serialize_server_frame(&RemoteServerFrame::Refused {
             message: ROUTER_RESTARTING_MESSAGE.to_string(),
             remote_protocol_version: None,
+            server_remote_protocol_versions: None,
         }));
 
     let forwarded_answer_result = read_forwarded_hello_answer(
@@ -1927,6 +1988,7 @@ fn a_forwarded_refusal_carrying_the_not_answering_sentence_names_that_session() 
         build_frame_reader(serialize_server_frame(&RemoteServerFrame::Refused {
             message: remote_wire::SESSION_NOT_ANSWERING_MESSAGE.to_string(),
             remote_protocol_version: None,
+            server_remote_protocol_versions: None,
         }));
 
     let forwarded_answer_result = read_forwarded_hello_answer(
@@ -1950,6 +2012,7 @@ fn any_other_forwarded_refusal_reads_as_the_token_not_reaching_the_session() {
         build_frame_reader(serialize_server_frame(&RemoteServerFrame::Refused {
             message: remote_wire::REMOTE_REFUSED.to_string(),
             remote_protocol_version: None,
+            server_remote_protocol_versions: None,
         }));
 
     let forwarded_answer_result = read_forwarded_hello_answer(
@@ -2488,6 +2551,7 @@ fn a_transfer_ticket_no_live_attach_holds_is_refused_naming_the_ended_attach() {
         RemoteServerFrame::Refused {
             message: remote_wire::REMOTE_REFUSED.to_string(),
             remote_protocol_version: Some(REMOTE_PROTOCOL_VERSION),
+            server_remote_protocol_versions: None,
         },
         "desk.local:7654",
         &build_transfer_session_selector(),
@@ -2514,6 +2578,7 @@ fn a_transfer_connection_refused_while_the_router_restarts_reads_as_restarting()
         RemoteServerFrame::Refused {
             message: ROUTER_RESTARTING_MESSAGE.to_string(),
             remote_protocol_version: None,
+            server_remote_protocol_versions: None,
         },
         "desk.local:7654",
         &build_transfer_session_selector(),
@@ -2533,6 +2598,7 @@ fn a_transfer_connection_whose_session_does_not_answer_after_the_welcome_names_t
         build_frame_reader(serialize_server_frame(&RemoteServerFrame::Refused {
             message: SESSION_NOT_ANSWERING_MESSAGE.to_string(),
             remote_protocol_version: None,
+            server_remote_protocol_versions: None,
         }));
 
     let refusal = read_transfer_connection_answers(

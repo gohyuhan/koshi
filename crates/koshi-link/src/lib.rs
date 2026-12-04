@@ -12,7 +12,8 @@
 //! - **The files.** [`config`] reads `koshi.kdl`, the theme, the keybindings
 //!   and the profiles off disk into the override layers and the admission
 //!   policy `koshi-runtime` takes. Parsing them is [`koshi_config`]'s job;
-//!   this half is the reading.
+//!   this half is the reading. [`config_watch`] reads the files again each
+//!   time one changes.
 //! - **The sockets.** [`ipc_client`] talks to one session on its own control
 //!   socket, [`router_client`] talks to the router on the router's, and
 //!   [`talk`] holds the parts of an exchange that are the same for either
@@ -25,12 +26,15 @@
 //!   koshi build asks its session to hand back.
 //!   [`server_build`] reads which koshi a server runs from the program file
 //!   it wrote, and names what to do when that server refuses this build.
+//!   [`progress_line`] draws one line on stderr that names what a command
+//!   waits for.
 //!
 //! [`error`] is the failure both halves report, and the one a koshi program
 //! turns into an exit code. On Unix, `process` replaces the running koshi
 //! program with another program.
 
 pub mod config;
+pub mod config_watch;
 pub mod discovery;
 pub mod download_offer_client;
 pub mod download_receiver;
@@ -40,6 +44,7 @@ pub mod in_session;
 pub mod ipc_client;
 #[cfg(unix)]
 pub mod process;
+pub mod progress_line;
 pub mod rejoin_claim;
 pub mod remote_client;
 pub mod router_client;

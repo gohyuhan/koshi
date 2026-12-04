@@ -206,6 +206,7 @@ fn attach_test_client(server: &mut Server) -> AttachAccepted {
         viewport_size: STARTING_VIEWPORT,
         pane_area: None,
         cell_size: None,
+        supports_native_images: true,
         attached_at: SystemTime::now(),
         client_origin: ClientOrigin::Local { is_same_user: true },
         granted_identity: None,
@@ -688,6 +689,7 @@ fn the_carried_state_reads_back_with_every_tab_pane_and_screen() {
         None,
         first_tab_id,
         None,
+        true,
         SystemTime::UNIX_EPOCH,
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -4206,4 +4208,49 @@ fn the_reconnect_deadline_waits_while_an_update_holds_its_lock_and_fires_the_gra
         receive_drop_unclaimed_clients(&runtime_event_receiver);
     assert_eq!(grace_window_id, test_server.get_grace_window_id());
     assert!(unclaimed_client_deadline >= released_at + Duration::from_millis(50));
+}
+
+#[test]
+fn a_changed_app_config_file_reaches_the_event_loop_once_with_its_new_warnings() {
+    let config_directory = tempfile::tempdir().expect("a temporary folder");
+    let app_config_path = config_directory.path().join("koshi.kdl");
+    std::fs::write(&app_config_path, "version 2\npane {\n").expect("the file is written");
+    let (runtime_event_sender, runtime_event_receiver) = mpsc::channel();
+    let mut session_config_files = SessionConfigFiles {
+        config_directory: config_directory.path().to_path_buf(),
+        last_app_config_reading: ConfigFileReading::Absent,
+        last_config_warnings: Vec::new(),
+        #[cfg(unix)]
+        clipboard_tool_directory: config_directory.path().join("clipboard-tools"),
+        #[cfg(unix)]
+        program_path: PathBuf::from("/usr/local/bin/koshi"),
+        runtime_event_sender,
+    };
+
+    assert!(session_config_files.reload_config_files(Vec::new()));
+    assert!(session_config_files.reload_config_files(Vec::new()));
+
+    let Ok(RuntimeEvent::AppConfigFileRead {
+        app_config_reading,
+        new_config_warnings,
+    }) = runtime_event_receiver.try_recv()
+    else {
+        panic!("the first read reaches the event loop");
+    };
+    assert_eq!(*app_config_reading, ConfigFileReading::Refused);
+    assert_eq!(
+        new_config_warnings,
+        vec![format!(
+            "koshi.kdl not applied ({}): line 2, column 6: No closing '}}' for child block",
+            app_config_path.display()
+        )]
+    );
+    assert!(
+        runtime_event_receiver.try_recv().is_err(),
+        "a read equal to the last one sends nothing"
+    );
+    assert!(
+        !config_directory.path().join("clipboard-tools").exists(),
+        "a refused file refreshes no clipboard tool"
+    );
 }

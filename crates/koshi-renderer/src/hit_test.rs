@@ -199,6 +199,10 @@ pub enum HitRegion {
     /// The decline control ` Decline` on the top border of the viewer's
     /// toast about a download offer; clicking it declines the download.
     NotificationToastDeclineDownload,
+    /// A cell of the viewer's toast, where this frame draws it, off its
+    /// controls; clicking it opens the notification center on the toast's
+    /// entry.
+    NotificationToast,
     /// The tabline row, off any tab ribbon, arrow or tray button (session
     /// name, gap, or mode tag).
     Tabline,
@@ -219,8 +223,7 @@ pub enum HitRegion {
 /// pane content beneath it: the viewer's open keybinding hint popup
 /// ([`find_keybinding_hint_popup_layout`]) is tested first, then the committed
 /// tabline and statusline regions, then the viewer's file upload card
-/// ([`find_file_upload_card_layout`]), then the close control and the focus
-/// control of the
+/// ([`find_file_upload_card_layout`]), then the controls and the rest of the
 /// viewer's toast ([`find_drawn_notification_toast_layout`]), then the
 /// viewer's open
 /// floating pane tray ([`find_drawn_floating_pane_tray_layout`]), then the
@@ -294,8 +297,8 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
         }
     }
 
-    // The toast draws over every other part of the pane area. Only its close,
-    // focus, save and decline controls are regions.
+    // The toast draws over every other part of the pane area: its close,
+    // focus, save and decline controls, then every other cell it draws.
     if let Some(toast_layout) = find_drawn_notification_toast_layout(frame_layout) {
         if toast_layout
             .close_rect
@@ -322,6 +325,9 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
             })
         {
             return HitRegion::NotificationToastDeclineDownload;
+        }
+        if toast_layout.drawn_rect.is_point_inside(screen_point) {
+            return HitRegion::NotificationToast;
         }
     }
 

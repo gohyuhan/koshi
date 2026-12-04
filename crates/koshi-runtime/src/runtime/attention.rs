@@ -7,7 +7,8 @@
 //! switched off in `koshi.kdl`, when a finished command ran for less than
 //! [`MIN_ATTENTION_COMMAND_SECONDS`], and when a client whose terminal
 //! reported focus holds the pane as its active focused pane. A signal on a
-//! pane that already waits replaces the reason and keeps `raised_at`.
+//! pane that already waits replaces the pending reason of its kind, adds
+//! itself beside the reasons of other kinds, and keeps `raised_at`.
 //!
 //! The wait ends at the first of four facts. Three come from one client: its
 //! own command lands its focus on the pane while the pane it was on still
@@ -16,13 +17,13 @@
 //! ([`Server::handle_terminal_focus_change`]), or its key, paste or mouse
 //! report reaches the pane ([`Server::clear_attended_pane_attention`]). Each
 //! of the three also marks every program status record of the pane seen. The
-//! fourth comes from the program: `OSC 99 ; i=<id> : p=close` for the
-//! notification that set the reason, or the program status record that
-//! raised the reason leaving the state that raised it.
+//! fourth comes from the program, and removes only the reason it names:
+//! `OSC 99 ; i=<id> : p=close` removes the reason that notification set, and
+//! a program status record leaving a state removes the reason it raised in
+//! that state. The wait ends when no reason is left.
 //!
-//! A read that makes the pane wait with a new reason posts one entry to the
-//! session's notification queue, once for each reason kind between two
-//! visits. A bell posts no entry
+//! A read that raises a reason posts one entry to the session's notification
+//! queue, once for each reason kind between two visits. A bell posts no entry
 //! ([`Server::post_pane_attention_notification`]).
 //!
 //! Example: `cargo test` runs for 12 seconds in pane 3 while Alice reads tab
@@ -34,7 +35,10 @@
 
 use std::time::{Instant, SystemTime};
 
-use koshi_core::attention::{Attention, AttentionReason, MIN_ATTENTION_COMMAND_SECONDS};
+use koshi_core::attention::{
+    Attention, AttentionReason, AttentionReasonKind, PendingAttentionReason,
+    MIN_ATTENTION_COMMAND_SECONDS,
+};
 use koshi_core::client::TerminalFocus;
 use koshi_core::event::{
     Event, PaneAttentionCleared, PaneAttentionRaised, PaneCommandFinished, PaneCommandStarted,
@@ -66,8 +70,8 @@ impl Server {
     /// - `Bell` raises [`AttentionReason::Bell`].
     /// - `Notify` raises [`AttentionReason::Notify`], withdrawable by its OSC 99
     ///   id when it has one.
-    /// - `NotificationWithdrawn` ends the wait whose withdrawable id it names.
-    ///   Another id ends nothing.
+    /// - `NotificationWithdrawn` removes the pending reason whose withdrawable
+    ///   id it names. Another id removes nothing.
     /// - `ProgramStatus` changes the pane's program status records and can
     ///   raise or end the wait ([`Self::apply_pane_program_status_fact`]).
     ///
@@ -76,17 +80,17 @@ impl Server {
     /// an attached client whose terminal reported [`TerminalFocus::Focused`]
     /// holds the pane as its active focused pane. A pane that waits for nobody
     /// takes the read time of the raise as `raised_at`. A pane that already
-    /// waits keeps its `raised_at`, and takes the new reason and its
-    /// withdrawable id.
+    /// waits keeps its `raised_at`, and the raise replaces the pending reason
+    /// of its kind ([`Attention::add_pending_reason`]).
     ///
     /// After the last fact, one event at most reports the change, after every
-    /// command event: [`Event::PaneAttentionRaised`] when the pane waits with
-    /// another reason or another `raised_at` than before, and
-    /// [`Event::PaneAttentionCleared`] with `client_id: None` when the pane
-    /// waited before and waits no more. A `PaneAttentionRaised` also posts
-    /// its reason to the session's notification queue
-    /// ([`Self::post_pane_attention_notification`]), except for a bell and
-    /// for a reason kind the pane posted since a client last attended it.
+    /// command event: [`Event::PaneAttentionRaised`] when the pane shows
+    /// another reason ([`Attention::get_shown_reason`]) or another
+    /// `raised_at` than before, and [`Event::PaneAttentionCleared`] with
+    /// `client_id: None` when the pane waited before and waits no more. Then
+    /// each reason kind the facts raised that is still pending posts its
+    /// reason to the session's notification queue
+    /// ([`Self::post_pane_attention_notification`]).
     ///
     /// Example: `C` read at 14:00:00 and `D;101` read at 14:00:12.2 give
     /// `PaneCommandStarted`, then `PaneCommandFinished` and
@@ -105,8 +109,9 @@ impl Server {
         let mut emitted_events = Vec::new();
         let attention_before = self
             .find_pane_attention(pane_id)
-            .map(|attention| (attention.reason.clone(), attention.raised_at));
+            .map(|attention| (attention.get_shown_reason().clone(), attention.raised_at));
         let is_pane_watched = self.is_pane_watched(pane_id);
+        let mut raised_reason_kinds = Vec::new();
         for timed_program_fact in program_facts {
             let read_instant = timed_program_fact.read_instant;
             let read_age = reference_read_instant.saturating_duration_since(read_instant);
@@ -133,7 +138,7 @@ impl Server {
                     let is_long_enough = elapsed_secs
                         .is_none_or(|elapsed_secs| elapsed_secs >= MIN_ATTENTION_COMMAND_SECONDS);
                     if is_long_enough && !is_pane_watched {
-                        self.raise_pane_attention(
+                        raised_reason_kinds.extend(self.raise_pane_attention(
                             pane_id,
                             AttentionReason::CommandFinished {
                                 exit_code,
@@ -141,12 +146,17 @@ impl Server {
                             },
                             None,
                             read_at,
-                        );
+                        ));
                     }
                 }
                 ProgramFact::Bell => {
                     if !is_pane_watched {
-                        self.raise_pane_attention(pane_id, AttentionReason::Bell, None, read_at);
+                        raised_reason_kinds.extend(self.raise_pane_attention(
+                            pane_id,
+                            AttentionReason::Bell,
+                            None,
+                            read_at,
+                        ));
                     }
                 }
                 ProgramFact::Notify {
@@ -155,134 +165,135 @@ impl Server {
                     notification_id,
                 } => {
                     if !is_pane_watched {
-                        self.raise_pane_attention(
+                        raised_reason_kinds.extend(self.raise_pane_attention(
                             pane_id,
                             AttentionReason::Notify { title, body },
                             notification_id,
                             read_at,
-                        );
+                        ));
                     }
                 }
                 ProgramFact::NotificationWithdrawn { notification_id } => {
                     self.withdraw_pane_notification(pane_id, &notification_id);
                 }
                 ProgramFact::ProgramStatus(program_status_fact) => {
-                    self.apply_pane_program_status_fact(
+                    raised_reason_kinds.extend(self.apply_pane_program_status_fact(
                         pane_id,
                         program_status_fact,
                         read_at,
                         is_pane_watched,
-                    );
+                    ));
                 }
             }
         }
-        let attention_change_event = self.report_pane_attention_change(pane_id, attention_before);
-        if let Some(Event::PaneAttentionRaised(raised_event)) = &attention_change_event {
-            self.post_pane_attention_notification(pane_id, &raised_event.reason);
+        emitted_events.extend(self.report_pane_attention_change(pane_id, attention_before));
+        for raised_reason_kind in raised_reason_kinds {
+            self.post_pane_attention_notification(pane_id, raised_reason_kind);
         }
-        emitted_events.extend(attention_change_event);
         emitted_events
     }
 
     /// Apply `program_status_fact`, read at `read_at`, to `pane_id`'s program
     /// status records ([`apply_program_status_fact`]). A reported record takes
     /// `is_seen: is_pane_watched`. The reason the fact raises makes the pane
-    /// wait ([`Self::raise_pane_attention`]) unless `is_pane_watched`. Then the
-    /// wait ends when its reason is a program status reason whose record no
-    /// longer holds the state that raised it: a report into another state, a
-    /// `clear`, a prompt start, a RIS, or the removal of the record written
-    /// longest ago. A pane no session holds changes nothing.
+    /// wait ([`Self::raise_pane_attention`]) unless `is_pane_watched`, and
+    /// its kind is returned. Then each program status reason whose record no
+    /// longer holds the state that raised it is removed: a report into another
+    /// state, a `clear`, a prompt start, a RIS, or the removal of the record
+    /// written longest ago. A pane no session holds changes nothing and
+    /// returns `None`.
     ///
-    /// Example: pane 5 waits on `ProgramBlocked { record_id: "", .. }`, and its
-    /// program reports `state=working`. The root record becomes `working` and
-    /// pane 5 waits for nobody.
+    /// Example: pane 5 waits on `ProgramBlocked { record_id: "", .. }` and
+    /// `Bell`, and its program reports `state=working`. The root record
+    /// becomes `working`, and pane 5 waits on `Bell` alone.
     fn apply_pane_program_status_fact(
         &mut self,
         pane_id: PaneId,
         program_status_fact: ProgramStatusFact,
         read_at: SystemTime,
         is_pane_watched: bool,
-    ) {
-        let Some(pane_record) = self
+    ) -> Option<AttentionReasonKind> {
+        let pane_record = self
             .get_session_for_pane_mut(pane_id)
-            .and_then(|session| session.panes.get_pane_record_mut_by_id(pane_id))
-        else {
-            return;
-        };
-        let outstanding_reason = pane_record
-            .attention
-            .as_ref()
-            .map(|attention| &attention.reason);
+            .and_then(|session| session.panes.get_pane_record_mut_by_id(pane_id))?;
         let raised_reason = apply_program_status_fact(
             &mut pane_record.program_status_records,
             program_status_fact,
             read_at,
             is_pane_watched,
-            outstanding_reason,
+            pane_record.attention.as_ref(),
         );
-        if let Some(raised_reason) = raised_reason {
-            if !is_pane_watched {
-                self.raise_pane_attention(pane_id, raised_reason, None, read_at);
+        let raised_reason_kind = match raised_reason {
+            Some(raised_reason) if !is_pane_watched => {
+                self.raise_pane_attention(pane_id, raised_reason, None, read_at)
             }
-        }
-        self.withdraw_settled_program_status_attention(pane_id);
+            _ => None,
+        };
+        self.remove_settled_program_status_reasons(pane_id);
+        raised_reason_kind
     }
 
-    /// End `pane_id`'s wait when its reason is a program status reason and the
-    /// pane holds no record with the reason's id in the state that raised it.
-    /// Every other wait, and a pane that waits for nobody, stays as it is.
-    fn withdraw_settled_program_status_attention(&mut self, pane_id: PaneId) {
+    /// Remove each pending reason of `pane_id` that is a program status
+    /// reason whose record id the pane holds in no record in the state that
+    /// raised it. Every other reason stays. The wait ends when no reason is
+    /// left. A pane that waits for nobody stays as it is.
+    fn remove_settled_program_status_reasons(&mut self, pane_id: PaneId) {
         let Some(session) = self.get_session_for_pane_mut(pane_id) else {
             return;
         };
         let Some(pane_record) = session.panes.get_pane_record_by_id(pane_id) else {
             return;
         };
-        let Some((raising_record_id, raising_program_status_state)) = pane_record
-            .attention
-            .as_ref()
-            .and_then(|attention| attention.reason.find_raising_program_status_record())
-        else {
+        let Some(attention) = pane_record.attention.clone() else {
             return;
         };
-        let is_reason_standing =
-            pane_record
-                .program_status_records
-                .iter()
-                .any(|program_status_record| {
-                    program_status_record.record_id == raising_record_id
-                        && program_status_record.program_status_state
-                            == raising_program_status_state
-                });
-        if !is_reason_standing {
-            session.set_pane_attention(pane_id, None);
+        let program_status_records = &pane_record.program_status_records;
+        let is_settled = |pending_reason: &PendingAttentionReason| {
+            let Some((raising_record_id, raising_program_status_state)) =
+                pending_reason.reason.find_raising_program_status_record()
+            else {
+                return false;
+            };
+            !program_status_records.iter().any(|program_status_record| {
+                program_status_record.record_id == raising_record_id
+                    && program_status_record.program_status_state == raising_program_status_state
+            })
+        };
+        if !attention.list_pending_reasons().iter().any(is_settled) {
+            return;
         }
+        let remaining_attention = attention.remove_pending_reasons(is_settled);
+        session.set_pane_attention(pane_id, remaining_attention);
     }
 
-    /// Post `reason`, the reason `pane_id` now waits on, to its session's
-    /// notification queue as one `source: Core` entry with the subject
+    /// Post the pending reason of `attention_reason_kind` that `pane_id` waits
+    /// on to its session's notification queue as one entry from the program
+    /// in the pane, `source: Program { pane_label: <pane> }`, with the subject
     /// `Pane { pane_id, attention_reason_kind: Some(<kind>) }`
-    /// ([`Self::post_session_notification`]), and add the kind to the pane's
-    /// `notified_attention_kinds`.
+    /// ([`Self::post_session_program_notification`]), and add the kind to the
+    /// pane's `notified_attention_kinds`.
     ///
-    /// The entry text reads `<place> › <pane> · <what>`. `<place>` is the name
-    /// of the tab that holds the pane, or `floating` for a floating pane.
     /// `<pane>` is the pane's border title ([`resolve_pane_title`]), or
     /// `pane …a1b2` ([`PaneId::format_short_label`]) when the title is
-    /// missing or empty. `<what>` and the severity come from
+    /// missing or empty. The entry text reads `<place> · <what>`. `<place>` is
+    /// the name of the tab that holds the pane, or `floating` for a floating
+    /// pane. `<what>` and the severity come from
     /// [`AttentionReason::format_notification_entry`], and ` · <what>` drops
     /// out when `<what>` is empty.
     ///
     /// Nothing is posted for a bell, for a kind the pane's
-    /// `notified_attention_kinds` already holds, and for a pane that no tab
-    /// and no floating pane holds.
+    /// `notified_attention_kinds` already holds, for a kind with no pending
+    /// reason, and for a pane that no tab and no floating pane holds.
     ///
     /// Example: `codex` in pane `…a1b2` on tab `agents` reports `blocked`
     /// with the kind `question` and the message `Which branch?`. The session
-    /// posts the `Warning` entry
-    /// `agents › pane …a1b2 · codex: blocked (question) — Which branch?`.
-    fn post_pane_attention_notification(&mut self, pane_id: PaneId, reason: &AttentionReason) {
-        let attention_reason_kind = reason.get_reason_kind();
+    /// posts the `Warning` entry `agents · codex: blocked (question) — Which
+    /// branch?` from `Program { pane_label: "pane …a1b2" }`.
+    fn post_pane_attention_notification(
+        &mut self,
+        pane_id: PaneId,
+        attention_reason_kind: AttentionReasonKind,
+    ) {
         let Some(session) = self.get_session_for_pane_mut(pane_id) else {
             return;
         };
@@ -295,8 +306,19 @@ impl Server {
         {
             return;
         }
-        let Some((severity, reason_text)) =
-            reason.format_notification_entry(&pane_record.program_status_records)
+        let Some(pending_reason) = pane_record.attention.as_ref().and_then(|attention| {
+            attention
+                .list_pending_reasons()
+                .iter()
+                .find(|pending_reason| {
+                    pending_reason.reason.get_reason_kind() == attention_reason_kind
+                })
+        }) else {
+            return;
+        };
+        let Some((severity, reason_text)) = pending_reason
+            .reason
+            .format_notification_entry(&pane_record.program_status_records)
         else {
             return;
         };
@@ -325,19 +347,19 @@ impl Server {
             .filter(|pane_title| !pane_title.is_empty())
             .unwrap_or_else(|| pane_id.format_short_label());
         let notification_text = if reason_text.is_empty() {
-            format!("{place} › {pane_label}")
+            place
         } else {
-            format!("{place} › {pane_label} · {reason_text}")
+            format!("{place} · {reason_text}")
         };
-        self.post_session_notification(
+        self.post_session_program_notification(
             session_id,
+            &pane_label,
             severity,
             &notification_text,
             Some(NotificationSubject::Pane {
                 pane_id,
                 attention_reason_kind: Some(attention_reason_kind),
             }),
-            None,
         );
     }
 
@@ -362,15 +384,16 @@ impl Server {
         })
     }
 
-    /// Make `pane_id` wait for a person with `reason`, read at `read_at`.
-    /// `withdrawable_notification_id` is the OSC 99 id that withdraws the
-    /// attention, or `None`.
+    /// Make `pane_id` wait for a person with `reason`, read at `read_at`, and
+    /// return `reason`'s kind. `withdrawable_notification_id` is the OSC 99
+    /// id that removes the reason, or `None`.
     ///
-    /// Nothing changes when `koshi.kdl` switches off `reason`'s kind
-    /// (`AttentionConfig::should_raise_for`) and when no session holds the
-    /// pane. A pane that waits for nobody takes `raised_at: read_at`. A pane
-    /// that already waits keeps its `raised_at`, and takes `reason` and
-    /// `withdrawable_notification_id`. The session writes the attention
+    /// Nothing changes, and `None` is returned, when `koshi.kdl` switches off
+    /// `reason`'s kind (`AttentionConfig::should_raise_for`) and when no
+    /// session holds the pane. A pane that waits for nobody takes
+    /// `raised_at: read_at`. A pane that already waits keeps its `raised_at`,
+    /// and `reason` replaces the pending reason of its kind
+    /// ([`Attention::add_pending_reason`]). The session writes the attention
     /// ([`Session::set_pane_attention`](koshi_session::session::state::Session::set_pane_attention)).
     fn raise_pane_attention(
         &mut self,
@@ -378,55 +401,64 @@ impl Server {
         reason: AttentionReason,
         withdrawable_notification_id: Option<String>,
         read_at: SystemTime,
-    ) {
+    ) -> Option<AttentionReasonKind> {
+        let attention_reason_kind = reason.get_reason_kind();
         if !self
             .config
             .attention
-            .should_raise_for(reason.get_reason_kind())
+            .should_raise_for(attention_reason_kind)
         {
-            return;
+            return None;
         }
-        let Some(session) = self.get_session_for_pane_mut(pane_id) else {
-            return;
-        };
-        let raised_at = session
+        let session = self.get_session_for_pane_mut(pane_id)?;
+        let held_attention = session
             .panes
-            .get_pane_record_by_id(pane_id)
-            .and_then(|pane_record| pane_record.attention.as_ref())
-            .map_or(read_at, |attention| attention.raised_at);
-        session.set_pane_attention(
-            pane_id,
-            Some(Attention {
-                raised_at,
-                reason,
-                withdrawable_notification_id,
-            }),
-        );
+            .get_pane_record_by_id(pane_id)?
+            .attention
+            .clone();
+        let pending_reason = PendingAttentionReason {
+            reason,
+            withdrawable_notification_id,
+        };
+        let attention = match held_attention {
+            Some(mut held_attention) => {
+                held_attention.add_pending_reason(pending_reason);
+                held_attention
+            }
+            None => Attention::from_pending_reason(read_at, pending_reason),
+        };
+        session.set_pane_attention(pane_id, Some(attention));
+        Some(attention_reason_kind)
     }
 
-    /// End `pane_id`'s wait because its program withdrew the OSC 99
-    /// notification `notification_id`, when the pane's attention is
-    /// withdrawable by `notification_id`. Every other attention, and a pane
-    /// that waits for nobody, stays as it is.
+    /// Remove the pending reason of `pane_id` that the OSC 99 notification
+    /// `notification_id` set, because its program withdrew it. Every other
+    /// reason stays. The wait ends when no reason is left. A pane that waits
+    /// for nobody stays as it is.
     fn withdraw_pane_notification(&mut self, pane_id: PaneId, notification_id: &str) {
         let Some(session) = self.get_session_for_pane_mut(pane_id) else {
             return;
         };
-        let is_withdrawable = session
+        let Some(attention) = session
             .panes
             .get_pane_record_by_id(pane_id)
-            .and_then(|pane_record| pane_record.attention.as_ref())
-            .is_some_and(|attention| {
-                attention.withdrawable_notification_id.as_deref() == Some(notification_id)
-            });
-        if is_withdrawable {
-            session.set_pane_attention(pane_id, None);
+            .and_then(|pane_record| pane_record.attention.clone())
+        else {
+            return;
+        };
+        let is_withdrawn = |pending_reason: &PendingAttentionReason| {
+            pending_reason.withdrawable_notification_id.as_deref() == Some(notification_id)
+        };
+        if !attention.list_pending_reasons().iter().any(is_withdrawn) {
+            return;
         }
+        session.set_pane_attention(pane_id, attention.remove_pending_reasons(is_withdrawn));
     }
 
     /// The event that reports how `pane_id`'s attention changed since
-    /// `attention_before`, the reason and `raised_at` it had before:
-    /// [`Event::PaneAttentionRaised`] when it waits with another reason or
+    /// `attention_before`, the shown reason and `raised_at` it had before:
+    /// [`Event::PaneAttentionRaised`] with the shown reason
+    /// ([`Attention::get_shown_reason`]) when it shows another reason or has
     /// another `raised_at`, [`Event::PaneAttentionCleared`] with
     /// `client_id: None` when it waited and waits no more, and `None` when
     /// nothing changed or no session holds the pane.
@@ -452,8 +484,9 @@ impl Server {
                 client_id: None,
             }));
         };
+        let shown_reason_after = attention_after.get_shown_reason();
         let is_unchanged = attention_before.is_some_and(|(reason_before, raised_at_before)| {
-            reason_before == attention_after.reason && raised_at_before == attention_after.raised_at
+            &reason_before == shown_reason_after && raised_at_before == attention_after.raised_at
         });
         if is_unchanged {
             return None;
@@ -461,7 +494,7 @@ impl Server {
         Some(Event::PaneAttentionRaised(PaneAttentionRaised {
             pane_id,
             tab_id,
-            reason: attention_after.reason.clone(),
+            reason: shown_reason_after.clone(),
             raised_at: attention_after.raised_at,
         }))
     }
@@ -540,8 +573,12 @@ impl Server {
 
     /// Record the keyboard focus `client_id`'s terminal reported:
     /// [`TerminalFocus::Focused`] for `is_terminal_focused` `true` (`CSI I`),
-    /// [`TerminalFocus::Unfocused`] for `false` (`CSI O`). A `CSI I` also ends
-    /// the wait of the pane that takes the client's input, naming the client
+    /// [`TerminalFocus::Unfocused`] for `false` (`CSI O`). The first report
+    /// after [`TerminalFocus::Unreported`] marks the client's frame changed
+    /// ([`mark_client_view_changed`](Self::mark_client_view_changed)): the
+    /// frame shows the wait of the pane that takes the client's input from
+    /// then on. A `CSI I` also ends the wait of the pane that takes the
+    /// client's input, naming the client
     /// ([`clear_attended_pane_attention`](Self::clear_attended_pane_attention)).
     /// A client no session holds changes nothing.
     pub(crate) fn handle_terminal_focus_change(
@@ -557,11 +594,17 @@ impl Server {
         let Some(client) = self.get_client_mut(client_id) else {
             return;
         };
+        let was_terminal_focus_unreported =
+            client.get_terminal_focus() == TerminalFocus::Unreported;
         client.set_terminal_focus(terminal_focus);
+        let focused_pane_id = client.get_active_focused_pane_id();
+        if was_terminal_focus_unreported {
+            self.mark_client_view_changed(client_id);
+        }
         if !is_terminal_focused {
             return;
         }
-        let Some(focused_pane_id) = client.get_active_focused_pane_id() else {
+        let Some(focused_pane_id) = focused_pane_id else {
             return;
         };
         self.clear_attended_pane_attention(client_id, focused_pane_id);

@@ -994,7 +994,7 @@ fn dump_layout_over_the_socket_lists_a_floating_pane_and_where_the_client_draws_
         session_layout.floating_panes,
         vec![FloatingPaneLayout {
             floating_pane_id: htop_floating_pane_id,
-            pane_ids: vec![htop_pane_id],
+            layout_tree: LayoutNode::Pane(htop_pane_id),
             desired_size: DEFAULT_FLOATING_PANE_SIZE,
             solved_size: Size {
                 column_count: 48,
@@ -1015,8 +1015,8 @@ fn dump_layout_over_the_socket_lists_a_floating_pane_and_where_the_client_draws_
         "session {session_id} quiet-lake\n  tab {tab_id} {tab_name} index 0\n    tree\n      \
          pane {root_pane_id}\n    client {client_id} tiled viewport 80x22\n      pane \
          {root_pane_id} rect 0,0 80x22\n  floating panes\n    {htop_floating_pane_id} pane {htop_pane_id} asks \
-         60%x60% size 48x13\n      client {client_id} rect 16,4 48x13 layer 0 position \
-         default\n  clients\n    {client_id} tab {tab_id} focus {htop_pane_id}\n",
+         60%x60% size 48x13\n      tree\n        pane {htop_pane_id}\n      client {client_id} rect \
+         16,4 48x13 layer 0 position default\n  clients\n    {client_id} tab {tab_id} focus {htop_pane_id}\n",
         session_id = session.session_id,
         tab_id = tab_layout.tab_id,
         tab_name = tab_layout.tab_name,

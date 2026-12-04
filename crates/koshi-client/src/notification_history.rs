@@ -47,7 +47,8 @@ use koshi_core::ids::{ClientId, PaneId, SessionId};
 use koshi_core::notification::{
     NotificationEntry, NotificationEpoch, NotificationId, NotificationQueue,
     NotificationQueueError, NotificationQueueOwner, NotificationSeverity, NotificationSource,
-    NotificationSubject, MAX_NOTIFICATION_TEXT_BYTE_COUNT, MAX_QUEUED_NOTIFICATION_COUNT,
+    NotificationSubject, MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT, MAX_NOTIFICATION_TEXT_BYTE_COUNT,
+    MAX_QUEUED_NOTIFICATION_COUNT,
 };
 use koshi_core::text::sanitize_text_to_byte_count;
 use koshi_ipc::transfer::TransferId;
@@ -1033,15 +1034,22 @@ impl NotificationHistory {
             .and_then(find_subject_download_id)
     }
 
-    /// The download offer the shown toast asks about, or `None` while no
-    /// toast shows, for a summary, and for an entry about anything else.
+    /// The entry the shown toast previews, or `None` while no toast shows and
+    /// for a summary.
     #[must_use]
-    pub(crate) fn find_toast_download_id(&self) -> Option<TransferId> {
+    pub(crate) fn find_toast_notification_id(&self) -> Option<NotificationId> {
         let (ToastPreview::Entry(shown_entry), _) = self.notification_toast.find_shown_preview()?
         else {
             return None;
         };
-        self.find_entry_download_id(shown_entry.notification_id)
+        Some(shown_entry.notification_id)
+    }
+
+    /// The download offer the shown toast asks about, or `None` while no
+    /// toast shows, for a summary, and for an entry about anything else.
+    #[must_use]
+    pub(crate) fn find_toast_download_id(&self) -> Option<TransferId> {
+        self.find_entry_download_id(self.find_toast_notification_id()?)
     }
 
     /// Whether the history can take one more entry that asks about a download
@@ -1075,11 +1083,7 @@ impl NotificationHistory {
     /// pane that is gone.
     #[must_use]
     pub(crate) fn find_toast_focus_pane_id(&self) -> Option<PaneId> {
-        let (ToastPreview::Entry(shown_entry), _) = self.notification_toast.find_shown_preview()?
-        else {
-            return None;
-        };
-        self.find_entry_focus_pane_id(shown_entry.notification_id)
+        self.find_entry_focus_pane_id(self.find_toast_notification_id()?)
     }
 
     /// The pane the focus button of the entry `notification_id` names: the
@@ -1380,10 +1384,16 @@ fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<Tr
 
 /// `received_entry` with its text stripped of every character
 /// [`sanitize_text_to_byte_count`] removes and cut to
-/// [`MAX_NOTIFICATION_TEXT_BYTE_COUNT`] bytes.
+/// [`MAX_NOTIFICATION_TEXT_BYTE_COUNT`] bytes, and the pane label of a
+/// program's entry stripped the same way and cut to
+/// [`MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT`] bytes.
 fn sanitize_received_entry(mut received_entry: NotificationEntry) -> NotificationEntry {
     received_entry.text =
         sanitize_text_to_byte_count(&received_entry.text, MAX_NOTIFICATION_TEXT_BYTE_COUNT);
+    if let NotificationSource::Program { pane_label } = &mut received_entry.source {
+        *pane_label =
+            sanitize_text_to_byte_count(pane_label, MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT);
+    }
     received_entry
 }
 

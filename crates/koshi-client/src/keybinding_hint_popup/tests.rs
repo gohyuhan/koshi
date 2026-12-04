@@ -18,7 +18,7 @@ use koshi_core::action::ActionReference;
 use koshi_core::action::ClientActionKind;
 use koshi_core::geometry::{Direction, Point, Size};
 use koshi_core::ids::PaneId;
-use koshi_core::key::{BindingModifierFlags, Key, KeyChord, NamedKey};
+use koshi_core::key::{BindingModifierFlags, Key, KeyChord, KeySequence, NamedKey};
 use koshi_renderer::keybinding_hint_popup::{BindingCell, BindingColumns, KeybindingHintPopupRow};
 use koshi_renderer::snapshot::LinkStatus;
 
@@ -353,6 +353,51 @@ fn the_popups_keys_fire_its_actions_and_an_unbound_key_only_closes_it() {
         client.resolve_key(build_plain_chord('q'), read_stamp),
         KeyOutcome::PassThrough(build_plain_chord('q')),
         "the next key reaches the pane"
+    );
+}
+
+#[test]
+fn the_toggle_inside_a_key_sequence_opens_the_popup_on_the_keys_that_continue_it() {
+    let mouse_frame = build_one_pane_frame();
+    let mut client = build_client_viewing(&mouse_frame);
+    let read_stamp = build_input_read_stamp(Instant::now());
+    let ctrl_p = KeyChord::from_parts(BindingModifierFlags::CTRL, Key::Char('p'));
+
+    assert_eq!(client.resolve_key(ctrl_p, read_stamp), KeyOutcome::Pending);
+    assert_eq!(
+        client.resolve_key(build_toggle_chord(), read_stamp),
+        KeyOutcome::Fire(build_core_fired_action("toggle-keybinding-hint-popup"))
+    );
+    assert_eq!(
+        client.get_pending_key_sequence(),
+        Some(&KeySequence::from(ctrl_p)),
+        "the sequence stays open until the popup opens"
+    );
+    client.apply_client_action(
+        ClientActionKind::ToggleKeybindingHintPopup,
+        Some(&mouse_frame),
+    );
+
+    assert_eq!(client.get_pending_key_sequence(), None);
+    let keybinding_hint_popup = client
+        .keybinding_hint_popup
+        .as_ref()
+        .expect("the popup opens");
+    assert_eq!(
+        keybinding_hint_popup.content.rows[keybinding_hint_popup.first_shown_row_index],
+        KeybindingHintPopupRow::PrefixHeading {
+            heading_text: "Normal › Ctrl+p PANE".to_owned()
+        }
+    );
+    assert_eq!(
+        client.resolve_key(build_plain_chord('q'), read_stamp),
+        KeyOutcome::Discard,
+        "a key the popup binds nothing to only closes it"
+    );
+    assert_eq!(
+        client.resolve_key(build_plain_chord('n'), read_stamp),
+        KeyOutcome::PassThrough(build_plain_chord('n')),
+        "the sequence ended when the popup opened"
     );
 }
 

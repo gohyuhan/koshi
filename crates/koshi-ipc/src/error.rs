@@ -15,6 +15,7 @@ use crate::tls::format_certificate_fingerprint;
 /// [`ConnectTimedOut`](IpcError::ConnectTimedOut),
 /// [`TlsHandshakeClosed`](IpcError::TlsHandshakeClosed),
 /// [`TlsHandshakeFailed`](IpcError::TlsHandshakeFailed),
+/// [`TlsKeyExchangeRefused`](IpcError::TlsKeyExchangeRefused),
 /// [`CertificateMismatch`](IpcError::CertificateMismatch)), a refused frame
 /// ([`FrameTooLarge`](IpcError::FrameTooLarge),
 /// [`UnexpectedBinaryFrame`](IpcError::UnexpectedBinaryFrame)), an answer from a server that
@@ -203,12 +204,25 @@ pub enum IpcError {
     /// The TCP connection to `server_address` opened and the TLS handshake on
     /// it did not finish, for the reason in `error_detail`. A connection that
     /// closed during the handshake is
-    /// [`TlsHandshakeClosed`](IpcError::TlsHandshakeClosed) instead.
+    /// [`TlsHandshakeClosed`](IpcError::TlsHandshakeClosed) instead, and a server
+    /// that answered with the alert `handshake_failure` is
+    /// [`TlsKeyExchangeRefused`](IpcError::TlsKeyExchangeRefused).
     #[error("the TLS handshake with {server_address} failed: {error_detail}")]
     TlsHandshakeFailed {
         server_address: String,
         error_detail: String,
     },
+    /// The server at `server_address` answered the TLS handshake with the alert
+    /// `handshake_failure`: it offers no key exchange group koshi accepts. A
+    /// koshi client offers only `X25519MLKEM768`, and every koshi server
+    /// accepts it.
+    #[error(
+        "{server_address} refused koshi's TLS key exchange. koshi connects only with the \
+         X25519MLKEM768 key exchange, and every koshi server offers it. check that \
+         {server_address} is the address and port that `koshi share open` prints on that \
+         machine"
+    )]
+    TlsKeyExchangeRefused { server_address: String },
     /// The server at `server_address` presented a certificate whose
     /// fingerprint is not the one the dial expected. The secret was not sent.
     /// The message writes both fingerprints as [`format_certificate_fingerprint`]
@@ -283,6 +297,7 @@ impl IpcError {
             | IpcError::ConnectRefused { .. }
             | IpcError::ConnectTimedOut { .. }
             | IpcError::TlsHandshakeClosed { .. }
+            | IpcError::TlsKeyExchangeRefused { .. }
             | IpcError::CertificateMismatch { .. } => {
                 return remove_refused_characters(&message);
             }

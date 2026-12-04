@@ -1482,9 +1482,10 @@ fn a_right_press_on_the_toast_close_control_is_taken_and_keeps_the_toast() {
 }
 
 #[test]
-fn a_press_on_the_toast_body_and_a_motion_on_its_close_control_take_the_next_path() {
+fn a_press_on_the_toast_body_opens_the_center_on_its_entry_and_a_motion_on_its_close_control_takes_the_next_path(
+) {
     let (mut client, mouse_frame) = build_sliding_center_client();
-    post_own_entries(&mut client, 1);
+    post_own_entries(&mut client, 2);
     let start = Instant::now();
     client.advance_notification_clocks(start, false, &|_| false);
     client.advance_notification_clocks(
@@ -1493,11 +1494,18 @@ fn a_press_on_the_toast_body_and_a_motion_on_its_close_control_take_the_next_pat
         &|_| false,
     );
     let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let toast_notification_id = client
+        .notification_history
+        .find_toast_notification_id()
+        .expect("the toast previews an entry");
+    let oldest_notification_id = client
+        .get_notification_history()
+        .list_merged_entries()
+        .next()
+        .expect("two entries")
+        .notification_id;
+    assert_eq!(toast_notification_id, oldest_notification_id);
 
-    let body_answer = client.handle_notification_toast_mouse(
-        build_left_mouse_press(Point { column: 60, row: 2 }),
-        &painted_mouse_frame,
-    );
     let motion_answer = client.handle_notification_toast_mouse(
         build_mouse_event(
             MouseKind::Motion,
@@ -1506,9 +1514,21 @@ fn a_press_on_the_toast_body_and_a_motion_on_its_close_control_take_the_next_pat
         ),
         &painted_mouse_frame,
     );
+    let body_answer = client.handle_notification_toast_mouse(
+        build_left_mouse_press(Point { column: 60, row: 2 }),
+        &painted_mouse_frame,
+    );
 
-    assert_eq!(body_answer, None);
     assert_eq!(motion_answer, None);
+    assert_eq!(body_answer, Some(Vec::new()));
+    assert!(client.notification_history.is_notification_center_open());
+    assert_eq!(
+        client
+            .notification_history
+            .get_notification_center()
+            .and_then(|notification_center| notification_center.selected_notification_id),
+        Some(toast_notification_id)
+    );
 }
 
 #[test]

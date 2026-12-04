@@ -25,7 +25,7 @@ use ratatui::widgets::Widget;
 use crate::attach::ViewerPaint;
 use crate::input::{InputReadClock, InputReadStamp};
 use crate::{is_focused_pane_floating, Client};
-use koshi_config::conflict::ConflictSeverity;
+use koshi_config::conflict::{ConflictReport, ConflictSeverity};
 use koshi_core::command::{PanePlacementAnchor, TiledPlacementTarget};
 use koshi_core::constant::limit_viewport_size;
 use koshi_core::geometry::{PixelCellSize, Point, Rect as CoreRect, Size};
@@ -838,19 +838,6 @@ impl TerminalProbe {
     }
 }
 
-/// Select the cell dimensions that a native-image terminal may report.
-fn resolve_initial_cell_size(
-    graphics_support: GraphicsSupport,
-    probed_cell_size: Option<PixelCellSize>,
-    locally_measured_cell_size: Option<PixelCellSize>,
-) -> Option<PixelCellSize> {
-    if matches!(graphics_support, GraphicsSupport::Unsupported) {
-        None
-    } else {
-        probed_cell_size.or(locally_measured_cell_size)
-    }
-}
-
 /// Coordinates cell-size requests with resize reports on one terminal.
 #[derive(Debug)]
 pub(crate) struct CellSizeQuery {
@@ -860,7 +847,8 @@ pub(crate) struct CellSizeQuery {
     is_reply_pending: bool,
     /// Whether the pending reply belongs to an older viewport.
     should_discard_pending_reply: bool,
-    /// Whether this attachment can write terminal queries.
+    /// Whether this attachment writes CSI 16t requests. A measurement is kept
+    /// either way.
     is_query_enabled: bool,
 }
 
@@ -873,7 +861,7 @@ impl CellSizeQuery {
         is_reply_pending: bool,
     ) -> Self {
         Self {
-            current_cell_size: is_query_enabled.then_some(current_cell_size).flatten(),
+            current_cell_size,
             is_reply_pending: is_query_enabled && is_reply_pending,
             should_discard_pending_reply: false,
             is_query_enabled,
@@ -885,26 +873,22 @@ impl CellSizeQuery {
         self.current_cell_size
     }
 
-    /// Replace the measurement for a resized viewport: `measured_cell_size`, or
-    /// `None` while this attachment writes no terminal queries.
+    /// Replace the measurement for a resized viewport with `measured_cell_size`.
     ///
     /// A pending CSI 16t reply is marked for discard, and the call returns
-    /// `false`. With no reply pending, the call returns `true` when the resized
-    /// viewport has no measured cell size and a fresh request must be written.
+    /// `false`. With no reply pending, the call returns `true` when this
+    /// attachment writes CSI 16t requests and the resized viewport has no
+    /// measured cell size: a fresh request must be written.
     pub(crate) fn update_cell_size_for_resize(
         &mut self,
         measured_cell_size: Option<PixelCellSize>,
     ) -> bool {
-        let resized_cell_size = self
-            .is_query_enabled
-            .then_some(measured_cell_size)
-            .flatten();
-        self.current_cell_size = resized_cell_size;
+        self.current_cell_size = measured_cell_size;
         if self.is_reply_pending {
             self.should_discard_pending_reply = true;
             false
         } else {
-            resized_cell_size.is_none()
+            self.is_query_enabled && measured_cell_size.is_none()
         }
     }
 
@@ -983,8 +967,9 @@ pub(crate) struct TerminalOwner {
 
 impl TerminalOwner {
     /// Open the controlling terminal and probe its capabilities when image
-    /// support is enabled. A native-image terminal whose probe did not receive
-    /// a cell size uses the window's pixel dimensions through [`read_local_cell_size`].
+    /// support is enabled. A terminal whose probe gave no cell size, or that is
+    /// not probed, uses the window's pixel dimensions through
+    /// [`read_local_cell_size`].
     /// With piped input and output, build an unsupported owner without opening
     /// `/dev/tty`; that client reads no keys and writes its frame to the pipe.
     pub(crate) fn open_terminal_owner(supports_native_images: bool) -> Result<Self, String> {
@@ -1012,20 +997,7 @@ impl TerminalOwner {
                 } else {
                     TerminalProbe::build_unsupported()
                 };
-                let locally_measured_cell_size = if terminal_probe.cell_size.is_some()
-                    || matches!(
-                        terminal_probe.graphics_support,
-                        GraphicsSupport::Unsupported
-                    ) {
-                    None
-                } else {
-                    read_local_cell_size()
-                };
-                let initial_cell_size = resolve_initial_cell_size(
-                    terminal_probe.graphics_support,
-                    terminal_probe.cell_size,
-                    locally_measured_cell_size,
-                );
+                let initial_cell_size = terminal_probe.cell_size.or_else(read_local_cell_size);
                 let waker = reader.create_waker();
                 (
                     terminal_probe.graphics_support,
@@ -1799,45 +1771,54 @@ fn compute_pixel_cell_size(window_size: WindowSize) -> Option<PixelCellSize> {
     )
 }
 
-/// Build the viewer half and apply `loaded_config`'s viewer-owned files, in
-/// one step.
+/// Build the viewer half and apply `viewer_config_reading`, the first reading
+/// of its config files, in one step.
 ///
 /// `client_id` is the id this viewer's input events and commands carry.
 /// `viewport_size` is this terminal's size in cells. `terminal_cleanup_guard`
 /// is the guard that restores the outer terminal. `input_read_clock` is the
 /// clock this terminal's input thread stamps each input event on.
 ///
-/// `loaded_config.app_config_layer` and `loaded_config.theme_config_layer`
-/// fold into the viewer's settings and chrome colors and always apply.
-/// `loaded_config.keybindings_config_layer` is validated: a keymap with a
-/// fatal finding is not applied, logs a warning naming `koshi keys
-/// conflicts`, and posts one `Warning` naming its first fatal finding, such
-/// as ``keybinding.kdl was not applied: locked mode has no binding from
-/// `<C-l>` to `core:unlock`; the unlock escape would be unreachable; `koshi
-/// keys conflicts` lists every finding``. A keymap that applies logs
-/// `"keybinding.kdl applied"`, and a `None` keymap layer logs nothing.
-///
-/// Each of `config_warnings`, the warnings the config load produced, posts
-/// one `Warning` with its own text to the viewer's own notification queue,
-/// in order, before the keymap's entry. Every post follows the settings the
-/// files give: with `notifications { toast #false; }`, none of them shows a
-/// toast.
-pub(crate) fn build_client_with_loaded_config(
+/// The reading applies through [`Client::apply_config_reading`], and its
+/// warnings and the keymap's outcome post as [`post_config_findings`] states.
+pub(crate) fn build_client_with_config_reading(
     client_id: ClientId,
     viewport_size: Size,
     terminal_cleanup_guard: TerminalCleanupGuard,
-    loaded_config: koshi_link::config::LoadedConfig,
-    config_warnings: &[String],
+    viewer_config_reading: koshi_config::layer::ViewerConfigReading,
     input_read_clock: Arc<InputReadClock>,
 ) -> Client {
     let mut viewer_client =
         Client::from_client_id_and_viewport_size(client_id, viewport_size, terminal_cleanup_guard);
     viewer_client.input_read_clock = input_read_clock;
-    let conflict_report = viewer_client.load_startup_config(
-        loaded_config.app_config_layer,
-        loaded_config.theme_config_layer,
-        loaded_config.keybindings_config_layer,
+    let config_warnings = viewer_config_reading.config_warnings.clone();
+    let conflict_report = viewer_client.apply_config_reading(viewer_config_reading);
+    post_config_findings(
+        &mut viewer_client,
+        &config_warnings,
+        conflict_report.as_ref(),
     );
+    viewer_client
+}
+
+/// Post what one reading of the viewer's config files found to the viewer's
+/// own notification queue, in order: one `Warning` per entry of
+/// `config_warnings`, with its own text, then the outcome of
+/// `conflict_report`, the keymap's conflict check.
+///
+/// A keymap with a fatal finding logs a warning naming `koshi keys
+/// conflicts`, and posts one `Warning` naming its first fatal finding, such
+/// as ``keybinding.kdl was not applied: locked mode has no binding from
+/// \`<C-l>\` to \`core:unlock\`; the unlock escape would be unreachable; \`koshi
+/// keys conflicts\` lists every finding``. A keymap that applies logs
+/// `"keybinding.kdl applied"`, and a `None` report logs nothing. Every post
+/// follows the viewer's settings: with `notifications { toast #false; }`, none
+/// of them shows a toast.
+pub(crate) fn post_config_findings(
+    viewer_client: &mut Client,
+    config_warnings: &[String],
+    conflict_report: Option<&ConflictReport>,
+) {
     let created_at = SystemTime::now();
     for config_warning in config_warnings {
         viewer_client.post_core_notification(
@@ -1848,7 +1829,7 @@ pub(crate) fn build_client_with_loaded_config(
         );
     }
     let Some(conflict_report) = conflict_report else {
-        return viewer_client;
+        return;
     };
     let first_fatal_diagnostic = conflict_report
         .diagnostics
@@ -1869,7 +1850,6 @@ pub(crate) fn build_client_with_loaded_config(
         }
         None => tracing::info!("keybinding.kdl applied"),
     }
-    viewer_client
 }
 
 /// The inputs one frame of [`paint_frame_with_writer`] draws its cells from.

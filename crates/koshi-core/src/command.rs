@@ -1050,6 +1050,9 @@ pub enum CliExitCode {
     SessionNotFound = 3,
     /// The runtime IPC endpoint was unavailable.
     IpcUnavailable = 4,
+    /// The person stopped the command with Ctrl+C: `128` plus `SIGINT`'s
+    /// number, `2`.
+    Interrupted = 130,
 }
 
 impl CliExitCode {

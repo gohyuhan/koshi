@@ -507,7 +507,7 @@ fn named_keys_read_as_their_own_names() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " BACKSPACE  Undo  ENTER  Accept  ESC  Cancel  SPACE  Pick"
+        " Backspace  Undo  Enter  Accept  Esc  Cancel  Space  Pick"
     );
 }
 
@@ -519,11 +519,11 @@ fn the_pane_move_choosers_80_column_row_separates_enter_from_the_key_it_folds_wi
     for (is_focused_pane_floating, expected_row) in [
         (
             true,
-            " ENTER|f  Move Floating Pane  ESC  Cancel Move  t  Move Tiled Pane",
+            " Enter|f  Move Floating Pane  Esc  Cancel Move  t  Move Tiled Pane",
         ),
         (
             false,
-            " ENTER|t  Move Tiled Pane  ESC  Cancel Move  f  Move Floating Pane",
+            " Enter|t  Move Tiled Pane  Esc  Cancel Move  f  Move Floating Pane",
         ),
     ] {
         let keymap_hints = hint_catalog.build_frame_hints(
@@ -629,16 +629,16 @@ fn pending_continuations_folded_with_a_longer_key_name_are_separated_by_a_bar() 
 }
 
 #[test]
-fn user_entry_under_prefix_swaps_label_for_count() {
+fn a_user_entry_under_a_prefix_adds_a_count_to_its_label() {
     let keymap_hints = build_pane_keymap_hints(true);
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  l  Lock  p  +2"
+        " Ctrl +  l  Lock  p  PANE +2"
     );
 }
 
 #[test]
-fn removal_under_prefix_swaps_label_for_count() {
+fn a_removal_under_a_prefix_adds_a_count_to_its_label() {
     let keymap_hints = build_keymap_hints(
         vec![build_hint_binding(
             build_key_sequence(&[build_ctrl_chord('p'), build_plain_chord('n')]),
@@ -654,7 +654,7 @@ fn removal_under_prefix_swaps_label_for_count() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  p  +1"
+        " Ctrl +  p  PANE +1"
     );
 }
 
@@ -715,7 +715,7 @@ fn pending_prefix_with_no_continuations_shows_bare_breadcrumb_and_no_groups() {
 }
 
 #[test]
-fn customized_pending_prefix_uses_count_not_shipped_label() {
+fn a_customized_pending_prefix_shows_its_shipped_label_and_a_count() {
     let pending_key_sequence = build_key_sequence(&[build_ctrl_chord('p')]);
     let keymap_hints = build_pane_keymap_hints(true);
     assert_eq!(
@@ -724,7 +724,7 @@ fn customized_pending_prefix_uses_count_not_shipped_label() {
             &pending_key_sequence,
             80,
         )),
-        " Ctrl +  p  +2  ▶  n  New Pane  x  Close Pane"
+        " Ctrl +  p  PANE +2  ▶  n  New Pane  x  Close Pane"
     );
 }
 
@@ -1086,7 +1086,7 @@ fn the_bar_paints_only_the_cells_of_the_area_it_is_given() {
 }
 
 #[test]
-fn a_removal_under_a_pending_prefix_swaps_every_label_it_touches_for_a_count() {
+fn a_removal_under_a_pending_prefix_adds_a_count_to_every_label_it_touches() {
     let create_hint_bindings = || {
         vec![build_hint_binding(
             build_key_sequence(&[
@@ -1133,7 +1133,7 @@ fn a_removal_under_a_pending_prefix_swaps_every_label_it_touches_for_a_count() {
             &pending_key_sequence,
             80
         )),
-        " Ctrl +  p  +1  ▶  n  +1"
+        " Ctrl +  p  PANE +1  ▶  n  NESTED +1"
     );
 }
 
@@ -1661,7 +1661,7 @@ fn the_shipped_pane_placement_row_at_80_columns_leads_with_confirm_and_cancel() 
             &build_shipped_keymap_hints(LockMode::PanePlacement),
             80
         )),
-        " ENTER  Confirm Pane Placement  ESC  Cancel Pane Placement …"
+        " Enter  Confirm Pane Placement  Esc  Cancel Pane Placement …"
     );
 }
 
@@ -1672,7 +1672,7 @@ fn the_shipped_floating_pane_move_row_at_80_columns_leads_with_confirm_and_cance
             &build_shipped_keymap_hints(LockMode::FloatingPaneMove),
             80
         )),
-        " ENTER  Confirm Floating Pane Move  ESC  Cancel Floating Pane Move …"
+        " Enter  Confirm Floating Pane Move  Esc  Cancel Floating Pane Move …"
     );
 }
 
@@ -1683,7 +1683,7 @@ fn the_shipped_floating_pane_move_row_at_40_columns_shows_confirm() {
             &build_shipped_keymap_hints(LockMode::FloatingPaneMove),
             40
         )),
-        " ENTER  Confirm Floating Pane Move …"
+        " Enter  Confirm Floating Pane Move …"
     );
 }
 
@@ -1740,7 +1740,7 @@ fn an_alt_unlock_alternative_keeps_the_pinned_unlock_first_at_40_and_80_columns(
 fn a_partly_rebound_direction_family_folds_only_the_keys_that_keep_its_label() {
     // `<C-p> <Left>` rebound to `core:resize-pane-left` reads `Resize Pane`;
     // the other three arrows keep `Focus Pane` and fold without it. The user
-    // binding under `<C-p>` turns its `PANE` label into the `+20` count.
+    // binding under `<C-p>` adds the `+20` count to its `PANE` label.
     let keymap_hints = build_user_keymap_hints(
         &KeybindingsConfig::default(),
         LockMode::Normal,
@@ -1760,8 +1760,8 @@ fn a_partly_rebound_direction_family_folds_only_the_keys_that_keep_its_label() {
             120,
         )),
         concat!(
-            " Ctrl +  p  +20  ▶  n  New Pane  x  Close Pane Tree  ←  Resize Pane ",
-            " ↓|↑|→  Focus Pane  Tab  Focus Next Floating Pane …"
+            " Ctrl +  p  PANE +20  ▶  n  New Pane  x  Close Pane Tree  ←  Resize Pane ",
+            " ↓|↑|→  Focus Pane …"
         )
     );
 }

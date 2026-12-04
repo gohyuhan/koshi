@@ -1,8 +1,8 @@
-//! Hard and soft terminal reset state changes.
+//! Hard and soft terminal reset state changes, and the DECALN screen alignment test.
 
 use koshi_sixel::SixelPalette;
 
-use crate::grid::state::Grid;
+use crate::grid::state::{Grid, RowEnd};
 use crate::state::{
     build_default_tab_stops, AlternateScreen, Cursor, ProgramFact, ProgramStatusFact, RenderState,
     Screen, ShellIntegrationState, TerminalModes, TerminalState,
@@ -82,5 +82,44 @@ impl TerminalState {
         self.shell_integration_state = ShellIntegrationState::default();
         self.reset_cluster();
         self.push_program_fact(ProgramFact::ProgramStatus(ProgramStatusFact::TerminalReset));
+    }
+
+    /// DECALN (`ESC # 8`), the screen alignment test, on the active screen:
+    /// removes every image placement and native image fragment of the active
+    /// screen, turns origin mode off, clears the deferred-wrap latch, resets the
+    /// pen to the default style, removes the scroll region and the horizontal
+    /// margins, moves the cursor to row 0, column 0, and fills every cell with
+    /// `E` in the default style. Every row ends hard and has no prompt mark.
+    /// The charsets, the GL slot, DECLRMM, the saved cursor, the tab stops,
+    /// scrollback and the other screen stay.
+    ///
+    /// Example — a 3×2 screen holding a red `ab` with the cursor at (0, 2)
+    /// reads `EEE` and `EEE` in the default style, with the cursor at (0, 0).
+    pub(super) fn apply_screen_alignment_test(&mut self) {
+        let (row_count, column_count) = self.get_active_grid().get_grid_dimensions();
+        let mut has_removed_image_fragments = false;
+        for row_index in 0..row_count {
+            has_removed_image_fragments |=
+                self.clear_image_fragments_at_cells(row_index, 0, column_count);
+        }
+        self.clear_active_image_placements();
+        self.finish_native_fragment_removal(has_removed_image_fragments);
+
+        let active_cursor = self.get_active_cursor_mut();
+        active_cursor.is_origin_mode_enabled = false;
+        active_cursor.is_wrap_pending = false;
+        active_cursor.row = 0;
+        active_cursor.column = 0;
+        self.get_active_render_mut().style = Style::default();
+        *self.scroll_region_mut() = None;
+        *self.get_horizontal_margins_mut() = None;
+
+        let alignment_row_bytes = vec![b'E'; usize::from(column_count)];
+        let active_grid = self.get_active_grid_mut();
+        for row_index in 0..row_count {
+            active_grid.write_ascii_cells(row_index, 0, &alignment_row_bytes, Style::default());
+            active_grid.set_row_end(row_index, RowEnd::Hard);
+            active_grid.set_prompt_mark(row_index, false);
+        }
     }
 }

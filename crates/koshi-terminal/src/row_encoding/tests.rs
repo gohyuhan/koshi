@@ -10,14 +10,21 @@ use koshi_test_support::output_workloads::{
 };
 
 use crate::engine::TerminalEngine;
+use crate::grid::row_snapshot::RowSnapshot;
 use crate::grid::state::tests::build_padded_line_cells;
 use crate::grid::state::{ImageCellFragment, ImagePlaceholder, RowMetadata};
 use crate::scrollback::{Scrollback, ScrollbackLimit};
 
-fn encode_to_bytes(row_cells: &[Cell], row_end: RowEnd) -> (Vec<u8>, usize) {
-    let mut encoded_row_bytes = Vec::new();
-    let text_byte_count = encode_row_cells(row_cells, row_end, &mut encoded_row_bytes);
-    (encoded_row_bytes, text_byte_count)
+fn encode_to_bytes(row_cells: &[Cell], row_end: RowEnd) -> Vec<u8> {
+    RowSnapshot::from_row_cells(
+        row_cells,
+        RowMetadata {
+            row_end,
+            has_prompt_mark: false,
+        },
+        Vec::new(),
+    )
+    .into_encoded_row_bytes()
 }
 
 /// `body_bytes` with its body byte count in front.
@@ -29,10 +36,12 @@ fn prefix_byte_count(body_bytes: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn encode_row_cells_clears_the_output_and_writes_the_documented_bytes_for_ab() {
+fn encode_padded_row_cells_clears_the_output_and_writes_the_documented_bytes_for_ab() {
     let mut encoded_row_bytes = vec![0xff, 0xff];
-    let text_byte_count = encode_row_cells(
+    encode_padded_row_cells(
         &build_padded_line_cells("ab", 4),
+        4,
+        None,
         RowEnd::Hard,
         &mut encoded_row_bytes,
     );
@@ -43,7 +52,6 @@ fn encode_row_cells_clears_the_output_and_writes_the_documented_bytes_for_ab() {
             0x61, 0x62, 0x00
         ]
     );
-    assert_eq!(text_byte_count, 2);
 }
 
 #[test]
@@ -51,18 +59,8 @@ fn plain_200_column_row_encodes_to_219_bytes() {
     let row_text: String = (0..200u32)
         .map(|character_index| char::from(b'!' + (character_index % 90) as u8))
         .collect();
-    let (encoded_row_bytes, text_byte_count) =
-        encode_to_bytes(&build_padded_line_cells(&row_text, 200), RowEnd::Soft);
+    let encoded_row_bytes = encode_to_bytes(&build_padded_line_cells(&row_text, 200), RowEnd::Soft);
     assert_eq!(encoded_row_bytes.len(), 219);
-    assert_eq!(text_byte_count, 200);
-}
-
-#[test]
-fn hard_row_text_byte_count_excludes_trailing_default_blanks() {
-    let row_cells = build_padded_line_cells("README.md", 200);
-    assert_eq!(encode_to_bytes(&row_cells, RowEnd::Hard).1, 9);
-    assert_eq!(encode_to_bytes(&row_cells, RowEnd::Soft).1, 200);
-    assert_eq!(encode_to_bytes(&row_cells, RowEnd::SoftWide).1, 200);
 }
 
 #[test]
@@ -71,8 +69,7 @@ fn a_styled_blank_is_content_and_not_a_trailing_blank() {
     red_background_style.set_background_color(Color::Indexed(1));
     let mut row_cells = build_padded_line_cells("a", 6);
     row_cells[3] = Cell::build_blank_with_style(red_background_style);
-    let (encoded_row_bytes, text_byte_count) = encode_to_bytes(&row_cells, RowEnd::Hard);
-    assert_eq!(text_byte_count, 4);
+    let encoded_row_bytes = encode_to_bytes(&row_cells, RowEnd::Hard);
     assert_eq!(
         decode_row_cells(&encoded_row_bytes),
         Ok(DecodedRow {
@@ -85,7 +82,7 @@ fn a_styled_blank_is_content_and_not_a_trailing_blank() {
 #[test]
 fn a_run_of_equal_cells_travels_once_with_its_count() {
     let row_cells = vec![Cell::from_character('─', 1, Style::default()); 200];
-    let (encoded_row_bytes, _) = encode_to_bytes(&row_cells, RowEnd::Hard);
+    let encoded_row_bytes = encode_to_bytes(&row_cells, RowEnd::Hard);
     assert_eq!(
         encoded_row_bytes,
         vec![
@@ -106,8 +103,8 @@ fn a_run_of_equal_cells_travels_once_with_its_count() {
 fn three_equal_cells_travel_as_text_and_four_as_a_repeat() {
     let three_cells = build_padded_line_cells("xxx", 3);
     let four_cells = build_padded_line_cells("xxxx", 4);
-    let (three_cell_bytes, _) = encode_to_bytes(&three_cells, RowEnd::Hard);
-    let (four_cell_bytes, _) = encode_to_bytes(&four_cells, RowEnd::Hard);
+    let three_cell_bytes = encode_to_bytes(&three_cells, RowEnd::Hard);
+    let four_cell_bytes = encode_to_bytes(&four_cells, RowEnd::Hard);
     assert_eq!(
         three_cell_bytes,
         vec![
@@ -131,7 +128,7 @@ fn three_equal_cells_travel_as_text_and_four_as_a_repeat() {
 #[test]
 fn non_ascii_narrow_cells_travel_as_text_and_four_equal_ones_as_a_repeat() {
     let row_cells = build_padded_line_cells("\u{e9}\u{e9}\u{e9}\u{e9}\u{436}\u{436}\u{436}x", 8);
-    let (encoded_row_bytes, text_byte_count) = encode_to_bytes(&row_cells, RowEnd::Hard);
+    let encoded_row_bytes = encode_to_bytes(&row_cells, RowEnd::Hard);
     assert_eq!(
         encoded_row_bytes,
         vec![
@@ -139,7 +136,6 @@ fn non_ascii_narrow_cells_travel_as_text_and_four_equal_ones_as_a_repeat() {
             0xc3, 0xa9, 0xd0, 0xb6, 0xd0, 0xb6, 0xd0, 0xb6, b'x', 0x01, 0x00, 0x03, 0x03
         ]
     );
-    assert_eq!(text_byte_count, 15);
     assert_eq!(
         decode_row_cells(&encoded_row_bytes).map(|decoded_row| decoded_row.row_cells),
         Ok(row_cells)
@@ -159,8 +155,7 @@ fn wide_pairs_lone_widths_and_continuations_round_trip() {
         Cell::from_character('x', 0, Style::default()),
         Cell::from_character(' ', 0, Style::default()),
     ];
-    let (encoded_row_bytes, text_byte_count) = encode_to_bytes(&row_cells, RowEnd::SoftWide);
-    assert_eq!(text_byte_count, "漢❤\u{fe0f}字".len());
+    let encoded_row_bytes = encode_to_bytes(&row_cells, RowEnd::SoftWide);
     assert_eq!(
         decode_row_cells(&encoded_row_bytes),
         Ok(DecodedRow {
@@ -177,8 +172,7 @@ fn a_cell_with_32_continuation_code_points_round_trips() {
         combined_cell.push_combining('\u{0301}');
     }
     let row_cells = vec![combined_cell];
-    let (encoded_row_bytes, text_byte_count) = encode_to_bytes(&row_cells, RowEnd::Hard);
-    assert_eq!(text_byte_count, 1 + 2 * 32);
+    let encoded_row_bytes = encode_to_bytes(&row_cells, RowEnd::Hard);
     assert_eq!(
         decode_row_cells(&encoded_row_bytes),
         Ok(DecodedRow {
@@ -191,8 +185,7 @@ fn a_cell_with_32_continuation_code_points_round_trips() {
 #[test]
 fn a_row_of_65535_cells_round_trips() {
     let row_cells = build_padded_line_cells("row", 65_535);
-    let (encoded_row_bytes, text_byte_count) = encode_to_bytes(&row_cells, RowEnd::Soft);
-    assert_eq!(text_byte_count, 65_535);
+    let encoded_row_bytes = encode_to_bytes(&row_cells, RowEnd::Soft);
     assert_eq!(
         decode_row_cells(&encoded_row_bytes),
         Ok(DecodedRow {
@@ -204,7 +197,7 @@ fn a_row_of_65535_cells_round_trips() {
 
 #[test]
 #[should_panic(expected = "a row holds at most 65 535 cells")]
-fn encode_row_cells_panics_on_65536_cells() {
+fn encoding_a_row_of_65536_cells_panics() {
     let _ = encode_to_bytes(&build_padded_line_cells("", 65_536), RowEnd::Hard);
 }
 
@@ -218,7 +211,7 @@ fn a_row_of_forty_styles_used_twice_holds_each_style_once_and_round_trips() {
         })
         .collect();
 
-    let (encoded_row_bytes, _) = encode_to_bytes(&row_cells, RowEnd::Hard);
+    let encoded_row_bytes = encode_to_bytes(&row_cells, RowEnd::Hard);
 
     // A 645-byte body, 80 columns, a hard end, no trailing blank, 40 styles.
     assert_eq!(encoded_row_bytes.len(), 647);
@@ -234,7 +227,7 @@ fn a_row_of_forty_styles_used_twice_holds_each_style_once_and_round_trips() {
 
 #[test]
 fn repadding_an_encoded_row_rewrites_its_column_and_trailing_blank_counts() {
-    let (encoded_row_bytes, _) = encode_to_bytes(&build_padded_line_cells("ab", 4), RowEnd::Hard);
+    let encoded_row_bytes = encode_to_bytes(&build_padded_line_cells("ab", 4), RowEnd::Hard);
     let mut repadded_row_bytes = vec![0xff];
 
     assert_eq!(
@@ -263,9 +256,8 @@ fn repadding_an_encoded_row_rewrites_its_column_and_trailing_blank_counts() {
 
 #[test]
 fn an_empty_row_round_trips() {
-    let (encoded_row_bytes, text_byte_count) = encode_to_bytes(&[], RowEnd::Hard);
+    let encoded_row_bytes = encode_to_bytes(&[], RowEnd::Hard);
     assert_eq!(encoded_row_bytes, vec![0x05, 0x00, 0x00, 0x00, 0x00, 0x00]);
-    assert_eq!(text_byte_count, 0);
     assert_eq!(
         decode_row_cells(&encoded_row_bytes),
         Ok(DecodedRow {
@@ -373,11 +365,7 @@ fn ten_thousand_seeded_rows_round_trip_cell_for_cell() {
     let mut seeded_sequence = SeededSequence::from_seed(DEFAULT_WORKLOAD_SEED);
     for _ in 0..10_000 {
         let (row_cells, row_end) = build_seeded_row(&mut seeded_sequence);
-        let (encoded_row_bytes, text_byte_count) = encode_to_bytes(&row_cells, row_end);
-        assert_eq!(
-            text_byte_count,
-            compute_text_byte_count(&row_cells, row_end)
-        );
+        let encoded_row_bytes = encode_to_bytes(&row_cells, row_end);
         assert_eq!(
             decode_row_cells(&encoded_row_bytes),
             Ok(DecodedRow { row_cells, row_end })
@@ -416,21 +404,25 @@ fn ten_thousand_seeded_rows_encode_to_their_recorded_bytes() {
     let mut seeded_sequence = SeededSequence::from_seed(DEFAULT_WORKLOAD_SEED);
     let mut encoded_rows_bytes = Vec::new();
     let mut encoded_row_bytes = Vec::new();
-    let mut text_byte_count_sum = 0usize;
     for _ in 0..10_000 {
         let (mut row_cells, row_end) = build_seeded_row(&mut seeded_sequence);
         add_seeded_image_cells(&mut row_cells, &mut seeded_sequence);
-        text_byte_count_sum += encode_row_cells(&row_cells, row_end, &mut encoded_row_bytes);
+        encode_padded_row_cells(
+            &row_cells,
+            row_cells.len() as u16,
+            None,
+            row_end,
+            &mut encoded_row_bytes,
+        );
         encoded_rows_bytes.extend_from_slice(&encoded_row_bytes);
     }
 
     assert_eq!(
         (
             encoded_rows_bytes.len(),
-            compute_fnv1a_hash(&encoded_rows_bytes),
-            text_byte_count_sum
+            compute_fnv1a_hash(&encoded_rows_bytes)
         ),
-        (3_353_015, 0xa73d_839b_1e5a_f289, 1_412_568)
+        (3_353_015, 0xa73d_839b_1e5a_f289)
     );
 }
 
@@ -483,7 +475,7 @@ fn every_output_workload_round_trips_every_screen_row_and_keeps_every_history_ro
         let active_grid = terminal_state.get_active_grid();
         for (row_index, row_cells) in active_grid.list_row_cells().enumerate() {
             let row_end = active_grid.get_row_end(row_index as u16);
-            let (encoded_row_bytes, _) = encode_to_bytes(row_cells, row_end);
+            let encoded_row_bytes = encode_to_bytes(row_cells, row_end);
             assert_eq!(
                 decode_row_cells(&encoded_row_bytes),
                 Ok(DecodedRow {
@@ -544,7 +536,7 @@ fn a_style_entry_with_unknown_trailing_fields_decodes_and_skips_them() {
 
 #[test]
 fn split_encoded_row_returns_the_first_row_and_the_rest() {
-    let (first_row_bytes, _) = encode_to_bytes(&build_padded_line_cells("ab", 4), RowEnd::Hard);
+    let first_row_bytes = encode_to_bytes(&build_padded_line_cells("ab", 4), RowEnd::Hard);
     let mut stream_bytes = first_row_bytes.clone();
     stream_bytes.extend_from_slice(&[0xde, 0xad]);
     assert_eq!(
@@ -601,8 +593,7 @@ fn decode_reports_a_body_past_the_end() {
 
 #[test]
 fn decode_reports_bytes_after_the_body() {
-    let (mut encoded_row_bytes, _) =
-        encode_to_bytes(&build_padded_line_cells("ab", 4), RowEnd::Hard);
+    let mut encoded_row_bytes = encode_to_bytes(&build_padded_line_cells("ab", 4), RowEnd::Hard);
     encoded_row_bytes.push(0x00);
     assert_eq!(
         decode_row_cells(&encoded_row_bytes),
@@ -832,22 +823,17 @@ fn a_plain_row_encodes_to_the_same_bytes_with_and_without_its_style() {
             for row_end in [RowEnd::Hard, RowEnd::Soft] {
                 let mut plain_row_bytes = Vec::new();
                 let mut compared_row_bytes = Vec::new();
-                let plain_text_byte_count = encode_padded_row_cells(
+                encode_padded_row_cells(
                     &row_cells,
                     10,
                     Some(row_style),
                     row_end,
                     &mut plain_row_bytes,
                 );
-                let compared_text_byte_count =
-                    encode_padded_row_cells(&row_cells, 10, None, row_end, &mut compared_row_bytes);
+                encode_padded_row_cells(&row_cells, 10, None, row_end, &mut compared_row_bytes);
 
                 assert_eq!(
                     plain_row_bytes, compared_row_bytes,
-                    "{row_text:?} {row_end:?}"
-                );
-                assert_eq!(
-                    plain_text_byte_count, compared_text_byte_count,
                     "{row_text:?} {row_end:?}"
                 );
             }

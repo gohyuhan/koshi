@@ -24,7 +24,8 @@
 //!   sequences, and the device queries (DA1/DA2/DA3, the DSR family, DECRQM),
 //!   whose replies land on the state's reply queue.
 //! - `esc_dispatch` — plain ESC sequences: cursor save/restore, line movement,
-//!   tab-stop setup, terminal reset, and `G0`–`G3` charset designation.
+//!   tab-stop setup, terminal reset, the DECALN screen alignment test
+//!   (`ESC # 8`), and `G0`–`G3` charset designation.
 //! - `osc_dispatch` — OSC sequences (Operating System Command, `ESC ] …`,
 //!   carrying a text payload): the OSC 133 shell markers, read from the
 //!   parser's parameters, and the OSC 0/1/2 window title, OSC 7
@@ -859,7 +860,8 @@ impl vte::Perform for TerminalState {
     }
 
     /// Handle charset designation, cursor save/restore, line movement,
-    /// tab-stop setup, and terminal reset ESC sequences.
+    /// tab-stop setup, the DECALN screen alignment test (`ESC # 8`), and
+    /// terminal reset ESC sequences.
     fn esc_dispatch(&mut self, intermediates: &[u8], should_ignore: bool, final_byte: u8) {
         // Any ESC sequence ends a text run, so no following glyph folds into it.
         self.reset_cluster();
@@ -875,7 +877,9 @@ impl vte::Perform for TerminalState {
             b")" => return self.designate_charset(1, final_byte),
             b"*" => return self.designate_charset(2, final_byte),
             b"+" => return self.designate_charset(3, final_byte),
-            // Any other intermediate is ignored.
+            // DECALN — fill the screen with `E` (`ESC # 8`).
+            b"#" if final_byte == b'8' => return self.apply_screen_alignment_test(),
+            // Any other intermediate is ignored, `ESC # 3` to `ESC # 6` among them.
             [_, ..] => return,
             // No intermediate: fall through to the plain-ESC finals below.
             [] => {}

@@ -1636,7 +1636,7 @@ fn describe_presence_notice(
     u32,
 ) {
     (
-        notice_entry.source,
+        notice_entry.source.clone(),
         notice_entry.severity,
         notice_entry.text.as_str(),
         notice_entry.subject,
@@ -1701,7 +1701,7 @@ fn a_remote_person_who_joins_drops_dials_again_and_leaves_is_announced_once_for_
                 None,
                 bob_attachment.resume_token,
             );
-            assert_ne!(redialed_bob_attachment.client_id, bob_attachment.client_id);
+            assert_eq!(redialed_bob_attachment.client_id, bob_attachment.client_id);
             send_attach_answer_received(&mut redialed_bob_connection, 3);
             let (alice_connection, reconnected_notice) = read_next_posted_notice(alice_connection);
             assert_eq!(

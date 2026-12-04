@@ -26,6 +26,7 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
 
+use koshi_core::client::TerminalFocus;
 use koshi_core::command::{Selection, SelectionKind};
 use koshi_core::geometry::FloatingPanePosition;
 use koshi_core::ids::{ClientId, PaneId};
@@ -67,7 +68,10 @@ impl Server {
     /// waits for a person, each pane snapshot whether its pane waits, and
     /// `waiting_pane_count` counts every pane of the session that waits
     /// ([`PaneRecord::attention`](koshi_pane::pane::state::PaneRecord::attention)
-    /// is `Some`). `pane_snapshots` holds
+    /// is `Some`). While the client's terminal focus is
+    /// [`TerminalFocus::Unreported`], the pane that takes the client's input
+    /// counts as waiting for nobody in the client's own frame: its border, its
+    /// tab, its tray tile and the count show no wait. `pane_snapshots` holds
     /// one entry per tiled slot, then one per pane slot of each floating pane
     /// slot, back to front, then one per pane of the client's placement
     /// preview that neither lists
@@ -93,11 +97,17 @@ impl Server {
             ),
         };
 
+        let unmarked_pane_id = if client.get_terminal_focus() == TerminalFocus::Unreported {
+            client.get_active_focused_pane_id()
+        } else {
+            None
+        };
         let waiting_pane_ids: HashSet<PaneId> = session
             .panes
             .list_pane_records()
             .filter(|pane_record| pane_record.attention.is_some())
             .map(|pane_record| pane_record.get_pane_id())
+            .filter(|pane_id| Some(*pane_id) != unmarked_pane_id)
             .collect();
         let holds_waiting_pane = |layout_tree: &LayoutNode| {
             !waiting_pane_ids.is_empty()

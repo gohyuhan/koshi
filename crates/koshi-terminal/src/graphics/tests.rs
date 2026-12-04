@@ -45,7 +45,6 @@ impl GraphicsParser {
 }
 
 use crate::engine::{GraphicsTransportState, TerminalEngine};
-use crate::state::ImagePlacementError;
 use koshi_core::process::PtySize;
 use koshi_image::{decode_raster, decompress_bounded};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1820,32 +1819,6 @@ fn rejected_graphics_do_not_change_the_terminal_state() {
         engine.take_graphics_events(),
         [Err(GraphicsError::InvalidCommand {
             protocol: GraphicsProtocol::Kitty,
-        })]
-    );
-}
-
-#[test]
-fn an_image_without_cell_dimensions_is_rejected_without_state_mutation() {
-    let mut engine = TerminalEngine::from_pty_size(PtySize {
-        column_count: 8,
-        row_count: 2,
-    });
-    let terminal_state_before_rejected_graphics = engine.get_terminal_state().clone();
-
-    let _ = engine.process_pty_output(&build_one_sixel());
-
-    assert_eq!(
-        engine.get_terminal_state(),
-        &terminal_state_before_rejected_graphics
-    );
-    assert_eq!(
-        engine.take_graphics_events(),
-        [Err(GraphicsError::PlacementRejected {
-            protocol: GraphicsProtocol::Sixel,
-            placement_error: ImagePlacementError::MissingCellDimensions {
-                requested_width: None,
-                requested_height: None,
-            },
         })]
     );
 }

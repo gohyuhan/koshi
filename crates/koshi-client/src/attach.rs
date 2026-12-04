@@ -84,8 +84,10 @@
 //! Each dial also presents the secret the last attach
 //! minted, and the session hands that attach's view back for it: the same
 //! active tab, the same focused and zoomed pane of each tab, and the same
-//! scroll offset of each pane. A session that no longer holds that view mints a
-//! fresh client, and the viewer takes that id as its own. Everything typed
+//! scroll offset of each pane, under the same client id. A session that no
+//! longer holds that view, or that still held the viewer's client as attached
+//! when the dial arrived, mints a fresh client, and the viewer takes that id
+//! as its own. Everything typed
 //! while the viewer had no link is dropped and never sent. On the new link the
 //! viewer reads the terminal's size again and reports it. The screen keeps the
 //! last frame it drew, at the size it was drawn for, until the viewer joins
@@ -233,16 +235,18 @@ use crate::terminal::TerminalInput;
 use koshi_core::ids::{format_session_target, parse_owned_session_id, parse_prefixed_uuid};
 use koshi_ipc::endpoint::RESTART_WINDOW_DURATION;
 use koshi_link::config::{
-    load_app_config_file, load_config_files_on_app_config,
+    load_app_config_file, read_viewer_config_files,
     resolve_shared_sessions_base_directory_for_layer, LoadedAppConfig,
 };
 use koshi_link::discovery::{self, SessionRow};
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client;
+use koshi_link::progress_line::ProgressLine;
 use koshi_link::rejoin_claim::{
     RejoinClaim, REJOIN_CLIENT_ID_VARIABLE_NAME, REJOIN_TOKEN_VARIABLE_NAME,
 };
+use koshi_link::remote_client::dial_stage::{format_dial_stage_text, DialStage};
 use koshi_link::remote_client::{
     self, DialError, SavedServerAtAddressError, ServerReference,
     REMOTE_RESTART_POLL_INTERVAL_DURATION,
@@ -257,6 +261,7 @@ use paste_upload::{PasteUpload, PasteUploadEvent, RemoteSession, UploadDestinati
 pub mod paint;
 mod pane_download;
 mod paste_upload;
+mod viewer_config_watch;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -1311,6 +1316,7 @@ impl<B: Backend> Screen<B> {
         current_time: Instant,
     ) -> Option<MouseFrame> {
         self.image_output_state.poll();
+        client.hide_expired_reconnected_tag(current_time);
         let is_toast_paused = client.get_viewport_size() != self.committed_regions.viewport_size
             || self.last_snapshot.as_ref().is_none_or(|last_snapshot| {
                 !has_notification_toast_room(last_snapshot.build_painted_frame_layout(
@@ -2286,6 +2292,9 @@ enum Incoming {
     /// The end of one pane download attempt, boxed
     /// ([`Uplink::handle_ended_download_attempt`]).
     DownloadAttemptEnded(Box<EndedDownloadAttempt>),
+    /// A reading of this viewer's config files that differs from the one
+    /// before it, boxed ([`viewer_config_watch`]).
+    ConfigFilesRead(Box<viewer_config_watch::ConfigFilesRead>),
 }
 
 /// What one attempt to get the link back ended with, as its
@@ -3153,12 +3162,15 @@ pub fn attach_remote_session(
 ) -> Result<(), CliError> {
     let server_reference = remote_client::resolve_server(server, certificate_fingerprint_text)?;
     // This connection carries one listing. The attachment below dials its own.
+    let mut dial_progress_line = ProgressLine::from_stderr();
     let (mut server_connection, saved_server) = remote_client::connect_saved_server(
         &server_reference,
         save_as,
         Some(remote_client::REPLY_TIMEOUT_DURATION),
         None,
+        Some(&mut dial_progress_line),
     )?;
+    drop(dial_progress_line);
     let session_selector = match selector {
         Some(selector) => build_session_selector(selector),
         None => select_remote_session(
@@ -3478,7 +3490,10 @@ fn attach_home(
 /// The attachment runs on `loaded_app_config`, the `koshi.kdl` already read
 /// for it, and on the theme it names and the `keybinding.kdl` read here from
 /// `config_directory`. The layer of `loaded_app_config` names the shared
-/// directory the dial on this machine searches.
+/// directory the dial on this machine searches. While the attachment runs,
+/// those files are read again each time one changes
+/// ([`viewer_config_watch::start_viewer_config_watch`]). A watch that cannot
+/// start posts one `Warning` naming why.
 fn attach_once(
     home: &Home,
     session_selector: &SessionSelector,
@@ -3487,10 +3502,12 @@ fn attach_once(
     config_directory: Option<&Path>,
     loaded_app_config: LoadedAppConfig,
 ) -> Result<Option<(SessionId, Option<u32>)>, CliError> {
-    let (loaded_config, config_warnings) =
-        load_config_files_on_app_config(config_directory, loaded_app_config);
-    let client_config =
-        koshi_link::config::resolve_client_config(loaded_config.app_config_layer.clone());
+    let viewer_config_reading = read_viewer_config_files(config_directory, loaded_app_config, None);
+    let client_config = koshi_link::config::resolve_client_config(
+        viewer_config_reading
+            .find_startup_app_config_layer()
+            .cloned(),
+    );
     let mut terminal_owner =
         terminal::TerminalOwner::open_terminal_owner(client_config.supports_image_protocols)
             .map_err(|detail| CliError::Runtime { detail })?;
@@ -3500,8 +3517,9 @@ fn attach_once(
         max_frames_per_second: client_config.max_frames_per_second,
     };
     let mut cell_size_query = terminal_owner.build_cell_size_query();
-    let shared_sessions_base_directory =
-        resolve_shared_sessions_base_directory_for_layer(loaded_config.app_config_layer.as_ref());
+    let shared_sessions_base_directory = resolve_shared_sessions_base_directory_for_layer(
+        viewer_config_reading.find_startup_app_config_layer(),
+    );
     let joined_session = dial_session(
         home,
         session_selector,
@@ -3513,10 +3531,10 @@ fn attach_once(
     )?;
     let client_id = joined_session.attach_answer.client_id;
     initialize_session_log(
-        loaded_config.app_config_layer.as_ref(),
+        viewer_config_reading.find_startup_app_config_layer(),
         joined_session.attach_answer.session_id,
     );
-    for warning in &config_warnings {
+    for warning in &viewer_config_reading.config_warnings {
         tracing::warn!("{warning}");
     }
     if let Some(rejoin_claim) =
@@ -3584,10 +3602,12 @@ fn attach_once(
         tracing::info!("standard input is not a terminal, so this client reads no keys");
     }
 
-    // One channel, four producers: the reading half of every connection this
-    // attachment holds in turn, this terminal's input thread, each attempt to
-    // get a link back, and the loop itself, which keeps a sender to start the
-    // reader and the attempts it comes back on. A broken connection reaches
+    // One channel, many producers: the reading half of every connection this
+    // attachment holds in turn, this terminal's input thread, the terminal
+    // close watch, each attempt to get a link back, the paste upload and pane
+    // download workers, the image output, the config watch, and the loop
+    // itself, which keeps a sender to start the reader and the attempts it
+    // comes back on. A broken connection reaches
     // the loop as the failed read its own reader writes here, so the link ends
     // on that frame, not on the channel closing.
     spawn_frame_reader(reader, INITIAL_CONNECTION_INDEX, incoming_sender.clone());
@@ -3596,12 +3616,29 @@ fn attach_once(
     // from this user's config files. Its frames arrive over the connection,
     // and the delivery receiver it holds has no sender. It holds the cleanup
     // guard that restores this outer terminal.
-    let mut client = terminal::build_client_with_loaded_config(
+    let mut viewer_config_reading = viewer_config_reading;
+    let config_file_watch = match config_directory {
+        Some(config_directory) => match viewer_config_watch::start_viewer_config_watch(
+            config_directory,
+            viewer_config_reading.clone(),
+            incoming_sender.clone(),
+        ) {
+            Ok(config_file_watch) => Some(config_file_watch),
+            Err(watch_start_failure_text) => {
+                tracing::warn!("{watch_start_failure_text}");
+                viewer_config_reading
+                    .config_warnings
+                    .push(watch_start_failure_text);
+                None
+            }
+        },
+        None => None,
+    };
+    let mut client = terminal::build_client_with_config_reading(
         client_id,
         get_terminal_viewport_size(),
         terminal_cleanup_guard,
-        loaded_config,
-        &config_warnings,
+        viewer_config_reading,
         input_read_clock,
     );
     client.set_session_id(session_id);
@@ -3684,6 +3721,7 @@ fn attach_once(
     terminal_owner.shutdown_terminal();
     drop(client);
     drop(terminal_close_watch);
+    drop(config_file_watch);
     end_process_after_termination_signal();
     report_attachment_ending(home, ending, session_id, client_executable_path)
 }
@@ -3872,8 +3910,11 @@ fn run_attachment<B: Backend, W: Write>(
             ),
             select_earliest_duration(
                 select_earliest_duration(
-                    client.compute_next_placement_tab_hover_wakeup(current_time),
-                    client.compute_next_notification_wakeup(current_time),
+                    select_earliest_duration(
+                        client.compute_next_placement_tab_hover_wakeup(current_time),
+                        client.compute_next_notification_wakeup(current_time),
+                    ),
+                    client.compute_next_reconnected_tag_wakeup(current_time),
                 ),
                 select_earliest_duration(
                     screen.compute_next_image_wakeup_at(current_time),
@@ -4198,6 +4239,9 @@ fn run_attachment<B: Backend, W: Write>(
                 Incoming::DownloadAttemptEnded(ended_download_attempt) => {
                     uplink.handle_ended_download_attempt(client, *ended_download_attempt);
                 }
+                Incoming::ConfigFilesRead(config_files_read) => {
+                    viewer_config_watch::apply_config_files_read(client, *config_files_read);
+                }
                 // The pass ends with the refresh that paints the result.
                 Incoming::ImageOutputReady => {}
             }
@@ -4276,6 +4320,7 @@ fn run_attachment<B: Backend, W: Write>(
                                 painted_input_view,
                                 is_viewer_local_input_mode_on,
                                 remote_link_timeout_ms,
+                                None,
                             ))
                         }),
                     )
@@ -4489,6 +4534,7 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::RejoinAnswer(_)
         | Incoming::PasteUpload(_)
         | Incoming::DownloadAttemptEnded(_)
+        | Incoming::ConfigFilesRead(_)
         | Incoming::ImageOutputReady => 0,
     }
 }
@@ -4519,6 +4565,10 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
 /// its process image, is dialed again, as
 /// [`dial_through_router_restart`](remote_client::dial_through_router_restart)
 /// states, for up to [`RESTART_WINDOW_DURATION`].
+///
+/// On a server, a line on stderr names the stage of the first dial while it
+/// runs, and the line is erased once `dial_session` returns
+/// ([`ProgressLine`]).
 ///
 /// With `rejoin_claim`, the Attach names its client id and presents its resume
 /// token, on this machine and on a server alike. The session hands that
@@ -4583,6 +4633,7 @@ fn dial_session(
             )
         }
         Home::Remote { server_address } => {
+            let mut dial_progress_line = ProgressLine::from_stderr();
             remote_client::dial_through_router_restart(RESTART_WINDOW_DURATION, || {
                 dial_remote(
                     server_address,
@@ -4595,6 +4646,7 @@ fn dial_session(
                     None,
                     false,
                     remote_link_timeout_ms,
+                    Some(&mut dial_progress_line),
                 )
             })
             .map_err(CliError::from)
@@ -4614,6 +4666,11 @@ fn dial_session(
 /// Example — a server saved as `work` at `laptop.local:7654`, renamed `lab`
 /// and given a new secret with `koshi remote edit` after the viewer joined, is
 /// dialled with the new secret, and a refusal names `lab`.
+///
+/// `dial_progress_line`, when given, draws `connecting to <server>…` and
+/// `authenticating…` while the connection opens
+/// ([`remote_client::connect_saved_server`]), then `attaching…` while the
+/// session joins this client.
 ///
 /// # Errors
 /// [`DialError::Refused`] carrying [`CliError::Runtime`] with the text of the
@@ -4638,6 +4695,7 @@ fn dial_remote(
     painted_input_view: Option<PaintedInputView>,
     is_viewer_local_input_mode_on: bool,
     remote_link_timeout_ms: u32,
+    mut dial_progress_line: Option<&mut ProgressLine>,
 ) -> Result<JoinedSession, DialError> {
     let stored_saved_server =
         remote_client::find_saved_server_at_address(server_address).map_err(|lookup_error| {
@@ -4650,7 +4708,11 @@ fn dial_remote(
         None,
         Some(remote_client::JOIN_TIMEOUT_DURATION),
         None,
+        dial_progress_line.as_deref_mut(),
     )?;
+    if let Some(dial_progress_line) = dial_progress_line {
+        dial_progress_line.show_text(&format_dial_stage_text(DialStage::Attaching));
+    }
     join_remote_session(
         remote_link,
         &saved_server.server_address,
@@ -4997,6 +5059,7 @@ fn reconnect_after_restart(
                     painted_input_view,
                     is_viewer_local_input_mode_on,
                     remote_link_timeout_ms,
+                    None,
                 )
             },
             restart_deadline,
@@ -5386,8 +5449,10 @@ enum HeldInput {
 /// [`Client::handle_outer_terminal_focus_change`], the same as while the link
 /// is up, and is not sent: the next connection sends the last report.
 /// `client`'s link status follows the stretch and is [`LinkStatus::Linked`]
-/// again when this returns; a join draws the screen once more without the
-/// tag.
+/// again when this returns. A restart rejoin draws the screen once more with
+/// no link tag. A redial that joins draws it with `RECONNECTED`, which stays
+/// for [`RECONNECTED_TAG_DURATION`](crate::RECONNECTED_TAG_DURATION)
+/// ([`Client::show_reconnected_tag`]).
 ///
 /// # Errors
 /// [`AttachmentEnding::TerminalGone`] when this terminal hangs up.
@@ -5496,6 +5561,9 @@ fn run_without_link<B: Backend, W: Write>(
             }
             Incoming::DownloadAttemptEnded(ended_download_attempt) => {
                 uplink.handle_ended_download_attempt(client, *ended_download_attempt);
+            }
+            Incoming::ConfigFilesRead(config_files_read) => {
+                viewer_config_watch::apply_config_files_read(client, *config_files_read);
             }
             Incoming::RejoinAnswer(rejoin_answer) => match rejoin_answer {
                 RejoinAnswer::Joined(joined_session_guard) => {
@@ -5663,6 +5731,9 @@ fn run_without_link<B: Backend, W: Write>(
     };
     client.set_link_status(LinkStatus::Linked);
     let joined_session = rejoin_result?;
+    if let LinkRecovery::Redial(_) = link_recovery {
+        client.show_reconnected_tag(Instant::now());
+    }
     screen.refresh(client, active_tab_id);
     let held_inputs = match link_recovery {
         LinkRecovery::RestartRejoin {

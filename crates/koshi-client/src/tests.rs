@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 
 use koshi_config::hints::{KeyMatch, KeymapHints};
 use koshi_config::key::Leader;
-use koshi_config::layer::{PartialColorPalette, PartialLayoutDefaults};
+use koshi_config::layer::{
+    PartialColorPalette, PartialKeybindingsConfig, PartialKoshiConfig, PartialLayoutDefaults,
+    PartialThemeConfig,
+};
 use koshi_config::types::{
     BoundAction, KeybindingsConfig, ModeBindings, ModeName, RgbColor, WheelScroll,
 };
@@ -45,6 +48,30 @@ use super::*;
 use crate::input::InputReadStamp;
 
 pub(crate) use koshi_test_support::fixtures::build_key_input_for_chord;
+
+/// A reading of the viewer's config files that gives each `Some` layer as a
+/// file that parsed, and each `None` as an absent file.
+pub(crate) fn build_viewer_config_reading(
+    app_config_layer: Option<PartialKoshiConfig>,
+    theme_config_layer: Option<PartialThemeConfig>,
+    keybindings_config_layer: Option<PartialKeybindingsConfig>,
+) -> ViewerConfigReading {
+    ViewerConfigReading {
+        app_config_reading: match app_config_layer {
+            Some(app_config_layer) => ConfigFileReading::Parsed(app_config_layer),
+            None => ConfigFileReading::Absent,
+        },
+        theme_config_reading: match theme_config_layer {
+            Some(theme_config_layer) => ConfigFileReading::Parsed(theme_config_layer),
+            None => ConfigFileReading::Absent,
+        },
+        keybindings_config_reading: match keybindings_config_layer {
+            Some(keybindings_config_layer) => ConfigFileReading::Parsed(keybindings_config_layer),
+            None => ConfigFileReading::Absent,
+        },
+        ..ViewerConfigReading::default()
+    }
+}
 
 /// How long a test thread sleeps between two checks of a condition another
 /// thread makes true.
@@ -84,6 +111,7 @@ pub(crate) fn create_session_with_attached_client(
         None,
         tab_id,
         None,
+        true,
         std::time::SystemTime::UNIX_EPOCH,
         ClientOrigin::Local { is_same_user: true },
         None,
@@ -1539,7 +1567,11 @@ fn a_stale_placement_rejection_does_not_clear_a_new_confirmation() {
 /// A client that read a theme file painting the focused border `color`.
 fn build_client_with_focused_border(color: RgbColor) -> Client {
     let mut client = build_test_client();
-    client.load_startup_config(None, Some(build_focused_border_theme(color)), None);
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
+        None,
+        Some(build_focused_border_theme(color)),
+        None,
+    ));
     client
 }
 
@@ -1695,7 +1727,7 @@ fn a_theme_file_recolors_the_chrome_the_next_frame_paints_with() {
 fn a_theme_files_name_reaches_the_viewers_settings() {
     let mut client = build_test_client();
 
-    client.load_startup_config(
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
         None,
         Some(PartialThemeConfig {
             theme_name: Some("midnight".to_owned()),
@@ -1705,7 +1737,7 @@ fn a_theme_files_name_reaches_the_viewers_settings() {
             }),
         }),
         None,
-    );
+    ));
 
     assert_eq!(client.get_client_config().theme.theme_name, "midnight");
     assert_eq!(
@@ -1733,7 +1765,7 @@ fn koshi_kdls_viewer_owned_sections_reach_the_viewers_settings() {
         "the built-in default"
     );
 
-    client.load_startup_config(
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
         Some(PartialKoshiConfig {
             layout: Some(PartialLayoutDefaults {
                 new_pane_direction: Some(Direction::Down),
@@ -1747,7 +1779,7 @@ fn koshi_kdls_viewer_owned_sections_reach_the_viewers_settings() {
         }),
         None,
         None,
-    );
+    ));
 
     assert_eq!(
         client.get_client_config().layout.new_pane_direction,
@@ -1765,16 +1797,16 @@ fn the_last_load_wins_when_settings_are_read_twice() {
     // The colors a frame paints with come from the newest settings.
     let mut client = build_test_client();
 
-    client.load_startup_config(
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
         None,
         Some(build_focused_border_theme(RgbColor::from_channels(1, 1, 1))),
         None,
-    );
-    client.load_startup_config(
+    ));
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
         None,
         Some(build_focused_border_theme(RgbColor::from_channels(2, 2, 2))),
         None,
-    );
+    ));
 
     assert_eq!(
         client.get_theme().focused_border_color,
@@ -1789,7 +1821,8 @@ fn loading_no_files_at_all_leaves_the_built_in_settings() {
     let mut client = build_test_client();
     let original_theme = *client.get_theme();
 
-    let keymap_conflict_report = client.load_startup_config(None, None, None);
+    let keymap_conflict_report =
+        client.apply_config_reading(crate::tests::build_viewer_config_reading(None, None, None));
 
     assert_eq!(
         keymap_conflict_report, None,
@@ -1804,7 +1837,7 @@ fn extreme_palette_values_survive_the_round_trip() {
     // Black and white map through the palette unchanged.
     let mut client = build_test_client();
 
-    client.load_startup_config(
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
         None,
         Some(PartialThemeConfig {
             theme_name: None,
@@ -1817,7 +1850,7 @@ fn extreme_palette_values_survive_the_round_trip() {
             }),
         }),
         None,
-    );
+    ));
 
     assert_eq!(
         client.get_theme().focused_border_color,
@@ -1860,8 +1893,9 @@ fn an_applied_keybinding_file_swaps_the_keymap_and_drops_an_open_sequence() {
         )))
     );
 
-    let keymap_conflict_report =
-        client.load_startup_config(None, None, Some(build_ctrl_y_keybindings()));
+    let keymap_conflict_report = client.apply_config_reading(
+        crate::tests::build_viewer_config_reading(None, None, Some(build_ctrl_y_keybindings())),
+    );
 
     assert_eq!(
         keymap_conflict_report
@@ -1901,14 +1935,14 @@ fn a_keybinding_file_can_move_the_leader_the_defaults_hang_off() {
             .has_longer_key_sequence
     );
 
-    client.load_startup_config(
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
         None,
         None,
         Some(PartialKeybindingsConfig {
             leader: Some(Leader::Modifiers(BindingModifierFlags::ALT)),
             ..PartialKeybindingsConfig::default()
         }),
-    );
+    ));
 
     assert!(
         client
@@ -1934,14 +1968,15 @@ fn a_refused_keybinding_file_leaves_both_the_keymap_and_the_settings_on_the_buil
         Key::Char('p'),
     ));
 
-    let keymap_conflict_report = client.load_startup_config(
-        None,
-        None,
-        Some(PartialKeybindingsConfig {
-            maximum_chord_depth: Some(0),
-            ..PartialKeybindingsConfig::default()
-        }),
-    );
+    let keymap_conflict_report =
+        client.apply_config_reading(crate::tests::build_viewer_config_reading(
+            None,
+            None,
+            Some(PartialKeybindingsConfig {
+                maximum_chord_depth: Some(0),
+                ..PartialKeybindingsConfig::default()
+            }),
+        ));
 
     assert_eq!(
         keymap_conflict_report
@@ -1972,14 +2007,14 @@ fn a_refused_keybinding_file_leaves_an_open_sequence_alone() {
         build_input_read_stamp(Instant::now()),
     );
 
-    client.load_startup_config(
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
         None,
         None,
         Some(PartialKeybindingsConfig {
             maximum_chord_depth: Some(0),
             ..PartialKeybindingsConfig::default()
         }),
-    );
+    ));
 
     assert_eq!(
         client
@@ -2001,16 +2036,17 @@ fn a_good_keybinding_file_still_applies_after_a_refused_one() {
         Key::Char('y'),
     ));
 
-    client.load_startup_config(
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
         None,
         None,
         Some(PartialKeybindingsConfig {
             maximum_chord_depth: Some(0),
             ..PartialKeybindingsConfig::default()
         }),
+    ));
+    let keymap_conflict_report = client.apply_config_reading(
+        crate::tests::build_viewer_config_reading(None, None, Some(build_ctrl_y_keybindings())),
     );
-    let keymap_conflict_report =
-        client.load_startup_config(None, None, Some(build_ctrl_y_keybindings()));
 
     assert_eq!(
         keymap_conflict_report
@@ -2033,7 +2069,7 @@ fn a_keybinding_file_cannot_smuggle_colors_in_through_koshi_kdl() {
     // the client paints the built-in palette.
     let mut client = build_test_client();
 
-    client.load_startup_config(
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
         Some(PartialKoshiConfig {
             theme: Some(PartialThemeConfig {
                 theme_name: Some("smuggled".to_owned()),
@@ -2046,7 +2082,7 @@ fn a_keybinding_file_cannot_smuggle_colors_in_through_koshi_kdl() {
         }),
         None,
         None,
-    );
+    ));
 
     assert_eq!(*client.get_theme(), Theme::default());
     assert_eq!(
@@ -2071,14 +2107,15 @@ fn a_keybinding_file_without_a_pane_placement_cancel_binding_is_refused() {
     );
     let mut client = build_test_client();
 
-    let keymap_conflict_report = client.load_startup_config(
-        None,
-        None,
-        Some(PartialKeybindingsConfig {
-            mode_bindings_by_name: Some(mode_bindings_by_name),
-            ..PartialKeybindingsConfig::default()
-        }),
-    );
+    let keymap_conflict_report =
+        client.apply_config_reading(crate::tests::build_viewer_config_reading(
+            None,
+            None,
+            Some(PartialKeybindingsConfig {
+                mode_bindings_by_name: Some(mode_bindings_by_name),
+                ..PartialKeybindingsConfig::default()
+            }),
+        ));
 
     let conflict_report = keymap_conflict_report.expect("a keybinding file was given");
     assert_eq!(
@@ -2121,14 +2158,15 @@ fn a_refused_keybinding_file_keeps_the_reserved_unlock_firing() {
         },
     );
 
-    let keymap_conflict_report = client.load_startup_config(
-        None,
-        None,
-        Some(PartialKeybindingsConfig {
-            mode_bindings_by_name: Some(mode_bindings_by_name),
-            ..PartialKeybindingsConfig::default()
-        }),
-    );
+    let keymap_conflict_report =
+        client.apply_config_reading(crate::tests::build_viewer_config_reading(
+            None,
+            None,
+            Some(PartialKeybindingsConfig {
+                mode_bindings_by_name: Some(mode_bindings_by_name),
+                ..PartialKeybindingsConfig::default()
+            }),
+        ));
 
     assert_eq!(
         keymap_conflict_report
@@ -2151,14 +2189,14 @@ fn a_refused_keybinding_file_still_applies_the_theme_beside_it() {
     // the theme file applied.
     let mut client = build_test_client();
 
-    client.load_startup_config(
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
         None,
         Some(build_focused_border_theme(RgbColor::from_channels(4, 5, 6))),
         Some(PartialKeybindingsConfig {
             maximum_chord_depth: Some(0),
             ..PartialKeybindingsConfig::default()
         }),
-    );
+    ));
 
     assert_eq!(
         client.get_theme().focused_border_color,
@@ -2174,7 +2212,11 @@ fn a_second_keybinding_file_fully_replaces_the_firsts_bindings() {
         Key::Char('y'),
     ));
 
-    client.load_startup_config(None, None, Some(build_ctrl_y_keybindings()));
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
+        None,
+        None,
+        Some(build_ctrl_y_keybindings()),
+    ));
     assert_eq!(
         client
             .keymap_catalog
@@ -2183,7 +2225,11 @@ fn a_second_keybinding_file_fully_replaces_the_firsts_bindings() {
         Some(build_core_bound_action("new-tab"))
     );
 
-    client.load_startup_config(None, None, Some(PartialKeybindingsConfig::default()));
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
+        None,
+        None,
+        Some(PartialKeybindingsConfig::default()),
+    ));
 
     assert_eq!(
         client
@@ -2205,7 +2251,11 @@ fn a_second_startup_load_with_no_keybinding_file_resets_the_keymap_to_the_built_
         Key::Char('y'),
     ));
 
-    client.load_startup_config(None, None, Some(build_ctrl_y_keybindings()));
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
+        None,
+        None,
+        Some(build_ctrl_y_keybindings()),
+    ));
     assert_eq!(
         client
             .keymap_catalog
@@ -2214,7 +2264,8 @@ fn a_second_startup_load_with_no_keybinding_file_resets_the_keymap_to_the_built_
         Some(build_core_bound_action("new-tab"))
     );
 
-    let keymap_conflict_report = client.load_startup_config(None, None, None);
+    let keymap_conflict_report =
+        client.apply_config_reading(crate::tests::build_viewer_config_reading(None, None, None));
 
     assert_eq!(
         keymap_conflict_report, None,
@@ -2255,15 +2306,16 @@ fn a_low_chord_depth_drops_every_binding_longer_than_it() {
         },
     );
 
-    let keymap_conflict_report = client.load_startup_config(
-        None,
-        None,
-        Some(PartialKeybindingsConfig {
-            maximum_chord_depth: Some(1),
-            mode_bindings_by_name: Some(mode_bindings_by_name),
-            ..PartialKeybindingsConfig::default()
-        }),
-    );
+    let keymap_conflict_report =
+        client.apply_config_reading(crate::tests::build_viewer_config_reading(
+            None,
+            None,
+            Some(PartialKeybindingsConfig {
+                maximum_chord_depth: Some(1),
+                mode_bindings_by_name: Some(mode_bindings_by_name),
+                ..PartialKeybindingsConfig::default()
+            }),
+        ));
 
     // Depth 1 applies — with a warning naming the unreachable binding.
     assert_eq!(
@@ -2337,14 +2389,15 @@ fn a_keybinding_file_removes_a_default_binding_only_in_the_mode_that_declares_it
             removed_key_sequences,
         },
     );
-    let keymap_conflict_report = client.load_startup_config(
-        None,
-        None,
-        Some(PartialKeybindingsConfig {
-            mode_bindings_by_name: Some(mode_bindings_by_name),
-            ..PartialKeybindingsConfig::default()
-        }),
-    );
+    let keymap_conflict_report =
+        client.apply_config_reading(crate::tests::build_viewer_config_reading(
+            None,
+            None,
+            Some(PartialKeybindingsConfig {
+                mode_bindings_by_name: Some(mode_bindings_by_name),
+                ..PartialKeybindingsConfig::default()
+            }),
+        ));
 
     assert_eq!(
         keymap_conflict_report
@@ -2626,6 +2679,37 @@ fn the_link_status_shows_on_the_chrome_the_viewer_paints() {
             .link_status,
         LinkStatus::Linked
     );
+
+    let joined_at = Instant::now();
+    client.show_reconnected_tag(joined_at);
+    let is_reconnected_tag_shown = |client: &Client| {
+        client
+            .build_viewer_chrome(
+                active_tab_id,
+                &CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0),
+            )
+            .is_reconnected_tag_shown
+    };
+    assert!(is_reconnected_tag_shown(&client));
+    assert_eq!(
+        client.compute_next_reconnected_tag_wakeup(joined_at),
+        Some(Duration::from_secs(2))
+    );
+    client.hide_expired_reconnected_tag(joined_at + Duration::from_millis(1999));
+    assert!(is_reconnected_tag_shown(&client), "the tag stays 2 seconds");
+    client.hide_expired_reconnected_tag(joined_at + Duration::from_secs(2));
+    assert!(
+        !is_reconnected_tag_shown(&client),
+        "the tag goes at 2 seconds"
+    );
+    assert_eq!(client.compute_next_reconnected_tag_wakeup(joined_at), None);
+
+    client.show_reconnected_tag(joined_at);
+    client.set_link_status(LinkStatus::Redialing(reconnecting_state));
+    assert!(
+        !is_reconnected_tag_shown(&client),
+        "a link drop takes the tag away"
+    );
 }
 
 #[test]
@@ -2862,7 +2946,7 @@ fn list_notification_entries(
         .list_merged_entries()
         .map(|notification_entry| {
             (
-                notification_entry.source,
+                notification_entry.source.clone(),
                 notification_entry.severity,
                 notification_entry.text.clone(),
                 notification_entry.repeat_count,
