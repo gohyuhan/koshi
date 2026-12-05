@@ -84,7 +84,6 @@ pub(crate) fn process_terminal_bytes(terminal_state: &mut TerminalState, input_b
     osc_reader.process_terminal_bytes(input_bytes);
     terminal_state.queue_osc_texts(osc_reader.take_osc_texts());
     let mut single_character_state = terminal_state.clone();
-    single_character_state.refill_repeat_cell_count(input_bytes.len());
     let mut single_character_parser =
         vte::Parser::<{ crate::engine::OSC_BUFFER_BYTE_CAPACITY }>::new_with_size();
     single_character_parser.advance(&mut single_character_state, input_bytes);
@@ -166,7 +165,7 @@ fn state_missing_any_field_the_writer_emits_is_refused() {
         .keys()
         .cloned()
         .collect();
-    assert_eq!(serialized_field_names.len(), 32);
+    assert_eq!(serialized_field_names.len(), 31);
 
     for serialized_field_name in serialized_field_names {
         let mut incomplete_state = serialized_state.clone();
@@ -3299,7 +3298,6 @@ fn a_terminal_state_in_insert_mode_round_trips_through_the_current_shape() {
         row_count: 2,
     });
     process_terminal_bytes(&mut terminal_state, b"ab\x1b[4h");
-    terminal_state.remaining_repeat_cell_count = 12_345;
     let terminal_state_json =
         serde_json::to_string(&terminal_state).expect("the terminal state serializes");
 

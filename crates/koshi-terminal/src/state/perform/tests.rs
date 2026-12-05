@@ -426,22 +426,32 @@ fn rep_prints_nothing_after_a_hard_reset() {
 }
 
 #[test]
-fn rep_stops_when_the_repeat_cell_count_runs_out() {
-    let mut terminal_state = build_terminal_state(10, 2);
-    terminal_state.remaining_repeat_cell_count = 0;
-    process_terminal_bytes(&mut terminal_state, b"A");
-    process_terminal_bytes(&mut terminal_state, b"\x1b[10b");
-    assert_eq!(get_row_text(&terminal_state, 0), "AAAAAAA   ");
-    assert_eq!(terminal_state.get_active_cursor().column, 7);
+fn rep_keeps_a_repeat_that_fits_a_row() {
+    let mut terminal_state = build_terminal_state(80, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1b[78bB");
+    assert_eq!(
+        get_row_text(&terminal_state, 0),
+        format!("{}B", "A".repeat(79))
+    );
+    assert_eq!(terminal_state.get_active_cursor().column, 79);
+}
+
+#[test]
+fn rep_stops_at_one_row_of_cells() {
+    let mut terminal_state = build_terminal_state(6, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1b[10bB");
+    assert_eq!(get_row_text(&terminal_state, 0), "AAAAAA");
+    assert_eq!(get_row_text(&terminal_state, 1), "AB    ");
 }
 
 #[test]
 fn rep_counts_a_wide_character_as_two_cells() {
-    let mut terminal_state = build_terminal_state(12, 2);
-    terminal_state.remaining_repeat_cell_count = 0;
+    let mut terminal_state = build_terminal_state(6, 2);
     process_terminal_bytes(&mut terminal_state, "你".as_bytes());
     process_terminal_bytes(&mut terminal_state, b"\x1b[5b");
-    assert_eq!(get_row_text(&terminal_state, 0), "你 你 你 你     ");
+    assert_eq!(get_row_text(&terminal_state, 0), "你 你 你 ");
+    assert_eq!(get_row_text(&terminal_state, 1), "你     ");
+    assert_eq!(terminal_state.get_active_cursor().column, 2);
 }
 
 #[test]

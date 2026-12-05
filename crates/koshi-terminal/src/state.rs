@@ -29,9 +29,6 @@ use std::sync::Arc;
 use koshi_core::process::PtySize;
 use koshi_core::program_status::{BlockedKind, ProgramStatusState};
 
-/// The most cells `REP` (`CSI Ps b`) may write before its count runs out.
-/// Each terminal input byte adds one cell, up to this count.
-pub const MAX_REPEAT_CELL_COUNT: usize = 256 * 1024;
 use koshi_sixel::{SixelGraphic, SixelPalette};
 
 use serde::de::Visitor;
@@ -341,9 +338,6 @@ pub struct TerminalState {
     /// The character the last `print` call received, before the charset map.
     /// REP (`CSI Ps b`) prints it again.
     last_printed_character: Option<char>,
-    /// Cells `REP` may still write. Each input byte adds one cell, up to
-    /// [`MAX_REPEAT_CELL_COUNT`].
-    remaining_repeat_cell_count: usize,
     /// Bytes queued for the running app in answer to its device queries
     /// (DA/DSR/DECRQM). The performer appends replies here; the runtime drains
     /// them via `take_device_query_replies` and writes them back into the pane's PTY.
@@ -385,7 +379,6 @@ struct TerminalStateSerializeFields<'a> {
     cluster: &'a String,
     cluster_base: &'a Option<(u16, u16)>,
     last_printed_character: Option<char>,
-    remaining_repeat_cell_count: usize,
 }
 
 impl Serialize for TerminalState {
@@ -463,7 +456,6 @@ impl Serialize for TerminalState {
             cluster: &self.cluster,
             cluster_base: &self.cluster_base,
             last_printed_character: self.last_printed_character,
-            remaining_repeat_cell_count: self.remaining_repeat_cell_count,
         }
         .serialize(serializer)
     }
@@ -500,7 +492,6 @@ struct TerminalStateFields {
     cluster: String,
     cluster_base: Option<(u16, u16)>,
     last_printed_character: Option<char>,
-    remaining_repeat_cell_count: usize,
 }
 
 struct RawTerminalStateFields {
@@ -535,7 +526,6 @@ struct RawTerminalStateFields {
     cluster: String,
     cluster_base: Option<(u16, u16)>,
     last_printed_character: Option<char>,
-    remaining_repeat_cell_count: usize,
 }
 
 #[derive(Debug)]
@@ -631,7 +621,6 @@ enum RawTerminalStateField {
     Cluster,
     ClusterBase,
     LastPrintedCharacter,
-    RemainingRepeatCellCount,
     Other,
 }
 
@@ -687,9 +676,6 @@ impl<'de> Deserialize<'de> for RawTerminalStateField {
                     "cluster" => RawTerminalStateField::Cluster,
                     "cluster_base" => RawTerminalStateField::ClusterBase,
                     "last_printed_character" => RawTerminalStateField::LastPrintedCharacter,
-                    "remaining_repeat_cell_count" => {
-                        RawTerminalStateField::RemainingRepeatCellCount
-                    }
                     _ => RawTerminalStateField::Other,
                 })
             }
@@ -760,7 +746,6 @@ impl<'de> Visitor<'de> for RawTerminalStateVisitor<'_> {
         let mut cluster = None;
         let mut cluster_base = None;
         let mut last_printed_character = None;
-        let mut remaining_repeat_cell_count = None;
 
         while let Some(terminal_state_field) = map_access.next_key::<RawTerminalStateField>()? {
             match terminal_state_field {
@@ -990,14 +975,6 @@ impl<'de> Visitor<'de> for RawTerminalStateVisitor<'_> {
                     }
                     last_printed_character = Some(map_access.next_value()?);
                 }
-                RawTerminalStateField::RemainingRepeatCellCount => {
-                    if remaining_repeat_cell_count.is_some() {
-                        return Err(serde::de::Error::duplicate_field(
-                            "remaining_repeat_cell_count",
-                        ));
-                    }
-                    remaining_repeat_cell_count = Some(map_access.next_value()?);
-                }
                 RawTerminalStateField::Other => {
                     let _: serde::de::IgnoredAny = map_access.next_value()?;
                 }
@@ -1060,8 +1037,6 @@ impl<'de> Visitor<'de> for RawTerminalStateVisitor<'_> {
                 .ok_or_else(|| serde::de::Error::missing_field("cluster_base"))?,
             last_printed_character: last_printed_character
                 .ok_or_else(|| serde::de::Error::missing_field("last_printed_character"))?,
-            remaining_repeat_cell_count: remaining_repeat_cell_count
-                .ok_or_else(|| serde::de::Error::missing_field("remaining_repeat_cell_count"))?,
         })
     }
 }
@@ -1156,7 +1131,6 @@ impl TerminalStateFields {
             cluster: serialized_terminal_state.cluster,
             cluster_base: serialized_terminal_state.cluster_base,
             last_printed_character: serialized_terminal_state.last_printed_character,
-            remaining_repeat_cell_count: serialized_terminal_state.remaining_repeat_cell_count,
         })
     }
 }
@@ -1277,7 +1251,6 @@ impl TerminalState {
             cluster: fields.cluster,
             cluster_base: fields.cluster_base,
             last_printed_character: fields.last_printed_character,
-            remaining_repeat_cell_count: fields.remaining_repeat_cell_count,
             device_query_replies: Vec::new(),
         };
         terminal_state
@@ -1471,7 +1444,6 @@ impl TerminalState {
             cluster: String::new(),
             cluster_base: None,
             last_printed_character: None,
-            remaining_repeat_cell_count: MAX_REPEAT_CELL_COUNT,
             device_query_replies: Vec::new(),
         }
     }
@@ -1845,15 +1817,6 @@ impl TerminalState {
             return;
         }
         self.program_facts.push(program_fact);
-    }
-
-    /// Add one `REP` cell for each byte of input that is about to reach the
-    /// parser, up to [`MAX_REPEAT_CELL_COUNT`].
-    pub(crate) fn refill_repeat_cell_count(&mut self, input_byte_count: usize) {
-        self.remaining_repeat_cell_count = self
-            .remaining_repeat_cell_count
-            .saturating_add(input_byte_count)
-            .min(MAX_REPEAT_CELL_COUNT);
     }
 
     /// Drain the queued device-query replies (DA/DSR/DECRQM answers), leaving

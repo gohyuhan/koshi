@@ -20,7 +20,7 @@ use koshi_terminal::engine::{
     GraphicsEvent, GraphicsTransportState, ResumeFormat5SynchronizedOutputTransport,
 };
 use koshi_terminal::state::ResumeFormat4TerminalState;
-use koshi_terminal::state::{TerminalState, MAX_REPEAT_CELL_COUNT};
+use koshi_terminal::state::TerminalState;
 
 use super::{
     CarriedPaneState, CarriedQuit, ResumeBody, RESUME_FORMAT,
@@ -784,7 +784,7 @@ fn migrate_previous_pane_json(
             "body.carried_pane_state_by_pane_id.{pane_id_text} is missing"
         ))
     })?;
-    insert_missing_terminal_state_fields(migrated_pane, pane_id_text)?;
+    insert_last_printed_character(migrated_pane, pane_id_text)?;
     let mut migrated_pane_bytes = Vec::new();
     write_migrated_json(
         &mut migrated_pane_bytes,
@@ -807,7 +807,7 @@ fn add_last_printed_character_to_pane_state(
         .map_err(|parse_error| {
             build_invalid_resume_error(format!("pane {pane_id_text} is unreadable: {parse_error}"))
         })?;
-    insert_missing_terminal_state_fields(&mut pane_state_json, pane_id_text)?;
+    insert_last_printed_character(&mut pane_state_json, pane_id_text)?;
     let mut pane_state_bytes = Vec::new();
     write_migrated_json(
         &mut pane_state_bytes,
@@ -821,7 +821,7 @@ fn add_last_printed_character_to_pane_state(
 
 /// Adds the last printed character that resume format 6 carries to the
 /// terminal state of `pane_state`, when that state holds none.
-fn insert_missing_terminal_state_fields(
+fn insert_last_printed_character(
     pane_state: &mut Value,
     pane_id_text: &str,
 ) -> Result<(), StorageError> {
@@ -836,9 +836,6 @@ fn insert_missing_terminal_state_fields(
     terminal_state_object
         .entry("last_printed_character".to_string())
         .or_insert(Value::Null);
-    terminal_state_object
-        .entry("remaining_repeat_cell_count".to_string())
-        .or_insert(Value::from(MAX_REPEAT_CELL_COUNT));
     Ok(())
 }
 

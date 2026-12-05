@@ -533,7 +533,7 @@ impl vte::Perform for TerminalState {
                 self.clear_wrap_latch();
             }
             // REP — repeat the preceding graphic character Ps times, up to
-            // the remaining repeat cell count.
+            // one row of cells.
             'b' => {
                 let Some(last_printed_character) = self.last_printed_character else {
                     return;
@@ -544,9 +544,10 @@ impl vte::Perform for TerminalState {
                 else {
                     return;
                 };
+                let (first_column_index, last_column_index) = self.get_horizontal_wrap_bounds();
+                let row_cell_count = usize::from(last_column_index - first_column_index + 1);
                 let repeat_count = usize::from(get_cursor_move_count(csi_parameters))
-                    .min(self.remaining_repeat_cell_count / character_cell_count);
-                self.remaining_repeat_cell_count -= repeat_count * character_cell_count;
+                    .min(row_cell_count / character_cell_count);
                 for _ in 0..repeat_count {
                     self.print(last_printed_character);
                 }
