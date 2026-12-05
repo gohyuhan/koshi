@@ -1,7 +1,8 @@
 //! Integration tests for multiple clients attached to one session: what size
-//! the tab they share gives its panes, how a client viewing another tab is
-//! left out of that size, what the larger client is shown when the shared size
-//! is smaller than its own terminal, whose lock mode a lock command changes,
+//! each client's own pane area gives the tab's panes, how a client viewing
+//! another tab stays out of that size, what a client is shown when its pane
+//! area is smaller than the tab's tree needs, whose lock mode a lock command
+//! changes,
 //! which pane cell a mouse press names for the client that sent it, what a
 //! client moving to another session leaves behind here, when the last client
 //! moving away closes the session it left, and the pane each other client
@@ -686,8 +687,8 @@ fn each_client_sees_the_tab_at_its_own_size() {
                 LARGE_PANE_VIEWPORT_SIZE
             );
 
-            // The tab holds one pane, solved at origin (0, 0) over the shared size,
-            // with its content inside a 1-cell border.
+            // The tab holds one pane, solved at origin (0, 0) over this client's
+            // own size, with its content inside a 1-cell border.
             assert_eq!(
                 painted_frame
                     .session_snapshot

@@ -13119,8 +13119,8 @@ fn new_tab_reflows_the_vacated_tab_for_its_remaining_viewer() {
     register_pane_record(&mut session, existing_pane_id);
     register_session_tab(&mut session, existing_tab_id, existing_pane_id);
 
-    // The moving client is the 40x10 size constraint on the shared tab; the
-    // remaining client views it at the full 80x24.
+    // The moving client constrains the split at 40x10 while both viewers draw
+    // it; the remaining client views it at the full 80x24.
     let moving_client_id = ClientId::new();
     let mut moving_client = Client::from_attachment(
         moving_client_id,
@@ -13148,8 +13148,8 @@ fn new_tab_reflows_the_vacated_tab_for_its_remaining_viewer() {
     let session_id = session.session_id;
     runtime.session_by_id.insert(session_id, session);
 
-    // Split the shared tab so it holds a live PTY sized to the 40x10
-    // constraint: chrome leaves 40x8; half-columns yield 18x6 content.
+    // Split the tab so it fits both viewers. The 40x10 viewer leaves 40x8
+    // after chrome; half-columns yield 18x6 content.
     runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(remaining_client_id),
         Command::NewPane(build_new_pane_args()),
@@ -15073,6 +15073,96 @@ fn toggle_fullscreen_below_the_pane_floor_is_rejected() {
     assert_eq!(
         get_client_layout_mode(&runtime, session_id, client_id, tab_id),
         LayoutMode::Tiled
+    );
+}
+
+#[test]
+fn toggle_fullscreen_uses_the_acting_clients_pane_area() {
+    let (mut runtime, _runtime_event_sender) = build_runtime();
+    let tab_id = TabId::new();
+    let pane_ids = [PaneId::new(), PaneId::new(), PaneId::new()];
+    let mut session = build_bare_session(SessionId::new());
+    for pane_id in pane_ids {
+        register_pane_record(&mut session, pane_id);
+    }
+    register_session_tab(&mut session, tab_id, pane_ids[0]);
+    let _ = session.update_tab_layout(
+        tab_id,
+        LayoutNode::Split(SplitNode::with_equal_weights(
+            SplitDirection::Horizontal,
+            pane_ids.iter().copied().map(LayoutNode::Pane).collect(),
+        )),
+    );
+    runtime.config.pane.minimum_column_count = 4;
+    let pane_sizing = runtime.get_pane_sizing();
+    let _ = session.update_pane_sizing(pane_sizing);
+
+    let large_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        large_client_id,
+        tab_id,
+        Size {
+            column_count: 120,
+            row_count: 42,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 120,
+            row_count: 40,
+        })),
+        Some(pane_ids[2]),
+    );
+    let small_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        small_client_id,
+        tab_id,
+        Size {
+            column_count: 4,
+            row_count: 3,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 4,
+            row_count: 1,
+        })),
+        Some(pane_ids[0]),
+    );
+    let session_id = session.session_id;
+    let small_solve = session
+        .compute_client_solve(
+            session
+                .clients
+                .get_client_by_id(small_client_id)
+                .expect("small client"),
+            tab_id,
+        )
+        .expect("small solve");
+    assert!(small_solve.suppressed_pane_ids.contains(&pane_ids[2]));
+    let large_solve = session
+        .compute_client_solve(
+            session
+                .clients
+                .get_client_by_id(large_client_id)
+                .expect("large client"),
+            tab_id,
+        )
+        .expect("large solve");
+    assert!(!large_solve.suppressed_pane_ids.contains(&pane_ids[2]));
+    runtime.session_by_id.insert(session_id, session);
+
+    let command_envelope = build_command_envelope(
+        CommandSource::from_key_binding(large_client_id),
+        Command::TogglePaneFullscreen,
+    );
+    match runtime.dispatch(command_envelope) {
+        CommandResult::Ok { .. } => {}
+        unexpected_result => panic!("expected Ok, got {unexpected_result:?}"),
+    }
+    assert_eq!(
+        get_client_layout_mode(&runtime, session_id, large_client_id, tab_id),
+        LayoutMode::Fullscreen {
+            focused_pane_id: pane_ids[2]
+        }
     );
 }
 
@@ -18587,8 +18677,9 @@ fn a_larger_client_attach_changes_only_the_peer_list_of_an_existing_subscribers_
     let now = Instant::now();
     let _delivery_receiver = subscribe_and_push_first_frame(&mut runtime, genesis_client_id, now);
 
-    // A larger client attaches: the shared tab keeps its 80x24 size, so no
-    // PTY reflows. The genesis client's frame changes in its peer list alone.
+    // A larger client attaches: it solves the tab at its own 120x38, and the
+    // shared PTY keeps the genesis client's 80x22, so no PTY reflows. The
+    // genesis client's frame changes in its peer list alone.
     let larger_client_id = ClientId::new();
     runtime.handle_client_attach(
         session_id,

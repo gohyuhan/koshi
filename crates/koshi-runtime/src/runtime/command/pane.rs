@@ -2610,8 +2610,8 @@ impl Server {
     /// floating pane the client shows is minimized for it
     /// ([`apply_tiled_pane_focus`]). The zoom
     /// is a solve-time overlay: the tree is untouched, and toggling out
-    /// restores the prior layout. The tab must be viewed by at least one attached client, and a
-    /// tab size too small to show the pane at its content minimum rejects.
+    /// restores the prior layout. The acting client's pane area must show
+    /// the pane at its content minimum.
     /// Emits [`Event::LayoutChanged`] plus one [`Event::PtyResized`] per PTY
     /// whose solved size changed, then, on entry, one
     /// [`Event::FloatingPaneMinimizedChanged`] per floating pane minimized and the
@@ -2641,10 +2641,22 @@ impl Server {
         let pty_backend = Arc::clone(self.get_pty_backend());
 
         let tab_id = pane_target.tab_id;
-        // A tab that no attached client contributes a pane area to is refused.
-        let (session, tab_size) =
-            self.resolve_session_and_tab_size(pane_target.session_id, tab_id)?;
+        let session = self
+            .session_by_id
+            .get_mut(&pane_target.session_id)
+            .ok_or_else(|| Rejection::from_reason(RejectReason::TargetNotFound))?;
         let client = Self::require_client(session, client_id)?;
+        // A tab that no attached client contributes a pane area to is refused.
+        if session.get_tab_size(tab_id).is_none() {
+            return Err(Rejection::from_reason_and_help(
+                RejectReason::InvalidState,
+                TAB_NOT_VIEWED_HELP,
+            ));
+        }
+        let client_pane_area = client.get_pane_area().unwrap_or(Size {
+            column_count: 0,
+            row_count: 0,
+        });
         let client_layout_mode = client.get_layout_mode(tab_id);
 
         // Flip this client's zoom. Entering solves the zoomed view first: a
@@ -2660,7 +2672,7 @@ impl Server {
                     .compute_layout_mode_solve(
                         LayoutAreaId::Tab(tab_id),
                         fullscreen_layout_mode,
-                        tab_size,
+                        client_pane_area,
                     )
                     .ok_or_else(|| Rejection::from_reason(RejectReason::TargetNotFound))?
                     .suppressed_pane_ids
