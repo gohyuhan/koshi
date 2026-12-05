@@ -2920,7 +2920,7 @@ impl Server {
     ) -> Result<(Size, Option<ClientId>), Rejection> {
         let build_no_room_rejection =
             || Rejection::from_reason_and_help(RejectReason::MinimumSize, NEW_PANE_NO_ROOM_HELP);
-        let fits = |tab_size: Size| {
+        let can_fit_candidate_layout = |tab_size: Size| {
             is_layout_within_rect(
                 candidate_layout_tree,
                 Rect::from_size_at_origin(tab_size),
@@ -2953,7 +2953,7 @@ impl Server {
             // the shared per-axis minimum; a starving designated client on a
             // tab nobody can size still has no room.
             if let Some(tab_size) = session.get_tab_size(tab_id) {
-                if !fits(tab_size) {
+                if !can_fit_candidate_layout(tab_size) {
                     return Err(build_no_room_rejection());
                 }
                 return Ok((tab_size, focus_client_id));
@@ -2971,14 +2971,14 @@ impl Server {
             let sole_client_area = sole_client
                 .get_pane_area()
                 .ok_or_else(build_no_room_rejection)?;
-            if !fits(sole_client_area) {
+            if !can_fit_candidate_layout(sole_client_area) {
                 return Err(build_no_room_rejection());
             }
             return Ok((sole_client_area, Some(sole_client.get_client_id())));
         }
 
         for viewer_area in &viewer_areas {
-            if !fits(*viewer_area) {
+            if !can_fit_candidate_layout(*viewer_area) {
                 return Err(build_no_room_rejection());
             }
         }
