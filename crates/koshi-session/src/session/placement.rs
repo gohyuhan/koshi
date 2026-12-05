@@ -344,7 +344,7 @@ fn find_lifted_tab_pane_rect(
     }
     let pane_area = client.get_pane_area()?;
     let tab = session.tabs.get(&tab_id)?;
-    let tab_size = tab.get_solved_tab_size();
+    let tab_size = pane_area;
     let client_solve = session.compute_client_solve(client, tab_id)?;
     let is_pane_on_stack_header = client_solve
         .stack_headers
@@ -552,7 +552,7 @@ fn find_insertion_under_rect_center(
     let pane_area = client.get_pane_area()?;
     let destination_tab_id = client.get_active_tab_id();
     let tab = session.tabs.get(&destination_tab_id)?;
-    let tab_size = tab.get_solved_tab_size();
+    let tab_size = pane_area;
     if tab_size.column_count == 0 || tab_size.row_count == 0 {
         return None;
     }
@@ -626,7 +626,7 @@ fn find_insertion_under_rect_center(
 ///    that has a history there, they go at its end. A
 ///    [`TiledPlacementTarget::Stack`] changes no other client's history.
 /// 5. The destination tab, then each tab a client of step 3 left, is solved
-///    again at its tab size ([`Session::update_tab_solve`]).
+///    again at its tab size ([`Session::refresh_tab_layout`]).
 /// 6. For a [`DockSource::Pane`], each client whose focused pane inside the
 ///    floating pane of step 1 was the pane focuses the pane that inherits it
 ///    there, ranked against the rect the pane held in that client's own view
@@ -803,7 +803,7 @@ pub fn commit_dock_placement(
     let left_tab_ids = moving_clients
         .iter()
         .map(|&(_, previous_tab_id, _, _)| previous_tab_id);
-    emitted_events.extend(update_tab_solves(
+    emitted_events.extend(refresh_tab_layouts(
         session,
         iter::once(destination_tab_id).chain(left_tab_ids),
     ));
@@ -836,7 +836,7 @@ pub fn commit_dock_placement(
 ///    is on the swapped pane follows it to the source tab in the same way.
 /// 3. The destination tab, the source tab, and each tab a client of step 2
 ///    left, are solved again at their tab sizes
-///    ([`Session::update_tab_solve`]).
+///    ([`Session::refresh_tab_layout`]).
 /// 4. Every client whose focus in a tab was on a pane that left it, and that
 ///    does not follow another pane into that tab, takes the inheriting focus
 ///    from its own focus history, ranked against the rect the departed pane
@@ -1019,7 +1019,7 @@ pub fn commit_cross_tab_placement(
         .chain(iter::once(source_tab_id))
         .chain(left_tab_ids)
         .filter(|&tab_id| !(is_source_tab_closing && tab_id == source_tab_id));
-    emitted_events.extend(update_tab_solves(session, solved_tab_ids));
+    emitted_events.extend(refresh_tab_layouts(session, solved_tab_ids));
     if !is_source_tab_closing {
         emitted_events.extend(repair_focus_after_pane_left(
             session,
@@ -1258,9 +1258,9 @@ fn move_client_onto_tiled_pane(
 }
 
 /// Solve each tab of `tab_ids` again at its tab size
-/// ([`Session::update_tab_solve`]), in the order listed, each tab once.
+/// ([`Session::refresh_tab_layout`]), in the order listed, each tab once.
 /// Returns the events of the solves.
-fn update_tab_solves(
+fn refresh_tab_layouts(
     session: &mut Session,
     tab_ids: impl IntoIterator<Item = TabId>,
 ) -> Vec<Event> {
@@ -1271,7 +1271,7 @@ fn update_tab_solves(
             continue;
         }
         solved_tab_ids.push(tab_id);
-        emitted_events.extend(session.update_tab_solve(tab_id));
+        emitted_events.extend(session.refresh_tab_layout(tab_id));
     }
     emitted_events
 }

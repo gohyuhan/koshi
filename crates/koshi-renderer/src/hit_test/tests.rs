@@ -472,6 +472,20 @@ fn a_left_region_shifts_the_pane_area_right() {
         ),
         Some(Point { column: 0, row: 0 })
     );
+    // A grid smaller than the content clamps a point in the letterbox to the
+    // grid's last cell.
+    assert_eq!(
+        compute_clamped_pane_cell_to_grid(
+            painted_mouse_frame.build_frame_layout(),
+            pane_id,
+            build_screen_point(90, 30),
+            Some(Size {
+                column_count: 20,
+                row_count: 5,
+            }),
+        ),
+        Some(Point { column: 19, row: 4 })
+    );
 }
 
 /// The blank column between two panes belongs to neither of them.

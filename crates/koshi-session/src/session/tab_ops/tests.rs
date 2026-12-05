@@ -20,9 +20,7 @@ use koshi_pane::pane::state::PaneRecord;
 use crate::client::ClientOrigin;
 use crate::error::SessionConsistencyError;
 use crate::session::lifecycle::SessionLifecycle;
-use crate::session::state::tests::{
-    build_default_floating_pane, build_empty_session, build_tab, TEST_TAB_SIZE,
-};
+use crate::session::state::tests::{build_default_floating_pane, build_empty_session, build_tab};
 
 const TEST_VIEWPORT_SIZE: Size = Size {
     column_count: 80,
@@ -141,7 +139,6 @@ fn commit_new_tab_registers_its_pane_and_emits_created_then_pane_created() {
         "logs".to_owned(),
         None,
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
 
     assert_eq!(previous_active_tab_id, None);
@@ -181,7 +178,6 @@ fn commit_new_tab_first_tab_transitions_the_session_to_running() {
         "first".to_owned(),
         None,
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
 
     assert_eq!(*session.get_lifecycle(), SessionLifecycle::Running);
@@ -197,7 +193,6 @@ fn commit_new_tab_after_the_first_leaves_the_session_running() {
         "first".to_owned(),
         None,
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
     assert_eq!(*session.get_lifecycle(), SessionLifecycle::Running);
 
@@ -208,7 +203,6 @@ fn commit_new_tab_after_the_first_leaves_the_session_running() {
         "second".to_owned(),
         None,
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
 
     assert_eq!(*session.get_lifecycle(), SessionLifecycle::Running);
@@ -230,7 +224,6 @@ fn commit_new_tab_on_a_stopping_session_leaves_it_stopping() {
         "logs".to_owned(),
         None,
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
 
     assert_eq!(*session.get_lifecycle(), SessionLifecycle::Stopping);
@@ -265,7 +258,6 @@ fn commit_new_tab_appends_after_existing_tabs() {
         "second".to_owned(),
         None,
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
 
     assert_eq!(session.tabs.len(), 2);
@@ -292,7 +284,6 @@ fn commit_new_tab_switches_the_focus_client_and_emits_focus_events() {
         "second".to_owned(),
         Some(client_id),
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
 
     assert_eq!(previous_active_tab_id, Some(existing_tab_id));
@@ -342,7 +333,6 @@ fn commit_new_tab_does_not_move_other_clients() {
         "second".to_owned(),
         Some(focused_client_id),
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
 
     assert_eq!(
@@ -384,7 +374,6 @@ fn commit_new_tab_with_a_stale_focus_client_moves_no_view() {
         "second".to_owned(),
         Some(ClientId::new()),
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
 
     assert_eq!(previous_active_tab_id, None);
@@ -432,7 +421,6 @@ fn commit_new_tab_records_the_new_pane_spec_on_the_root_pane() {
         "logs".to_owned(),
         None,
         new_pane_spec,
-        TEST_TAB_SIZE,
     );
 
     let pane_record = session.panes.get_pane_record_by_id(new_pane_id).unwrap();
@@ -1951,13 +1939,7 @@ fn commit_profile_tab_registers_every_pane_and_emits_created_events() {
         focused_leaf_index: 0,
     };
 
-    let emitted_events = commit_profile_tab(
-        &mut session,
-        tab_id,
-        profile_tab,
-        "dev".to_owned(),
-        TEST_TAB_SIZE,
-    );
+    let emitted_events = commit_profile_tab(&mut session, tab_id, profile_tab, "dev".to_owned());
 
     // The first tab moves the session from Starting to Running.
     assert_eq!(*session.get_lifecycle(), SessionLifecycle::Running);
@@ -2001,13 +1983,7 @@ fn commit_profile_tab_records_the_focus_leaf_as_the_tab_focus() {
         focused_leaf_index: 1,
     };
 
-    let _ = commit_profile_tab(
-        &mut session,
-        tab_id,
-        profile_tab,
-        "dev".to_owned(),
-        TEST_TAB_SIZE,
-    );
+    let _ = commit_profile_tab(&mut session, tab_id, profile_tab, "dev".to_owned());
 
     assert_eq!(session.tabs[&tab_id].list_focus_mru(), &[second_pane_id]);
 }
@@ -2025,7 +2001,6 @@ fn commit_profile_tab_out_of_range_focus_leaf_focuses_the_root_pane() {
         "code".to_owned(),
         None,
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
     let client_id = attach_client_on(&mut session, start_tab_id);
 
@@ -2038,13 +2013,7 @@ fn commit_profile_tab_out_of_range_focus_leaf_focuses_the_root_pane() {
         focused_leaf_index: 9, // out of range
     };
 
-    let _ = commit_profile_tab(
-        &mut session,
-        tab_id,
-        profile_tab,
-        "dev".to_owned(),
-        TEST_TAB_SIZE,
-    );
+    let _ = commit_profile_tab(&mut session, tab_id, profile_tab, "dev".to_owned());
 
     assert_eq!(session.tabs[&tab_id].list_focus_mru(), &[first_pane_id]);
     assert_eq!(session.tabs[&tab_id].get_tab_index(), 1);
@@ -2068,13 +2037,7 @@ fn commit_profile_tab_with_no_panes_panics() {
         focused_leaf_index: 0,
     };
 
-    let _ = commit_profile_tab(
-        &mut session,
-        TabId::new(),
-        profile_tab,
-        "dev".to_owned(),
-        TEST_TAB_SIZE,
-    );
+    let _ = commit_profile_tab(&mut session, TabId::new(), profile_tab, "dev".to_owned());
 }
 
 #[test]
@@ -2095,7 +2058,6 @@ fn a_new_tab_after_a_close_takes_the_freed_index_densely() {
         "d".to_owned(),
         None,
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
 
     assert_eq!(session.tabs[&new_tab_id].get_tab_index(), 2);
@@ -2235,7 +2197,6 @@ fn commit_new_tab_takes_over_the_input_from_a_focused_floating_pane() {
         "second".to_owned(),
         Some(client_id),
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
 
     assert_eq!(

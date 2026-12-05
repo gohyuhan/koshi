@@ -10,16 +10,15 @@
 //! ([`Session::compute_client_solve`]): its zoom, and in each stack the member
 //! its focus history opens. Two clients on one tab, one tiled and one with a
 //! pane fullscreen, give that tab two sets of rectangles in the same turn.
-//! The size is shared across those clients: the per-axis smallest pane area
-//! among the clients viewing the tab. A client that reported no pane area
-//! contributes its own terminal minus the two chrome rows; a client that
-//! reported
-//! [`PaneArea::Starving`](koshi_core::geometry::PaneArea::Starving)
-//! contributes none. An 80x24 and a 120x40 client, neither reporting a pane
-//! area, both solve against 80x22.
+//! Each client solves at its own pane area, its terminal minus the two chrome
+//! rows when it reports none. A client that reported
+//! [`PaneArea::Starving`](koshi_core::geometry::PaneArea::Starving) solves at
+//! `0x0` and draws the too-small overlay. An 80x24 and a 120x40 client, neither
+//! reporting a pane area, solve at 80x22 and 120x38.
 //!
 //! [`Session::compute_client_solve`]: koshi_session::session::state::Session::compute_client_solve
 
+use koshi_core::geometry::Size;
 use koshi_core::ids::TabId;
 use koshi_ipc::layout::{
     ClientFocus, FloatingPaneClientView, FloatingPaneLayout, FloatingPaneVisibility, SessionLayout,
@@ -60,42 +59,39 @@ impl Server {
         let tab_layouts = selected_tab_records
             .into_iter()
             .map(|tab_record| {
-                // One size per tab, not per client: `get_tab_size` answers the
-                // smallest pane area on each axis among the clients viewing
-                // the tab that have one, and it is `None` when no such client
-                // views the tab.
-                let solved_tabs = match session.get_tab_size(tab_record.get_tab_id()) {
-                    None => Vec::new(),
-                    Some(tab_size) => session
-                        .clients
-                        .list_attached_clients()
-                        .filter(|client_record| {
-                            client_record.get_active_tab_id() == tab_record.get_tab_id()
+                // Each viewing client solves the tab at its own pane area, and
+                // a client that has none solves at `0x0` for the overlay.
+                let solved_tabs = session
+                    .clients
+                    .list_attached_clients()
+                    .filter(|client_record| {
+                        client_record.get_active_tab_id() == tab_record.get_tab_id()
+                    })
+                    .filter_map(|client_record| {
+                        let layout_mode = client_record.get_layout_mode(tab_record.get_tab_id());
+                        let layout_solve =
+                            session.compute_client_solve(client_record, tab_record.get_tab_id())?;
+                        Some(SolvedTab {
+                            client_id: client_record.get_client_id(),
+                            viewport_size: client_record.get_pane_area().unwrap_or(Size {
+                                column_count: 0,
+                                row_count: 0,
+                            }),
+                            layout_mode,
+                            pane_rects: layout_solve
+                                .pane_rects
+                                .iter()
+                                .map(|&(pane_id, pane_rect)| SolvedPane {
+                                    pane_id,
+                                    outer_rect: pane_rect,
+                                })
+                                .collect(),
+                            suppressed_pane_ids: layout_solve.suppressed_pane_ids.clone(),
+                            is_every_pane_suppressed: layout_solve.is_every_pane_suppressed,
+                            stack_headers: layout_solve.stack_headers.clone(),
                         })
-                        .filter_map(|client_record| {
-                            let layout_mode =
-                                client_record.get_layout_mode(tab_record.get_tab_id());
-                            let layout_solve = session
-                                .compute_client_solve(client_record, tab_record.get_tab_id())?;
-                            Some(SolvedTab {
-                                client_id: client_record.get_client_id(),
-                                viewport_size: tab_size,
-                                layout_mode,
-                                pane_rects: layout_solve
-                                    .pane_rects
-                                    .iter()
-                                    .map(|&(pane_id, pane_rect)| SolvedPane {
-                                        pane_id,
-                                        outer_rect: pane_rect,
-                                    })
-                                    .collect(),
-                                suppressed_pane_ids: layout_solve.suppressed_pane_ids.clone(),
-                                is_every_pane_suppressed: layout_solve.is_every_pane_suppressed,
-                                stack_headers: layout_solve.stack_headers.clone(),
-                            })
-                        })
-                        .collect(),
-                };
+                    })
+                    .collect();
                 TabLayout {
                     tab_id: tab_record.get_tab_id(),
                     tab_name: tab_record.get_tab_name().to_string(),

@@ -2046,13 +2046,16 @@ fn docking_into_another_tab_solves_the_tab_the_acting_client_left_at_its_other_v
     );
     add_default_floating_pane(&mut session, htop_pane_id);
     focus_floating_pane_holding(&mut session, acting_client_id, htop_pane_id);
-    assert_eq!(session.update_tab_solve(source_tab_id), Vec::<Event>::new());
     assert_eq!(
-        session.tabs[&source_tab_id].get_solved_tab_size(),
-        Size {
+        session.refresh_tab_layout(source_tab_id),
+        Vec::<Event>::new()
+    );
+    assert_eq!(
+        session.get_tab_size(source_tab_id),
+        Some(Size {
             column_count: 80,
             row_count: 10,
-        }
+        })
     );
     assert_eq!(session.validate_session_consistency(), Ok(()));
 
@@ -2090,17 +2093,16 @@ fn docking_into_another_tab_solves_the_tab_the_acting_client_left_at_its_other_v
         ]
     );
     assert_eq!(
-        [source_tab_id, destination_tab_id]
-            .map(|tab_id| session.tabs[&tab_id].get_solved_tab_size()),
+        [source_tab_id, destination_tab_id].map(|tab_id| session.get_tab_size(tab_id)),
         [
-            Size {
+            Some(Size {
                 column_count: 80,
                 row_count: 22,
-            },
-            Size {
+            }),
+            Some(Size {
                 column_count: 80,
                 row_count: 10,
-            },
+            }),
         ]
     );
     assert_eq!(session.validate_session_consistency(), Ok(()));
@@ -3951,73 +3953,6 @@ fn a_floating_pane_centered_over_a_stack_docks_beside_the_whole_stack() {
             direction: Direction::Right,
         })
     );
-}
-
-#[test]
-fn a_center_cell_outside_the_tab_counts_from_the_nearest_cell_of_the_tab() {
-    // The `80x22` tab `A | B` is centered at `(10, 4)` in a `100x30` pane
-    // area. A `10x6` pane at `(90, 12)` has the center cell `(95, 15)`, which
-    // moves to the tab cell `(79, 11)` on the right edge of `B`. At `(0, 12)`,
-    // its center cell `(5, 15)` moves to `(0, 11)` on the left edge of `A`.
-    // At `(30, 24)`, its center cell `(35, 27)` moves to `(25, 21)` on the
-    // bottom edge of `A`.
-    let tab_id = TabId::new();
-    let (left_pane_id, right_pane_id) = (PaneId::new(), PaneId::new());
-    let client_id = ClientId::new();
-    let expected_insertions = [
-        (
-            build_rect_at(90, 12, 10, 6),
-            PanePlacementAnchor::Pane(right_pane_id),
-            Direction::Right,
-        ),
-        (
-            build_rect_at(0, 12, 10, 6),
-            PanePlacementAnchor::Pane(left_pane_id),
-            Direction::Left,
-        ),
-        (
-            build_rect_at(30, 24, 10, 6),
-            PanePlacementAnchor::Pane(left_pane_id),
-            Direction::Down,
-        ),
-    ];
-    for (floating_pane_rect, expected_anchor, expected_direction) in expected_insertions {
-        let (session, htop_pane_id) = build_nearest_dock_session(
-            tab_id,
-            &[left_pane_id, right_pane_id],
-            build_horizontal_split(left_pane_id, right_pane_id),
-            client_id,
-            build_size(100, 30),
-            floating_pane_rect,
-        );
-        let client = session
-            .clients
-            .get_client_by_id(client_id)
-            .expect("the client is attached");
-        assert_eq!(
-            client.get_pane_area(),
-            Some(build_size(100, 30)),
-            "the client draws the tab in a larger pane area"
-        );
-        assert_eq!(
-            session
-                .tabs
-                .get(&tab_id)
-                .expect("the tab exists")
-                .get_solved_tab_size(),
-            build_size(80, 22)
-        );
-
-        assert_eq!(
-            find_nearest_dock_target(&session, client, htop_pane_id),
-            Some(TiledPlacementTarget::Split {
-                destination_tab_id: tab_id,
-                anchor: expected_anchor,
-                direction: expected_direction,
-            }),
-            "{floating_pane_rect:?}"
-        );
-    }
 }
 
 #[test]

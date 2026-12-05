@@ -74,7 +74,7 @@ pub struct Theme {
     pub stack_header_text_color: Color,
     /// Background of a collapsed stack member's header strip.
     pub stack_header_background_color: Color,
-    /// Backdrop of the letterbox margin around a centered layout.
+    /// Background of the cells a pane's grid does not cover.
     pub letterbox_color: Color,
     /// Background filling koshi's own two rows whole: the tab bar on top and
     /// the statusline on the bottom, as `(r, g, b)` channels.

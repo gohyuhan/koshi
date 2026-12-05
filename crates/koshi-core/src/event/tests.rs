@@ -87,11 +87,9 @@ fn tab_move_small_viewport_and_reload_events_round_trip_through_json() {
 
 #[test]
 fn terminal_too_small_causes_round_trip_through_json() {
-    let other_client_id = ClientId::new();
     for cause in [
         TerminalTooSmallCause::Terminal,
         TerminalTooSmallCause::Regions,
-        TerminalTooSmallCause::OtherClient(other_client_id),
     ] {
         assert_json_roundtrip(&cause);
     }
@@ -569,13 +567,6 @@ fn events_encode_externally_tagged() {
             r#"{{"PaneClosing":{{"pane_id":"{}"}}}}"#,
             pane_id.get_uuid()
         )
-    );
-
-    let other_client_id = ClientId::new();
-    assert_eq!(
-        serde_json::to_string(&TerminalTooSmallCause::OtherClient(other_client_id))
-            .expect("serialize"),
-        format!(r#"{{"OtherClient":"{}"}}"#, other_client_id.get_uuid())
     );
 }
 

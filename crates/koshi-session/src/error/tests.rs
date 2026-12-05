@@ -510,32 +510,9 @@ fn client_floating_view_errors_display_the_client_and_the_floating_pane() {
 }
 
 #[test]
-fn tab_solve_errors_display_the_tab_and_the_sizes() {
+fn suppressed_pane_error_displays_the_client_the_tab_and_the_pane() {
     let (client_id, tab_id, pane_id) = (ClientId::new(), TabId::new(), PaneId::new());
-    let solved_tab_size = Size {
-        column_count: 0,
-        row_count: 0,
-    };
-    let tab_size = Size {
-        column_count: 80,
-        row_count: 22,
-    };
 
-    assert_eq!(
-        SessionConsistencyError::TabSolveStale { tab_id }.to_string(),
-        format!("tab {tab_id:?} stores a solve that its tree does not give")
-    );
-    assert_eq!(
-        SessionConsistencyError::TabSolveSizeStale {
-            tab_id,
-            solved_tab_size,
-            tab_size,
-        }
-        .to_string(),
-        format!(
-            "tab {tab_id:?} is solved at {solved_tab_size:?}, and its tab size is {tab_size:?}"
-        )
-    );
     assert_eq!(
         SessionConsistencyError::SuppressedPaneFocused {
             client_id,

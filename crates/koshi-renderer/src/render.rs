@@ -20,9 +20,8 @@
 //! [`get_cursor_position`] for the caller to place the terminal's hardware cursor;
 //! the buffer itself carries no cursor. When the active tab has no room
 //! for any pane, a centered "terminal too small" overlay replaces the pane
-//! render for that frame. When the pane area is larger than the size the
-//! layout was solved for, the layout is centered inside that pane area and the
-//! surrounding margin is filled with a dim letterbox.
+//! render for that frame. When a pane's grid is smaller than its content rect,
+//! the cells the grid does not cover are filled with a dim letterbox.
 //!
 //! The floating panes the viewing client shows draw over the tiled panes and
 //! the letterbox, back to front, each as a titlebar strip over its own layout
@@ -175,8 +174,8 @@ pub struct FrameGeometry<'a> {
     pub(crate) viewer_chrome: ViewerChrome,
     /// The buffer area the frame is painted over.
     pub(crate) viewport_area: RatatuiRect,
-    /// The active tab's solved size centered in the pane area
-    /// ([`compute_content_rect`]): the cells the tiled layout covers.
+    /// The active tab's pane area ([`compute_content_rect`]): the cells the
+    /// tiled layout covers.
     pub(crate) effective_layout_rect: RatatuiRect,
     /// The floating panes this viewer draws, back to front
     /// ([`list_placed_floating_panes`]).
@@ -610,9 +609,11 @@ fn find_placement_hover_tint(
 ///    number chip of each peer whose keys reach the pane at the right of the
 ///    top border, and the scroll position in the bottom border when the pane
 ///    is scrolled back.
-/// 3. Draws each visible terminal pane's cells into its content rect, tints
-///    the content of the pane whose placement handle the pointer rests on,
-///    and paints each peer cursor marker in its peer's colors.
+/// 3. Draws each visible terminal pane's cells into its content rect, fills
+///    the cells of the content rect that the grid does not cover with the
+///    letterbox color, tints the content of the pane whose placement handle
+///    the pointer rests on, and paints each peer cursor marker in its peer's
+///    colors.
 /// 4. Keeps pane cells under native images or writes the unavailable-image
 ///    text over unavailable coverage.
 /// 5. Draws the one-row title strip for every collapsed stack member, with
@@ -621,46 +622,44 @@ fn find_placement_hover_tint(
 /// 6. Tints each visible affected pane with a role color and colors its outline.
 ///    The moving pane and the uncovered area of one visible destination pane
 ///    show preview text when both areas are visible.
-/// 7. Fills the letterbox margin: every cell of `viewport_area` outside the centered
-///    layout, the chrome rows included.
-/// 8. Draws the floating panes this viewer draws, back to front, over every
+/// 7. Draws the floating panes this viewer draws, back to front, over every
 ///    cell drawn before them: each one's titlebar strip and layout tree, then
 ///    the unavailable-image text over the images of its panes. They sit in
 ///    the pane area with no letterbox offset. While
 ///    `viewer_chrome.is_pane_placement_visible` is `true`, only the placement
 ///    source pane is drawn, and only while the active tab holds no slot of
 ///    it. None is drawn while every pane of the active tab is suppressed.
-/// 9. Draws the viewer's notification center, open or sliding, over every
+/// 8. Draws the viewer's notification center, open or sliding, over every
 ///    cell drawn before it, on the cells of `frame_geometry`'s
 ///    `notification_center_layout` that its slide draws, while
 ///    `viewer_chrome.notification_center` is `Some` and the center fits. It
 ///    lists the entries of `notification_view`.
-/// 10. Draws the viewer's open floating pane tray over every cell drawn before
-///     it, at `frame_geometry`'s `floating_pane_tray_layout`, while
-///     `viewer_chrome.floating_pane_tray` is `Some` and the tray fits.
-/// 11. Draws the viewer's toast over every cell drawn before it, at
+/// 9. Draws the viewer's open floating pane tray over every cell drawn before
+///    it, at `frame_geometry`'s `floating_pane_tray_layout`, while
+///    `viewer_chrome.floating_pane_tray` is `Some` and the tray fits.
+/// 10. Draws the viewer's toast over every cell drawn before it, at
 ///     `frame_geometry`'s `notification_toast_layout`, while
 ///     `notification_view.shown_toast` is `Some` and the toast has a drawn
 ///     cell.
-/// 12. Draws the viewer's file upload card over every cell drawn before it,
+/// 11. Draws the viewer's file upload card over every cell drawn before it,
 ///     at `frame_geometry`'s `file_upload_card_layout`, while
 ///     `viewer_chrome.file_upload_card` is `Some`, the card fits, and
 ///     `file_upload_card_text` is `Some`. It shows `file_upload_card_text`.
-/// 13. Draws the tabline in the first committed region, over that margin, with
+/// 12. Draws the tabline in the first committed region, over that margin, with
 ///     the tray button ` ⧉ ` and the notification button ` ● ` while the row
 ///     has room for them, and the client chips left of them while another
 ///     client is attached.
-/// 14. Draws the statusline in the second committed region, over that margin,
+/// 13. Draws the statusline in the second committed region, over that margin,
 ///     with the button `[?]` in its last three cells.
-/// 15. Draws the viewer's open keybinding hint popup over every cell drawn
+/// 14. Draws the viewer's open keybinding hint popup over every cell drawn
 ///     before it, at `frame_geometry`'s `keybinding_hint_popup_layout`, while
 ///     `viewer_chrome.keybinding_hint_popup` is `Some`, the popup fits, and
 ///     `keybinding_hint_popup_content` is `Some`. It lists the rows of
 ///     `keybinding_hint_popup_content`.
-/// 16. Draws the tooltip at `frame_geometry`'s `tooltip` over every cell
+/// 15. Draws the tooltip at `frame_geometry`'s `tooltip` over every cell
 ///     drawn before it, the popup included, while the viewer hovers a client
 ///     chip, a `+N` mark or a chrome button.
-/// 17. Gives each cell of `viewport_area` whose symbol ratatui measures at
+/// 16. Gives each cell of `viewport_area` whose symbol ratatui measures at
 ///     another width than [`compute_text_display_width`] gives it that width as
 ///     its forced width. Example: a cell that holds `U+17D8` takes 1 column, not
 ///     the 3 that ratatui measures.
@@ -756,10 +755,9 @@ pub fn render_frame(
         return;
     }
 
-    // The layout was solved for the tab's effective (smallest-client) size: a
-    // larger client has margin. `effective_layout_rect` is that effective-sized
-    // rect centered in the pane area left by the committed regions, and
-    // `layout_origin` shifts each effective-space layout rect into it.
+    // The tab is solved for this client's own pane area. `effective_layout_rect`
+    // is the pane area left by the committed regions, and `layout_origin`
+    // shifts each layout rect into it.
     let effective_layout_rect = frame_geometry.effective_layout_rect;
     let layout_origin = frame_geometry.get_layout_origin();
     let placed_floating_panes = &frame_geometry.placed_floating_panes;
@@ -785,6 +783,7 @@ pub fn render_frame(
     draw_pane_contents(
         render_snapshot,
         placed_active_layout_area,
+        theme,
         drawn_rows,
         screen_buffer,
     );
@@ -1840,12 +1839,14 @@ fn draw_too_small_overlay(
 /// its content rect, cut to its `content_clip_area`.
 ///
 /// For every visible pane slot that has a content rect and a terminal grid,
-/// draws the grid into that rect ([`list_visible_layout_area_panes`]). Panes
-/// with no grid or no content rect (suppressed, hidden, or a collapsed stack
-/// member) draw nothing. Only the rows `drawn_rows` draws are drawn.
+/// fills the content rect with the letterbox color, then draws the grid at its
+/// top-left ([`list_visible_layout_area_panes`]). Panes with no grid or no
+/// content rect (suppressed, hidden, or a collapsed stack member) draw nothing.
+/// Only the rows `drawn_rows` draws are drawn.
 fn draw_pane_contents(
     render_snapshot: &RenderSnapshot,
     placed_layout_area: PlacedLayoutArea<'_>,
+    theme: &Theme,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
 ) {
@@ -1857,9 +1858,22 @@ fn draw_pane_contents(
         let Some(terminal_grid_view) = &pane_snapshot.terminal_grid_view else {
             continue;
         };
+        let content_area = placed_content_rect.intersection(placed_layout_area.content_clip_area);
+        // The grid sits at the content area's top-left. Every cell the grid does
+        // not fill keeps the letterbox color.
+        for row_index in drawn_rows.list_rows_between(content_area.top(), content_area.bottom()) {
+            screen_buffer.set_style(
+                RatatuiRect {
+                    y: row_index,
+                    height: 1,
+                    ..content_area
+                },
+                compute_letterbox_style(theme),
+            );
+        }
         draw_grid(
             terminal_grid_view,
-            placed_content_rect.intersection(placed_layout_area.content_clip_area),
+            content_area,
             pane_snapshot.is_reverse_video,
             pane_snapshot.selection_spans.as_ref(),
             drawn_rows,

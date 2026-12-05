@@ -306,6 +306,10 @@ fn a_mouse_frame_keeps_every_field_a_mouse_event_is_answered_from() {
             is_alternate_scroll_enabled: true,
             is_on_alternate_screen: false,
             has_selection: true,
+            grid_size: Some(Size {
+                column_count: 80,
+                row_count: 24,
+            }),
         }]
     );
     // The session and client parts move across whole.

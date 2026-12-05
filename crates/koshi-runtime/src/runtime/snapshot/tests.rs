@@ -48,7 +48,7 @@ fn build_test_runtime() -> Server {
 
 /// A session with one tab (single-pane layout), the pane registered, and one
 /// client attached viewing that tab focused on the pane, reporting no pane
-/// area. The tab is solved at its tab size ([`Session::update_tab_solve`]).
+/// area. The tab is solved at its tab size ([`Session::refresh_tab_layout`]).
 fn build_session_with_client(viewport_size: Size) -> (Session, SessionId, TabId, PaneId, ClientId) {
     build_session_with_client_reporting(viewport_size, None)
 }
@@ -639,7 +639,7 @@ fn native_image_fragments_keep_one_content_id_across_snapshot_placements() {
 }
 
 #[test]
-fn effective_size_is_the_min_viewport_across_clients_not_the_requesters() {
+fn effective_size_is_each_clients_own_pane_area_not_the_smallest_viewers() {
     let mut server = build_test_runtime();
     let (mut session, session_id, tab_id, pane_id, big_client_id) =
         build_session_with_client(Size {
@@ -676,7 +676,7 @@ fn effective_size_is_the_min_viewport_across_clients_not_the_requesters() {
             row_count: 24
         }
     );
-    // ...but the tab is solved at the shared minimum, which the renderer letterboxes.
+    // ...and the tab is solved at the requesting client's own pane area.
     assert_eq!(
         render_snapshot
             .session_snapshot
@@ -684,8 +684,8 @@ fn effective_size_is_the_min_viewport_across_clients_not_the_requesters() {
             .layout_area
             .solved_size,
         Size {
-            column_count: 40,
-            row_count: 8
+            column_count: 80,
+            row_count: 22
         }
     );
 }
@@ -781,7 +781,7 @@ fn build_snapshot_for_a_starving_sole_viewer_suppresses_every_pane() {
 }
 
 #[test]
-fn build_snapshot_for_a_starving_viewer_solves_at_the_other_viewers_pane_area() {
+fn build_snapshot_for_a_starving_viewer_solves_at_zero() {
     let mut server = build_test_runtime();
     let (mut session, session_id, tab_id, pane_id, starving_client_id) =
         build_session_with_client_reporting(
@@ -822,7 +822,7 @@ fn build_snapshot_for_a_starving_viewer_solves_at_the_other_viewers_pane_area() 
             row_count: 24
         }
     );
-    // ...and the tab solves at the one viewer that contributes a pane area.
+    // ...and the starving client draws the too-small overlay at a `0x0` solve.
     assert_eq!(
         render_snapshot
             .session_snapshot
@@ -830,8 +830,8 @@ fn build_snapshot_for_a_starving_viewer_solves_at_the_other_viewers_pane_area() 
             .layout_area
             .solved_size,
         Size {
-            column_count: 40,
-            row_count: 8
+            column_count: 0,
+            row_count: 0
         }
     );
 }

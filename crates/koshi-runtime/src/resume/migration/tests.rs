@@ -1128,10 +1128,7 @@ fn step_five_converts_every_session_client_queued_entry_and_saved_view_record_to
                     ]},
                     "tabs": {"T": {
                         "tab_name": "code",
-                        "layout_area": {
-                            "layout": {"Pane": "P0"},
-                            "solved_size": {"column_count": 80, "row_count": 22}
-                        }
+                        "layout_tree": {"Pane": "P0"}
                     }},
                     "clients": {"client_by_id": {
                         "C": {

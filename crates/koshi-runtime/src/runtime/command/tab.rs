@@ -146,7 +146,6 @@ impl Server {
             tab_name,
             Some(tab_target.client_id),
             new_pane_spec,
-            designated_pane_area,
         );
 
         // Register the live pane and its spawn size, and create the terminal

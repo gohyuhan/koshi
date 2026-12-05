@@ -42,8 +42,9 @@ use crate::{
 };
 
 /// One layout tree, the size it is solved at, and the tiled solve of the tree
-/// at that size. A tab holds one ([`Tab`]), and so does each floating pane
-/// ([`FloatingPane`]).
+/// at that size. A floating pane holds one ([`FloatingPane`]). A tab holds its
+/// tree directly ([`Tab`]) and each viewing client solves that tree at its own
+/// pane area.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct LayoutArea {
     layout: LayoutNode,
@@ -146,22 +147,21 @@ impl LayoutArea {
     }
 }
 
-/// One tab: its name, bar position, layout tree, the tiled solve of that
-/// tree, and the panes it focused, most-recent first.
+/// One tab: its name, bar position, layout tree, and the panes it focused,
+/// most-recent first.
 ///
-/// A tab holds no layout mode. Zoom is a client property: it lives on
-/// [`crate::client::Client`] as `zoomed_pane_id_by_tab_id`, and two clients on this tab can
-/// hold different zoom. The tab holds the tree and its tiled solve, and each
-/// client's own view comes from that tree, its zoom and its focus history
+/// A tab holds no layout mode and no solved size. Zoom is a client property:
+/// it lives on [`crate::client::Client`] as `zoomed_pane_id_by_tab_id`, and
+/// two clients on this tab can hold different zoom. Each client's view comes
+/// from the tab's tree, that client's pane area, zoom and focus history
 /// ([`Session::compute_client_solve`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tab {
     tab_id: TabId,
     tab_name: String,
     tab_index: usize,
-    /// The tab's layout tree, the tab size it is solved at, and its tiled
-    /// solve.
-    layout_area: LayoutArea,
+    /// The tab's layout tree.
+    layout_tree: LayoutNode,
     /// Panes this tab has focused, most-recent first, with at most one entry
     /// per pane — re-focusing moves a pane to the front instead of adding a
     /// duplicate. Capped at [`MAX_TAB_FOCUS_MRU_ENTRY_COUNT`]. The first pane
@@ -170,22 +170,19 @@ pub struct Tab {
 }
 
 impl Tab {
-    /// A tab holding `layout_tree`, with no focus recorded yet, solved at
-    /// `tab_size` with `pane_sizing`.
+    /// A tab holding `layout_tree`, with no focus recorded yet.
     #[must_use]
     pub fn from_layout_tree(
         tab_id: TabId,
         tab_name: String,
         tab_index: usize,
         layout_tree: LayoutNode,
-        tab_size: Size,
-        pane_sizing: PaneSizing,
     ) -> Self {
         Self {
             tab_id,
             tab_name,
             tab_index,
-            layout_area: LayoutArea::from_layout_tree(layout_tree, tab_size, pane_sizing),
+            layout_tree,
             focus_mru: Vec::new(),
         }
     }
@@ -212,7 +209,7 @@ impl Tab {
     /// This tab's layout tree.
     #[must_use]
     pub fn get_layout_tree(&self) -> &LayoutNode {
-        &self.layout_area.layout
+        &self.layout_tree
     }
 
     /// Set this tab's display position. Returns whether the position
@@ -221,16 +218,51 @@ impl Tab {
         std::mem::replace(&mut self.tab_index, tab_index) != tab_index
     }
 
-    /// The tiled solve of this tab's tree at [`Tab::get_solved_tab_size`].
-    #[must_use]
-    pub fn get_layout_solve(&self) -> &LayoutSolve {
-        &self.layout_area.layout_solve
+    /// The tiled solve of this tree over a `tab_size` rect at `(0, 0)` with
+    /// `pane_sizing` ([`solve_layout_with_sizing`]). Changes nothing.
+    fn compute_layout_solve(&self, tab_size: Size, pane_sizing: PaneSizing) -> LayoutSolve {
+        solve_layout_with_sizing(
+            &self.layout_tree,
+            Rect::from_size_at_origin(tab_size),
+            pane_sizing,
+        )
     }
 
-    /// The tab size this tab's tree is solved at.
-    #[must_use]
-    pub fn get_solved_tab_size(&self) -> Size {
-        self.layout_area.solved_size
+    /// The solve a client draws this tab with at `tab_size`: the zoom's solve
+    /// in `Fullscreen` while the tree holds the zoomed pane, else the solve of
+    /// the tree with each stack showing the member
+    /// [`LayoutNode::build_shown_layout_tree`] gives for `focus_history`, else
+    /// the tiled solve. `Fullscreen` on a pane the tree does not hold gives
+    /// the tiled solve.
+    fn build_client_solve(
+        &self,
+        layout_mode: LayoutMode,
+        focus_history: &[PaneId],
+        tab_size: Size,
+        pane_sizing: PaneSizing,
+    ) -> LayoutSolve {
+        match layout_mode {
+            LayoutMode::Fullscreen { focused_pane_id } => {
+                if self.layout_tree.has_pane(focused_pane_id) {
+                    solve_layout_with_mode(
+                        &self.layout_tree,
+                        LayoutMode::Fullscreen { focused_pane_id },
+                        Rect::from_size_at_origin(tab_size),
+                        pane_sizing,
+                    )
+                } else {
+                    self.compute_layout_solve(tab_size, pane_sizing)
+                }
+            }
+            LayoutMode::Tiled => match self.layout_tree.build_shown_layout_tree(focus_history) {
+                Some(shown_layout_tree) => solve_layout_with_sizing(
+                    &shown_layout_tree,
+                    Rect::from_size_at_origin(tab_size),
+                    pane_sizing,
+                ),
+                None => self.compute_layout_solve(tab_size, pane_sizing),
+            },
+        }
     }
 
     /// Records `pane_id` as the most-recently focused: moves it to the front,
@@ -1112,7 +1144,7 @@ impl Session {
     pub fn find_tab_by_pane_id(&self, pane_id: PaneId) -> Option<&Tab> {
         self.tabs
             .values()
-            .find(|tab| tab.layout_area.layout.has_pane(pane_id))
+            .find(|tab| tab.layout_tree.has_pane(pane_id))
     }
 
     /// The pane region to size tab `tab_id` against: each viewing client's own
@@ -1158,52 +1190,61 @@ impl Session {
     ) {
         for tab in self.tabs.values_mut() {
             convert_resize_deltas_to_apply_after_preferred(
-                &mut tab.layout_area.layout,
+                &mut tab.layout_tree,
                 pty_size_by_pane_id,
                 pane_sizing,
             );
         }
     }
 
-    /// Set the pane sizing to `pane_sizing` and solve every tab again with
-    /// it at its solve size ([`Session::resolve_tab_solve_size`]), in tab id
-    /// order, each followed by step 1 of [`Session::update_tab_layout`]. After
-    /// the last tab, every floating pane's tree is solved again with
-    /// `pane_sizing` at the size it is solved at. Then, floating pane by
-    /// floating pane in the order they were created, every attached client's
-    /// kept solve of it is emptied, and each client whose focused pane inside
-    /// it the new solve suppresses focuses a pane the solve shows. A client
-    /// zoomed inside the floating pane keeps its focus. Then step 2 runs
-    /// once. Every
-    /// tab and every floating pane is solved, whether or not `pane_sizing` or
-    /// its solve size changed.
+    /// Set the pane sizing to `pane_sizing`, empty every client's kept solve of
+    /// every tab, and build each viewing client's solve again at that client's
+    /// own pane area with `pane_sizing`. A tab whose solve changes for any
+    /// viewer records a layout change
+    /// ([`SessionViewChanges::layout_changed_tab_ids`]). Each client whose
+    /// focused pane the new solve suppresses focuses the pane that inherits
+    /// it. After the tabs, every floating pane's tree is solved again with
+    /// `pane_sizing` at the size it is solved at, and each client whose
+    /// focused pane inside it the new solve suppresses focuses a pane the
+    /// solve shows. A client zoomed inside the floating pane keeps its focus.
+    /// Then every client that cannot draw floating panes minimizes the
+    /// floating panes it shows.
     ///
     /// Returns the events of those checks.
     #[must_use]
     pub fn update_pane_sizing(&mut self, pane_sizing: PaneSizing) -> Vec<Event> {
         self.view_changes.is_pane_sizing_changed |= self.pane_sizing != pane_sizing;
+        let previous_solves_by_tab: HashMap<TabId, HashMap<ClientId, LayoutSolve>> = self
+            .tabs
+            .keys()
+            .copied()
+            .filter_map(|tab_id| {
+                let solves = self.capture_client_solves(tab_id);
+                (!solves.is_empty()).then_some((tab_id, solves))
+            })
+            .collect();
         self.pane_sizing = pane_sizing;
         let tab_ids: Vec<TabId> = self.tabs.keys().copied().collect();
         let mut emitted_events = Vec::new();
         for tab_id in tab_ids {
-            let Some(tab_size) = self.resolve_tab_solve_size(tab_id) else {
-                continue;
-            };
-            let Some(tab) = self.tabs.get_mut(&tab_id) else {
-                continue;
-            };
-            let is_tab_size_changed = tab.layout_area.solved_size != tab_size;
-            tab.layout_area.solved_size = tab_size;
-            let previous_layout_solve = tab.layout_area.update_layout_solve(pane_sizing);
-            if is_tab_size_changed || previous_layout_solve != tab.layout_area.layout_solve {
-                self.view_changes.layout_changed_tab_ids.insert(tab_id);
-            }
             self.clients.clear_own_active_tab_solves(tab_id);
-            emitted_events.extend(hand_off_suppressed_focus(
-                self,
-                tab_id,
-                Some(&previous_layout_solve),
-            ));
+            let previous_solves = previous_solves_by_tab
+                .get(&tab_id)
+                .cloned()
+                .unwrap_or_default();
+            for (client_id, previous_solve) in &previous_solves {
+                let is_solve_changed = {
+                    let Some(client) = self.clients.get_client_by_id(*client_id) else {
+                        continue;
+                    };
+                    self.compute_client_solve(client, tab_id)
+                        .is_some_and(|current_solve| current_solve.as_ref() != previous_solve)
+                };
+                if is_solve_changed {
+                    self.view_changes.layout_changed_tab_ids.insert(tab_id);
+                }
+            }
+            emitted_events.extend(hand_off_suppressed_focus(self, tab_id, &previous_solves));
         }
         let previous_floating_layout_solves: Vec<(FloatingPaneId, LayoutSolve)> = self
             .floating_set
@@ -1229,66 +1270,29 @@ impl Session {
         emitted_events
     }
 
-    /// The tab size `tab_id` is solved at: [`Session::get_tab_size`] while an
-    /// attached client views the tab, `0x0` while every client viewing it
-    /// reports [`PaneArea::Starving`](koshi_core::geometry::PaneArea::Starving),
-    /// and the tab size the tab holds ([`Tab::get_solved_tab_size`]) while no
-    /// client views it. `None` when the session holds no `tab_id`.
-    ///
-    /// A tab viewed by an `80x22` and a `100x30` pane area → `80x22`; a tab
-    /// solved at `120x40` that no client views → `120x40`.
-    #[must_use]
-    pub fn resolve_tab_solve_size(&self, tab_id: TabId) -> Option<Size> {
-        let tab = self.tabs.get(&tab_id)?;
-        let is_tab_viewed = self
-            .clients
-            .list_attached_clients()
-            .any(|client| client.get_active_tab_id() == tab_id);
-        if !is_tab_viewed {
-            return Some(tab.layout_area.solved_size);
-        }
-        Some(self.get_tab_size(tab_id).unwrap_or(Size {
-            column_count: 0,
-            row_count: 0,
-        }))
-    }
-
-    /// Solve `tab_id` again at [`Session::resolve_tab_solve_size`] when that
-    /// size differs from the one the tab is solved at. Then, whether or not
-    /// the tab was solved again, run the focus and floating checks of
-    /// [`Session::update_tab_layout`]: a client that switched to the tab with
-    /// its focus on a suppressed pane moves.
+    /// Empty every client's kept solve of `tab_id` and run the focus and
+    /// floating checks of [`Session::update_tab_layout`]: a client that
+    /// switched to the tab with its focus on a suppressed pane moves.
     ///
     /// Returns the events of those checks. A tab id the session does not hold
     /// changes nothing and returns none.
     #[must_use]
-    pub fn update_tab_solve(&mut self, tab_id: TabId) -> Vec<Event> {
-        let Some(tab_size) = self.resolve_tab_solve_size(tab_id) else {
+    pub fn refresh_tab_layout(&mut self, tab_id: TabId) -> Vec<Event> {
+        if !self.tabs.contains_key(&tab_id) {
             return Vec::new();
-        };
-        let pane_sizing = self.pane_sizing;
-        let Some(tab) = self.tabs.get_mut(&tab_id) else {
-            return Vec::new();
-        };
-        let previous_layout_solve = if tab.layout_area.solved_size == tab_size {
-            None
-        } else {
-            tab.layout_area.solved_size = tab_size;
-            let previous_layout_solve = tab.layout_area.update_layout_solve(pane_sizing);
-            self.view_changes.layout_changed_tab_ids.insert(tab_id);
-            self.clients.clear_own_active_tab_solves(tab_id);
-            Some(previous_layout_solve)
-        };
-        self.apply_tab_solve_change(tab_id, previous_layout_solve.as_ref())
+        }
+        self.clients.clear_own_active_tab_solves(tab_id);
+        let previous_solves = HashMap::new();
+        let mut emitted_events = hand_off_suppressed_focus(self, tab_id, &previous_solves);
+        emitted_events.extend(self.minimize_undrawable_floating_panes());
+        emitted_events
     }
 
-    /// Replace `tab_id`'s layout tree with `layout_tree` and solve it again at
-    /// the tab size the tab is solved at, with [`Session::get_pane_sizing`].
-    /// Then:
+    /// Replace `tab_id`'s layout tree with `layout_tree`. Then:
     /// 1. every attached client that views the tab tiled, and whose focused
     ///    pane in it the new solve suppresses, focuses the pane that
-    ///    inherits the focus, ranked against that pane's rect in the previous
-    ///    solve, as a closed pane's focus is handed on;
+    ///    inherits the focus, ranked against that pane's rect in the client's
+    ///    previous solve, as a closed pane's focus is handed on;
     /// 2. every attached client that cannot draw floating panes
     ///    ([`Session::can_client_draw_floating_panes`]) minimizes the
     ///    floating panes it shows.
@@ -1301,56 +1305,58 @@ impl Session {
     /// changes nothing and returns none.
     #[must_use]
     pub fn update_tab_layout(&mut self, tab_id: TabId, layout_tree: LayoutNode) -> Vec<Event> {
-        let pane_sizing = self.pane_sizing;
+        let previous_solves = self.capture_client_solves(tab_id);
         let Some(tab) = self.tabs.get_mut(&tab_id) else {
             return Vec::new();
         };
-        let is_layout_tree_changed = tab.layout_area.layout != layout_tree;
-        let has_waiting_pane_before = has_waiting_pane(&self.panes, &tab.layout_area.layout);
+        let is_layout_tree_changed = tab.layout_tree != layout_tree;
+        let has_waiting_pane_before = has_waiting_pane(&self.panes, &tab.layout_tree);
         self.view_changes.is_attention_changed |=
             has_waiting_pane_before != has_waiting_pane(&self.panes, &layout_tree);
-        tab.layout_area.layout = layout_tree;
-        let previous_layout_solve = tab.layout_area.update_layout_solve(pane_sizing);
-        if is_layout_tree_changed || previous_layout_solve != tab.layout_area.layout_solve {
+        tab.layout_tree = layout_tree;
+        if is_layout_tree_changed {
             self.view_changes.layout_changed_tab_ids.insert(tab_id);
         }
         self.clients.clear_own_active_tab_solves(tab_id);
-        self.apply_tab_solve_change(tab_id, Some(&previous_layout_solve))
-    }
-
-    /// Steps 1 and 2 of [`Session::update_tab_layout`] for `tab_id`, with
-    /// `previous_layout_solve` as the solve the tab held before its last
-    /// solve. `None` ranks each suppressed pane against its rect in the
-    /// tab's current solve.
-    fn apply_tab_solve_change(
-        &mut self,
-        tab_id: TabId,
-        previous_layout_solve: Option<&LayoutSolve>,
-    ) -> Vec<Event> {
-        let mut emitted_events = hand_off_suppressed_focus(self, tab_id, previous_layout_solve);
+        let mut emitted_events = hand_off_suppressed_focus(self, tab_id, &previous_solves);
         emitted_events.extend(self.minimize_undrawable_floating_panes());
         emitted_events
     }
 
-    /// The solve `client` draws `tab_id` with, at the tab's solved size. A
-    /// client that views the tab tiled sees each stack show the member holding
-    /// its newest pane of that stack in its focus history
-    /// ([`Client::list_focus_history`]); a stack with no pane in that history
-    /// shows its active member ([`LayoutNode::build_shown_layout_tree`]). A
-    /// client zoomed in the tab draws the zoom's solve
-    /// ([`Session::compute_layout_mode_solve`]). `None` when the session holds
+    /// The solve each attached client that views `tab_id` holds now, keyed by
+    /// client id. Builds a solve that is not kept yet.
+    fn capture_client_solves(&self, tab_id: TabId) -> HashMap<ClientId, LayoutSolve> {
+        self.clients
+            .list_attached_clients()
+            .filter(|client| client.get_active_tab_id() == tab_id)
+            .filter_map(|client| {
+                let solve = self.compute_client_solve(client, tab_id)?.into_owned();
+                Some((client.get_client_id(), solve))
+            })
+            .collect()
+    }
+
+    /// The solve `client` draws `tab_id` with, at the client's own pane area
+    /// ([`Client::get_pane_area`]). A client that views the tab tiled sees each
+    /// stack show the member holding its newest pane of that stack in its
+    /// focus history ([`Client::list_focus_history`]); a stack with no pane in
+    /// that history shows its active member
+    /// ([`LayoutNode::build_shown_layout_tree`]). A client zoomed in the tab
+    /// draws the zoom's solve, or the tiled solve when the tab does not hold
+    /// the zoomed pane. A client that reports
+    /// [`PaneArea::Starving`](koshi_core::geometry::PaneArea::Starving) draws a
+    /// `0x0` solve with every pane suppressed. `None` when the session holds
     /// no `tab_id`.
     ///
-    /// For the client's active tab, the first call after a change to the
-    /// tab's solve, or to the client's active tab, focus history or zoom,
-    /// builds the client's own solve and keeps it on the client. Each call
-    /// after it returns the kept solve and solves nothing. Another tab is
-    /// solved on every call.
+    /// For the client's active tab, the first call after a change to the tab's
+    /// tree, the client's pane area, active tab, focus history or zoom builds
+    /// the client's own solve and keeps it on the client. Each call after it
+    /// returns the kept solve and solves nothing. Another tab is solved on
+    /// every call.
     ///
     /// The stack `[vim, htop]` with `htop` active: a tiled client whose focus
     /// history is `[vim]` sees `vim` open and `htop` on its header, and a
-    /// tiled client whose history is `[htop, vim]` gets the tab's solve with
-    /// no copy.
+    /// tiled client whose history is `[htop, vim]` sees the tiled solve.
     #[must_use]
     pub fn compute_client_solve<'a>(
         &'a self,
@@ -1358,65 +1364,75 @@ impl Session {
         tab_id: TabId,
     ) -> Option<Cow<'a, LayoutSolve>> {
         let tab = self.tabs.get(&tab_id)?;
-        let own_client_solve = if tab_id == client.get_active_tab_id() {
-            client
-                .get_own_active_tab_solve(|| self.build_own_client_solve(client, tab))
-                .map(Cow::Borrowed)
+        if tab_id == client.get_active_tab_id() {
+            let client_solve = client
+                .get_own_active_tab_solve(|| Some(self.build_own_client_solve(client, tab)))?;
+            Some(Cow::Borrowed(client_solve))
         } else {
-            self.build_own_client_solve(client, tab).map(Cow::Owned)
-        };
-        Some(own_client_solve.unwrap_or(Cow::Borrowed(&tab.layout_area.layout_solve)))
+            Some(Cow::Owned(self.build_own_client_solve(client, tab)))
+        }
     }
 
-    /// The solve `client` draws `tab` with when it is not the tab's own solve
-    /// ([`Tab::get_layout_solve`]): the zoom's solve
-    /// ([`LayoutArea::build_zoomed_solve`]) for a client zoomed in the tab,
-    /// else the solve of the tree with each stack showing the member
-    /// [`LayoutNode::build_shown_layout_tree`] gives for the client's focus
-    /// history in the tab. `None` when the client draws the tab's own solve:
-    /// a tiled client whose every stack shows its active member, or a zoom on
-    /// a pane the tab's tree does not hold.
-    fn build_own_client_solve(&self, client: &Client, tab: &Tab) -> Option<LayoutSolve> {
-        tab.layout_area.build_client_solve(
+    /// The solve `client` draws `tab` with at the client's own pane area
+    /// ([`Tab::build_client_solve`]). A client that reports
+    /// [`PaneArea::Starving`](koshi_core::geometry::PaneArea::Starving) gets a
+    /// `0x0` solve.
+    fn build_own_client_solve(&self, client: &Client, tab: &Tab) -> LayoutSolve {
+        let tab_size = client.get_pane_area().unwrap_or(Size {
+            column_count: 0,
+            row_count: 0,
+        });
+        tab.build_client_solve(
             client.get_layout_mode(tab.tab_id),
             client.list_focus_history(tab.tab_id),
+            tab_size,
             self.pane_sizing,
         )
     }
 
-    /// The solve of the layout tree `layout_area_id` names, a tab's or a
-    /// floating pane's, in `layout_mode`, with each stack showing its active
-    /// member. `Tiled` is the tree's own solve ([`Tab::get_layout_solve`],
-    /// [`FloatingPane::get_layout_solve`]). `Fullscreen` on a leaf of the tree
-    /// gives that pane the whole area and every other pane zero area at the
-    /// tree's solved size, and suppresses the pane when that size is below its
-    /// border-inclusive floor ([`solve_layout_with_mode`]). `Fullscreen` on a
-    /// pane the tree does not hold is the tree's own solve. `None` when the
-    /// session holds no such tab or floating pane.
-    ///
-    /// `Tiled` on an `80x22` tab gives the tab's solve with no copy.
+    /// The solve of the layout tree `layout_area_id` names in `layout_mode`,
+    /// with each stack showing its active member. A tab is solved at
+    /// `tab_size`; a floating pane at its own solved size. `Tiled` is the
+    /// tree's tiled solve. `Fullscreen` on a leaf of the tree gives that pane
+    /// the whole area and every other pane zero area at the tree's size, and
+    /// suppresses the pane when that size is below its border-inclusive floor
+    /// ([`solve_layout_with_mode`]). `Fullscreen` on a pane the tree does not
+    /// hold is the tiled solve. `None` when the session holds no such tab or
+    /// floating pane.
     #[must_use]
     pub fn compute_layout_mode_solve(
         &self,
         layout_area_id: LayoutAreaId,
         layout_mode: LayoutMode,
+        tab_size: Size,
     ) -> Option<Cow<'_, LayoutSolve>> {
-        let layout_area = match layout_area_id {
-            LayoutAreaId::Tab(tab_id) => &self.tabs.get(&tab_id)?.layout_area,
+        match layout_area_id {
+            LayoutAreaId::Tab(tab_id) => {
+                let tab = self.tabs.get(&tab_id)?;
+                let layout_solve = match layout_mode {
+                    LayoutMode::Tiled => tab.compute_layout_solve(tab_size, self.pane_sizing),
+                    LayoutMode::Fullscreen { .. } => {
+                        tab.build_client_solve(layout_mode, &[], tab_size, self.pane_sizing)
+                    }
+                };
+                Some(Cow::Owned(layout_solve))
+            }
             LayoutAreaId::FloatingPane(floating_pane_id) => {
                 let (_, floating_pane) = self
                     .floating_set
                     .find_floating_pane_by_id(floating_pane_id)?;
-                &floating_pane.layout_area
+                let zoomed_solve = match layout_mode {
+                    LayoutMode::Fullscreen { focused_pane_id } => floating_pane
+                        .layout_area
+                        .build_zoomed_solve(focused_pane_id, self.pane_sizing),
+                    LayoutMode::Tiled => None,
+                };
+                Some(zoomed_solve.map_or(
+                    Cow::Borrowed(&floating_pane.layout_area.layout_solve),
+                    Cow::Owned,
+                ))
             }
-        };
-        let zoomed_solve = match layout_mode {
-            LayoutMode::Fullscreen { focused_pane_id } => {
-                layout_area.build_zoomed_solve(focused_pane_id, self.pane_sizing)
-            }
-            LayoutMode::Tiled => None,
-        };
-        Some(zoomed_solve.map_or(Cow::Borrowed(&layout_area.layout_solve), Cow::Owned))
+        }
     }
 
     /// The solve `client` draws the floating pane `floating_pane_id` with, at
@@ -1697,9 +1713,7 @@ impl Session {
     /// The checks run in this order:
     ///
     /// 1. Each tab's map key, then each of its layout leaves against the pane
-    ///    registry, then its stored solve against a fresh solve of its tree,
-    ///    then the tab size it is solved at against
-    ///    [`Session::resolve_tab_solve_size`], tab by tab.
+    ///    registry, tab by tab.
     /// 2. Each bar index that two tabs claim.
     /// 3. Each pane that two layouts hold.
     /// 4. The number of floating panes against
@@ -1739,7 +1753,7 @@ impl Session {
 
             *tab_count_by_index.entry(tab.tab_index).or_insert(0) += 1;
 
-            for pane_id in tab.layout_area.layout.list_leaf_pane_ids() {
+            for pane_id in tab.layout_tree.list_leaf_pane_ids() {
                 tab_ids_by_pane_id
                     .entry(pane_id)
                     .or_default()
@@ -1749,22 +1763,6 @@ impl Session {
                     consistency_violations.push(SessionConsistencyError::PaneNotInRegistry {
                         tab_id: tab.tab_id,
                         pane_id,
-                    });
-                }
-            }
-
-            if tab.layout_area.compute_layout_solve(self.pane_sizing)
-                != tab.layout_area.layout_solve
-            {
-                consistency_violations
-                    .push(SessionConsistencyError::TabSolveStale { tab_id: *tab_id });
-            }
-            if let Some(tab_size) = self.resolve_tab_solve_size(*tab_id) {
-                if tab_size != tab.layout_area.solved_size {
-                    consistency_violations.push(SessionConsistencyError::TabSolveSizeStale {
-                        tab_id: *tab_id,
-                        solved_tab_size: tab.layout_area.solved_size,
-                        tab_size,
                     });
                 }
             }
@@ -1916,7 +1914,7 @@ impl Session {
                             },
                         );
                     }
-                    if tab.is_some_and(|tab| !tab.layout_area.layout.has_pane(history_pane_id)) {
+                    if tab.is_some_and(|tab| !tab.layout_tree.has_pane(history_pane_id)) {
                         consistency_violations.push(SessionConsistencyError::FocusTargetMissing {
                             client_id: client.get_client_id(),
                             tab_id,
@@ -1944,7 +1942,7 @@ impl Session {
                     && self
                         .tabs
                         .get(&tab_id)
-                        .is_some_and(|tab| tab.layout_area.layout.has_pane(zoomed_pane_id));
+                        .is_some_and(|tab| tab.layout_tree.has_pane(zoomed_pane_id));
                 if !is_live_leaf {
                     consistency_violations.push(SessionConsistencyError::ZoomTargetMissing {
                         client_id: client.get_client_id(),
@@ -2073,25 +2071,25 @@ impl Session {
             }
 
             // A client that views its active tab tiled focuses no pane that
-            // the tab's solve suppresses, while any pane of the tab is drawn.
+            // the client's own solve suppresses, while any pane of the tab is
+            // drawn.
             let active_tab_id = client.get_active_tab_id();
-            if let (LayoutMode::Tiled, Some(tab), Some(focused_pane_id)) = (
+            if let (LayoutMode::Tiled, Some(focused_pane_id)) = (
                 client.get_layout_mode(active_tab_id),
-                self.tabs.get(&active_tab_id),
                 client.get_focused_pane_id(active_tab_id),
             ) {
-                if !tab.layout_area.layout_solve.is_every_pane_suppressed
-                    && tab
-                        .layout_area
-                        .layout_solve
-                        .suppressed_pane_ids
-                        .contains(&focused_pane_id)
-                {
-                    consistency_violations.push(SessionConsistencyError::SuppressedPaneFocused {
-                        client_id: client.get_client_id(),
-                        tab_id: active_tab_id,
-                        pane_id: focused_pane_id,
-                    });
+                if let Some(client_solve) = self.compute_client_solve(client, active_tab_id) {
+                    if !client_solve.is_every_pane_suppressed
+                        && client_solve.suppressed_pane_ids.contains(&focused_pane_id)
+                    {
+                        consistency_violations.push(
+                            SessionConsistencyError::SuppressedPaneFocused {
+                                client_id: client.get_client_id(),
+                                tab_id: active_tab_id,
+                                pane_id: focused_pane_id,
+                            },
+                        );
+                    }
                 }
             }
         }

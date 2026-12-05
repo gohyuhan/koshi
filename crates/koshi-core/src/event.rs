@@ -349,8 +349,6 @@ pub enum TerminalTooSmallCause {
     Terminal,
     /// The client's own edge regions leave no pane area.
     Regions,
-    /// Another client's pane area sets the shared minimum.
-    OtherClient(ClientId),
 }
 
 /// Payload for [`Event::TerminalTooSmallEntered`].

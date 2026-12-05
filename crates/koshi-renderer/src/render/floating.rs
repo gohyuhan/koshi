@@ -262,6 +262,7 @@ pub(super) fn draw_floating_pane(
     draw_pane_contents(
         render_snapshot,
         placed_layout_area,
+        theme,
         drawn_rows,
         screen_buffer,
     );

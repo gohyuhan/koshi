@@ -313,20 +313,30 @@ fn place_watches(
     (Some(watcher), watch_failure_texts)
 }
 
-/// Where the watches for `config_file_path` go: the file when it exists, and
-/// the nearest folder at or above its parent that exists, in that order.
-/// Empty when no folder above it exists.
+/// Where the watches for `config_file_path` go: the file when it exists, the
+/// nearest folder at or above its parent that exists, and, when that folder is
+/// the file's own parent, the folder above it, in that order. Empty when no
+/// folder at or above its parent exists.
 fn list_watch_targets(config_file_path: &Path) -> Vec<PathBuf> {
     let mut watch_targets = Vec::new();
     if config_file_path.is_file() {
         watch_targets.push(config_file_path.to_path_buf());
     }
-    if let Some(folder_path) = config_file_path
+    let Some(parent_path) = config_file_path.parent() else {
+        return watch_targets;
+    };
+    let Some(folder_path) = parent_path
         .ancestors()
-        .skip(1)
         .find(|folder_path| folder_path.is_dir())
-    {
-        watch_targets.push(folder_path.to_path_buf());
+    else {
+        return watch_targets;
+    };
+    watch_targets.push(folder_path.to_path_buf());
+    // The folder above the config folder reports a move or a delete of it.
+    if folder_path == parent_path {
+        if let Some(grandparent_path) = folder_path.parent().filter(|path| path.is_dir()) {
+            watch_targets.push(grandparent_path.to_path_buf());
+        }
     }
     watch_targets
 }

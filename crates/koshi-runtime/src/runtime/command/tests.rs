@@ -139,7 +139,6 @@ fn build_stopping_session(session_id: SessionId) -> Session {
         "t".to_string(),
         None,
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
     session.request_session_stop();
     session
@@ -159,14 +158,7 @@ pub(crate) fn build_tab(
     tab_index: usize,
     layout_tree: LayoutNode,
 ) -> Tab {
-    Tab::from_layout_tree(
-        tab_id,
-        tab_name.to_owned(),
-        tab_index,
-        layout_tree,
-        TEST_TAB_SIZE,
-        PaneSizing::default(),
-    )
+    Tab::from_layout_tree(tab_id, tab_name.to_owned(), tab_index, layout_tree)
 }
 
 /// Register a fresh pane record for `pane_id` in the session's registry.
@@ -218,11 +210,11 @@ fn attach_client_with_origin(
 }
 
 /// Attach `client` to `session`, then solve the tab `client` views again with
-/// [`Session::update_tab_solve`].
+/// [`Session::refresh_tab_layout`].
 pub(crate) fn attach_client_record(session: &mut Session, client: Client) {
     let tab_id = client.get_active_tab_id();
     session.attach_client(client);
-    let _ = session.update_tab_solve(tab_id);
+    let _ = session.refresh_tab_layout(tab_id);
 }
 
 /// Attach a client with [`ClientOrigin::Local { is_same_user: true }`] viewing `tab_id`, optionally with
@@ -4380,7 +4372,7 @@ fn focus_pane_in_another_tab_with_no_room_there_is_refused_and_changes_nothing()
         alice_client_id,
         bob_client_id,
         (main_tab_id, main_pane_id),
-        (agents_tab_id, split_layout),
+        (agents_tab_id, split_layout.clone()),
         Some(PaneArea::Reported(Size {
             column_count: 6,
             row_count: 5,
@@ -4410,9 +4402,10 @@ fn focus_pane_in_another_tab_with_no_room_there_is_refused_and_changes_nothing()
         Some(main_pane_id)
     );
     assert_eq!(alice_client.get_focused_pane_id(agents_tab_id), None);
+    assert_eq!(session.get_tab_size(agents_tab_id), None);
     assert_eq!(
-        session.tabs[&agents_tab_id].get_solved_tab_size(),
-        TEST_TAB_SIZE
+        session.tabs[&agents_tab_id].get_layout_tree(),
+        &split_layout
     );
 }
 
@@ -7277,7 +7270,7 @@ fn new_pane_adoption_reflows_a_stale_sized_background_sibling() {
         .get_client_mut_by_id(narrow_viewer_client_id)
         .unwrap()
         .update_active_tab_id(front_tab_id);
-    let _ = session.update_tab_solve(front_tab_id);
+    let _ = session.refresh_tab_layout(front_tab_id);
 
     // The wide viewer splits `back_pane_id` on the now-background tab and is adopted at 100
     // wide. The untouched sibling `split_pane_id` must be reflowed to the larger geometry, not
@@ -10503,8 +10496,8 @@ fn a_cross_tab_split_commits_at_the_destination_tab_size_its_preview_shows() {
     };
 
     assert_eq!(
-        runtime.session_by_id[&session_id].tabs[&destination_tab_id].get_solved_tab_size(),
-        previewed_destination_tab_size
+        runtime.session_by_id[&session_id].get_tab_size(destination_tab_id),
+        Some(previewed_destination_tab_size)
     );
 }
 
@@ -10564,8 +10557,8 @@ fn a_cross_tab_swap_commits_at_the_tab_sizes_its_preview_shows() {
     let session = &runtime.session_by_id[&session_id];
     assert_eq!(
         PlacementTabSizes {
-            destination_tab_size: Some(session.tabs[&destination_tab_id].get_solved_tab_size()),
-            source_tab_size: Some(session.tabs[&source_tab_id].get_solved_tab_size()),
+            destination_tab_size: session.get_tab_size(destination_tab_id),
+            source_tab_size: session.get_tab_size(source_tab_id),
         },
         previewed_tab_sizes
     );
@@ -10916,8 +10909,8 @@ fn placing_a_sole_pane_reflows_the_tab_where_source_viewers_land() {
         let view_changes = take_session_view_changes(&mut runtime, session_id);
         assert_eq!(
             view_changes.layout_changed_tab_ids,
-            BTreeSet::from([landing_tab_id, destination_tab_id]),
-            "the source viewer's `40x10` pane area solves the landing tab again"
+            BTreeSet::from([destination_tab_id]),
+            "the destination tab's tree changed and the source tab closed"
         );
         assert_eq!(
             view_changes.changed_client_ids,
@@ -16373,7 +16366,7 @@ pub(crate) fn get_only_session_slot(runtime: &Server) -> (SessionId, TabId, Pane
 }
 
 #[test]
-fn client_attach_reflows_the_shared_tab_to_the_smaller_effective_size() {
+fn client_attach_reflows_the_shared_pty_to_the_smaller_effective_size() {
     let (mut runtime, fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
     let large_viewport_size = Size {
         column_count: 80,
@@ -16397,8 +16390,8 @@ fn client_attach_reflows_the_shared_tab_to_the_smaller_effective_size() {
         .len();
     let _ = take_session_view_changes(&mut runtime, session_id);
 
-    // A smaller second client attaches to the same tab: the tab size drops
-    // to the per-axis minimum, so the live pane's PTY reflows down.
+    // A smaller second client attaches to the same tab: the pane content
+    // rects drop to the per-axis minimum, so the live pane's PTY reflows down.
     let joining_client_id = ClientId::new();
     let emitted_events = runtime.handle_client_attach(
         session_id,
@@ -16455,12 +16448,11 @@ fn client_attach_reflows_the_shared_tab_to_the_smaller_effective_size() {
     assert_eq!(
         take_session_view_changes(&mut runtime, session_id),
         SessionViewChanges {
-            layout_changed_tab_ids: BTreeSet::from([tab_id]),
             changed_client_ids: BTreeSet::from([joining_client_id]),
             presence_changed_client_ids: BTreeSet::from([joining_client_id]),
             ..SessionViewChanges::default()
         },
-        "the shared tab solves again at the smaller size"
+        "the joined client draws the tab at its smaller size"
     );
 }
 
@@ -16727,8 +16719,9 @@ fn a_client_too_small_for_the_floating_minimum_shrinks_the_pane_to_its_cap() {
 
     // A 21-column pane area caps a floating pane at 18 columns, below the
     // 22-column floating minimum: outer 18x18. Its 18x17 tree does not fit
-    // the 22-column pane box minimum, so `htop` is suppressed and keeps its
-    // PTY, as the tiled pane does under its own 22-column outer minimum.
+    // the 22-column pane box minimum, so `htop` is suppressed in bob's solve
+    // and keeps its PTY. Alice still draws the tiled pane at 120x40, so that
+    // pane's PTY grows back to 118x38.
     let shrink_events = runtime.handle_client_resize(
         bob_client_id,
         Size {
@@ -16742,7 +16735,24 @@ fn a_client_too_small_for_the_floating_minimum_shrinks_the_pane_to_its_cap() {
         None,
     );
 
-    assert_eq!(shrink_events, Vec::new());
+    let expected_tiled_pty_size = PtySize {
+        column_count: 118,
+        row_count: 38,
+    };
+    assert_eq!(
+        shrink_events,
+        vec![Event::PtyResized(PtyResized {
+            pane_id: tiled_pane_id,
+            pty_size: expected_tiled_pty_size,
+        })]
+    );
+    assert_eq!(
+        fake_pty_backend
+            .list_pane_sizes(tiled_pane_id)
+            .expect("the tiled pane spawned")
+            .last(),
+        Some(&expected_tiled_pty_size)
+    );
     assert_eq!(
         get_floating_pane_holding(&runtime, session_id, htop_pane_id).get_solved_size(),
         Size {
@@ -16761,11 +16771,12 @@ fn a_client_too_small_for_the_floating_minimum_shrinks_the_pane_to_its_cap() {
             row_count: 10,
         })
     );
+    // Alice still draws the tiled pane, so its PTY holds 118x38.
     assert_eq!(
         runtime.pty_size_by_pane_id[&tiled_pane_id],
         PtySize {
-            column_count: 78,
-            row_count: 20,
+            column_count: 118,
+            row_count: 38,
         }
     );
 

@@ -839,10 +839,29 @@ pub fn compute_clamped_pane_cell(
     pane_id: PaneId,
     screen_point: Point,
 ) -> Option<Point> {
+    compute_clamped_pane_cell_to_grid(frame_layout, pane_id, screen_point, None)
+}
+
+/// [`compute_clamped_pane_cell`], limited to `grid_size` when the pane's grid is
+/// smaller than its content rect. A point past the grid's last column or row
+/// gives that last cell, so a click in the letterbox around the grid names the
+/// nearest grid cell.
+#[must_use]
+pub fn compute_clamped_pane_cell_to_grid(
+    frame_layout: FrameLayout<'_>,
+    pane_id: PaneId,
+    screen_point: Point,
+    grid_size: Option<Size>,
+) -> Option<Point> {
     let content_rect = find_pane_content_rect(frame_layout, pane_id)?;
-    let right_column =
-        content_rect.origin.column + content_rect.size.column_count.saturating_sub(1);
-    let bottom_row = content_rect.origin.row + content_rect.size.row_count.saturating_sub(1);
+    let column_count = grid_size.map_or(content_rect.size.column_count, |grid_size| {
+        grid_size.column_count.min(content_rect.size.column_count)
+    });
+    let row_count = grid_size.map_or(content_rect.size.row_count, |grid_size| {
+        grid_size.row_count.min(content_rect.size.row_count)
+    });
+    let right_column = content_rect.origin.column + column_count.saturating_sub(1);
+    let bottom_row = content_rect.origin.row + row_count.saturating_sub(1);
     Some(Point {
         column: screen_point
             .column

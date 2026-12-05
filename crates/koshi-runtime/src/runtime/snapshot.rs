@@ -28,7 +28,7 @@ use std::sync::{Arc, OnceLock};
 
 use koshi_core::client::TerminalFocus;
 use koshi_core::command::{Selection, SelectionKind};
-use koshi_core::geometry::FloatingPanePosition;
+use koshi_core::geometry::{FloatingPanePosition, Size};
 use koshi_core::ids::{ClientId, PaneId};
 use koshi_layout::tree::LayoutNode;
 use koshi_renderer::snapshot::{
@@ -51,9 +51,9 @@ impl Server {
     /// gone — the caller skips the frame. On success,
     /// `session_snapshot.active_tab_snapshot` is the client's own viewed tab in
     /// the solve the session holds for the client's layout mode
-    /// ([`Session::compute_client_solve`]), at the tab's solved size
-    /// ([`Tab::get_solved_tab_size`](koshi_session::session::state::Tab::get_solved_tab_size)), so the renderer letterboxes it (centers
-    /// it with padding) into this client's larger viewport. A tab whose every
+    /// ([`Session::compute_client_solve`]), at that client's own pane area, so
+    /// the renderer fills the tab's cells and letterboxes any margin around
+    /// them. A tab whose every
     /// viewer reports
     /// [`PaneArea::Starving`](koshi_core::geometry::PaneArea::Starving) is
     /// solved at `0x0`: every pane is suppressed and the frame carries
@@ -91,7 +91,10 @@ impl Server {
             tab_name: tab.get_tab_name().to_owned(),
             layout_area: LayoutAreaSnapshot::from_layout_solve(
                 &client_solve,
-                tab.get_solved_tab_size(),
+                client.get_pane_area().unwrap_or(Size {
+                    column_count: 0,
+                    row_count: 0,
+                }),
                 layout_mode,
                 session.get_pane_sizing().gap_cell_count,
             ),

@@ -1059,6 +1059,10 @@ pub struct MousePane {
     /// Whether the viewing client has a highlight in the pane, copied from
     /// [`PaneSnapshot::has_selection`].
     pub has_selection: bool,
+    /// The pane's whole grid size, copied from its
+    /// [`terminal_grid_view`](PaneSnapshot::terminal_grid_view). `None` when
+    /// the frame carried no grid for the pane.
+    pub grid_size: Option<Size>,
 }
 
 impl From<&PaneSnapshot> for MousePane {
@@ -1070,6 +1074,13 @@ impl From<&PaneSnapshot> for MousePane {
             is_alternate_scroll_enabled: pane_snapshot.is_alternate_scroll_enabled,
             is_on_alternate_screen: pane_snapshot.is_on_alternate_screen,
             has_selection: pane_snapshot.has_selection,
+            grid_size: pane_snapshot.terminal_grid_view.as_ref().map(|grid_view| {
+                let (row_count, column_count) = grid_view.get_view_dimensions();
+                Size {
+                    column_count,
+                    row_count,
+                }
+            }),
         }
     }
 }
@@ -1295,15 +1306,13 @@ pub struct TabSnapshot {
     /// The tab's display name.
     pub tab_name: String,
     /// The tab's solved layout. Its
-    /// [`solved_size`](LayoutAreaSnapshot::solved_size) is the per-axis
-    /// minimum pane area across the clients viewing this tab, or `0x0` while
-    /// each of them reports
-    /// [`PaneArea::Starving`](koshi_core::geometry::PaneArea::Starving). A
-    /// client whose own [`viewport_size`](ClientSnapshot::viewport_size) is
-    /// larger draws this layout centered and letterboxes the surrounding
-    /// margin; a client at exactly this size draws it edge to edge. While
-    /// every pane is suppressed, the renderer fills the whole frame with the
-    /// "terminal too small" overlay.
+    /// [`solved_size`](LayoutAreaSnapshot::solved_size) is the viewing
+    /// client's own pane area, or `0x0` while that client reports
+    /// [`PaneArea::Starving`](koshi_core::geometry::PaneArea::Starving). The
+    /// renderer draws the layout at the top-left of the pane area and fills
+    /// the cells each pane's grid does not cover with the letterbox color.
+    /// While every pane is suppressed, the renderer fills the whole frame
+    /// with the "terminal too small" overlay.
     pub layout_area: LayoutAreaSnapshot,
 }
 

@@ -62,7 +62,7 @@ and the headings of the modes not under it on `ramp-end`. `on-ramp` and
 | `border-attention` | `#RRGGBB` — a pane that waits for a person: its border, the `●` before its tab's name, the statusline's `N waiting` and its floating pane's tray tile | `#ffaf00` | ≥ 0.7.0 |
 | `stack-header-fg` | `#RRGGBB` — text of a collapsed stack member's header | `#f4f1fa` | ≥ 0.1.0 |
 | `stack-header-bg` | `#RRGGBB` — background of that header | `#300f4a` | ≥ 0.1.0 |
-| `letterbox` | `#RRGGBB` — the margin around a centered layout | `#585858` | ≥ 0.1.0 |
+| `letterbox` | `#RRGGBB` — the cells a pane's grid does not cover | `#585858` | ≥ 0.1.0 |
 
 Keep the ramp readable against `bar-bg`, and keep `on-ramp` readable against
 the ramp.

@@ -373,11 +373,8 @@ fn migrate_format_five_keeps_the_floating_panes_every_client_view_and_the_saved_
     for tab_id in [first_tab_id, second_tab_id] {
         let saved_tab_json = &saved_session_json["tabs"][tab_id.get_uuid().to_string()];
         assert_eq!(
-            serde_json::to_value(&session.tabs[&tab_id]).expect("the tab encodes")["layout_area"],
-            serde_json::json!({
-                "layout": saved_tab_json["layout"],
-                "solved_size": saved_tab_json["solved_tab_size"]
-            })
+            serde_json::to_value(&session.tabs[&tab_id]).expect("the tab encodes")["layout_tree"],
+            saved_tab_json["layout"]
         );
     }
     assert_eq!(

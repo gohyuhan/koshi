@@ -644,7 +644,7 @@ fn a_client_viewing_another_tab_never_constrains_this_tabs_size() {
 }
 
 #[test]
-fn the_larger_client_sees_the_tab_letterboxed_at_the_shared_size() {
+fn each_client_sees_the_tab_at_its_own_size() {
     let (_server, _fake_pty_backend, ()) = serve_test_session(
         "letterbox",
         |runtime_directory, session_id, _fake_pty_backend| {
@@ -654,20 +654,19 @@ fn the_larger_client_sees_the_tab_letterboxed_at_the_shared_size() {
                 attach_test_client(&mut large_client_connection, 2, LARGE_VIEWPORT_SIZE).client_id;
             let (tab_id, pane_id) = get_seeded_tab_and_pane_ids(&runtime_directory, session_id);
 
-            // The small client joins the same tab and invalidates the layout. The
-            // large client is sent a fresh frame at the size the two now share.
+            // The small client joins the same tab. Each client keeps its own
+            // pane area, so the large client's frame does not change size.
             let mut small_client_connection =
                 open_session_connection(&runtime_directory, session_id);
             attach_test_client(&mut small_client_connection, 2, SMALL_VIEWPORT_SIZE);
 
             let (large_client_connection, session_frames) = read_session_frames_until_tab_size(
                 large_client_connection,
-                SHARED_PANE_VIEWPORT_SIZE,
+                LARGE_PANE_VIEWPORT_SIZE,
             );
             let painted_frame = &get_last_painted_frame(&session_frames).painted_frame;
 
-            // The large client's own terminal is unchanged; the tab it draws is the
-            // shared size, and the margin around it is the letterbox.
+            // The large client draws its own terminal area, not a shared one.
             assert_eq!(painted_frame.client_snapshot.client_id, large_client_id);
             assert_eq!(
                 painted_frame.client_snapshot.viewport_size,
@@ -684,7 +683,7 @@ fn the_larger_client_sees_the_tab_letterboxed_at_the_shared_size() {
                     .active_tab_snapshot
                     .layout_area
                     .solved_size,
-                SHARED_PANE_VIEWPORT_SIZE
+                LARGE_PANE_VIEWPORT_SIZE
             );
 
             // The tab holds one pane, solved at origin (0, 0) over the shared size,
@@ -699,13 +698,13 @@ fn the_larger_client_sees_the_tab_letterboxed_at_the_shared_size() {
                     pane_id,
                     outer_rect: Rect {
                         origin: Point { column: 0, row: 0 },
-                        size: SHARED_PANE_VIEWPORT_SIZE,
+                        size: LARGE_PANE_VIEWPORT_SIZE,
                     },
                     content_rect: Some(Rect {
                         origin: Point { column: 1, row: 1 },
                         size: Size {
-                            column_count: 78,
-                            row_count: 26
+                            column_count: 98,
+                            row_count: 36
                         },
                     }),
                     is_visible: true,
@@ -1096,11 +1095,24 @@ fn switching_session_detaches_the_client_here_and_lets_it_join_the_other_session
             let small_client_id =
                 attach_test_client(&mut small_client_connection, 2, SMALL_VIEWPORT_SIZE).client_id;
 
-            // Read the large client's stream past the shared size. The next frame
-            // read after the move is one the move caused.
+            // Read the large client past its own first frame. The next frame it
+            // reads is the one the small client's join caused.
             let (large_client_connection, _) = read_session_frames_until_tab_size(
                 large_client_connection,
-                SHARED_PANE_VIEWPORT_SIZE,
+                LARGE_PANE_VIEWPORT_SIZE,
+            );
+            let (large_client_connection, joined_frame) =
+                read_next_painted_frame(large_client_connection);
+            assert_eq!(
+                joined_frame.painted_frame.session_snapshot.peers,
+                vec![FramePeer {
+                    client_id: small_client_id,
+                    color_index: 1,
+                    label: "host-2".to_owned(),
+                    origin: ClientOrigin::Local { is_same_user: true },
+                    typed_pane_id: Some(source_pane_id),
+                    recent_input_pane_ids: Vec::new(),
+                }],
             );
 
             // The move itself. It puts the other session on the moved client's own
@@ -1940,7 +1952,7 @@ enum SmallerClientEnding {
 /// the small client's attachment ends, the large client's next frame lists no
 /// peer at its own 100x38, and the pane's PTY returns to 98x36.
 #[test]
-fn each_way_the_smaller_client_ends_hands_the_tab_back_and_drops_its_peer_entry_in_one_frame() {
+fn each_way_the_smaller_client_ends_drops_its_peer_entry_without_moving_the_larger_client() {
     for (ending_index, smaller_client_ending) in [
         SmallerClientEnding::LeavingForGood,
         SmallerClientEnding::LeavingToReturn,
@@ -1983,7 +1995,7 @@ fn each_way_the_smaller_client_ends_hands_the_tab_back_and_drops_its_peer_entry_
                             typed_pane_id: Some(pane_id),
                             recent_input_pane_ids: Vec::new(),
                         }],
-                        SHARED_PANE_VIEWPORT_SIZE,
+                        LARGE_PANE_VIEWPORT_SIZE,
                     ),
                     "{smaller_client_ending:?}",
                 );
@@ -2052,12 +2064,13 @@ fn each_way_the_smaller_client_ends_hands_the_tab_back_and_drops_its_peer_entry_
     }
 }
 
-/// A large client and a small client share the seeded tab at 80x28. The small
-/// client's terminal grows to 90x35, which gives 90x33 of pane region, and the
-/// tab follows to 90x33. It grows again to 120x50, past the large client, and
-/// the tab stops at the large client's 100x38.
+/// A large client and a small client each draw the seeded tab at their own
+/// pane area. The small client's terminal grows to 90x35, which gives 90x33 of
+/// pane region: its own frame follows, and the PTY takes the smaller content
+/// rect. It grows again to 120x50, past the large client, and the PTY stays at
+/// the large client's 98x36 content rect.
 #[test]
-fn the_shared_tab_follows_the_smaller_client_as_it_resizes_up_to_the_larger_clients_size() {
+fn each_client_follows_its_own_terminal_as_it_resizes() {
     const GROWN_VIEWPORT_SIZE: Size = Size {
         column_count: 90,
         row_count: 35,
@@ -2070,6 +2083,10 @@ fn the_shared_tab_follows_the_smaller_client_as_it_resizes_up_to_the_larger_clie
         column_count: 120,
         row_count: 50,
     };
+    const PAST_THE_LARGE_CLIENT_PANE_VIEWPORT_SIZE: Size = Size {
+        column_count: 120,
+        row_count: 48,
+    };
 
     let (_server, fake_pty_backend, pane_id) = serve_test_session(
         "smaller-resizes",
@@ -2079,35 +2096,42 @@ fn the_shared_tab_follows_the_smaller_client_as_it_resizes_up_to_the_larger_clie
             let (_, pane_id) = get_seeded_tab_and_pane_ids(&runtime_directory, session_id);
             let mut small_connection = open_session_connection(&runtime_directory, session_id);
             attach_test_client(&mut small_connection, 2, SMALL_VIEWPORT_SIZE);
-            let (large_connection, _) =
-                read_session_frames_until_tab_size(large_connection, SHARED_PANE_VIEWPORT_SIZE);
+            // Each client draws its own pane area. Read the small client's own
+            // frames as its terminal grows.
+            let (mut small_connection, _) =
+                read_session_frames_until_tab_size(small_connection, SHARED_PANE_VIEWPORT_SIZE);
 
-            let send_resize =
-                |small_connection: &mut Connection, request_id: u64, viewport_size| {
-                    small_connection
-                        .send(&IpcRequest {
-                            request_id,
-                            request_kind: IpcRequestKind::Resize {
-                                viewport_size,
-                                pane_area: None,
-                                cell_size: None,
-                            },
-                        })
-                        .expect("send resize");
-                };
-            send_resize(&mut small_connection, 3, GROWN_VIEWPORT_SIZE);
-            let (large_connection, _) =
-                read_session_frames_until_tab_size(large_connection, GROWN_PANE_VIEWPORT_SIZE);
-            send_resize(
-                &mut small_connection,
-                4,
-                PAST_THE_LARGE_CLIENT_VIEWPORT_SIZE,
+            small_connection
+                .ipc_connection
+                .send(&IpcRequest {
+                    request_id: 3,
+                    request_kind: IpcRequestKind::Resize {
+                        viewport_size: GROWN_VIEWPORT_SIZE,
+                        pane_area: None,
+                        cell_size: None,
+                    },
+                })
+                .expect("send resize");
+            let (mut small_connection, _) =
+                read_session_frames_until_tab_size(small_connection, GROWN_PANE_VIEWPORT_SIZE);
+            small_connection
+                .ipc_connection
+                .send(&IpcRequest {
+                    request_id: 4,
+                    request_kind: IpcRequestKind::Resize {
+                        viewport_size: PAST_THE_LARGE_CLIENT_VIEWPORT_SIZE,
+                        pane_area: None,
+                        cell_size: None,
+                    },
+                })
+                .expect("send resize");
+            let (small_connection, _) = read_session_frames_until_tab_size(
+                small_connection,
+                PAST_THE_LARGE_CLIENT_PANE_VIEWPORT_SIZE,
             );
-            let (large_connection, _) =
-                read_session_frames_until_tab_size(large_connection, LARGE_PANE_VIEWPORT_SIZE);
 
             (
-                vec![large_connection.ipc_connection, small_connection],
+                vec![large_connection, small_connection.ipc_connection],
                 pane_id,
             )
         },

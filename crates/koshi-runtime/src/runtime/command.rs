@@ -1160,7 +1160,7 @@ impl Server {
         Ok((session, tab_size))
     }
 
-    /// Solve `tab_id` again at its tab size ([`Session::update_tab_solve`]),
+    /// Solve `tab_id` again at its tab size ([`Session::refresh_tab_layout`]),
     /// appending the events of that solve, then reflow the tab's live PTYs to
     /// the solve when a client still views it, appending one
     /// [`Event::PtyResized`] per pane actually resized.
@@ -1182,7 +1182,7 @@ impl Server {
         let Some(session) = self.session_by_id.get_mut(&session_id) else {
             return;
         };
-        emitted_events.extend(session.update_tab_solve(tab_id));
+        emitted_events.extend(session.refresh_tab_layout(tab_id));
         let tab_cell_size = session.get_tab_cell_size(tab_id);
         let leaf_pane_ids = session
             .tabs

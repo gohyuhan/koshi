@@ -157,7 +157,14 @@ fn a_watch_goes_on_the_file_and_the_nearest_folder_above_it_that_exists() {
 
     assert_eq!(
         list_watch_targets(&config_file_path),
-        vec![config_directory.path().to_path_buf()]
+        vec![
+            config_directory.path().to_path_buf(),
+            config_directory
+                .path()
+                .parent()
+                .expect("the temporary folder has a parent")
+                .to_path_buf(),
+        ]
     );
     assert_eq!(
         list_watch_targets(&missing_theme_path),
@@ -166,7 +173,15 @@ fn a_watch_goes_on_the_file_and_the_nearest_folder_above_it_that_exists() {
     fs::write(&config_file_path, "").expect("the file is written");
     assert_eq!(
         list_watch_targets(&config_file_path),
-        vec![config_file_path, config_directory.path().to_path_buf()]
+        vec![
+            config_file_path.clone(),
+            config_directory.path().to_path_buf(),
+            config_directory
+                .path()
+                .parent()
+                .expect("the temporary folder has a parent")
+                .to_path_buf(),
+        ]
     );
 }
 

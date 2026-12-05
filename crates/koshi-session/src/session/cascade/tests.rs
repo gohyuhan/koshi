@@ -15,7 +15,6 @@ use koshi_core::event::{PaneFocused, QuitCause, TabClosed};
 use koshi_core::geometry::{Direction, FloatingPanePosition, Point, Size, SplitDirection};
 use koshi_core::ids::{FloatingPaneId, SessionId};
 use koshi_layout::edit::split_leaf;
-use koshi_layout::solver::PaneSizing;
 use koshi_layout::tree::{LayoutNode, SplitNode};
 use koshi_pane::pane::state::PaneRecord;
 
@@ -433,7 +432,7 @@ fn removing_a_focused_pane_with_no_room_to_refocus_lands_on_the_surviving_pane()
     client.update_viewport_size(TINY_VIEWPORT_SIZE);
     let client_id = client.get_client_id();
     session.attach_client(client);
-    assert_eq!(session.update_tab_solve(tab_id), vec![]);
+    assert_eq!(session.refresh_tab_layout(tab_id), vec![]);
     let emitted_events = remove_pane_cascade(&mut session, tab_id, removed_pane_id, None);
 
     assert_eq!(
@@ -515,7 +514,7 @@ fn removing_a_focused_stack_member_with_no_room_lands_each_client_on_its_shown_m
     fresh_client.update_viewport_size(TINY_VIEWPORT_SIZE);
     let fresh_client_id = fresh_client.get_client_id();
     session.attach_client(fresh_client);
-    assert_eq!(session.update_tab_solve(tab_id), vec![]);
+    assert_eq!(session.refresh_tab_layout(tab_id), vec![]);
     let emitted_events = remove_pane_cascade(&mut session, tab_id, removed_pane_id, None);
 
     assert_eq!(
@@ -644,7 +643,7 @@ fn a_too_small_event_carries_a_starving_area_and_region_cause() {
     client.update_pane_area(Some(PaneArea::Starving));
     let client_id = client.get_client_id();
     session.attach_client(client);
-    assert_eq!(session.update_tab_solve(tab_id), vec![]);
+    assert_eq!(session.refresh_tab_layout(tab_id), vec![]);
 
     let emitted_events = remove_pane_cascade(&mut session, tab_id, removed_pane_id, None);
     let entered = emitted_events
@@ -675,7 +674,7 @@ fn a_starving_report_names_the_clients_own_regions() {
     session.attach_client(client);
 
     assert_eq!(
-        resolve_terminal_too_small_cause(&session, tab_id, client_id),
+        resolve_terminal_too_small_cause(&session, client_id),
         TerminalTooSmallCause::Regions
     );
 }
@@ -697,33 +696,8 @@ fn a_reported_area_smaller_than_the_default_names_the_clients_regions() {
     session.attach_client(client);
 
     assert_eq!(
-        resolve_terminal_too_small_cause(&session, tab_id, client_id),
+        resolve_terminal_too_small_cause(&session, client_id),
         TerminalTooSmallCause::Regions
-    );
-}
-
-#[test]
-fn a_smaller_viewer_names_the_other_client() {
-    let tab_id = TabId::new();
-    let pane_id = PaneId::new();
-    let mut session = build_session_with(
-        vec![build_single_pane_tab(tab_id, pane_id)],
-        vec![PaneRecord::from_terminal_pane(pane_id)],
-    );
-    let target_client = build_focused_client(session.session_id, tab_id, pane_id);
-    let target_client_id = target_client.get_client_id();
-    let mut smaller_client = build_focused_client(session.session_id, tab_id, pane_id);
-    smaller_client.update_pane_area(Some(PaneArea::Reported(Size {
-        column_count: 40,
-        row_count: 24,
-    })));
-    let smaller_client_id = smaller_client.get_client_id();
-    session.attach_client(target_client);
-    session.attach_client(smaller_client);
-
-    assert_eq!(
-        resolve_terminal_too_small_cause(&session, tab_id, target_client_id),
-        TerminalTooSmallCause::OtherClient(smaller_client_id)
     );
 }
 
@@ -739,7 +713,7 @@ fn a_client_id_that_is_not_attached_is_a_terminal_shortage() {
     );
 
     assert_eq!(
-        resolve_terminal_too_small_cause(&session, tab_id, ClientId::new()),
+        resolve_terminal_too_small_cause(&session, ClientId::new()),
         TerminalTooSmallCause::Terminal
     );
 }
@@ -766,7 +740,7 @@ fn a_tab_no_client_is_viewing_is_a_terminal_shortage() {
 
     assert_eq!(session.get_tab_size(other_tab_id), None);
     assert_eq!(
-        resolve_terminal_too_small_cause(&session, other_tab_id, client_id),
+        resolve_terminal_too_small_cause(&session, client_id),
         TerminalTooSmallCause::Terminal
     );
 }
@@ -1841,11 +1815,6 @@ fn a_pane_leaving_a_tab_its_client_does_not_view_reports_no_terminal_too_small()
                 LayoutNode::Pane(surviving_pane_id),
             ],
         )),
-        Size {
-            column_count: 0,
-            row_count: 0,
-        },
-        PaneSizing::default(),
     );
     let mut session = build_session_with(
         vec![

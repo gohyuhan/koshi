@@ -269,22 +269,9 @@ pub enum SessionConsistencyError {
         floating_pane_id: FloatingPaneId,
     },
 
-    /// A tab's stored solve differs from a fresh solve of its tree at the tab
-    /// size it is solved at, with the session's pane sizing.
-    #[error("tab {tab_id:?} stores a solve that its tree does not give")]
-    TabSolveStale { tab_id: TabId },
-
-    /// A tab that a client views is solved at a tab size other than its
-    /// shared tab size, `0x0` when no viewer contributes one.
-    #[error("tab {tab_id:?} is solved at {solved_tab_size:?}, and its tab size is {tab_size:?}")]
-    TabSolveSizeStale {
-        tab_id: TabId,
-        solved_tab_size: Size,
-        tab_size: Size,
-    },
-
-    /// A client that views its active tab tiled focuses a pane that the tab's
-    /// solve suppresses, while the solve draws another pane of the tab.
+    /// A client that views its active tab tiled focuses a pane that the
+    /// client's own solve suppresses, while the solve draws another pane of
+    /// the tab.
     #[error("client {client_id:?} focuses pane {pane_id:?} of tab {tab_id:?}, which the tab's solve suppresses")]
     SuppressedPaneFocused {
         client_id: ClientId,

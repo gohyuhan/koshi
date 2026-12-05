@@ -29,6 +29,7 @@ use koshi_layout::edit::{remove_pane_and_normalize, RemoveError};
 use koshi_layout::focus::compute_focus_candidates;
 use koshi_layout::mode::LayoutMode;
 use koshi_layout::solver::LayoutSolve;
+use std::collections::HashMap;
 
 use crate::client::compute_default_pane_area_size;
 use crate::session::focus::{
@@ -195,14 +196,14 @@ pub(crate) fn repair_focus_after_pane_left(
 }
 
 /// Move the focus of every attached client that views `tab_id` tiled and
-/// whose focused pane in it the tab's solve suppresses, to the pane that
-/// inherits it ([`repair_client_focus`]), ranked against that pane's rect in
-/// `previous_layout_solve`, else in the tab's current solve. Suppressed panes
-/// are handled in the solve's suppressed order, and the clients focused on
-/// one pane in client id order.
+/// whose focused pane in it the client's own solve suppresses, to the pane
+/// that inherits it ([`repair_client_focus`]), ranked against that pane's
+/// rect in the client's previous solve, else in the client's current solve.
+/// Clients are handled in client id order, and each client's suppressed panes
+/// in the solve's suppressed order.
 ///
 /// A client zoomed in the tab, a client that does not view the tab, and a
-/// tab whose solve suppresses every pane, keep their focus. A tab id the
+/// client whose solve suppresses every pane, keep their focus. A tab id the
 /// session does not hold changes nothing and emits no events.
 ///
 /// `A | B | C` with a solve that suppresses `C`: a client focused on `C`
@@ -211,34 +212,33 @@ pub(crate) fn repair_focus_after_pane_left(
 pub(crate) fn hand_off_suppressed_focus(
     session: &mut Session,
     tab_id: TabId,
-    previous_layout_solve: Option<&LayoutSolve>,
+    previous_solves: &HashMap<ClientId, LayoutSolve>,
 ) -> Vec<Event> {
-    let Some(tab) = session.tabs.get(&tab_id) else {
-        return Vec::new();
-    };
-    let layout_solve = tab.get_layout_solve();
-    if layout_solve.is_every_pane_suppressed {
-        return Vec::new();
-    }
     let mut repaired_client_rects: Vec<(ClientId, Rect)> = Vec::new();
-    for &suppressed_pane_id in &layout_solve.suppressed_pane_ids {
-        let ranking_pane_rect = previous_layout_solve
-            .and_then(|previous_layout_solve| {
-                previous_layout_solve.find_pane_rect(suppressed_pane_id)
-            })
-            .or_else(|| layout_solve.find_pane_rect(suppressed_pane_id))
+    for client in session.clients.list_attached_clients() {
+        if client.get_active_tab_id() != tab_id
+            || client.get_layout_mode(tab_id) != LayoutMode::Tiled
+        {
+            continue;
+        }
+        let Some(client_solve) = session.compute_client_solve(client, tab_id) else {
+            continue;
+        };
+        if client_solve.is_every_pane_suppressed {
+            continue;
+        }
+        let Some(focused_pane_id) = client.get_focused_pane_id(tab_id) else {
+            continue;
+        };
+        if !client_solve.suppressed_pane_ids.contains(&focused_pane_id) {
+            continue;
+        }
+        let ranking_pane_rect = previous_solves
+            .get(&client.get_client_id())
+            .and_then(|previous_solve| previous_solve.find_pane_rect(focused_pane_id))
+            .or_else(|| client_solve.find_pane_rect(focused_pane_id))
             .unwrap_or_else(Rect::build_empty_at_origin);
-        repaired_client_rects.extend(
-            session
-                .clients
-                .list_attached_clients()
-                .filter(|client| {
-                    client.get_active_tab_id() == tab_id
-                        && client.get_layout_mode(tab_id) == LayoutMode::Tiled
-                        && client.get_focused_pane_id(tab_id) == Some(suppressed_pane_id)
-                })
-                .map(|client| (client.get_client_id(), ranking_pane_rect)),
-        );
+        repaired_client_rects.push((client.get_client_id(), ranking_pane_rect));
     }
     let mut emitted_events = Vec::new();
     for (client_id, ranking_pane_rect) in repaired_client_rects {
@@ -333,25 +333,22 @@ fn repair_client_focus(
                 client_id,
                 viewport_size: client.get_viewport_size(),
                 pane_area: client.get_reported_pane_area(),
-                cause: resolve_terminal_too_small_cause(session, tab_id, client_id),
+                cause: resolve_terminal_too_small_cause(session, client_id),
             }));
         }
     }
     emitted_events
 }
 
-/// Classify why `client_id` has no visible pane area in `tab_id`.
+/// Classify why `client_id` has no visible pane area in the tab it views.
 ///
 /// Returns [`TerminalTooSmallCause::Regions`] when the client reported
 /// [`PaneArea::Starving`], or reported an area smaller on either axis than its
 /// viewport minus the two chrome rows. Returns
-/// [`TerminalTooSmallCause::OtherClient`] naming another viewer of `tab_id`
-/// whose own pane area sets the constraining axis of the tab's pane region.
-/// Returns [`TerminalTooSmallCause::Terminal`] in every other case, including
-/// an unattached `client_id` and a tab no client contributes a size to.
+/// [`TerminalTooSmallCause::Terminal`] in every other case, including an
+/// unattached `client_id`.
 fn resolve_terminal_too_small_cause(
     session: &Session,
-    tab_id: TabId,
     client_id: ClientId,
 ) -> TerminalTooSmallCause {
     let Some(client) = session.clients.get_client_by_id(client_id) else {
@@ -371,31 +368,8 @@ fn resolve_terminal_too_small_cause(
         None => {}
     }
 
-    let Some(own_pane_area) = client.get_pane_area() else {
+    if client.get_pane_area().is_none() {
         return TerminalTooSmallCause::Regions;
-    };
-    let Some(tab_size) = session.get_tab_size(tab_id) else {
-        return TerminalTooSmallCause::Terminal;
-    };
-
-    if let Some(other_client) = session
-        .clients
-        .list_attached_clients()
-        .filter(|other_viewer| {
-            other_viewer.get_client_id() != client_id && other_viewer.get_active_tab_id() == tab_id
-        })
-        .find(|other_viewer| {
-            let Some(other_pane_area) = other_viewer.get_pane_area() else {
-                return false;
-            };
-            let is_column_constraint = tab_size.column_count < own_pane_area.column_count
-                && other_pane_area.column_count == tab_size.column_count;
-            let is_row_constraint = tab_size.row_count < own_pane_area.row_count
-                && other_pane_area.row_count == tab_size.row_count;
-            is_column_constraint || is_row_constraint
-        })
-    {
-        return TerminalTooSmallCause::OtherClient(other_client.get_client_id());
     }
 
     TerminalTooSmallCause::Terminal

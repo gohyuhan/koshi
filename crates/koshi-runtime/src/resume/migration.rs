@@ -1381,8 +1381,8 @@ fn migrate_resume_four_to_five(resume_body: &mut Value) -> Result<(), StorageErr
 ///    one pane, solved over [`compute_floating_layout_size`] of
 ///    `solved_size`: member `pane-<u>` at `40x12` → floating pane id `<u>`,
 ///    tree `Pane(pane-<u>)` over `40x11`.
-/// 2. Each tab's `layout` and `solved_tab_size` move into
-///    `layout_area: {layout, solved_size}`.
+/// 2. Each tab's `layout` becomes `layout_tree`, and its `solved_tab_size`
+///    is removed: a tab holds its tree and no size.
 /// 3. Each client record and each saved view renames
 ///    `floating_pane_view_by_pane_id` to
 ///    `floating_pane_view_by_floating_pane_id`. The view of pane `<u>` gains
@@ -1427,12 +1427,8 @@ fn migrate_resume_five_to_six(resume_body: &mut Value) -> Result<(), StorageErro
         migrate_json_object_members(tabs, &format!("{session_path}.tabs"), |tab, tab_path| {
             let tab_fields = get_json_object(tab, tab_path)?;
             let layout = remove_required_json_field(tab_fields, "layout", tab_path)?;
-            let solved_tab_size =
-                remove_required_json_field(tab_fields, "solved_tab_size", tab_path)?;
-            tab_fields.insert(
-                "layout_area".to_string(),
-                serde_json::json!({"layout": layout, "solved_size": solved_tab_size}),
-            );
+            remove_required_json_field(tab_fields, "solved_tab_size", tab_path)?;
+            tab_fields.insert("layout_tree".to_string(), layout);
             Ok(())
         })?;
         let clients_path = format!("{session_path}.clients");
