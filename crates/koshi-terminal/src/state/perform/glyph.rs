@@ -52,7 +52,7 @@ impl TerminalState {
     /// right half is its first cell, and the right half of a wide glyph whose
     /// base is its last cell. It clears the image fragments of every cell it
     /// writes or blanks.
-    fn print_ascii_run(&mut self, text_bytes: &[u8]) -> usize {
+    pub(super) fn print_ascii_run(&mut self, text_bytes: &[u8]) -> usize {
         let Some(first_text_byte) = text_bytes.first() else {
             return 0;
         };
@@ -181,20 +181,7 @@ impl TerminalState {
     /// and with no boundary the width too, then `cluster` is truncated back to
     /// its original bytes.
     pub(super) fn is_character_continuing_cluster(&mut self, character: char) -> bool {
-        if is_halfwidth_katakana_sound_mark(character) {
-            return false;
-        }
-        let cluster_byte_length = self.cluster.len();
-        self.cluster.push(character);
-        let mut grapheme_cursor =
-            GraphemeCursor::new(cluster_byte_length, self.cluster.len(), true);
-        let is_grapheme_continuation = !grapheme_cursor
-            .is_boundary(&self.cluster, 0)
-            .unwrap_or(true);
-        let is_continuation_within_two_columns =
-            is_grapheme_continuation && compute_text_display_width(&self.cluster) <= 2;
-        self.cluster.truncate(cluster_byte_length);
-        is_continuation_within_two_columns
+        is_character_continuing_text(&mut self.cluster, character)
     }
 
     /// Fold `character` into the current cluster: push it onto the base cell's
@@ -390,11 +377,25 @@ impl TerminalState {
     /// write that reaches the row's last column sets the row end to `Hard`.
     /// Cursor and cluster bookkeeping stay with the caller.
     pub(super) fn place_glyph(&mut self, row_index: u16, column_index: u16, base_cell: Cell) {
+        self.place_glyph_run(row_index, column_index, base_cell, 1);
+    }
+
+    /// Install `glyph_count` copies of `base_cell` side by side in `row_index`
+    /// from `column_index` on, as `glyph_count` calls of [`Self::place_glyph`]
+    /// at each next column leave the row. A run of more than one glyph ends
+    /// before the row's last column. The image fragments of the run's cells are
+    /// cleared once, and only the wide glyphs the run splits at its two ends are
+    /// cleared. Example: `a` 3 times from column 2 writes `a` at columns 2, 3
+    /// and 4; `你` 2 times from column 0 writes its base at columns 0 and 2 and
+    /// continuations at columns 1 and 3.
+    pub(super) fn place_glyph_run(
+        &mut self,
+        row_index: u16,
+        column_index: u16,
+        base_cell: Cell,
+        glyph_count: u16,
+    ) {
         let (_, column_count) = self.get_active_grid().get_grid_dimensions();
-        let old_cell_display_width = self
-            .get_active_grid()
-            .get_cell(row_index, column_index)
-            .map_or(1, Cell::get_display_width);
         // A width-2 base is stored only with its continuation column in bounds;
         // in a 1-column pane it is stored narrow.
         let is_wide_glyph = base_cell.get_display_width() == 2 && column_index + 1 < column_count;
@@ -403,51 +404,53 @@ impl TerminalState {
         } else {
             base_cell
         };
-        if old_cell_display_width == 0 && column_index > 0 {
+        let glyph_width: u16 = if is_wide_glyph { 2 } else { 1 };
+        let last_column_index = column_index + glyph_count * glyph_width - 1;
+        let first_old_cell_display_width = self
+            .get_active_grid()
+            .get_cell(row_index, column_index)
+            .map_or(1, Cell::get_display_width);
+        let last_old_cell_display_width = self
+            .get_active_grid()
+            .get_cell(row_index, last_column_index)
+            .map_or(1, Cell::get_display_width);
+        if first_old_cell_display_width == 0 && column_index > 0 {
             self.clear_images_at_cells(row_index, column_index - 1, 1);
         }
-        self.clear_images_at_cells(
-            row_index,
-            column_index,
-            if is_wide_glyph || old_cell_display_width == 2 {
+        let cleared_cell_count = last_column_index - column_index
+            + if last_old_cell_display_width == 2 {
                 2
             } else {
                 1
-            },
-        );
+            };
+        self.clear_images_at_cells(row_index, column_index, cleared_cell_count);
         let cell_style = base_cell.get_style();
-        // Clear any wide pair this write would split, on every column it lands
-        // on.
+        // Clear the wide pairs the run splits at its first and last column.
         self.clear_wide_glyph_at(row_index, column_index);
-        if is_wide_glyph {
-            self.clear_wide_glyph_at(row_index, column_index + 1);
+        if last_column_index != column_index {
+            self.clear_wide_glyph_at(row_index, last_column_index);
         }
-        if let Some(target_cell) = self
-            .get_active_grid_mut()
-            .get_cell_mut(row_index, column_index)
-        {
-            *target_cell = base_cell;
-        }
-        // A wide glyph's second column is a width-0 continuation placeholder,
-        // covered by the glyph's left half; the renderer skips it.
-        if is_wide_glyph {
-            if let Some(continuation_cell) = self
-                .get_active_grid_mut()
-                .get_cell_mut(row_index, column_index + 1)
-            {
-                *continuation_cell = Cell::from_character(' ', 0, cell_style);
+        let active_grid = self.get_active_grid_mut();
+        for glyph_index in 0..glyph_count {
+            let glyph_column_index = column_index + glyph_index * glyph_width;
+            if let Some(target_cell) = active_grid.get_cell_mut(row_index, glyph_column_index) {
+                *target_cell = base_cell.clone();
+            }
+            // A wide glyph's second column is a width-0 continuation
+            // placeholder, covered by the glyph's left half; the renderer skips
+            // it.
+            if is_wide_glyph {
+                if let Some(continuation_cell) =
+                    active_grid.get_cell_mut(row_index, glyph_column_index + 1)
+                {
+                    *continuation_cell = Cell::from_character(' ', 0, cell_style);
+                }
             }
         }
         // A write reaching the row's last column resets the row end to `Hard`;
         // a wrap on the next glyph records `Soft` again.
-        let end_column_index = if is_wide_glyph {
-            column_index + 1
-        } else {
-            column_index
-        };
-        if end_column_index + 1 >= column_count {
-            self.get_active_grid_mut()
-                .set_row_end(row_index, RowEnd::Hard);
+        if last_column_index + 1 >= column_count {
+            active_grid.set_row_end(row_index, RowEnd::Hard);
         }
     }
 
@@ -500,4 +503,21 @@ impl TerminalState {
 /// `0x7E` (`~`).
 fn is_printable_ascii_byte(text_byte: u8) -> bool {
     (0x20..=0x7e).contains(&text_byte)
+}
+
+/// Whether `character` continues `cluster_text`, the grapheme cluster built so
+/// far, by the rule [`TerminalState::is_character_continuing_cluster`]
+/// states. `cluster_text` holds the same text again on return.
+pub(super) fn is_character_continuing_text(cluster_text: &mut String, character: char) -> bool {
+    if is_halfwidth_katakana_sound_mark(character) {
+        return false;
+    }
+    let cluster_byte_length = cluster_text.len();
+    cluster_text.push(character);
+    let mut grapheme_cursor = GraphemeCursor::new(cluster_byte_length, cluster_text.len(), true);
+    let is_grapheme_continuation = !grapheme_cursor.is_boundary(cluster_text, 0).unwrap_or(true);
+    let is_continuation_within_two_columns =
+        is_grapheme_continuation && compute_text_display_width(cluster_text) <= 2;
+    cluster_text.truncate(cluster_byte_length);
+    is_continuation_within_two_columns
 }

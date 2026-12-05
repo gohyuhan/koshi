@@ -638,7 +638,7 @@ fn rep_with_a_count_past_the_screen_leaves_the_screen_and_cursor_of_the_full_cou
 fn rep_leaves_the_screen_and_cursor_of_the_full_count_on_every_small_grid() {
     for rep_grid_case in list_rep_grid_cases() {
         let screen_cell_count = usize::from(rep_grid_case.column_count * rep_grid_case.row_count);
-        for repeated_character in ["A", "你"] {
+        for repeated_character in ["A", "你", "\u{1F1E6}"] {
             for requested_print_count in [
                 1,
                 2,
@@ -661,7 +661,7 @@ fn rep_leaves_the_screen_and_cursor_of_the_full_count_on_every_small_grid() {
 
 /// One grid for the REP comparison: its size, its 1-based DECSLRM margins and
 /// DECSTBM scroll region (`None` for none), the 1-based cursor position, and
-/// whether autowrap is on.
+/// whether autowrap and insert mode are on.
 struct RepGridCase {
     column_count: u16,
     row_count: u16,
@@ -670,10 +670,12 @@ struct RepGridCase {
     cursor_row: u16,
     cursor_column: u16,
     is_autowrap_enabled: bool,
+    is_insert_mode_enabled: bool,
 }
 
 /// Every grid of 1 to 6 columns and 1 to 3 rows, with every margin pair, every
-/// scroll region, every cursor position, and autowrap on and off.
+/// scroll region, every cursor position, and autowrap and insert mode each on
+/// and off.
 fn list_rep_grid_cases() -> Vec<RepGridCase> {
     let list_margin_pairs = |cell_count: u16| {
         let mut margin_pairs = vec![None];
@@ -693,7 +695,9 @@ fn list_rep_grid_cases() -> Vec<RepGridCase> {
                 for (cursor_row, cursor_column) in (1..=row_count).flat_map(|cursor_row| {
                     (1..=column_count).map(move |cursor_column| (cursor_row, cursor_column))
                 }) {
-                    for is_autowrap_enabled in [true, false] {
+                    for (is_autowrap_enabled, is_insert_mode_enabled) in
+                        [(true, false), (false, false), (true, true), (false, true)]
+                    {
                         rep_grid_cases.push(RepGridCase {
                             column_count,
                             row_count,
@@ -702,6 +706,7 @@ fn list_rep_grid_cases() -> Vec<RepGridCase> {
                             cursor_row,
                             cursor_column,
                             is_autowrap_enabled,
+                            is_insert_mode_enabled,
                         });
                     }
                 }
@@ -712,6 +717,11 @@ fn list_rep_grid_cases() -> Vec<RepGridCase> {
 }
 
 fn configure_rep_grid_case(terminal_state: &mut TerminalState, rep_grid_case: &RepGridCase) {
+    print_text(terminal_state, "a你b好cd世e界fghij");
+    process_terminal_bytes(terminal_state, b"\x1b[31;42m");
+    if rep_grid_case.is_insert_mode_enabled {
+        process_terminal_bytes(terminal_state, b"\x1b[4h");
+    }
     if !rep_grid_case.is_autowrap_enabled {
         process_terminal_bytes(terminal_state, b"\x1b[?7l");
     }
@@ -738,6 +748,15 @@ fn configure_rep_grid_case(terminal_state: &mut TerminalState, rep_grid_case: &R
     );
 }
 
+#[test]
+fn rep_of_a_character_that_joins_its_own_cell_matches_the_full_count() {
+    for repeated_character in ["\u{0600}", "\u{16D67}"] {
+        for requested_print_count in [1, 2, 3, 4, 5, 7, 8, 9, 40, 65535] {
+            assert_rep_matches_full_print(3, 2, |_| {}, repeated_character, requested_print_count);
+        }
+    }
+}
+
 fn assert_rep_matches_full_print(
     column_count: u16,
     row_count: u16,
@@ -753,9 +772,13 @@ fn assert_rep_matches_full_print(
         format!("\x1b[{requested_print_count}b").as_bytes(),
     );
 
+    // The REP sequence ends the text run, so the reference ends it too with
+    // DECSCUSR, which changes no cell and no cursor position.
     let mut full_print_terminal_state = build_terminal_state(column_count, row_count);
     configure(&mut full_print_terminal_state);
-    for _ in 0..=requested_print_count {
+    print_text(&mut full_print_terminal_state, repeated_character);
+    process_terminal_bytes(&mut full_print_terminal_state, b"\x1b[0 q");
+    for _ in 0..requested_print_count {
         print_text(&mut full_print_terminal_state, repeated_character);
     }
 
@@ -763,6 +786,20 @@ fn assert_rep_matches_full_print(
         get_screen_snapshot(&rep_terminal_state),
         get_screen_snapshot(&full_print_terminal_state),
         "REP {requested_print_count} of {repeated_character:?} on {column_count}x{row_count}"
+    );
+    assert_eq!(
+        (
+            rep_terminal_state.get_active_grid(),
+            &rep_terminal_state.cluster,
+            rep_terminal_state.cluster_base,
+        ),
+        (
+            full_print_terminal_state.get_active_grid(),
+            &full_print_terminal_state.cluster,
+            full_print_terminal_state.cluster_base,
+        ),
+        "every cell and the cluster after REP {requested_print_count} of \
+         {repeated_character:?} on {column_count}x{row_count}"
     );
 }
 

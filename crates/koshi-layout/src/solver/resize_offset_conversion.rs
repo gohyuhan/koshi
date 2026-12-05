@@ -23,19 +23,16 @@ use crate::content::list_content_rects;
 use crate::size::{compute_resize_offset_parts_per_million, SizeWeight};
 use crate::tree::{LayoutNode, SplitNode};
 
-/// `split` with each child's stored cell count replaced by its share at the
-/// cell count the split gives that child, taken from `split_rect`.
-fn build_share_weight_split(
+/// The weights of `split` with each child's stored cell count replaced by its
+/// share at the cell count the split gives that child, taken from
+/// `split_rect`, one weight per child.
+fn compute_share_weights(
     split: &SplitNode,
     split_rect: Rect,
     pane_sizing: PaneSizing,
-) -> SplitNode {
-    let mut share_weight_split = split.clone();
-    if share_weight_split.weights.len() < share_weight_split.children.len() {
-        share_weight_split
-            .weights
-            .resize(share_weight_split.children.len(), SizeWeight::default());
-    }
+) -> Vec<SizeWeight> {
+    let mut share_weights = split.weights.clone();
+    share_weights.resize(split.children.len(), SizeWeight::default());
     let split_axis_cell_count = match split.direction {
         SplitDirection::Horizontal => split_rect.size.column_count,
         _ => split_rect.size.row_count,
@@ -45,7 +42,7 @@ fn build_share_weight_split(
         .saturating_mul(split.children.len().saturating_sub(1) as u16);
     let all_children_cell_count = split_axis_cell_count.saturating_sub(gap_cell_total);
     let kept_children = list_kept_children(split, split_rect, pane_sizing);
-    for (child_index, kept_weight) in share_weight_split.weights.iter_mut().enumerate() {
+    for (child_index, kept_weight) in share_weights.iter_mut().enumerate() {
         let available_cell_count = if kept_children
             .is_child_kept
             .get(child_index)
@@ -61,7 +58,7 @@ fn build_share_weight_split(
             available_cell_count,
         );
     }
-    share_weight_split
+    share_weights
 }
 
 /// Rewrite the resize offsets in `layout_tree`, in cells, from the earlier
@@ -383,11 +380,12 @@ fn convert_cell_resize_offsets_at_rect(
     match split.direction {
         SplitDirection::Horizontal | SplitDirection::Vertical => {
             convert_split_cell_resize_offsets(split, tab_rect, pane_sizing);
-            // The child rects come from a copy whose weights hold each cell
-            // count as its share of the split's cells.
-            let share_weight_split = build_share_weight_split(split, tab_rect, pane_sizing);
-            let child_rects =
-                compute_directional_child_rects(&share_weight_split, tab_rect, pane_sizing);
+            // The child rects come from the split holding each cell count as
+            // its share of the split's cells; the cell counts go back after.
+            let share_weights = compute_share_weights(split, tab_rect, pane_sizing);
+            let cell_weights = std::mem::replace(&mut split.weights, share_weights);
+            let child_rects = compute_directional_child_rects(split, tab_rect, pane_sizing);
+            split.weights = cell_weights;
             for (child, child_rect) in split.children.iter_mut().zip(child_rects) {
                 if !child_rect.is_empty() {
                     convert_cell_resize_offsets_at_rect(child, child_rect, pane_sizing);
