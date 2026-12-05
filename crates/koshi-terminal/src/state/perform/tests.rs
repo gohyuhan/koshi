@@ -602,6 +602,140 @@ fn rep_with_a_count_past_the_screen_leaves_the_screen_and_cursor_of_the_full_cou
     for requested_print_count in [1, 5, 6, 7, 20, 65535] {
         assert_rep_matches_full_print(1, 6, |_| {}, "你", requested_print_count);
     }
+    // The cursor left of DECSLRM margins: the first row runs into them, and
+    // the remaining rows use the margins' bounds.
+    for requested_print_count in [20, 100, 65535] {
+        assert_rep_matches_full_print(
+            6,
+            2,
+            |terminal_state| {
+                process_terminal_bytes(terminal_state, b"\x1b[?69h");
+                process_terminal_bytes(terminal_state, b"\x1b[3;6s");
+                process_terminal_bytes(terminal_state, b"\x1b[1;1H");
+            },
+            "A",
+            requested_print_count,
+        );
+    }
+    // The cursor right of DECSLRM margins: the first wrap returns to column 0,
+    // and the next row enters the margins.
+    for requested_print_count in [20, 100, 65535] {
+        assert_rep_matches_full_print(
+            6,
+            2,
+            |terminal_state| {
+                process_terminal_bytes(terminal_state, b"\x1b[?69h");
+                process_terminal_bytes(terminal_state, b"\x1b[3;5s");
+                process_terminal_bytes(terminal_state, b"\x1b[1;6H");
+            },
+            "A",
+            requested_print_count,
+        );
+    }
+}
+
+#[test]
+fn rep_leaves_the_screen_and_cursor_of_the_full_count_on_every_small_grid() {
+    for rep_grid_case in list_rep_grid_cases() {
+        let screen_cell_count = usize::from(rep_grid_case.column_count * rep_grid_case.row_count);
+        for repeated_character in ["A", "你"] {
+            for requested_print_count in [
+                1,
+                2,
+                usize::from(rep_grid_case.column_count),
+                2 * screen_cell_count + 1,
+                3 * screen_cell_count + 2,
+                97,
+            ] {
+                assert_rep_matches_full_print(
+                    rep_grid_case.column_count,
+                    rep_grid_case.row_count,
+                    |terminal_state| configure_rep_grid_case(terminal_state, &rep_grid_case),
+                    repeated_character,
+                    requested_print_count,
+                );
+            }
+        }
+    }
+}
+
+/// One grid for the REP comparison: its size, its 1-based DECSLRM margins and
+/// DECSTBM scroll region (`None` for none), the 1-based cursor position, and
+/// whether autowrap is on.
+struct RepGridCase {
+    column_count: u16,
+    row_count: u16,
+    left_and_right_margins: Option<(u16, u16)>,
+    top_and_bottom_margins: Option<(u16, u16)>,
+    cursor_row: u16,
+    cursor_column: u16,
+    is_autowrap_enabled: bool,
+}
+
+/// Every grid of 1 to 6 columns and 1 to 3 rows, with every margin pair, every
+/// scroll region, every cursor position, and autowrap on and off.
+fn list_rep_grid_cases() -> Vec<RepGridCase> {
+    let list_margin_pairs = |cell_count: u16| {
+        let mut margin_pairs = vec![None];
+        for first_margin in 1..=cell_count {
+            for last_margin in first_margin + 1..=cell_count {
+                margin_pairs.push(Some((first_margin, last_margin)));
+            }
+        }
+        margin_pairs
+    };
+    let mut rep_grid_cases = Vec::new();
+    for (column_count, row_count) in (1..=6_u16)
+        .flat_map(|column_count| (1..=3_u16).map(move |row_count| (column_count, row_count)))
+    {
+        for left_and_right_margins in list_margin_pairs(column_count) {
+            for top_and_bottom_margins in list_margin_pairs(row_count) {
+                for (cursor_row, cursor_column) in (1..=row_count).flat_map(|cursor_row| {
+                    (1..=column_count).map(move |cursor_column| (cursor_row, cursor_column))
+                }) {
+                    for is_autowrap_enabled in [true, false] {
+                        rep_grid_cases.push(RepGridCase {
+                            column_count,
+                            row_count,
+                            left_and_right_margins,
+                            top_and_bottom_margins,
+                            cursor_row,
+                            cursor_column,
+                            is_autowrap_enabled,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    rep_grid_cases
+}
+
+fn configure_rep_grid_case(terminal_state: &mut TerminalState, rep_grid_case: &RepGridCase) {
+    if !rep_grid_case.is_autowrap_enabled {
+        process_terminal_bytes(terminal_state, b"\x1b[?7l");
+    }
+    if let Some((left_margin, right_margin)) = rep_grid_case.left_and_right_margins {
+        process_terminal_bytes(terminal_state, b"\x1b[?69h");
+        process_terminal_bytes(
+            terminal_state,
+            format!("\x1b[{left_margin};{right_margin}s").as_bytes(),
+        );
+    }
+    if let Some((top_margin, bottom_margin)) = rep_grid_case.top_and_bottom_margins {
+        process_terminal_bytes(
+            terminal_state,
+            format!("\x1b[{top_margin};{bottom_margin}r").as_bytes(),
+        );
+    }
+    process_terminal_bytes(
+        terminal_state,
+        format!(
+            "\x1b[{};{}H",
+            rep_grid_case.cursor_row, rep_grid_case.cursor_column
+        )
+        .as_bytes(),
+    );
 }
 
 fn assert_rep_matches_full_print(

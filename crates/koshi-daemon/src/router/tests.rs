@@ -8540,7 +8540,7 @@ fn a_caller_speaking_no_remote_protocol_version_this_build_has_is_told_both_rang
     let RemoteServerFrame::Refused {
         message,
         remote_protocol_version,
-        refusing_server,
+        server_remote_protocol_versions,
     } = remote_server_response
     else {
         panic!(
@@ -8557,12 +8557,8 @@ fn a_caller_speaking_no_remote_protocol_version_this_build_has_is_told_both_rang
         )
     );
     assert_eq!(
-        refusing_server,
-        Some(koshi_ipc::remote_wire::RefusingServer {
-            minimum_remote_protocol_version: MIN_REMOTE_PROTOCOL_VERSION,
-            maximum_remote_protocol_version: REMOTE_PROTOCOL_VERSION,
-            build_version: env!("CARGO_PKG_VERSION").to_string(),
-        })
+        server_remote_protocol_versions,
+        Some((MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION))
     );
     assert_ne!(
         message, REMOTE_REFUSED,

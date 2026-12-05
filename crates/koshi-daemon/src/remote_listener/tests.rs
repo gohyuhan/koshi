@@ -664,7 +664,7 @@ fn remote_server_frame_uses_a_big_endian_length_prefix() {
     let remote_server_frame = RemoteServerFrame::Refused {
         message: REMOTE_REFUSED.to_string(),
         remote_protocol_version: None,
-        refusing_server: None,
+        server_remote_protocol_versions: None,
     };
     let payload_bytes = serde_json::to_vec(&remote_server_frame).expect("the frame encodes");
     let frame_byte_count = u32::try_from(payload_bytes.len()).expect("the answer fits");
@@ -857,7 +857,7 @@ fn send_remote_frame_returns_a_broken_pipe_error() {
     let remote_server_frame = RemoteServerFrame::Refused {
         message: REMOTE_REFUSED.to_string(),
         remote_protocol_version: None,
-        refusing_server: None,
+        server_remote_protocol_versions: None,
     };
 
     let frame_write_error = send_remote_frame(&mut BrokenWriter, &remote_server_frame)
@@ -1012,7 +1012,7 @@ fn a_second_hello_on_an_admitted_connection_is_refused() {
         vec![RemoteServerFrame::Refused {
             message: REMOTE_REFUSED.to_string(),
             remote_protocol_version: None,
-            refusing_server: None,
+            server_remote_protocol_versions: None,
         }],
     );
 }
@@ -1048,7 +1048,7 @@ fn the_hello_of_koshi_0_4_0_on_an_admitted_connection_is_refused() {
         vec![RemoteServerFrame::Refused {
             message: REMOTE_REFUSED.to_string(),
             remote_protocol_version: None,
-            refusing_server: None,
+            server_remote_protocol_versions: None,
         }],
     );
 }
@@ -1205,7 +1205,7 @@ fn an_attach_the_dispatcher_refuses_ends_the_connection_unattached() {
         vec![RemoteServerFrame::Refused {
             message: REMOTE_REFUSED.to_string(),
             remote_protocol_version: None,
-            refusing_server: None,
+            server_remote_protocol_versions: None,
         }],
     );
     assert_eq!(served_attach.locate_ask_count, 1);
@@ -1222,7 +1222,7 @@ fn an_attach_arriving_while_the_router_restarts_is_refused_with_the_restarting_s
         vec![RemoteServerFrame::Refused {
             message: ROUTER_RESTARTING_MESSAGE.to_string(),
             remote_protocol_version: None,
-            refusing_server: None,
+            server_remote_protocol_versions: None,
         }],
     );
     assert_eq!(served_attach.locate_ask_count, 1);
@@ -1260,7 +1260,7 @@ fn an_attach_naming_a_link_timeout_below_the_minimum_is_refused_before_the_dispa
         vec![RemoteServerFrame::Refused {
             message: REMOTE_REFUSED.to_string(),
             remote_protocol_version: None,
-            refusing_server: None,
+            server_remote_protocol_versions: None,
         }],
     );
     assert_eq!(
@@ -1319,7 +1319,7 @@ fn bytes_an_admitted_connection_sends_that_are_not_a_frame_are_refused() {
         vec![RemoteServerFrame::Refused {
             message: REMOTE_REFUSED.to_string(),
             remote_protocol_version: None,
-            refusing_server: None,
+            server_remote_protocol_versions: None,
         }],
     );
 }
@@ -1754,7 +1754,7 @@ mod admission_answers {
             RemoteServerFrame::Refused {
                 message: REMOTE_REFUSED.to_string(),
                 remote_protocol_version: Some(REMOTE_PROTOCOL_VERSION),
-                refusing_server: None,
+                server_remote_protocol_versions: None,
             }
         );
         assert_eq!(
@@ -1783,11 +1783,10 @@ mod admission_answers {
                     REMOTE_PROTOCOL_VERSION + 2,
                 ),
                 remote_protocol_version: None,
-                refusing_server: Some(koshi_ipc::remote_wire::RefusingServer {
-                    minimum_remote_protocol_version: MIN_REMOTE_PROTOCOL_VERSION,
-                    maximum_remote_protocol_version: REMOTE_PROTOCOL_VERSION,
-                    build_version: env!("CARGO_PKG_VERSION").to_string(),
-                }),
+                server_remote_protocol_versions: Some((
+                    MIN_REMOTE_PROTOCOL_VERSION,
+                    REMOTE_PROTOCOL_VERSION,
+                )),
             }
         );
     }
@@ -1815,11 +1814,10 @@ mod admission_answers {
                     REMOTE_PROTOCOL_VERSION + 2,
                 ),
                 remote_protocol_version: None,
-                refusing_server: Some(koshi_ipc::remote_wire::RefusingServer {
-                    minimum_remote_protocol_version: MIN_REMOTE_PROTOCOL_VERSION,
-                    maximum_remote_protocol_version: REMOTE_PROTOCOL_VERSION,
-                    build_version: env!("CARGO_PKG_VERSION").to_string(),
-                }),
+                server_remote_protocol_versions: Some((
+                    MIN_REMOTE_PROTOCOL_VERSION,
+                    REMOTE_PROTOCOL_VERSION,
+                )),
             }
         );
     }
@@ -1861,11 +1859,10 @@ mod admission_answers {
                           1 to 1; install the same koshi version on both machines"
                         .to_string(),
                 remote_protocol_version: None,
-                refusing_server: Some(koshi_ipc::remote_wire::RefusingServer {
-                    minimum_remote_protocol_version: MIN_REMOTE_PROTOCOL_VERSION,
-                    maximum_remote_protocol_version: REMOTE_PROTOCOL_VERSION,
-                    build_version: env!("CARGO_PKG_VERSION").to_string(),
-                }),
+                server_remote_protocol_versions: Some((
+                    MIN_REMOTE_PROTOCOL_VERSION,
+                    REMOTE_PROTOCOL_VERSION,
+                )),
             }]
         );
     }
@@ -1888,7 +1885,7 @@ mod admission_answers {
             RemoteServerFrame::Refused {
                 message: REMOTE_REFUSED.to_string(),
                 remote_protocol_version: Some(REMOTE_PROTOCOL_VERSION),
-                refusing_server: None,
+                server_remote_protocol_versions: None,
             }
         );
     }
@@ -1907,7 +1904,7 @@ mod admission_answers {
             RemoteServerFrame::Refused {
                 message: REMOTE_REFUSED.to_string(),
                 remote_protocol_version: None,
-                refusing_server: None,
+                server_remote_protocol_versions: None,
             }
         );
     }
@@ -2002,7 +1999,7 @@ mod admission_answers {
                 RemoteServerFrame::Refused {
                     message: REMOTE_REFUSED.to_string(),
                     remote_protocol_version: Some(REMOTE_PROTOCOL_VERSION),
-                    refusing_server: None,
+                    server_remote_protocol_versions: None,
                 }
             );
         }
@@ -3412,7 +3409,7 @@ mod bridge_round_trip {
             RemoteServerFrame::Refused {
                 message: REMOTE_REFUSED.to_string(),
                 remote_protocol_version: None,
-                refusing_server: None,
+                server_remote_protocol_versions: None,
             }
         );
         drop(frame_reader);
@@ -3643,7 +3640,7 @@ fn a_refusal_written_before_admission_never_outlives_the_admission_window() {
         vec![RemoteServerFrame::Refused {
             message: REMOTE_REFUSED.to_string(),
             remote_protocol_version: None,
-            refusing_server: None,
+            server_remote_protocol_versions: None,
         }],
         "the refusal frame is written"
     );
@@ -3669,7 +3666,7 @@ fn a_refusal_after_admission_gets_the_whole_refusal_window() {
         vec![RemoteServerFrame::Refused {
             message: REMOTE_REFUSED.to_string(),
             remote_protocol_version: None,
-            refusing_server: None,
+            server_remote_protocol_versions: None,
         }]
     );
 }

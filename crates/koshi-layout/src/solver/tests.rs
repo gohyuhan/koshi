@@ -21,9 +21,22 @@ pub(crate) fn build_pane_sizing(gap_cell_count: u16) -> PaneSizing {
 }
 
 /// Any weight a split slot can hold over an axis of up to 120 cells, with a
-/// `resize_offset_parts_per_million` in `-130..=130`.
+/// resize offset of -130 to 130 whole cells, as the converter tests read it.
 pub(crate) fn build_size_weight_strategy() -> impl proptest::strategy::Strategy<Value = SizeWeight>
 {
+    build_weight_strategy_with_resize_offset_range(-130..=130)
+}
+
+/// Any weight a split slot can hold over an axis of up to 120 cells, with a
+/// resize offset share of -300000 to 300000 parts per million.
+pub(crate) fn build_share_weight_strategy() -> impl proptest::strategy::Strategy<Value = SizeWeight>
+{
+    build_weight_strategy_with_resize_offset_range(-300_000..=300_000)
+}
+
+fn build_weight_strategy_with_resize_offset_range(
+    resize_offset_range: std::ops::RangeInclusive<i32>,
+) -> impl proptest::strategy::Strategy<Value = SizeWeight> {
     use proptest::prelude::*;
 
     let primary_constraint_strategy = prop_oneof![
@@ -37,7 +50,7 @@ pub(crate) fn build_size_weight_strategy() -> impl proptest::strategy::Strategy<
         primary_constraint_strategy,
         proptest::option::of(1u16..=40),
         proptest::option::of(1u16..=120),
-        -130i32..=130,
+        resize_offset_range,
     )
         .prop_map(
             |(

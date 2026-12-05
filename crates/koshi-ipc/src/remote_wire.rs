@@ -224,23 +224,11 @@ pub enum RemoteClientFrame {
     },
 }
 
-/// The remote protocol range and the build of a server that refused a Hello
-/// for its protocol version.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefusingServer {
-    /// The lowest remote protocol version the server speaks.
-    pub minimum_remote_protocol_version: u32,
-    /// The highest remote protocol version the server speaks.
-    pub maximum_remote_protocol_version: u32,
-    /// The build the server runs, such as `0.7.0`.
-    pub build_version: String,
-}
-
 /// One message from the machine serving a remote client back to it.
 ///
 /// A field this build does not know is ignored. A server that adds one still
 /// decodes here. Every field below but `remote_protocol_version` and
-/// `refusing_server` on `Refused` is required: a misspelled
+/// `server_remote_protocol_versions` on `Refused` is required: a misspelled
 /// name is the missing-field error for the name it displaced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteServerFrame {
@@ -265,15 +253,13 @@ pub enum RemoteServerFrame {
         /// `None`; absent, it reads as `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_protocol_version: Option<u32>,
-        /// The server that refused the Hello's remote protocol range, with its
-        /// own range and build, or `None` on every other refusal. koshi 0.6.0
-        /// and older send neither this field nor
-        /// `server_remote_protocol_versions`; the v0.7.0 pre-releases send
-        /// `server_remote_protocol_versions`, which this build reads as
-        /// `None`. Left off the wire when `None`; absent, it
-        /// reads as `None`.
+        /// The lowest and the highest remote protocol version this server
+        /// speaks, on the refusal of a Hello whose versions this server does
+        /// not speak, or `None` on every other refusal. koshi 0.6.0, older
+        /// releases, and the v0.7.0 pre-releases leave it out. Left off the
+        /// wire when `None`; absent, it reads as `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        refusing_server: Option<RefusingServer>,
+        server_remote_protocol_versions: Option<(u32, u32)>,
     },
     /// Answers [`RemoteClientFrame::List`]: one row per session this secret
     /// reaches.

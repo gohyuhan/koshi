@@ -6,7 +6,7 @@ use koshi_test_support::fixtures::build_cell_rect;
 use koshi_test_support::layout_assert::check_exact_tiling;
 
 use super::*;
-use crate::solver::tests::{build_pane_sizing, build_size_weight_strategy};
+use crate::solver::tests::{build_pane_sizing, build_share_weight_strategy};
 
 use crate::size::{compute_resize_offset_cell_count, compute_resize_offset_parts_per_million};
 use crate::solver::compute_split_available_cell_count;
@@ -2131,7 +2131,7 @@ proptest::proptest! {
 
     #[test]
     fn the_search_lands_where_a_walk_over_every_candidate_lands(
-        weights in proptest::collection::vec(build_size_weight_strategy(), 2..=4),
+        weights in proptest::collection::vec(build_share_weight_strategy(), 2..=4),
         column_count in 8u16..=120,
         minimum_column_count in 1u16..=4,
         gap_cell_count in 0u16..=2,
@@ -2173,7 +2173,7 @@ proptest::proptest! {
 
     #[test]
     fn the_border_never_moves_back_while_the_donor_has_spare(
-        weights in proptest::collection::vec(build_size_weight_strategy(), 2..=4),
+        weights in proptest::collection::vec(build_share_weight_strategy(), 2..=4),
         column_count in 8u16..=120,
         minimum_column_count in 1u16..=4,
         gap_cell_count in 0u16..=2,
@@ -2194,14 +2194,30 @@ proptest::proptest! {
         let pane_sizing = build_narrow_pane_sizing(minimum_column_count, gap_cell_count);
         let donating_slot_floor =
             compute_slot_floor(&split, donating_child_index, true, pane_sizing);
-        let starting_receiving_resize_offset = split.weights[receiving_child_index].resize_offset_parts_per_million;
-        let starting_donating_resize_offset = split.weights[donating_child_index].resize_offset_parts_per_million;
+        let available_cell_count = compute_split_available_cell_count(&split, split_rect, pane_sizing);
+        let starting_receiving_resize_offset = compute_resize_offset_cell_count(
+            split.weights[receiving_child_index].resize_offset_parts_per_million,
+            available_cell_count,
+        );
+        let starting_donating_resize_offset = compute_resize_offset_cell_count(
+            split.weights[donating_child_index].resize_offset_parts_per_million,
+            available_cell_count,
+        );
+        let is_every_child_shown = compute_directional_child_rects(&split, split_rect, pane_sizing)
+            .iter()
+            .all(|child_rect| !child_rect.is_empty());
         // The border cell and the donor's spare cells at `added_cell_count`.
         let mut measure_border = |added_cell_count: i32| -> (i32, u32) {
             split.weights[receiving_child_index].resize_offset_parts_per_million =
-                starting_receiving_resize_offset + added_cell_count;
+                compute_resize_offset_parts_per_million(
+                    starting_receiving_resize_offset + i64::from(added_cell_count),
+                    available_cell_count,
+                );
             split.weights[donating_child_index].resize_offset_parts_per_million =
-                starting_donating_resize_offset - added_cell_count;
+                compute_resize_offset_parts_per_million(
+                    starting_donating_resize_offset - i64::from(added_cell_count),
+                    available_cell_count,
+                );
             let child_rects = compute_directional_child_rects(&split, split_rect, pane_sizing);
             let border_cell = i32::from(child_rects[left_child_index + 1].origin.column);
             let moved_border_cell = if is_left_child_receiving { border_cell } else { -border_cell };
@@ -2212,12 +2228,17 @@ proptest::proptest! {
 
         // Past `last_added_cell_count`, both offsets lie outside minus to plus
         // the column count, and every solve equals the one before it.
-        let last_added_cell_count = (i32::from(column_count) - starting_receiving_resize_offset)
-            .max(i32::from(column_count) + starting_donating_resize_offset)
+        let last_added_cell_count = (i64::from(column_count) - starting_receiving_resize_offset)
+            .max(i64::from(column_count) + starting_donating_resize_offset)
             + 1;
         let (mut previous_moved_border_cell, mut previous_spare_cell_count) = measure_border(0);
+        let (starting_moved_border_cell, starting_spare_cell_count) =
+            (previous_moved_border_cell, previous_spare_cell_count);
+        let mut has_measured_change = false;
         for added_cell_count in 1..=last_added_cell_count {
-            let (moved_border_cell, spare_cell_count) = measure_border(added_cell_count);
+            let (moved_border_cell, spare_cell_count) = measure_border(added_cell_count as i32);
+            has_measured_change |= (moved_border_cell, spare_cell_count)
+                != (starting_moved_border_cell, starting_spare_cell_count);
             if previous_spare_cell_count > 0 {
                 let moved_cell_count = moved_border_cell - previous_moved_border_cell;
                 proptest::prop_assert!(
@@ -2235,5 +2256,9 @@ proptest::proptest! {
             previous_moved_border_cell = moved_border_cell;
             previous_spare_cell_count = spare_cell_count;
         }
+        proptest::prop_assert!(
+            !is_every_child_shown || starting_spare_cell_count == 0 || has_measured_change,
+            "the offsets never changed the border or the donor's spare cells"
+        );
     }
 }

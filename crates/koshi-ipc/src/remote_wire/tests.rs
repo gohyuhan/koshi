@@ -309,7 +309,7 @@ fn a_refusal_without_the_server_range_reads_as_none() {
         RemoteServerFrame::Refused {
             message: REMOTE_REFUSED.to_string(),
             remote_protocol_version: None,
-            refusing_server: None,
+            server_remote_protocol_versions: None,
         }
     );
 }
@@ -379,7 +379,7 @@ fn every_server_frame_travels_as_these_exact_bytes() {
             RemoteServerFrame::Refused {
                 message: REMOTE_REFUSED.to_string(),
                 remote_protocol_version: None,
-                refusing_server: None,
+                server_remote_protocol_versions: None,
             },
             r#"{"Refused":{"message":"this server did not admit the connection"}}"#,
         ),
@@ -387,7 +387,7 @@ fn every_server_frame_travels_as_these_exact_bytes() {
             RemoteServerFrame::Refused {
                 message: REMOTE_REFUSED.to_string(),
                 remote_protocol_version: Some(2),
-                refusing_server: None,
+                server_remote_protocol_versions: None,
             },
             r#"{"Refused":{"message":"this server did not admit the connection","remote_protocol_version":2}}"#,
         ),
@@ -395,7 +395,7 @@ fn every_server_frame_travels_as_these_exact_bytes() {
             RemoteServerFrame::Refused {
                 message: SESSION_NOT_ANSWERING_MESSAGE.to_string(),
                 remote_protocol_version: None,
-                refusing_server: None,
+                server_remote_protocol_versions: None,
             },
             r#"{"Refused":{"message":"the session did not answer"}}"#,
         ),
@@ -403,13 +403,9 @@ fn every_server_frame_travels_as_these_exact_bytes() {
             RemoteServerFrame::Refused {
                 message: format_version_refusal(2, 2),
                 remote_protocol_version: None,
-                refusing_server: Some(RefusingServer {
-                    minimum_remote_protocol_version: 3,
-                    maximum_remote_protocol_version: 3,
-                    build_version: "0.7.0".to_string(),
-                }),
+                server_remote_protocol_versions: Some((3, 3)),
             },
-            r#"{"Refused":{"message":"this server speaks remote protocol versions 3 to 3 and your koshi speaks 2 to 2; install the same koshi version on both machines","refusing_server":{"minimum_remote_protocol_version":3,"maximum_remote_protocol_version":3,"build_version":"0.7.0"}}}"#,
+            r#"{"Refused":{"message":"this server speaks remote protocol versions 3 to 3 and your koshi speaks 2 to 2; install the same koshi version on both machines","server_remote_protocol_versions":[3,3]}}"#,
         ),
         (
             RemoteServerFrame::Sessions {

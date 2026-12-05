@@ -309,12 +309,10 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// it out, which reads as `None`.
 ///
 /// The `Refused` that answers a Hello whose versions the listener does not
-/// speak carries `refusing_server`: the lowest and the highest version the
-/// listener speaks, and the build the listener runs. A `v0.6.0` dialer ignores
-/// the field and reads the sentence. A `v0.6.0` listener and every older one
-/// sends neither this field nor `server_remote_protocol_versions`; a `v0.7.0`
-/// pre-release listener sends `server_remote_protocol_versions`, which this
-/// build reads as `None`.
+/// speak carries `server_remote_protocol_versions`, the lowest and the highest
+/// version the listener speaks, and no build. A `v0.6.0` dialer ignores the
+/// field and reads the sentence. A `v0.6.0` listener, every older one, and the
+/// `v0.7.0` pre-releases leave the field out, which reads as `None`.
 ///
 /// An Attach to a session the secret reaches that cannot be opened is refused
 /// with `the session did not answer`. A `v0.5.0` listener refuses it with

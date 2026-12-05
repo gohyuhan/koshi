@@ -468,8 +468,16 @@ pub fn read_resume_body(
             .map_err(|parse_error| StorageError::Corrupt {
                 detail: format!("resume body is unreadable: {parse_error}"),
             })?;
-        let has_resize_offsets_in_cells =
-            migration::rename_cell_resize_offset_keys(&mut resume_body_value);
+        let has_resize_offsets_in_cells = resume_body_value
+            .get_mut("session_by_id")
+            .and_then(serde_json::Value::as_object_mut)
+            .is_some_and(|session_by_id| {
+                session_by_id
+                    .values_mut()
+                    .fold(false, |has_renamed_key, session_json| {
+                        has_renamed_key | migration::rename_cell_resize_offset_keys(session_json)
+                    })
+            });
         let encoded_resume_body: EncodedResumeBody = serde_json::from_value(resume_body_value)
             .map_err(|parse_error| StorageError::Corrupt {
                 detail: format!("resume body is unreadable: {parse_error}"),

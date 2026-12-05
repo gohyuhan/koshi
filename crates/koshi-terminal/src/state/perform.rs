@@ -1024,12 +1024,15 @@ impl TerminalState {
     /// count, cut to a count that leaves the same screen and the same cursor.
     ///
     /// `character_cell_count` is the repeated character's display width in
-    /// cells. A character wider than the wrap bounds occupies one fresh row per
-    /// print, so the count stops at the scroll region row count. Every other
-    /// character fits `prints_per_row` times on a row; a count past one screen
-    /// becomes `first_row_print_count + scroll_row_count * prints_per_row` plus
-    /// the remainder of the requested count past `first_row_print_count` over
-    /// one full screen of prints.
+    /// cells. Each print uses the wrap bounds of the cursor column, and those
+    /// bounds change when the cursor enters the left and right margins. The
+    /// column and wrap latch after each wrap repeat in a cycle. The cap is the
+    /// prints before that cycle, plus the grid row count times the cycle's
+    /// prints, plus the remainder of the requested count past the prints
+    /// before the cycle. On a 6x2 grid with margins on columns 2 to 5 and the
+    /// cursor at column 0, the first row takes 5 prints to run into the
+    /// margins, every later row takes 4, and 100 requested prints are cut to
+    /// 16.
     fn compute_repeat_print_count(
         &self,
         requested_print_count: usize,
@@ -1037,49 +1040,86 @@ impl TerminalState {
     ) -> usize {
         let (grid_row_count, _) = self.get_active_grid().get_grid_dimensions();
         let grid_row_count = usize::from(grid_row_count);
-        let (first_column_index, last_column_index) = self.get_horizontal_wrap_bounds();
-        let wrap_bound_cell_count = usize::from(last_column_index - first_column_index + 1);
-        let prints_per_row = wrap_bound_cell_count / character_cell_count;
-        if prints_per_row == 0 {
-            // A character wider than the wrap bounds takes one row per print:
-            // `print` stores it narrow in a one-column region, arms the wrap
-            // latch, and the next print linefeeds. With autowrap off it
-            // overwrites the same cell, so one print leaves the full count's
-            // screen. With autowrap on the prints descend to the bottom scroll
-            // margin and then rewrite one row per print, so the screen and
-            // cursor stop changing after that many prints. On a 1x6 grid with
-            // the cursor at the top, the full count leaves every row with the
-            // glyph and the cursor on the last row, as do 6 prints.
-            if !self.modes.is_autowrap_enabled {
-                return requested_print_count.min(1);
-            }
-            let (top_row_index, bottom_row_index) = self.get_scroll_region_bounds();
-            let last_grid_row_index = self
-                .get_active_grid()
-                .get_grid_dimensions()
-                .0
-                .saturating_sub(1);
-            let cursor_row_index = self.get_active_cursor().row;
-            let stable_print_count = if cursor_row_index < top_row_index {
-                usize::from(bottom_row_index - cursor_row_index + 1)
-            } else if cursor_row_index <= bottom_row_index {
-                usize::from(bottom_row_index - top_row_index + 1)
-            } else {
-                usize::from(last_grid_row_index - cursor_row_index + 1)
-            };
-            return requested_print_count.min(stable_print_count);
-        }
-        let cursor_column_index = self.get_active_cursor().column;
-        let first_row_print_count =
-            usize::from(last_column_index.saturating_sub(cursor_column_index) + 1)
-                / character_cell_count;
-        let screen_print_count = first_row_print_count + grid_row_count * prints_per_row;
+        let (transient_print_count, cycle_print_count) =
+            self.compute_repeat_print_cycle(character_cell_count);
+        let screen_print_count = transient_print_count + grid_row_count * cycle_print_count;
         if requested_print_count <= screen_print_count {
             return requested_print_count;
         }
-        // A row of prints advances the row by one, and the screen repeats
-        // after a full grid of rows.
-        screen_print_count + (requested_print_count - first_row_print_count) % prints_per_row
+        screen_print_count + (requested_print_count - transient_print_count) % cycle_print_count
+    }
+
+    /// The prints before the repeat cycle and the prints in one cycle, for REP.
+    /// A print that wraps ends a segment; the column and wrap latch at the
+    /// start of each segment repeat, so the cycle closes within two grid
+    /// widths of prints.
+    fn compute_repeat_print_cycle(&self, character_cell_count: usize) -> (usize, usize) {
+        let cursor = self.get_active_cursor();
+        let mut segment_start = (cursor.column, cursor.is_wrap_pending);
+        let mut segment_start_states: Vec<(u16, bool)> = Vec::new();
+        let mut segment_print_counts: Vec<usize> = Vec::new();
+        loop {
+            if let Some(cycle_start_index) = segment_start_states
+                .iter()
+                .position(|segment_start_state| *segment_start_state == segment_start)
+            {
+                let transient_print_count = segment_print_counts[..cycle_start_index].iter().sum();
+                let cycle_print_count = segment_print_counts[cycle_start_index..]
+                    .iter()
+                    .sum::<usize>()
+                    .max(1);
+                return (transient_print_count, cycle_print_count);
+            }
+            segment_start_states.push(segment_start);
+            let (print_count, next_segment_start) =
+                self.count_repeat_prints_until_wrap(segment_start, character_cell_count);
+            segment_print_counts.push(print_count);
+            segment_start = next_segment_start;
+        }
+    }
+
+    /// The prints from `segment_start` until the print that wraps, and the
+    /// cursor it leaves behind: the column and wrap latch of the next segment.
+    fn count_repeat_prints_until_wrap(
+        &self,
+        mut segment_start: (u16, bool),
+        character_cell_count: usize,
+    ) -> (usize, (u16, bool)) {
+        let character_cell_count = character_cell_count as u16;
+        let mut print_count = 0;
+        loop {
+            let (mut column_index, is_wrap_pending) = segment_start;
+            if is_wrap_pending {
+                column_index = self.get_horizontal_wrap_bounds_for_column(column_index).0;
+            }
+            let (first_column_index, last_column_index) =
+                self.get_horizontal_wrap_bounds_for_column(column_index);
+            print_count += 1;
+            // A wide glyph at the right bound: with autowrap off it is dropped,
+            // and with autowrap on the bound is blanked and the glyph begins
+            // the next row.
+            if character_cell_count == 2
+                && column_index == last_column_index
+                && first_column_index < last_column_index
+            {
+                if !self.modes.is_autowrap_enabled {
+                    return (print_count, (column_index, false));
+                }
+                let end_column_index = first_column_index + 1;
+                if end_column_index >= last_column_index {
+                    return (print_count, (last_column_index, true));
+                }
+                return (print_count, (end_column_index + 1, false));
+            }
+            let end_column_index = column_index + character_cell_count - 1;
+            if end_column_index >= last_column_index {
+                return (
+                    print_count,
+                    (last_column_index, self.modes.is_autowrap_enabled),
+                );
+            }
+            segment_start = (end_column_index + 1, false);
+        }
     }
 
     /// Take the oldest queued [`OscText`](self::osc::OscText) and apply it. An empty queue and a

@@ -314,6 +314,73 @@ fn a_child_solved_to_no_cells_keeps_every_value_in_its_subtree() {
     assert_eq!(converted_layout_tree, layout_tree);
 }
 
+#[test]
+fn a_nested_split_is_converted_at_the_rect_its_parents_cell_offsets_give() {
+    // Root 120 columns: +30/-30 cells move the nested subtree from its 60
+    // share to 90, where the nested split's own +60/-60/0 and preferred 10
+    // give pane rects of 80, 6 and 4. The nested subtree must be rewritten at
+    // 90, not at its 60 share.
+    let nested_pane_ids = [PaneId::new(), PaneId::new(), PaneId::new()];
+    let nested_split = build_leaf_split(
+        SplitDirection::Horizontal,
+        &nested_pane_ids,
+        vec![
+            build_offset_weight(60),
+            build_preferred_weight(10, -60),
+            build_offset_weight(0),
+        ],
+    );
+    let right_pane_id = PaneId::new();
+    let mut layout_tree = LayoutNode::Split(SplitNode::with_equal_weights(
+        SplitDirection::Horizontal,
+        vec![
+            LayoutNode::Split(nested_split),
+            LayoutNode::Pane(right_pane_id),
+        ],
+    ));
+    let LayoutNode::Split(root_split) = &mut layout_tree else {
+        panic!("the tree is a split");
+    };
+    root_split.weights[0].resize_offset_parts_per_million = 30;
+    root_split.weights[1].resize_offset_parts_per_million = -30;
+    let pty_size_by_pane_id = build_pty_size_by_pane_id(&[
+        (nested_pane_ids[0], 78, 22),
+        (nested_pane_ids[1], 4, 22),
+        (nested_pane_ids[2], 2, 22),
+        (right_pane_id, 28, 22),
+    ]);
+
+    convert_cell_resize_offsets_to_apply_after_preferred(
+        &mut layout_tree,
+        &pty_size_by_pane_id,
+        DEFAULT_PANE_SIZING,
+    );
+
+    let layout_solve = solve_layout_with_sizing(
+        &layout_tree,
+        build_cell_rect(0, 0, 120, 24),
+        DEFAULT_PANE_SIZING,
+    );
+    assert_eq!(
+        [nested_pane_ids[0], nested_pane_ids[1], nested_pane_ids[2]].map(|pane_id| {
+            layout_solve
+                .find_pane_rect(pane_id)
+                .expect("the nested pane is solved")
+                .size
+                .column_count
+        }),
+        [80, 6, 4]
+    );
+    assert_eq!(
+        layout_solve
+            .find_pane_rect(right_pane_id)
+            .expect("the right pane is solved")
+            .size
+            .column_count,
+        30
+    );
+}
+
 proptest! {
     #[test]
     fn a_rewritten_split_gives_each_kept_child_the_earlier_size(
@@ -969,23 +1036,6 @@ proptest! {
             );
         }
     }
-}
-
-#[test]
-fn debug_preferred_case() {
-    let pane_ids = [PaneId::new(), PaneId::new()];
-    let mut layout_tree = LayoutNode::Split(build_leaf_split(
-        SplitDirection::Horizontal,
-        &pane_ids,
-        vec![build_preferred_weight(20, 10), build_offset_weight(-10)],
-    ));
-    let layout_area = build_cell_rect(0, 0, 80, 24);
-    convert_cell_resize_offsets_at_rect(&mut layout_tree, layout_area, DEFAULT_PANE_SIZING);
-    eprintln!("fields {:?}", list_root_resize_offsets(&layout_tree));
-    eprintln!(
-        "counts {:?}",
-        list_column_counts(&layout_tree, layout_area, &pane_ids)
-    );
 }
 
 #[test]

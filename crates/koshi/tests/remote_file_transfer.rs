@@ -503,7 +503,7 @@ fn an_unknown_transfer_ticket_and_an_unknown_secret_get_byte_equal_refusals() {
     let refusal_payload = serde_json::to_vec(&RemoteServerFrame::Refused {
         message: koshi_ipc::remote_wire::REMOTE_REFUSED.to_string(),
         remote_protocol_version: Some(REMOTE_PROTOCOL_VERSION),
-        refusing_server: None,
+        server_remote_protocol_versions: None,
     })
     .expect("the refusal encodes");
     let mut expected_refusal_bytes = u32::try_from(refusal_payload.len())

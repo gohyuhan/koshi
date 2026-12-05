@@ -1219,8 +1219,8 @@ impl Session {
     /// to parts per million of the cells the split distributes, from the
     /// terminal size each pane was last drawn at in `pty_size_by_pane_id`,
     /// whether or not a client views the tab. A tab with no measurable carried
-    /// size keeps its values. The tabs are not solved again. Then rewrite
-    /// every floating pane's tree at its solved layout size.
+    /// size converts at its minimum size. The tabs are not solved again. Then
+    /// rewrite every floating pane's tree at its solved layout size.
     pub fn convert_resize_cell_offsets_to_parts_per_million(
         &mut self,
         pty_size_by_pane_id: &HashMap<PaneId, PtySize>,

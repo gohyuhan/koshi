@@ -1182,14 +1182,14 @@ fn classify_dial_failure(ipc_error: IpcError, saved_server_label: Option<&str>) 
 ///   runs koshi 0.3.0 or 0.4.0, which cannot read this koshi's request.
 ///   Update koshi there.
 ///
-/// A `Refused` frame carrying `refusing_server` gives the refusal that names
-/// `server_address`, the server's build, this build's version, and the step:
+/// A `Refused` frame carrying `server_remote_protocol_versions` gives the
+/// refusal that names `server_address`, this build's version, and the step:
 /// update the older machine.
 ///
-/// A `Refused` frame from a server that writes no `refusing_server` and whose
-/// message starts with `the caller speaks remote protocol versions ` gives a
-/// refusal that names `server_address`, this build's version, and the same
-/// step.
+/// A `Refused` frame from a server that writes no
+/// `server_remote_protocol_versions` and whose message starts with
+/// `the caller speaks remote protocol versions ` gives a refusal that names
+/// `server_address`, this build's version, and the same step.
 ///
 /// Any other refusal message is the server's own sentence, filtered by
 /// [`sanitize_reported_text`], with `server_address` after it.
@@ -1257,30 +1257,27 @@ fn validate_remote_server_answer(
             }))
         }
         RemoteServerFrame::Refused {
-            refusing_server: Some(refusing_server),
+            server_remote_protocol_versions: Some((_, server_maximum_remote_version)),
             ..
-        } if refusing_server.maximum_remote_protocol_version < MIN_REMOTE_PROTOCOL_VERSION => {
-            let server_build_version = sanitize_reported_text(&refusing_server.build_version);
+        } if *server_maximum_remote_version < MIN_REMOTE_PROTOCOL_VERSION => {
             Err(DialError::Refused(CliError::Runtime {
                 detail: format!(
-                    "the koshi on {server_address} runs koshi {server_build_version}, an older \
-                     release than this koshi {}, so the two cannot connect. update koshi on \
-                     {server_address} to {}",
+                    "the koshi on {server_address} runs an older release than this koshi {}, so \
+                     the two cannot connect. update koshi on {server_address} to {}",
                     env!("CARGO_PKG_VERSION"),
                     env!("CARGO_PKG_VERSION"),
                 ),
             }))
         }
         RemoteServerFrame::Refused {
-            refusing_server: Some(refusing_server),
+            server_remote_protocol_versions: Some((server_minimum_remote_version, _)),
             ..
-        } if refusing_server.minimum_remote_protocol_version > REMOTE_PROTOCOL_VERSION => {
-            let server_build_version = sanitize_reported_text(&refusing_server.build_version);
+        } if *server_minimum_remote_version > REMOTE_PROTOCOL_VERSION => {
             Err(DialError::Refused(CliError::Runtime {
                 detail: format!(
-                    "the koshi on {server_address} runs koshi {server_build_version}, a newer \
-                     release than this koshi {}, so the two cannot connect. update koshi on \
-                     this machine to {server_build_version}",
+                    "the koshi on {server_address} runs a newer release than this koshi {}, so \
+                     the two cannot connect. update koshi on this machine to the release \
+                     {server_address} runs",
                     env!("CARGO_PKG_VERSION"),
                 ),
             }))

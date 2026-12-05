@@ -85,7 +85,7 @@ use koshi_ipc::protocol::{
 use koshi_ipc::remote_state::CertificateFile;
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::remote_wire::{
-    format_version_refusal, RefusingServer, RemoteClientFrame, RemoteServerFrame, RemoteSessionRow,
+    format_version_refusal, RemoteClientFrame, RemoteServerFrame, RemoteSessionRow,
     MAX_ADMISSION_COUNT, MAX_LIVE_TRANSFER_CONNECTION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT,
     MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION, REMOTE_HELLO_MAX_BYTE_COUNT,
     REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED, SESSION_NOT_ANSWERING_MESSAGE,
@@ -1621,14 +1621,15 @@ fn send_refusal_message(
         &RemoteServerFrame::Refused {
             message: refusal_message.to_string(),
             remote_protocol_version: settled_remote_protocol_version,
-            refusing_server: None,
+            server_remote_protocol_versions: None,
         },
     );
 }
 
 /// Write one [`RemoteServerFrame::Refused`] frame carrying
 /// [`format_version_refusal`] for the caller's range and this build's range
-/// as `refusing_server`, giving the write until `refusal_deadline`.
+/// as `server_remote_protocol_versions`, giving the write until
+/// `refusal_deadline`.
 fn send_version_refusal(
     writer: &mut (impl Write + Deadlined),
     caller_minimum_remote_version: u32,
@@ -1644,11 +1645,10 @@ fn send_version_refusal(
                 caller_maximum_remote_version,
             ),
             remote_protocol_version: None,
-            refusing_server: Some(RefusingServer {
-                minimum_remote_protocol_version: MIN_REMOTE_PROTOCOL_VERSION,
-                maximum_remote_protocol_version: REMOTE_PROTOCOL_VERSION,
-                build_version: env!("CARGO_PKG_VERSION").to_string(),
-            }),
+            server_remote_protocol_versions: Some((
+                MIN_REMOTE_PROTOCOL_VERSION,
+                REMOTE_PROTOCOL_VERSION,
+            )),
         },
     );
 }

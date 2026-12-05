@@ -1519,31 +1519,94 @@ fn step_five_names_the_missing_or_misshapen_field() {
 }
 
 #[test]
-fn rename_cell_resize_offset_keys_renames_every_nested_key_and_reports_the_change() {
-    let mut resume_json = serde_json::json!({
-        "weights": [
-            {"resize_delta": 5, "preferred_cell_count": 20},
-            {"nested": {"resize_delta": -3}}
-        ],
-        "untouched": 1
+fn rename_cell_resize_offset_keys_renames_every_split_weight_and_no_environment_variable() {
+    let mut session_json = serde_json::json!({
+        "tabs": {
+            "tab": {
+                "layout_tree": {
+                    "Split": {
+                        "direction": "Horizontal",
+                        "children": [
+                            {"Pane": "a"},
+                            {"Split": {
+                                "direction": "Vertical",
+                                "children": [{"Pane": "b"}, {"Pane": "c"}],
+                                "weights": [{"resize_delta": -3}],
+                                "active_child_index": 0,
+                            }},
+                        ],
+                        "weights": [
+                            {"resize_delta": 5, "preferred_cell_count": 20},
+                            {"resize_offset_parts_per_million": 0},
+                        ],
+                        "active_child_index": 0,
+                    }
+                }
+            }
+        },
+        "floating_set": {
+            "floating_panes": [{
+                "layout_area": {
+                    "layout": {"Split": {
+                        "direction": "Horizontal",
+                        "children": [{"Pane": "d"}, {"Pane": "e"}],
+                        "weights": [{"resize_delta": 7}],
+                        "active_child_index": 0,
+                    }}
+                }
+            }]
+        },
+        "panes": {
+            "pane_record_by_id": {
+                "a": {"spawn_spec": {"environment_variables": {"resize_delta": "kept"}}}
+            }
+        }
     });
 
-    assert!(rename_cell_resize_offset_keys(&mut resume_json));
+    assert!(rename_cell_resize_offset_keys(&mut session_json));
     assert_eq!(
-        resume_json,
-        serde_json::json!({
-            "weights": [
-                {"resize_offset_parts_per_million": 5, "preferred_cell_count": 20},
-                {"nested": {"resize_offset_parts_per_million": -3}}
-            ],
-            "untouched": 1
-        })
+        session_json["tabs"]["tab"]["layout_tree"]["Split"]["weights"],
+        serde_json::json!([
+            {"resize_offset_parts_per_million": 5, "preferred_cell_count": 20},
+            {"resize_offset_parts_per_million": 0}
+        ])
+    );
+    assert_eq!(
+        session_json["tabs"]["tab"]["layout_tree"]["Split"]["children"][1]["Split"]["weights"],
+        serde_json::json!([{"resize_offset_parts_per_million": -3}])
+    );
+    assert_eq!(
+        session_json["floating_set"]["floating_panes"][0]["layout_area"]["layout"]["Split"]
+            ["weights"],
+        serde_json::json!([{"resize_offset_parts_per_million": 7}])
+    );
+    assert_eq!(
+        session_json["panes"]["pane_record_by_id"]["a"]["spawn_spec"]["environment_variables"],
+        serde_json::json!({"resize_delta": "kept"})
     );
 }
 
 #[test]
 fn rename_cell_resize_offset_keys_reports_no_change_without_the_old_key() {
-    let mut resume_json = serde_json::json!({"weights": [{"resize_offset_parts_per_million": 5}]});
+    let mut session_json = serde_json::json!({
+        "tabs": {
+            "tab": {
+                "layout_tree": {
+                    "Split": {
+                        "direction": "Horizontal",
+                        "children": [{"Pane": "a"}, {"Pane": "b"}],
+                        "weights": [{"resize_offset_parts_per_million": 5}],
+                        "active_child_index": 0,
+                    }
+                }
+            }
+        },
+        "panes": {
+            "pane_record_by_id": {
+                "a": {"spawn_spec": {"environment_variables": {"resize_delta": "kept"}}}
+            }
+        }
+    });
 
-    assert!(!rename_cell_resize_offset_keys(&mut resume_json));
+    assert!(!rename_cell_resize_offset_keys(&mut session_json));
 }

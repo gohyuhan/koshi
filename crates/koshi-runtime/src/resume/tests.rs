@@ -373,7 +373,7 @@ fn migrate_format_five_keeps_the_floating_panes_every_client_view_and_the_saved_
     for tab_id in [first_tab_id, second_tab_id] {
         let saved_tab_json = &saved_session_json["tabs"][tab_id.get_uuid().to_string()];
         let mut expected_layout_tree = saved_tab_json["layout"].clone();
-        super::migration::rename_cell_resize_offset_keys(&mut expected_layout_tree);
+        super::migration::rename_layout_tree_cell_resize_offsets(&mut expected_layout_tree);
         assert_eq!(
             serde_json::to_value(&session.tabs[&tab_id]).expect("the tab encodes")["layout_tree"],
             expected_layout_tree
@@ -782,7 +782,7 @@ fn migrate_format_four_with_no_client_keeps_the_sizes_the_header_carries() {
                 "active_child_index": 0,
             }
         });
-        super::migration::rename_parts_per_million_keys_to_cell_key(&mut layout_json);
+        rename_parts_per_million_keys_to_cell_key(&mut layout_json);
         session_json["tabs"][FORMAT_FOUR_FIRST_TAB_KEY]["layout"] = layout_json;
         let carried_panes = &mut fixture_json["header"]["carried_panes"];
         for (carried_pane_index, column_count) in [78, 4, 2].into_iter().enumerate() {
@@ -847,7 +847,7 @@ fn migrate_format_four_converts_its_cell_offsets_once() {
                 "active_child_index": 0,
             }
         });
-        super::migration::rename_parts_per_million_keys_to_cell_key(&mut layout_json);
+        rename_parts_per_million_keys_to_cell_key(&mut layout_json);
         session_json["tabs"][FORMAT_FOUR_FIRST_TAB_KEY]["layout"] = layout_json;
         let carried_panes = &mut fixture_json["header"]["carried_panes"];
         for (carried_pane_index, column_count) in [48, 28].into_iter().enumerate() {
@@ -906,7 +906,7 @@ fn migrate_format_five_converts_its_cell_offsets_once() {
                 "active_child_index": 0,
             }
         });
-        super::migration::rename_parts_per_million_keys_to_cell_key(&mut layout_json);
+        rename_parts_per_million_keys_to_cell_key(&mut layout_json);
         session_json["tabs"]["00000000-0000-7000-8000-abcd50000002"]["layout"] = layout_json;
         let carried_panes = &mut fixture_json["header"]["carried_panes"];
         for (carried_pane_index, carried_pane_key) in [
@@ -985,7 +985,7 @@ fn migrate_a_pre_release_format_six_body_converts_its_cell_offsets_once() {
             "active_child_index": 0,
         }
     });
-    super::migration::rename_parts_per_million_keys_to_cell_key(&mut layout_json);
+    rename_parts_per_million_keys_to_cell_key(&mut layout_json);
     migrated_body["session_by_id"]["00000000-0000-7000-8000-abcd50000001"]["tabs"]
         ["00000000-0000-7000-8000-abcd50000002"]["layout_tree"] = layout_json;
     let carried_panes = &mut fixture_json["header"]["carried_panes"];
@@ -1036,6 +1036,88 @@ fn migrate_a_pre_release_format_six_body_converts_its_cell_offsets_once() {
                 .column_count
         }),
         [48, 28]
+    );
+}
+
+#[test]
+fn a_format_six_body_keeps_an_environment_variable_named_resize_delta() {
+    let session_id: SessionId = parse_format_five_id(1);
+    let tab_id: TabId = parse_format_five_id(2);
+    let pane_id: PaneId = parse_format_five_id(3);
+    let mut fixture_json: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/format_five.json"))
+            .expect("the format-5 fixture is JSON");
+    let mut migrated_body = fixture_json["raw_body"].take();
+    super::migration::migrate_resume_five_to_six(&mut migrated_body)
+        .expect("the format-5 body migrates");
+    migrated_body["download_offers"] = serde_json::json!([]);
+    migrated_body["session_by_id"][parse_format_five_id_text(1)]["panes"]["pane_record_by_id"]
+        [parse_format_five_id_text(3)]["spawn_spec"] = serde_json::json!({
+        "program": "/bin/sh",
+        "arguments": [],
+        "working_directory": null,
+        "environment_variables": {"resize_delta": "kept"},
+        "shell_kind": "Bash",
+    });
+    migrated_body["session_by_id"][parse_format_five_id_text(1)]["tabs"]
+        [parse_format_five_id_text(2)]["layout_tree"] = serde_json::json!({
+        "Split": {
+            "direction": "Horizontal",
+            "children": [
+                {"Pane": "00000000-0000-7000-8000-abcd50000003"},
+                {"Pane": "00000000-0000-7000-8000-abcd50000006"},
+            ],
+            "weights": [
+                {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": null, "resize_offset_parts_per_million": 125000},
+                {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": null, "resize_offset_parts_per_million": -125000},
+            ],
+            "active_child_index": 0,
+        }
+    });
+    let carried_panes = &mut fixture_json["header"]["carried_panes"];
+    for (carried_pane_index, column_count) in [48, 28].into_iter().enumerate() {
+        carried_panes[carried_pane_index]["column_count"] = serde_json::json!(column_count);
+        carried_panes[carried_pane_index]["row_count"] = serde_json::json!(22);
+    }
+    fixture_json["raw_body"] = migrated_body;
+    fixture_json["header"]["resume_format"] = serde_json::json!(6);
+    let resume_test_directory = TempDir::new().expect("create resume test directory");
+    let resume_file_path = resume_test_directory.path().join("session.resume");
+    std::fs::write(
+        &resume_file_path,
+        serde_json::to_vec(&fixture_json).expect("the edited fixture serializes"),
+    )
+    .expect("write the edited fixture");
+    let (resume_header, raw_body) =
+        read_resume_header(&resume_file_path).expect("read the edited header");
+    let resume_body =
+        read_resume_body(resume_header.resume_format, &raw_body).expect("the body reads");
+    assert!(!resume_body.has_resize_offsets_in_cells);
+    let (resumed_server, _inbox_sender) = build_resumed_server(&resume_header, resume_body);
+
+    let session = &resumed_server.session_by_id[&session_id];
+    let first_layout_tree = session.tabs[&tab_id].get_layout_tree();
+    assert_eq!(
+        list_root_resize_offsets(first_layout_tree),
+        [125_000, -125_000]
+    );
+    let pane_record = session
+        .panes
+        .get_pane_record_by_id(pane_id)
+        .expect("the pane record crossed the swap");
+    let spawn_spec = pane_record
+        .spawn_spec
+        .as_ref()
+        .expect("the pane carries its spawn spec");
+    assert_eq!(
+        spawn_spec.environment_variables.get("resize_delta"),
+        Some(&"kept".to_string())
+    );
+    assert_eq!(
+        spawn_spec
+            .environment_variables
+            .get("resize_offset_parts_per_million"),
+        None
     );
 }
 
@@ -4181,4 +4263,46 @@ fn read_resume_body_renames_an_old_resize_key_in_a_format_six_body() {
 /// The text of the format-5 fixture id with `suffix_number`.
 fn parse_format_five_id_text(suffix_number: u16) -> String {
     format!("00000000-0000-7000-8000-abcd5000{suffix_number:04}")
+}
+
+/// Rename every `resize_offset_parts_per_million` object key in `json_value`
+/// to `resize_delta` and return whether any key was renamed. Every nested
+/// object and array is visited.
+fn rename_parts_per_million_keys_to_cell_key(json_value: &mut serde_json::Value) -> bool {
+    rename_json_object_keys(
+        json_value,
+        "resize_offset_parts_per_million",
+        super::migration::OLD_RESIZE_OFFSET_KEY,
+    )
+}
+
+/// Rename every object key `old_key` in `json_value` to `new_key` and return
+/// whether any key was renamed. Every nested object and array is visited.
+fn rename_json_object_keys(
+    json_value: &mut serde_json::Value,
+    old_key: &str,
+    new_key: &str,
+) -> bool {
+    match json_value {
+        serde_json::Value::Object(json_object_fields) => {
+            let mut has_renamed_key = json_object_fields
+                .remove(old_key)
+                .map(|renamed_value| {
+                    json_object_fields.insert(new_key.to_string(), renamed_value);
+                })
+                .is_some();
+            for field_value in json_object_fields.values_mut() {
+                has_renamed_key |= rename_json_object_keys(field_value, old_key, new_key);
+            }
+            has_renamed_key
+        }
+        serde_json::Value::Array(json_array_values) => {
+            let mut has_renamed_key = false;
+            for json_array_value in json_array_values {
+                has_renamed_key |= rename_json_object_keys(json_array_value, old_key, new_key);
+            }
+            has_renamed_key
+        }
+        _ => false,
+    }
 }

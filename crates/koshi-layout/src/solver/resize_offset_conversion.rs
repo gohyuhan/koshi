@@ -2,9 +2,9 @@
 //! per million of a split's available cells.
 //!
 //! Format 5 and older, and the format 6 files of `v0.7.0` pre-releases, store
-//! each offset as a cell count. Format 5 and older apply it before the
-//! `preferred` targets; the format 6 files and this build apply it after them,
-//! in parts per million of the split's available cells.
+//! each offset as a cell count. Format 4 and older apply it before the
+//! `preferred` targets; format 5 and later apply it after them, in parts per
+//! million of the split's available cells.
 
 use std::collections::HashMap;
 
@@ -22,6 +22,47 @@ use super::{
 use crate::content::list_content_rects;
 use crate::size::{compute_resize_offset_parts_per_million, SizeWeight};
 use crate::tree::{LayoutNode, SplitNode};
+
+/// `split` with each child's stored cell count replaced by its share at the
+/// cell count the split gives that child, taken from `split_rect`.
+fn build_share_weight_split(
+    split: &SplitNode,
+    split_rect: Rect,
+    pane_sizing: PaneSizing,
+) -> SplitNode {
+    let mut share_weight_split = split.clone();
+    if share_weight_split.weights.len() < share_weight_split.children.len() {
+        share_weight_split
+            .weights
+            .resize(share_weight_split.children.len(), SizeWeight::default());
+    }
+    let split_axis_cell_count = match split.direction {
+        SplitDirection::Horizontal => split_rect.size.column_count,
+        _ => split_rect.size.row_count,
+    };
+    let gap_cell_total = pane_sizing
+        .gap_cell_count
+        .saturating_mul(split.children.len().saturating_sub(1) as u16);
+    let all_children_cell_count = split_axis_cell_count.saturating_sub(gap_cell_total);
+    let kept_children = list_kept_children(split, split_rect, pane_sizing);
+    for (child_index, kept_weight) in share_weight_split.weights.iter_mut().enumerate() {
+        let available_cell_count = if kept_children
+            .is_child_kept
+            .get(child_index)
+            .copied()
+            .unwrap_or(false)
+        {
+            kept_children.shared_cell_count
+        } else {
+            all_children_cell_count
+        };
+        kept_weight.resize_offset_parts_per_million = compute_resize_offset_parts_per_million(
+            i64::from(kept_weight.resize_offset_parts_per_million),
+            available_cell_count,
+        );
+    }
+    share_weight_split
+}
 
 /// Rewrite the resize offsets in `layout_tree`, in cells, from the earlier
 /// solve to the current one. The earlier solve applies each offset before the
@@ -342,7 +383,11 @@ fn convert_cell_resize_offsets_at_rect(
     match split.direction {
         SplitDirection::Horizontal | SplitDirection::Vertical => {
             convert_split_cell_resize_offsets(split, tab_rect, pane_sizing);
-            let child_rects = compute_directional_child_rects(split, tab_rect, pane_sizing);
+            // The child rects come from a copy whose weights hold each cell
+            // count as its share of the split's cells.
+            let share_weight_split = build_share_weight_split(split, tab_rect, pane_sizing);
+            let child_rects =
+                compute_directional_child_rects(&share_weight_split, tab_rect, pane_sizing);
             for (child, child_rect) in split.children.iter_mut().zip(child_rects) {
                 if !child_rect.is_empty() {
                     convert_cell_resize_offsets_at_rect(child, child_rect, pane_sizing);
@@ -376,9 +421,8 @@ fn convert_split_cell_resize_offsets(
     let kept_floors = &kept_children.kept_floors;
     let shared_cell_count = kept_children.shared_cell_count;
 
-    // The stored value of a format 4 weight is a cell count. The solver reads
-    // parts per million, so the earlier solve uses a copy that holds the same
-    // cell count at this split's cells.
+    // The earlier solve uses a copy whose weights hold each stored cell count
+    // as its share of this split's cells.
     let cell_weights: Vec<SizeWeight> = kept_weights
         .iter()
         .map(|weight| SizeWeight {

@@ -686,55 +686,76 @@ fn migrate_previous_session_json(
 /// cells.
 pub(super) const OLD_RESIZE_OFFSET_KEY: &str = "resize_delta";
 
-/// Rename every `resize_offset_parts_per_million` object key in `json_value`
-/// to `resize_delta` and return whether any key was renamed. A test builds a
-/// body of an older format with the current key and turns it into the older
-/// key with this function. Every nested object and array is visited.
-#[cfg(test)]
-pub(super) fn rename_parts_per_million_keys_to_cell_key(json_value: &mut Value) -> bool {
-    rename_json_object_keys(
-        json_value,
-        "resize_offset_parts_per_million",
-        OLD_RESIZE_OFFSET_KEY,
-    )
-}
-
-/// Rename every `resize_delta` object key in `json_value` to
-/// `resize_offset_parts_per_million` and return whether any key was renamed.
-/// Every nested object and array is visited.
-pub(super) fn rename_cell_resize_offset_keys(json_value: &mut Value) -> bool {
-    rename_json_object_keys(
-        json_value,
-        OLD_RESIZE_OFFSET_KEY,
-        "resize_offset_parts_per_million",
-    )
-}
-
-/// Rename every object key `old_key` in `json_value` to `new_key` and return
-/// whether any key was renamed. Every nested object and array is visited.
-fn rename_json_object_keys(json_value: &mut Value, old_key: &str, new_key: &str) -> bool {
-    match json_value {
-        Value::Object(fields) => {
-            let mut renamed = fields
-                .remove(old_key)
-                .map(|renamed_value| {
-                    fields.insert(new_key.to_string(), renamed_value);
-                })
-                .is_some();
-            for field_value in fields.values_mut() {
-                renamed |= rename_json_object_keys(field_value, old_key, new_key);
+/// Rename the resize offset key of every split weight in `session_json`'s tab
+/// trees and floating pane trees from `resize_delta` to
+/// `resize_offset_parts_per_million`, and return whether any weight carried the
+/// old key. Every other object in the session is left as it is, including a
+/// pane's environment variables.
+pub(super) fn rename_cell_resize_offset_keys(session_json: &mut Value) -> bool {
+    let Some(session_fields) = session_json.as_object_mut() else {
+        return false;
+    };
+    let mut has_renamed_key = false;
+    if let Some(Value::Object(tab_by_id)) = session_fields.get_mut("tabs") {
+        for tab_json in tab_by_id.values_mut() {
+            let layout_tree = tab_json
+                .as_object_mut()
+                .and_then(|tab_fields| tab_fields.get_mut("layout_tree"));
+            if let Some(layout_tree) = layout_tree {
+                has_renamed_key |= rename_layout_tree_cell_resize_offsets(layout_tree);
             }
-            renamed
         }
-        Value::Array(items) => {
-            let mut renamed = false;
-            for item in items {
-                renamed |= rename_json_object_keys(item, old_key, new_key);
-            }
-            renamed
-        }
-        _ => false,
     }
+    let floating_panes = session_fields
+        .get_mut("floating_set")
+        .and_then(Value::as_object_mut)
+        .and_then(|floating_set_fields| floating_set_fields.get_mut("floating_panes"));
+    if let Some(Value::Array(floating_panes)) = floating_panes {
+        for floating_pane_json in floating_panes {
+            let layout_node = floating_pane_json
+                .as_object_mut()
+                .and_then(|floating_pane_fields| floating_pane_fields.get_mut("layout_area"))
+                .and_then(Value::as_object_mut)
+                .and_then(|layout_area_fields| layout_area_fields.get_mut("layout"));
+            if let Some(layout_node) = layout_node {
+                has_renamed_key |= rename_layout_tree_cell_resize_offsets(layout_node);
+            }
+        }
+    }
+    has_renamed_key
+}
+
+/// Rename the resize offset key of every weight in `layout_node`'s splits,
+/// nested splits included.
+pub(super) fn rename_layout_tree_cell_resize_offsets(layout_node: &mut Value) -> bool {
+    let Some(split_fields) = layout_node
+        .as_object_mut()
+        .and_then(|layout_node_fields| layout_node_fields.get_mut("Split"))
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    let mut has_renamed_key = false;
+    if let Some(Value::Array(size_weights)) = split_fields.get_mut("weights") {
+        for size_weight in size_weights {
+            let Some(size_weight_fields) = size_weight.as_object_mut() else {
+                continue;
+            };
+            if let Some(cell_resize_offset) = size_weight_fields.remove(OLD_RESIZE_OFFSET_KEY) {
+                size_weight_fields.insert(
+                    "resize_offset_parts_per_million".to_string(),
+                    cell_resize_offset,
+                );
+                has_renamed_key = true;
+            }
+        }
+    }
+    if let Some(Value::Array(children)) = split_fields.get_mut("children") {
+        for child in children {
+            has_renamed_key |= rename_layout_tree_cell_resize_offsets(child);
+        }
+    }
+    has_renamed_key
 }
 
 /// Read the saved pane state `raw_pane_state`, stored under `pane_id_text` in a

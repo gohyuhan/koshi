@@ -3001,14 +3001,18 @@ impl Server {
             // tab nobody can size still has no room.
             if let Some(tab_size) = session.get_tab_size(tab_id) {
                 if !can_fit_candidate_layout(tab_size) {
-                    return Err(Rejection::from_reason_and_help(
-                        RejectReason::MinimumSize,
-                        &format!(
-                            "not enough space for a new pane in the terminals that view this tab \
-                             ({}x{})",
-                            tab_size.column_count, tab_size.row_count
-                        ),
-                    ));
+                    let failing_viewers: Vec<(ClientId, Option<Size>)> = session
+                        .clients
+                        .list_attached_clients()
+                        .filter(|client| client.get_active_tab_id() == tab_id)
+                        .filter_map(|client| {
+                            client
+                                .get_pane_area()
+                                .filter(|viewer_area| !can_fit_candidate_layout(*viewer_area))
+                                .map(|viewer_area| (client.get_client_id(), Some(viewer_area)))
+                        })
+                        .collect();
+                    return Err(build_no_room_rejection(&failing_viewers));
                 }
                 return Ok((tab_size, focus_client_id));
             }
