@@ -388,6 +388,85 @@ fn a_csi_cursor_move_clears_the_pending_wrap_latch() {
 }
 
 #[test]
+fn rep_prints_the_last_character_the_count_says() {
+    let mut terminal_state = build_terminal_state(6, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1b[3bB");
+    assert_eq!(get_row_text(&terminal_state, 0), "AAAAB ");
+    assert_eq!(terminal_state.get_active_cursor().column, 5);
+}
+
+#[test]
+fn rep_with_a_missing_or_zero_count_prints_the_character_once() {
+    let mut terminal_state = build_terminal_state(5, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1b[0b\x1b[b");
+    assert_eq!(get_row_text(&terminal_state, 0), "AAA  ");
+}
+
+#[test]
+fn rep_prints_nothing_without_a_previous_character() {
+    let mut terminal_state = build_terminal_state(5, 2);
+    process_terminal_bytes(&mut terminal_state, b"\x1b[5bX");
+    assert_eq!(get_row_text(&terminal_state, 0), "X    ");
+}
+
+#[test]
+fn rep_prints_nothing_after_a_zero_width_character() {
+    let mut terminal_state = build_terminal_state(5, 2);
+    process_terminal_bytes(&mut terminal_state, "a\u{0301}\x1b[2b".as_bytes());
+    assert_eq!(get_row_text(&terminal_state, 0), "a    ");
+    assert_eq!(terminal_state.get_active_cursor().column, 1);
+}
+
+#[test]
+fn rep_prints_nothing_after_a_hard_reset() {
+    let mut terminal_state = build_terminal_state(5, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1bc\x1b[2b");
+    assert_eq!(get_row_text(&terminal_state, 0), "     ");
+    assert_eq!(terminal_state.get_active_cursor().column, 0);
+}
+
+#[test]
+fn rep_keeps_a_repeat_that_fits_a_row() {
+    let mut terminal_state = build_terminal_state(80, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1b[78bB");
+    assert_eq!(
+        get_row_text(&terminal_state, 0),
+        format!("{}B", "A".repeat(79))
+    );
+    assert_eq!(terminal_state.get_active_cursor().column, 79);
+}
+
+#[test]
+fn rep_stops_at_one_row_of_cells() {
+    let mut terminal_state = build_terminal_state(6, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1b[10bB");
+    assert_eq!(get_row_text(&terminal_state, 0), "AAAAAA");
+    assert_eq!(get_row_text(&terminal_state, 1), "AB    ");
+}
+
+#[test]
+fn rep_counts_a_wide_character_as_two_cells() {
+    let mut terminal_state = build_terminal_state(6, 2);
+    process_terminal_bytes(&mut terminal_state, "你".as_bytes());
+    process_terminal_bytes(&mut terminal_state, b"\x1b[5b");
+    assert_eq!(get_row_text(&terminal_state, 0), "你 你 你 ");
+    assert_eq!(get_row_text(&terminal_state, 1), "你     ");
+    assert_eq!(terminal_state.get_active_cursor().column, 2);
+}
+
+#[test]
+fn rep_repeats_the_character_with_the_charset_and_pen_at_the_repeat_time() {
+    let mut terminal_state = build_terminal_state(5, 2);
+    process_terminal_bytes(&mut terminal_state, b"\x1b(0q\x1b[31m\x1b[2b");
+    assert_eq!(get_row_text(&terminal_state, 0), "───  ");
+    let cell = terminal_state
+        .get_active_grid()
+        .get_cell(0, 2)
+        .expect("in bounds");
+    assert_eq!(cell.get_style().get_foreground_color(), Color::Indexed(1));
+}
+
+#[test]
 fn a_private_mode_sequence_is_ignored_not_treated_as_erase() {
     let mut terminal_state = build_terminal_state(5, 2);
     print_text(&mut terminal_state, "abcde"); // fills row 0

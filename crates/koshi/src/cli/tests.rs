@@ -5515,7 +5515,7 @@ fn new_tab_naming_its_session_with_several_clients_names_only_the_client_flag() 
 
 #[test]
 fn each_verb_names_the_flags_that_pick_the_client_it_acts_for() {
-    let client_choice_cases: [(&[&str], &[&str]); 8] = [
+    let client_choice_cases: [(&[&str], &[&str]); 10] = [
         (
             &["koshi", "new-pane"],
             &[
@@ -5526,6 +5526,18 @@ fn each_verb_names_the_flags_that_pick_the_client_it_acts_for() {
         ),
         (
             &["koshi", "new-pane", "--floating"],
+            &["--client <client-id>"],
+        ),
+        (
+            &["koshi", "run", "--", "true"],
+            &[
+                "--pane <pane-id>",
+                "--tab <name-or-id>",
+                "--client <client-id>",
+            ],
+        ),
+        (
+            &["koshi", "run", "--floating", "--", "true"],
             &["--client <client-id>"],
         ),
         (&["koshi", "new-tab"], &["--client <client-id>"]),

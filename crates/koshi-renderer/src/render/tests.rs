@@ -2840,6 +2840,7 @@ fn a_pane_cell_holding_the_khmer_sign_beyyal_takes_one_column_and_the_cell_after
         .filter(|(column_index, row_index, _)| {
             (2..=3).contains(row_index) && (1..=5).contains(column_index)
         })
+        .filter(|(_, _, written_cell)| written_cell.symbol() != " ")
         .map(|(column_index, row_index, written_cell)| {
             (column_index, row_index, written_cell.symbol())
         })
@@ -3023,7 +3024,7 @@ fn grid_larger_than_content_rect_clips_without_bleeding() {
 }
 
 #[test]
-fn grid_smaller_than_content_rect_leaves_remainder_blank() {
+fn grid_smaller_than_content_rect_fills_the_remainder_with_the_letterbox_color() {
     let mut grid = Grid::build_blank(1, 2, TermStyle::default());
     *grid.get_cell_mut(0, 0).unwrap() = Cell::from_character('h', 1, TermStyle::default());
     *grid.get_cell_mut(0, 1).unwrap() = Cell::from_character('i', 1, TermStyle::default());
@@ -3040,9 +3041,11 @@ fn grid_smaller_than_content_rect_leaves_remainder_blank() {
 
     assert_eq!(render_buffer[(1, 2)].symbol(), "h");
     assert_eq!(render_buffer[(2, 2)].symbol(), "i");
-    // Beyond the two-cell grid the content rect stays blank.
+    // Beyond the two-cell grid the content rect keeps the letterbox color.
     assert_eq!(render_buffer[(3, 2)].symbol(), " ");
+    assert_eq!(render_buffer[(3, 2)].bg, Color::Rgb(0x58, 0x58, 0x58));
     assert_eq!(render_buffer[(1, 3)].symbol(), " ");
+    assert_eq!(render_buffer[(1, 3)].bg, Color::Rgb(0x58, 0x58, 0x58));
 }
 
 #[test]

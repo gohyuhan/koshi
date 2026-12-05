@@ -139,7 +139,6 @@ fn build_stopping_session(session_id: SessionId) -> Session {
         "t".to_string(),
         None,
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     );
     session.request_session_stop();
     session
@@ -159,14 +158,7 @@ pub(crate) fn build_tab(
     tab_index: usize,
     layout_tree: LayoutNode,
 ) -> Tab {
-    Tab::from_layout_tree(
-        tab_id,
-        tab_name.to_owned(),
-        tab_index,
-        layout_tree,
-        TEST_TAB_SIZE,
-        PaneSizing::default(),
-    )
+    Tab::from_layout_tree(tab_id, tab_name.to_owned(), tab_index, layout_tree)
 }
 
 /// Register a fresh pane record for `pane_id` in the session's registry.
@@ -217,12 +209,39 @@ fn attach_client_with_origin(
     attach_client_record(session, client);
 }
 
+/// Attach a client with an explicit viewport size and pane area, viewing
+/// `tab_id` and optionally focused on `focused_pane_id`.
+fn attach_client_with_viewport(
+    session: &mut Session,
+    client_id: ClientId,
+    tab_id: TabId,
+    viewport_size: Size,
+    pane_area: Option<PaneArea>,
+    focused_pane_id: Option<PaneId>,
+) {
+    let mut client = Client::from_attachment(
+        client_id,
+        session.session_id,
+        SystemTime::now(),
+        viewport_size,
+        pane_area,
+        tab_id,
+        ClientOrigin::Local { is_same_user: true },
+        "C-test-client".to_string(),
+        0,
+    );
+    if let Some(focused_pane_id) = focused_pane_id {
+        client.update_focused_pane(tab_id, focused_pane_id);
+    }
+    attach_client_record(session, client);
+}
+
 /// Attach `client` to `session`, then solve the tab `client` views again with
-/// [`Session::update_tab_solve`].
+/// [`Session::refresh_tab_layout`].
 pub(crate) fn attach_client_record(session: &mut Session, client: Client) {
     let tab_id = client.get_active_tab_id();
     session.attach_client(client);
-    let _ = session.update_tab_solve(tab_id);
+    let _ = session.refresh_tab_layout(tab_id);
 }
 
 /// Attach a client with [`ClientOrigin::Local { is_same_user: true }`] viewing `tab_id`, optionally with
@@ -4380,7 +4399,7 @@ fn focus_pane_in_another_tab_with_no_room_there_is_refused_and_changes_nothing()
         alice_client_id,
         bob_client_id,
         (main_tab_id, main_pane_id),
-        (agents_tab_id, split_layout),
+        (agents_tab_id, split_layout.clone()),
         Some(PaneArea::Reported(Size {
             column_count: 6,
             row_count: 5,
@@ -4410,9 +4429,10 @@ fn focus_pane_in_another_tab_with_no_room_there_is_refused_and_changes_nothing()
         Some(main_pane_id)
     );
     assert_eq!(alice_client.get_focused_pane_id(agents_tab_id), None);
+    assert_eq!(session.get_tab_size(agents_tab_id), None);
     assert_eq!(
-        session.tabs[&agents_tab_id].get_solved_tab_size(),
-        TEST_TAB_SIZE
+        session.tabs[&agents_tab_id].get_layout_tree(),
+        &split_layout
     );
 }
 
@@ -5027,6 +5047,229 @@ fn focus_from_a_clientless_source_defaults_to_the_sole_client() {
             .expect("client")
             .get_focused_pane_id(tab_id),
         Some(target_pane_id)
+    );
+}
+
+#[test]
+fn a_client_focuses_a_pane_its_own_pane_area_draws() {
+    let (mut runtime, _runtime_event_sender) = build_runtime();
+    let tab_id = TabId::new();
+    let pane_ids = [PaneId::new(), PaneId::new(), PaneId::new()];
+    let mut session = build_bare_session(SessionId::new());
+    for pane_id in pane_ids {
+        register_pane_record(&mut session, pane_id);
+    }
+    register_session_tab(&mut session, tab_id, pane_ids[0]);
+    let _ = session.update_tab_layout(
+        tab_id,
+        LayoutNode::Split(SplitNode::with_equal_weights(
+            SplitDirection::Horizontal,
+            pane_ids.iter().copied().map(LayoutNode::Pane).collect(),
+        )),
+    );
+    runtime.config.pane.minimum_column_count = 4;
+    let pane_sizing = runtime.get_pane_sizing();
+    let _ = session.update_pane_sizing(pane_sizing);
+
+    let large_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        large_client_id,
+        tab_id,
+        Size {
+            column_count: 120,
+            row_count: 42,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 120,
+            row_count: 40,
+        })),
+        Some(pane_ids[0]),
+    );
+    let small_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        small_client_id,
+        tab_id,
+        Size {
+            column_count: 9,
+            row_count: 6,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 9,
+            row_count: 4,
+        })),
+        Some(pane_ids[0]),
+    );
+    let session_id = session.session_id;
+    runtime.session_by_id.insert(session_id, session);
+
+    let (_, result) = dispatch_focus_pane(
+        &mut runtime,
+        CommandSource::from_key_binding(large_client_id),
+        FocusTarget::Pane(pane_ids[2]),
+    );
+    match result {
+        CommandResult::Ok { emitted_events, .. } => {
+            assert_eq!(list_event_names(&emitted_events), ["PaneFocused"]);
+        }
+        unexpected_result => panic!("expected Ok, got {unexpected_result:?}"),
+    }
+    assert_eq!(
+        runtime.session_by_id[&session_id]
+            .clients
+            .get_client_by_id(large_client_id)
+            .expect("client")
+            .get_focused_pane_id(tab_id),
+        Some(pane_ids[2])
+    );
+}
+
+#[test]
+fn a_new_pane_fits_every_viewer_whose_zoom_it_drops() {
+    let (mut runtime, _runtime_event_sender) = build_runtime();
+    let tab_id = TabId::new();
+    let pane_id = PaneId::new();
+    let mut session = build_bare_session(SessionId::new());
+    register_pane_record(&mut session, pane_id);
+    register_session_tab(&mut session, tab_id, pane_id);
+    runtime.config.pane.minimum_column_count = 3;
+    let pane_sizing = runtime.get_pane_sizing();
+    let _ = session.update_pane_sizing(pane_sizing);
+
+    let tiled_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        tiled_client_id,
+        tab_id,
+        Size {
+            column_count: 120,
+            row_count: 42,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 120,
+            row_count: 40,
+        })),
+        Some(pane_id),
+    );
+    let fullscreen_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        fullscreen_client_id,
+        tab_id,
+        Size {
+            column_count: 4,
+            row_count: 5,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 4,
+            row_count: 3,
+        })),
+        Some(pane_id),
+    );
+    session
+        .clients
+        .get_client_mut_by_id(fullscreen_client_id)
+        .expect("fullscreen client")
+        .zoom_pane(tab_id, pane_id);
+    let session_id = session.session_id;
+    runtime.session_by_id.insert(session_id, session);
+
+    let command_envelope = build_command_envelope(
+        CommandSource::ExternalCli {
+            session_id: Some(session_id),
+            target_client_id: None,
+        },
+        Command::NewPane(NewPaneArgs {
+            placement: NewPanePlacement::Split {
+                source_pane_id: None,
+                tab_id: Some(tab_id),
+                direction: Direction::Right,
+            },
+            ..build_new_pane_args()
+        }),
+    );
+    let command_id = command_envelope.command_id;
+    assert_eq!(
+        runtime.dispatch(command_envelope),
+        CommandResult::Rejected {
+            command_id,
+            reason: RejectReason::MinimumSize,
+            help: Some("not enough space for a new pane".to_string()),
+        }
+    );
+}
+
+#[test]
+fn a_new_pane_fits_a_fullscreen_client_that_sent_the_command() {
+    let (mut runtime, _runtime_event_sender) = build_runtime();
+    let tab_id = TabId::new();
+    let pane_id = PaneId::new();
+    let mut session = build_bare_session(SessionId::new());
+    register_pane_record(&mut session, pane_id);
+    register_session_tab(&mut session, tab_id, pane_id);
+    runtime.config.pane.minimum_column_count = 3;
+    let pane_sizing = runtime.get_pane_sizing();
+    let _ = session.update_pane_sizing(pane_sizing);
+
+    let tiled_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        tiled_client_id,
+        tab_id,
+        Size {
+            column_count: 120,
+            row_count: 42,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 120,
+            row_count: 40,
+        })),
+        Some(pane_id),
+    );
+    let fullscreen_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        fullscreen_client_id,
+        tab_id,
+        Size {
+            column_count: 4,
+            row_count: 5,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 4,
+            row_count: 3,
+        })),
+        Some(pane_id),
+    );
+    session
+        .clients
+        .get_client_mut_by_id(fullscreen_client_id)
+        .expect("fullscreen client")
+        .zoom_pane(tab_id, pane_id);
+    let session_id = session.session_id;
+    runtime.session_by_id.insert(session_id, session);
+
+    let command_envelope = build_command_envelope(
+        CommandSource::from_key_binding(fullscreen_client_id),
+        Command::NewPane(NewPaneArgs {
+            placement: NewPanePlacement::Split {
+                source_pane_id: None,
+                tab_id: Some(tab_id),
+                direction: Direction::Right,
+            },
+            client_id: Some(fullscreen_client_id),
+            ..build_new_pane_args()
+        }),
+    );
+    let command_id = command_envelope.command_id;
+    assert_eq!(
+        runtime.dispatch(command_envelope),
+        CommandResult::Rejected {
+            command_id,
+            reason: RejectReason::MinimumSize,
+            help: Some("not enough space for a new pane".to_string()),
+        }
     );
 }
 
@@ -7277,7 +7520,7 @@ fn new_pane_adoption_reflows_a_stale_sized_background_sibling() {
         .get_client_mut_by_id(narrow_viewer_client_id)
         .unwrap()
         .update_active_tab_id(front_tab_id);
-    let _ = session.update_tab_solve(front_tab_id);
+    let _ = session.refresh_tab_layout(front_tab_id);
 
     // The wide viewer splits `back_pane_id` on the now-background tab and is adopted at 100
     // wide. The untouched sibling `split_pane_id` must be reflowed to the larger geometry, not
@@ -10503,8 +10746,8 @@ fn a_cross_tab_split_commits_at_the_destination_tab_size_its_preview_shows() {
     };
 
     assert_eq!(
-        runtime.session_by_id[&session_id].tabs[&destination_tab_id].get_solved_tab_size(),
-        previewed_destination_tab_size
+        runtime.session_by_id[&session_id].get_tab_size(destination_tab_id),
+        Some(previewed_destination_tab_size)
     );
 }
 
@@ -10564,8 +10807,8 @@ fn a_cross_tab_swap_commits_at_the_tab_sizes_its_preview_shows() {
     let session = &runtime.session_by_id[&session_id];
     assert_eq!(
         PlacementTabSizes {
-            destination_tab_size: Some(session.tabs[&destination_tab_id].get_solved_tab_size()),
-            source_tab_size: Some(session.tabs[&source_tab_id].get_solved_tab_size()),
+            destination_tab_size: session.get_tab_size(destination_tab_id),
+            source_tab_size: session.get_tab_size(source_tab_id),
         },
         previewed_tab_sizes
     );
@@ -10916,8 +11159,8 @@ fn placing_a_sole_pane_reflows_the_tab_where_source_viewers_land() {
         let view_changes = take_session_view_changes(&mut runtime, session_id);
         assert_eq!(
             view_changes.layout_changed_tab_ids,
-            BTreeSet::from([landing_tab_id, destination_tab_id]),
-            "the source viewer's `40x10` pane area solves the landing tab again"
+            BTreeSet::from([destination_tab_id]),
+            "the destination tab's tree changed and the source tab closed"
         );
         assert_eq!(
             view_changes.changed_client_ids,
@@ -12876,8 +13119,8 @@ fn new_tab_reflows_the_vacated_tab_for_its_remaining_viewer() {
     register_pane_record(&mut session, existing_pane_id);
     register_session_tab(&mut session, existing_tab_id, existing_pane_id);
 
-    // The moving client is the 40x10 size constraint on the shared tab; the
-    // remaining client views it at the full 80x24.
+    // The moving client constrains the split at 40x10 while both viewers draw
+    // it; the remaining client views it at the full 80x24.
     let moving_client_id = ClientId::new();
     let mut moving_client = Client::from_attachment(
         moving_client_id,
@@ -12905,8 +13148,8 @@ fn new_tab_reflows_the_vacated_tab_for_its_remaining_viewer() {
     let session_id = session.session_id;
     runtime.session_by_id.insert(session_id, session);
 
-    // Split the shared tab so it holds a live PTY sized to the 40x10
-    // constraint: chrome leaves 40x8; half-columns yield 18x6 content.
+    // Split the tab so it fits both viewers. The 40x10 viewer leaves 40x8
+    // after chrome; half-columns yield 18x6 content.
     runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(remaining_client_id),
         Command::NewPane(build_new_pane_args()),
@@ -14834,6 +15077,96 @@ fn toggle_fullscreen_below_the_pane_floor_is_rejected() {
 }
 
 #[test]
+fn toggle_fullscreen_uses_the_acting_clients_pane_area() {
+    let (mut runtime, _runtime_event_sender) = build_runtime();
+    let tab_id = TabId::new();
+    let pane_ids = [PaneId::new(), PaneId::new(), PaneId::new()];
+    let mut session = build_bare_session(SessionId::new());
+    for pane_id in pane_ids {
+        register_pane_record(&mut session, pane_id);
+    }
+    register_session_tab(&mut session, tab_id, pane_ids[0]);
+    let _ = session.update_tab_layout(
+        tab_id,
+        LayoutNode::Split(SplitNode::with_equal_weights(
+            SplitDirection::Horizontal,
+            pane_ids.iter().copied().map(LayoutNode::Pane).collect(),
+        )),
+    );
+    runtime.config.pane.minimum_column_count = 4;
+    let pane_sizing = runtime.get_pane_sizing();
+    let _ = session.update_pane_sizing(pane_sizing);
+
+    let large_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        large_client_id,
+        tab_id,
+        Size {
+            column_count: 120,
+            row_count: 42,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 120,
+            row_count: 40,
+        })),
+        Some(pane_ids[2]),
+    );
+    let small_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        small_client_id,
+        tab_id,
+        Size {
+            column_count: 4,
+            row_count: 3,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 4,
+            row_count: 1,
+        })),
+        Some(pane_ids[0]),
+    );
+    let session_id = session.session_id;
+    let small_solve = session
+        .compute_client_solve(
+            session
+                .clients
+                .get_client_by_id(small_client_id)
+                .expect("small client"),
+            tab_id,
+        )
+        .expect("small solve");
+    assert!(small_solve.suppressed_pane_ids.contains(&pane_ids[2]));
+    let large_solve = session
+        .compute_client_solve(
+            session
+                .clients
+                .get_client_by_id(large_client_id)
+                .expect("large client"),
+            tab_id,
+        )
+        .expect("large solve");
+    assert!(!large_solve.suppressed_pane_ids.contains(&pane_ids[2]));
+    runtime.session_by_id.insert(session_id, session);
+
+    let command_envelope = build_command_envelope(
+        CommandSource::from_key_binding(large_client_id),
+        Command::TogglePaneFullscreen,
+    );
+    match runtime.dispatch(command_envelope) {
+        CommandResult::Ok { .. } => {}
+        unexpected_result => panic!("expected Ok, got {unexpected_result:?}"),
+    }
+    assert_eq!(
+        get_client_layout_mode(&runtime, session_id, large_client_id, tab_id),
+        LayoutMode::Fullscreen {
+            focused_pane_id: pane_ids[2]
+        }
+    );
+}
+
+#[test]
 fn focus_pane_under_fullscreen_retargets_the_zoom() {
     let ResizeFixture {
         mut runtime,
@@ -16373,7 +16706,7 @@ pub(crate) fn get_only_session_slot(runtime: &Server) -> (SessionId, TabId, Pane
 }
 
 #[test]
-fn client_attach_reflows_the_shared_tab_to_the_smaller_effective_size() {
+fn client_attach_reflows_the_shared_pty_to_the_smaller_effective_size() {
     let (mut runtime, fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
     let large_viewport_size = Size {
         column_count: 80,
@@ -16397,8 +16730,8 @@ fn client_attach_reflows_the_shared_tab_to_the_smaller_effective_size() {
         .len();
     let _ = take_session_view_changes(&mut runtime, session_id);
 
-    // A smaller second client attaches to the same tab: the tab size drops
-    // to the per-axis minimum, so the live pane's PTY reflows down.
+    // A smaller second client attaches to the same tab: the pane content
+    // rects drop to the per-axis minimum, so the live pane's PTY reflows down.
     let joining_client_id = ClientId::new();
     let emitted_events = runtime.handle_client_attach(
         session_id,
@@ -16455,12 +16788,11 @@ fn client_attach_reflows_the_shared_tab_to_the_smaller_effective_size() {
     assert_eq!(
         take_session_view_changes(&mut runtime, session_id),
         SessionViewChanges {
-            layout_changed_tab_ids: BTreeSet::from([tab_id]),
             changed_client_ids: BTreeSet::from([joining_client_id]),
             presence_changed_client_ids: BTreeSet::from([joining_client_id]),
             ..SessionViewChanges::default()
         },
-        "the shared tab solves again at the smaller size"
+        "the joined client draws the tab at its smaller size"
     );
 }
 
@@ -16727,8 +17059,9 @@ fn a_client_too_small_for_the_floating_minimum_shrinks_the_pane_to_its_cap() {
 
     // A 21-column pane area caps a floating pane at 18 columns, below the
     // 22-column floating minimum: outer 18x18. Its 18x17 tree does not fit
-    // the 22-column pane box minimum, so `htop` is suppressed and keeps its
-    // PTY, as the tiled pane does under its own 22-column outer minimum.
+    // the 22-column pane box minimum, so `htop` is suppressed in bob's solve
+    // and keeps its PTY. Alice still draws the tiled pane at 120x40, so that
+    // pane's PTY grows back to 118x38.
     let shrink_events = runtime.handle_client_resize(
         bob_client_id,
         Size {
@@ -16742,7 +17075,24 @@ fn a_client_too_small_for_the_floating_minimum_shrinks_the_pane_to_its_cap() {
         None,
     );
 
-    assert_eq!(shrink_events, Vec::new());
+    let expected_tiled_pty_size = PtySize {
+        column_count: 118,
+        row_count: 38,
+    };
+    assert_eq!(
+        shrink_events,
+        vec![Event::PtyResized(PtyResized {
+            pane_id: tiled_pane_id,
+            pty_size: expected_tiled_pty_size,
+        })]
+    );
+    assert_eq!(
+        fake_pty_backend
+            .list_pane_sizes(tiled_pane_id)
+            .expect("the tiled pane spawned")
+            .last(),
+        Some(&expected_tiled_pty_size)
+    );
     assert_eq!(
         get_floating_pane_holding(&runtime, session_id, htop_pane_id).get_solved_size(),
         Size {
@@ -16761,11 +17111,12 @@ fn a_client_too_small_for_the_floating_minimum_shrinks_the_pane_to_its_cap() {
             row_count: 10,
         })
     );
+    // Alice still draws the tiled pane, so its PTY holds 118x38.
     assert_eq!(
         runtime.pty_size_by_pane_id[&tiled_pane_id],
         PtySize {
-            column_count: 78,
-            row_count: 20,
+            column_count: 118,
+            row_count: 38,
         }
     );
 
@@ -18326,8 +18677,9 @@ fn a_larger_client_attach_changes_only_the_peer_list_of_an_existing_subscribers_
     let now = Instant::now();
     let _delivery_receiver = subscribe_and_push_first_frame(&mut runtime, genesis_client_id, now);
 
-    // A larger client attaches: the shared tab keeps its 80x24 size, so no
-    // PTY reflows. The genesis client's frame changes in its peer list alone.
+    // A larger client attaches: it solves the tab at its own 120x38, and the
+    // shared PTY keeps the genesis client's 80x22, so no PTY reflows. The
+    // genesis client's frame changes in its peer list alone.
     let larger_client_id = ClientId::new();
     runtime.handle_client_attach(
         session_id,

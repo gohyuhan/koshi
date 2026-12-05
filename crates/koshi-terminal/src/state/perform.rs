@@ -91,8 +91,10 @@ impl vte::Perform for TerminalState {
     /// (narrow single-column or wide CJK/emoji two-column), and respects
     /// autowrap at the effective horizontal right bound. A halfwidth katakana
     /// sound mark (`U+FF9E`, `U+FF9F`) is a narrow glyph of its own, and
-    /// `U+17D8` is a narrow glyph.
+    /// `U+17D8` is a narrow glyph. The character is kept as the last printed
+    /// character for REP (`CSI Ps b`).
     fn print(&mut self, character: char) {
+        self.last_printed_character = Some(character);
         // Translate through the active GL charset (DEC line drawing, UK). The
         // cell stores the remapped glyph and width is computed on it; the
         // result is always a narrow, non-combining char.
@@ -290,7 +292,7 @@ impl vte::Perform for TerminalState {
     }
 
     /// Handle a CSI sequence: cursor movement (CUU/CUD/CUF/CUB/CUP/HVP/HPA/VPA/
-    /// CNL/CPL/CHT/CBT), erase in display/line/character (ED/EL/ECH), with
+    /// CNL/CPL/CHT/CBT/REP), erase in display/line/character (ED/EL/ECH), with
     /// whole-screen erase also clearing active image placements, graphics
     /// rendition (SGR), cell/line operations (ICH/DCH/IL/DL), scroll (SU/SD),
     /// scroll region setup (DECSTBM), DEC private modes including alternate
@@ -529,6 +531,26 @@ impl vte::Perform for TerminalState {
                 }
                 self.get_active_cursor_mut().column = cursor_column_index;
                 self.clear_wrap_latch();
+            }
+            // REP — repeat the preceding graphic character Ps times, up to
+            // one row of cells.
+            'b' => {
+                let Some(last_printed_character) = self.last_printed_character else {
+                    return;
+                };
+                let Some(character_cell_count) =
+                    compute_character_display_width(last_printed_character)
+                        .filter(|character_width| *character_width > 0)
+                else {
+                    return;
+                };
+                let (first_column_index, last_column_index) = self.get_horizontal_wrap_bounds();
+                let row_cell_count = usize::from(last_column_index - first_column_index + 1);
+                let repeat_count = usize::from(get_cursor_move_count(csi_parameters))
+                    .min(row_cell_count / character_cell_count);
+                for _ in 0..repeat_count {
+                    self.print(last_printed_character);
+                }
             }
             // TBC — clear the current tab stop (default/0) or every stop (3).
             // Only the first parameter applies.

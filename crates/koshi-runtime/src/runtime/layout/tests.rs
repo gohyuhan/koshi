@@ -72,7 +72,7 @@ fn add_session_tab(
 
 /// Attach `client_id` viewing `tab_id` at `viewport_size` reporting `pane_area`,
 /// focused on `focused_pane_id`, and zoomed on `zoomed_pane_id`, then solve
-/// `tab_id` at its tab size ([`Session::update_tab_solve`]).
+/// `tab_id` at its tab size ([`Session::refresh_tab_layout`]).
 fn attach_test_client(
     session: &mut Session,
     client_id: ClientId,
@@ -227,7 +227,7 @@ fn a_session_with_no_tabs_and_no_clients_reports_only_its_own_name() {
 }
 
 #[test]
-fn a_tab_whose_only_viewer_is_starving_lists_no_solved_layout() {
+fn a_tab_whose_only_viewer_is_starving_lists_the_viewer_at_zero() {
     let session_id = SessionId::new();
     let tab_id = TabId::new();
     let pane_id = PaneId::new();
@@ -255,7 +255,27 @@ fn a_tab_whose_only_viewer_is_starving_lists_no_solved_layout() {
         .find(|tab_summary| tab_summary.tab_id == tab_id)
         .expect("the tab is still described");
     assert_eq!(described_tab_layout.layout_tree, LayoutNode::Pane(pane_id));
-    assert_eq!(described_tab_layout.solved_tabs, Vec::new());
+    assert_eq!(
+        described_tab_layout.solved_tabs,
+        vec![SolvedTab {
+            client_id,
+            viewport_size: Size {
+                column_count: 0,
+                row_count: 0,
+            },
+            layout_mode: LayoutMode::Tiled,
+            pane_rects: vec![SolvedPane {
+                pane_id,
+                outer_rect: Rect::from_size_at_origin(Size {
+                    column_count: 0,
+                    row_count: 0,
+                }),
+            }],
+            suppressed_pane_ids: vec![pane_id],
+            is_every_pane_suppressed: true,
+            stack_headers: Vec::new(),
+        }]
+    );
 }
 
 #[test]
@@ -349,7 +369,7 @@ fn a_reported_pane_area_larger_than_the_terminal_is_clamped_to_it() {
 }
 
 #[test]
-fn a_starving_viewer_still_gets_a_solve_when_another_viewer_reports_a_size() {
+fn a_starving_viewer_solves_at_zero_when_another_viewer_reports_a_size() {
     let session_id = SessionId::new();
     let tab_id = TabId::new();
     let pane_id = PaneId::new();
@@ -383,17 +403,25 @@ fn a_starving_viewer_still_gets_a_solve_when_another_viewer_reports_a_size() {
         .expect("one session is running");
 
     // Clients are listed in id order, and the ids were sorted above. The
-    // starving client contributes no size to the tab, and is still solved
-    // against the size the other viewer set.
+    // starving client draws the too-small overlay at a `0x0` solve.
     let solved_tabs = &session_layout.tabs[0].solved_tabs;
     assert_eq!(solved_tabs.len(), 2);
     assert_eq!(solved_tabs[0].client_id, starving_client_id);
-    assert_eq!(solved_tabs[0].viewport_size, TAB_VIEWPORT_SIZE);
+    assert_eq!(
+        solved_tabs[0].viewport_size,
+        Size {
+            column_count: 0,
+            row_count: 0,
+        }
+    );
     assert_eq!(
         solved_tabs[0].pane_rects,
         vec![SolvedPane {
             pane_id,
-            outer_rect: Rect::from_size_at_origin(TAB_VIEWPORT_SIZE),
+            outer_rect: Rect::from_size_at_origin(Size {
+                column_count: 0,
+                row_count: 0,
+            }),
         }],
     );
     assert_eq!(solved_tabs[1].client_id, reporting_client_id);
@@ -833,7 +861,7 @@ fn two_clients_on_one_tab_each_get_their_own_solve_of_the_same_tree() {
 }
 
 #[test]
-fn two_clients_of_different_sizes_on_one_tab_both_solve_against_the_smaller() {
+fn two_clients_of_different_sizes_on_one_tab_each_solve_at_their_own_pane_area() {
     let session_id = SessionId::new();
     let tab_id = TabId::new();
     let pane_id = PaneId::new();
@@ -869,9 +897,9 @@ fn two_clients_of_different_sizes_on_one_tab_both_solve_against_the_smaller() {
         .build_session_layout(None)
         .expect("one session is running");
 
-    // Clients are listed in id order, and the ids were sorted above. The tab
-    // solves once, for the smallest viewer on each axis, so the 120x40 client
-    // gets 80x22 too.
+    // Clients are listed in id order, and the ids were sorted above. Each
+    // client solves the tab at its own pane area: the `120x40` viewport gives
+    // `120x38`, and the `80x24` viewport gives `80x22`.
     let solved_tabs = &session_layout.tabs[0].solved_tabs;
     assert_eq!(solved_tabs.len(), 2);
     assert_eq!(solved_tabs[0].client_id, small_client_id);
@@ -884,12 +912,21 @@ fn two_clients_of_different_sizes_on_one_tab_both_solve_against_the_smaller() {
         }],
     );
     assert_eq!(solved_tabs[1].client_id, big_client_id);
-    assert_eq!(solved_tabs[1].viewport_size, TAB_VIEWPORT_SIZE);
+    assert_eq!(
+        solved_tabs[1].viewport_size,
+        Size {
+            column_count: 120,
+            row_count: 38,
+        }
+    );
     assert_eq!(
         solved_tabs[1].pane_rects,
         vec![SolvedPane {
             pane_id,
-            outer_rect: Rect::from_size_at_origin(TAB_VIEWPORT_SIZE),
+            outer_rect: Rect::from_size_at_origin(Size {
+                column_count: 120,
+                row_count: 38,
+            }),
         }],
     );
 }

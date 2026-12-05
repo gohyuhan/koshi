@@ -1088,7 +1088,8 @@ impl Client {
     /// Set this client's viewport size to `viewport_size`.
     pub fn update_viewport_size(&mut self, viewport_size: Size) {
         self.is_view_changed |= self.viewport_size != viewport_size;
-        self.viewport_size = viewport_size
+        self.viewport_size = viewport_size;
+        self.clear_own_active_tab_solve();
     }
 
     /// The pane region this client's tab is sized against, in cells. `None`
@@ -1132,7 +1133,8 @@ impl Client {
     /// included.
     pub fn update_pane_area(&mut self, pane_area: Option<PaneArea>) {
         self.is_view_changed |= self.pane_area != pane_area;
-        self.pane_area = pane_area
+        self.pane_area = pane_area;
+        self.clear_own_active_tab_solve();
     }
 
     /// Set where this client's current connection came from.
@@ -1672,6 +1674,14 @@ impl ClientRegistry {
             }
         }
         changed_client_ids
+    }
+
+    /// Empty the kept active tab solve ([`Client::get_own_active_tab_solve`])
+    /// of `client_id`.
+    pub(crate) fn clear_own_active_tab_solve(&mut self, client_id: ClientId) {
+        if let Some(client) = self.client_by_id.get_mut(&client_id) {
+            client.clear_own_active_tab_solve();
+        }
     }
 
     /// Empty the kept active tab solve ([`Client::get_own_active_tab_solve`])

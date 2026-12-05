@@ -457,20 +457,36 @@ fn a_left_region_shifts_the_pane_area_right() {
         Some(build_cell_rect(21, 2, 98, 36))
     );
     assert_eq!(
-        compute_clamped_pane_cell(
+        compute_clamped_pane_cell_to_grid(
             painted_mouse_frame.build_frame_layout(),
             pane_id,
-            build_screen_point(21, 2)
+            build_screen_point(21, 2),
+            None
         ),
         Some(Point { column: 0, row: 0 })
     );
     assert_eq!(
-        compute_clamped_pane_cell(
+        compute_clamped_pane_cell_to_grid(
             painted_mouse_frame.build_frame_layout(),
             pane_id,
-            build_screen_point(0, 0)
+            build_screen_point(0, 0),
+            None
         ),
         Some(Point { column: 0, row: 0 })
+    );
+    // A grid smaller than the content clamps a point in the letterbox to the
+    // grid's last cell.
+    assert_eq!(
+        compute_clamped_pane_cell_to_grid(
+            painted_mouse_frame.build_frame_layout(),
+            pane_id,
+            build_screen_point(90, 30),
+            Some(Size {
+                column_count: 20,
+                row_count: 5,
+            }),
+        ),
+        Some(Point { column: 19, row: 4 })
     );
 }
 
@@ -608,11 +624,21 @@ fn a_pane_with_a_zero_cell_content_area_clamps_every_cell_to_its_origin() {
         "an empty content rect keeps the inset origin"
     );
     assert_eq!(
-        compute_clamped_pane_cell(build_frame_layout(), pane_id, build_screen_point(1, 6)),
+        compute_clamped_pane_cell_to_grid(
+            build_frame_layout(),
+            pane_id,
+            build_screen_point(1, 6),
+            None
+        ),
         Some(Point { column: 0, row: 0 })
     );
     assert_eq!(
-        compute_clamped_pane_cell(build_frame_layout(), pane_id, build_screen_point(39, 9)),
+        compute_clamped_pane_cell_to_grid(
+            build_frame_layout(),
+            pane_id,
+            build_screen_point(39, 9),
+            None
+        ),
         Some(Point { column: 0, row: 0 })
     );
     assert_eq!(
@@ -1387,10 +1413,11 @@ fn a_pane_cell_clamped_pulls_an_outside_cell_to_the_nearest_edge() {
     let pane_id = PaneId::new();
     let render_snapshot = build_centered_render_snapshot(pane_id, PaneId::new());
     let compute_clamped_screen_point_pane_cell = |screen_column, screen_row| {
-        compute_clamped_pane_cell(
+        compute_clamped_pane_cell_to_grid(
             render_snapshot.build_frame_layout(ViewerChrome::default()),
             pane_id,
             build_screen_point(screen_column, screen_row),
+            None,
         )
     };
 
@@ -1424,10 +1451,11 @@ fn a_pane_cell_clamped_pulls_an_outside_cell_to_the_nearest_edge() {
     );
     // A pane that is not drawn this frame names no cell at all.
     assert_eq!(
-        compute_clamped_pane_cell(
+        compute_clamped_pane_cell_to_grid(
             render_snapshot.build_frame_layout(ViewerChrome::default()),
             PaneId::new(),
             build_screen_point(3, 3),
+            None
         ),
         None
     );
@@ -2110,10 +2138,11 @@ fn a_floating_panes_content_rect_takes_no_letterbox_offset() {
         Some(build_cell_rect(25, 11, 70, 19))
     );
     assert_eq!(
-        compute_clamped_pane_cell(
+        compute_clamped_pane_cell_to_grid(
             build_core_mouse_frame(&render_snapshot, ViewerChrome::default()).build_frame_layout(),
             floating_slot_pane_id,
-            build_screen_point(30, 14)
+            build_screen_point(30, 14),
+            None
         ),
         Some(Point { column: 5, row: 3 })
     );

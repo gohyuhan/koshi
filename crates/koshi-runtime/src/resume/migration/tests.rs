@@ -162,8 +162,11 @@ fn every_migrated_field_of_each_released_fixture_survives_decoding() {
             if source_resume_format >= OLDEST_FORMAT_WITH_CURRENT_TERMINAL_STATE {
                 let saved_pane: Value =
                     serde_json::from_str(raw_pane_state.get()).expect("read the saved pane");
+                let migrated_pane_bytes =
+                    add_last_printed_character_to_pane_state(raw_pane_state.get(), &pane_key)
+                        .expect("migrate the pane");
                 let decoded_pane =
-                    serde_json::from_str::<ResumeFormat5CarriedPaneState>(raw_pane_state.get())
+                    serde_json::from_slice::<ResumeFormat5CarriedPaneState>(&migrated_pane_bytes)
                         .expect("decode the saved pane")
                         .into_carried_pane_state();
                 lost_json_paths.extend(list_json_paths_lost_by_decoding(
@@ -175,7 +178,8 @@ fn every_migrated_field_of_each_released_fixture_survives_decoding() {
             }
             let migrated_pane_bytes =
                 if source_resume_format >= OLDEST_FORMAT_WITH_CURRENT_PANE_FIELDS {
-                    raw_pane_state.get().as_bytes().to_vec()
+                    add_last_printed_character_to_pane_state(raw_pane_state.get(), &pane_key)
+                        .expect("migrate the pane")
                 } else {
                     migrate_previous_pane_json(
                         source_resume_format,
@@ -1124,10 +1128,7 @@ fn step_five_converts_every_session_client_queued_entry_and_saved_view_record_to
                     ]},
                     "tabs": {"T": {
                         "tab_name": "code",
-                        "layout_area": {
-                            "layout": {"Pane": "P0"},
-                            "solved_size": {"column_count": 80, "row_count": 22}
-                        }
+                        "layout_tree": {"Pane": "P0"}
                     }},
                     "clients": {"client_by_id": {
                         "C": {

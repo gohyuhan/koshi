@@ -80,8 +80,10 @@ impl Server {
     /// moves. The designated
     /// client is switched onto the tab (if not already there) and the tab it
     /// left is reflowed. That client's zoom drops at the commit, and the new
-    /// pane shows in the tiled view it was sized against; any other client's
-    /// zoom is left alone. All events seal in one transaction.
+    /// pane shows in the tiled view it was sized against. When no client is
+    /// designated, every client's zoom drops at the commit, and every viewer's
+    /// tiled view bounds the new pane's size. All events seal in one
+    /// transaction.
     ///
     /// A source pane inside a floating pane divides that floating pane's tree
     /// the same way, judged and solved at the size the tree is solved at
@@ -169,11 +171,11 @@ impl Server {
                 Self::require_floating_pane_by_id(session, floating_pane_id)?.get_layout_tree()
             }
         };
-        // The new pane is sized against the tiled solve. The splitting
-        // client's zoom drops at the commit, and that client sees the tiled
-        // layout. Another client zoomed on a pane of this tree does not draw
-        // the new pane, and its view does not count toward the new pane's
-        // size.
+        // The new pane is sized against every viewer whose tiled view will
+        // draw it. A designated client's zoom drops at the commit. With no
+        // designated client, every client's zoom drops at the commit. A client
+        // whose zoom stays does not draw the new pane, and its view does not
+        // count toward the new pane's size.
         let new_pane_id = PaneId::new();
         let edited_layout_tree = match split_direction {
             Some(direction) => split_leaf(
@@ -1007,8 +1009,23 @@ impl Server {
         let pty_backend = Arc::clone(self.get_pty_backend());
 
         let pane_sizing = self.get_pane_sizing();
-        let (session, tab_size) =
+        let resizing_client_id = pane_target
+            .focusing_client_id
+            .or(command_source.get_target_client_id())
+            .or(command_source.get_client_id());
+        let acting_client_area = resizing_client_id
+            .and_then(|client_id| {
+                self.session_by_id
+                    .get(&pane_target.session_id)?
+                    .clients
+                    .get_client_by_id(client_id)
+            })
+            .and_then(Client::get_pane_area);
+        let (session, shared_tab_size) =
             self.resolve_session_and_tab_size(pane_target.session_id, tab_id)?;
+        // The acting client's pane area sizes the resize. A client without one
+        // measures at the per-axis minimum across the viewers.
+        let tab_size = acting_client_area.unwrap_or(shared_tab_size);
         let tab_rect = Rect::from_size_at_origin(tab_size);
         let tab_state = session
             .tabs
@@ -1038,10 +1055,6 @@ impl Server {
             other_resize_error => Err(other_resize_error),
         })
         .map_err(|resize_error| Self::resize_rejection(&resize_error))?;
-        let resizing_client_id = pane_target
-            .focusing_client_id
-            .or(command_source.get_target_client_id())
-            .or(command_source.get_client_id());
 
         // Resizing drops the zoom of the resizing client, and of that client
         // only: the client whose focus picked the pane, else the client the
@@ -2352,20 +2365,10 @@ impl Server {
         let client = Self::require_client(session, pane_target.client_id)?;
         let previous_tab_id = client.get_active_tab_id();
         let is_tab_switched = previous_tab_id != pane_target.tab_id;
-        let tab_size = if is_tab_switched {
-            compute_tab_size_after_clients_move(
-                session,
-                pane_target.tab_id,
-                None,
-                &[pane_target.client_id],
-                &[],
-            )
-        } else {
-            session.get_tab_size(pane_target.tab_id)
-        }
-        .ok_or_else(|| {
-            Rejection::from_reason_and_help(RejectReason::InvalidState, TAB_NOT_VIEWED_HELP)
-        })?;
+        let client_pane_area = client.get_pane_area().unwrap_or(Size {
+            column_count: 0,
+            row_count: 0,
+        });
         // Zoom follows focus and belongs to this client: a zoomed client that
         // focuses another pane zooms that pane, and every other client's view
         // stays as it was. The mode solved and checked below is this client's.
@@ -2388,26 +2391,15 @@ impl Server {
             .ok_or_else(|| Rejection::from_reason(RejectReason::TargetNotFound))?
             .get_layout_tree();
 
-        // A pane suppressed for lack of space cannot take focus.
-        let is_pane_suppressed = if is_tab_switched {
-            solve_layout_with_mode(
-                tab_layout_tree,
-                effective_layout_mode,
-                Rect::from_size_at_origin(tab_size),
-                session.get_pane_sizing(),
-            )
-            .suppressed_pane_ids
-            .contains(&pane_target.pane_id)
-        } else {
-            session
-                .compute_layout_mode_solve(
-                    LayoutAreaId::Tab(pane_target.tab_id),
-                    effective_layout_mode,
-                )
-                .ok_or_else(|| Rejection::from_reason(RejectReason::TargetNotFound))?
-                .suppressed_pane_ids
-                .contains(&pane_target.pane_id)
-        };
+        // A pane suppressed in this client's own view cannot take focus.
+        let is_pane_suppressed = solve_layout_with_mode(
+            tab_layout_tree,
+            effective_layout_mode,
+            Rect::from_size_at_origin(client_pane_area),
+            session.get_pane_sizing(),
+        )
+        .suppressed_pane_ids
+        .contains(&pane_target.pane_id);
         if is_pane_suppressed {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
@@ -2545,6 +2537,10 @@ impl Server {
             .compute_layout_mode_solve(
                 LayoutAreaId::FloatingPane(floating_pane_id),
                 effective_layout_mode,
+                Size {
+                    column_count: 0,
+                    row_count: 0,
+                },
             )
             .ok_or_else(|| Rejection::from_reason(RejectReason::TargetGone))?
             .suppressed_pane_ids
@@ -2614,8 +2610,8 @@ impl Server {
     /// floating pane the client shows is minimized for it
     /// ([`apply_tiled_pane_focus`]). The zoom
     /// is a solve-time overlay: the tree is untouched, and toggling out
-    /// restores the prior layout. The tab must be viewed by at least one attached client, and a
-    /// tab size too small to show the pane at its content minimum rejects.
+    /// restores the prior layout. The acting client's pane area must show
+    /// the pane at its content minimum.
     /// Emits [`Event::LayoutChanged`] plus one [`Event::PtyResized`] per PTY
     /// whose solved size changed, then, on entry, one
     /// [`Event::FloatingPaneMinimizedChanged`] per floating pane minimized and the
@@ -2645,10 +2641,22 @@ impl Server {
         let pty_backend = Arc::clone(self.get_pty_backend());
 
         let tab_id = pane_target.tab_id;
-        // A tab that no attached client contributes a pane area to is refused.
-        let (session, _tab_size) =
-            self.resolve_session_and_tab_size(pane_target.session_id, tab_id)?;
+        let session = self
+            .session_by_id
+            .get_mut(&pane_target.session_id)
+            .ok_or_else(|| Rejection::from_reason(RejectReason::TargetNotFound))?;
         let client = Self::require_client(session, client_id)?;
+        // A tab that no attached client contributes a pane area to is refused.
+        if session.get_tab_size(tab_id).is_none() {
+            return Err(Rejection::from_reason_and_help(
+                RejectReason::InvalidState,
+                TAB_NOT_VIEWED_HELP,
+            ));
+        }
+        let client_pane_area = client.get_pane_area().unwrap_or(Size {
+            column_count: 0,
+            row_count: 0,
+        });
         let client_layout_mode = client.get_layout_mode(tab_id);
 
         // Flip this client's zoom. Entering solves the zoomed view first: a
@@ -2661,7 +2669,11 @@ impl Server {
                     focused_pane_id: pane_target.pane_id,
                 };
                 let is_pane_suppressed = session
-                    .compute_layout_mode_solve(LayoutAreaId::Tab(tab_id), fullscreen_layout_mode)
+                    .compute_layout_mode_solve(
+                        LayoutAreaId::Tab(tab_id),
+                        fullscreen_layout_mode,
+                        client_pane_area,
+                    )
                     .ok_or_else(|| Rejection::from_reason(RejectReason::TargetNotFound))?
                     .suppressed_pane_ids
                     .contains(&pane_target.pane_id);
@@ -2768,6 +2780,10 @@ impl Server {
                         LayoutMode::Fullscreen {
                             focused_pane_id: pane_id,
                         },
+                        Size {
+                            column_count: 0,
+                            row_count: 0,
+                        },
                     )
                     .ok_or_else(|| Rejection::from_reason(RejectReason::TargetGone))?
                     .suppressed_pane_ids
@@ -2869,25 +2885,30 @@ impl Server {
     /// The designated client is `focus_client_id` when set: the client whose
     /// input the default source pane takes, else the client the command names,
     /// else its issuer while attached ([`Self::resolve_new_pane_source`]). The
-    /// split is then sized to the smallest of the tab's current viewers *and*
-    /// that client, and fits every client that shows it; the caller switches
-    /// the client onto the tab if it is not already there.
+    /// split is then fit against every tiled viewer's own pane area, and the
+    /// designated client is switched onto the tab if it is not already there.
+    /// A fullscreen viewer does not draw the new tiled pane and does not
+    /// constrain it.
     ///
     /// With no `focus_client_id` (an external command source that names a
-    /// `--pane` or `--tab` and no client): an already-viewed tab sizes to its
-    /// current viewers and designates no one (the pane just appears, no view
-    /// moves); an unviewed
-    /// tab defaults to the session's sole client, and a session with several
-    /// attached clients is [`RejectReason::TargetAmbiguous`].
+    /// `--pane` or `--tab` and no client): an already-viewed tab is fit against
+    /// every viewer and designates no one (the pane just appears, no view
+    /// moves); an unviewed tab defaults to the session's sole client, and a
+    /// session with several attached clients is
+    /// [`RejectReason::TargetAmbiguous`].
     ///
-    /// Each client contributes [`Client::get_pane_area`]; a designated client
-    /// reporting [`PaneArea::Starving`] contributes nothing, and is rejected
-    /// with [`RejectReason::MinimumSize`] when no other viewer gives the tab a
-    /// size.
+    /// Each contributing client contributes [`Client::get_pane_area`]; a client
+    /// reporting [`PaneArea::Starving`] contributes nothing. With a
+    /// `focus_client_id`, that client's zoom drops and every tiled viewer draws
+    /// the new pane, so both contribute; a fullscreen viewer keeps its zoom and
+    /// does not. With none, every viewer's zoom drops, so every viewer
+    /// contributes. A tab whose viewers all contribute nothing falls back to
+    /// [`Session::get_tab_size`].
     ///
-    /// `candidate_layout_tree` is the post-split tree fit is judged against. Fails
-    /// [`RejectReason::MinimumSize`] when the split cannot fit the chosen tab size,
-    /// and [`RejectReason::InvalidState`] when the tab has no viewer and the
+    /// `candidate_layout_tree` is the post-split tree fit is judged against. It
+    /// must fit every contributing viewer's area. Fails
+    /// [`RejectReason::MinimumSize`] when it does not, and
+    /// [`RejectReason::InvalidState`] when the tab has no viewer and the
     /// session has no attached client at all. A bystander client is never
     /// switched to satisfy a command that named none.
     fn resolve_new_pane_tab_size(
@@ -2899,54 +2920,74 @@ impl Server {
     ) -> Result<(Size, Option<ClientId>), Rejection> {
         let build_no_room_rejection =
             || Rejection::from_reason_and_help(RejectReason::MinimumSize, NEW_PANE_NO_ROOM_HELP);
-        // The chosen tab size, paired with the client designated for it, unless
-        // `candidate_layout_tree` does not fit that tab size.
-        let admit_tab_size = |tab_size: Size, designated_client_id: Option<ClientId>| {
-            if is_layout_within_rect(
+        let can_fit_candidate_layout = |tab_size: Size| {
+            is_layout_within_rect(
                 candidate_layout_tree,
                 Rect::from_size_at_origin(tab_size),
                 pane_sizing,
-            ) {
-                Ok((tab_size, designated_client_id))
-            } else {
-                Err(build_no_room_rejection())
-            }
+            )
         };
-        let existing_tab_size = session.get_tab_size(tab_id);
 
-        // The focus client is designated: the client the command names, else
-        // its attached issuer.
+        // With a designated client, every tiled viewer draws the new pane and
+        // that client's zoom drops. With none, every viewer's zoom drops.
+        let is_every_viewer_unzoomed = focus_client_id.is_none();
+        let mut viewer_areas: Vec<Size> = session
+            .clients
+            .list_attached_clients()
+            .filter(|client| client.get_active_tab_id() == tab_id)
+            .filter(|client| {
+                is_every_viewer_unzoomed || client.get_layout_mode(tab_id) == LayoutMode::Tiled
+            })
+            .filter_map(Client::get_pane_area)
+            .collect();
+
         if let Some(client_id) = focus_client_id {
             let designated_client = Self::require_client(session, client_id)?;
-            // The smaller of the tab's current size and the designated
-            // client's pane area; a starving designated client adds no size.
-            let tab_size = match (existing_tab_size, designated_client.get_pane_area()) {
-                (Some(existing_tab_size), Some(designated_client_area)) => {
-                    existing_tab_size.compute_minimum_axes(designated_client_area)
+            if let Some(designated_area) = designated_client.get_pane_area() {
+                viewer_areas.push(designated_area);
+            }
+        }
+
+        if viewer_areas.is_empty() {
+            // A viewed tab whose viewers contribute no tiled area is fit at
+            // the shared per-axis minimum; a starving designated client on a
+            // tab nobody can size still has no room.
+            if let Some(tab_size) = session.get_tab_size(tab_id) {
+                if !can_fit_candidate_layout(tab_size) {
+                    return Err(build_no_room_rejection());
                 }
-                (Some(existing_tab_size), None) => existing_tab_size,
-                (None, Some(designated_client_area)) => designated_client_area,
-                (None, None) => return Err(build_no_room_rejection()),
-            };
-            return admit_tab_size(tab_size, Some(client_id));
+                return Ok((tab_size, focus_client_id));
+            }
+            if focus_client_id.is_some() {
+                return Err(build_no_room_rejection());
+            }
+            // Unviewed and no designated client: default to the session's
+            // sole client; reject when there are several (name one) or none.
+            let sole_client = Self::resolve_sole_attached_client(
+                session,
+                "to view the new pane's tab",
+                "the new pane",
+            )?;
+            let sole_client_area = sole_client
+                .get_pane_area()
+                .ok_or_else(build_no_room_rejection)?;
+            if !can_fit_candidate_layout(sole_client_area) {
+                return Err(build_no_room_rejection());
+            }
+            return Ok((sole_client_area, Some(sole_client.get_client_id())));
         }
 
-        // No designated client: an already-viewed tab needs no adoption.
-        if let Some(tab_size) = existing_tab_size {
-            return admit_tab_size(tab_size, None);
+        for viewer_area in &viewer_areas {
+            if !can_fit_candidate_layout(*viewer_area) {
+                return Err(build_no_room_rejection());
+            }
         }
-
-        // Unviewed and no designated client: default to the session's sole
-        // client; reject when there are several (name one) or none.
-        let sole_client = Self::resolve_sole_attached_client(
-            session,
-            "to view the new pane's tab",
-            "the new pane",
-        )?;
-        let tab_size = sole_client
-            .get_pane_area()
+        let layout_area_size = viewer_areas
+            .iter()
+            .copied()
+            .reduce(Size::compute_minimum_axes)
             .ok_or_else(build_no_room_rejection)?;
-        admit_tab_size(tab_size, Some(sole_client.get_client_id()))
+        Ok((layout_area_size, focus_client_id))
     }
 }
 

@@ -194,10 +194,11 @@ pub struct FrameTab {
     pub tab_id: TabId,
     /// The tab's display name.
     pub tab_name: String,
-    /// The tab's solved layout. Its size is the per-axis minimum pane area
-    /// across the clients viewing this tab. A client whose own
-    /// [`viewport_size`](FrameClient::viewport_size) is larger draws this
-    /// layout centered and letterboxes the surrounding margin.
+    /// The tab's solved layout. Its size is the viewing client's own pane
+    /// area. A client whose
+    /// [`viewport_size`](FrameClient::viewport_size) is larger than the
+    /// pane area draws this layout at its top-left and letterboxes the
+    /// remaining cells.
     pub layout_area: FrameLayoutArea,
 }
 

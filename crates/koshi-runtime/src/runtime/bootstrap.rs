@@ -85,15 +85,8 @@ impl Server {
             working_directory: None,
             spawn_spec: None,
         };
-        let _ = tab_ops::commit_new_tab(
-            &mut session,
-            tab_id,
-            pane_id,
-            tab_name,
-            None,
-            new_pane_spec,
-            pane_area_size,
-        );
+        let _ =
+            tab_ops::commit_new_tab(&mut session, tab_id, pane_id, tab_name, None, new_pane_spec);
 
         self.session_by_id.insert(session_id, session);
         self.park_pane_pty(pane_id, root_pane_pty_size);
@@ -143,10 +136,6 @@ impl Server {
                 tab_name,
                 None,
                 new_pane_spec,
-                Size {
-                    column_count: 0,
-                    row_count: 0,
-                },
             );
             self.park_pane_pty(*pane_id, *pty_size);
         }
@@ -296,7 +285,6 @@ impl Server {
                     focused_leaf_index: tab_plan.focused_leaf_index,
                 },
                 tab_name,
-                tab_pane_area_size,
             );
         }
 

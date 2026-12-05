@@ -150,21 +150,76 @@ fn an_event_counts_for_a_listed_file_or_a_folder_above_it_and_never_for_an_acces
 }
 
 #[test]
-fn a_watch_goes_on_the_file_or_the_nearest_folder_above_it_that_exists() {
+fn a_watch_goes_on_the_file_and_the_nearest_folder_above_it_that_exists() {
     let config_directory = tempfile::tempdir().expect("a temporary folder");
     let config_file_path = config_directory.path().join("koshi.kdl");
     let missing_theme_path = config_directory.path().join("themes").join("nord.kdl");
 
     assert_eq!(
-        find_watch_target(&config_file_path),
-        Some(config_directory.path().to_path_buf())
+        list_watch_targets(&config_file_path),
+        vec![
+            config_directory.path().to_path_buf(),
+            config_directory
+                .path()
+                .parent()
+                .expect("the temporary folder has a parent")
+                .to_path_buf(),
+        ]
     );
     assert_eq!(
-        find_watch_target(&missing_theme_path),
-        Some(config_directory.path().to_path_buf())
+        list_watch_targets(&missing_theme_path),
+        vec![config_directory.path().to_path_buf()]
     );
     fs::write(&config_file_path, "").expect("the file is written");
-    assert_eq!(find_watch_target(&config_file_path), Some(config_file_path));
+    assert_eq!(
+        list_watch_targets(&config_file_path),
+        vec![
+            config_file_path.clone(),
+            config_directory.path().to_path_buf(),
+            config_directory
+                .path()
+                .parent()
+                .expect("the temporary folder has a parent")
+                .to_path_buf(),
+        ]
+    );
+}
+
+#[test]
+fn a_config_folder_moved_away_and_recreated_is_read_again() {
+    let config_directory = tempfile::tempdir().expect("a temporary folder");
+    let config_folder_path = config_directory.path().join("koshi");
+    fs::create_dir(&config_folder_path).expect("the config folder is made");
+    let config_file_path = config_folder_path.join("koshi.kdl");
+    fs::write(&config_file_path, "pane {}\n").expect("the file is written");
+    wait_until_changes_so_far_are_numbered(config_directory.path());
+    let listed_file_path = config_file_path.clone();
+    let (_config_file_watch, read_receiver) =
+        start_recorded_watch(move || vec![listed_file_path.clone()]);
+    wait_past_settle();
+
+    let moved_folder_path = config_directory.path().join("koshi.gone");
+    fs::rename(&config_folder_path, &moved_folder_path).expect("the folder is moved");
+    assert_eq!(
+        read_receiver.recv_timeout(READ_WAIT_LIMIT),
+        Ok(Vec::new()),
+        "the moved folder is read"
+    );
+
+    fs::create_dir(&config_folder_path).expect("the folder is made again");
+    assert_eq!(
+        read_receiver.recv_timeout(READ_WAIT_LIMIT),
+        Ok(Vec::new()),
+        "the recreated folder is read"
+    );
+
+    wait_past_settle();
+    fs::write(&config_file_path, "pane { min-columns 20; }\n").expect("the file is written");
+    assert_eq!(
+        read_receiver.recv_timeout(READ_WAIT_LIMIT),
+        Ok(Vec::new()),
+        "the file in the recreated folder is read"
+    );
 }
 
 #[test]

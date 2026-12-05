@@ -63,9 +63,8 @@ pub struct SolvedTab {
     /// The client this solve belongs to.
     pub client_id: ClientId,
     /// The size the tree solves against. The rectangles live in that space,
-    /// starting at origin `(0, 0)`. Every client viewing the tab shares this
-    /// size: the smallest viewing terminal on each axis, minus the two chrome
-    /// rows.
+    /// starting at origin `(0, 0)`. This is the client's own pane area: its
+    /// terminal minus the two chrome rows.
     pub viewport_size: Size,
     /// Whether this client sees the tab tiled or sees one pane fullscreen.
     pub layout_mode: LayoutMode,

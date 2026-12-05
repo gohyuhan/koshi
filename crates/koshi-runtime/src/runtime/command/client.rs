@@ -629,6 +629,12 @@ impl Server {
         // A same-session re-attach updates the view in place, preserving the
         // client's accumulated state and yielding the tab it moved off of; a
         // fresh id is registered anew and has no prior tab.
+        let previous_solve = session
+            .clients
+            .get_client_by_id(client_id)
+            .filter(|client| client.get_active_tab_id() == active_tab_id)
+            .and_then(|client| session.compute_client_solve(client, active_tab_id))
+            .map(|solve| solve.into_owned());
         let previous_tab_id = if let Some(client) = session.clients.get_client_mut_by_id(client_id)
         {
             let previous_tab_id = client.get_active_tab_id();
@@ -722,10 +728,12 @@ impl Server {
 
         // Reflow the tab the client now views, plus — on a same-session move —
         // the one it left.
-        self.reflow_tab_if_viewed(
+        self.reflow_tab_after_client_view_change(
             pty_backend.as_ref(),
             session_id,
             active_tab_id,
+            client_id,
+            previous_solve,
             &mut emitted_events,
         );
         if let Some(previous_tab_id) = previous_tab_id {
@@ -780,6 +788,9 @@ impl Server {
             return Vec::new();
         };
         let active_tab_id = client.get_active_tab_id();
+        let previous_solve = session
+            .compute_client_solve(client, active_tab_id)
+            .map(|solve| solve.into_owned());
         let Some(client) = session.clients.get_client_mut_by_id(client_id) else {
             return Vec::new();
         };
@@ -788,10 +799,12 @@ impl Server {
         client.update_cell_size(cell_size);
 
         let mut emitted_events = Vec::new();
-        self.reflow_tab_if_viewed(
+        self.reflow_tab_after_client_view_change(
             pty_backend.as_ref(),
             session_id,
             active_tab_id,
+            client_id,
+            previous_solve,
             &mut emitted_events,
         );
         self.reflow_floating_panes(pty_backend.as_ref(), session_id, &mut emitted_events);

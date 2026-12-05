@@ -69,7 +69,7 @@ use koshi_renderer::snapshot::{
     LayoutAreaSnapshot, MouseFrame, MousePane, PlacementHandleHover, TabSnapshot, ViewerChrome,
 };
 use koshi_renderer::{
-    compute_clamped_pane_cell, compute_content_rect, compute_pane_area,
+    compute_clamped_pane_cell_to_grid, compute_content_rect, compute_pane_area,
     compute_tiled_pane_top_border, find_first_visible_tab_index, find_pane_content_rect,
     find_tooltip_hover, resolve_hit_region, HitRegion, PaintedClientChipGroups, TooltipHover,
 };
@@ -1076,10 +1076,11 @@ impl Client {
             }));
             return Vec::new();
         };
-        let Some(pane_local_cell) = compute_clamped_pane_cell(
+        let Some(pane_local_cell) = compute_clamped_pane_cell_to_grid(
             mouse_frame.build_frame_layout(),
             pane_id,
             selection_drag.pointer_position,
+            find_mouse_pane(mouse_frame, pane_id).and_then(|mouse_pane| mouse_pane.grid_size),
         ) else {
             return Vec::new();
         };
@@ -1240,10 +1241,11 @@ impl Client {
             return build_scroll_action(pane_id, scroll_direction, scroll_line_count);
         }
         if is_mouse_kind_reported(mouse_pane.mouse_tracking, mouse_input.mouse_kind) {
-            let pane_local_cell = compute_clamped_pane_cell(
+            let pane_local_cell = compute_clamped_pane_cell_to_grid(
                 mouse_frame.build_frame_layout(),
                 pane_id,
                 mouse_input.position,
+                mouse_pane.grid_size,
             )?;
             return Some(MouseAction::Forward {
                 pane_id,
@@ -1860,10 +1862,12 @@ impl Client {
             let Some(mouse_capture) = self.mouse_capture.take() else {
                 return Vec::new();
             };
-            let pane_local_cell = compute_clamped_pane_cell(
+            let pane_local_cell = compute_clamped_pane_cell_to_grid(
                 frame_layout,
                 mouse_capture.pane_id,
                 mouse_input.position,
+                find_mouse_pane(mouse_frame, mouse_capture.pane_id)
+                    .and_then(|mouse_pane| mouse_pane.grid_size),
             )
             .unwrap_or(mouse_capture.last_pane_local_cell);
             return vec![MouseAction::Forward {
@@ -1900,9 +1904,12 @@ impl Client {
         if !is_mouse_kind_reported(mouse_pane.mouse_tracking, mouse_kind) {
             return Vec::new();
         }
-        let Some(pane_local_cell) =
-            compute_clamped_pane_cell(frame_layout, pane_id, mouse_input.position)
-        else {
+        let Some(pane_local_cell) = compute_clamped_pane_cell_to_grid(
+            frame_layout,
+            pane_id,
+            mouse_input.position,
+            mouse_pane.grid_size,
+        ) else {
             return Vec::new();
         };
         match mouse_kind {
@@ -2383,8 +2390,12 @@ impl Client {
         pane_id: PaneId,
         screen_point: Point,
     ) -> Option<GridPosition> {
-        let pane_local_cell =
-            compute_clamped_pane_cell(mouse_frame.build_frame_layout(), pane_id, screen_point)?;
+        let pane_local_cell = compute_clamped_pane_cell_to_grid(
+            mouse_frame.build_frame_layout(),
+            pane_id,
+            screen_point,
+            find_mouse_pane(mouse_frame, pane_id).and_then(|mouse_pane| mouse_pane.grid_size),
+        )?;
         let view_top_row_index = find_mouse_pane(mouse_frame, pane_id)?.view_top_row_index;
         Some(GridPosition {
             row_index: view_top_row_index + u64::from(pane_local_cell.row),

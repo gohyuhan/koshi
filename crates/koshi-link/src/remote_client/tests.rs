@@ -999,7 +999,7 @@ fn a_version_refusal_with_the_server_range_names_the_server_both_ranges_and_the_
 }
 
 #[test]
-fn a_version_refusal_without_the_server_range_prints_the_servers_sentence() {
+fn a_version_refusal_without_the_server_range_names_this_koshi_and_the_step() {
     let server_frame = RemoteServerFrame::Refused {
         message: "the caller speaks remote protocol versions 3 to 3, this koshi speaks 2 to 2"
             .to_string(),
@@ -1013,8 +1013,9 @@ fn a_version_refusal_without_the_server_range_prints_the_servers_sentence() {
     };
     assert_eq!(
         detail,
-        "the caller speaks remote protocol versions 3 to 3, this koshi speaks 2 to 2 \
-         (server desk.local:7654)"
+        "the koshi on desk.local:7654 and the koshi on this machine speak remote protocol \
+         versions with no overlap; this koshi speaks 3 to 3. install the same koshi version on \
+         both machines"
     );
 }
 

@@ -18,7 +18,6 @@ use koshi_core::event::{
     Event, PaneClosing, PaneCreated, PaneProcessExited, PaneRemoved, QuitCause, TabClosed,
     TabCreated, TabFocused, TabMoved,
 };
-use koshi_core::geometry::Size;
 use koshi_core::ids::{ClientId, FloatingPaneId, PaneId, TabId};
 use koshi_layout::tree::LayoutNode;
 
@@ -59,7 +58,7 @@ pub enum TabTarget {
 /// and focuses its root pane, which takes that client's input: every floating
 /// pane it shows is minimized ([`apply_tiled_pane_focus`]). Then the new tab
 /// and the tab the client left are solved again at their tab sizes
-/// ([`Session::update_tab_solve`]). A stale id focuses nothing, exactly like
+/// ([`Session::refresh_tab_layout`]). A stale id focuses nothing, exactly like
 /// `None`. Other clients never move.
 ///
 /// Returns the focused client's *previous* tab when one was switched, and the
@@ -77,7 +76,6 @@ pub fn commit_new_tab(
     tab_name: String,
     focus_client_id: Option<ClientId>,
     new_pane_spec: NewPaneSpec,
-    tab_size: Size,
 ) -> (Option<TabId>, Vec<Event>) {
     let mut emitted_events = vec![];
 
@@ -88,8 +86,6 @@ pub fn commit_new_tab(
         tab_name,
         session.tabs.len(),
         LayoutNode::Pane(new_pane_id),
-        tab_size,
-        session.get_pane_sizing(),
     );
     new_tab.record_focus_mru(new_pane_id);
     if session.tabs.is_empty() {
@@ -126,8 +122,8 @@ pub fn commit_new_tab(
         }
     }
     if let Some(previous_tab_id) = previous_active_tab_id {
-        emitted_events.extend(session.update_tab_solve(new_tab_id));
-        emitted_events.extend(session.update_tab_solve(previous_tab_id));
+        emitted_events.extend(session.refresh_tab_layout(new_tab_id));
+        emitted_events.extend(session.refresh_tab_layout(previous_tab_id));
     }
 
     (previous_active_tab_id, emitted_events)
@@ -154,8 +150,7 @@ pub struct ProfileTab {
 /// [`koshi_layout::template::TemplateNode::list_leaf_templates`] and the tree's leaves agree
 /// on — so `pane_ids[i]` fills leaf `i`. `focused_leaf_index` indexes that same order;
 /// an out-of-range value falls back to `pane_ids[0]`. The tab takes the next
-/// dense display index (`len`, the end) and is solved at `tab_size`, the tab
-/// size its panes were spawned for. The first tab of the session moves it
+/// dense display index (`len`, the end). The first tab of the session moves it
 /// from `Starting` to `Running`; a session in any other state keeps the state it
 /// has. No client's view or focus changes.
 ///
@@ -171,7 +166,6 @@ pub fn commit_profile_tab(
     tab_id: TabId,
     profile_tab: ProfileTab,
     tab_name: String,
-    tab_size: Size,
 ) -> Vec<Event> {
     let ProfileTab {
         pane_ids,
@@ -190,14 +184,7 @@ pub fn commit_profile_tab(
         .copied()
         .unwrap_or(pane_ids[0]);
 
-    let mut new_tab = Tab::from_layout_tree(
-        tab_id,
-        tab_name,
-        session.tabs.len(),
-        layout_tree,
-        tab_size,
-        session.get_pane_sizing(),
-    );
+    let mut new_tab = Tab::from_layout_tree(tab_id, tab_name, session.tabs.len(), layout_tree);
     new_tab.record_focus_mru(focused_pane_id);
     if session.tabs.is_empty() {
         let _ = session.update_lifecycle(SessionLifecycleEvent::FirstTabCreated);
@@ -257,7 +244,7 @@ pub fn close_tab(session: &mut Session, tab_id: TabId) -> Vec<Event> {
 /// tab is left as it is, so switching back restores the pane it was on. Holding
 /// none there, it lands on the target tab's landing pane
 /// ([`find_landing_pane`]). Then the target tab and the tab the client left
-/// are solved again at their tab sizes ([`Session::update_tab_solve`]).
+/// are solved again at their tab sizes ([`Session::refresh_tab_layout`]).
 /// Returns one [`Event::TabFocused`], followed by one [`Event::PaneFocused`]
 /// when the client lands on a pane, then the events of the solves.
 #[must_use]
@@ -286,8 +273,8 @@ pub fn focus_tab(session: &mut Session, client_id: ClientId, tab_target: TabTarg
         previous_tab_id,
     })];
     land_focus(session, client_id, target_tab_id, &mut emitted_events);
-    emitted_events.extend(session.update_tab_solve(target_tab_id));
-    emitted_events.extend(session.update_tab_solve(previous_tab_id));
+    emitted_events.extend(session.refresh_tab_layout(target_tab_id));
+    emitted_events.extend(session.refresh_tab_layout(previous_tab_id));
     emitted_events
 }
 
@@ -440,7 +427,7 @@ pub fn move_tab(session: &mut Session, target_tab_id: TabId, new_tab_index: usiz
 /// viewing it to the nearest surviving tab with [`Event::TabFocused`] and, for
 /// a client holding no pane focus there, [`Event::PaneFocused`] on that tab's
 /// landing pane — solves that tab again at its tab size
-/// ([`Session::update_tab_solve`]), and renumbers the survivors densely. When
+/// ([`Session::refresh_tab_layout`]), and renumbers the survivors densely. When
 /// no tabs remain, it removes every floating pane, in the order they were
 /// created ([`remove_floating_pane`]: [`Event::PaneClosing`] and
 /// [`Event::PaneRemoved`] with `tab_id: None` for each), then emits
@@ -487,7 +474,7 @@ pub(crate) fn close_and_refocus_tab(
             }));
             land_focus(session, client_id, next_tab_id, &mut emitted_events);
         }
-        emitted_events.extend(session.update_tab_solve(next_tab_id));
+        emitted_events.extend(session.refresh_tab_layout(next_tab_id));
     }
 
     reindex_tabs_by_display_index(session);

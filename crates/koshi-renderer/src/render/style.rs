@@ -106,7 +106,7 @@ pub(super) fn compute_too_small_overlay_style() -> Style {
     Style::default().add_modifier(Modifier::BOLD)
 }
 
-/// Dim backdrop style for the letterbox margin around a centered layout.
+/// Dim backdrop style for the cells a pane's grid does not cover.
 pub(super) fn compute_letterbox_style(theme: &Theme) -> Style {
     Style::default().bg(theme.letterbox_color)
 }

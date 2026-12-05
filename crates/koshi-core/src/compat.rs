@@ -391,7 +391,7 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// client's shown floating panes and floating focus, and each detached client's
 /// saved view are keyed by floating pane id, and each view holds the client's
 /// focus history inside the floating pane and its zoom there. Each tab holds
-/// its layout tree and solved size in `layout_area`. Each client's
+/// its layout tree directly, and each client solves it at its own pane area. Each client's
 /// `color_index` is a number from `0` to `4294967295`, where format 5 held `0`
 /// to `255`. No two clients of one session hold the same `color_index`: of
 /// the format 5 clients of one session that share an index, the one with the

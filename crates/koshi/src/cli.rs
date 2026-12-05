@@ -2205,8 +2205,9 @@ impl CliCommand {
     /// command named none. A verb that takes `--client` gives that flag
     /// alone. `koshi move-tab` and `koshi close-tab` give `--tab`, and
     /// `koshi close-pane` and `koshi input` give `--pane`. `koshi new-pane`
-    /// gives `--pane`, `--tab` and `--client`, and `koshi new-pane
-    /// --floating` gives `--client`. Every other verb gives no flag.
+    /// and `koshi run` give `--pane`, `--tab` and `--client`, and `koshi
+    /// new-pane --floating` and `koshi run --floating` give `--client`.
+    /// Every other verb gives no flag.
     ///
     /// Example: `koshi new-tab --session work` gives
     /// `["--client <client-id>"]`.
@@ -2215,7 +2216,9 @@ impl CliCommand {
         match self {
             CliCommand::MoveTab { .. } | CliCommand::CloseTab { .. } => &[TAB_CHOICE_FLAG],
             CliCommand::ClosePane { .. } | CliCommand::Input { .. } => &[PANE_CHOICE_FLAG],
-            CliCommand::NewPane { new_pane_flags } if !new_pane_flags.should_float => {
+            CliCommand::NewPane { new_pane_flags } | CliCommand::Run { new_pane_flags, .. }
+                if !new_pane_flags.should_float =>
+            {
                 &[PANE_CHOICE_FLAG, TAB_CHOICE_FLAG, CLIENT_CHOICE_FLAG]
             }
             _ if self

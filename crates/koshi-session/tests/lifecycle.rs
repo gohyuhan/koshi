@@ -18,7 +18,6 @@ use koshi_core::event::{
 use koshi_core::geometry::{Size, SplitDirection};
 use koshi_core::ids::{ClientId, PaneId, SessionId, TabId};
 use koshi_core::process::PtySize;
-use koshi_layout::solver::PaneSizing;
 use koshi_layout::tree::{LayoutNode, SplitNode};
 use koshi_pane::pane::state::PaneRecord;
 use koshi_session::client::{Client, ClientOrigin, ClientRegistry};
@@ -37,11 +36,6 @@ const TEST_VIEWPORT_SIZE: Size = Size {
 };
 
 /// The size every tab is solved at: the pane area of [`TEST_VIEWPORT_SIZE`].
-const TEST_TAB_SIZE: Size = Size {
-    column_count: 80,
-    row_count: 22,
-};
-
 /// A viewport whose pane area, `1x1`, fits no pane, so focus recovery finds no
 /// focusable survivor even when one still exists in the layout.
 const TINY_VIEWPORT_SIZE: Size = Size {
@@ -79,14 +73,7 @@ fn spawn_test_child(fake_pty_backend: &FakePtyBackend) -> PaneId {
 /// A tab at display position 0 holding `layout_tree`, solved at
 /// [`TEST_TAB_SIZE`].
 fn build_tab(tab_id: TabId, layout_tree: LayoutNode) -> Tab {
-    Tab::from_layout_tree(
-        tab_id,
-        "code".to_owned(),
-        0,
-        layout_tree,
-        TEST_TAB_SIZE,
-        PaneSizing::default(),
-    )
+    Tab::from_layout_tree(tab_id, "code".to_owned(), 0, layout_tree)
 }
 
 /// A single-pane tab at display position 0.
@@ -101,8 +88,6 @@ fn build_tab_at_index(tab_id: TabId, pane_id: PaneId, tab_index: usize) -> Tab {
         "code".to_owned(),
         tab_index,
         LayoutNode::Pane(pane_id),
-        TEST_TAB_SIZE,
-        PaneSizing::default(),
     )
 }
 
@@ -528,7 +513,7 @@ fn child_exit_with_no_room_to_refocus_lands_on_the_survivor() {
     client.update_viewport_size(TINY_VIEWPORT_SIZE);
     let client_id = client.get_client_id();
     session.attach_client(client);
-    assert_eq!(session.update_tab_solve(tab_id), vec![]);
+    assert_eq!(session.refresh_tab_layout(tab_id), vec![]);
 
     fake_pty_backend
         .trigger_child_exit(exited_pane_id, ExitStatus::ExitCode(0))

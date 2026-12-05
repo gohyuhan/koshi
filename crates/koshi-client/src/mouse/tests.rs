@@ -84,6 +84,7 @@ pub(crate) fn build_plain_mouse_pane(pane_id: PaneId) -> MousePane {
         is_alternate_scroll_enabled: false,
         is_on_alternate_screen: false,
         has_selection: false,
+        grid_size: None,
     }
 }
 

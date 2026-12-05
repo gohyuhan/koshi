@@ -46,6 +46,7 @@ impl TerminalState {
     /// reported cwd, queued device replies, the program facts not yet taken,
     /// and the scrollback's total pushed line count stay.
     pub(super) fn apply_hard_reset(&mut self) {
+        self.last_printed_character = None;
         let (row_count, column_count) = self.primary.get_grid_dimensions();
         self.primary = Grid::build_blank(row_count, column_count, Style::default());
         self.alternate = AlternateScreen::Blank {

@@ -71,7 +71,7 @@ pub(crate) fn register_spawned_pane(
 /// The tab is solved again with the new tree ([`Session::update_tab_layout`]),
 /// and, when the designated client switched onto it, `tab_id` and the tab the
 /// client left are solved again at their new tab sizes
-/// ([`Session::update_tab_solve`]).
+/// ([`Session::refresh_tab_layout`]).
 ///
 /// Returns the designated client's *previous* tab when this op switched it onto
 /// `tab_id`, else `None`, and the events to emit —
@@ -167,8 +167,8 @@ pub fn commit_new_pane(
         }
     }
     if let Some(previous_tab_id) = previous_tab_id {
-        emitted_events.extend(session.update_tab_solve(tab_id));
-        emitted_events.extend(session.update_tab_solve(previous_tab_id));
+        emitted_events.extend(session.refresh_tab_layout(tab_id));
+        emitted_events.extend(session.refresh_tab_layout(previous_tab_id));
     }
     (previous_tab_id, emitted_events)
 }

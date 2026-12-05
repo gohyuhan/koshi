@@ -102,7 +102,6 @@ fn commit_test_tab(session: &mut Session, tab_name: String) -> Vec<Event> {
         tab_name,
         None,
         NewPaneSpec::default(),
-        TEST_TAB_SIZE,
     )
     .1
 }
@@ -1707,19 +1706,19 @@ fn a_tab_survives_a_serde_round_trip() {
         serde_json::from_value(serialized_tab_json.clone()).expect("deserialize");
 
     assert_eq!(
-        serialized_tab_json["layout_area"],
-        serde_json::json!({
-            "layout": {"Pane": root_pane_id},
-            "solved_size": {"column_count": 80, "row_count": 22}
-        })
+        serialized_tab_json["layout_tree"],
+        serde_json::json!({"Pane": root_pane_id})
     );
-    assert_eq!(serialized_tab_json.get("layout"), None);
+    assert_eq!(serialized_tab_json.get("layout_area"), None);
     assert_eq!(serialized_tab_json.get("solved_tab_size"), None);
     assert_eq!(
         serde_json::to_value(&restored_tab).expect("serialize"),
         serialized_tab_json
     );
-    assert_eq!(restored_tab.get_layout_solve(), &LayoutSolve::default());
+    assert_eq!(
+        restored_tab.compute_layout_solve(TEST_TAB_SIZE, PaneSizing::default()),
+        tab.compute_layout_solve(TEST_TAB_SIZE, PaneSizing::default())
+    );
 }
 
 #[test]
@@ -2389,14 +2388,7 @@ pub(crate) fn build_tab(
     tab_index: usize,
     layout_tree: LayoutNode,
 ) -> Tab {
-    Tab::from_layout_tree(
-        tab_id,
-        tab_name.to_owned(),
-        tab_index,
-        layout_tree,
-        TEST_TAB_SIZE,
-        PaneSizing::default(),
-    )
+    Tab::from_layout_tree(tab_id, tab_name.to_owned(), tab_index, layout_tree)
 }
 
 /// A floating pane that holds `pane_id` alone, asking for the default size
@@ -3344,7 +3336,7 @@ fn attach_client_gives_the_attaching_client_a_minimized_view_of_every_floating_p
                 column_count: 40,
                 row_count: 10,
             }),
-            session.get_pane_sizing(),
+            PaneSizing::default(),
         ),
         ..build_floating_pane(second_pane_id)
     };
@@ -4173,6 +4165,36 @@ fn report_pane_area(session: &mut Session, client_id: ClientId, column_count: u1
 }
 
 #[test]
+fn reporting_a_new_pane_area_rebuilds_the_clients_solve() {
+    let (mut session, tab_id, _, client_id) = build_three_pane_row_session();
+    let solve_size_before = session
+        .clients
+        .get_client_by_id(client_id)
+        .and_then(|client| session.compute_client_solve(client, tab_id))
+        .and_then(|solve| {
+            solve
+                .pane_rects
+                .first()
+                .map(|(_, rect)| rect.size.row_count)
+        });
+    assert_eq!(solve_size_before, Some(22));
+
+    report_pane_area(&mut session, client_id, 40, 11);
+
+    let solve_size_after = session
+        .clients
+        .get_client_by_id(client_id)
+        .and_then(|client| session.compute_client_solve(client, tab_id))
+        .and_then(|solve| {
+            solve
+                .pane_rects
+                .first()
+                .map(|(_, rect)| rect.size.row_count)
+        });
+    assert_eq!(solve_size_after, Some(11));
+}
+
+#[test]
 fn a_solve_that_suppresses_the_focused_pane_hands_the_focus_to_the_next_pane_in_the_history() {
     let (mut session, tab_id, [left_pane_id, middle_pane_id, right_pane_id], client_id) =
         build_three_pane_row_session();
@@ -4180,7 +4202,7 @@ fn a_solve_that_suppresses_the_focused_pane_hands_the_focus_to_the_next_pane_in_
     report_pane_area(&mut session, client_id, 9, 3);
 
     assert_eq!(
-        session.update_tab_solve(tab_id),
+        session.refresh_tab_layout(tab_id),
         vec![Event::PaneFocused(koshi_core::event::PaneFocused {
             client_id,
             tab_id: Some(tab_id),
@@ -4188,10 +4210,12 @@ fn a_solve_that_suppresses_the_focused_pane_hands_the_focus_to_the_next_pane_in_
             previous_pane_id: Some(right_pane_id),
         })]
     );
-    assert_eq!(
-        session.tabs[&tab_id].get_layout_solve().suppressed_pane_ids,
-        [right_pane_id]
-    );
+    let client_solve = session
+        .clients
+        .get_client_by_id(client_id)
+        .and_then(|client| session.compute_client_solve(client, tab_id))
+        .expect("the client views the tab");
+    assert_eq!(client_solve.suppressed_pane_ids, [right_pane_id]);
     assert_eq!(
         session
             .clients
@@ -4207,7 +4231,7 @@ fn a_solve_that_suppresses_the_focused_pane_hands_the_focus_to_the_next_pane_in_
 
     // Room for `C` again moves no focus back.
     report_pane_area(&mut session, client_id, 80, 22);
-    assert_eq!(session.update_tab_solve(tab_id), Vec::<Event>::new());
+    assert_eq!(session.refresh_tab_layout(tab_id), Vec::<Event>::new());
     assert_eq!(
         session
             .clients
@@ -4229,7 +4253,7 @@ fn a_solve_that_suppresses_the_tab_focus_of_a_client_typing_in_a_floating_pane_m
     report_pane_area(&mut session, client_id, 9, 6);
 
     assert_eq!(
-        session.update_tab_solve(tab_id),
+        session.refresh_tab_layout(tab_id),
         vec![Event::PaneFocused(koshi_core::event::PaneFocused {
             client_id,
             tab_id: Some(tab_id),
@@ -4261,9 +4285,10 @@ fn a_client_viewing_another_tab_keeps_its_focus_on_a_suppressed_pane_until_it_sw
     let _ = other_tab_client.update_focused_pane(tab_id, right_pane_id);
     // 9 columns hold two 4-column panes: the trailing `C` is suppressed.
     report_pane_area(&mut session, client_id, 9, 3);
+    report_pane_area(&mut session, other_tab_client_id, 9, 3);
 
     assert_eq!(
-        session.update_tab_solve(tab_id),
+        session.refresh_tab_layout(tab_id),
         vec![Event::PaneFocused(koshi_core::event::PaneFocused {
             client_id,
             tab_id: Some(tab_id),
@@ -4279,10 +4304,10 @@ fn a_client_viewing_another_tab_keeps_its_focus_on_a_suppressed_pane_until_it_sw
         Some(Some(right_pane_id))
     );
 
-    // The switch leaves the tab at `9x3`, and the focus check still runs.
+    // The switch gives the client the same `9x3` solve, and the focus check runs.
     get_attached_client_mut(&mut session, other_tab_client_id).update_active_tab_id(tab_id);
     assert_eq!(
-        session.update_tab_solve(tab_id),
+        session.refresh_tab_layout(tab_id),
         vec![Event::PaneFocused(koshi_core::event::PaneFocused {
             client_id: other_tab_client_id,
             tab_id: Some(tab_id),
@@ -4291,13 +4316,68 @@ fn a_client_viewing_another_tab_keeps_its_focus_on_a_suppressed_pane_until_it_sw
         })]
     );
     assert_eq!(
-        session.tabs[&tab_id].get_solved_tab_size(),
-        Size {
+        session.get_tab_size(tab_id),
+        Some(Size {
             column_count: 9,
             row_count: 3,
-        }
+        })
     );
     assert_eq!(session.validate_session_consistency(), Ok(()));
+}
+
+#[test]
+fn a_shrinking_client_hands_focus_to_the_pane_nearest_its_previous_solve() {
+    let (mut session, tab_id, [_, middle_pane_id, right_pane_id], client_id) =
+        build_three_pane_row_session();
+    let client = get_attached_client_mut(&mut session, client_id);
+    client.clear_focus_history(tab_id);
+    let _ = client.update_focused_pane(tab_id, right_pane_id);
+    let previous_solve = session
+        .clients
+        .get_client_by_id(client_id)
+        .and_then(|client| session.compute_client_solve(client, tab_id))
+        .map(|solve| solve.into_owned());
+    report_pane_area(&mut session, client_id, 9, 3);
+
+    assert_eq!(
+        session.refresh_tab_layout_for_client(tab_id, client_id, previous_solve),
+        vec![Event::PaneFocused(koshi_core::event::PaneFocused {
+            client_id,
+            tab_id: Some(tab_id),
+            pane_id: middle_pane_id,
+            previous_pane_id: Some(right_pane_id),
+        })]
+    );
+    assert_eq!(
+        session
+            .clients
+            .get_client_by_id(client_id)
+            .map(|client| client.get_focused_pane_id(tab_id)),
+        Some(Some(middle_pane_id))
+    );
+}
+
+#[test]
+fn clearing_one_clients_kept_solve_keeps_another_clients() {
+    let (mut session, tab_id, _, client_id) = build_three_pane_row_session();
+    let other_client_id = attach_viewer(&mut session, tab_id, 80, 22);
+    for viewer_id in [client_id, other_client_id] {
+        let client = session
+            .clients
+            .get_client_by_id(viewer_id)
+            .expect("attached client");
+        let _ = session.compute_client_solve(client, tab_id);
+    }
+
+    session.clients.clear_own_active_tab_solve(client_id);
+
+    let other_client = session
+        .clients
+        .get_client_by_id(other_client_id)
+        .expect("attached client");
+    assert!(other_client
+        .get_own_active_tab_solve(|| panic!("the other client's solve was cleared"))
+        .is_some());
 }
 
 #[test]
@@ -4306,7 +4386,7 @@ fn a_solve_keeps_the_focus_of_a_zoomed_client_and_of_a_tab_with_every_pane_suppr
     get_attached_client_mut(&mut session, client_id).zoom_pane(tab_id, right_pane_id);
     report_pane_area(&mut session, client_id, 9, 3);
 
-    assert_eq!(session.update_tab_solve(tab_id), Vec::<Event>::new());
+    assert_eq!(session.refresh_tab_layout(tab_id), Vec::<Event>::new());
     assert_eq!(
         session
             .clients
@@ -4318,12 +4398,12 @@ fn a_solve_keeps_the_focus_of_a_zoomed_client_and_of_a_tab_with_every_pane_suppr
     // 3 columns hold no pane at all.
     get_attached_client_mut(&mut session, client_id).clear_zoom(tab_id);
     report_pane_area(&mut session, client_id, 3, 3);
-    assert_eq!(session.update_tab_solve(tab_id), Vec::<Event>::new());
-    assert!(
-        session.tabs[&tab_id]
-            .get_layout_solve()
-            .is_every_pane_suppressed
-    );
+    assert_eq!(session.refresh_tab_layout(tab_id), Vec::<Event>::new());
+    assert!(session
+        .clients
+        .get_client_by_id(client_id)
+        .and_then(|client| session.compute_client_solve(client, tab_id))
+        .is_some_and(|client_solve| client_solve.is_every_pane_suppressed));
     assert_eq!(
         session
             .clients
@@ -4356,11 +4436,13 @@ fn a_solve_keeps_the_focus_on_a_stack_member_collapsed_to_its_header() {
         .update_focused_pane(tab_id, collapsed_pane_id);
     report_pane_area(&mut session, client_id, 40, 10);
 
-    assert_eq!(session.update_tab_solve(tab_id), Vec::<Event>::new());
-    assert_eq!(
-        session.tabs[&tab_id].get_layout_solve().suppressed_pane_ids,
-        Vec::<PaneId>::new()
-    );
+    assert_eq!(session.refresh_tab_layout(tab_id), Vec::<Event>::new());
+    let client_solve = session
+        .clients
+        .get_client_by_id(client_id)
+        .and_then(|client| session.compute_client_solve(client, tab_id))
+        .expect("the client views the tab");
+    assert!(client_solve.suppressed_pane_ids.is_empty());
     assert_eq!(
         session
             .clients
@@ -4390,7 +4472,7 @@ fn a_client_whose_pane_area_shrinks_below_five_by_five_minimizes_the_floating_pa
 
     // A 5x5 pane area still draws floating panes.
     report_pane_area(&mut session, client_id, 5, 5);
-    assert_eq!(session.update_tab_solve(tab_id), Vec::<Event>::new());
+    assert_eq!(session.refresh_tab_layout(tab_id), Vec::<Event>::new());
     assert_eq!(
         session
             .clients
@@ -4401,7 +4483,7 @@ fn a_client_whose_pane_area_shrinks_below_five_by_five_minimizes_the_floating_pa
 
     report_pane_area(&mut session, client_id, 4, 6);
     assert_eq!(
-        session.update_tab_solve(tab_id),
+        session.refresh_tab_layout(tab_id),
         vec![
             Event::FloatingPaneMinimizedChanged(koshi_core::event::FloatingPaneMinimizedChanged {
                 client_id,
@@ -4435,7 +4517,7 @@ fn a_client_whose_pane_area_shrinks_below_five_by_five_minimizes_the_floating_pa
 
     // Room again restores nothing.
     report_pane_area(&mut session, client_id, 80, 22);
-    assert_eq!(session.update_tab_solve(tab_id), Vec::<Event>::new());
+    assert_eq!(session.refresh_tab_layout(tab_id), Vec::<Event>::new());
     assert_eq!(
         session
             .clients
@@ -4463,133 +4545,43 @@ fn a_client_draws_floating_panes_only_with_a_floating_viewport_and_a_tab_that_sh
     };
 
     report_pane_area(&mut session, client_id, 80, 22);
-    assert_eq!(session.update_tab_solve(tab_id), Vec::<Event>::new());
+    assert_eq!(session.refresh_tab_layout(tab_id), Vec::<Event>::new());
     assert_eq!(can_client_draw(&session, client_id), Some(true));
 
     // A `4x6` pane area has no floating viewport. The tab still shows its pane.
     report_pane_area(&mut session, client_id, 4, 6);
-    assert_eq!(session.update_tab_solve(tab_id), Vec::<Event>::new());
-    assert!(
-        !session.tabs[&tab_id]
-            .get_layout_solve()
-            .is_every_pane_suppressed
-    );
+    assert_eq!(session.refresh_tab_layout(tab_id), Vec::<Event>::new());
+    assert!(session
+        .clients
+        .get_client_by_id(client_id)
+        .and_then(|client| session.compute_client_solve(client, tab_id))
+        .is_some_and(|client_solve| !client_solve.is_every_pane_suppressed));
     assert_eq!(can_client_draw(&session, client_id), Some(false));
 
     // A `4x2` viewer of the same tab solves it below the `4x3` pane floor.
     report_pane_area(&mut session, client_id, 80, 22);
     let small_client_id = attach_viewer(&mut session, tab_id, 80, 24);
     report_pane_area(&mut session, small_client_id, 4, 2);
-    assert_eq!(session.update_tab_solve(tab_id), Vec::<Event>::new());
+    assert_eq!(session.refresh_tab_layout(tab_id), Vec::<Event>::new());
     assert_eq!(
-        session.tabs[&tab_id].get_solved_tab_size(),
-        Size {
+        session.get_tab_size(tab_id),
+        Some(Size {
             column_count: 4,
             row_count: 2,
-        }
+        })
     );
-    assert!(
-        session.tabs[&tab_id]
-            .get_layout_solve()
-            .is_every_pane_suppressed
-    );
-    assert_eq!(can_client_draw(&session, client_id), Some(false));
+    assert!(session
+        .clients
+        .get_client_by_id(small_client_id)
+        .and_then(|client| session.compute_client_solve(client, tab_id))
+        .is_some_and(|client_solve| client_solve.is_every_pane_suppressed));
+    assert_eq!(can_client_draw(&session, client_id), Some(true));
+    assert_eq!(can_client_draw(&session, small_client_id), Some(false));
 
     // An active tab the session does not hold leaves only the viewport check.
     let unknown_tab_client_id = attach_viewer(&mut session, TabId::new(), 80, 24);
     report_pane_area(&mut session, unknown_tab_client_id, 80, 22);
     assert_eq!(can_client_draw(&session, unknown_tab_client_id), Some(true));
-}
-
-#[test]
-fn a_tab_whose_stored_solve_is_not_its_fresh_solve_is_reported() {
-    let mut session = build_empty_session();
-    let left_pane_id = register_terminal_pane(&mut session);
-    let right_pane_id = register_terminal_pane(&mut session);
-    let tab_id = TabId::new();
-    session.tabs.insert(
-        tab_id,
-        build_tab(tab_id, "code", 0, LayoutNode::Pane(left_pane_id)),
-    );
-    session
-        .tabs
-        .get_mut(&tab_id)
-        .expect("the tab exists")
-        .layout_area
-        .layout = LayoutNode::Split(SplitNode::with_equal_weights(
-        SplitDirection::Horizontal,
-        vec![
-            LayoutNode::Pane(left_pane_id),
-            LayoutNode::Pane(right_pane_id),
-        ],
-    ));
-
-    assert_eq!(
-        session.validate_session_consistency(),
-        Err(vec![SessionConsistencyError::TabSolveStale { tab_id }])
-    );
-}
-
-#[test]
-fn a_viewed_tab_solved_at_another_size_than_its_viewers_give_is_reported() {
-    let mut session = build_empty_session();
-    let tiled_pane_id = register_terminal_pane(&mut session);
-    let tab_id = TabId::new();
-    session.tabs.insert(
-        tab_id,
-        build_tab(tab_id, "code", 0, LayoutNode::Pane(tiled_pane_id)),
-    );
-    let client_id = attach_viewer(&mut session, tab_id, 40, 12);
-    let _ =
-        get_attached_client_mut(&mut session, client_id).update_focused_pane(tab_id, tiled_pane_id);
-
-    assert_eq!(
-        session.validate_session_consistency(),
-        Err(vec![SessionConsistencyError::TabSolveSizeStale {
-            tab_id,
-            solved_tab_size: TEST_TAB_SIZE,
-            tab_size: Size {
-                column_count: 40,
-                row_count: 10,
-            },
-        }])
-    );
-    assert_eq!(session.update_tab_solve(tab_id), Vec::<Event>::new());
-    assert_eq!(session.validate_session_consistency(), Ok(()));
-}
-
-#[test]
-fn a_tab_no_client_views_keeps_its_solve_size_and_a_starving_viewer_solves_it_at_zero() {
-    let mut session = build_empty_session();
-    let tiled_pane_id = register_terminal_pane(&mut session);
-    let tab_id = TabId::new();
-    session.tabs.insert(
-        tab_id,
-        build_tab(tab_id, "code", 0, LayoutNode::Pane(tiled_pane_id)),
-    );
-    assert_eq!(session.resolve_tab_solve_size(tab_id), Some(TEST_TAB_SIZE));
-
-    let client_id =
-        attach_viewer_with_pane_area(&mut session, tab_id, 80, 24, Some(PaneArea::Starving));
-    let _ =
-        get_attached_client_mut(&mut session, client_id).update_focused_pane(tab_id, tiled_pane_id);
-    assert_eq!(
-        session.resolve_tab_solve_size(tab_id),
-        Some(Size {
-            column_count: 0,
-            row_count: 0,
-        })
-    );
-    assert_eq!(session.update_tab_solve(tab_id), Vec::<Event>::new());
-    assert_eq!(
-        session.tabs[&tab_id].get_solved_tab_size(),
-        Size {
-            column_count: 0,
-            row_count: 0,
-        }
-    );
-    assert_eq!(session.validate_session_consistency(), Ok(()));
-    assert_eq!(session.resolve_tab_solve_size(TabId::new()), None);
 }
 
 #[test]
@@ -4618,12 +4610,19 @@ fn a_new_pane_sizing_solves_every_tab_again() {
         ..PaneSizing::default()
     };
 
+    let client_id = attach_viewer(&mut session, tab_id, 80, 24);
+
     assert_eq!(
         session.update_pane_sizing(gapped_pane_sizing),
         Vec::<Event>::new()
     );
+    let client_solve = session
+        .clients
+        .get_client_by_id(client_id)
+        .and_then(|client| session.compute_client_solve(client, tab_id))
+        .expect("the client views the tab");
     assert_eq!(
-        session.tabs[&tab_id].get_layout_solve(),
+        client_solve.as_ref(),
         &solve_layout_with_sizing(
             session.tabs[&tab_id].get_layout_tree(),
             Rect::from_size_at_origin(TEST_TAB_SIZE),
@@ -4753,7 +4752,13 @@ fn a_pane_sizing_that_leaves_no_room_minimizes_each_clients_floating_panes_once(
     for tab_id in [first_tab_id, second_tab_id] {
         assert!(
             session.tabs[&tab_id]
-                .get_layout_solve()
+                .compute_layout_solve(
+                    Size {
+                        column_count: 0,
+                        row_count: 0,
+                    },
+                    session.get_pane_sizing(),
+                )
                 .is_every_pane_suppressed
         );
     }
@@ -4840,22 +4845,6 @@ fn a_client_solve_of_its_active_tab_is_built_once_and_each_read_after_the_first_
             PaneSizing::default()
         )
     );
-}
-
-#[test]
-fn a_client_that_draws_the_tabs_own_solve_reads_it_with_no_copy() {
-    let (session, tab_id, client_id, _) = build_stack_tab_session();
-    let client = session
-        .clients
-        .get_client_by_id(client_id)
-        .expect("the client is attached");
-
-    let client_solve = session.compute_client_solve(client, tab_id).expect("tab");
-
-    assert!(std::ptr::eq(
-        &*client_solve,
-        session.tabs[&tab_id].get_layout_solve()
-    ));
 }
 
 #[test]
@@ -5049,7 +5038,7 @@ fn every_solve_of_a_tab_builds_the_solve_of_each_client_that_views_it_again() {
     };
     get_attached_client_mut(&mut session, client_id)
         .update_pane_area(Some(PaneArea::Reported(reported_tab_size)));
-    let _ = session.update_tab_solve(tab_id);
+    let _ = session.refresh_tab_layout(tab_id);
     assert_eq!(
         read_client_solve(&session, client_id, tab_id),
         solve_tree_at(
@@ -5209,14 +5198,14 @@ fn update_tab_layout_records_the_tab_only_when_its_tree_or_solve_changes() {
 }
 
 #[test]
-fn update_tab_solve_records_the_tab_only_when_its_size_changes() {
+fn refresh_tab_layout_records_only_the_changed_client_when_its_size_changes() {
     let mut session = build_empty_session();
     let tab_id = get_created_tab_id(&commit_test_tab(&mut session, "code".to_owned()));
     let client_id = attach_viewer(&mut session, tab_id, 80, 24);
-    let _ = session.update_tab_solve(tab_id);
+    let _ = session.refresh_tab_layout(tab_id);
     let _ = session.take_view_changes();
 
-    let _ = session.update_tab_solve(tab_id);
+    let _ = session.refresh_tab_layout(tab_id);
     assert_eq!(session.take_view_changes(), SessionViewChanges::default());
 
     session
@@ -5227,12 +5216,9 @@ fn update_tab_solve_records_the_tab_only_when_its_size_changes() {
             column_count: 60,
             row_count: 20,
         });
-    let _ = session.update_tab_solve(tab_id);
+    let _ = session.refresh_tab_layout(tab_id);
     let view_changes = session.take_view_changes();
-    assert_eq!(
-        view_changes.layout_changed_tab_ids,
-        BTreeSet::from([tab_id])
-    );
+    assert_eq!(view_changes.layout_changed_tab_ids, BTreeSet::new());
     assert_eq!(view_changes.changed_client_ids, BTreeSet::from([client_id]));
 }
 

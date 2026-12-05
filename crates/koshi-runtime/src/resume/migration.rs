@@ -452,12 +452,12 @@ pub(super) fn migrate_resume_body(
         .ok_or_else(|| build_invalid_resume_error(format!("{pane_states_path} is missing")))?;
     let pane_states = parse_json_object_fields(raw_pane_states.get(), &pane_states_path)?;
     let mut ancillary_pane_fields = BTreeMap::new();
-    let mut repeated_pane_keys = pane_states.repeated_json_field_names;
+    let mut repeated_pane_id_texts = pane_states.repeated_json_field_names;
     for &field_name in body_field_names.ancillary_pane_field_names {
         if let Some(raw_fields) = root_fields.get(field_name) {
             let ancillary_fields_for_panes =
                 parse_json_object_fields(raw_fields.get(), field_name)?;
-            repeated_pane_keys.extend(ancillary_fields_for_panes.repeated_json_field_names);
+            repeated_pane_id_texts.extend(ancillary_fields_for_panes.repeated_json_field_names);
             ancillary_pane_fields.insert(field_name, ancillary_fields_for_panes.json_fields);
         }
     }
@@ -495,25 +495,25 @@ pub(super) fn migrate_resume_body(
 
     let mut seen_pane_ids = HashSet::new();
     let mut repeated_pane_ids = HashSet::new();
-    for pane_key in pane_states.json_fields.keys() {
-        if let Ok(pane_id) = serde_json::from_value::<PaneId>(Value::String(pane_key.clone())) {
+    for pane_id_text in pane_states.json_fields.keys() {
+        if let Ok(pane_id) = serde_json::from_value::<PaneId>(Value::String(pane_id_text.clone())) {
             if !seen_pane_ids.insert(pane_id) {
                 repeated_pane_ids.insert(pane_id);
             }
         }
     }
-    for pane_key in repeated_pane_keys {
-        if let Ok(pane_id) = serde_json::from_value::<PaneId>(Value::String(pane_key)) {
+    for pane_id_text in repeated_pane_id_texts {
+        if let Ok(pane_id) = serde_json::from_value::<PaneId>(Value::String(pane_id_text)) {
             repeated_pane_ids.insert(pane_id);
         }
     }
     let mut carried_pane_state_by_pane_id = HashMap::with_capacity(pane_states.json_fields.len());
-    for (pane_key, raw_pane_state) in pane_states.json_fields {
-        let pane_id = match serde_json::from_value::<PaneId>(Value::String(pane_key.clone())) {
+    for (pane_id_text, raw_pane_state) in pane_states.json_fields {
+        let pane_id = match serde_json::from_value::<PaneId>(Value::String(pane_id_text.clone())) {
             Ok(pane_id) if !repeated_pane_ids.contains(&pane_id) => pane_id,
             _ => {
                 tracing::warn!(
-                    pane_key = %pane_key,
+                    pane_id_text = %pane_id_text,
                     "a carried pane state is keyed by no pane id or by one named twice; that pane comes back with a blank screen"
                 );
                 continue;
@@ -521,7 +521,7 @@ pub(super) fn migrate_resume_body(
         };
         match migrate_previous_pane_state(
             source_resume_format,
-            &pane_key,
+            &pane_id_text,
             raw_pane_state,
             &ancillary_pane_fields,
         ) {
@@ -671,7 +671,7 @@ fn migrate_previous_session_json(
     Ok(migrated_session_bytes)
 }
 
-/// Read the saved pane state `raw_pane_state`, stored under `pane_key` in a
+/// Read the saved pane state `raw_pane_state`, stored under `pane_id_text` in a
 /// body saved at `source_resume_format`, as a [`CarriedPaneState`]. A pane
 /// state saved at [`OLDEST_FORMAT_WITH_CURRENT_TERMINAL_STATE`] or newer
 /// decodes as a [`ResumeFormat5CarriedPaneState`]. A pane state saved at
@@ -686,27 +686,35 @@ fn migrate_previous_session_json(
 /// cannot convert it, or the result does not decode.
 fn migrate_previous_pane_state(
     source_resume_format: u32,
-    pane_key: &str,
+    pane_id_text: &str,
     raw_pane_state: &RawValue,
     ancillary_pane_fields: &BTreeMap<&str, BTreeMap<String, &RawValue>>,
 ) -> Result<CarriedPaneState, StorageError> {
     if source_resume_format >= OLDEST_FORMAT_WITH_CURRENT_TERMINAL_STATE {
-        return serde_json::from_str::<ResumeFormat5CarriedPaneState>(raw_pane_state.get())
+        let pane_state_bytes =
+            add_last_printed_character_to_pane_state(raw_pane_state.get(), pane_id_text)?;
+        return serde_json::from_slice::<ResumeFormat5CarriedPaneState>(&pane_state_bytes)
             .map(ResumeFormat5CarriedPaneState::into_carried_pane_state)
             .map_err(|parse_error| {
-                build_invalid_resume_error(format!("pane {pane_key} is unreadable: {parse_error}"))
+                build_invalid_resume_error(format!(
+                    "pane {pane_id_text} is unreadable: {parse_error}"
+                ))
             });
     }
     if source_resume_format >= OLDEST_FORMAT_WITH_CURRENT_PANE_FIELDS {
-        return serde_json::from_str::<ResumeFormat4CarriedPaneState>(raw_pane_state.get())
+        let pane_state_bytes =
+            add_last_printed_character_to_pane_state(raw_pane_state.get(), pane_id_text)?;
+        return serde_json::from_slice::<ResumeFormat4CarriedPaneState>(&pane_state_bytes)
             .map(ResumeFormat4CarriedPaneState::into_carried_pane_state)
             .map_err(|parse_error| {
-                build_invalid_resume_error(format!("pane {pane_key} is unreadable: {parse_error}"))
+                build_invalid_resume_error(format!(
+                    "pane {pane_id_text} is unreadable: {parse_error}"
+                ))
             });
     }
     let migrated_pane_bytes = migrate_previous_pane_json(
         source_resume_format,
-        pane_key,
+        pane_id_text,
         raw_pane_state,
         ancillary_pane_fields,
     )?;
@@ -714,13 +722,13 @@ fn migrate_previous_pane_state(
         .map(ResumeFormat4CarriedPaneState::into_carried_pane_state)
         .map_err(|parse_error| {
             build_invalid_resume_error(format!(
-                "migrated pane {pane_key} is unreadable: {parse_error}"
+                "migrated pane {pane_id_text} is unreadable: {parse_error}"
             ))
         })
 }
 
 /// Run every resume step from `source_resume_format` on the saved pane state
-/// `raw_pane_state` of the pane stored under `pane_key`, together with that
+/// `raw_pane_state` of the pane stored under `pane_id_text`, together with that
 /// pane's entry in each of `ancillary_pane_fields`, and hand back the migrated
 /// pane as JSON bytes in the [`ResumeFormat4CarriedPaneState`] shape.
 ///
@@ -729,18 +737,18 @@ fn migrate_previous_pane_state(
 /// cannot convert it.
 fn migrate_previous_pane_json(
     source_resume_format: u32,
-    pane_key: &str,
+    pane_id_text: &str,
     raw_pane_state: &RawValue,
     ancillary_pane_fields: &BTreeMap<&str, BTreeMap<String, &RawValue>>,
 ) -> Result<Vec<u8>, StorageError> {
     let mut opaque_byte_arrays = Vec::new();
     let pane_state_json = parse_json_fragment(raw_pane_state.get(), &mut opaque_byte_arrays)
         .map_err(|parse_error| {
-            build_invalid_resume_error(format!("pane {pane_key} is unreadable: {parse_error}"))
+            build_invalid_resume_error(format!("pane {pane_id_text} is unreadable: {parse_error}"))
         })?;
     let body_field_names = get_resume_body_field_names(source_resume_format);
-    let mut single_pane_state_by_pane_key = Map::new();
-    single_pane_state_by_pane_key.insert(pane_key.to_string(), pane_state_json);
+    let mut single_pane_state_by_pane_id_text = Map::new();
+    single_pane_state_by_pane_id_text.insert(pane_id_text.to_string(), pane_state_json);
     let mut body_fields = Map::new();
     body_fields.insert(
         body_field_names.sessions_field_name.to_string(),
@@ -748,18 +756,18 @@ fn migrate_previous_pane_json(
     );
     body_fields.insert(
         body_field_names.pane_states_field_name.to_string(),
-        Value::Object(single_pane_state_by_pane_key),
+        Value::Object(single_pane_state_by_pane_id_text),
     );
     for (field_name, pane_fields) in ancillary_pane_fields {
-        if let Some(raw_pane_field) = pane_fields.get(pane_key) {
+        if let Some(raw_pane_field) = pane_fields.get(pane_id_text) {
             let pane_field = parse_json_fragment(raw_pane_field.get(), &mut opaque_byte_arrays)
                 .map_err(|parse_error| {
                     build_invalid_resume_error(format!(
-                        "pane {pane_key} {field_name} is unreadable: {parse_error}"
+                        "pane {pane_id_text} {field_name} is unreadable: {parse_error}"
                     ))
                 })?;
             let mut single_pane_field = Map::new();
-            single_pane_field.insert(pane_key.to_string(), pane_field);
+            single_pane_field.insert(pane_id_text.to_string(), pane_field);
             body_fields.insert((*field_name).to_string(), Value::Object(single_pane_field));
         }
     }
@@ -770,12 +778,13 @@ fn migrate_previous_pane_json(
         "carried_pane_state_by_pane_id",
         "body",
     )?
-    .get(pane_key)
+    .get_mut(pane_id_text)
     .ok_or_else(|| {
         build_invalid_resume_error(format!(
-            "body.carried_pane_state_by_pane_id.{pane_key} is missing"
+            "body.carried_pane_state_by_pane_id.{pane_id_text} is missing"
         ))
     })?;
+    insert_last_printed_character(migrated_pane, pane_id_text)?;
     let mut migrated_pane_bytes = Vec::new();
     write_migrated_json(
         &mut migrated_pane_bytes,
@@ -785,6 +794,49 @@ fn migrate_previous_pane_json(
         },
     )?;
     Ok(migrated_pane_bytes)
+}
+
+/// Reads a pane state written before resume format 6, adds the last printed
+/// character that format 6 carries, and writes the state back as JSON bytes.
+fn add_last_printed_character_to_pane_state(
+    raw_pane_state: &str,
+    pane_id_text: &str,
+) -> Result<Vec<u8>, StorageError> {
+    let mut opaque_byte_arrays = Vec::new();
+    let mut pane_state_json = parse_json_fragment(raw_pane_state, &mut opaque_byte_arrays)
+        .map_err(|parse_error| {
+            build_invalid_resume_error(format!("pane {pane_id_text} is unreadable: {parse_error}"))
+        })?;
+    insert_last_printed_character(&mut pane_state_json, pane_id_text)?;
+    let mut pane_state_bytes = Vec::new();
+    write_migrated_json(
+        &mut pane_state_bytes,
+        &JsonWithOpaqueByteArrays {
+            json_value: &pane_state_json,
+            opaque_byte_arrays: &opaque_byte_arrays,
+        },
+    )?;
+    Ok(pane_state_bytes)
+}
+
+/// Adds the last printed character that resume format 6 carries to the
+/// terminal state of `pane_state`, when that state holds none.
+fn insert_last_printed_character(
+    pane_state: &mut Value,
+    pane_id_text: &str,
+) -> Result<(), StorageError> {
+    let pane_state_path = format!("pane {pane_id_text}");
+    let terminal_state = get_required_json_field(
+        get_json_object(pane_state, &pane_state_path)?,
+        "terminal_state",
+        &pane_state_path,
+    )?;
+    let terminal_state_object =
+        get_json_object(terminal_state, &format!("{pane_state_path}.terminal_state"))?;
+    terminal_state_object
+        .entry("last_printed_character".to_string())
+        .or_insert(Value::Null);
+    Ok(())
 }
 
 fn parse_json_object_fields<'a>(
@@ -1075,21 +1127,23 @@ fn migrate_resume_three_to_four(resume_body: &mut Value) -> Result<(), StorageEr
     let Value::Object(terminal_engines) = terminal_engines else {
         return Err(build_invalid_resume_error("body.engines must be an object"));
     };
-    let mut carried_pane_state_by_pane_key = Map::new();
-    for (pane_key, mut terminal_state) in terminal_engines {
-        migrate_terminal_state(&mut terminal_state, &format!("body.engines.{pane_key}"))?;
-        let undecoded_bytes = remove_pane_field(body_fields, "undecoded", &pane_key)
+    let mut carried_pane_state_by_pane_id_text = Map::new();
+    for (pane_id_text, mut terminal_state) in terminal_engines {
+        migrate_terminal_state(&mut terminal_state, &format!("body.engines.{pane_id_text}"))?;
+        let undecoded_bytes = remove_pane_field(body_fields, "undecoded", &pane_id_text)
             .unwrap_or_else(|| Value::Array(Vec::new()));
-        let mut graphics_events = remove_pane_field(body_fields, "graphics_events", &pane_key)
+        let mut graphics_events = remove_pane_field(body_fields, "graphics_events", &pane_id_text)
             .unwrap_or_else(|| Value::Array(Vec::new()));
         migrate_graphics_events(&mut graphics_events)?;
         let mut graphics_transport =
-            remove_pane_field(body_fields, "graphics_transport", &pane_key).unwrap_or(Value::Null);
+            remove_pane_field(body_fields, "graphics_transport", &pane_id_text)
+                .unwrap_or(Value::Null);
         if !graphics_transport.is_null() {
             migrate_graphics_transport(&mut graphics_transport, 0)?;
         }
         let mut synchronized_output =
-            remove_pane_field(body_fields, "synchronized_output", &pane_key).unwrap_or(Value::Null);
+            remove_pane_field(body_fields, "synchronized_output", &pane_id_text)
+                .unwrap_or(Value::Null);
         if !synchronized_output.is_null() {
             migrate_synchronized_output(&mut synchronized_output)?;
         }
@@ -1100,11 +1154,11 @@ fn migrate_resume_three_to_four(resume_body: &mut Value) -> Result<(), StorageEr
             "graphics_transport": graphics_transport,
             "synchronized_output": synchronized_output,
         });
-        carried_pane_state_by_pane_key.insert(pane_key, carried_pane_state);
+        carried_pane_state_by_pane_id_text.insert(pane_id_text, carried_pane_state);
     }
     body_fields.insert(
         "carried_pane_state_by_pane_id".to_string(),
-        Value::Object(carried_pane_state_by_pane_key),
+        Value::Object(carried_pane_state_by_pane_id_text),
     );
     for previous_field_name in [
         "undecoded",
@@ -1122,18 +1176,18 @@ fn migrate_resume_three_to_four(resume_body: &mut Value) -> Result<(), StorageEr
     Ok(())
 }
 
-/// Removes and returns the entry stored under `pane_key` in the body object
+/// Removes and returns the entry stored under `pane_id_text` in the body object
 /// field `field_name`. Returns `None` when the field is absent, is not an
-/// object, or holds no entry for `pane_key`.
+/// object, or holds no entry for `pane_id_text`.
 fn remove_pane_field(
     body_fields: &mut Map<String, Value>,
     field_name: &str,
-    pane_key: &str,
+    pane_id_text: &str,
 ) -> Option<Value> {
     body_fields
         .get_mut(field_name)
         .and_then(Value::as_object_mut)
-        .and_then(|pane_fields| pane_fields.remove(pane_key))
+        .and_then(|pane_fields| pane_fields.remove(pane_id_text))
 }
 
 fn migrate_session(session: &mut Value, json_path: &str) -> Result<(), StorageError> {
@@ -1335,8 +1389,8 @@ fn migrate_resume_four_to_five(resume_body: &mut Value) -> Result<(), StorageErr
 ///    one pane, solved over [`compute_floating_layout_size`] of
 ///    `solved_size`: member `pane-<u>` at `40x12` → floating pane id `<u>`,
 ///    tree `Pane(pane-<u>)` over `40x11`.
-/// 2. Each tab's `layout` and `solved_tab_size` move into
-///    `layout_area: {layout, solved_size}`.
+/// 2. Each tab's `layout` becomes `layout_tree`, and its `solved_tab_size`
+///    is removed: a tab holds its tree and no size.
 /// 3. Each client record and each saved view renames
 ///    `floating_pane_view_by_pane_id` to
 ///    `floating_pane_view_by_floating_pane_id`. The view of pane `<u>` gains
@@ -1381,12 +1435,8 @@ fn migrate_resume_five_to_six(resume_body: &mut Value) -> Result<(), StorageErro
         migrate_json_object_members(tabs, &format!("{session_path}.tabs"), |tab, tab_path| {
             let tab_fields = get_json_object(tab, tab_path)?;
             let layout = remove_required_json_field(tab_fields, "layout", tab_path)?;
-            let solved_tab_size =
-                remove_required_json_field(tab_fields, "solved_tab_size", tab_path)?;
-            tab_fields.insert(
-                "layout_area".to_string(),
-                serde_json::json!({"layout": layout, "solved_size": solved_tab_size}),
-            );
+            remove_required_json_field(tab_fields, "solved_tab_size", tab_path)?;
+            tab_fields.insert("layout_tree".to_string(), layout);
             Ok(())
         })?;
         let clients_path = format!("{session_path}.clients");
@@ -1616,11 +1666,15 @@ fn migrate_floating_pane_views_five_to_six(
         "floating_pane_view_by_pane_id",
         json_path,
     )?;
-    for (pane_key, floating_pane_view) in
+    for (pane_id_text, floating_pane_view) in
         get_json_object(&mut floating_pane_view_by_pane_id, &views_path)?
     {
-        let view_fields = get_json_object(floating_pane_view, &format!("{views_path}.{pane_key}"))?;
-        view_fields.insert("focus_history".to_string(), serde_json::json!([pane_key]));
+        let view_fields =
+            get_json_object(floating_pane_view, &format!("{views_path}.{pane_id_text}"))?;
+        view_fields.insert(
+            "focus_history".to_string(),
+            serde_json::json!([pane_id_text]),
+        );
         view_fields.insert("zoomed_pane_id".to_string(), Value::Null);
     }
     view_owner_fields.insert(

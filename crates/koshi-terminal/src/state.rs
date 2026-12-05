@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use koshi_core::process::PtySize;
 use koshi_core::program_status::{BlockedKind, ProgramStatusState};
+
 use koshi_sixel::{SixelGraphic, SixelPalette};
 
 use serde::de::Visitor;
@@ -334,6 +335,9 @@ pub struct TerminalState {
     /// The `(row, column)` of the cell holding `cluster`'s base, or `None` when no
     /// run is active. Continuations attach here and width promotion widens it.
     cluster_base: Option<(u16, u16)>,
+    /// The character the last `print` call received, before the charset map.
+    /// REP (`CSI Ps b`) prints it again.
+    last_printed_character: Option<char>,
     /// Bytes queued for the running app in answer to its device queries
     /// (DA/DSR/DECRQM). The performer appends replies here; the runtime drains
     /// them via `take_device_query_replies` and writes them back into the pane's PTY.
@@ -374,6 +378,7 @@ struct TerminalStateSerializeFields<'a> {
     alternate_keyboard_stack: &'a KeyboardStack,
     cluster: &'a String,
     cluster_base: &'a Option<(u16, u16)>,
+    last_printed_character: Option<char>,
 }
 
 impl Serialize for TerminalState {
@@ -450,6 +455,7 @@ impl Serialize for TerminalState {
             alternate_keyboard_stack: &self.alternate_keyboard_stack,
             cluster: &self.cluster,
             cluster_base: &self.cluster_base,
+            last_printed_character: self.last_printed_character,
         }
         .serialize(serializer)
     }
@@ -485,6 +491,7 @@ struct TerminalStateFields {
     alternate_keyboard_stack: KeyboardStack,
     cluster: String,
     cluster_base: Option<(u16, u16)>,
+    last_printed_character: Option<char>,
 }
 
 struct RawTerminalStateFields {
@@ -518,6 +525,7 @@ struct RawTerminalStateFields {
     alternate_keyboard_stack: KeyboardStack,
     cluster: String,
     cluster_base: Option<(u16, u16)>,
+    last_printed_character: Option<char>,
 }
 
 #[derive(Debug)]
@@ -612,6 +620,7 @@ enum RawTerminalStateField {
     AlternateKeyboardStack,
     Cluster,
     ClusterBase,
+    LastPrintedCharacter,
     Other,
 }
 
@@ -666,6 +675,7 @@ impl<'de> Deserialize<'de> for RawTerminalStateField {
                     "alternate_keyboard_stack" => RawTerminalStateField::AlternateKeyboardStack,
                     "cluster" => RawTerminalStateField::Cluster,
                     "cluster_base" => RawTerminalStateField::ClusterBase,
+                    "last_printed_character" => RawTerminalStateField::LastPrintedCharacter,
                     _ => RawTerminalStateField::Other,
                 })
             }
@@ -735,6 +745,7 @@ impl<'de> Visitor<'de> for RawTerminalStateVisitor<'_> {
         let mut alternate_keyboard_stack = None;
         let mut cluster = None;
         let mut cluster_base = None;
+        let mut last_printed_character = None;
 
         while let Some(terminal_state_field) = map_access.next_key::<RawTerminalStateField>()? {
             match terminal_state_field {
@@ -958,6 +969,12 @@ impl<'de> Visitor<'de> for RawTerminalStateVisitor<'_> {
                     }
                     cluster_base = Some(map_access.next_value()?);
                 }
+                RawTerminalStateField::LastPrintedCharacter => {
+                    if last_printed_character.is_some() {
+                        return Err(serde::de::Error::duplicate_field("last_printed_character"));
+                    }
+                    last_printed_character = Some(map_access.next_value()?);
+                }
                 RawTerminalStateField::Other => {
                     let _: serde::de::IgnoredAny = map_access.next_value()?;
                 }
@@ -1018,6 +1035,8 @@ impl<'de> Visitor<'de> for RawTerminalStateVisitor<'_> {
             cluster: cluster.ok_or_else(|| serde::de::Error::missing_field("cluster"))?,
             cluster_base: cluster_base
                 .ok_or_else(|| serde::de::Error::missing_field("cluster_base"))?,
+            last_printed_character: last_printed_character
+                .ok_or_else(|| serde::de::Error::missing_field("last_printed_character"))?,
         })
     }
 }
@@ -1111,6 +1130,7 @@ impl TerminalStateFields {
             alternate_keyboard_stack: serialized_terminal_state.alternate_keyboard_stack,
             cluster: serialized_terminal_state.cluster,
             cluster_base: serialized_terminal_state.cluster_base,
+            last_printed_character: serialized_terminal_state.last_printed_character,
         })
     }
 }
@@ -1230,6 +1250,7 @@ impl TerminalState {
             alternate_keyboard_stack: fields.alternate_keyboard_stack,
             cluster: fields.cluster,
             cluster_base: fields.cluster_base,
+            last_printed_character: fields.last_printed_character,
             device_query_replies: Vec::new(),
         };
         terminal_state
@@ -1422,6 +1443,7 @@ impl TerminalState {
             alternate_keyboard_stack: KeyboardStack::default(),
             cluster: String::new(),
             cluster_base: None,
+            last_printed_character: None,
             device_query_replies: Vec::new(),
         }
     }
