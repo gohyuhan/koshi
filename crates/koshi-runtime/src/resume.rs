@@ -185,6 +185,10 @@ pub struct ResumeBody {
     /// `koshi download` binds to it again. Empty in a body converted from
     /// format 5 or older.
     pub download_offers: Vec<CarriedDownloadOffer>,
+    /// `true` when the saved weights hold cell counts under the old resize
+    /// offset key, and the session converts them once.
+    #[serde(skip)]
+    pub has_resize_offsets_in_cells: bool,
 }
 
 /// One pane's terminal, as the writing process left it.
@@ -456,10 +460,28 @@ pub fn read_resume_body(
     if resume_format < RESUME_FORMAT {
         return migration::migrate_resume_body(resume_format, resume_body.get());
     }
-    let encoded_resume_body: EncodedResumeBody =
-        serde_json::from_str(resume_body.get()).map_err(|parse_error| StorageError::Corrupt {
-            detail: format!("resume body is unreadable: {parse_error}"),
-        })?;
+    let (encoded_resume_body, has_resize_offsets_in_cells) = if resume_body
+        .get()
+        .contains(&format!("\"{}\"", migration::OLD_RESIZE_OFFSET_KEY))
+    {
+        let mut resume_body_value: serde_json::Value = serde_json::from_str(resume_body.get())
+            .map_err(|parse_error| StorageError::Corrupt {
+                detail: format!("resume body is unreadable: {parse_error}"),
+            })?;
+        let has_resize_offsets_in_cells =
+            migration::rename_cell_resize_offset_keys(&mut resume_body_value);
+        let encoded_resume_body: EncodedResumeBody = serde_json::from_value(resume_body_value)
+            .map_err(|parse_error| StorageError::Corrupt {
+                detail: format!("resume body is unreadable: {parse_error}"),
+            })?;
+        (encoded_resume_body, has_resize_offsets_in_cells)
+    } else {
+        let encoded_resume_body: EncodedResumeBody = serde_json::from_str(resume_body.get())
+            .map_err(|parse_error| StorageError::Corrupt {
+                detail: format!("resume body is unreadable: {parse_error}"),
+            })?;
+        (encoded_resume_body, false)
+    };
     for refused_pane_key in &encoded_resume_body
         .carried_pane_state_by_pane_id
         .refused_pane_keys
@@ -492,6 +514,7 @@ pub fn read_resume_body(
         saved_view_store: encoded_resume_body.saved_view_store,
         left_running_child_process_ids: encoded_resume_body.left_running_child_process_ids,
         download_offers: encoded_resume_body.download_offers,
+        has_resize_offsets_in_cells,
     })
 }
 

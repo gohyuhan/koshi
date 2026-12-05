@@ -10,7 +10,7 @@ use koshi_core::discovery::SessionDiscovery;
 use koshi_core::ids::{PaneId, SessionId};
 use koshi_ipc::endpoint::{resolve_resume_file_path, RESTART_WINDOW_DURATION};
 use koshi_ipc::layout::TabLayout;
-use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcResponse, MIN_PROTOCOL_VERSION};
+use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcResponse};
 use koshi_ipc::transport::Listener;
 use koshi_layout::tree::LayoutNode;
 use koshi_test_support::fixtures::{
@@ -50,6 +50,10 @@ enum SessionScript {
     /// [`VERSION_REFUSAL_SENTENCE`] (and the pipelined `Prepare` with
     /// `HelloRequired`).
     RefuseVersion,
+    /// Refuse the Hello with `MalformedRequest` and no request id, refuse the
+    /// pipelined `Prepare` with the closed-gate refusal, then read the Hello
+    /// koshi 0.6.0 decodes and refuse it with `UnsupportedVersion`.
+    RefuseMalformedHelloThenVersion,
     /// Answer the Hello and never answer the `Prepare`. Panics when any
     /// request arrives after the `Prepare` before the caller hangs up.
     HoldPrepareAnswer,
@@ -129,16 +133,6 @@ fn answer_scripted_connection(
     submitted_envelope_sender: &mpsc::Sender<CommandEnvelope>,
 ) {
     let hello_request: IpcRequest = session_connection.recv().expect("read hello");
-    let prepare_request: IpcRequest = session_connection.recv().expect("read the Prepare");
-    let IpcRequestKind::Prepare(prepared_request_kind) = &prepare_request.request_kind else {
-        panic!("expected a Prepare after the Hello");
-    };
-    let IpcRequestKind::SubmitCommand {
-        command_envelope, ..
-    } = &**prepared_request_kind
-    else {
-        panic!("expected the Prepare to carry a SubmitCommand");
-    };
     let IpcRequestKind::Hello {
         connection_token: presented_token,
         ..
@@ -150,28 +144,8 @@ fn answer_scripted_connection(
         presented_token, session_connection_token,
         "the CLI presents the endpoint's token"
     );
-    submitted_envelope_sender
-        .send((**command_envelope).clone())
-        .expect("report the envelope submitted");
 
     match session_script {
-        SessionScript::AcceptAndApply => {
-            send_ipc_reply(
-                session_connection,
-                hello_request.request_id,
-                build_accepted_hello_result(),
-            );
-            let commit_request_id =
-                answer_prepare_and_read_commit(session_connection, prepare_request.request_id);
-            send_ipc_reply(
-                session_connection,
-                commit_request_id,
-                IpcResult::CommandResult(CommandResult::Ok {
-                    command_id: command_envelope.command_id,
-                    emitted_events: Vec::new(),
-                }),
-            );
-        }
         SessionScript::RefuseHello => {
             send_ipc_reply(
                 session_connection,
@@ -181,12 +155,44 @@ fn answer_scripted_connection(
                     message: "the token presented does not match this Koshi's".to_string(),
                 }),
             );
+        }
+        SessionScript::RefuseMalformedHelloThenVersion => {
+            session_connection
+                .send(&IpcResponse {
+                    request_id: None,
+                    answer_result: IpcResult::Error(IpcErrorPayload {
+                        code: IpcErrorCode::MalformedRequest,
+                        message: "the bytes received are not a request this build can read"
+                            .to_string(),
+                    }),
+                })
+                .expect("send the malformed Hello refusal");
+            let prepare_request: IpcRequest = session_connection
+                .recv()
+                .expect("read the pipelined Prepare");
             send_ipc_result_best_effort(
                 session_connection,
                 prepare_request.request_id,
                 IpcResult::Error(IpcErrorPayload {
-                    code: IpcErrorCode::HelloRequired,
-                    message: "Prepare arrived before a Hello opened the connection".to_string(),
+                    code: IpcErrorCode::RequestFailed,
+                    message: "a request arrived before a Hello opened the connection".to_string(),
+                }),
+            );
+            let previous_release_hello: serde_json::Value = session_connection
+                .recv()
+                .expect("read the koshi 0.6.0 Hello");
+            assert_eq!(previous_release_hello["request_id"], 3);
+            assert!(previous_release_hello.get("request_kind").is_some());
+            assert_eq!(
+                previous_release_hello["request_kind"]["Hello"]["is_remote"],
+                false
+            );
+            send_ipc_result_best_effort(
+                session_connection,
+                3,
+                IpcResult::Error(IpcErrorPayload {
+                    code: IpcErrorCode::UnsupportedVersion,
+                    message: VERSION_REFUSAL_SENTENCE.to_string(),
                 }),
             );
         }
@@ -199,92 +205,106 @@ fn answer_scripted_connection(
                     message: VERSION_REFUSAL_SENTENCE.to_string(),
                 }),
             );
-            send_ipc_result_best_effort(
-                session_connection,
-                prepare_request.request_id,
-                IpcResult::Error(IpcErrorPayload {
-                    code: IpcErrorCode::HelloRequired,
-                    message: "Prepare arrived before a Hello opened the connection".to_string(),
-                }),
-            );
         }
-        SessionScript::RejectCommand => {
+        script => {
             send_ipc_reply(
                 session_connection,
                 hello_request.request_id,
                 build_accepted_hello_result(),
             );
-            let commit_request_id =
-                answer_prepare_and_read_commit(session_connection, prepare_request.request_id);
-            send_ipc_reply(
-                session_connection,
-                commit_request_id,
-                IpcResult::CommandResult(CommandResult::Rejected {
-                    command_id: command_envelope.command_id,
-                    reason: koshi_core::event::RejectReason::Unauthorized,
-                    help: Some("\u{1b}[2Jno client is attached\u{7f} to the session".to_string()),
-                }),
-            );
-        }
-        SessionScript::HoldPrepareAnswer => {
-            send_ipc_reply(
-                session_connection,
-                hello_request.request_id,
-                build_accepted_hello_result(),
-            );
-            let next_request = session_connection.recv::<IpcRequest>();
-            let Err(IpcError::Disconnected) = next_request else {
-                panic!("a request followed the unanswered Prepare: {next_request:?}");
+            let prepare_request: IpcRequest = session_connection.recv().expect("read the Prepare");
+            let IpcRequestKind::Prepare(prepared_request_kind) = &prepare_request.request_kind
+            else {
+                panic!("expected a Prepare after the Hello");
             };
-        }
-        SessionScript::AnswerPrepareWithResult => {
-            send_ipc_reply(
-                session_connection,
-                hello_request.request_id,
-                build_accepted_hello_result(),
-            );
-            send_ipc_reply(
-                session_connection,
-                prepare_request.request_id,
-                IpcResult::CommandResult(CommandResult::Ok {
-                    command_id: command_envelope.command_id,
-                    emitted_events: Vec::new(),
-                }),
-            );
-            let next_request = session_connection.recv::<IpcRequest>();
-            let Err(IpcError::Disconnected) = next_request else {
-                panic!("a request followed the answered Prepare: {next_request:?}");
+            let IpcRequestKind::SubmitCommand {
+                command_envelope, ..
+            } = &**prepared_request_kind
+            else {
+                panic!("expected the Prepare to carry a SubmitCommand");
             };
-        }
-        SessionScript::RefusePrepareWhileRestarting => {
-            send_ipc_reply(
-                session_connection,
-                hello_request.request_id,
-                build_accepted_hello_result(),
-            );
-            send_ipc_reply(
-                session_connection,
-                prepare_request.request_id,
-                build_restarting_refusal(),
-            );
-            let next_request = session_connection.recv::<IpcRequest>();
-            let Err(IpcError::Disconnected) = next_request else {
-                panic!("a request followed the refused Prepare: {next_request:?}");
-            };
-        }
-        SessionScript::RefuseCommitWhileRestarting => {
-            send_ipc_reply(
-                session_connection,
-                hello_request.request_id,
-                build_accepted_hello_result(),
-            );
-            let commit_request_id =
-                answer_prepare_and_read_commit(session_connection, prepare_request.request_id);
-            send_ipc_reply(
-                session_connection,
-                commit_request_id,
-                build_restarting_refusal(),
-            );
+            submitted_envelope_sender
+                .send((**command_envelope).clone())
+                .expect("report the envelope submitted");
+
+            match script {
+                SessionScript::AcceptAndApply => {
+                    let commit_request_id = answer_prepare_and_read_commit(
+                        session_connection,
+                        prepare_request.request_id,
+                    );
+                    send_ipc_reply(
+                        session_connection,
+                        commit_request_id,
+                        IpcResult::CommandResult(CommandResult::Ok {
+                            command_id: command_envelope.command_id,
+                            emitted_events: Vec::new(),
+                        }),
+                    );
+                }
+                SessionScript::RejectCommand => {
+                    let commit_request_id = answer_prepare_and_read_commit(
+                        session_connection,
+                        prepare_request.request_id,
+                    );
+                    send_ipc_reply(
+                        session_connection,
+                        commit_request_id,
+                        IpcResult::CommandResult(CommandResult::Rejected {
+                            command_id: command_envelope.command_id,
+                            reason: koshi_core::event::RejectReason::Unauthorized,
+                            help: Some(
+                                "\u{1b}[2Jno client is attached\u{7f} to the session".to_string(),
+                            ),
+                        }),
+                    );
+                }
+                SessionScript::HoldPrepareAnswer => {
+                    let next_request = session_connection.recv::<IpcRequest>();
+                    let Err(IpcError::Disconnected) = next_request else {
+                        panic!("a request followed the unanswered Prepare: {next_request:?}");
+                    };
+                }
+                SessionScript::AnswerPrepareWithResult => {
+                    send_ipc_reply(
+                        session_connection,
+                        prepare_request.request_id,
+                        IpcResult::CommandResult(CommandResult::Ok {
+                            command_id: command_envelope.command_id,
+                            emitted_events: Vec::new(),
+                        }),
+                    );
+                    let next_request = session_connection.recv::<IpcRequest>();
+                    let Err(IpcError::Disconnected) = next_request else {
+                        panic!("a request followed the answered Prepare: {next_request:?}");
+                    };
+                }
+                SessionScript::RefusePrepareWhileRestarting => {
+                    send_ipc_reply(
+                        session_connection,
+                        prepare_request.request_id,
+                        build_restarting_refusal(),
+                    );
+                    let next_request = session_connection.recv::<IpcRequest>();
+                    let Err(IpcError::Disconnected) = next_request else {
+                        panic!("a request followed the refused Prepare: {next_request:?}");
+                    };
+                }
+                SessionScript::RefuseCommitWhileRestarting => {
+                    let commit_request_id = answer_prepare_and_read_commit(
+                        session_connection,
+                        prepare_request.request_id,
+                    );
+                    send_ipc_reply(
+                        session_connection,
+                        commit_request_id,
+                        build_restarting_refusal(),
+                    );
+                }
+                SessionScript::RefuseHello
+                | SessionScript::RefuseVersion
+                | SessionScript::RefuseMalformedHelloThenVersion => unreachable!(),
+            }
         }
     }
 }
@@ -536,7 +556,7 @@ fn a_session_refusing_the_token_of_two_endpoint_files_in_a_row_reports_the_refus
         panic!("expected ConnectionTokenRefused, got {command_error:?}");
     };
     assert_eq!(detail, "the token presented does not match this Koshi's");
-    assert_eq!(submitted_envelopes.try_iter().count(), 2);
+    assert_eq!(submitted_envelopes.try_iter().count(), 0);
 
     session_server_thread.join().expect("fake session exits");
 }
@@ -562,13 +582,12 @@ fn a_command_refused_for_its_token_is_applied_once_the_session_advertises_anothe
     .expect("the second hello presents the session's own token");
 
     session_server_thread.join().expect("fake session exits");
-    let refused_envelope = submitted_envelopes
-        .recv()
-        .expect("the refusing connection read one command");
-    let command_envelope = submitted_envelopes
-        .recv()
+    let submitted_commands: Vec<CommandEnvelope> = submitted_envelopes.try_iter().collect();
+    assert_eq!(submitted_commands.len(), 1);
+    let command_envelope = submitted_commands
+        .into_iter()
+        .next()
         .expect("the accepting connection read one command");
-    assert_eq!(refused_envelope.command, command_envelope.command);
     assert_eq!(
         command_result,
         CommandResult::Ok {
@@ -647,6 +666,131 @@ fn a_commit_answered_with_another_reply_kind_leaves_the_command_unanswered_and_n
 /// `Prepare` is answered `Prepared` first, and `ipc_result` answers the
 /// `Commit` behind it ([`answer_prepare_and_read_commit`]). The returned
 /// receiver carries the request the caller sent behind the Hello.
+#[test]
+fn a_malformed_hello_with_no_request_id_gets_the_koshi_0_6_0_hello_once() {
+    let (client_connection, mut session_connection) = connect_test_socket_pair();
+    let (mut response_reader, mut request_writer) = client_connection.split();
+    let connection_token = ConnectionToken::generate();
+    let session_thread = std::thread::spawn(move || {
+        let first_hello: IpcRequest = session_connection.recv().expect("read the first Hello");
+        assert_eq!(first_hello.request_id, 1);
+        session_connection
+            .send(&IpcResponse {
+                request_id: None,
+                answer_result: IpcResult::Error(IpcErrorPayload {
+                    code: IpcErrorCode::MalformedRequest,
+                    message: "unreadable request".to_string(),
+                }),
+            })
+            .expect("send the malformed refusal");
+        let second_hello: serde_json::Value =
+            session_connection.recv().expect("read the second Hello");
+        assert_eq!(second_hello["request_id"], 2);
+        assert!(second_hello.get("request_kind").is_some());
+        assert_eq!(second_hello["request_kind"]["Hello"]["is_remote"], false);
+        session_connection
+            .send(&IpcResponse {
+                request_id: Some(2),
+                answer_result: IpcResult::Error(IpcErrorPayload {
+                    code: IpcErrorCode::UnsupportedVersion,
+                    message: "this koshi speaks an older protocol".to_string(),
+                }),
+            })
+            .expect("send the version refusal");
+        close_connection_after_peer_hangs_up(session_connection);
+    });
+
+    let hello_response =
+        exchange_session_hello(&mut response_reader, &mut request_writer, &connection_token)
+            .expect("the second Hello is read");
+    let hello_error =
+        talk::parse_session_hello_answer(hello_response).expect_err("the second Hello is refused");
+    assert_eq!(
+        hello_error.to_string(),
+        "IPC unavailable: this koshi speaks an older protocol"
+    );
+
+    drop(response_reader);
+    drop(request_writer);
+    session_thread.join().expect("fake session exits");
+}
+
+#[test]
+fn a_malformed_hello_with_no_request_id_pipelines_the_koshi_0_6_0_hello_after_the_request() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    let (session_server_thread, _submitted_envelopes) = spawn_fake_session(
+        runtime_directory.path(),
+        session_id,
+        vec![SessionScript::RefuseMalformedHelloThenVersion],
+    );
+    let session_endpoint = load_fake_session_endpoint(runtime_directory.path(), session_id);
+
+    let exchange_error = open_session_exchange(
+        &session_endpoint,
+        session_id,
+        IpcRequest {
+            request_id: 2,
+            request_kind: IpcRequestKind::Prepare(Box::new(IpcRequestKind::Restart)),
+        },
+        Some(Instant::now() + TEST_COPY_ANSWER_TIMEOUT_DURATION),
+    )
+    .expect_err("the koshi 0.6.0 Hello refuses this build's protocol version");
+
+    let CliError::ProtocolVersionRefused { detail } = exchange_error else {
+        panic!("expected ProtocolVersionRefused, got {exchange_error:?}");
+    };
+    assert_eq!(detail, VERSION_REFUSAL_SENTENCE);
+    session_server_thread.join().expect("fake session exits");
+}
+
+#[test]
+fn a_second_malformed_hello_with_no_request_id_is_an_unavailable_session() {
+    let (client_connection, mut session_connection) = connect_test_socket_pair();
+    let (mut response_reader, mut request_writer) = client_connection.split();
+    let connection_token = ConnectionToken::generate();
+    let session_thread = std::thread::spawn(move || {
+        let first_hello: IpcRequest = session_connection.recv().expect("read the first Hello");
+        assert_eq!(first_hello.request_id, 1);
+        session_connection
+            .send(&IpcResponse {
+                request_id: None,
+                answer_result: IpcResult::Error(IpcErrorPayload {
+                    code: IpcErrorCode::MalformedRequest,
+                    message: "unreadable request".to_string(),
+                }),
+            })
+            .expect("send the first malformed refusal");
+        let second_hello: serde_json::Value =
+            session_connection.recv().expect("read the second Hello");
+        assert_eq!(second_hello["request_id"], 2);
+        session_connection
+            .send(&IpcResponse {
+                request_id: None,
+                answer_result: IpcResult::Error(IpcErrorPayload {
+                    code: IpcErrorCode::MalformedRequest,
+                    message: "unreadable request".to_string(),
+                }),
+            })
+            .expect("send the second malformed refusal");
+        close_connection_after_peer_hangs_up(session_connection);
+    });
+
+    let hello_response =
+        exchange_session_hello(&mut response_reader, &mut request_writer, &connection_token)
+            .expect("the second answer is read");
+    let hello_error =
+        talk::parse_session_hello_answer(hello_response).expect_err("the second Hello is refused");
+    assert_eq!(
+        hello_error.to_string(),
+        "IPC unavailable: unreadable request"
+    );
+
+    drop(response_reader);
+    drop(request_writer);
+    session_thread.join().expect("fake session exits");
+}
+
 fn spawn_answering_session(
     runtime_directory: &Path,
     session_id: SessionId,
@@ -670,6 +814,11 @@ fn spawn_answering_session(
     let session_server_thread = std::thread::spawn(move || {
         let mut session_connection = session_listener.accept().expect("accept the CLI");
         let hello_request: IpcRequest = session_connection.recv().expect("read hello");
+        send_ipc_reply(
+            &mut session_connection,
+            hello_request.request_id,
+            build_accepted_hello_result(),
+        );
         let query_request: IpcRequest = session_connection
             .recv()
             .expect("read the request behind the Hello");
@@ -677,11 +826,6 @@ fn spawn_answering_session(
         request_kind_sender
             .send(query_request.request_kind)
             .expect("report what was asked");
-        send_ipc_reply(
-            &mut session_connection,
-            hello_request.request_id,
-            build_accepted_hello_result(),
-        );
         let answered_request_id = if is_prepare_request {
             answer_prepare_and_read_commit(&mut session_connection, query_request.request_id)
         } else {
@@ -1249,14 +1393,14 @@ fn a_restart_whose_commit_gets_no_answer_is_unanswered() {
     let session_server_thread = std::thread::spawn(move || {
         let mut session_connection = session_listener.accept().expect("accept the caller");
         let hello_request: IpcRequest = session_connection.recv().expect("read hello");
-        let prepare_request: IpcRequest = session_connection
-            .recv()
-            .expect("read the Prepare behind the Hello");
         send_ipc_reply(
             &mut session_connection,
             hello_request.request_id,
             build_accepted_hello_result(),
         );
+        let prepare_request: IpcRequest = session_connection
+            .recv()
+            .expect("read the Prepare behind the Hello");
         let commit_request_id =
             answer_prepare_and_read_commit(&mut session_connection, prepare_request.request_id);
         assert_eq!(commit_request_id, 3);
@@ -1794,8 +1938,6 @@ fn spawn_foreign_session(
     let session_server_thread = std::thread::spawn(move || {
         let mut session_connection = session_listener.accept().expect("accept the CLI");
         let hello_request: IpcRequest = session_connection.recv().expect("read hello");
-        let discovery_request: IpcRequest =
-            session_connection.recv().expect("read discovery request");
         let IpcRequestKind::Hello {
             connection_token: presented_token,
             ..
@@ -1811,6 +1953,8 @@ fn spawn_foreign_session(
             hello_request.request_id,
             build_accepted_hello_result(),
         );
+        let discovery_request: IpcRequest =
+            session_connection.recv().expect("read discovery request");
         send_ipc_reply(
             &mut session_connection,
             discovery_request.request_id,
@@ -3013,206 +3157,6 @@ fn spawn_settled_session(
     (session_thread, request_receiver)
 }
 
-/// The Hello and the command go out back to back: a session that settles on a
-/// version this build does not speak reads both. The caller gets the version
-/// refusal and never a command result. A session that shares no version
-/// answers every request after the failed Hello with `HelloRequired`, and does
-/// not act on the command it read.
-#[test]
-fn a_session_speaking_below_this_builds_floor_refuses_the_caller_and_answers_no_command() {
-    let runtime_directory = build_test_runtime_directory();
-    let session_id = SessionId::new();
-    let client_id = ClientId::new();
-    let refused_protocol_version = MIN_PROTOCOL_VERSION - 1;
-    let (session_thread, received_requests) = spawn_settled_session(
-        runtime_directory.path(),
-        session_id,
-        refused_protocol_version,
-        HelloTiming::AtOnce,
-    );
-
-    let command_error = submit_external_command_via_runtime_directory(
-        runtime_directory.path(),
-        None,
-        session_id,
-        None,
-        Some(client_id),
-        Command::TogglePaneFullscreen,
-    )
-    .expect_err("a session below this build's floor is refused");
-
-    let CliError::IpcUnavailable { detail } = command_error else {
-        panic!("expected IpcUnavailable, got {command_error:?}");
-    };
-    assert_eq!(
-        detail,
-        format!(
-            "the session settled on protocol version {refused_protocol_version}, which is \
-             outside the {MIN_PROTOCOL_VERSION} to {PROTOCOL_VERSION} this koshi asked for"
-        )
-    );
-
-    session_thread.join().expect("fake session exits");
-    assert_eq!(
-        received_requests
-            .recv()
-            .expect("the session read the Hello")
-            .request_kind
-            .get_request_kind_name(),
-        "Hello",
-    );
-    assert_eq!(
-        received_requests
-            .recv()
-            .expect("the session read the Prepare behind the Hello")
-            .request_kind
-            .get_request_kind_name(),
-        "Prepare",
-    );
-    assert_eq!(
-        received_requests
-            .try_iter()
-            .map(|session_request| session_request.request_kind.get_request_kind_name())
-            .collect::<Vec<&str>>(),
-        Vec::<&str>::new(),
-        "no Commit follows a refused version"
-    );
-}
-
-/// The command envelope `prepare_request_kind` carries: a `Prepare` around a
-/// `SubmitCommand`.
-#[track_caller]
-fn take_prepared_command_envelope(prepare_request_kind: IpcRequestKind) -> CommandEnvelope {
-    let IpcRequestKind::Prepare(prepared_request_kind) = prepare_request_kind else {
-        panic!("expected a Prepare after the Hello, got {prepare_request_kind:?}");
-    };
-    let IpcRequestKind::SubmitCommand {
-        command_envelope, ..
-    } = *prepared_request_kind
-    else {
-        panic!("expected the Prepare to carry a SubmitCommand");
-    };
-    *command_envelope
-}
-
-/// A command naming a target client costs two round trips, the same as every
-/// other command: the session reads the `Prepare` before it answers the Hello,
-/// answers both in order, then reads the `Commit`.
-#[test]
-fn a_named_client_command_reaches_a_session_that_answers_the_hello_last() {
-    let runtime_directory = build_test_runtime_directory();
-    let session_id = SessionId::new();
-    let client_id = ClientId::new();
-    let (session_thread, received_requests) = spawn_settled_session(
-        runtime_directory.path(),
-        session_id,
-        PROTOCOL_VERSION,
-        HelloTiming::AfterTheNextRequest,
-    );
-
-    let command_result = submit_external_command_via_runtime_directory(
-        runtime_directory.path(),
-        None,
-        session_id,
-        None,
-        Some(client_id),
-        Command::TogglePaneFullscreen,
-    )
-    .expect("the session answers the command");
-
-    session_thread.join().expect("fake session exits");
-    assert_eq!(
-        received_requests
-            .recv()
-            .expect("the session read the Hello")
-            .request_kind
-            .get_request_kind_name(),
-        "Hello",
-    );
-    let command_envelope = take_prepared_command_envelope(
-        received_requests
-            .recv()
-            .expect("the session read the Prepare")
-            .request_kind,
-    );
-    assert_eq!(
-        received_requests
-            .recv()
-            .expect("the session read the Commit")
-            .request_kind,
-        IpcRequestKind::Commit
-    );
-    assert_eq!(
-        command_result,
-        CommandResult::Ok {
-            command_id: command_envelope.command_id,
-            emitted_events: Vec::new(),
-        },
-    );
-    assert_eq!(
-        command_envelope.command_source,
-        CommandSource::from_external_cli(Some(session_id), Some(client_id)),
-    );
-}
-
-#[test]
-fn a_named_client_reaches_a_session_that_speaks_this_builds_protocol() {
-    let runtime_directory = build_test_runtime_directory();
-    let session_id = SessionId::new();
-    let client_id = ClientId::new();
-    let (session_thread, received_requests) = spawn_settled_session(
-        runtime_directory.path(),
-        session_id,
-        PROTOCOL_VERSION,
-        HelloTiming::AtOnce,
-    );
-
-    let command_result = submit_external_command_via_runtime_directory(
-        runtime_directory.path(),
-        None,
-        session_id,
-        None,
-        Some(client_id),
-        Command::TogglePaneFullscreen,
-    )
-    .expect("a session speaking this build's protocol reads the target client");
-
-    session_thread.join().expect("fake session exits");
-    assert_eq!(
-        received_requests
-            .recv()
-            .expect("the session read the Hello")
-            .request_kind
-            .get_request_kind_name(),
-        "Hello",
-    );
-    let command_envelope = take_prepared_command_envelope(
-        received_requests
-            .recv()
-            .expect("the session read the Prepare")
-            .request_kind,
-    );
-    assert_eq!(
-        received_requests
-            .recv()
-            .expect("the session read the Commit")
-            .request_kind,
-        IpcRequestKind::Commit
-    );
-    assert_eq!(
-        command_result,
-        CommandResult::Ok {
-            command_id: command_envelope.command_id,
-            emitted_events: Vec::new(),
-        },
-    );
-    assert_eq!(
-        command_envelope.command_source,
-        CommandSource::from_external_cli(Some(session_id), Some(client_id)),
-    );
-    assert_eq!(command_envelope.command, Command::TogglePaneFullscreen);
-}
-
 #[test]
 fn no_named_client_still_costs_two_round_trips() {
     let runtime_directory = build_test_runtime_directory();
@@ -3294,6 +3238,18 @@ fn write_own_endpoint_file(runtime_directory: &Path, session_id: SessionId) {
     .expect("write the endpoint file");
 }
 
+fn take_prepared_command_envelope(prepare_request_kind: IpcRequestKind) -> CommandEnvelope {
+    let IpcRequestKind::Prepare(prepared_request_kind) = prepare_request_kind else {
+        panic!("expected a Prepare after the Hello, got {prepare_request_kind:?}");
+    };
+    let IpcRequestKind::SubmitCommand {
+        command_envelope, ..
+    } = *prepared_request_kind
+    else {
+        panic!("expected the Prepare to carry a SubmitCommand");
+    };
+    *command_envelope
+}
 #[cfg(unix)]
 #[test]
 fn an_id_sockets_in_two_folders_advertise_is_reached_through_neither() {
@@ -4728,13 +4684,12 @@ fn a_session_refusing_this_builds_protocol_version_is_asked_again_once_it_restar
     .expect("the restarted session answers");
 
     session_server_thread.join().expect("fake session exits");
-    let refused_envelope = submitted_envelopes
-        .recv()
-        .expect("the refusing session read one command");
-    let command_envelope = submitted_envelopes
-        .recv()
+    let submitted_commands: Vec<CommandEnvelope> = submitted_envelopes.try_iter().collect();
+    assert_eq!(submitted_commands.len(), 1);
+    let command_envelope = submitted_commands
+        .into_iter()
+        .next()
         .expect("the restarted session read one command");
-    assert_eq!(refused_envelope.command, command_envelope.command);
     assert_eq!(
         command_result,
         CommandResult::Ok {
@@ -5189,8 +5144,7 @@ const TEST_COPY_ANSWER_TIMEOUT_DURATION: Duration = Duration::from_secs(60);
 struct CopyConnectionScript {
     /// The answer to the Hello.
     hello_result: IpcResult,
-    /// The answer to each copy request, in order. The first answers the copy
-    /// request behind the Hello.
+    /// The answer to each copy request, in order.
     copy_results: Vec<IpcResult>,
 }
 
@@ -5211,10 +5165,8 @@ fn build_accepting_copy_script(copy_results: Vec<IpcResult>) -> CopyConnectionSc
 ///
 /// 1. Accept one caller. Before each connection after the first, the session
 ///    writes its endpoint file again under a new token.
-/// 2. Read the Hello and the copy request behind it. Answer the Hello with
-///    `hello_result`, then that copy request with the first entry of
-///    `copy_results`.
-/// 3. For each later entry of `copy_results`, read the next copy request, a
+/// 2. Read the Hello and answer it with `hello_result`.
+/// 3. For each entry of `copy_results`, read the next copy request, a
 ///    `Commit` included, and answer it with that entry.
 /// 4. Require the caller to hang up with no further request.
 fn spawn_copying_session(
@@ -5246,22 +5198,15 @@ fn spawn_copying_session(
             }
             let mut session_connection = session_listener.accept().expect("accept the stand-in");
             let hello_request: IpcRequest = session_connection.recv().expect("read hello");
-            let first_copy_request: IpcRequest = session_connection
-                .recv()
-                .expect("read the copy request behind the Hello");
             send_ipc_result_best_effort(
                 &mut session_connection,
                 hello_request.request_id,
                 connection_script.hello_result,
             );
-            let mut unanswered_first_copy_request = Some(first_copy_request);
             for copy_result in connection_script.copy_results {
-                let copy_request = match unanswered_first_copy_request.take() {
-                    Some(first_copy_request) => first_copy_request,
-                    None => session_connection
-                        .recv()
-                        .expect("read the next copy request"),
-                };
+                let copy_request: IpcRequest = session_connection
+                    .recv()
+                    .expect("read the next copy request");
                 let copy_request_id = copy_request.request_id;
                 copy_request_sender
                     .send(copy_request)
@@ -5554,14 +5499,14 @@ fn a_later_part_the_session_never_answers_ends_at_its_answer_timeout() {
     let session_server_thread = std::thread::spawn(move || {
         let mut session_connection = session_listener.accept().expect("accept the stand-in");
         let hello_request: IpcRequest = session_connection.recv().expect("read hello");
-        let first_copy_request: IpcRequest = session_connection
-            .recv()
-            .expect("read the copy request behind the Hello");
         send_ipc_result_best_effort(
             &mut session_connection,
             hello_request.request_id,
             build_accepted_hello_result(),
         );
+        let first_copy_request: IpcRequest = session_connection
+            .recv()
+            .expect("read the first copy request");
         send_ipc_result_best_effort(
             &mut session_connection,
             first_copy_request.request_id,
@@ -5959,14 +5904,14 @@ fn a_copy_whose_commit_gets_no_answer_reports_it_may_still_be_routed() {
     let session_server_thread = std::thread::spawn(move || {
         let mut session_connection = session_listener.accept().expect("accept the stand-in");
         let hello_request: IpcRequest = session_connection.recv().expect("read hello");
-        let prepare_request: IpcRequest = session_connection
-            .recv()
-            .expect("read the Prepare behind the Hello");
         send_ipc_reply(
             &mut session_connection,
             hello_request.request_id,
             build_accepted_hello_result(),
         );
+        let prepare_request: IpcRequest = session_connection
+            .recv()
+            .expect("read the Prepare behind the Hello");
         let commit_request_id =
             answer_prepare_and_read_commit(&mut session_connection, prepare_request.request_id);
         assert_eq!(commit_request_id, 3);

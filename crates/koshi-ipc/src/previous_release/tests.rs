@@ -24,6 +24,82 @@ fn the_hello_travels_in_the_envelope_of_koshi_0_4_0_with_versions_2_to_3() {
 }
 
 #[test]
+fn the_hello_of_koshi_0_6_0_travels_in_the_current_envelope_with_is_remote() {
+    let hello_request = crate::wire::Envelope {
+        request_id: 3,
+        request_kind: PreviousReleaseHelloRequestKind::build_hello_request(
+            ConnectionToken::from_secret("k7QxSecret"),
+        ),
+    };
+
+    assert_eq!(
+        serde_json::to_string(&hello_request).expect("the request serializes"),
+        r#"{"request_id":3,"request_kind":{"Hello":{"minimum_protocol_version":6,"maximum_protocol_version":6,"connection_token":"k7QxSecret","is_remote":false}}}"#
+    );
+}
+
+/// The request envelope of koshi 0.6.0, copied field for field from its
+/// `crates/koshi-ipc/src/wire.rs`: `request_id` and `request_kind`, no other
+/// field accepted.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KoshiZeroSixEnvelope {
+    request_id: u64,
+    request_kind: KoshiZeroSixRequestKind,
+}
+
+/// The request kinds of koshi 0.6.0, copied field for field from its
+/// `crates/koshi-ipc/src/protocol.rs`: `Hello` carries four fields, none
+/// defaulted, and an unknown field is ignored.
+#[derive(Deserialize)]
+enum KoshiZeroSixRequestKind {
+    Hello {
+        minimum_protocol_version: u32,
+        maximum_protocol_version: u32,
+        connection_token: ConnectionToken,
+        is_remote: bool,
+    },
+}
+
+#[test]
+fn the_hello_of_koshi_0_6_0_reads_as_koshi_0_6_0_reads_it() {
+    let hello_json = serde_json::to_string(&crate::wire::Envelope {
+        request_id: 3,
+        request_kind: PreviousReleaseHelloRequestKind::build_hello_request(
+            ConnectionToken::from_secret("k7QxSecret"),
+        ),
+    })
+    .expect("the request serializes");
+
+    let decoded: KoshiZeroSixEnvelope =
+        serde_json::from_str(&hello_json).expect("koshi 0.6.0 decodes the Hello");
+    assert_eq!(decoded.request_id, 3);
+    let KoshiZeroSixRequestKind::Hello {
+        minimum_protocol_version,
+        maximum_protocol_version,
+        connection_token,
+        is_remote,
+    } = decoded.request_kind;
+    assert_eq!(minimum_protocol_version, 6);
+    assert_eq!(maximum_protocol_version, 6);
+    assert_eq!(connection_token, ConnectionToken::from_secret("k7QxSecret"));
+    assert!(!is_remote);
+}
+
+#[test]
+fn the_hello_this_build_sends_does_not_read_as_koshi_0_6_0_reads_it() {
+    let hello_json = serde_json::to_string(&crate::protocol::IpcRequest {
+        request_id: 1,
+        request_kind: crate::protocol::IpcRequestKind::build_hello_request(
+            ConnectionToken::from_secret("k7QxSecret"),
+        ),
+    })
+    .expect("the request serializes");
+
+    assert!(serde_json::from_str::<KoshiZeroSixEnvelope>(&hello_json).is_err());
+}
+
+#[test]
 fn the_restart_travels_as_its_bare_name() {
     let restart_request = PreviousReleaseRequest {
         request_id: 2,

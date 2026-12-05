@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use koshi_core::ids::{PaneId, SessionId};
 use koshi_core::lock::LockMode;
-use koshi_ipc::protocol::PaintedInputView;
+use koshi_ipc::protocol::{IpcRequest, PaintedInputView};
 
 use crate::attach::tests::{
     build_counted_attempt, build_expected_lock_command, build_input_incoming,

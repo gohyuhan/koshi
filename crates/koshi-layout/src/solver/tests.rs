@@ -21,7 +21,7 @@ pub(crate) fn build_pane_sizing(gap_cell_count: u16) -> PaneSizing {
 }
 
 /// Any weight a split slot can hold over an axis of up to 120 cells, with a
-/// `resize_delta` in `-130..=130`.
+/// `resize_offset_parts_per_million` in `-130..=130`.
 pub(crate) fn build_size_weight_strategy() -> impl proptest::strategy::Strategy<Value = SizeWeight>
 {
     use proptest::prelude::*;
@@ -40,12 +40,17 @@ pub(crate) fn build_size_weight_strategy() -> impl proptest::strategy::Strategy<
         -130i32..=130,
     )
         .prop_map(
-            |(primary_constraint, minimum_cell_count, preferred_cell_count, resize_delta)| {
+            |(
+                primary_constraint,
+                minimum_cell_count,
+                preferred_cell_count,
+                resize_offset_parts_per_million,
+            )| {
                 SizeWeight {
                     primary_constraint,
                     minimum_cell_count,
                     preferred_cell_count,
-                    resize_delta,
+                    resize_offset_parts_per_million,
                 }
             },
         )
@@ -383,14 +388,14 @@ fn all_zero_flex_weights_solve_without_panicking() {
 }
 
 #[test]
-fn resize_deltas_shift_cells_between_siblings() {
+fn resize_offsets_shift_cells_between_siblings() {
     let (growing_pane_id, shrinking_pane_id) = (PaneId::new(), PaneId::new());
     let growing_size_weight = SizeWeight {
-        resize_delta: 5,
+        resize_offset_parts_per_million: 62500,
         ..SizeWeight::default()
     };
     let shrinking_size_weight = SizeWeight {
-        resize_delta: -5,
+        resize_offset_parts_per_million: -62_500,
         ..SizeWeight::default()
     };
     let layout_tree = build_split_node_with_weights(
@@ -601,27 +606,29 @@ fn preferred_target_without_flexible_donors_stays_unmet() {
 }
 
 #[test]
-fn a_resize_delta_moves_a_pane_off_its_preferred_size() {
+fn a_resize_offset_moves_a_pane_off_its_preferred_size() {
     // 100 columns: the `Preferred(30)` pane's share of 50 is cut to 30, and the
     // flexible pane takes 70. A resize delta of `+10` grows it to 40, and one of
     // `-10` shrinks it to 20.
     let (preferred_pane_id, flex_pane_id) = (PaneId::new(), PaneId::new());
     let layout_area = build_cell_rect(0, 0, 100, 24);
-    for (resize_delta, expected_column_widths) in [(0, [30, 70]), (10, [40, 60]), (-10, [20, 80])] {
+    for (resize_offset_parts_per_million, expected_column_widths) in
+        [(0, [30, 70]), (100_000, [40, 60]), (-100_000, [20, 80])]
+    {
         let layout_tree = build_split_node_with_weights(
             SplitDirection::Horizontal,
             vec![
                 (
                     preferred_pane_id,
                     SizeWeight {
-                        resize_delta,
+                        resize_offset_parts_per_million,
                         ..SizeWeight::from_primary_constraint(SizeConstraint::Preferred(30))
                     },
                 ),
                 (
                     flex_pane_id,
                     SizeWeight {
-                        resize_delta: -resize_delta,
+                        resize_offset_parts_per_million: -resize_offset_parts_per_million,
                         ..SizeWeight::default()
                     },
                 ),
@@ -674,14 +681,14 @@ fn floors_outrank_fixed_sizes_when_no_flexible_donor_remains() {
 }
 
 #[test]
-fn resize_deltas_clamp_at_zero_and_at_the_full_axis() {
+fn resize_offsets_clamp_at_zero_and_at_the_full_axis() {
     let (resized_pane_id, sibling_pane_id) = (PaneId::new(), PaneId::new());
     let layout_area = build_cell_rect(0, 0, 80, 24);
 
     // A runaway positive delta saturates at the axis, then the floor clamp
     // claws back the sibling's minimum.
     let growing_size_weight = SizeWeight {
-        resize_delta: 1000,
+        resize_offset_parts_per_million: 12_500_000,
         ..SizeWeight::default()
     };
     let grown = solve_layout(
@@ -705,7 +712,7 @@ fn resize_deltas_clamp_at_zero_and_at_the_full_axis() {
     // A runaway negative delta clamps to zero, and the floor clamp brings
     // the child back up to its minimum.
     let shrinking_size_weight = SizeWeight {
-        resize_delta: -1000,
+        resize_offset_parts_per_million: -12_500_000,
         ..SizeWeight::default()
     };
     let shrunk = solve_layout(
@@ -980,11 +987,11 @@ fn a_tab_grown_shrunk_to_nothing_then_regrown_returns_the_exact_first_solve() {
         children: vec![build_leaf_node(left_pane_id), inner_layout_split],
         weights: vec![
             SizeWeight {
-                resize_delta: 7,
+                resize_offset_parts_per_million: 87_500,
                 ..SizeWeight::default()
             },
             SizeWeight {
-                resize_delta: -7,
+                resize_offset_parts_per_million: -87_500,
                 ..SizeWeight::default()
             },
         ],
@@ -2659,10 +2666,10 @@ fn a_middle_child_dropped_for_its_height_gives_its_gap_to_the_survivors() {
 }
 
 #[test]
-fn resize_deltas_that_overfill_are_trimmed_from_the_trailing_child() {
+fn resize_offsets_that_overfill_are_trimmed_from_the_trailing_child() {
     let (leading_pane_id, trailing_pane_id) = (PaneId::new(), PaneId::new());
     let growing_size_weight = SizeWeight {
-        resize_delta: 30,
+        resize_offset_parts_per_million: 375_000,
         ..SizeWeight::default()
     };
     let layout_tree = build_split_node_with_weights(

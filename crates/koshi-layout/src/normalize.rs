@@ -248,13 +248,13 @@ fn compute_mergeable_weight_sum(
 }
 
 /// The flex share of `weight` when its primary is `Flex` with no `minimum_cell_count`, no
-/// `preferred_cell_count`, and a zero `resize_delta`. `None` in every other case.
+/// `preferred_cell_count`, and a zero `resize_offset_parts_per_million`. `None` in every other case.
 fn get_plain_flex_weight(weight: &SizeWeight) -> Option<FlexWeight> {
     match weight.primary_constraint {
         SizeConstraint::Flex(flex_weight_share)
             if weight.minimum_cell_count.is_none()
                 && weight.preferred_cell_count.is_none()
-                && weight.resize_delta == 0 =>
+                && weight.resize_offset_parts_per_million == 0 =>
         {
             Some(flex_weight_share)
         }
@@ -277,7 +277,7 @@ fn compute_scaled_flex(weight: &SizeWeight, merge_scale: u128) -> Option<SizeWei
 /// Clamp a weight into its valid ranges:
 /// `Flex(0)`, `Fixed(0)`, `Minimum(0)`, and `Preferred(0)` become `1`,
 /// `Percent` clamps to 1–100, and a zero `minimum_cell_count` or
-/// `preferred_cell_count` overlay becomes `None`. `resize_delta` passes through.
+/// `preferred_cell_count` overlay becomes `None`. `resize_offset_parts_per_million` passes through.
 fn canonicalize_size_weight(size_weight: SizeWeight) -> SizeWeight {
     let canonical_primary_constraint = match size_weight.primary_constraint {
         SizeConstraint::Flex(0) => SizeConstraint::Flex(1),
@@ -297,7 +297,7 @@ fn canonicalize_size_weight(size_weight: SizeWeight) -> SizeWeight {
         preferred_cell_count: size_weight
             .preferred_cell_count
             .filter(|&cell_count| cell_count > 0),
-        resize_delta: size_weight.resize_delta,
+        resize_offset_parts_per_million: size_weight.resize_offset_parts_per_million,
     }
 }
 

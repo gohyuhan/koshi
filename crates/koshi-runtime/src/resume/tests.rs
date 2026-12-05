@@ -267,15 +267,15 @@ fn migrate_format_four_with_a_shown_recovery_notice_restores_the_session_not_res
     );
 }
 
-/// Each `resize_delta` of the root split of `layout_tree`.
-fn list_root_resize_deltas(layout_tree: &LayoutNode) -> Vec<i32> {
+/// Each `resize_offset_parts_per_million` of the root split of `layout_tree`.
+fn list_root_resize_offsets(layout_tree: &LayoutNode) -> Vec<i32> {
     let LayoutNode::Split(root_split) = layout_tree else {
         panic!("the tab holds a split");
     };
     root_split
         .weights
         .iter()
-        .map(|size_weight| size_weight.resize_delta)
+        .map(|size_weight| size_weight.resize_offset_parts_per_million)
         .collect()
 }
 
@@ -372,9 +372,11 @@ fn migrate_format_five_keeps_the_floating_panes_every_client_view_and_the_saved_
         &fixture_json["raw_body"]["session_by_id"]["00000000-0000-7000-8000-abcd50000001"];
     for tab_id in [first_tab_id, second_tab_id] {
         let saved_tab_json = &saved_session_json["tabs"][tab_id.get_uuid().to_string()];
+        let mut expected_layout_tree = saved_tab_json["layout"].clone();
+        super::migration::rename_cell_resize_offset_keys(&mut expected_layout_tree);
         assert_eq!(
             serde_json::to_value(&session.tabs[&tab_id]).expect("the tab encodes")["layout_tree"],
-            saved_tab_json["layout"]
+            expected_layout_tree
         );
     }
     assert_eq!(
@@ -718,8 +720,8 @@ fn migrate_format_four_keeps_the_pane_sizes_beside_a_preferred_size() {
         let root_weights = &mut fixture_json["raw_body"]["session_by_id"][FORMAT_FOUR_SESSION_KEY]
             ["tabs"][FORMAT_FOUR_FIRST_TAB_KEY]["layout"]["Split"]["weights"];
         root_weights[0]["preferred_cell_count"] = serde_json::json!(6);
-        root_weights[0]["resize_delta"] = serde_json::json!(3);
-        root_weights[1]["resize_delta"] = serde_json::json!(-3);
+        root_weights[0]["resize_offset_parts_per_million"] = serde_json::json!(3);
+        root_weights[1]["resize_offset_parts_per_million"] = serde_json::json!(-3);
         let carried_panes = &mut fixture_json["header"]["carried_panes"];
         carried_panes[0]["column_count"] = serde_json::json!(4);
         carried_panes[1]["column_count"] = serde_json::json!(14);
@@ -732,7 +734,7 @@ fn migrate_format_four_keeps_the_pane_sizes_beside_a_preferred_size() {
     let first_layout_tree = resumed_server.session_by_id[&resume_header.session_id].tabs
         [&get_format_four_first_tab_id()]
         .get_layout_tree();
-    assert_eq!(list_root_resize_deltas(first_layout_tree), [0, 0]);
+    assert_eq!(list_root_resize_offsets(first_layout_tree), [0, 0]);
     let layout_solve = solve_layout_with_sizing(
         first_layout_tree,
         Rect::from_size_at_origin(Size {
@@ -768,18 +770,20 @@ fn migrate_format_four_with_no_client_keeps_the_sizes_the_header_carries() {
             "00000000-0000-7000-8000-abcd00000005",
             "00000000-0000-7000-8000-abcd00000006",
         ];
-        session_json["tabs"][FORMAT_FOUR_FIRST_TAB_KEY]["layout"] = serde_json::json!({
+        let mut layout_json = serde_json::json!({
             "Split": {
                 "direction": "Horizontal",
                 "children": pane_keys.map(|pane_key| serde_json::json!({"Pane": pane_key})),
                 "weights": [
-                    {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": null, "resize_delta": 60},
-                    {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": 10, "resize_delta": -60},
-                    {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": null, "resize_delta": 0},
+                    {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": null, "resize_offset_parts_per_million": 60},
+                    {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": 10, "resize_offset_parts_per_million": -60},
+                    {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": null, "resize_offset_parts_per_million": 0},
                 ],
                 "active_child_index": 0,
             }
         });
+        super::migration::rename_parts_per_million_keys_to_cell_key(&mut layout_json);
+        session_json["tabs"][FORMAT_FOUR_FIRST_TAB_KEY]["layout"] = layout_json;
         let carried_panes = &mut fixture_json["header"]["carried_panes"];
         for (carried_pane_index, column_count) in [78, 4, 2].into_iter().enumerate() {
             carried_panes[carried_pane_index]["column_count"] = serde_json::json!(column_count);
@@ -792,7 +796,10 @@ fn migrate_format_four_with_no_client_keeps_the_sizes_the_header_carries() {
     let session = &resumed_server.session_by_id[&resume_header.session_id];
     assert_eq!(session.clients.list_attached_clients().count(), 0);
     let first_layout_tree = session.tabs[&get_format_four_first_tab_id()].get_layout_tree();
-    assert_eq!(list_root_resize_deltas(first_layout_tree), [50, -4, -46]);
+    assert_eq!(
+        list_root_resize_offsets(first_layout_tree),
+        [555_556, -44_444, -511_111]
+    );
     let layout_solve = solve_layout_with_sizing(
         first_layout_tree,
         Rect::from_size_at_origin(Size {
@@ -812,6 +819,223 @@ fn migrate_format_four_with_no_client_keeps_the_sizes_the_header_carries() {
             })
             .collect::<Vec<u16>>(),
         [78, 4, 2]
+    );
+}
+
+#[test]
+fn migrate_format_four_converts_its_cell_offsets_once() {
+    // A format-4 tab of two panes drawn 38 columns wide inside their borders:
+    // 80 columns. The deltas `+10` and `-10` are rewritten by the
+    // after-preferred pass, which ends in parts per million: one conversion at
+    // 80 cells gives 125000 and -125000, not the same values read as cells
+    // again.
+    let (resume_header, resume_body) = read_edited_format_four_fixture(|fixture_json| {
+        let session_json = &mut fixture_json["raw_body"]["session_by_id"][FORMAT_FOUR_SESSION_KEY];
+        session_json["clients"]["client_by_id"] = serde_json::json!({});
+        let pane_keys = [
+            "00000000-0000-7000-8000-abcd00000004",
+            "00000000-0000-7000-8000-abcd00000005",
+        ];
+        let mut layout_json = serde_json::json!({
+            "Split": {
+                "direction": "Horizontal",
+                "children": pane_keys.map(|pane_key| serde_json::json!({"Pane": pane_key})),
+                "weights": [
+                    {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": null, "resize_offset_parts_per_million": 10},
+                    {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": null, "resize_offset_parts_per_million": -10},
+                ],
+                "active_child_index": 0,
+            }
+        });
+        super::migration::rename_parts_per_million_keys_to_cell_key(&mut layout_json);
+        session_json["tabs"][FORMAT_FOUR_FIRST_TAB_KEY]["layout"] = layout_json;
+        let carried_panes = &mut fixture_json["header"]["carried_panes"];
+        for (carried_pane_index, column_count) in [48, 28].into_iter().enumerate() {
+            carried_panes[carried_pane_index]["column_count"] = serde_json::json!(column_count);
+            carried_panes[carried_pane_index]["row_count"] = serde_json::json!(22);
+        }
+    });
+
+    let (resumed_server, _inbox_sender) = build_resumed_server(&resume_header, resume_body);
+
+    let session = &resumed_server.session_by_id[&resume_header.session_id];
+    let first_layout_tree = session.tabs[&get_format_four_first_tab_id()].get_layout_tree();
+    assert_eq!(
+        list_root_resize_offsets(first_layout_tree),
+        [125_000, -125_000]
+    );
+    let layout_solve = solve_layout_with_sizing(
+        first_layout_tree,
+        Rect::from_size_at_origin(Size {
+            column_count: 80,
+            row_count: 24,
+        }),
+        resumed_server.get_pane_sizing(),
+    );
+    assert_eq!(
+        resume_header.carried_panes[..2]
+            .iter()
+            .map(|carried_pane| {
+                find_content_rect(&layout_solve, carried_pane.pane_id)
+                    .expect("every pane shows content")
+                    .size
+                    .column_count
+            })
+            .collect::<Vec<u16>>(),
+        [48, 28]
+    );
+}
+
+#[test]
+fn migrate_format_five_converts_its_cell_offsets_once() {
+    let (resume_header, resume_body) = read_edited_format_five_fixture(|fixture_json| {
+        let session_json =
+            &mut fixture_json["raw_body"]["session_by_id"]["00000000-0000-7000-8000-abcd50000001"];
+        let pane_keys = [
+            "00000000-0000-7000-8000-abcd50000003",
+            "00000000-0000-7000-8000-abcd50000006",
+        ];
+        let mut layout_json = serde_json::json!({
+            "Split": {
+                "direction": "Horizontal",
+                "children": pane_keys.map(|pane_key| serde_json::json!({"Pane": pane_key})),
+                "weights": [
+                    {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": null, "resize_offset_parts_per_million": 10},
+                    {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": null, "resize_offset_parts_per_million": -10},
+                ],
+                "active_child_index": 0,
+            }
+        });
+        super::migration::rename_parts_per_million_keys_to_cell_key(&mut layout_json);
+        session_json["tabs"]["00000000-0000-7000-8000-abcd50000002"]["layout"] = layout_json;
+        let carried_panes = &mut fixture_json["header"]["carried_panes"];
+        for (carried_pane_index, carried_pane_key) in [
+            "00000000-0000-7000-8000-abcd50000003",
+            "00000000-0000-7000-8000-abcd50000006",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                carried_panes[carried_pane_index]["pane_id"], carried_pane_key,
+                "the fixture's carried panes start with the two panes"
+            );
+            carried_panes[carried_pane_index]["column_count"] =
+                serde_json::json!([48, 28][carried_pane_index]);
+            carried_panes[carried_pane_index]["row_count"] = serde_json::json!(22);
+        }
+    });
+
+    let (resumed_server, _inbox_sender) = build_resumed_server(
+        &resume_header,
+        resume_body.expect("the edited format-5 body reads"),
+    );
+
+    let session_id: SessionId = parse_format_five_id(1);
+    let tab_id: TabId = parse_format_five_id(2);
+    let session = &resumed_server.session_by_id[&session_id];
+    let first_layout_tree = session.tabs[&tab_id].get_layout_tree();
+    assert_eq!(
+        list_root_resize_offsets(first_layout_tree),
+        [125_000, -125_000]
+    );
+    let layout_solve = solve_layout_with_sizing(
+        first_layout_tree,
+        Rect::from_size_at_origin(Size {
+            column_count: 80,
+            row_count: 24,
+        }),
+        resumed_server.get_pane_sizing(),
+    );
+    assert_eq!(
+        [
+            parse_format_five_id::<PaneId>(3),
+            parse_format_five_id::<PaneId>(6)
+        ]
+        .map(|pane_id| {
+            find_content_rect(&layout_solve, pane_id)
+                .expect("every pane shows content")
+                .size
+                .column_count
+        }),
+        [48, 28]
+    );
+}
+
+#[test]
+fn migrate_a_pre_release_format_six_body_converts_its_cell_offsets_once() {
+    let mut fixture_json: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/format_five.json"))
+            .expect("the format-5 fixture is JSON");
+    let mut migrated_body = fixture_json["raw_body"].take();
+    super::migration::migrate_resume_five_to_six(&mut migrated_body)
+        .expect("the format-5 body migrates");
+    migrated_body["download_offers"] = serde_json::json!([]);
+    let mut layout_json = serde_json::json!({
+        "Split": {
+            "direction": "Horizontal",
+            "children": [
+                {"Pane": "00000000-0000-7000-8000-abcd50000003"},
+                {"Pane": "00000000-0000-7000-8000-abcd50000006"},
+            ],
+            "weights": [
+                {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": null, "resize_offset_parts_per_million": 10},
+                {"primary_constraint": {"Flex": 1}, "minimum_cell_count": null, "preferred_cell_count": null, "resize_offset_parts_per_million": -10},
+            ],
+            "active_child_index": 0,
+        }
+    });
+    super::migration::rename_parts_per_million_keys_to_cell_key(&mut layout_json);
+    migrated_body["session_by_id"]["00000000-0000-7000-8000-abcd50000001"]["tabs"]
+        ["00000000-0000-7000-8000-abcd50000002"]["layout_tree"] = layout_json;
+    let carried_panes = &mut fixture_json["header"]["carried_panes"];
+    for (carried_pane_index, column_count) in [48, 28].into_iter().enumerate() {
+        carried_panes[carried_pane_index]["column_count"] = serde_json::json!(column_count);
+        carried_panes[carried_pane_index]["row_count"] = serde_json::json!(22);
+    }
+    fixture_json["raw_body"] = migrated_body;
+    fixture_json["header"]["resume_format"] = serde_json::json!(6);
+    let resume_test_directory = TempDir::new().expect("create resume test directory");
+    let resume_file_path = resume_test_directory.path().join("session.resume");
+    std::fs::write(
+        &resume_file_path,
+        serde_json::to_vec(&fixture_json).expect("the edited fixture serializes"),
+    )
+    .expect("write the edited fixture");
+    let (resume_header, raw_body) =
+        read_resume_header(&resume_file_path).expect("read the edited header");
+    let resume_body =
+        read_resume_body(resume_header.resume_format, &raw_body).expect("the body reads");
+    let (resumed_server, _inbox_sender) = build_resumed_server(&resume_header, resume_body);
+
+    let session_id: SessionId = parse_format_five_id(1);
+    let tab_id: TabId = parse_format_five_id(2);
+    let session = &resumed_server.session_by_id[&session_id];
+    let first_layout_tree = session.tabs[&tab_id].get_layout_tree();
+    assert_eq!(
+        list_root_resize_offsets(first_layout_tree),
+        [125_000, -125_000]
+    );
+    let layout_solve = solve_layout_with_sizing(
+        first_layout_tree,
+        Rect::from_size_at_origin(Size {
+            column_count: 80,
+            row_count: 24,
+        }),
+        resumed_server.get_pane_sizing(),
+    );
+    assert_eq!(
+        [
+            parse_format_five_id::<PaneId>(3),
+            parse_format_five_id::<PaneId>(6)
+        ]
+        .map(|pane_id| {
+            find_content_rect(&layout_solve, pane_id)
+                .expect("every pane shows content")
+                .size
+                .column_count
+        }),
+        [48, 28]
     );
 }
 
@@ -1832,6 +2056,7 @@ fn build_resume_body_with_quit(carried_quit: Option<CarriedQuit>) -> ResumeBody 
         saved_view_store: SavedViewStore::default(),
         left_running_child_process_ids: Vec::new(),
         download_offers: Vec::new(),
+        has_resize_offsets_in_cells: false,
     }
 }
 
@@ -3795,6 +4020,7 @@ fn ten_panes_with_full_history_encode_as_a_stream_of_small_pieces() {
         saved_view_store: SavedViewStore::default(),
         left_running_child_process_ids: Vec::new(),
         download_offers: Vec::new(),
+        has_resize_offsets_in_cells: false,
     };
     let resume_header = build_resume_header(SessionId::new(), Vec::new());
     let resume_file_reference = ResumeFileReference {
@@ -3893,4 +4119,66 @@ fn a_profile_session_carried_before_any_attach_keeps_its_starting_tab_and_pane()
         client.get_focused_pane_id(starting_tab_id),
         Some(starting_tab_pane_ids[1])
     );
+}
+
+#[test]
+fn migrate_format_five_keeps_cell_resize_offsets_until_the_server_converts_them() {
+    let tab_id: TabId = parse_format_five_id(2);
+    let (_, resume_body) = read_edited_format_five_fixture(|fixture_json| {
+        fixture_json["raw_body"]["session_by_id"][parse_format_five_id_text(1)]["tabs"]
+            [parse_format_five_id_text(2)]["layout"]["Split"]["weights"][0]
+            [super::migration::OLD_RESIZE_OFFSET_KEY] = serde_json::json!(5);
+    });
+    let resume_body = resume_body.expect("the edited format-5 body reads");
+
+    assert!(resume_body.has_resize_offsets_in_cells);
+    let session_id: SessionId = parse_format_five_id(1);
+    let tab = resume_body.session_by_id[&session_id]
+        .tabs
+        .get(&tab_id)
+        .expect("the first tab is present");
+    assert_eq!(list_root_resize_offsets(tab.get_layout_tree()), [5, 0]);
+}
+
+#[test]
+fn read_resume_body_renames_an_old_resize_key_in_a_format_six_body() {
+    let session_id: SessionId = parse_format_five_id(1);
+    let tab_id: TabId = parse_format_five_id(2);
+    let mut fixture_json: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/format_five.json"))
+            .expect("the format-5 fixture is JSON");
+    let raw_body = fixture_json["raw_body"].take();
+    let mut migrated_body = raw_body;
+    super::migration::migrate_resume_five_to_six(&mut migrated_body)
+        .expect("the format-5 body migrates");
+    migrated_body["download_offers"] = serde_json::json!([]);
+    migrated_body["session_by_id"][parse_format_five_id_text(1)]["tabs"]
+        [parse_format_five_id_text(2)]["layout_tree"]["Split"]["weights"][0]
+        [super::migration::OLD_RESIZE_OFFSET_KEY] = serde_json::json!(5);
+    fixture_json["raw_body"] = migrated_body;
+    fixture_json["header"]["resume_format"] = serde_json::json!(6);
+    let resume_test_directory = TempDir::new().expect("create resume test directory");
+    let resume_file_path = resume_test_directory.path().join("session.resume");
+    std::fs::write(
+        &resume_file_path,
+        serde_json::to_vec(&fixture_json).expect("the edited fixture serializes"),
+    )
+    .expect("write the edited fixture");
+    let (resume_header, raw_body) =
+        read_resume_header(&resume_file_path).expect("read the edited header");
+    assert_eq!(resume_header.resume_format, 6);
+    let resume_body =
+        read_resume_body(resume_header.resume_format, &raw_body).expect("the format-6 body reads");
+
+    assert!(resume_body.has_resize_offsets_in_cells);
+    let tab = resume_body.session_by_id[&session_id]
+        .tabs
+        .get(&tab_id)
+        .expect("the first tab is present");
+    assert_eq!(list_root_resize_offsets(tab.get_layout_tree()), [5, 0]);
+}
+
+/// The text of the format-5 fixture id with `suffix_number`.
+fn parse_format_five_id_text(suffix_number: u16) -> String {
+    format!("00000000-0000-7000-8000-abcd5000{suffix_number:04}")
 }

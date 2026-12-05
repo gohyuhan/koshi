@@ -251,15 +251,15 @@ fn spawn_session_leaving_the_commit_unanswered(
     std::thread::spawn(move || {
         let mut session_connection = session_listener.accept().expect("accept the stand-in");
         let hello_request: IpcRequest = session_connection.recv().expect("read the Hello");
-        let prepare_request: IpcRequest = session_connection
-            .recv()
-            .expect("read the Prepare behind the Hello");
         session_connection
             .send(&IpcResponse {
                 request_id: Some(hello_request.request_id),
                 answer_result: build_accepted_hello_result(),
             })
             .expect("answer the Hello");
+        let prepare_request: IpcRequest = session_connection
+            .recv()
+            .expect("read the Prepare behind the Hello");
         session_connection
             .send(&IpcResponse {
                 request_id: Some(prepare_request.request_id),

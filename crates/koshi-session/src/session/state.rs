@@ -24,7 +24,10 @@ use koshi_layout::{
     mode::LayoutMode,
     solver::{
         compute_border_inclusive_minimum, compute_minimum_size,
-        resize_delta_conversion::convert_resize_deltas_to_apply_after_preferred,
+        resize_offset_conversion::{
+            convert_cell_resize_offsets_to_apply_after_preferred,
+            convert_resize_cell_offsets_at_rect, convert_resize_cell_offsets_to_parts_per_million,
+        },
         solve_layout_with_mode, solve_layout_with_sizing, LayoutSolve, PaneSizing,
         PANE_BORDER_SIZE,
     },
@@ -443,6 +446,20 @@ impl FloatingSet {
     #[must_use]
     pub fn list_floating_panes(&self) -> &[FloatingPane] {
         &self.floating_panes
+    }
+
+    /// Rewrite each floating pane's resize offsets from a cell count to parts
+    /// per million of the cells the split distributes, at the size the pane's
+    /// tree is solved at.
+    fn convert_resize_cell_offsets_to_parts_per_million(&mut self, pane_sizing: PaneSizing) {
+        for floating_pane in &mut self.floating_panes {
+            let layout_rect = Rect::from_size_at_origin(floating_pane.get_solved_layout_size());
+            convert_resize_cell_offsets_at_rect(
+                &mut floating_pane.layout_area.layout,
+                layout_rect,
+                pane_sizing,
+            );
+        }
     }
 
     /// Every pane of every floating pane: the floating panes in the order they
@@ -1174,27 +1191,50 @@ impl Session {
         self.pane_sizing
     }
 
-    /// Rewrite the resize deltas of every tab's tree with
-    /// [`convert_resize_deltas_to_apply_after_preferred`], from the terminal
+    /// Rewrite the resize offsets of every tab's tree with
+    /// [`convert_cell_resize_offsets_to_apply_after_preferred`], from the terminal
     /// size each pane was last drawn at in `pty_size_by_pane_id`, whether or
     /// not a client views the tab. The tabs are not solved again.
     ///
     /// A tab whose carried sizes give back the rect it was drawn at solves to
-    /// those sizes at that rect. In every other tab, the `resize_delta` of each
+    /// those sizes at that rect. In every other tab, the `resize_offset_parts_per_million` of each
     /// child with a `preferred` target moves onto that child's trailing-most
     /// flexible sibling.
-    pub fn convert_resize_deltas_to_apply_after_preferred(
+    pub fn convert_cell_resize_offsets_to_apply_after_preferred(
         &mut self,
         pty_size_by_pane_id: &HashMap<PaneId, PtySize>,
         pane_sizing: PaneSizing,
     ) {
         for tab in self.tabs.values_mut() {
-            convert_resize_deltas_to_apply_after_preferred(
+            convert_cell_resize_offsets_to_apply_after_preferred(
                 &mut tab.layout_tree,
                 pty_size_by_pane_id,
                 pane_sizing,
             );
         }
+    }
+
+    /// Rewrite every tab's resize offsets with
+    /// [`convert_resize_cell_offsets_to_parts_per_million`], from a cell count
+    /// to parts per million of the cells the split distributes, from the
+    /// terminal size each pane was last drawn at in `pty_size_by_pane_id`,
+    /// whether or not a client views the tab. A tab with no measurable carried
+    /// size keeps its values. The tabs are not solved again. Then rewrite
+    /// every floating pane's tree at its solved layout size.
+    pub fn convert_resize_cell_offsets_to_parts_per_million(
+        &mut self,
+        pty_size_by_pane_id: &HashMap<PaneId, PtySize>,
+        pane_sizing: PaneSizing,
+    ) {
+        for tab in self.tabs.values_mut() {
+            convert_resize_cell_offsets_to_parts_per_million(
+                &mut tab.layout_tree,
+                pty_size_by_pane_id,
+                pane_sizing,
+            );
+        }
+        self.floating_set
+            .convert_resize_cell_offsets_to_parts_per_million(pane_sizing);
     }
 
     /// Set the pane sizing to `pane_sizing`, empty every client's kept solve of

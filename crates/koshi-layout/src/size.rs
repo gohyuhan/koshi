@@ -92,9 +92,9 @@ impl SizeConstraint {
 ///
 /// `primary_constraint` picks the distribution strategy; `minimum_cell_count` and
 /// `preferred_cell_count` overlay a
-/// floor and a target on top of any primary; `resize_delta` is the
-/// accumulated user resize in cells, applied after the primary distribution
-/// and the target on every solve, at any terminal size.
+/// floor and a target on top of any primary; `resize_offset_parts_per_million` is
+/// the accumulated user resize, applied after the primary distribution and the
+/// target on every solve, at any terminal size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SizeWeight {
     /// The distribution strategy for this child.
@@ -108,10 +108,12 @@ pub struct SizeWeight {
     /// without pushing anyone below a floor. Combinable with
     /// `minimum_cell_count`.
     pub preferred_cell_count: Option<u16>,
-    /// Accumulated user-resize offset in cells, applied after `primary_constraint`
-    /// and the `preferred_cell_count` target: a pane at `preferred 20` with a
-    /// `resize_delta` of `+5` solves to 25 cells when its sibling has the room.
-    pub resize_delta: i32,
+    /// Accumulated user-resize offset in parts per million of the cells the
+    /// split distributes among its children, applied after
+    /// `primary_constraint` and the `preferred_cell_count` target: a pane at
+    /// `preferred 20` with a share of `250000` grows by a quarter of its
+    /// split's cells when its sibling has the room.
+    pub resize_offset_parts_per_million: i32,
 }
 
 impl SizeWeight {
@@ -122,9 +124,51 @@ impl SizeWeight {
             primary_constraint,
             minimum_cell_count: None,
             preferred_cell_count: None,
-            resize_delta: 0,
+            resize_offset_parts_per_million: 0,
         }
     }
+}
+
+/// The whole-cell resize offset `resize_offset_parts_per_million` names of
+/// `available_cell_count` cells, rounded half away from zero.
+///
+/// `250000` of 80 cells → 20. `31250` of 80 cells → 3. `-31250` of 80 cells →
+/// -3.
+#[must_use]
+pub fn compute_resize_offset_cell_count(
+    resize_offset_parts_per_million: i32,
+    available_cell_count: u16,
+) -> i64 {
+    let scaled_offset =
+        i64::from(resize_offset_parts_per_million) * i64::from(available_cell_count);
+    if scaled_offset >= 0 {
+        (scaled_offset + 500_000) / 1_000_000
+    } else {
+        -((-scaled_offset + 500_000) / 1_000_000)
+    }
+}
+
+/// The share of `available_cell_count` cells `resize_offset_cell_count`
+/// stands for, in parts per million, rounded half away from zero and clamped
+/// to the `i32` range. Zero cells, or zero available cells, → 0.
+///
+/// 20 of 80 cells → `250000`. -2 of 80 cells → `-25000`.
+#[must_use]
+pub fn compute_resize_offset_parts_per_million(
+    resize_offset_cell_count: i64,
+    available_cell_count: u16,
+) -> i32 {
+    if available_cell_count == 0 {
+        return 0;
+    }
+    let scaled_offset = i128::from(resize_offset_cell_count) * 1_000_000;
+    let available_cell_count = i128::from(available_cell_count);
+    let rounded_offset = if scaled_offset >= 0 {
+        (scaled_offset + available_cell_count / 2) / available_cell_count
+    } else {
+        -((-scaled_offset + available_cell_count / 2) / available_cell_count)
+    };
+    rounded_offset.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
 }
 
 impl Default for SizeWeight {

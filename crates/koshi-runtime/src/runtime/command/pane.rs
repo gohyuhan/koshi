@@ -3,16 +3,13 @@
 //! shared pane-removal bookkeeping.
 
 use super::*;
+use koshi_core::client::compute_client_number;
 use koshi_ipc::protocol::FiredAction;
 
 /// The least exit code, read as an unsigned 32-bit number, that is a Windows
 /// NTSTATUS of error severity: `0xC0000000`, whose top two bits, the severity
 /// field, are `0b11` ([MS-ERREF] section 2.3).
 const MINIMUM_WINDOWS_ERROR_STATUS: u32 = 0xC000_0000;
-
-/// The help of the [`RejectReason::MinimumSize`] refusal of a split or a
-/// stacked pane whose tree does not fit its tab or floating pane.
-const NEW_PANE_NO_ROOM_HELP: &str = "not enough space for a new pane";
 
 /// The text the session posts as an `Error` when pane `pane_id`'s child ends
 /// with `exit_status`, or `None` when the exit posts nothing.
@@ -89,8 +86,8 @@ impl Server {
     /// the same way, judged and solved at the size the tree is solved at
     /// ([`FloatingPane::get_solved_layout_size`]); the floating pane's outer
     /// size stays as it is. A tree that does not fit is
-    /// [`RejectReason::MinimumSize`] `not enough space for a new pane`, and
-    /// nothing changes. The designated client is the source's focus client
+    /// [`RejectReason::MinimumSize`] `not enough space for a new pane in this
+    /// floating pane (<cols>x<rows>)`, and nothing changes. The designated client is the source's focus client
     /// alone ([`Self::resolve_new_pane_source`]), and
     /// [`pane_ops::commit_new_pane_in_floating_pane`] focuses the new pane for
     /// it. The floating panes' PTYs reflow at the commit
@@ -203,6 +200,7 @@ impl Server {
                 tab_id,
                 &candidate_layout_tree,
                 new_pane_target.focus_client_id,
+                new_pane_target.command_source_client_id,
                 pane_sizing,
             )?,
             LayoutAreaId::FloatingPane(floating_pane_id) => {
@@ -216,7 +214,10 @@ impl Server {
                 ) {
                     return Err(Rejection::from_reason_and_help(
                         RejectReason::MinimumSize,
-                        NEW_PANE_NO_ROOM_HELP,
+                        &format!(
+                            "not enough space for a new pane in this floating pane ({}x{})",
+                            floating_layout_size.column_count, floating_layout_size.row_count
+                        ),
                     ));
                 }
                 (floating_layout_size, new_pane_target.focus_client_id)
@@ -2916,10 +2917,9 @@ impl Server {
         tab_id: TabId,
         candidate_layout_tree: &LayoutNode,
         focus_client_id: Option<ClientId>,
+        command_source_client_id: Option<ClientId>,
         pane_sizing: PaneSizing,
     ) -> Result<(Size, Option<ClientId>), Rejection> {
-        let build_no_room_rejection =
-            || Rejection::from_reason_and_help(RejectReason::MinimumSize, NEW_PANE_NO_ROOM_HELP);
         let can_fit_candidate_layout = |tab_size: Size| {
             is_layout_within_rect(
                 candidate_layout_tree,
@@ -2927,24 +2927,71 @@ impl Server {
                 pane_sizing,
             )
         };
+        let describe_viewer = |client_id: ClientId, viewer_area: Option<Size>| -> (u64, String) {
+            let client = session
+                .clients
+                .get_client_by_id(client_id)
+                .expect("the viewer is an attached client of this session");
+            let client_number = compute_client_number(client.get_color_index());
+            let viewer_area_text = match viewer_area {
+                Some(viewer_area) => {
+                    format!("{}x{}", viewer_area.column_count, viewer_area.row_count)
+                }
+                None => "with no room to draw panes".to_string(),
+            };
+            let description = if Some(client_id) == command_source_client_id {
+                format!("this terminal ({viewer_area_text})")
+            } else {
+                format!(
+                    "the terminal of client {client_number} ({}, {viewer_area_text})",
+                    client.get_label()
+                )
+            };
+            (client_number, description)
+        };
+        let build_no_room_rejection = |failing_viewers: &[(ClientId, Option<Size>)]| {
+            let mut viewer_descriptions: Vec<(u64, String)> = failing_viewers
+                .iter()
+                .map(|&(client_id, viewer_area)| describe_viewer(client_id, viewer_area))
+                .collect();
+            viewer_descriptions.sort_by_key(|(client_number, _)| *client_number);
+            let viewer_text = viewer_descriptions
+                .into_iter()
+                .map(|(_, description)| description)
+                .collect::<Vec<_>>()
+                .join(" and ");
+            Rejection::from_reason_and_help(
+                RejectReason::MinimumSize,
+                &format!("not enough space for a new pane in {viewer_text}"),
+            )
+        };
 
         // With a designated client, every tiled viewer draws the new pane and
         // that client's zoom drops. With none, every viewer's zoom drops.
         let is_every_viewer_unzoomed = focus_client_id.is_none();
-        let mut viewer_areas: Vec<Size> = session
+        let mut viewer_areas: Vec<(ClientId, Size)> = session
             .clients
             .list_attached_clients()
             .filter(|client| client.get_active_tab_id() == tab_id)
             .filter(|client| {
                 is_every_viewer_unzoomed || client.get_layout_mode(tab_id) == LayoutMode::Tiled
             })
-            .filter_map(Client::get_pane_area)
+            .filter_map(|client| {
+                client
+                    .get_pane_area()
+                    .map(|pane_area| (client.get_client_id(), pane_area))
+            })
             .collect();
 
         if let Some(client_id) = focus_client_id {
             let designated_client = Self::require_client(session, client_id)?;
             if let Some(designated_area) = designated_client.get_pane_area() {
-                viewer_areas.push(designated_area);
+                if !viewer_areas
+                    .iter()
+                    .any(|(viewer_client_id, _)| *viewer_client_id == client_id)
+                {
+                    viewer_areas.push((client_id, designated_area));
+                }
             }
         }
 
@@ -2954,12 +3001,19 @@ impl Server {
             // tab nobody can size still has no room.
             if let Some(tab_size) = session.get_tab_size(tab_id) {
                 if !can_fit_candidate_layout(tab_size) {
-                    return Err(build_no_room_rejection());
+                    return Err(Rejection::from_reason_and_help(
+                        RejectReason::MinimumSize,
+                        &format!(
+                            "not enough space for a new pane in the terminals that view this tab \
+                             ({}x{})",
+                            tab_size.column_count, tab_size.row_count
+                        ),
+                    ));
                 }
                 return Ok((tab_size, focus_client_id));
             }
-            if focus_client_id.is_some() {
-                return Err(build_no_room_rejection());
+            if let Some(focus_client_id) = focus_client_id {
+                return Err(build_no_room_rejection(&[(focus_client_id, None)]));
             }
             // Unviewed and no designated client: default to the session's
             // sole client; reject when there are several (name one) or none.
@@ -2968,25 +3022,35 @@ impl Server {
                 "to view the new pane's tab",
                 "the new pane",
             )?;
-            let sole_client_area = sole_client
-                .get_pane_area()
-                .ok_or_else(build_no_room_rejection)?;
+            let Some(sole_client_area) = sole_client.get_pane_area() else {
+                return Err(build_no_room_rejection(&[(
+                    sole_client.get_client_id(),
+                    None,
+                )]));
+            };
             if !can_fit_candidate_layout(sole_client_area) {
-                return Err(build_no_room_rejection());
+                return Err(build_no_room_rejection(&[(
+                    sole_client.get_client_id(),
+                    Some(sole_client_area),
+                )]));
             }
             return Ok((sole_client_area, Some(sole_client.get_client_id())));
         }
 
-        for viewer_area in &viewer_areas {
-            if !can_fit_candidate_layout(*viewer_area) {
-                return Err(build_no_room_rejection());
-            }
+        let failing_viewers: Vec<(ClientId, Option<Size>)> = viewer_areas
+            .iter()
+            .copied()
+            .filter(|&(_, viewer_area)| !can_fit_candidate_layout(viewer_area))
+            .map(|(client_id, viewer_area)| (client_id, Some(viewer_area)))
+            .collect();
+        if !failing_viewers.is_empty() {
+            return Err(build_no_room_rejection(&failing_viewers));
         }
         let layout_area_size = viewer_areas
             .iter()
-            .copied()
+            .map(|&(_, viewer_area)| viewer_area)
             .reduce(Size::compute_minimum_axes)
-            .ok_or_else(build_no_room_rejection)?;
+            .expect("the viewers are not empty");
         Ok((layout_area_size, focus_client_id))
     }
 }

@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::ConnectionToken;
+use crate::protocol::{ConnectionToken, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 
 #[cfg(test)]
 mod tests;
@@ -54,6 +54,40 @@ pub enum PreviousReleaseRequestKind {
     /// Asks the session to answer, then replace its process image with the
     /// program file it started from. koshi 0.2.0 has no such request.
     Restart,
+}
+
+/// What a Hello to a koshi 0.6.0 session asks, inside the current envelope
+/// [`Envelope`](crate::wire::Envelope).
+///
+/// Example — `{"request_id":3,"request_kind":{"Hello":{"minimum_protocol_version":6,"maximum_protocol_version":6,"connection_token":"<token>","is_remote":false}}}`.
+#[derive(Debug, Serialize)]
+pub enum PreviousReleaseHelloRequestKind {
+    /// Opens the connection: the range of session protocol versions the caller
+    /// speaks, the token, and whether the caller is on another machine.
+    Hello {
+        /// The lowest session protocol version the caller speaks.
+        minimum_protocol_version: u32,
+        /// The highest session protocol version the caller speaks.
+        maximum_protocol_version: u32,
+        /// The token the session's endpoint file carries.
+        connection_token: ConnectionToken,
+        /// Whether the caller is on another machine.
+        is_remote: bool,
+    },
+}
+
+impl PreviousReleaseHelloRequestKind {
+    /// The Hello presenting `connection_token`, for the session protocol
+    /// versions this build speaks.
+    #[must_use]
+    pub fn build_hello_request(connection_token: ConnectionToken) -> Self {
+        Self::Hello {
+            minimum_protocol_version: MIN_PROTOCOL_VERSION,
+            maximum_protocol_version: PROTOCOL_VERSION,
+            connection_token,
+            is_remote: false,
+        }
+    }
 }
 
 impl PreviousReleaseRequestKind {

@@ -384,11 +384,11 @@ fn a_fixed_layout_operation_sequence_lands_on_its_exact_layout() {
             ],
             weights: vec![
                 SizeWeight {
-                    resize_delta: 5,
+                    resize_offset_parts_per_million: 62_500,
                     ..SizeWeight::default()
                 },
                 SizeWeight {
-                    resize_delta: -5,
+                    resize_offset_parts_per_million: -62_500,
                     ..SizeWeight::default()
                 },
             ],
