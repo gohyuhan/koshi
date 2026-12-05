@@ -426,6 +426,25 @@ fn rep_prints_nothing_after_a_hard_reset() {
 }
 
 #[test]
+fn rep_stops_when_the_repeat_cell_count_runs_out() {
+    let mut terminal_state = build_terminal_state(10, 2);
+    terminal_state.remaining_repeat_cell_count = 0;
+    process_terminal_bytes(&mut terminal_state, b"A");
+    process_terminal_bytes(&mut terminal_state, b"\x1b[10b");
+    assert_eq!(get_row_text(&terminal_state, 0), "AAAAAAA   ");
+    assert_eq!(terminal_state.get_active_cursor().column, 7);
+}
+
+#[test]
+fn rep_counts_a_wide_character_as_two_cells() {
+    let mut terminal_state = build_terminal_state(12, 2);
+    terminal_state.remaining_repeat_cell_count = 0;
+    process_terminal_bytes(&mut terminal_state, "你".as_bytes());
+    process_terminal_bytes(&mut terminal_state, b"\x1b[5b");
+    assert_eq!(get_row_text(&terminal_state, 0), "你 你 你 你     ");
+}
+
+#[test]
 fn rep_repeats_the_character_with_the_charset_and_pen_at_the_repeat_time() {
     let mut terminal_state = build_terminal_state(5, 2);
     process_terminal_bytes(&mut terminal_state, b"\x1b(0q\x1b[31m\x1b[2b");

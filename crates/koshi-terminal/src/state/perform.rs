@@ -532,17 +532,22 @@ impl vte::Perform for TerminalState {
                 self.get_active_cursor_mut().column = cursor_column_index;
                 self.clear_wrap_latch();
             }
-            // REP — repeat the preceding graphic character Ps times.
+            // REP — repeat the preceding graphic character Ps times, up to
+            // the remaining repeat cell count.
             'b' => {
                 let Some(last_printed_character) = self.last_printed_character else {
                     return;
                 };
-                let has_display_width = compute_character_display_width(last_printed_character)
-                    .is_some_and(|character_width| character_width > 0);
-                if !has_display_width {
+                let Some(character_cell_count) =
+                    compute_character_display_width(last_printed_character)
+                        .filter(|character_width| *character_width > 0)
+                else {
                     return;
-                }
-                for _ in 0..get_cursor_move_count(csi_parameters) {
+                };
+                let repeat_count = usize::from(get_cursor_move_count(csi_parameters))
+                    .min(self.remaining_repeat_cell_count / character_cell_count);
+                self.remaining_repeat_cell_count -= repeat_count * character_cell_count;
+                for _ in 0..repeat_count {
                     self.print(last_printed_character);
                 }
             }

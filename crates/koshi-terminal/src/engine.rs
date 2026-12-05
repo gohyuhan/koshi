@@ -1920,6 +1920,9 @@ pub(crate) fn advance_terminal_parser(
         terminal_state,
         printed_text,
     };
+    print_run_collector
+        .terminal_state
+        .refill_repeat_cell_count(terminal_bytes.len());
     parser.advance(&mut print_run_collector, terminal_bytes);
     print_run_collector.print_collected_text();
 }
