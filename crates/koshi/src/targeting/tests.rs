@@ -183,18 +183,18 @@ fn serve_discovery(runtime_directory: &Path, session_overview: SessionOverview) 
     std::thread::spawn(move || {
         let mut discovery_connection = listener.accept().expect("accept discovery");
         let hello_request: IpcRequest = discovery_connection.recv().expect("read discovery hello");
-        let discovery_request: IpcRequest =
-            discovery_connection.recv().expect("read discovery request");
         assert_eq!(
             hello_request.request_kind,
             IpcRequestKind::build_hello_request(connection_token)
         );
-        assert_eq!(discovery_request.request_kind, IpcRequestKind::Discovery);
         send_ipc_reply(
             &mut discovery_connection,
             hello_request.request_id,
             build_accepted_hello_result(),
         );
+        let discovery_request: IpcRequest =
+            discovery_connection.recv().expect("read discovery request");
+        assert_eq!(discovery_request.request_kind, IpcRequestKind::Discovery);
         send_ipc_reply(
             &mut discovery_connection,
             discovery_request.request_id,
@@ -1211,8 +1211,6 @@ fn in_session_command_naming_its_own_session_id_in_another_users_folder_routes_t
     let discovery_server_thread = std::thread::spawn(move || {
         let mut discovery_connection = listener.accept().expect("accept discovery");
         let hello_request: IpcRequest = discovery_connection.recv().expect("read discovery hello");
-        let discovery_request: IpcRequest =
-            discovery_connection.recv().expect("read discovery request");
         let IpcRequestKind::Hello {
             connection_token: presented_connection_token,
             ..
@@ -1226,6 +1224,8 @@ fn in_session_command_naming_its_own_session_id_in_another_users_folder_routes_t
             hello_request.request_id,
             build_accepted_hello_result(),
         );
+        let discovery_request: IpcRequest =
+            discovery_connection.recv().expect("read discovery request");
         send_ipc_reply(
             &mut discovery_connection,
             discovery_request.request_id,

@@ -2101,17 +2101,18 @@ fn a_resized_split_floating_pane_inserted_right_of_b_stays_nested_and_keeps_its_
         &[1, 2],
     );
     // `[vim | htop]` resized from `24/24` to `32/16` in a 48-column floating
-    // pane: the shares stay `1:1`, and the resize offsets are `+8` and `-8`.
+    // pane: the shares stay `1:1`, and the resize offsets are `+8` and `-8`,
+    // stored as `200000` and `-200000` parts per million.
     let docking_tree = LayoutNode::Split(SplitNode {
         direction: SplitDirection::Horizontal,
         children: vec![build_pane_leaf(vim_pane_id), build_pane_leaf(htop_pane_id)],
         weights: vec![
             SizeWeight {
-                resize_delta: 8,
+                resize_offset_parts_per_million: 200_000,
                 ..build_flex_weight(1)
             },
             SizeWeight {
-                resize_delta: -8,
+                resize_offset_parts_per_million: -200_000,
                 ..build_flex_weight(1)
             },
         ],

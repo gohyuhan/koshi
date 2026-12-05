@@ -130,9 +130,13 @@ fn every_migrated_field_of_each_released_fixture_survives_decoding() {
         )
         .expect("read the sessions");
         for (session_key, raw_session) in sessions {
-            let migrated_session_bytes =
-                migrate_previous_session_json(source_resume_format, &session_key, raw_session)
-                    .expect("migrate the session");
+            let migrated_session_bytes = migrate_previous_session_json(
+                source_resume_format,
+                &session_key,
+                raw_session,
+                &mut false,
+            )
+            .expect("migrate the session");
             let migrated_session: Value =
                 serde_json::from_slice(&migrated_session_bytes).expect("read the migrated session");
             let decoded_session: Session = serde_json::from_slice(&migrated_session_bytes)
@@ -1512,4 +1516,34 @@ fn step_five_names_the_missing_or_misshapen_field() {
             unexpected_result => panic!("expected a corrupt body, got {unexpected_result:?}"),
         }
     }
+}
+
+#[test]
+fn rename_cell_resize_offset_keys_renames_every_nested_key_and_reports_the_change() {
+    let mut resume_json = serde_json::json!({
+        "weights": [
+            {"resize_delta": 5, "preferred_cell_count": 20},
+            {"nested": {"resize_delta": -3}}
+        ],
+        "untouched": 1
+    });
+
+    assert!(rename_cell_resize_offset_keys(&mut resume_json));
+    assert_eq!(
+        resume_json,
+        serde_json::json!({
+            "weights": [
+                {"resize_offset_parts_per_million": 5, "preferred_cell_count": 20},
+                {"nested": {"resize_offset_parts_per_million": -3}}
+            ],
+            "untouched": 1
+        })
+    );
+}
+
+#[test]
+fn rename_cell_resize_offset_keys_reports_no_change_without_the_old_key() {
+    let mut resume_json = serde_json::json!({"weights": [{"resize_offset_parts_per_million": 5}]});
+
+    assert!(!rename_cell_resize_offset_keys(&mut resume_json));
 }

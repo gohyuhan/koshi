@@ -471,9 +471,14 @@ pub(super) fn migrate_resume_body(
         .flatten();
 
     let mut session_by_id = HashMap::with_capacity(sessions.len());
+    let mut has_resize_offsets_in_cells = false;
     for (session_key, raw_session) in sessions {
-        let migrated_session_bytes =
-            migrate_previous_session_json(source_resume_format, &session_key, raw_session)?;
+        let migrated_session_bytes = migrate_previous_session_json(
+            source_resume_format,
+            &session_key,
+            raw_session,
+            &mut has_resize_offsets_in_cells,
+        )?;
         let session_id = serde_json::from_value::<SessionId>(Value::String(session_key.clone()))
             .map_err(|parse_error| {
                 build_invalid_resume_error(format!(
@@ -566,6 +571,7 @@ pub(super) fn migrate_resume_body(
         saved_view_store,
         left_running_child_process_ids,
         download_offers: Vec::new(),
+        has_resize_offsets_in_cells,
     })
 }
 
@@ -618,6 +624,7 @@ fn migrate_previous_session_json(
     source_resume_format: u32,
     session_key: &str,
     raw_session: &RawValue,
+    has_resize_offsets_in_cells: &mut bool,
 ) -> Result<Vec<u8>, StorageError> {
     let mut opaque_byte_arrays = Vec::new();
     let mut session_json = parse_json_fragment(raw_session.get(), &mut opaque_byte_arrays)
@@ -656,10 +663,13 @@ fn migrate_previous_session_json(
         "session_by_id",
         "body",
     )?
-    .get(session_key)
+    .get_mut(session_key)
     .ok_or_else(|| {
         build_invalid_resume_error(format!("body.session_by_id.{session_key} is missing"))
     })?;
+    if rename_cell_resize_offset_keys(migrated_session) {
+        *has_resize_offsets_in_cells = true;
+    }
     let mut migrated_session_bytes = Vec::new();
     write_migrated_json(
         &mut migrated_session_bytes,
@@ -669,6 +679,62 @@ fn migrate_previous_session_json(
         },
     )?;
     Ok(migrated_session_bytes)
+}
+
+/// The key formats 5 and older, and the format 6 files of `v0.7.0`
+/// pre-releases, write each split weight's resize offset under, in whole
+/// cells.
+pub(super) const OLD_RESIZE_OFFSET_KEY: &str = "resize_delta";
+
+/// Rename every `resize_offset_parts_per_million` object key in `json_value`
+/// to `resize_delta` and return whether any key was renamed. A test builds a
+/// body of an older format with the current key and turns it into the older
+/// key with this function. Every nested object and array is visited.
+#[cfg(test)]
+pub(super) fn rename_parts_per_million_keys_to_cell_key(json_value: &mut Value) -> bool {
+    rename_json_object_keys(
+        json_value,
+        "resize_offset_parts_per_million",
+        OLD_RESIZE_OFFSET_KEY,
+    )
+}
+
+/// Rename every `resize_delta` object key in `json_value` to
+/// `resize_offset_parts_per_million` and return whether any key was renamed.
+/// Every nested object and array is visited.
+pub(super) fn rename_cell_resize_offset_keys(json_value: &mut Value) -> bool {
+    rename_json_object_keys(
+        json_value,
+        OLD_RESIZE_OFFSET_KEY,
+        "resize_offset_parts_per_million",
+    )
+}
+
+/// Rename every object key `old_key` in `json_value` to `new_key` and return
+/// whether any key was renamed. Every nested object and array is visited.
+fn rename_json_object_keys(json_value: &mut Value, old_key: &str, new_key: &str) -> bool {
+    match json_value {
+        Value::Object(fields) => {
+            let mut renamed = fields
+                .remove(old_key)
+                .map(|renamed_value| {
+                    fields.insert(new_key.to_string(), renamed_value);
+                })
+                .is_some();
+            for field_value in fields.values_mut() {
+                renamed |= rename_json_object_keys(field_value, old_key, new_key);
+            }
+            renamed
+        }
+        Value::Array(items) => {
+            let mut renamed = false;
+            for item in items {
+                renamed |= rename_json_object_keys(item, old_key, new_key);
+            }
+            renamed
+        }
+        _ => false,
+    }
 }
 
 /// Read the saved pane state `raw_pane_state`, stored under `pane_id_text` in a
@@ -1424,7 +1490,7 @@ fn migrate_resume_four_to_five(resume_body: &mut Value) -> Result<(), StorageErr
 /// saved view is not an object, or misses a field that format 5 writes, or when a client
 /// record's `color_index` is not a whole number, or its `origin` is neither
 /// `"Local"` nor `"Remote"`.
-fn migrate_resume_five_to_six(resume_body: &mut Value) -> Result<(), StorageError> {
+pub(super) fn migrate_resume_five_to_six(resume_body: &mut Value) -> Result<(), StorageError> {
     let body_fields = get_json_object(resume_body, "body")?;
     let sessions = get_required_json_field(body_fields, "session_by_id", "body")?;
     migrate_json_object_members(sessions, "body.session_by_id", |session, session_path| {

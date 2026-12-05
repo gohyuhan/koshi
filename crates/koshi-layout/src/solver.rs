@@ -20,11 +20,12 @@
 //! their floor/target) in proportion to their weights, and the sizes are
 //! repaired to sum to the axis. Preferred targets are honored next, within
 //! whatever slack flexible siblings can give. User resizes then apply as
-//! exact cell deltas, and the sizes are repaired to sum to the axis again.
-//! Finally every child is clamped up to its floor whenever the floors fit at
-//! all. A user resize moves a pane off its preferred target: a
-//! `Preferred(30)` pane over 100 columns with a resize delta of `+10` solves
-//! to 40 columns.
+//! offsets in parts per million of the split's cells, and the sizes are
+//! repaired to sum to the axis again. Finally every child is clamped up to
+//! its floor whenever the floors fit at all. A user resize moves a pane off
+//! its preferred target: a
+//! `Preferred(30)` pane over 100 columns with a resize offset of `100000`
+//! solves to 40 columns.
 //!
 //! Cells that integer division leaves over go to the *trailing* children, one
 //! each: a 101-column 50/50 split solves to 50 and 51. When no flexible child
@@ -37,8 +38,7 @@ use koshi_core::ids::PaneId;
 use serde::{Deserialize, Serialize};
 
 use crate::mode::LayoutMode;
-use crate::size::SizeConstraint;
-use crate::size::SizeWeight;
+use crate::size::{compute_resize_offset_cell_count, SizeConstraint, SizeWeight};
 use crate::tree::{LayoutNode, SplitNode};
 
 /// The smallest content size of a pane: two columns by one row. A pane's PTY
@@ -540,6 +540,17 @@ pub(crate) fn compute_directional_child_rects(
     child_rects
 }
 
+/// The cells one directional split distributes among its kept children: its
+/// axis length less one `pane_sizing.gap_cell_count` between each pair of
+/// kept children.
+pub(crate) fn compute_split_available_cell_count(
+    split: &SplitNode,
+    split_rect: Rect,
+    pane_sizing: PaneSizing,
+) -> u16 {
+    list_kept_children(split, split_rect, pane_sizing).shared_cell_count
+}
+
 /// The children of a directional split that keep a rect inside its split
 /// rect, as [`list_kept_children`] decides them.
 struct KeptChildren {
@@ -728,10 +739,10 @@ fn emit_stack_header(
 /// The passes run in this order: each child's share
 /// ([`compute_share_cell_counts`]), the sum repaired to
 /// `available_cell_count`, the `preferred` targets
-/// ([`apply_preferred_cell_counts`]), each child's `resize_delta`
-/// ([`apply_resize_deltas`]), and the floors ([`clamp_cell_counts_to_floors`]).
+/// ([`apply_preferred_cell_counts`]), each child's resize offset in cells
+/// ([`apply_resize_offsets`]), and the floors ([`clamp_cell_counts_to_floors`]).
 /// A `Preferred(30)` child beside a flexible one over 100 cells with resize
-/// deltas `+10` and `-10` solves to 40 and 60.
+/// offsets of `100000` and `-100000` solves to 40 and 60.
 ///
 /// The returned sizes sum to exactly `available_cell_count`. When the floors fit,
 /// every child also ends at or above its floor.
@@ -743,7 +754,7 @@ fn distribute_axis_cells(
     let mut child_cell_counts = compute_share_cell_counts(weights, available_cell_count);
     repair_cell_count_sum(&mut child_cell_counts, available_cell_count);
     apply_preferred_cell_counts(&mut child_cell_counts, weights, floors);
-    apply_resize_deltas(&mut child_cell_counts, weights, available_cell_count);
+    apply_resize_offsets(&mut child_cell_counts, weights, available_cell_count);
     clamp_cell_counts_to_floors(
         &mut child_cell_counts,
         weights,
@@ -825,17 +836,20 @@ fn compute_share_cell_counts(weights: &[SizeWeight], available_cell_count: u16) 
     child_cell_counts
 }
 
-/// Add each child's `resize_delta` to its cell count, clamp each result to
-/// `0..=available_cell_count`, then repair the sum to `available_cell_count`
-/// ([`repair_cell_count_sum`]).
-fn apply_resize_deltas(
+/// Add each child's resize offset, in cells, to its cell count, clamp each
+/// result to `0..=available_cell_count`, then repair the sum to
+/// `available_cell_count` ([`repair_cell_count_sum`]).
+fn apply_resize_offsets(
     child_cell_counts: &mut [u16],
     weights: &[SizeWeight],
     available_cell_count: u16,
 ) {
     for (child_index, weight) in weights.iter().enumerate() {
-        let adjusted_cell_count =
-            i64::from(child_cell_counts[child_index]) + i64::from(weight.resize_delta);
+        let adjusted_cell_count = i64::from(child_cell_counts[child_index])
+            + compute_resize_offset_cell_count(
+                weight.resize_offset_parts_per_million,
+                available_cell_count,
+            );
         child_cell_counts[child_index] =
             adjusted_cell_count.clamp(0, i64::from(available_cell_count)) as u16;
     }
@@ -1013,7 +1027,7 @@ fn repair_cell_count_sum(child_cell_counts: &mut [u16], available_cell_count: u1
     }
 }
 
-pub mod resize_delta_conversion;
+pub mod resize_offset_conversion;
 
 #[cfg(test)]
 pub(crate) mod tests;

@@ -1,5 +1,5 @@
 //! Tests for the rewrite of resize deltas laid out by the solve that applies
-//! each `resize_delta` before the `preferred` targets.
+//! each `resize_offset_parts_per_million` before the `preferred` targets.
 
 use koshi_core::geometry::{Rect, SplitDirection};
 use koshi_core::ids::PaneId;
@@ -8,10 +8,10 @@ use koshi_test_support::fixtures::build_cell_rect;
 use proptest::prelude::*;
 
 use super::*;
-use crate::size::SizeConstraint;
+use crate::size::{compute_resize_offset_cell_count, SizeConstraint};
 use crate::solver::tests::build_size_weight_strategy;
 use crate::solver::{
-    apply_preferred_cell_counts, apply_resize_deltas, clamp_cell_counts_to_floors,
+    apply_preferred_cell_counts, apply_resize_offsets, clamp_cell_counts_to_floors,
     compute_share_cell_counts, distribute_axis_cells, get_preferred_cell_count, is_flexible,
     solve_layout_with_sizing, MIN_PANE_SIZE,
 };
@@ -40,19 +40,22 @@ fn build_leaf_split(
 }
 
 /// A weight with the default share, the `preferred_cell_count` overlay
-/// `preferred_cell_count` and the `resize_delta` `resize_delta`.
-fn build_preferred_weight(preferred_cell_count: u16, resize_delta: i32) -> SizeWeight {
+/// `preferred_cell_count` and the `resize_offset_parts_per_million` `resize_offset_parts_per_million`.
+fn build_preferred_weight(
+    preferred_cell_count: u16,
+    resize_offset_parts_per_million: i32,
+) -> SizeWeight {
     SizeWeight {
         preferred_cell_count: Some(preferred_cell_count),
-        resize_delta,
+        resize_offset_parts_per_million,
         ..SizeWeight::default()
     }
 }
 
-/// A weight with the default share and the `resize_delta` `resize_delta`.
-fn build_offset_weight(resize_delta: i32) -> SizeWeight {
+/// A weight with the default share and the `resize_offset_parts_per_million` `resize_offset_parts_per_million`.
+fn build_offset_weight(resize_offset_parts_per_million: i32) -> SizeWeight {
     SizeWeight {
-        resize_delta,
+        resize_offset_parts_per_million,
         ..SizeWeight::default()
     }
 }
@@ -76,19 +79,19 @@ fn list_column_counts(
         .collect()
 }
 
-/// Each `resize_delta` of the split `layout_tree` holds at its root.
-fn list_root_resize_deltas(layout_tree: &LayoutNode) -> Vec<i32> {
+/// Each `resize_offset_parts_per_million` of the split `layout_tree` holds at its root.
+fn list_root_resize_offsets(layout_tree: &LayoutNode) -> Vec<i32> {
     let LayoutNode::Split(split) = layout_tree else {
         panic!("the tree is a split");
     };
     split
         .weights
         .iter()
-        .map(|size_weight| size_weight.resize_delta)
+        .map(|size_weight| size_weight.resize_offset_parts_per_million)
         .collect()
 }
 
-/// The sizes the solve that applies each `resize_delta` before the
+/// The sizes the solve that applies each `resize_offset_parts_per_million` before the
 /// `preferred` targets gives the kept children `weights` and `floors` describe
 /// over `shared_cell_count` cells.
 fn compute_earlier_cell_counts(
@@ -97,14 +100,24 @@ fn compute_earlier_cell_counts(
     shared_cell_count: u16,
 ) -> Vec<u16> {
     let mut earlier_cell_counts = compute_share_cell_counts(weights, shared_cell_count);
-    apply_resize_deltas(&mut earlier_cell_counts, weights, shared_cell_count);
+    let cell_weights: Vec<SizeWeight> = weights
+        .iter()
+        .map(|weight| SizeWeight {
+            resize_offset_parts_per_million: compute_resize_offset_parts_per_million(
+                i64::from(weight.resize_offset_parts_per_million),
+                shared_cell_count,
+            ),
+            ..*weight
+        })
+        .collect();
+    apply_resize_offsets(&mut earlier_cell_counts, &cell_weights, shared_cell_count);
     apply_preferred_cell_counts(&mut earlier_cell_counts, weights, floors);
     clamp_cell_counts_to_floors(&mut earlier_cell_counts, weights, floors, shared_cell_count);
     earlier_cell_counts
 }
 
 #[test]
-fn a_split_whose_two_solves_agree_keeps_its_resize_deltas() {
+fn a_split_whose_two_solves_agree_keeps_its_resize_offsets() {
     // No pane aims for a size, so both solves give 76 and 4 over 80 columns:
     // the `+60` and `-60` clamp to 80 and 0, and the floor lifts the right
     // pane to 4. Rewritten, the deltas would read `+36` and `-36`.
@@ -116,7 +129,7 @@ fn a_split_whose_two_solves_agree_keeps_its_resize_deltas() {
     ));
     let mut converted_layout_tree = layout_tree.clone();
 
-    convert_resize_deltas_at_rect(
+    convert_cell_resize_offsets_at_rect(
         &mut converted_layout_tree,
         build_cell_rect(0, 0, 80, 24),
         DEFAULT_PANE_SIZING,
@@ -130,20 +143,20 @@ fn a_pane_held_at_its_preferred_size_keeps_that_size() {
     // 80 columns share as 40 and 40. The earlier solve applied the deltas
     // first, then cut the left pane to its preferred 20: 20 and 60 either way.
     let pane_ids = [PaneId::new(), PaneId::new()];
-    for resize_delta in [10, -10] {
+    for resize_offset_parts_per_million in [10, -10] {
         let mut layout_tree = LayoutNode::Split(build_leaf_split(
             SplitDirection::Horizontal,
             &pane_ids,
             vec![
-                build_preferred_weight(20, resize_delta),
-                build_offset_weight(-resize_delta),
+                build_preferred_weight(20, resize_offset_parts_per_million),
+                build_offset_weight(-resize_offset_parts_per_million),
             ],
         ));
         let layout_area = build_cell_rect(0, 0, 80, 24);
 
-        convert_resize_deltas_at_rect(&mut layout_tree, layout_area, DEFAULT_PANE_SIZING);
+        convert_cell_resize_offsets_at_rect(&mut layout_tree, layout_area, DEFAULT_PANE_SIZING);
 
-        assert_eq!(list_root_resize_deltas(&layout_tree), [0, 0]);
+        assert_eq!(list_root_resize_offsets(&layout_tree), [0, 0]);
         assert_eq!(
             list_column_counts(&layout_tree, layout_area, &pane_ids),
             [20, 60]
@@ -168,11 +181,13 @@ fn three_panes_keep_the_sizes_the_earlier_solve_gave() {
     ));
     let layout_area = build_cell_rect(0, 0, 90, 24);
 
-    convert_resize_deltas_at_rect(&mut layout_tree, layout_area, DEFAULT_PANE_SIZING);
+    convert_cell_resize_offsets_at_rect(&mut layout_tree, layout_area, DEFAULT_PANE_SIZING);
 
-    assert_eq!(list_root_resize_deltas(&layout_tree), [50, -4, -46]);
+    assert_eq!(list_root_resize_offsets(&layout_tree), [50, -4, -46]);
+    let mut solved_layout_tree = layout_tree.clone();
+    convert_resize_cell_offsets_at_rect(&mut solved_layout_tree, layout_area, DEFAULT_PANE_SIZING);
     assert_eq!(
-        list_column_counts(&layout_tree, layout_area, &pane_ids),
+        list_column_counts(&solved_layout_tree, layout_area, &pane_ids),
         [80, 6, 4]
     );
 }
@@ -195,14 +210,18 @@ fn a_nested_split_is_rewritten_at_the_rect_its_parent_gives() {
     let mut converted_layout_tree = layout_tree.clone();
     let layout_area = build_cell_rect(0, 0, 80, 24);
 
-    convert_resize_deltas_at_rect(&mut converted_layout_tree, layout_area, DEFAULT_PANE_SIZING);
+    convert_cell_resize_offsets_at_rect(
+        &mut converted_layout_tree,
+        layout_area,
+        DEFAULT_PANE_SIZING,
+    );
 
     let LayoutNode::Split(converted_root_split) = &converted_layout_tree else {
         panic!("the tree is a split");
     };
-    assert_eq!(list_root_resize_deltas(&converted_layout_tree), [0, 0]);
+    assert_eq!(list_root_resize_offsets(&converted_layout_tree), [0, 0]);
     assert_eq!(
-        list_root_resize_deltas(&converted_root_split.children[1]),
+        list_root_resize_offsets(&converted_root_split.children[1]),
         [0, 0]
     );
     assert_eq!(
@@ -231,12 +250,12 @@ fn every_stack_member_is_rewritten_at_the_shown_members_size() {
     ));
     let layout_area = build_cell_rect(0, 0, 80, 24);
 
-    convert_resize_deltas_at_rect(&mut layout_tree, layout_area, DEFAULT_PANE_SIZING);
+    convert_cell_resize_offsets_at_rect(&mut layout_tree, layout_area, DEFAULT_PANE_SIZING);
 
     let LayoutNode::Split(stack_split) = &mut layout_tree else {
         panic!("the tree is a split");
     };
-    assert_eq!(list_root_resize_deltas(&stack_split.children[1]), [0, 0]);
+    assert_eq!(list_root_resize_offsets(&stack_split.children[1]), [0, 0]);
     stack_split.active_child_index = 1;
     assert_eq!(
         list_column_counts(&layout_tree, layout_area, &pair_pane_ids),
@@ -258,9 +277,9 @@ fn a_missing_weight_is_added_before_its_delta_is_written() {
     ));
     let layout_area = build_cell_rect(0, 0, 80, 24);
 
-    convert_resize_deltas_at_rect(&mut layout_tree, layout_area, DEFAULT_PANE_SIZING);
+    convert_cell_resize_offsets_at_rect(&mut layout_tree, layout_area, DEFAULT_PANE_SIZING);
 
-    assert_eq!(list_root_resize_deltas(&layout_tree), [0, 0]);
+    assert_eq!(list_root_resize_offsets(&layout_tree), [0, 0]);
     assert_eq!(
         list_column_counts(&layout_tree, layout_area, &pane_ids),
         [20, 60]
@@ -286,7 +305,7 @@ fn a_child_solved_to_no_cells_keeps_every_value_in_its_subtree() {
     ));
     let mut converted_layout_tree = layout_tree.clone();
 
-    convert_resize_deltas_at_rect(
+    convert_cell_resize_offsets_at_rect(
         &mut converted_layout_tree,
         build_cell_rect(0, 0, 10, 24),
         DEFAULT_PANE_SIZING,
@@ -317,7 +336,8 @@ proptest! {
         );
 
         let mut layout_tree = LayoutNode::Split(split);
-        convert_resize_deltas_at_rect(&mut layout_tree, split_rect, pane_sizing);
+        convert_cell_resize_offsets_at_rect(&mut layout_tree, split_rect, pane_sizing);
+        convert_resize_cell_offsets_at_rect(&mut layout_tree, split_rect, pane_sizing);
 
         let LayoutNode::Split(converted_split) = &layout_tree else {
             panic!("the tree is a split");
@@ -391,16 +411,16 @@ proptest! {
     #[test]
     fn a_folded_split_solves_to_the_rewritten_sizes_while_no_limit_binds(
         mut weights in proptest::collection::vec(build_size_weight_strategy(), 2..=4),
-        resize_delta_seeds in proptest::collection::vec(-20i32..=20, 3),
+        resize_offset_seeds in proptest::collection::vec(-20i32..=20, 3),
         axis_cell_count in 8u16..=200,
         gap_cell_count in 0u16..=2,
     ) {
         let last_child_index = weights.len() - 1;
         for (child_index, size_weight) in weights.iter_mut().enumerate().take(last_child_index) {
-            size_weight.resize_delta = resize_delta_seeds[child_index];
+            size_weight.resize_offset_parts_per_million = resize_offset_seeds[child_index];
         }
-        weights[last_child_index].resize_delta =
-            -resize_delta_seeds[..last_child_index].iter().sum::<i32>();
+        weights[last_child_index].resize_offset_parts_per_million =
+            -resize_offset_seeds[..last_child_index].iter().sum::<i32>();
         let pane_ids: Vec<PaneId> = weights.iter().map(|_| PaneId::new()).collect();
         let split = build_leaf_split(SplitDirection::Horizontal, &pane_ids, weights.clone());
         let split_rect = build_cell_rect(0, 0, axis_cell_count, 24);
@@ -414,7 +434,7 @@ proptest! {
         let shared_cell_count = kept_children.shared_cell_count;
 
         let mut folded_split = split.clone();
-        fold_split_preferred_resize_deltas(&mut folded_split);
+        fold_split_preferred_cell_resize_offsets(&mut folded_split);
         prop_assume!(folded_split.weights != weights);
 
         let share_cell_counts: Vec<i64> = compute_share_cell_counts(&weights, shared_cell_count)
@@ -426,7 +446,7 @@ proptest! {
             .iter()
             .zip(&weights)
             .map(|(&share_cell_count, size_weight)| {
-                share_cell_count + i64::from(size_weight.resize_delta)
+                share_cell_count + i64::from(size_weight.resize_offset_parts_per_million)
             })
             .collect();
         prop_assume!(is_every_cell_count_within_limits(&shifted_cell_counts, &vec![0; weights.len()], shared_cell_count));
@@ -442,7 +462,7 @@ proptest! {
                         .iter()
                         .zip(&folded_split.weights)
                         .map(|(&target_cell_count, size_weight)| {
-                            target_cell_count + i64::from(size_weight.resize_delta)
+                            target_cell_count + i64::from(size_weight.resize_offset_parts_per_million)
                         })
                         .collect()
                 });
@@ -451,10 +471,26 @@ proptest! {
         }));
 
         let earlier_cell_counts = compute_earlier_cell_counts(&weights, floors, shared_cell_count);
+        let folded_solver_weights: Vec<SizeWeight> = folded_split
+            .weights
+            .iter()
+            .map(|weight| SizeWeight {
+                resize_offset_parts_per_million: compute_resize_offset_parts_per_million(
+                    i64::from(weight.resize_offset_parts_per_million),
+                    shared_cell_count,
+                ),
+                ..*weight
+            })
+            .collect();
         let folded_cell_counts =
-            distribute_axis_cells(&folded_split.weights, floors, shared_cell_count);
+            distribute_axis_cells(&folded_solver_weights, floors, shared_cell_count);
         let mut converted_layout_tree = LayoutNode::Split(split);
-        convert_resize_deltas_at_rect(
+        convert_cell_resize_offsets_at_rect(
+            &mut converted_layout_tree,
+            split_rect,
+            pane_sizing,
+        );
+        convert_resize_cell_offsets_at_rect(
             &mut converted_layout_tree,
             split_rect,
             pane_sizing,
@@ -496,7 +532,7 @@ fn build_pty_size_by_pane_id(carried_sizes: &[(PaneId, u16, u16)]) -> HashMap<Pa
 }
 
 #[test]
-fn resize_deltas_that_moved_nothing_become_zero_at_the_carried_sizes() {
+fn resize_offsets_that_moved_nothing_become_zero_at_the_carried_sizes() {
     // 80 columns, the left pane aiming for 20, ten presses stored `+10` and
     // `-10`, and the panes were drawn at 20 and 60 columns: 18 and 58 inside
     // their borders. The measured tab is 80 by 24.
@@ -509,13 +545,13 @@ fn resize_deltas_that_moved_nothing_become_zero_at_the_carried_sizes() {
     let pty_size_by_pane_id =
         build_pty_size_by_pane_id(&[(pane_ids[0], 18, 22), (pane_ids[1], 58, 22)]);
 
-    convert_resize_deltas_to_apply_after_preferred(
+    convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
         &pty_size_by_pane_id,
         DEFAULT_PANE_SIZING,
     );
 
-    assert_eq!(list_root_resize_deltas(&layout_tree), [0, 0]);
+    assert_eq!(list_root_resize_offsets(&layout_tree), [0, 0]);
     assert_eq!(
         list_column_counts(&layout_tree, build_cell_rect(0, 0, 80, 24), &pane_ids),
         [20, 60]
@@ -534,13 +570,16 @@ fn three_panes_keep_the_sizes_they_were_drawn_at() {
         (pane_ids[2], 2, 22),
     ]);
 
-    convert_resize_deltas_to_apply_after_preferred(
+    convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
         &pty_size_by_pane_id,
         DEFAULT_PANE_SIZING,
     );
 
-    assert_eq!(list_root_resize_deltas(&layout_tree), [50, -4, -46]);
+    assert_eq!(
+        list_root_resize_offsets(&layout_tree),
+        [555_556, -44_444, -511_111]
+    );
     assert_eq!(
         list_column_counts(&layout_tree, build_cell_rect(0, 0, 90, 24), &pane_ids),
         [80, 6, 4]
@@ -563,13 +602,16 @@ fn a_gap_between_panes_is_part_of_the_measured_tab() {
         gap_cell_count: 2,
     };
 
-    convert_resize_deltas_to_apply_after_preferred(
+    convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
         &pty_size_by_pane_id,
         pane_sizing,
     );
 
-    assert_eq!(list_root_resize_deltas(&layout_tree), [50, -4, -46]);
+    assert_eq!(
+        list_root_resize_offsets(&layout_tree),
+        [555_556, -44_444, -511_111]
+    );
     let layout_solve =
         solve_layout_with_sizing(&layout_tree, build_cell_rect(0, 0, 94, 24), pane_sizing);
     assert_eq!(
@@ -604,7 +646,7 @@ fn a_stack_is_measured_from_its_shown_member_and_one_header_row_per_other_member
         (collapsed_pane_ids[2], 5, 5),
     ]);
 
-    convert_resize_deltas_to_apply_after_preferred(
+    convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
         &pty_size_by_pane_id,
         DEFAULT_PANE_SIZING,
@@ -614,8 +656,8 @@ fn a_stack_is_measured_from_its_shown_member_and_one_header_row_per_other_member
         panic!("the tree is a split");
     };
     assert_eq!(
-        list_root_resize_deltas(&stack_split.children[1]),
-        [50, -4, -46]
+        list_root_resize_offsets(&stack_split.children[1]),
+        [555_556, -44_444, -511_111]
     );
 }
 
@@ -659,17 +701,17 @@ fn convert_three_pane_tree(
         })
         .collect();
 
-    convert_resize_deltas_to_apply_after_preferred(
+    convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
         &pty_size_by_pane_id,
         pane_sizing,
     );
 
-    list_root_resize_deltas(&layout_tree)
+    list_root_resize_offsets(&layout_tree)
 }
 
 #[test]
-fn a_tab_that_lost_a_pane_with_no_viewer_has_its_preferred_resize_delta_folded() {
+fn a_tab_that_lost_a_pane_with_no_viewer_has_its_preferred_resize_offset_folded() {
     // The last pane shared its column with a pane that closed while no client
     // viewed the tab: it still carries 10 of the 22 rows. No rect gives the
     // three panes these sizes, and the middle pane's `-60` moves onto the
@@ -680,12 +722,12 @@ fn a_tab_that_lost_a_pane_with_no_viewer_has_its_preferred_resize_delta_folded()
             [Some((78, 22)), Some((4, 22)), Some((2, 10))],
             DEFAULT_PANE_SIZING
         ),
-        [60, 0, -60]
+        [666_667, 0, -666_667]
     );
 }
 
 #[test]
-fn a_tab_whose_last_viewer_zoomed_a_pane_has_its_preferred_resize_delta_folded() {
+fn a_tab_whose_last_viewer_zoomed_a_pane_has_its_preferred_resize_offset_folded() {
     // The zoomed first pane carries the whole 90 by 24 tab, 88 by 22, and the
     // other two their sizes from before the zoom. The measured 100 by 24 tab
     // solves the first pane to 86 columns, not 90. Rewritten there, the deltas
@@ -695,12 +737,12 @@ fn a_tab_whose_last_viewer_zoomed_a_pane_has_its_preferred_resize_delta_folded()
             [Some((88, 22)), Some((4, 22)), Some((2, 22))],
             DEFAULT_PANE_SIZING
         ),
-        [60, 0, -60]
+        [600_000, 0, -600_000]
     );
 }
 
 #[test]
-fn a_tab_with_a_pane_hidden_for_lack_of_room_has_its_preferred_resize_delta_folded() {
+fn a_tab_with_a_pane_hidden_for_lack_of_room_has_its_preferred_resize_offset_folded() {
     // A 10-column tab held the first two panes at 4 and 6 columns, 2 and 4
     // inside their borders, and hid the last pane, which still carries 48
     // columns from a wider tab. The measured 60 by 24 tab solves the first
@@ -711,20 +753,20 @@ fn a_tab_with_a_pane_hidden_for_lack_of_room_has_its_preferred_resize_delta_fold
             [Some((2, 22)), Some((4, 22)), Some((48, 22))],
             DEFAULT_PANE_SIZING
         ),
-        [60, 0, -60]
+        [1_000_000, 0, -1_000_000]
     );
 }
 
 #[test]
-fn a_tab_with_a_pane_that_carries_no_size_has_its_preferred_resize_delta_folded() {
+fn a_tab_with_a_pane_that_carries_no_size_has_its_preferred_resize_offset_folded() {
     assert_eq!(
         convert_three_pane_tree([Some((78, 22)), None, Some((2, 22))], DEFAULT_PANE_SIZING),
-        [60, 0, -60]
+        [681_818, 0, -681_818]
     );
 }
 
 #[test]
-fn a_tab_whose_panes_are_all_below_the_pane_minimum_has_its_preferred_resize_delta_folded() {
+fn a_tab_whose_panes_are_all_below_the_pane_minimum_has_its_preferred_resize_offset_folded() {
     // The panes were drawn one row high. With a 5-row pane minimum, the
     // measured 90 by 3 tab shows no pane, and the tree would keep `+60`,
     // `-60` and `0`.
@@ -737,7 +779,7 @@ fn a_tab_whose_panes_are_all_below_the_pane_minimum_has_its_preferred_resize_del
     };
     assert_eq!(
         convert_three_pane_tree([Some((78, 1)), Some((4, 1)), Some((2, 1))], pane_sizing),
-        [60, 0, -60]
+        [666_667, 0, -666_667]
     );
 }
 
@@ -766,11 +808,11 @@ fn the_fold_reaches_a_nested_split_and_every_stack_member_and_skips_a_pane_with_
         vec![
             SizeWeight {
                 preferred_cell_count: Some(10),
-                resize_delta: 4,
+                resize_offset_parts_per_million: 4,
                 ..SizeWeight::from_primary_constraint(SizeConstraint::Fixed(30))
             },
             SizeWeight {
-                resize_delta: -4,
+                resize_offset_parts_per_million: -4,
                 ..SizeWeight::from_primary_constraint(SizeConstraint::Fixed(30))
             },
         ],
@@ -783,7 +825,7 @@ fn the_fold_reaches_a_nested_split_and_every_stack_member_and_skips_a_pane_with_
         ],
     ));
 
-    convert_resize_deltas_to_apply_after_preferred(
+    convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
         &HashMap::new(),
         DEFAULT_PANE_SIZING,
@@ -796,10 +838,13 @@ fn the_fold_reaches_a_nested_split_and_every_stack_member_and_skips_a_pane_with_
         panic!("the first child is the stack");
     };
     assert_eq!(
-        list_root_resize_deltas(&folded_stack_split.children[1]),
+        list_root_resize_offsets(&folded_stack_split.children[1]),
         [0, 0]
     );
-    assert_eq!(list_root_resize_deltas(&root_split.children[1]), [4, -4]);
+    assert_eq!(
+        list_root_resize_offsets(&root_split.children[1]),
+        [500_000, -500_000]
+    );
 }
 
 #[test]
@@ -813,13 +858,13 @@ fn the_fold_adds_the_missing_weight_of_the_receiver() {
         vec![build_preferred_weight(20, 7)],
     ));
 
-    convert_resize_deltas_to_apply_after_preferred(
+    convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
         &HashMap::new(),
         DEFAULT_PANE_SIZING,
     );
 
-    assert_eq!(list_root_resize_deltas(&layout_tree), [0, 7]);
+    assert_eq!(list_root_resize_offsets(&layout_tree), [0, 875_000]);
 }
 
 /// Any layout tree of up to three levels, two or three children per split,
@@ -868,7 +913,12 @@ proptest! {
             gap_cell_count,
         };
         let mut rect_converted_layout_tree = layout_tree.clone();
-        convert_resize_deltas_at_rect(&mut rect_converted_layout_tree, tab_rect, pane_sizing);
+        convert_cell_resize_offsets_at_rect(&mut rect_converted_layout_tree, tab_rect, pane_sizing);
+        convert_resize_cell_offsets_at_rect(
+            &mut rect_converted_layout_tree,
+            tab_rect,
+            pane_sizing,
+        );
         let earlier_layout_solve =
             solve_layout_with_sizing(&rect_converted_layout_tree, tab_rect, pane_sizing);
         let pty_size_by_pane_id: HashMap<PaneId, PtySize> = list_content_rects(&earlier_layout_solve)
@@ -890,12 +940,13 @@ proptest! {
             &layout_tree,
             &pty_size_by_pane_id,
             gap_cell_count,
+            None,
             &mut measured_pane_count,
         );
         prop_assume!(measured_tab_size.is_some());
 
         let mut converted_layout_tree = layout_tree.clone();
-        convert_resize_deltas_to_apply_after_preferred(
+        convert_cell_resize_offsets_to_apply_after_preferred(
             &mut converted_layout_tree,
             &pty_size_by_pane_id,
             pane_sizing,
@@ -917,5 +968,290 @@ proptest! {
                 })
             );
         }
+    }
+}
+
+#[test]
+fn debug_preferred_case() {
+    let pane_ids = [PaneId::new(), PaneId::new()];
+    let mut layout_tree = LayoutNode::Split(build_leaf_split(
+        SplitDirection::Horizontal,
+        &pane_ids,
+        vec![build_preferred_weight(20, 10), build_offset_weight(-10)],
+    ));
+    let layout_area = build_cell_rect(0, 0, 80, 24);
+    convert_cell_resize_offsets_at_rect(&mut layout_tree, layout_area, DEFAULT_PANE_SIZING);
+    eprintln!("fields {:?}", list_root_resize_offsets(&layout_tree));
+    eprintln!(
+        "counts {:?}",
+        list_column_counts(&layout_tree, layout_area, &pane_ids)
+    );
+}
+
+#[test]
+fn a_suppressed_child_offset_is_converted_at_every_child_cell_count() {
+    // Four columns hold one minimum-width pane, not two: the second pane is
+    // suppressed, and its `+10` is still converted at the four cells the split
+    // would distribute with both children kept.
+    let pane_ids = [PaneId::new(), PaneId::new()];
+    let mut layout_tree = LayoutNode::Split(build_leaf_split(
+        SplitDirection::Horizontal,
+        &pane_ids,
+        vec![build_offset_weight(10), build_offset_weight(10)],
+    ));
+
+    convert_resize_cell_offsets_at_rect(
+        &mut layout_tree,
+        build_cell_rect(0, 0, 4, 3),
+        DEFAULT_PANE_SIZING,
+    );
+
+    assert_eq!(
+        list_root_resize_offsets(&layout_tree),
+        [2_500_000, 2_500_000]
+    );
+}
+
+#[test]
+fn a_suppressed_stack_member_offset_is_converted_at_its_minimum_rect() {
+    // The stack minimum is 4 by 4, so a 4 by 3 rect shows no member: each
+    // member subtree is converted at its own minimum rect. The pair's minimum
+    // is 8 by 3, where +10 and -10 are 1_250_000 and -1_250_000.
+    let pair_pane_ids = [PaneId::new(), PaneId::new()];
+    let pair_split = LayoutNode::Split(build_leaf_split(
+        SplitDirection::Horizontal,
+        &pair_pane_ids,
+        vec![build_offset_weight(10), build_offset_weight(-10)],
+    ));
+    let shown_pane_id = PaneId::new();
+    let mut layout_tree = LayoutNode::Split(SplitNode::with_equal_weights(
+        SplitDirection::Stacked,
+        vec![LayoutNode::Pane(shown_pane_id), pair_split],
+    ));
+
+    convert_resize_cell_offsets_at_rect(
+        &mut layout_tree,
+        build_cell_rect(0, 0, 4, 3),
+        DEFAULT_PANE_SIZING,
+    );
+
+    let LayoutNode::Split(root_split) = &layout_tree else {
+        panic!("the tree is a split");
+    };
+    let LayoutNode::Split(converted_pair_split) = &root_split.children[1] else {
+        panic!("the stack's second member is a split");
+    };
+    assert_eq!(
+        converted_pair_split
+            .weights
+            .iter()
+            .map(|size_weight| size_weight.resize_offset_parts_per_million)
+            .collect::<Vec<i32>>(),
+        [1_250_000, -1_250_000]
+    );
+}
+
+#[test]
+fn a_tab_with_no_measured_rect_converts_at_its_minimum_rect() {
+    // A carried pane of 65535 columns cannot take its two border columns, so
+    // the tab cannot be measured. The tree is converted at its 8 by 3 minimum.
+    let pane_ids = [PaneId::new(), PaneId::new()];
+    let mut layout_tree = LayoutNode::Split(build_leaf_split(
+        SplitDirection::Horizontal,
+        &pane_ids,
+        vec![build_offset_weight(10), build_offset_weight(-10)],
+    ));
+    let mut pty_size_by_pane_id = HashMap::new();
+    pty_size_by_pane_id.insert(
+        pane_ids[0],
+        PtySize {
+            column_count: u16::MAX,
+            row_count: 1,
+        },
+    );
+
+    convert_resize_cell_offsets_to_parts_per_million(
+        &mut layout_tree,
+        &pty_size_by_pane_id,
+        DEFAULT_PANE_SIZING,
+    );
+
+    assert_eq!(
+        list_root_resize_offsets(&layout_tree),
+        [1_250_000, -1_250_000]
+    );
+}
+
+/// Assert that `converted` holds the share of each of `original`'s cell offsets
+/// at the cell count its split gives it at `layout_rect`.
+fn assert_every_offset_converted_once(
+    original_layout_tree: &LayoutNode,
+    converted_layout_tree: &LayoutNode,
+    layout_rect: Rect,
+    pane_sizing: PaneSizing,
+) {
+    let (original_split, converted_split) = match (original_layout_tree, converted_layout_tree) {
+        (LayoutNode::Split(original_split), LayoutNode::Split(converted_split)) => {
+            (original_split, converted_split)
+        }
+        (LayoutNode::Pane(_), LayoutNode::Pane(_)) => return,
+        _ => panic!("the two trees have the same shape"),
+    };
+    assert_eq!(
+        original_split.children.len(),
+        converted_split.children.len()
+    );
+    let child_count = original_split.children.len();
+    let cell_offset_at = |split: &SplitNode, child_index: usize| {
+        split
+            .weights
+            .get(child_index)
+            .map_or(0, |size_weight| size_weight.resize_offset_parts_per_million)
+    };
+    match original_split.direction {
+        SplitDirection::Horizontal | SplitDirection::Vertical => {
+            let (axis_cell_count, _) = split_axis_and_cross_cell_counts(
+                layout_rect.size.column_count,
+                layout_rect.size.row_count,
+                original_split.direction == SplitDirection::Horizontal,
+            );
+            let gap_cell_total = pane_sizing
+                .gap_cell_count
+                .saturating_mul(child_count.saturating_sub(1) as u16);
+            let all_children_cell_count = axis_cell_count.saturating_sub(gap_cell_total);
+            let kept_children = list_kept_children(original_split, layout_rect, pane_sizing);
+            let child_rects =
+                compute_directional_child_rects(converted_split, layout_rect, pane_sizing);
+            for (child_index, ((original_child, converted_child), child_rect)) in original_split
+                .children
+                .iter()
+                .zip(&converted_split.children)
+                .zip(&child_rects)
+                .enumerate()
+            {
+                let available_cell_count = if kept_children.is_child_kept[child_index] {
+                    kept_children.shared_cell_count
+                } else {
+                    all_children_cell_count
+                };
+                if available_cell_count == 0 {
+                    assert_eq!(cell_offset_at(converted_split, child_index), 0);
+                } else {
+                    assert_eq!(
+                        compute_resize_offset_cell_count(
+                            cell_offset_at(converted_split, child_index),
+                            available_cell_count,
+                        ),
+                        i64::from(cell_offset_at(original_split, child_index)),
+                        "child {child_index} at {available_cell_count} cells"
+                    );
+                }
+                let subtree_rect = if child_rect.is_empty() {
+                    Rect::from_size_at_origin(compute_minimum_layout_size(
+                        original_child,
+                        pane_sizing,
+                    ))
+                } else {
+                    *child_rect
+                };
+                let child_cell_offset = cell_offset_at(original_split, child_index);
+                if available_cell_count > 0 && child_cell_offset != 0 {
+                    assert_ne!(
+                        cell_offset_at(converted_split, child_index),
+                        child_cell_offset
+                    );
+                }
+                assert_every_offset_converted_once(
+                    original_child,
+                    converted_child,
+                    subtree_rect,
+                    pane_sizing,
+                );
+            }
+        }
+        SplitDirection::Stacked => {
+            let member_rects =
+                compute_stacked_child_rects(converted_split, layout_rect, pane_sizing);
+            let shown_member_rect = member_rects.get(original_split.get_active_child_index());
+            for (member_index, (original_member, converted_member)) in original_split
+                .children
+                .iter()
+                .zip(&converted_split.children)
+                .enumerate()
+            {
+                let member_rect = member_rects[member_index];
+                let subtree_rect = match shown_member_rect {
+                    Some(shown_member_rect)
+                        if !shown_member_rect.is_empty() && !member_rect.is_empty() =>
+                    {
+                        *shown_member_rect
+                    }
+                    _ => Rect::from_size_at_origin(compute_minimum_layout_size(
+                        original_member,
+                        pane_sizing,
+                    )),
+                };
+                assert_every_offset_converted_once(
+                    original_member,
+                    converted_member,
+                    subtree_rect,
+                    pane_sizing,
+                );
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 512,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn every_offset_is_converted_once_for_any_carried_sizes(
+        layout_tree in build_layout_tree_strategy(),
+        carried_sizes in proptest::collection::vec(
+            proptest::option::of((1u16..=40u16, 1u16..=20u16)),
+            1..=8,
+        ),
+        gap_cell_count in 0u16..=2,
+    ) {
+        let pane_sizing = PaneSizing {
+            minimum_size: MIN_PANE_SIZE,
+            gap_cell_count,
+        };
+        let pane_ids = layout_tree.list_leaf_pane_ids();
+        let pty_size_by_pane_id: HashMap<PaneId, PtySize> = pane_ids
+            .iter()
+            .zip(carried_sizes)
+            .filter_map(|(&pane_id, carried_size)| {
+                carried_size.map(|(column_count, row_count)| {
+                    (pane_id, PtySize { column_count, row_count })
+                })
+            })
+            .collect();
+        let mut measured_pane_count = 0;
+        let tab_size = measure_layout_size(
+            &layout_tree,
+            &pty_size_by_pane_id,
+            gap_cell_count,
+            Some(MIN_PANE_SIZE),
+            &mut measured_pane_count,
+        )
+        .unwrap_or_else(|| compute_minimum_layout_size(&layout_tree, pane_sizing));
+        let mut converted_layout_tree = layout_tree.clone();
+        convert_resize_cell_offsets_to_parts_per_million(
+            &mut converted_layout_tree,
+            &pty_size_by_pane_id,
+            pane_sizing,
+        );
+
+        assert_every_offset_converted_once(
+            &layout_tree,
+            &converted_layout_tree,
+            Rect::from_size_at_origin(tab_size),
+            pane_sizing,
+        );
     }
 }

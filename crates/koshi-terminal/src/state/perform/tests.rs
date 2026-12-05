@@ -396,10 +396,11 @@ fn rep_prints_the_last_character_the_count_says() {
 }
 
 #[test]
-fn rep_with_a_missing_or_zero_count_prints_the_character_once() {
+fn rep_with_a_zero_count_prints_the_character_once_and_a_second_rep_prints_nothing() {
     let mut terminal_state = build_terminal_state(5, 2);
     process_terminal_bytes(&mut terminal_state, b"A\x1b[0b\x1b[b");
-    assert_eq!(get_row_text(&terminal_state, 0), "AAA  ");
+    assert_eq!(get_row_text(&terminal_state, 0), "AA   ");
+    assert_eq!(terminal_state.get_active_cursor().column, 2);
 }
 
 #[test]
@@ -437,11 +438,12 @@ fn rep_keeps_a_repeat_that_fits_a_row() {
 }
 
 #[test]
-fn rep_stops_at_one_row_of_cells() {
+fn rep_prints_across_rows_until_the_count_is_reached() {
     let mut terminal_state = build_terminal_state(6, 2);
     process_terminal_bytes(&mut terminal_state, b"A\x1b[10bB");
     assert_eq!(get_row_text(&terminal_state, 0), "AAAAAA");
-    assert_eq!(get_row_text(&terminal_state, 1), "AB    ");
+    assert_eq!(get_row_text(&terminal_state, 1), "AAAAAB");
+    assert!(terminal_state.get_active_cursor().is_wrap_pending);
 }
 
 #[test]
@@ -450,20 +452,193 @@ fn rep_counts_a_wide_character_as_two_cells() {
     process_terminal_bytes(&mut terminal_state, "你".as_bytes());
     process_terminal_bytes(&mut terminal_state, b"\x1b[5b");
     assert_eq!(get_row_text(&terminal_state, 0), "你 你 你 ");
-    assert_eq!(get_row_text(&terminal_state, 1), "你     ");
-    assert_eq!(terminal_state.get_active_cursor().column, 2);
+    assert_eq!(get_row_text(&terminal_state, 1), "你 你 你 ");
+    assert_eq!(terminal_state.get_active_cursor().column, 5);
+    assert!(terminal_state.get_active_cursor().is_wrap_pending);
 }
 
 #[test]
 fn rep_repeats_the_character_with_the_charset_and_pen_at_the_repeat_time() {
     let mut terminal_state = build_terminal_state(5, 2);
-    process_terminal_bytes(&mut terminal_state, b"\x1b(0q\x1b[31m\x1b[2b");
+    process_terminal_bytes(&mut terminal_state, b"\x1b(0\x1b[31mq\x1b[2b");
     assert_eq!(get_row_text(&terminal_state, 0), "───  ");
     let cell = terminal_state
         .get_active_grid()
         .get_cell(0, 2)
         .expect("in bounds");
     assert_eq!(cell.get_style().get_foreground_color(), Color::Indexed(1));
+}
+
+#[test]
+fn rep_prints_nothing_after_a_control_character() {
+    let mut terminal_state = build_terminal_state(5, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x08\x1b[2b");
+    assert_eq!(get_row_text(&terminal_state, 0), "A    ");
+    assert_eq!(terminal_state.get_active_cursor().column, 0);
+}
+
+#[test]
+fn rep_prints_nothing_after_a_cursor_move() {
+    let mut terminal_state = build_terminal_state(5, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1b[H\x1b[2b");
+    assert_eq!(get_row_text(&terminal_state, 0), "A    ");
+    assert_eq!(terminal_state.get_active_cursor().row, 0);
+    assert_eq!(terminal_state.get_active_cursor().column, 0);
+}
+
+#[test]
+fn rep_prints_nothing_after_an_sgr() {
+    let mut terminal_state = build_terminal_state(5, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1b[1m\x1b[2b");
+    assert_eq!(get_row_text(&terminal_state, 0), "A    ");
+    assert_eq!(terminal_state.get_active_cursor().column, 1);
+}
+
+#[test]
+fn rep_prints_nothing_after_an_osc() {
+    let mut terminal_state = build_terminal_state(5, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1b]0;title\x07\x1b[2b");
+    assert_eq!(get_row_text(&terminal_state, 0), "A    ");
+    assert_eq!(terminal_state.get_active_cursor().column, 1);
+}
+
+#[test]
+fn rep_prints_nothing_after_a_dcs() {
+    let mut terminal_state = build_terminal_state(5, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1bP1q\x1b\\\x1b[2b");
+    assert_eq!(get_row_text(&terminal_state, 0), "A    ");
+    assert_eq!(terminal_state.get_active_cursor().column, 1);
+}
+
+#[test]
+fn rep_prints_nothing_after_an_apc() {
+    let mut terminal_state = build_terminal_state(5, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1b_Gi=1;AAAA\x1b\\\x1b[2b");
+    assert_eq!(get_row_text(&terminal_state, 0), "A    ");
+    assert_eq!(terminal_state.get_active_cursor().column, 1);
+}
+
+#[test]
+fn rep_with_a_count_past_the_screen_leaves_the_screen_and_cursor_of_the_full_count() {
+    for requested_print_count in [16, 17, 18, 65535] {
+        assert_rep_matches_full_print(6, 2, |_| {}, "A", requested_print_count);
+    }
+    for requested_print_count in [25, 26, 27, 65535] {
+        assert_rep_matches_full_print(
+            7,
+            3,
+            |terminal_state| {
+                process_terminal_bytes(terminal_state, b"\x1b[2;3r");
+                process_terminal_bytes(terminal_state, b"\x1b[2;3H");
+            },
+            "A",
+            requested_print_count,
+        );
+    }
+    for requested_print_count in [7, 8, 9, 65535] {
+        assert_rep_matches_full_print(6, 2, |_| {}, "你", requested_print_count);
+    }
+    for requested_print_count in [16, 17, 18, 65535] {
+        assert_rep_matches_full_print(
+            6,
+            2,
+            |terminal_state| process_terminal_bytes(terminal_state, b"\x1b[?7l"),
+            "A",
+            requested_print_count,
+        );
+    }
+    for requested_print_count in [16, 17, 18, 65535] {
+        assert_rep_matches_full_print(
+            6,
+            2,
+            |terminal_state| print_text(terminal_state, "ABCDEF"),
+            "A",
+            requested_print_count,
+        );
+    }
+    // The cursor above a scroll region: the prints cross rows above the
+    // region before it scrolls.
+    for requested_print_count in [76, 77, 78, 200, 65535] {
+        assert_rep_matches_full_print(
+            6,
+            12,
+            |terminal_state| {
+                process_terminal_bytes(terminal_state, b"\x1b[11;12r");
+                process_terminal_bytes(terminal_state, b"\x1b[1;1H");
+            },
+            "A",
+            requested_print_count,
+        );
+    }
+    // The cursor below a scroll region: the prints climb into it.
+    for requested_print_count in [76, 77, 78, 200, 65535] {
+        assert_rep_matches_full_print(
+            6,
+            12,
+            |terminal_state| {
+                process_terminal_bytes(terminal_state, b"\x1b[1;2r");
+                process_terminal_bytes(terminal_state, b"\x1b[11;1H");
+            },
+            "A",
+            requested_print_count,
+        );
+    }
+    // DECSLRM margins with the cursor outside them: the wrap bounds are the
+    // grid's.
+    for requested_print_count in [72, 73, 74, 200, 65535] {
+        assert_rep_matches_full_print(
+            6,
+            12,
+            |terminal_state| {
+                process_terminal_bytes(terminal_state, b"\x1b[?69h");
+                process_terminal_bytes(terminal_state, b"\x1b[2;4s");
+                process_terminal_bytes(terminal_state, b"\x1b[1;6H");
+            },
+            "A",
+            requested_print_count,
+        );
+    }
+    // A wide character wider than the wrap bounds: one row per print.
+    for requested_print_count in [1, 5, 6, 7, 20, 65535] {
+        assert_rep_matches_full_print(1, 6, |_| {}, "你", requested_print_count);
+    }
+}
+
+fn assert_rep_matches_full_print(
+    column_count: u16,
+    row_count: u16,
+    configure: impl Fn(&mut TerminalState),
+    repeated_character: &str,
+    requested_print_count: usize,
+) {
+    let mut rep_terminal_state = build_terminal_state(column_count, row_count);
+    configure(&mut rep_terminal_state);
+    print_text(&mut rep_terminal_state, repeated_character);
+    process_terminal_bytes(
+        &mut rep_terminal_state,
+        format!("\x1b[{requested_print_count}b").as_bytes(),
+    );
+
+    let mut full_print_terminal_state = build_terminal_state(column_count, row_count);
+    configure(&mut full_print_terminal_state);
+    for _ in 0..=requested_print_count {
+        print_text(&mut full_print_terminal_state, repeated_character);
+    }
+
+    assert_eq!(
+        get_screen_snapshot(&rep_terminal_state),
+        get_screen_snapshot(&full_print_terminal_state),
+        "REP {requested_print_count} of {repeated_character:?} on {column_count}x{row_count}"
+    );
+}
+
+fn get_screen_snapshot(terminal_state: &TerminalState) -> (Vec<String>, u16, u16, bool) {
+    let (row_count, _) = terminal_state.get_active_grid().get_grid_dimensions();
+    let row_texts = (0..row_count)
+        .map(|row_index| get_row_text(terminal_state, row_index))
+        .collect();
+    let cursor = terminal_state.get_active_cursor();
+    (row_texts, cursor.row, cursor.column, cursor.is_wrap_pending)
 }
 
 #[test]

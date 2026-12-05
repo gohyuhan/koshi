@@ -213,6 +213,9 @@ pub struct Surface {
 /// - Each floating pane of a `Layout` answer carries `layout_tree`, its
 ///   split tree, in place of `pane_ids`. An entry without it fails to
 ///   decode. 5 carries `pane_ids` alone.
+/// - Each split weight carries `resize_offset_parts_per_million`: the user
+///   resize as parts per million of the cells the split distributes. A
+///   weight without it fails to decode. 5 carried the offset in whole cells.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A
@@ -306,9 +309,12 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// it out, which reads as `None`.
 ///
 /// The `Refused` that answers a Hello whose versions the listener does not
-/// speak carries `server_remote_protocol_versions`, the lowest and the highest
-/// version the listener speaks. A `v0.6.0` dialer ignores the field and reads
-/// the sentence, and a `v0.6.0` listener leaves it out, which reads as `None`.
+/// speak carries `refusing_server`: the lowest and the highest version the
+/// listener speaks, and the build the listener runs. A `v0.6.0` dialer ignores
+/// the field and reads the sentence. A `v0.6.0` listener and every older one
+/// sends neither this field nor `server_remote_protocol_versions`; a `v0.7.0`
+/// pre-release listener sends `server_remote_protocol_versions`, which this
+/// build reads as `None`.
 ///
 /// An Attach to a session the secret reaches that cannot be opened is refused
 /// with `the session did not answer`. A `v0.5.0` listener refuses it with
@@ -450,6 +456,13 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 ///
 /// The build being installed states which format it writes. The running server
 /// reads that answer before it commits to the swap.
+///
+/// Format 6 stores each split weight's user resize as
+/// `resize_offset_parts_per_million`, in parts per million of the cells the
+/// split distributes. A format 5 and older weight's offset, in cells, and a
+/// format 6 weight's offset from a `v0.7.0` pre-release, are converted at the
+/// size the tab was last drawn at. Format 6 also stores each pane state's
+/// `last_printed_character`.
 pub const RESUME_FORMAT: Surface = Surface {
     surface_name: "resume file format",
     minimum_version: 1,

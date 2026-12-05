@@ -197,10 +197,9 @@ fn run_before_test_deadline<GuardedAnswer: Send + 'static>(
         .expect("the call ends once its wait runs out")
 }
 
-/// Accept one caller on `listener`, read its Hello and the `Prepare` of its
-/// Restart, and answer neither, as a session that never answers would. The
-/// connection stays open until `release_receiver` hears from the test or its
-/// sender drops.
+/// Accept one caller on `listener`, read its Hello, and answer nothing, as a
+/// session that never answers would. The connection stays open until
+/// `release_receiver` hears from the test or its sender drops.
 fn spawn_session_that_never_answers(
     listener: Listener,
     release_receiver: mpsc::Receiver<()>,
@@ -208,7 +207,6 @@ fn spawn_session_that_never_answers(
     std::thread::spawn(move || {
         let mut connection = listener.accept().expect("accept the caller");
         let _hello_request: IpcRequest = connection.recv().expect("read the hello");
-        let _restart_prepare_request: IpcRequest = connection.recv().expect("read the restart");
         let _ = release_receiver.recv();
     })
 }
@@ -911,13 +909,6 @@ fn spawn_fake_session_holding_its_first_answer(
             );
 
             if connection_index == 0 {
-                let restart_prepare_request: IpcRequest =
-                    connection.recv().expect("read the restart");
-                assert_eq!(
-                    restart_prepare_request.request_kind,
-                    IpcRequestKind::Prepare(Box::new(IpcRequestKind::Restart)),
-                    "expected a Prepare of a Restart after the Hello"
-                );
                 if let Some(first_answer_barrier) = &first_answer_barrier {
                     first_answer_barrier.wait();
                 }
@@ -929,6 +920,13 @@ fn spawn_fake_session_holding_its_first_answer(
                         build_version: reported_build_version.clone(),
                         process_image_id: asked_process_image_id,
                     },
+                );
+                let restart_prepare_request: IpcRequest =
+                    connection.recv().expect("read the restart");
+                assert_eq!(
+                    restart_prepare_request.request_kind,
+                    IpcRequestKind::Prepare(Box::new(IpcRequestKind::Restart)),
+                    "expected a Prepare of a Restart after the Hello"
                 );
                 send_ipc_response(
                     &mut connection,

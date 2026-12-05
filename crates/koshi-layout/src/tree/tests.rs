@@ -763,7 +763,7 @@ fn a_stack_serializes_field_by_field() {
         "primary_constraint": { "Flex": 1 },
         "minimum_cell_count": null,
         "preferred_cell_count": null,
-        "resize_delta": 0
+        "resize_offset_parts_per_million": 0
     });
     assert_eq!(
         serde_json::to_value(&layout_tree).expect("serialize"),
@@ -787,7 +787,7 @@ fn a_deserialized_active_index_past_the_last_child_is_kept_and_clamped_on_read()
         "primary_constraint": { "Flex": 1 },
         "minimum_cell_count": null,
         "preferred_cell_count": null,
-        "resize_delta": 0
+        "resize_offset_parts_per_million": 0
     });
     let split_node: SplitNode = serde_json::from_value(json!({
         "direction": "Stacked",
@@ -809,7 +809,7 @@ fn a_split_child_wrapped_in_a_node_record_is_refused() {
         "primary_constraint": { "Flex": 1 },
         "minimum_cell_count": null,
         "preferred_cell_count": null,
-        "resize_delta": 0
+        "resize_offset_parts_per_million": 0
     });
     let split_node_deserialization_error = serde_json::from_value::<SplitNode>(json!({
         "direction": "Horizontal",

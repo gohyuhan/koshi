@@ -791,7 +791,12 @@ pane, else its focused pane in its tab.
 A pane inside a floating pane takes every pane command as a pane of a tab of
 the same size takes it. `new-pane` splits it or stacks onto it inside the
 floating pane, and the floating pane keeps its size; a split with no room is
-refused with `not enough space for a new pane`. `close-pane` closes the one
+refused with `not enough space for a new pane in this floating pane
+(<cols>x<rows>)`. A tiled split with no room names every terminal whose own
+area is too small: `not enough space for a new pane in this terminal
+(<cols>x<rows>)` for the terminal that sent the command, and `not enough space
+for a new pane in the terminal of client <number> (<label>, <cols>x<rows>)` for
+each other one. `close-pane` closes the one
 pane, and the floating pane closes with its last pane. `close-pane --all`
 closes every pane of the floating pane, and refuses a tiled pane with `<pane>
 is not in a floating pane`. `move-pane --direction` and the
@@ -2095,6 +2100,24 @@ per client is the view: one client tiled and one with a pane fullscreen give
 that tab two sets of rectangles. A tab no client is viewing prints its tree
 and no rectangles.
 
+### Pane sizes with several terminals
+
+Each terminal lays out the tab at its own pane area: its terminal minus the top
+tab bar row and the bottom hint row. A pane's program runs at the size every
+terminal that shows the pane gives it: the per-axis minimum of those sizes. A
+bigger terminal draws the rest of the pane in the theme's letterbox color. A
+pane fullscreen on a big terminal still runs at the size a smaller terminal
+shows it tiled.
+
+A resize moves a border by the same share of the split on every terminal. The
+share does not depend on the terminal that sends the resize.
+
+Example: two terminals, one 200 columns wide and one 80 columns wide, show the
+same tab with two equal panes. The user grows the right pane by 55 cells on the
+200-column terminal. That terminal then shows 45 and 155 columns. The
+80-column terminal shows the same shares: 18 and 62 columns. The program in the
+left pane runs at 18 columns.
+
 `dump-layout` prints the floating panes after the tabs, in the order the
 floating panes were created. Each floating pane line names the floating pane id,
 its panes in layout order, the size the floating pane asks for and the size it
@@ -2122,8 +2145,9 @@ default`. A floating pane of two panes side by side prints its tree as
 
 Each line under a split ends with how that child is sized, in the words a
 layout file uses: `weight 2`, `size 30` for 30 cells, or `size 60%`, then
-`min <cells>` and `preferred <cells>` when set, then `resize <cells>` after a
-user resize. Example: `pane pane-…, weight 2 min 10 resize +5`. A split whose
+`min <cells>` and `preferred <cells>` when set, then `resize <percent of
+the split>` after a user resize. Example: `pane pane-…, weight 2 min 10
+resize +6.25%`. A split whose
 weights do not number one per child says so: `horizontal split, 3 weights for
 2 children`.
 

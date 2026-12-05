@@ -451,7 +451,7 @@ impl Server {
     /// [`NEWEST_FORMAT_WITH_RESIZE_DELTAS_BEFORE_PREFERRED`] or older has every carried session's
     /// resize deltas rewritten before the first solve, with those pane sizes and the terminal
     /// sizes in `pty_size_by_pane_id`
-    /// ([`Session::convert_resize_deltas_to_apply_after_preferred`]). Each tab whose terminal
+    /// ([`Session::convert_cell_resize_offsets_to_apply_after_preferred`]). Each tab whose terminal
     /// sizes give back the rect it was last drawn at solves to those sizes there, whether or not
     /// a client views it. In every other tab, the resize delta of each child with a `preferred`
     /// target moves onto that child's trailing-most flexible sibling.
@@ -515,13 +515,21 @@ impl Server {
         server.saved_view_store = body.saved_view_store;
         server.session_by_id = body.session_by_id;
         server.restore_download_offers(body.download_offers, Instant::now());
-        if source_resume_format <= NEWEST_FORMAT_WITH_RESIZE_DELTAS_BEFORE_PREFERRED {
+        if body.has_resize_offsets_in_cells {
             let pane_sizing = server.get_pane_sizing();
             for session in server.session_by_id.values_mut() {
-                session.convert_resize_deltas_to_apply_after_preferred(
-                    &pty_size_by_pane_id,
-                    pane_sizing,
-                );
+                if source_resume_format <= NEWEST_FORMAT_WITH_RESIZE_DELTAS_BEFORE_PREFERRED {
+                    // The after-preferred rewrite ends in parts per million.
+                    session.convert_cell_resize_offsets_to_apply_after_preferred(
+                        &pty_size_by_pane_id,
+                        pane_sizing,
+                    );
+                } else {
+                    session.convert_resize_cell_offsets_to_parts_per_million(
+                        &pty_size_by_pane_id,
+                        pane_sizing,
+                    );
+                }
             }
         }
         let mut resume_events = server.update_every_session_pane_sizing();
@@ -711,6 +719,7 @@ impl Server {
             saved_view_store: std::mem::take(&mut self.saved_view_store),
             left_running_child_process_ids: Vec::new(),
             download_offers: self.list_carried_download_offers(),
+            has_resize_offsets_in_cells: false,
         };
         Some((header, resume_body))
     }

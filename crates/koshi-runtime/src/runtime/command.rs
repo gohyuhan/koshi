@@ -270,6 +270,8 @@ struct NewPaneTarget {
     source_pane_id: PaneId,
     layout_area_id: LayoutAreaId,
     focus_client_id: Option<ClientId>,
+    /// The client that issued the command, when it came from a client.
+    command_source_client_id: Option<ClientId>,
 }
 
 /// The resolved concrete target of a [`Command::NewPane`] with a floating

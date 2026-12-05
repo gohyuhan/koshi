@@ -1,7 +1,8 @@
 //! The resize transaction: move one pane border by up to a signed cell count.
 //!
 //! A resize permanently shifts cells between two siblings by updating their
-//! weights' `resize_delta`, then lets the solver re-derive geometry.
+//! weights' `resize_offset_parts_per_million`, then lets the solver re-derive
+//! geometry.
 //!
 //! The signed cell delta names the border by direction: a resize of `pane`
 //! toward `Right` by `5` moves the pane's right border outward (the pane
@@ -17,9 +18,12 @@ use koshi_core::geometry::{Direction, Rect, SplitDirection};
 use koshi_core::ids::PaneId;
 use thiserror::Error;
 
-use crate::size::SizeWeight;
+use crate::size::{
+    compute_resize_offset_cell_count, compute_resize_offset_parts_per_million, SizeWeight,
+};
 use crate::solver::{
-    compute_directional_child_rects, compute_slot_floor, compute_stacked_child_rects, PaneSizing,
+    compute_directional_child_rects, compute_slot_floor, compute_split_available_cell_count,
+    compute_stacked_child_rects, PaneSizing,
 };
 use crate::tree::{compute_split_direction, LayoutNode, SplitNode};
 
@@ -78,13 +82,16 @@ pub enum ResizeError {
 /// moves the enclosing split's border. Splits below a collapsed stack
 /// member are skipped. `layout_rect` is the rect the tree solves into.
 ///
-/// The move adds a count of resize offset cells to the receiving sibling and
-/// takes as many from the donating sibling, then solves the split again and
-/// measures how far the border moved from where it started. The candidate
+/// The move adds a count of whole cells to the receiving sibling's resize
+/// offset and takes as many from the donating sibling, then solves the split
+/// again and measures how far the border moved from where it started. Each
+/// stored offset is a share of the split's available cells, in parts per
+/// million. The candidate
 /// counts are those at which the receiver's or the donor's offset lies
-/// between minus and plus the split's axis length, at most four times that
-/// length; the solve at any other count equals the solve at the count before
-/// it. While the donor holds a cell above its floor, one more added cell
+/// between minus and plus the split's available cells, at most four times
+/// that count; the solve at any other count equals the solve at the count
+/// before it. While the donor holds a cell above its floor, one more added
+/// cell
 /// moves the border by no cell or by one cell in the asked direction. Once
 /// the donor holds no cell above its floor, it holds none at any larger
 /// count. One offset cell moves the border by no cell when a floor holds the
@@ -163,6 +170,11 @@ pub fn resize_layout_with_sizing(
             .weights
             .resize(split_node.children.len(), SizeWeight::default());
     }
+    let available_cell_count = i64::from(compute_split_available_cell_count(
+        split_node,
+        split_rect,
+        pane_sizing,
+    ));
     let donating_slot_floor = compute_slot_floor(
         split_node,
         donating_child_index,
@@ -195,23 +207,32 @@ pub fn resize_layout_with_sizing(
         (i32::from(border_cell), spare_cell_count)
     };
 
-    let starting_receiving_resize_delta =
-        i64::from(split_node.weights[receiving_child_index].resize_delta);
-    let starting_donating_resize_delta =
-        i64::from(split_node.weights[donating_child_index].resize_delta);
+    let starting_receiving_resize_offset_cell_count = compute_resize_offset_cell_count(
+        split_node.weights[receiving_child_index].resize_offset_parts_per_million,
+        available_cell_count as u16,
+    );
+    let starting_donating_resize_offset_cell_count = compute_resize_offset_cell_count(
+        split_node.weights[donating_child_index].resize_offset_parts_per_million,
+        available_cell_count as u16,
+    );
     // The receiver gains `added_cell_count` cells of offset and the donor
-    // loses as many. An offset outside the `i32` range is stored at its end.
+    // loses as many. The stored share is the cell offset at the split's
+    // available cells.
     let set_added_cell_count = |split_node: &mut SplitNode, added_cell_count: i64| {
-        split_node.weights[receiving_child_index].resize_delta =
-            (starting_receiving_resize_delta + added_cell_count)
-                .clamp(i32::MIN.into(), i32::MAX.into()) as i32;
-        split_node.weights[donating_child_index].resize_delta =
-            (starting_donating_resize_delta - added_cell_count)
-                .clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        split_node.weights[receiving_child_index].resize_offset_parts_per_million =
+            compute_resize_offset_parts_per_million(
+                starting_receiving_resize_offset_cell_count + added_cell_count,
+                available_cell_count as u16,
+            );
+        split_node.weights[donating_child_index].resize_offset_parts_per_million =
+            compute_resize_offset_parts_per_million(
+                starting_donating_resize_offset_cell_count - added_cell_count,
+                available_cell_count as u16,
+            );
     };
     // The solver clamps each share plus its offset to the cells the children
-    // share, at most `axis_cell_count`, and every share lies in that range:
-    // an offset changes the solve only inside
+    // share, at most the split's axis length, and every share lies in that
+    // range: an offset changes the solve only inside
     // `-axis_cell_count..=axis_cell_count`. The receiver's offset crosses
     // that range at the added counts in `receiving_offset_window`, the
     // donor's at those in `donating_offset_window`. Every other added count
@@ -221,10 +242,12 @@ pub fn resize_layout_with_sizing(
     } else {
         split_rect.size.row_count
     });
-    let receiving_offset_window = (1 - axis_cell_count - starting_receiving_resize_delta).max(1)
-        ..=(axis_cell_count - starting_receiving_resize_delta);
-    let donating_offset_window = (1 - axis_cell_count + starting_donating_resize_delta).max(1)
-        ..=(axis_cell_count + starting_donating_resize_delta);
+    let receiving_offset_window =
+        (1 - axis_cell_count - starting_receiving_resize_offset_cell_count).max(1)
+            ..=(axis_cell_count - starting_receiving_resize_offset_cell_count);
+    let donating_offset_window = (1 - axis_cell_count + starting_donating_resize_offset_cell_count)
+        .max(1)
+        ..=(axis_cell_count + starting_donating_resize_offset_cell_count);
     let (first_offset_window, second_offset_window) =
         if receiving_offset_window.start() <= donating_offset_window.start() {
             (receiving_offset_window, donating_offset_window)

@@ -5272,21 +5272,21 @@ fn build_preferred_middle_split(pane_ids: [PaneId; 3]) -> LayoutNode {
         SplitDirection::Horizontal,
         pane_ids.into_iter().map(LayoutNode::Pane).collect(),
     );
-    split.weights[0].resize_delta = 60;
-    split.weights[1].resize_delta = -60;
+    split.weights[0].resize_offset_parts_per_million = 60;
+    split.weights[1].resize_offset_parts_per_million = -60;
     split.weights[1].preferred_cell_count = Some(10);
     LayoutNode::Split(split)
 }
 
-/// Each `resize_delta` of the root split of tab `tab_id` in `session`.
-fn list_tab_resize_deltas(session: &Session, tab_id: TabId) -> Vec<i32> {
+/// Each `resize_offset_parts_per_million` of the root split of tab `tab_id` in `session`.
+fn list_tab_resize_offsets(session: &Session, tab_id: TabId) -> Vec<i32> {
     let LayoutNode::Split(split) = session.tabs[&tab_id].get_layout_tree() else {
         panic!("the tab holds a split");
     };
     split
         .weights
         .iter()
-        .map(|size_weight| size_weight.resize_delta)
+        .map(|size_weight| size_weight.resize_offset_parts_per_million)
         .collect()
 }
 
@@ -5338,23 +5338,23 @@ fn every_tab_is_rewritten_at_the_sizes_its_panes_carry_and_not_at_a_client_size(
     let mut pty_size_by_pane_id = build_carried_pty_sizes(&viewed_pane_ids, &[78, 4, 2], 22);
     pty_size_by_pane_id.extend(build_carried_pty_sizes(&unviewed_pane_ids, &[68, 4, 2], 22));
 
-    session.convert_resize_deltas_to_apply_after_preferred(
+    session.convert_cell_resize_offsets_to_apply_after_preferred(
         &pty_size_by_pane_id,
         PaneSizing::default(),
     );
 
     assert_eq!(
-        list_tab_resize_deltas(&session, viewed_tab_id),
-        [50, -4, -46]
+        list_tab_resize_offsets(&session, viewed_tab_id),
+        [555_556, -44_444, -511_111]
     );
     assert_eq!(
-        list_tab_resize_deltas(&session, unviewed_tab_id),
-        [44, -4, -40]
+        list_tab_resize_offsets(&session, unviewed_tab_id),
+        [550_000, -50_000, -500_000]
     );
 }
 
 #[test]
-fn a_session_with_no_client_drops_the_resize_deltas_that_moved_nothing() {
+fn a_session_with_no_client_drops_the_resize_offsets_that_moved_nothing() {
     // 80 columns, the left pane aiming for 20, ten presses stored `+10` and
     // `-10`, and the panes were drawn at 20 and 60 columns: 18 and 58 inside
     // their borders.
@@ -5366,16 +5366,16 @@ fn a_session_with_no_client_drops_the_resize_deltas_that_moved_nothing() {
         pane_ids.into_iter().map(LayoutNode::Pane).collect(),
     );
     split.weights[0].preferred_cell_count = Some(20);
-    split.weights[0].resize_delta = 10;
-    split.weights[1].resize_delta = -10;
+    split.weights[0].resize_offset_parts_per_million = 10;
+    split.weights[1].resize_offset_parts_per_million = -10;
     let _ = session.add_tab(build_tab(tab_id, "detached", 0, LayoutNode::Split(split)));
 
-    session.convert_resize_deltas_to_apply_after_preferred(
+    session.convert_cell_resize_offsets_to_apply_after_preferred(
         &build_carried_pty_sizes(&pane_ids, &[18, 58], 22),
         PaneSizing::default(),
     );
 
-    assert_eq!(list_tab_resize_deltas(&session, tab_id), [0, 0]);
+    assert_eq!(list_tab_resize_offsets(&session, tab_id), [0, 0]);
     let layout_solve = solve_layout_with_sizing(
         session.tabs[&tab_id].get_layout_tree(),
         Rect::from_size_at_origin(Size {

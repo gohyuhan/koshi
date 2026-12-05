@@ -15,7 +15,7 @@ fn default_weight_is_one_flex_share() {
     assert_eq!(weight.primary_constraint, SizeConstraint::Flex(1));
     assert_eq!(weight.minimum_cell_count, None);
     assert_eq!(weight.preferred_cell_count, None);
-    assert_eq!(weight.resize_delta, 0);
+    assert_eq!(weight.resize_offset_parts_per_million, 0);
 }
 
 #[test]
@@ -32,7 +32,7 @@ fn each_size_constraint_round_trips_as_a_size_weight() {
             primary_constraint: size_constraint,
             minimum_cell_count: None,
             preferred_cell_count: None,
-            resize_delta: 0,
+            resize_offset_parts_per_million: 0,
         });
     }
 }
@@ -43,7 +43,7 @@ fn a_size_weight_with_flex_and_overlays_round_trips() {
         primary_constraint: SizeConstraint::Flex(2),
         minimum_cell_count: Some(20),
         preferred_cell_count: Some(50),
-        resize_delta: -3,
+        resize_offset_parts_per_million: -3,
     });
 }
 
@@ -126,7 +126,7 @@ fn both_overlays_apply_to_any_primary() {
             primary_constraint: SizeConstraint::Percent(40),
             minimum_cell_count: Some(9),
             preferred_cell_count: Some(6),
-            resize_delta: 0,
+            resize_offset_parts_per_million: 0,
         }
     );
 }
@@ -156,11 +156,11 @@ fn a_weight_serializes_to_its_exact_json_shape() {
         primary_constraint: SizeConstraint::Flex(2),
         minimum_cell_count: Some(20),
         preferred_cell_count: None,
-        resize_delta: -3,
+        resize_offset_parts_per_million: -3,
     };
     assert_eq!(
         serde_json::to_string(&weight).unwrap(),
-        r#"{"primary_constraint":{"Flex":2},"minimum_cell_count":20,"preferred_cell_count":null,"resize_delta":-3}"#
+        r#"{"primary_constraint":{"Flex":2},"minimum_cell_count":20,"preferred_cell_count":null,"resize_offset_parts_per_million":-3}"#
     );
 }
 
@@ -189,23 +189,25 @@ fn each_size_constraint_serializes_as_a_tagged_object() {
 }
 
 #[test]
-fn absent_overlays_deserialize_as_none_and_resize_delta_is_required() {
-    let weight: SizeWeight =
-        serde_json::from_str(r#"{"primary_constraint":{"Flex":1},"resize_delta":0}"#).unwrap();
+fn absent_overlays_deserialize_as_none_and_resize_offset_is_required() {
+    let weight: SizeWeight = serde_json::from_str(
+        r#"{"primary_constraint":{"Flex":1},"resize_offset_parts_per_million":0}"#,
+    )
+    .unwrap();
     assert_eq!(weight, SizeWeight::default());
 
     let deserialization_error =
         serde_json::from_str::<SizeWeight>(r#"{"primary_constraint":{"Flex":1}}"#).unwrap_err();
     assert_eq!(
         deserialization_error.to_string(),
-        "missing field `resize_delta` at line 1 column 33"
+        "missing field `resize_offset_parts_per_million` at line 1 column 33"
     );
 }
 
 #[test]
 fn deserialization_keeps_out_of_range_values_as_stored() {
     let weight: SizeWeight = serde_json::from_str(
-        r#"{"primary_constraint":{"Percent":250},"minimum_cell_count":0,"preferred_cell_count":0,"resize_delta":0}"#,
+        r#"{"primary_constraint":{"Percent":250},"minimum_cell_count":0,"preferred_cell_count":0,"resize_offset_parts_per_million":0}"#,
     )
     .unwrap();
     assert_eq!(
@@ -214,7 +216,29 @@ fn deserialization_keeps_out_of_range_values_as_stored() {
             primary_constraint: SizeConstraint::Percent(250),
             minimum_cell_count: Some(0),
             preferred_cell_count: Some(0),
-            resize_delta: 0,
+            resize_offset_parts_per_million: 0,
         }
     );
+}
+
+#[test]
+fn resize_offset_round_trip_returns_every_cell_count_at_every_axis_length() {
+    for available_cell_count in [1, 2, 3, 7, 80, 200, 1000, 65535] {
+        for resize_offset_cell_count in
+            -i64::from(available_cell_count)..=i64::from(available_cell_count)
+        {
+            let resize_offset_parts_per_million = compute_resize_offset_parts_per_million(
+                resize_offset_cell_count,
+                available_cell_count,
+            );
+            assert_eq!(
+                compute_resize_offset_cell_count(
+                    resize_offset_parts_per_million,
+                    available_cell_count
+                ),
+                resize_offset_cell_count,
+                "{resize_offset_cell_count} cells of {available_cell_count}"
+            );
+        }
+    }
 }
