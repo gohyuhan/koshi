@@ -418,6 +418,14 @@ fn rep_prints_nothing_after_a_zero_width_character() {
 }
 
 #[test]
+fn rep_prints_nothing_after_a_hard_reset() {
+    let mut terminal_state = build_terminal_state(5, 2);
+    process_terminal_bytes(&mut terminal_state, b"A\x1bc\x1b[2b");
+    assert_eq!(get_row_text(&terminal_state, 0), "     ");
+    assert_eq!(terminal_state.get_active_cursor().column, 0);
+}
+
+#[test]
 fn rep_repeats_the_character_with_the_charset_and_pen_at_the_repeat_time() {
     let mut terminal_state = build_terminal_state(5, 2);
     process_terminal_bytes(&mut terminal_state, b"\x1b(0q\x1b[31m\x1b[2b");

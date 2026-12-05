@@ -212,7 +212,7 @@ pub(crate) fn repair_focus_after_pane_left(
 pub(crate) fn hand_off_suppressed_focus(
     session: &mut Session,
     tab_id: TabId,
-    previous_solves: &HashMap<ClientId, LayoutSolve>,
+    previous_solve_by_client_id: &HashMap<ClientId, LayoutSolve>,
 ) -> Vec<Event> {
     let mut repaired_client_rects: Vec<(ClientId, Rect)> = Vec::new();
     for client in session.clients.list_attached_clients() {
@@ -233,7 +233,7 @@ pub(crate) fn hand_off_suppressed_focus(
         if !client_solve.suppressed_pane_ids.contains(&focused_pane_id) {
             continue;
         }
-        let ranking_pane_rect = previous_solves
+        let ranking_pane_rect = previous_solve_by_client_id
             .get(&client.get_client_id())
             .and_then(|previous_solve| previous_solve.find_pane_rect(focused_pane_id))
             .or_else(|| client_solve.find_pane_rect(focused_pane_id))

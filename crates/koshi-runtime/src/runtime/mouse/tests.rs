@@ -39,7 +39,7 @@ use koshi_core::mouse::{MouseButton, MouseInput, MouseKind, ScrollDirection};
 use koshi_layout::mode::LayoutMode;
 use koshi_pty::error::PtyError;
 use koshi_renderer::snapshot::{CommittedRegions, Delivery, ViewerChrome};
-use koshi_renderer::{compute_clamped_pane_cell, resolve_hit_region, HitRegion};
+use koshi_renderer::{compute_clamped_pane_cell_to_grid, resolve_hit_region, HitRegion};
 use koshi_test_support::fake_pty::FakePtyBackend;
 
 fn build_runtime() -> (Server, ClientId) {
@@ -162,10 +162,11 @@ fn find_pane_content_cell(
                 screen_point,
             ) == (HitRegion::PaneContent { pane_id })
             {
-                let pane_local_cell = compute_clamped_pane_cell(
+                let pane_local_cell = compute_clamped_pane_cell_to_grid(
                     render_snapshot.build_frame_layout(ViewerChrome::default()),
                     pane_id,
                     screen_point,
+                    None,
                 )
                 .expect("local cell");
                 return (

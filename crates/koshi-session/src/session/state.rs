@@ -1214,25 +1214,25 @@ impl Session {
     #[must_use]
     pub fn update_pane_sizing(&mut self, pane_sizing: PaneSizing) -> Vec<Event> {
         self.view_changes.is_pane_sizing_changed |= self.pane_sizing != pane_sizing;
-        let previous_solves_by_tab: HashMap<TabId, HashMap<ClientId, LayoutSolve>> = self
-            .tabs
-            .keys()
-            .copied()
-            .filter_map(|tab_id| {
-                let solves = self.capture_client_solves(tab_id);
-                (!solves.is_empty()).then_some((tab_id, solves))
-            })
-            .collect();
+        let previous_solve_by_tab_id_and_client_id: HashMap<TabId, HashMap<ClientId, LayoutSolve>> =
+            self.tabs
+                .keys()
+                .copied()
+                .filter_map(|tab_id| {
+                    let solves = self.capture_client_solves(tab_id);
+                    (!solves.is_empty()).then_some((tab_id, solves))
+                })
+                .collect();
         self.pane_sizing = pane_sizing;
         let tab_ids: Vec<TabId> = self.tabs.keys().copied().collect();
         let mut emitted_events = Vec::new();
         for tab_id in tab_ids {
             self.clients.clear_own_active_tab_solves(tab_id);
-            let previous_solves = previous_solves_by_tab
+            let previous_solve_by_client_id = previous_solve_by_tab_id_and_client_id
                 .get(&tab_id)
                 .cloned()
                 .unwrap_or_default();
-            for (client_id, previous_solve) in &previous_solves {
+            for (client_id, previous_solve) in &previous_solve_by_client_id {
                 let is_solve_changed = {
                     let Some(client) = self.clients.get_client_by_id(*client_id) else {
                         continue;
@@ -1244,7 +1244,11 @@ impl Session {
                     self.view_changes.layout_changed_tab_ids.insert(tab_id);
                 }
             }
-            emitted_events.extend(hand_off_suppressed_focus(self, tab_id, &previous_solves));
+            emitted_events.extend(hand_off_suppressed_focus(
+                self,
+                tab_id,
+                &previous_solve_by_client_id,
+            ));
         }
         let previous_floating_layout_solves: Vec<(FloatingPaneId, LayoutSolve)> = self
             .floating_set
@@ -1282,8 +1286,36 @@ impl Session {
             return Vec::new();
         }
         self.clients.clear_own_active_tab_solves(tab_id);
-        let previous_solves = HashMap::new();
-        let mut emitted_events = hand_off_suppressed_focus(self, tab_id, &previous_solves);
+        let previous_solve_by_client_id = HashMap::new();
+        let mut emitted_events =
+            hand_off_suppressed_focus(self, tab_id, &previous_solve_by_client_id);
+        emitted_events.extend(self.minimize_undrawable_floating_panes());
+        emitted_events
+    }
+
+    /// Empty one client's kept solve of `tab_id` and run the focus and
+    /// floating checks of [`Session::refresh_tab_layout`] against
+    /// `previous_solve`, the solve that client held before its view changed.
+    /// Every other client keeps its solve.
+    ///
+    /// Returns the events of those checks. A tab id the session does not hold
+    /// changes nothing and returns none.
+    #[must_use]
+    pub fn refresh_tab_layout_for_client(
+        &mut self,
+        tab_id: TabId,
+        client_id: ClientId,
+        previous_solve: Option<LayoutSolve>,
+    ) -> Vec<Event> {
+        if !self.tabs.contains_key(&tab_id) {
+            return Vec::new();
+        }
+        self.clients.clear_own_active_tab_solve(client_id);
+        let previous_solve_by_client_id = previous_solve
+            .map(|previous_solve| HashMap::from([(client_id, previous_solve)]))
+            .unwrap_or_default();
+        let mut emitted_events =
+            hand_off_suppressed_focus(self, tab_id, &previous_solve_by_client_id);
         emitted_events.extend(self.minimize_undrawable_floating_panes());
         emitted_events
     }
@@ -1305,7 +1337,7 @@ impl Session {
     /// changes nothing and returns none.
     #[must_use]
     pub fn update_tab_layout(&mut self, tab_id: TabId, layout_tree: LayoutNode) -> Vec<Event> {
-        let previous_solves = self.capture_client_solves(tab_id);
+        let previous_solve_by_client_id = self.capture_client_solves(tab_id);
         let Some(tab) = self.tabs.get_mut(&tab_id) else {
             return Vec::new();
         };
@@ -1318,7 +1350,8 @@ impl Session {
             self.view_changes.layout_changed_tab_ids.insert(tab_id);
         }
         self.clients.clear_own_active_tab_solves(tab_id);
-        let mut emitted_events = hand_off_suppressed_focus(self, tab_id, &previous_solves);
+        let mut emitted_events =
+            hand_off_suppressed_focus(self, tab_id, &previous_solve_by_client_id);
         emitted_events.extend(self.minimize_undrawable_floating_panes());
         emitted_events
     }

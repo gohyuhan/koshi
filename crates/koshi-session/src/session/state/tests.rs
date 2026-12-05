@@ -4326,6 +4326,61 @@ fn a_client_viewing_another_tab_keeps_its_focus_on_a_suppressed_pane_until_it_sw
 }
 
 #[test]
+fn a_shrinking_client_hands_focus_to_the_pane_nearest_its_previous_solve() {
+    let (mut session, tab_id, [_, middle_pane_id, right_pane_id], client_id) =
+        build_three_pane_row_session();
+    let client = get_attached_client_mut(&mut session, client_id);
+    client.clear_focus_history(tab_id);
+    let _ = client.update_focused_pane(tab_id, right_pane_id);
+    let previous_solve = session
+        .clients
+        .get_client_by_id(client_id)
+        .and_then(|client| session.compute_client_solve(client, tab_id))
+        .map(|solve| solve.into_owned());
+    report_pane_area(&mut session, client_id, 9, 3);
+
+    assert_eq!(
+        session.refresh_tab_layout_for_client(tab_id, client_id, previous_solve),
+        vec![Event::PaneFocused(koshi_core::event::PaneFocused {
+            client_id,
+            tab_id: Some(tab_id),
+            pane_id: middle_pane_id,
+            previous_pane_id: Some(right_pane_id),
+        })]
+    );
+    assert_eq!(
+        session
+            .clients
+            .get_client_by_id(client_id)
+            .map(|client| client.get_focused_pane_id(tab_id)),
+        Some(Some(middle_pane_id))
+    );
+}
+
+#[test]
+fn clearing_one_clients_kept_solve_keeps_another_clients() {
+    let (mut session, tab_id, _, client_id) = build_three_pane_row_session();
+    let other_client_id = attach_viewer(&mut session, tab_id, 80, 22);
+    for viewer_id in [client_id, other_client_id] {
+        let client = session
+            .clients
+            .get_client_by_id(viewer_id)
+            .expect("attached client");
+        let _ = session.compute_client_solve(client, tab_id);
+    }
+
+    session.clients.clear_own_active_tab_solve(client_id);
+
+    let other_client = session
+        .clients
+        .get_client_by_id(other_client_id)
+        .expect("attached client");
+    assert!(other_client
+        .get_own_active_tab_solve(|| panic!("the other client's solve was cleared"))
+        .is_some());
+}
+
+#[test]
 fn a_solve_keeps_the_focus_of_a_zoomed_client_and_of_a_tab_with_every_pane_suppressed() {
     let (mut session, tab_id, [_, _, right_pane_id], client_id) = build_three_pane_row_session();
     get_attached_client_mut(&mut session, client_id).zoom_pane(tab_id, right_pane_id);

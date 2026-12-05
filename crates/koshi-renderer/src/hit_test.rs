@@ -830,22 +830,13 @@ pub fn find_pane_content_rect(frame_layout: FrameLayout<'_>, pane_id: PaneId) ->
 /// cell outside that content pulled to the nearest edge. [`None`] when the
 /// pane is not drawn this frame.
 ///
+/// Limited to `grid_size` when the pane's grid is smaller than its content
+/// rect. A point past the grid's last column or row gives that last cell, so a
+/// click in the letterbox around the grid names the nearest grid cell.
+///
 /// On a pane whose content spans columns 10–49, `screen_point.column = 70`
 /// gives column `39`, the pane's last, and `screen_point.column = 3` gives
 /// column `0`, its first.
-#[must_use]
-pub fn compute_clamped_pane_cell(
-    frame_layout: FrameLayout<'_>,
-    pane_id: PaneId,
-    screen_point: Point,
-) -> Option<Point> {
-    compute_clamped_pane_cell_to_grid(frame_layout, pane_id, screen_point, None)
-}
-
-/// [`compute_clamped_pane_cell`], limited to `grid_size` when the pane's grid is
-/// smaller than its content rect. A point past the grid's last column or row
-/// gives that last cell, so a click in the letterbox around the grid names the
-/// nearest grid cell.
 #[must_use]
 pub fn compute_clamped_pane_cell_to_grid(
     frame_layout: FrameLayout<'_>,

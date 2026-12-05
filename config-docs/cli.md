@@ -2088,12 +2088,12 @@ A pane's command arguments print as `***`; the program name stays visible.
 
 Example: a pane running `mysql -pHUNTER2` prints as `mysql ***`.
 
-Every client viewing one tab shares one set of sizes: the tab solves against
-the smallest viewing terminal on each axis, minus the top tab bar row and the
-bottom hint row. Two clients on one tab, one 80x24 and one 120x40, both print
-`viewport 80x22`. What is per client is the view: one client tiled and one with
-a pane fullscreen give that tab two sets of rectangles. A tab no client is
-viewing prints its tree and no rectangles.
+Each client viewing one tab solves the tab at its own pane area: its terminal
+minus the top tab bar row and the bottom hint row. Two clients on one tab, one
+80x24 and one 120x40, print `viewport 80x22` and `viewport 120x38`. What is
+per client is the view: one client tiled and one with a pane fullscreen give
+that tab two sets of rectangles. A tab no client is viewing prints its tree
+and no rectangles.
 
 `dump-layout` prints the floating panes after the tabs, in the order the
 floating panes were created. Each floating pane line names the floating pane id,

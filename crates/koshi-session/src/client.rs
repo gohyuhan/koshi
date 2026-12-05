@@ -1677,6 +1677,14 @@ impl ClientRegistry {
     }
 
     /// Empty the kept active tab solve ([`Client::get_own_active_tab_solve`])
+    /// of `client_id`.
+    pub(crate) fn clear_own_active_tab_solve(&mut self, client_id: ClientId) {
+        if let Some(client) = self.client_by_id.get_mut(&client_id) {
+            client.clear_own_active_tab_solve();
+        }
+    }
+
+    /// Empty the kept active tab solve ([`Client::get_own_active_tab_solve`])
     /// of every attached client whose active tab is `tab_id`.
     pub(crate) fn clear_own_active_tab_solves(&mut self, tab_id: TabId) {
         for client in self.client_by_id.values_mut() {

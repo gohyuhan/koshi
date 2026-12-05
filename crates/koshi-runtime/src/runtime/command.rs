@@ -62,7 +62,10 @@ use koshi_layout::{
         PlacementError, PlacementTarget,
     },
     resize::{resize_layout_with_sizing, ResizeError},
-    solver::{is_layout_within_rect, solve_layout_with_mode, solve_layout_with_sizing, PaneSizing},
+    solver::{
+        is_layout_within_rect, solve_layout_with_mode, solve_layout_with_sizing, LayoutSolve,
+        PaneSizing,
+    },
     tree::LayoutNode,
 };
 use koshi_pty::backend::state::{PtyBackend, UNOBSERVED_EXIT};
@@ -1055,14 +1058,12 @@ impl Server {
     /// is the **smallest** rect among the clients who actually draw X. Each
     /// viewer draws the tab with its own solve ([`Session::compute_client_solve`]):
     /// a tiled viewer opens in each stack the member its focus history picks,
-    /// and a zoomed viewer solves its zoom at the tab's solved size. A viewer
-    /// that draws X as a stack header only does not count toward X's size.
+    /// and a zoomed viewer solves its zoom at its own pane area. A viewer that
+    /// draws X as a stack header only does not count toward X's size.
     ///
     /// A client zoomed on some *other* pane draws X not at all, so it is not
-    /// one of the viewers this minimum is taken over. It still bounds X
-    /// indirectly: the tab is solved at its shared [`Session::get_tab_size`]
-    /// (the per-axis minimum pane area across every client viewing the tab,
-    /// zoomed or not), and no pane, zoomed or tiled, exceeds it.
+    /// one of the viewers this minimum is taken over, and its area does not
+    /// bound X.
     ///
     /// When exactly one client views the tab (the common case), the minimum is
     /// that client's own rect and a zoom gives its pane the whole tab.
@@ -1183,6 +1184,42 @@ impl Server {
             return;
         };
         emitted_events.extend(session.refresh_tab_layout(tab_id));
+        self.reflow_tab_pty_sizes(backend, session_id, tab_id, emitted_events);
+    }
+
+    /// Reflow a tab after one client's view changed: empty only that client's
+    /// kept solve, hand its suppressed focus on against `previous_solve`, then
+    /// resize the tab's PTYs to the rects every viewer now draws.
+    pub(crate) fn reflow_tab_after_client_view_change(
+        &mut self,
+        backend: &dyn PtyBackend,
+        session_id: SessionId,
+        tab_id: TabId,
+        client_id: ClientId,
+        previous_solve: Option<LayoutSolve>,
+        emitted_events: &mut Vec<Event>,
+    ) {
+        let Some(session) = self.session_by_id.get_mut(&session_id) else {
+            return;
+        };
+        emitted_events.extend(session.refresh_tab_layout_for_client(
+            tab_id,
+            client_id,
+            previous_solve,
+        ));
+        self.reflow_tab_pty_sizes(backend, session_id, tab_id, emitted_events);
+    }
+
+    fn reflow_tab_pty_sizes(
+        &mut self,
+        backend: &dyn PtyBackend,
+        session_id: SessionId,
+        tab_id: TabId,
+        emitted_events: &mut Vec<Event>,
+    ) {
+        let Some(session) = self.session_by_id.get_mut(&session_id) else {
+            return;
+        };
         let tab_cell_size = session.get_tab_cell_size(tab_id);
         let leaf_pane_ids = session
             .tabs

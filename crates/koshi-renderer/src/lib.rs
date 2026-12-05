@@ -22,9 +22,8 @@ mod statusline_hints;
 pub mod theme;
 
 pub use hit_test::{
-    compute_clamped_pane_cell, compute_clamped_pane_cell_to_grid, compute_tiled_pane_top_border,
-    find_first_visible_tab_index, find_pane_content_rect, resolve_hit_region, HitRegion,
-    TiledPaneTopBorder,
+    compute_clamped_pane_cell_to_grid, compute_tiled_pane_top_border, find_first_visible_tab_index,
+    find_pane_content_rect, resolve_hit_region, HitRegion, TiledPaneTopBorder,
 };
 pub use images::{
     build_image_cell_snapshot, build_image_paints, draw_image_placeholders, ImageCellSnapshot,

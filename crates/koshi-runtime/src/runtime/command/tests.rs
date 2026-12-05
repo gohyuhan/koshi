@@ -209,6 +209,33 @@ fn attach_client_with_origin(
     attach_client_record(session, client);
 }
 
+/// Attach a client with an explicit viewport size and pane area, viewing
+/// `tab_id` and optionally focused on `focused_pane_id`.
+fn attach_client_with_viewport(
+    session: &mut Session,
+    client_id: ClientId,
+    tab_id: TabId,
+    viewport_size: Size,
+    pane_area: Option<PaneArea>,
+    focused_pane_id: Option<PaneId>,
+) {
+    let mut client = Client::from_attachment(
+        client_id,
+        session.session_id,
+        SystemTime::now(),
+        viewport_size,
+        pane_area,
+        tab_id,
+        ClientOrigin::Local { is_same_user: true },
+        "C-test-client".to_string(),
+        0,
+    );
+    if let Some(focused_pane_id) = focused_pane_id {
+        client.update_focused_pane(tab_id, focused_pane_id);
+    }
+    attach_client_record(session, client);
+}
+
 /// Attach `client` to `session`, then solve the tab `client` views again with
 /// [`Session::refresh_tab_layout`].
 pub(crate) fn attach_client_record(session: &mut Session, client: Client) {
@@ -5020,6 +5047,229 @@ fn focus_from_a_clientless_source_defaults_to_the_sole_client() {
             .expect("client")
             .get_focused_pane_id(tab_id),
         Some(target_pane_id)
+    );
+}
+
+#[test]
+fn a_client_focuses_a_pane_its_own_pane_area_draws() {
+    let (mut runtime, _runtime_event_sender) = build_runtime();
+    let tab_id = TabId::new();
+    let pane_ids = [PaneId::new(), PaneId::new(), PaneId::new()];
+    let mut session = build_bare_session(SessionId::new());
+    for pane_id in pane_ids {
+        register_pane_record(&mut session, pane_id);
+    }
+    register_session_tab(&mut session, tab_id, pane_ids[0]);
+    let _ = session.update_tab_layout(
+        tab_id,
+        LayoutNode::Split(SplitNode::with_equal_weights(
+            SplitDirection::Horizontal,
+            pane_ids.iter().copied().map(LayoutNode::Pane).collect(),
+        )),
+    );
+    runtime.config.pane.minimum_column_count = 4;
+    let pane_sizing = runtime.get_pane_sizing();
+    let _ = session.update_pane_sizing(pane_sizing);
+
+    let large_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        large_client_id,
+        tab_id,
+        Size {
+            column_count: 120,
+            row_count: 42,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 120,
+            row_count: 40,
+        })),
+        Some(pane_ids[0]),
+    );
+    let small_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        small_client_id,
+        tab_id,
+        Size {
+            column_count: 9,
+            row_count: 6,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 9,
+            row_count: 4,
+        })),
+        Some(pane_ids[0]),
+    );
+    let session_id = session.session_id;
+    runtime.session_by_id.insert(session_id, session);
+
+    let (_, result) = dispatch_focus_pane(
+        &mut runtime,
+        CommandSource::from_key_binding(large_client_id),
+        FocusTarget::Pane(pane_ids[2]),
+    );
+    match result {
+        CommandResult::Ok { emitted_events, .. } => {
+            assert_eq!(list_event_names(&emitted_events), ["PaneFocused"]);
+        }
+        unexpected_result => panic!("expected Ok, got {unexpected_result:?}"),
+    }
+    assert_eq!(
+        runtime.session_by_id[&session_id]
+            .clients
+            .get_client_by_id(large_client_id)
+            .expect("client")
+            .get_focused_pane_id(tab_id),
+        Some(pane_ids[2])
+    );
+}
+
+#[test]
+fn a_new_pane_fits_every_viewer_whose_zoom_it_drops() {
+    let (mut runtime, _runtime_event_sender) = build_runtime();
+    let tab_id = TabId::new();
+    let pane_id = PaneId::new();
+    let mut session = build_bare_session(SessionId::new());
+    register_pane_record(&mut session, pane_id);
+    register_session_tab(&mut session, tab_id, pane_id);
+    runtime.config.pane.minimum_column_count = 3;
+    let pane_sizing = runtime.get_pane_sizing();
+    let _ = session.update_pane_sizing(pane_sizing);
+
+    let tiled_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        tiled_client_id,
+        tab_id,
+        Size {
+            column_count: 120,
+            row_count: 42,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 120,
+            row_count: 40,
+        })),
+        Some(pane_id),
+    );
+    let fullscreen_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        fullscreen_client_id,
+        tab_id,
+        Size {
+            column_count: 4,
+            row_count: 5,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 4,
+            row_count: 3,
+        })),
+        Some(pane_id),
+    );
+    session
+        .clients
+        .get_client_mut_by_id(fullscreen_client_id)
+        .expect("fullscreen client")
+        .zoom_pane(tab_id, pane_id);
+    let session_id = session.session_id;
+    runtime.session_by_id.insert(session_id, session);
+
+    let command_envelope = build_command_envelope(
+        CommandSource::ExternalCli {
+            session_id: Some(session_id),
+            target_client_id: None,
+        },
+        Command::NewPane(NewPaneArgs {
+            placement: NewPanePlacement::Split {
+                source_pane_id: None,
+                tab_id: Some(tab_id),
+                direction: Direction::Right,
+            },
+            ..build_new_pane_args()
+        }),
+    );
+    let command_id = command_envelope.command_id;
+    assert_eq!(
+        runtime.dispatch(command_envelope),
+        CommandResult::Rejected {
+            command_id,
+            reason: RejectReason::MinimumSize,
+            help: Some("not enough space for a new pane".to_string()),
+        }
+    );
+}
+
+#[test]
+fn a_new_pane_fits_a_fullscreen_client_that_sent_the_command() {
+    let (mut runtime, _runtime_event_sender) = build_runtime();
+    let tab_id = TabId::new();
+    let pane_id = PaneId::new();
+    let mut session = build_bare_session(SessionId::new());
+    register_pane_record(&mut session, pane_id);
+    register_session_tab(&mut session, tab_id, pane_id);
+    runtime.config.pane.minimum_column_count = 3;
+    let pane_sizing = runtime.get_pane_sizing();
+    let _ = session.update_pane_sizing(pane_sizing);
+
+    let tiled_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        tiled_client_id,
+        tab_id,
+        Size {
+            column_count: 120,
+            row_count: 42,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 120,
+            row_count: 40,
+        })),
+        Some(pane_id),
+    );
+    let fullscreen_client_id = ClientId::new();
+    attach_client_with_viewport(
+        &mut session,
+        fullscreen_client_id,
+        tab_id,
+        Size {
+            column_count: 4,
+            row_count: 5,
+        },
+        Some(PaneArea::Reported(Size {
+            column_count: 4,
+            row_count: 3,
+        })),
+        Some(pane_id),
+    );
+    session
+        .clients
+        .get_client_mut_by_id(fullscreen_client_id)
+        .expect("fullscreen client")
+        .zoom_pane(tab_id, pane_id);
+    let session_id = session.session_id;
+    runtime.session_by_id.insert(session_id, session);
+
+    let command_envelope = build_command_envelope(
+        CommandSource::from_key_binding(fullscreen_client_id),
+        Command::NewPane(NewPaneArgs {
+            placement: NewPanePlacement::Split {
+                source_pane_id: None,
+                tab_id: Some(tab_id),
+                direction: Direction::Right,
+            },
+            client_id: Some(fullscreen_client_id),
+            ..build_new_pane_args()
+        }),
+    );
+    let command_id = command_envelope.command_id;
+    assert_eq!(
+        runtime.dispatch(command_envelope),
+        CommandResult::Rejected {
+            command_id,
+            reason: RejectReason::MinimumSize,
+            help: Some("not enough space for a new pane".to_string()),
+        }
     );
 }
 
