@@ -583,6 +583,65 @@
         }
     }
 
+    # Returns the body of url as text. A failed request or a status other than
+    # 2xx stops the installation. The request has no time limit: a stalled
+    # download waits until Ctrl+C stops the script.
+    function Get-ReleaseChecksumsText([string]$url) {
+        Add-Type -AssemblyName System.Net.Http
+        $http_client = New-Object System.Net.Http.HttpClient
+        $http_client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+        $response = $null
+        $checksums_text = $null
+        $download_error = $null
+        try {
+            $response = $http_client.GetAsync($url).GetAwaiter().GetResult()
+            if ($response.IsSuccessStatusCode) {
+                $checksums_text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            } else {
+                $download_error = "HTTP $([int]$response.StatusCode) $($response.ReasonPhrase)"
+            }
+        } catch {
+            $download_error = $_.Exception.GetBaseException().Message
+        } finally {
+            if ($response) { $response.Dispose() }
+            $http_client.Dispose()
+        }
+        if ($download_error) {
+            Stop-Installation "Download failed: ${url}" $download_error
+        }
+        return $checksums_text
+    }
+
+    # Returns the SHA-256 checksum, in lowercase, of the row of checksums_text
+    # that names archive_file_name. A row is "<checksum> <file name>" with blanks
+    # between, as "shasum -a 256" writes it. No row, more than one row, a row with
+    # a third field, or a checksum that is not 64 hex digits stops the
+    # installation. Example: a row of 64 hex digits "AB12...EF" and
+    # koshi-v0.6.0-windows-amd64.zip gives "ab12...ef".
+    function Find-ReleaseArchiveChecksum([string]$checksums_text, [string]$archive_file_name) {
+        $matching_checksum = $null
+        foreach ($checksum_line in ($checksums_text -split "`n")) {
+            $checksum_fields = @($checksum_line.Trim() -split '\s+')
+            if ($checksum_fields.Count -lt 2 -or $checksum_fields[1] -cne $archive_file_name) {
+                continue
+            }
+            if ($checksum_fields.Count -ne 2) {
+                Stop-Installation "checksums.txt has a malformed row for release archive $archive_file_name"
+            }
+            if ($checksum_fields[0] -notmatch '^[0-9A-Fa-f]{64}$') {
+                Stop-Installation "checksums.txt has an invalid SHA-256 checksum for release archive $archive_file_name"
+            }
+            if ($matching_checksum) {
+                Stop-Installation "checksums.txt has multiple rows for release archive $archive_file_name"
+            }
+            $matching_checksum = $checksum_fields[0].ToLowerInvariant()
+        }
+        if (-not $matching_checksum) {
+            Stop-Installation "checksums.txt has no row for release archive $archive_file_name"
+        }
+        return $matching_checksum
+    }
+
     # Prints a line that names the koshi.exe that PATH finds, when it is not
     # koshi_path. Otherwise prints how to run koshi.
     function Show-PathCheck([string]$koshi_path) {
@@ -612,6 +671,7 @@
         # Naming convention: koshi-v{version}-windows-{arch}.zip
         $archive_file_name = "koshi-v$release_version_number-windows-$architecture_slug.zip"
         $release_archive_url = "https://github.com/gohyuhan/koshi/releases/download/$release_version/$archive_file_name"
+        $checksums_url = "https://github.com/gohyuhan/koshi/releases/download/$release_version/checksums.txt"
         Write-Note "From $release_archive_url"
 
         # Staging paths. Both names hold the process id of this run. The finally
@@ -624,9 +684,17 @@
         $install_lock = $null
         $backup_path = $null
         try {
-            # Download
+            # Read the archive's checksum from the release's checksums.txt, then
+            # download the archive and check its SHA-256 checksum before anything
+            # in it is extracted or run.
+            $release_archive_checksum = Find-ReleaseArchiveChecksum (Get-ReleaseChecksumsText $checksums_url) $archive_file_name
             Save-ReleaseArchive $release_archive_url $archive_path
             Write-StepDone "Downloaded $archive_file_name ${dim}($(Format-Megabytes (Get-Item $archive_path).Length) MB)${reset_style}"
+            $computed_archive_checksum = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive_path).Hash.ToLowerInvariant()
+            if ($computed_archive_checksum -ne $release_archive_checksum) {
+                Stop-Installation "$archive_file_name does not match checksums.txt: expected $release_archive_checksum, computed $computed_archive_checksum"
+            }
+            Write-StepDone "Checked $archive_file_name against checksums.txt"
 
             if (-not (Test-Path $installation_directory)) {
                 New-Item -ItemType Directory -Path $installation_directory | Out-Null

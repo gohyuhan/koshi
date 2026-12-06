@@ -711,6 +711,7 @@ installed_binary_path="${installation_directory}/koshi"
 archive_path=""
 response_headers_path=""
 total_byte_count=""
+release_archive_checksum=""
 
 # Prints the Content-Length of the last response in response_headers_path when
 # that response has status 200. Prints nothing before then. curl writes one
@@ -760,10 +761,48 @@ validate_staged_binary() {
   fi
 }
 
+# Sets release_archive_checksum to the SHA-256 checksum, in lowercase, of the
+# row of the checksums file at checksums_path that names archive_file_name. A
+# row is "<checksum> <file name>" with blanks between, as "shasum -a 256"
+# writes it. No row, more than one row, a row with a third field, or a
+# checksum that is not 64 hex digits logs the problem and ends the script with
+# status 1. Example: a row of 64 hex digits "AB12...EF" and
+# koshi-v0.6.0-linux-amd64.tar.gz gives "ab12...ef".
+find_release_archive_checksum() {
+  local checksums_path=$1 archive_file_name=$2 checksum_row_result
+
+  checksum_row_result=$(awk -v archive_file_name="${archive_file_name}" '
+    { sub(/\r$/, "") }
+    $2 == archive_file_name && problem == "" {
+      if (NF != 2) {
+        problem = "a malformed row"
+      } else if (length($1) != 64 || $1 !~ /^[0-9A-Fa-f]+$/) {
+        problem = "an invalid SHA-256 checksum"
+      } else if (checksum != "") {
+        problem = "multiple rows"
+      } else {
+        checksum = tolower($1)
+      }
+    }
+    END {
+      if (problem == "" && checksum == "") problem = "no row"
+      if (problem != "") print "problem " problem
+      else print "checksum " checksum
+    }' "${checksums_path}")
+  case "${checksum_row_result}" in
+  "checksum "*) release_archive_checksum=${checksum_row_result#checksum } ;;
+  *)
+    log_error "checksums.txt has ${checksum_row_result#problem } for release archive ${archive_file_name}"
+    exit 1
+    ;;
+  esac
+}
+
 install_on_linux() {
   local architecture_name architecture_slug installed_version_line
   local existing_koshi_path needs_sudo=false download_status
   local archive_file_name release_archive_url binary_path archive_megabytes
+  local checksums_url checksums_path computed_archive_checksum
 
   # Detect Architecture
   architecture_name="$(uname -m)"
@@ -778,6 +817,10 @@ install_on_linux() {
 
   show_logo
   show_title
+  if ! command -v sha256sum >/dev/null 2>&1; then
+    log_error "sha256sum is not installed. The installer checks the release archive with it."
+    exit 1
+  fi
   print_note "koshi ${release_version_number} for linux-${architecture_slug}"
   printf '\n'
 
@@ -827,11 +870,22 @@ install_on_linux() {
   # Naming convention: koshi-v{version}-linux-{arch}.tar.gz
   archive_file_name="koshi-v${release_version_number}-linux-${architecture_slug}.tar.gz"
   release_archive_url="https://github.com/gohyuhan/koshi/releases/download/${release_version}/${archive_file_name}"
+  checksums_url="https://github.com/gohyuhan/koshi/releases/download/${release_version}/checksums.txt"
   print_note "From ${release_archive_url}"
+
+  # Download the release's checksums.txt and read the archive's checksum from
+  # it before the archive downloads.
+  staging_directory=$(mktemp -d)
+  checksums_path="${staging_directory}/checksums.txt"
+  if ! curl -fsSL "${checksums_url}" -o "${checksums_path}" 2>"${staging_directory}/download-error"; then
+    log_error "Download failed: ${checksums_url}"
+    sed 's/^/    /' "${staging_directory}/download-error" >&2
+    exit 1
+  fi
+  find_release_archive_checksum "${checksums_path}" "${archive_file_name}"
 
   # Download in the background. The progress line reads the bytes on disk
   # and the size in the response headers.
-  staging_directory=$(mktemp -d)
   archive_path="${staging_directory}/${archive_file_name}"
   response_headers_path="${staging_directory}/response-headers"
   curl -fsSL -D "${response_headers_path}" "${release_archive_url}" \
@@ -852,6 +906,15 @@ install_on_linux() {
   fi
   format_megabytes "$(wc -c <"${archive_path}")" archive_megabytes
   print_step_done "Downloaded ${archive_file_name} ${dim}(${archive_megabytes} MB)${reset_style}"
+
+  # Check the archive's SHA-256 checksum against checksums.txt before anything
+  # in it is extracted or run.
+  computed_archive_checksum=$(sha256sum "${archive_path}" | awk '{ print tolower($1) }')
+  if [ "${computed_archive_checksum}" != "${release_archive_checksum}" ]; then
+    log_error "${archive_file_name} does not match checksums.txt: expected ${release_archive_checksum}, computed ${computed_archive_checksum}"
+    exit 1
+  fi
+  print_step_done "Checked ${archive_file_name} against checksums.txt"
 
   # Extract
   tar -xzf "${archive_path}" -C "${staging_directory}"

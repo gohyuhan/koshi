@@ -2817,6 +2817,63 @@ fn run_install_ps1_version_check(printed_line: &str) -> String {
 
 #[cfg(windows)]
 #[test]
+fn install_ps1_reads_the_archive_checksum_as_koshi_update_reads_it() {
+    let test_directory = Builder::new()
+        .prefix("koshi-test-")
+        .tempdir()
+        .expect("test directory");
+    let checksums_path = test_directory.path().join("checksums.txt");
+    let escaped_checksums_path = checksums_path.display().to_string().replace('\'', "''");
+    let function_lines = list_install_script_function_lines(
+        include_str!("../../../../install.ps1"),
+        "    function Find-ReleaseArchiveChecksum([string]$checksums_text, [string]$archive_file_name) {",
+        "    }",
+    )
+    .join("\n");
+    let lookup_script_path = test_directory.path().join("checksum-lookup.ps1");
+    fs::write(
+        &lookup_script_path,
+        format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             function Stop-Installation([string]$message, [string]$detail) {{ throw $message }}\n\
+             {function_lines}\n\
+             try {{\n\
+             Find-ReleaseArchiveChecksum ([System.IO.File]::ReadAllText('{escaped_checksums_path}')) '{TEST_ARCHIVE_FILE_NAME}'\n\
+             }} catch {{\n\
+             'error: ' + $_.Exception.Message\n\
+             }}\n"
+        ),
+    )
+    .expect("write the checksum lookup script");
+
+    for checksums_text in list_test_checksums_texts() {
+        fs::write(&checksums_path, &checksums_text).expect("write checksums.txt");
+        let powershell_output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&lookup_script_path)
+            .output()
+            .expect("run Windows PowerShell");
+
+        let expected_output = match find_release_checksum(&checksums_text, TEST_ARCHIVE_FILE_NAME) {
+            Ok(archive_checksum) => archive_checksum,
+            Err(checksum_error) => format!("error: {checksum_error}"),
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&powershell_output.stdout).trim(),
+            expected_output,
+            "{checksums_text:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn the_install_ps1_version_check_passes_a_koshi_that_prints_the_release_version() {
     assert_eq!(run_install_ps1_version_check("koshi 9.9.9"), "installed");
 }
@@ -3929,21 +3986,104 @@ const INSTALL_SH_SIGNAL_TRAP_LINE: &str = "trap 'exit 1' HUP INT TERM";
 /// deletes the staged copy and the staging directory.
 const INSTALL_SH_CLEANUP_TRAP_LINE: &str = "trap clean_up_installation EXIT";
 
-/// The lines of `install.sh` that define `clean_up_installation`, from
-/// `clean_up_installation() {` through its closing `}`.
-#[cfg(unix)]
-fn list_install_sh_cleanup_function_lines() -> Vec<&'static str> {
-    let install_script_lines: Vec<&'static str> =
-        include_str!("../../../../install.sh").lines().collect();
+/// The lines of `install_script` from the line `first_line` through the first
+/// line `closing_line` after it: `clean_up_installation() {` through `}` gives
+/// the definition of `clean_up_installation` in `install.sh`.
+#[cfg(any(unix, windows))]
+fn list_install_script_function_lines(
+    install_script: &'static str,
+    first_line: &str,
+    closing_line: &str,
+) -> Vec<&'static str> {
+    let install_script_lines: Vec<&'static str> = install_script.lines().collect();
     let first_line_index = install_script_lines
         .iter()
-        .position(|install_script_line| *install_script_line == "clean_up_installation() {")
-        .expect("install.sh defines clean_up_installation");
+        .position(|install_script_line| *install_script_line == first_line)
+        .unwrap_or_else(|| panic!("the install script holds {first_line}"));
     let closing_line_offset = install_script_lines[first_line_index..]
         .iter()
-        .position(|install_script_line| *install_script_line == "}")
-        .expect("clean_up_installation ends with a closing brace");
+        .position(|install_script_line| *install_script_line == closing_line)
+        .unwrap_or_else(|| panic!("{first_line} ends with {closing_line}"));
     install_script_lines[first_line_index..=first_line_index + closing_line_offset].to_vec()
+}
+
+/// The archive file name the checksum tests of the install scripts look up.
+#[cfg(any(unix, windows))]
+const TEST_ARCHIVE_FILE_NAME: &str = "koshi-v9.9.9-linux-amd64.tar.gz";
+
+/// A `checksums.txt` for each case of a row lookup: a row in uppercase among
+/// other rows, the same with CRLF line ends, no file, no row for the archive,
+/// two rows for it, a row with a third field, a checksum of 63 hex digits, a
+/// checksum of 64 digits that are not hex, and a checksum of 63 hex digits
+/// followed by a row with a third field.
+#[cfg(any(unix, windows))]
+fn list_test_checksums_texts() -> Vec<String> {
+    let uppercase_checksum = "AB".repeat(32);
+    let other_checksum = "cd".repeat(32);
+    let other_archive_row = format!("{other_checksum}  koshi-v9.9.9-linux-arm64.tar.gz");
+    vec![
+        format!("{other_archive_row}\n{uppercase_checksum}  {TEST_ARCHIVE_FILE_NAME}\n"),
+        format!("{other_archive_row}\r\n{uppercase_checksum}  {TEST_ARCHIVE_FILE_NAME}\r\n"),
+        String::new(),
+        format!("{other_archive_row}\n"),
+        format!(
+            "{uppercase_checksum}  {TEST_ARCHIVE_FILE_NAME}\n{other_checksum}  {TEST_ARCHIVE_FILE_NAME}\n"
+        ),
+        format!("{uppercase_checksum}  {TEST_ARCHIVE_FILE_NAME} extra\n"),
+        format!("{}  {TEST_ARCHIVE_FILE_NAME}\n", &uppercase_checksum[1..]),
+        format!("{}  {TEST_ARCHIVE_FILE_NAME}\n", "zz".repeat(32)),
+        format!(
+            "{}  {TEST_ARCHIVE_FILE_NAME}\n{uppercase_checksum}  {TEST_ARCHIVE_FILE_NAME} extra\n",
+            &uppercase_checksum[1..]
+        ),
+    ]
+}
+
+#[cfg(unix)]
+#[test]
+fn install_sh_reads_the_archive_checksum_as_koshi_update_reads_it() {
+    let checksums_directory = Builder::new()
+        .prefix("koshi-test-")
+        .tempdir()
+        .expect("a checksums directory");
+    let checksums_path = checksums_directory.path().join("checksums.txt");
+    let mut program_lines = vec!["set -e", r#"log_error() { echo "$1" >&2; }"#];
+    program_lines.extend(list_install_script_function_lines(
+        include_str!("../../../../install.sh"),
+        "find_release_archive_checksum() {",
+        "}",
+    ));
+    program_lines.extend([
+        r#"find_release_archive_checksum "$1" "$2""#,
+        r#"echo "${release_archive_checksum}""#,
+    ]);
+    let program = program_lines.join("\n");
+
+    for checksums_text in list_test_checksums_texts() {
+        fs::write(&checksums_path, &checksums_text).expect("write checksums.txt");
+        let script_output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&program)
+            .arg("bash")
+            .arg(&checksums_path)
+            .arg(TEST_ARCHIVE_FILE_NAME)
+            .output()
+            .expect("run find_release_archive_checksum");
+
+        let expected_output = match find_release_checksum(&checksums_text, TEST_ARCHIVE_FILE_NAME) {
+            Ok(archive_checksum) => (Some(0), format!("{archive_checksum}\n"), String::new()),
+            Err(checksum_error) => (Some(1), String::new(), format!("{checksum_error}\n")),
+        };
+        assert_eq!(
+            (
+                script_output.status.code(),
+                String::from_utf8_lossy(&script_output.stdout).into_owned(),
+                String::from_utf8_lossy(&script_output.stderr).into_owned(),
+            ),
+            expected_output,
+            "{checksums_text:?}"
+        );
+    }
 }
 
 /// The lines of `install.sh` that define `validate_staged_binary`: it runs the
@@ -4006,7 +4146,11 @@ fn build_install_sh_program(step_before_rename: &str) -> String {
         INSTALL_SH_STAGED_COPY_LINE,
     ];
     program_lines.extend(INSTALL_SH_VALIDATE_FUNCTION_LINES);
-    program_lines.extend(list_install_sh_cleanup_function_lines());
+    program_lines.extend(list_install_script_function_lines(
+        include_str!("../../../../install.sh"),
+        "clean_up_installation() {",
+        "}",
+    ));
     program_lines.extend([
         INSTALL_SH_CLEANUP_TRAP_LINE,
         copy_line,
