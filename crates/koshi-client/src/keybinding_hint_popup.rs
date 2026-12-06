@@ -18,8 +18,8 @@ use koshi_core::action::KeybindingHintPopupScrollStep;
 use koshi_core::lock::LockMode;
 use koshi_core::mouse::{MouseButton, MouseInput, MouseKind, ScrollDirection};
 use koshi_renderer::keybinding_hint_popup::{
-    build_keybinding_hint_popup_content, find_keybinding_hint_popup_layout,
-    KeybindingHintPopupContent,
+    build_keybinding_hint_popup_content, compute_keybinding_hint_popup_text_column_count,
+    find_keybinding_hint_popup_layout, KeybindingHintPopupContent, KeybindingHintPopupLayout,
 };
 use koshi_renderer::snapshot::{KeybindingHintPopup, KeymapHints, MouseFrame, RenderSnapshot};
 use koshi_renderer::{resolve_hit_region, HitRegion};
@@ -41,9 +41,8 @@ pub(crate) struct KeybindingHintPopupState {
     /// The rows the popup lists, built for `hint_selection` in rows
     /// `text_column_count` cells wide.
     content: Arc<KeybindingHintPopupContent>,
-    /// The text width `content` was built for: the text width of the popup on
-    /// the viewport
-    /// ([`KeybindingHintPopupLayout::get_text_column_count`](koshi_renderer::keybinding_hint_popup::KeybindingHintPopupLayout::get_text_column_count)).
+    /// The text width `content` was built for: the widest text the popup takes
+    /// on the viewport ([`compute_keybinding_hint_popup_text_column_count`]).
     text_column_count: u16,
     /// The inputs that selected the hint data `content` lists.
     hint_selection: PopupHintSelection,
@@ -89,13 +88,14 @@ impl Client {
     /// opens the popup on `Normal › Ctrl+p PANE`.
     ///
     /// Opens nothing when the viewport has no room for the popup
-    /// ([`find_keybinding_hint_popup_layout`]): a `12x30` viewport opens
-    /// nothing.
+    /// ([`compute_keybinding_hint_popup_text_column_count`]): a `12x30`
+    /// viewport opens nothing.
     pub(crate) fn open_keybinding_hint_popup(&mut self, is_focused_pane_floating: bool) {
-        let Some(popup_layout) = find_keybinding_hint_popup_layout(self.viewport_size) else {
+        let Some(text_column_count) =
+            compute_keybinding_hint_popup_text_column_count(self.viewport_size)
+        else {
             return;
         };
-        let text_column_count = popup_layout.get_text_column_count();
         let hint_selection = self.build_popup_hint_selection(is_focused_pane_floating);
         let content = self.build_popup_content(hint_selection, text_column_count);
         let first_shown_row_index = self
@@ -130,19 +130,21 @@ impl Client {
     }
 
     /// Fit the open popup to the viewport size `self.viewport_size`: close it
-    /// when the viewport has no room for it
-    /// ([`find_keybinding_hint_popup_layout`]), and build its rows again for
-    /// the popup's text width on the viewport when they were built for
-    /// another width. Does nothing while the popup is closed.
+    /// when the viewport has no room for it, and build its rows again for the
+    /// widest text the popup takes on the viewport
+    /// ([`compute_keybinding_hint_popup_text_column_count`]) when they were
+    /// built for another width. Does nothing while the popup is closed.
     ///
     /// Example: a resize from `80x24` to `20x24` builds the rows again in 12
-    /// cells, and `Ctrl+p` then takes two rows, `Ctrl+` and `p`.
+    /// cells: the key column takes 4 cells, and `Ctrl+p` then takes two rows,
+    /// `Ctrl` and `+p`.
     pub(crate) fn fit_keybinding_hint_popup_to_viewport(&mut self) {
-        let Some(popup_layout) = find_keybinding_hint_popup_layout(self.viewport_size) else {
+        let Some(text_column_count) =
+            compute_keybinding_hint_popup_text_column_count(self.viewport_size)
+        else {
             self.close_keybinding_hint_popup();
             return;
         };
-        let text_column_count = popup_layout.get_text_column_count();
         let Some(hint_selection) = self
             .keybinding_hint_popup
             .as_ref()
@@ -171,7 +173,8 @@ impl Client {
         &mut self,
         scroll_step: KeybindingHintPopupScrollStep,
     ) {
-        let Some(body_row_count) = find_keybinding_hint_popup_layout(self.viewport_size)
+        let Some(body_row_count) = self
+            .find_keybinding_hint_popup_layout()
             .map(|popup_layout| usize::from(popup_layout.body_rect.size.row_count))
         else {
             return;
@@ -223,7 +226,7 @@ impl Client {
     /// closed.
     ///
     /// Example: a `koshi lock --client` that locks this viewer under the open
-    /// popup moves the `Locked` section first, titled `Locked (current)`.
+    /// popup moves the `Locked` section first, its heading followed by `● current`.
     pub(crate) fn update_keybinding_hint_popup_content(
         &mut self,
         render_snapshot: &RenderSnapshot,
@@ -290,6 +293,7 @@ impl Client {
             first_shown_row_index: keybinding_hint_popup
                 .first_shown_row_index
                 .min(last_first_row_index),
+            content_size: keybinding_hint_popup.content.get_content_size(),
         })
     }
 
@@ -298,13 +302,24 @@ impl Client {
     /// viewport has no room for it.
     fn find_last_first_row_index(&self) -> Option<usize> {
         let keybinding_hint_popup = self.keybinding_hint_popup.as_ref()?;
-        let popup_layout = find_keybinding_hint_popup_layout(self.viewport_size)?;
+        let popup_layout = self.find_keybinding_hint_popup_layout()?;
         Some(
             keybinding_hint_popup
                 .content
                 .rows
                 .len()
                 .saturating_sub(usize::from(popup_layout.body_rect.size.row_count)),
+        )
+    }
+
+    /// The open popup's layout on the viewport, fitted to its rows
+    /// ([`find_keybinding_hint_popup_layout`]). `None` while the popup is
+    /// closed, and while the viewport has no room for it.
+    fn find_keybinding_hint_popup_layout(&self) -> Option<KeybindingHintPopupLayout> {
+        let keybinding_hint_popup = self.keybinding_hint_popup.as_ref()?;
+        find_keybinding_hint_popup_layout(
+            self.viewport_size,
+            keybinding_hint_popup.content.get_content_size(),
         )
     }
 

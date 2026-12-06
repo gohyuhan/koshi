@@ -39,8 +39,7 @@ use koshi_renderer::file_upload_card::{
     find_file_upload_card_layout, FileUploadCard, FileUploadCardKind,
 };
 use koshi_renderer::keybinding_hint_popup::{
-    find_keybinding_hint_popup_layout, BindingCell, BindingColumns, KeybindingHintPopupContent,
-    KeybindingHintPopupRow,
+    find_keybinding_hint_popup_layout, KeybindingHintPopupContent, KeybindingHintPopupRow,
 };
 use koshi_renderer::notification::{
     NotificationCenterEntries, NotificationCenterEntry, NotificationToastContent,
@@ -550,25 +549,22 @@ fn every_cell_classifies_as_what_was_painted() {
 fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
     let (render_snapshot, ..) = build_tiled_frame();
     let committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0);
+    let popup_content = KeybindingHintPopupContent {
+        rows: vec![KeybindingHintPopupRow::Binding {
+            key_text: "Alt+/".to_owned(),
+            action_label: "Toggle Keybinding Hint Popup".to_owned(),
+            is_prefix_key: false,
+        }],
+        prefix_section_starts: Vec::new(),
+        key_column_count: 5,
+        content_column_count: 35,
+    };
     let viewer_chrome = ViewerChrome {
         keybinding_hint_popup: Some(KeybindingHintPopup {
             first_shown_row_index: 0,
+            content_size: popup_content.get_content_size(),
         }),
         ..ViewerChrome::default()
-    };
-    let popup_content = KeybindingHintPopupContent {
-        prefix_section_starts: Vec::new(),
-        rows: vec![KeybindingHintPopupRow::Bindings {
-            binding_columns: BindingColumns {
-                key_column_count: 5,
-                binding_column_count: 35,
-            },
-            binding_cells: vec![BindingCell {
-                key_text: "Alt+/".to_owned(),
-                action_label: "Toggle Keybinding Hint Popup".to_owned(),
-                is_prefix_key: false,
-            }],
-        }],
     };
     let viewport_area = build_viewport_area(TEST_VIEWPORT_SIZE);
     let mut screen_buffer = Buffer::empty(viewport_area);
@@ -604,8 +600,9 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
         koshi_renderer::PaintedClientChipGroups::default(),
     );
     let frame_layout = mouse_frame.build_frame_layout();
-    let popup_layout = find_keybinding_hint_popup_layout(TEST_VIEWPORT_SIZE)
-        .expect("the test viewport fits the popup");
+    let popup_layout =
+        find_keybinding_hint_popup_layout(TEST_VIEWPORT_SIZE, popup_content.get_content_size())
+            .expect("the test viewport fits the popup");
     let close_button_rect = popup_layout
         .close_button_rect
         .expect("the popup's titlebar has room for its close button");
@@ -639,10 +636,11 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
             }
         }
     }
-    // The 48x12 popup of a 60x14 viewport, less its close button.
-    assert_eq!(popup_cell_count, 48 * 12 - 1);
+    // The 39x5 popup that fits the content's 35 columns and one row at
+    // `(10, 4)` on a 60x14 viewport, less its close button.
+    assert_eq!(popup_cell_count, 39 * 5 - 1);
     assert_eq!(
-        get_row_text(&screen_buffer, 4, 8, 13),
+        get_row_text(&screen_buffer, 7, 12, 17),
         "Alt+/",
         "the popup's first body row"
     );

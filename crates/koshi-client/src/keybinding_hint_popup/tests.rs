@@ -6,8 +6,9 @@
 //! actions run` runs over it, and the mouse events it takes and the ones it
 //! leaves to the normal path.
 //!
-//! Every frame here is `80x24`: the popup takes `(8, 1)` `64x21`, its close
-//! button `(68, 2)`, and its body `(9, 4)` `62x17`.
+//! Every frame here is `80x24`: the built-in rows outgrow the popup's
+//! largest height, so the popup takes rows 1 to 21, centered on the viewport's
+//! columns, and its body 17 rows.
 
 use super::*;
 
@@ -19,7 +20,7 @@ use koshi_core::action::ClientActionKind;
 use koshi_core::geometry::{Direction, Point, Size};
 use koshi_core::ids::PaneId;
 use koshi_core::key::{BindingModifierFlags, Key, KeyChord, KeySequence, NamedKey};
-use koshi_renderer::keybinding_hint_popup::{BindingCell, BindingColumns, KeybindingHintPopupRow};
+use koshi_renderer::keybinding_hint_popup::KeybindingHintPopupRow;
 use koshi_renderer::snapshot::LinkStatus;
 
 use crate::attach::tests::build_plain_chord;
@@ -32,14 +33,12 @@ use crate::mouse::tests::{
 };
 use crate::tests::{build_core_fired_action, build_input_read_stamp, TEST_VIEWPORT_SIZE};
 
-/// A cell inside the popup's body.
+/// The viewport's middle cell, inside the body of every popup centered on an
+/// `80x24` viewport.
 const POPUP_BODY_CELL: Point = Point {
-    column: 30,
-    row: 10,
+    column: 40,
+    row: 12,
 };
-
-/// The popup's close button `✕`.
-const POPUP_CLOSE_CELL: Point = Point { column: 68, row: 2 };
 
 /// The middle cell of the statusline's button `[?]`, on columns 77 to 79 of
 /// the bottom row.
@@ -97,51 +96,62 @@ fn get_first_popup_row(client: &Client) -> KeybindingHintPopupRow {
         .clone()
 }
 
-/// The first binding of the second row of `client`'s open popup, the row
-/// under the first mode heading.
-fn get_first_popup_binding(client: &Client) -> BindingCell {
-    let popup_content = client
+/// The third row of `client`'s open popup: the first binding, under the first
+/// mode heading and its rule.
+fn get_first_popup_binding(client: &Client) -> KeybindingHintPopupRow {
+    client
         .get_keybinding_hint_popup_content()
-        .expect("the popup is open");
-    let KeybindingHintPopupRow::Bindings { binding_cells, .. } = &popup_content.rows[1] else {
-        panic!("the second row lists bindings: {:?}", popup_content.rows[1]);
-    };
-    binding_cells[0].clone()
+        .expect("the popup is open")
+        .rows[2]
+        .clone()
 }
 
-/// A mode heading row of `heading_text`, of the current mode when
-/// `is_current_mode`.
-fn build_mode_heading_row(heading_text: &str, is_current_mode: bool) -> KeybindingHintPopupRow {
-    KeybindingHintPopupRow::ModeHeading {
-        heading_text: heading_text.to_owned(),
-        is_current_mode,
+/// The popup `client` shows from `first_shown_row_index`, sized to its rows.
+fn build_shown_popup(client: &Client, first_shown_row_index: usize) -> KeybindingHintPopup {
+    KeybindingHintPopup {
+        first_shown_row_index,
+        content_size: client
+            .get_keybinding_hint_popup_content()
+            .expect("the popup is open")
+            .get_content_size(),
     }
 }
 
-/// A binding of `key_text` and `action_label` whose keys open no longer
+/// The close button `✕` of `client`'s open popup on an `80x24` viewport.
+fn find_popup_close_cell(client: &Client) -> Point {
+    let content_size = client
+        .get_keybinding_hint_popup_content()
+        .expect("the popup is open")
+        .get_content_size();
+    find_keybinding_hint_popup_layout(TEST_VIEWPORT_SIZE, content_size)
+        .and_then(|popup_layout| popup_layout.close_button_rect)
+        .expect("the popup's titlebar has room for its close button")
+        .origin
+}
+
+/// A mode heading row of `heading_text`, followed by the current mode mark
+/// when `has_current_mode_mark`.
+fn build_mode_heading_row(
+    heading_text: &str,
+    has_current_mode_mark: bool,
+) -> KeybindingHintPopupRow {
+    KeybindingHintPopupRow::ModeHeading {
+        heading_text: heading_text.to_owned(),
+        has_current_mode_mark,
+    }
+}
+
+/// A binding row of `key_text` and `action_label` whose keys open no longer
 /// binding.
-fn build_binding_cell(key_text: &str, action_label: &str) -> BindingCell {
-    BindingCell {
+fn build_binding_row(key_text: &str, action_label: &str) -> KeybindingHintPopupRow {
+    KeybindingHintPopupRow::Binding {
         key_text: key_text.to_owned(),
         action_label: action_label.to_owned(),
         is_prefix_key: false,
     }
 }
 
-/// A row of `binding_cell` alone in a one-column section 12 cells wide with a
-/// 5-cell key column: the shape of every built-in section on a `20`-column
-/// viewport.
-fn build_one_binding_row(binding_cell: BindingCell) -> KeybindingHintPopupRow {
-    KeybindingHintPopupRow::Bindings {
-        binding_columns: BindingColumns {
-            key_column_count: 5,
-            binding_column_count: 12,
-        },
-        binding_cells: vec![binding_cell],
-    }
-}
-
-/// A short viewport: the popup takes `(8, 0)` `64x7`, and its body 3 rows.
+/// A short viewport: the popup takes rows 0 to 6, and its body 3 rows.
 const SHORT_VIEWPORT_SIZE: Size = Size {
     column_count: 80,
     row_count: 8,
@@ -176,11 +186,11 @@ fn the_toggle_opens_the_popup_over_normal_mode_with_its_keys_first_and_closes_it
     );
     assert_eq!(
         get_first_popup_row(&client),
-        build_mode_heading_row("Normal (current)", true)
+        build_mode_heading_row("Normal", true)
     );
     assert_eq!(
         get_first_popup_binding(&client),
-        build_binding_cell("Tab", "Next Tab")
+        build_binding_row("Tab", "Next Tab")
     );
     assert_eq!(
         client
@@ -189,9 +199,7 @@ fn the_toggle_opens_the_popup_over_normal_mode_with_its_keys_first_and_closes_it
                 &mouse_frame.committed_regions
             )
             .keybinding_hint_popup,
-        Some(KeybindingHintPopup {
-            first_shown_row_index: 0
-        })
+        Some(build_shown_popup(&client, 0))
     );
 
     client.apply_client_action(
@@ -288,8 +296,12 @@ fn a_taller_viewport_shows_the_scrolled_popup_from_the_row_that_fits_and_scrolls
         column_count: 80,
         row_count: 12,
     };
+    let content_size = client
+        .get_keybinding_hint_popup_content()
+        .expect("the popup is open")
+        .get_content_size();
     let taller_body_row_count = usize::from(
-        find_keybinding_hint_popup_layout(taller_size)
+        find_keybinding_hint_popup_layout(taller_size, content_size)
             .expect("a 80x12 viewport fits the popup")
             .body_rect
             .size
@@ -386,7 +398,8 @@ fn the_toggle_inside_a_key_sequence_opens_the_popup_on_the_keys_that_continue_it
     assert_eq!(
         keybinding_hint_popup.content.rows[keybinding_hint_popup.first_shown_row_index],
         KeybindingHintPopupRow::PrefixHeading {
-            heading_text: "Normal › Ctrl+p PANE".to_owned()
+            path_text: "Normal ›".to_owned(),
+            heading_text: " Ctrl+p PANE".to_owned(),
         }
     );
     assert_eq!(
@@ -438,7 +451,7 @@ fn the_popup_stays_open_through_a_lock_a_link_drop_and_a_focus_loss_and_lists_th
     );
     assert_eq!(
         get_first_popup_row(&client),
-        build_mode_heading_row("Normal (current)", true),
+        build_mode_heading_row("Normal", true),
         "the rows change at the next paint"
     );
     client.update_keybinding_hint_popup_content(&build_render_snapshot_from_mouse_frame(
@@ -446,11 +459,11 @@ fn the_popup_stays_open_through_a_lock_a_link_drop_and_a_focus_loss_and_lists_th
     ));
     assert_eq!(
         get_first_popup_row(&client),
-        build_mode_heading_row("Locked (current)", true)
+        build_mode_heading_row("Locked", true)
     );
     assert_eq!(
         get_first_popup_binding(&client),
-        build_binding_cell("Ctrl+l", "Unlock")
+        build_binding_row("Ctrl+l", "Unlock")
     );
 }
 
@@ -492,13 +505,14 @@ fn a_resize_builds_the_rows_again_for_the_new_text_width_and_scrolls_over_them()
         client
             .get_keybinding_hint_popup_content()
             .expect("the popup stays open")
-            .rows[..4]
+            .rows[..5]
             .to_vec(),
         vec![
-            build_mode_heading_row("Normal", true),
-            build_mode_heading_row("(current)", true),
-            build_one_binding_row(build_binding_cell("Tab", "Next")),
-            build_one_binding_row(build_binding_cell("", "Tab")),
+            build_mode_heading_row("Normal", false),
+            build_mode_heading_row("", true),
+            KeybindingHintPopupRow::HeadingRule,
+            build_binding_row("Tab", "Next"),
+            build_binding_row("", "Tab"),
         ]
     );
     let narrow_row_count = count_popup_rows(&client);
@@ -559,7 +573,7 @@ fn the_popup_opens_over_the_tray_which_owns_the_keyboard_again_once_it_closes() 
     );
     assert_eq!(
         get_first_popup_row(&client),
-        build_mode_heading_row("Floating Pane Tray (current)", true)
+        build_mode_heading_row("Floating Pane Tray", true)
     );
 
     client.apply_client_action(
@@ -701,9 +715,10 @@ fn a_press_on_the_close_button_closes_the_popup_and_a_press_inside_is_consumed()
         "a body press keeps it open"
     );
 
+    let popup_close_cell = find_popup_close_cell(&client);
     assert_eq!(
         client.handle_keybinding_hint_popup_mouse(
-            build_left_mouse_press(POPUP_CLOSE_CELL),
+            build_left_mouse_press(popup_close_cell),
             &mouse_frame
         ),
         Some(Vec::new())
@@ -737,9 +752,7 @@ fn a_left_press_on_the_button_opens_the_popup_and_a_press_on_it_while_open_only_
     );
     assert_eq!(
         client.find_shown_keybinding_hint_popup(),
-        Some(KeybindingHintPopup {
-            first_shown_row_index: 0
-        })
+        Some(build_shown_popup(&client, 0))
     );
     assert_eq!(
         client.get_active_input_mode(),

@@ -311,6 +311,11 @@ fn the_tooltip_draws_over_the_open_keybinding_hint_popup() {
     let viewer_chrome = ViewerChrome {
         keybinding_hint_popup: Some(KeybindingHintPopup {
             first_shown_row_index: 0,
+            // Content wider and taller than the largest popup on the viewer.
+            content_size: Size {
+                column_count: 200,
+                row_count: 80,
+            },
         }),
         tooltip_hover: Some(TooltipHover::ChromeButton(build_chrome_button_hover(
             ChromeButton::KeybindingHintPopup,

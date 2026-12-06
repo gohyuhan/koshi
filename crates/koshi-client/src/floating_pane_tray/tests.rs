@@ -726,6 +726,11 @@ fn a_press_on_a_tile_under_a_painted_keybinding_hint_popup_that_closed_reaches_t
     let mut client = build_client_with_open_tray(&mouse_frame);
     mouse_frame.viewer_chrome.keybinding_hint_popup = Some(KeybindingHintPopup {
         first_shown_row_index: 0,
+        // Content wider and taller than the largest popup on the viewer.
+        content_size: Size {
+            column_count: 200,
+            row_count: 80,
+        },
     });
 
     assert_eq!(

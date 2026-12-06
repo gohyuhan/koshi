@@ -3925,10 +3925,26 @@ const INSTALL_SH_STAGED_COPY_LINE: &str =
 /// `INT` and `TERM`, which runs its `EXIT` trap.
 const INSTALL_SH_SIGNAL_TRAP_LINE: &str = "trap 'exit 1' HUP INT TERM";
 
-/// The `EXIT` trap of `install.sh` for an installation directory this user
-/// may write: it deletes the staging directory and the staged copy.
-const INSTALL_SH_CLEANUP_TRAP_LINE: &str =
-    r#"trap 'rm -rf "${staging_directory}"; rm -f "${staged_binary_path}"' EXIT"#;
+/// The `EXIT` trap of `install.sh`: it runs `clean_up_installation`, which
+/// deletes the staged copy and the staging directory.
+const INSTALL_SH_CLEANUP_TRAP_LINE: &str = "trap clean_up_installation EXIT";
+
+/// The lines of `install.sh` that define `clean_up_installation`, from
+/// `clean_up_installation() {` through its closing `}`.
+#[cfg(unix)]
+fn list_install_sh_cleanup_function_lines() -> Vec<&'static str> {
+    let install_script_lines: Vec<&'static str> =
+        include_str!("../../../../install.sh").lines().collect();
+    let first_line_index = install_script_lines
+        .iter()
+        .position(|install_script_line| *install_script_line == "clean_up_installation() {")
+        .expect("install.sh defines clean_up_installation");
+    let closing_line_offset = install_script_lines[first_line_index..]
+        .iter()
+        .position(|install_script_line| *install_script_line == "}")
+        .expect("clean_up_installation ends with a closing brace");
+    install_script_lines[first_line_index..=first_line_index + closing_line_offset].to_vec()
+}
 
 /// The lines of `install.sh` that define `validate_staged_binary`: it runs the
 /// staged copy with `--version`, and a first line on standard output other
@@ -3968,8 +3984,9 @@ const INSTALL_SH_SUDO_INSTALL_LINES: [&str; 5] = [
 ];
 
 /// A `bash` program that runs the install lines of `install.sh` in their
-/// order, under `set -e`, with the release version number `9.9.9` and a
-/// `log_error` that prints its message on standard error. `$1` is the
+/// order, under `set -e`, with the release version number `9.9.9`, a
+/// `log_error` that prints its message on standard error, and the
+/// `clean_up_installation` of `install.sh` as its `EXIT` trap. `$1` is the
 /// installation directory, `$2` the staging directory that holds `koshi`, and
 /// `$3` the installed binary path. After the copy, its mode change, its flush
 /// to the disk, and its check, the program prints the staged copy file name and
@@ -3989,6 +4006,7 @@ fn build_install_sh_program(step_before_rename: &str) -> String {
         INSTALL_SH_STAGED_COPY_LINE,
     ];
     program_lines.extend(INSTALL_SH_VALIDATE_FUNCTION_LINES);
+    program_lines.extend(list_install_sh_cleanup_function_lines());
     program_lines.extend([
         INSTALL_SH_CLEANUP_TRAP_LINE,
         copy_line,

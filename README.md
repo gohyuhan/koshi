@@ -104,9 +104,10 @@ Install with Homebrew:
 brew install gohyuhan/koshi/koshi
 ```
 
-`install.sh` does not install on macOS; it prints the Homebrew command. An
-older script install keeps updating with `koshi update`. To move it to
-Homebrew, run `sudo rm -f /usr/local/bin/koshi` first.
+Or run `install.sh`: on macOS it installs `gohyuhan/koshi/koshi` with Homebrew,
+or updates it when Homebrew installed it. An older script install keeps
+updating with `koshi update`. To move it to Homebrew, run
+`sudo rm -f /usr/local/bin/koshi` first.
 
 Homebrew adds the Koshi tap during installation. Upgrade Koshi with the other
 outdated packages:

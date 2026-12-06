@@ -451,12 +451,17 @@ pub fn build_frame_geometry_with_client_chip_groups<'a>(
                 compute_pane_area(committed_regions, viewport_area),
             )
         }),
-        keybinding_hint_popup_layout: viewer_chrome.keybinding_hint_popup.and_then(|_| {
-            find_keybinding_hint_popup_layout(Size {
-                column_count: viewport_area.width,
-                row_count: viewport_area.height,
-            })
-        }),
+        keybinding_hint_popup_layout: viewer_chrome.keybinding_hint_popup.and_then(
+            |keybinding_hint_popup| {
+                find_keybinding_hint_popup_layout(
+                    Size {
+                        column_count: viewport_area.width,
+                        row_count: viewport_area.height,
+                    },
+                    keybinding_hint_popup.content_size,
+                )
+            },
+        ),
         client_colors,
         placement_hover_tint,
         peer_cursor_markers,

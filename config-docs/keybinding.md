@@ -818,46 +818,53 @@ names the popup and its shortest key: `Keybindings  Alt+/`. The tooltip closes
 when the button is clicked, and it opens again after the pointer leaves the
 button and comes back. A statusline narrower than 3 columns shows no button.
 
-The popup is 80% of the terminal's width and 90% of its height, rounded down,
-and it is centered. It draws over every other surface, except a tooltip. Its
-top row holds the title `Keybindings` and the close button `✕`. The popup
-lists one section per mode, and each section lists its keys in the order the
-hint bar shows them:
+The popup fits its rows: their widest row and their count, plus the border
+and one blank column on each side of the text. It takes at most 80% of the
+terminal's width and 90% of its height, rounded down, and it is centered. It
+draws over every other surface, except a tooltip. Its top row holds the title
+`Keybindings` and the close button `✕`. The popup lists one section per mode,
+and each section lists its keys in the order the hint bar shows them:
 
-1. The mode under the popup, headed `(current)`: `Normal (current)`.
+1. The mode under the popup, its heading followed by `● current`.
 2. One section for each key in that mode that starts longer keys, with the
    keys that follow it: `Normal › Ctrl+p PANE` lists `n New Pane`.
 3. Every other mode, each with its own sections, in the order of the list in
    [`mode` blocks](#mode-blocks). A mode with no key has no section.
 
-A blank row separates two sections. The colors come from the theme
-([theme.md](theme.md)):
+Each key takes its own row: its keys in the key column, then its label two
+cells after the column. The key column is as wide as the widest keys of the
+popup, at most a third of the text width, and the same in every section.
+Keys that run one action share a row, with `|` between them, and each key
+shows its own modifiers: `Alt+/|Alt+h`. A rule follows each mode heading, and
+a blank row separates two sections:
 
-- A mode heading is a block of `on-accent` text on `accent` for the mode
-  under the popup, and of `on-ramp` text on `ramp-end` for every other mode.
-- A prefix heading, such as `Normal › Ctrl+p PANE`, is bold `accent` text.
-- A key is a key cap: a block of bold `on-ramp` text on `ramp-start`, with
-  one blank cell on each side: ` Ctrl+p `. Keys that run one action share a
-  cap, with `|` between them, and each key shows its own modifiers:
-  ` Alt+/|Alt+h `.
+```text
+Normal  ● current
+──────────────────────────────────────
+Ctrl+p   PANE
+Ctrl+q   Quit
+Alt+/    Toggle Keybinding Hint Popup
+
+Normal › Ctrl+p PANE
+←|↓|↑|→  Focus Pane
+n        New Pane
+x        Close Pane
+```
+
+The colors come from the theme ([theme.md](theme.md)). The popup fills no
+cell with a background color:
+
+- A mode heading is bold `ramp-start` text, and `● current` is `accent`
+  text.
+- The rule under a mode heading is `border-unfocused` text.
+- A prefix heading names the mode in dim text, `Normal ›`, and the rest,
+  `Ctrl+p PANE`, in bold `accent` text.
+- The keys of a row are bold `ramp-end` text.
 - The label of a key that starts longer keys, such as `PANE`, is bold
   `accent` text. Every other label has the terminal's default colors.
 
-The keys of a section fill as many columns as fit the popup, top to bottom,
-then left to right. Three blank cells separate two columns:
-
-```text
- Normal (current)
- Ctrl+p  PANE        Alt+/  Toggle Keybinding Hint Popup
- Ctrl+q  Quit
-
- Normal › Ctrl+p PANE
- ←|↓|↑|→  Focus Pane    x  Close Pane
- n     New Pane
-```
- The popup lists keys that the hint bar
-does not show: the hint bar never shows the keys of
-`core:toggle-keybinding-hint-popup`. While the rows do not fit,
+The popup lists keys that the hint bar does not show: the hint bar never shows
+the keys of `core:toggle-keybinding-hint-popup`. While the rows do not fit,
 the bottom border shows the rows on screen and the row count: ` 1–17 of 140 `.
 
 While the popup is open, the tabline shows the tag `KEYBINDINGS`, and the
@@ -882,12 +889,12 @@ While the popup is open, the tabline shows the tag `KEYBINDINGS`, and the
 
 The popup stays open when the lock mode changes, when the link to the session
 is lost, and when the terminal loses focus. Its sections then follow the new
-mode: a `koshi lock --client` under the open popup moves the `Locked
-(current)` section first. The popup does not open, and a resize closes it,
+mode: a `koshi lock --client` under the open popup moves the `Locked` section
+first, with `● current` after its heading. The popup does not open, and a resize closes it,
 when the terminal is narrower than 13 columns or shorter than 6 rows. On a
-narrow terminal, a title, a key or a label that does not fit its column
-continues on the next rows: in a 20-column terminal, `Ctrl+p` takes the two
-rows `Ctrl+` and `p`. The popup belongs to this client only. While it is
+narrow terminal, a heading, a key or a label that does not fit its column
+continues on the next rows: in a 20-column terminal, the key column takes 4
+cells, and `Ctrl+p` takes the two rows `Ctrl` and `+p`. The popup belongs to this client only. While it is
 open, the session hears only that this client keeps its keys in koshi, so
 other clients do not show this client typing in a pane.
 
