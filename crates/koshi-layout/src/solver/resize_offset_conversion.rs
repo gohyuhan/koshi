@@ -1,10 +1,10 @@
 //! Rewrites the resize offsets of a layout tree between whole cells and parts
 //! per million of a split's available cells.
 //!
-//! Format 5 and older, and the format 6 files of `v0.7.0` pre-releases, store
-//! each offset as a cell count. Format 4 and older apply it before the
-//! `preferred` targets; format 5 and later apply it after them, in parts per
-//! million of the split's available cells.
+//! Format 5 and older store each offset as a cell count. Format 4 and older
+//! apply it before the `preferred` targets; format 5 applies it after them.
+//! Format 6 stores each offset in parts per million of the split's available
+//! cells and applies it after the `preferred` targets.
 
 use std::collections::HashMap;
 
@@ -64,7 +64,13 @@ fn compute_share_weights(
 /// Rewrite the resize offsets in `layout_tree`, in cells, from the earlier
 /// solve to the current one. The earlier solve applies each offset before the
 /// `preferred` targets; the current solve applies it after them.
-/// `pty_size_by_pane_id` holds the terminal size each pane was last drawn at.
+/// `saved_tab_size` is the size the tab was last solved at, when the saved
+/// session names it. `pty_size_by_pane_id` holds the terminal size each pane
+/// was last drawn at.
+///
+/// If `saved_tab_size` is `Some`, each split is rewritten at the rect the
+/// earlier solve gives it inside a rect of that size, as step 2 states, and
+/// no pane size is read. Otherwise:
 ///
 /// 1. The tab rect is measured from those sizes. A pane is its carried size
 ///    plus its one-cell border on each side. A horizontal or vertical split is
@@ -89,9 +95,16 @@ fn compute_share_weights(
 /// 24, the earlier solve gave 20 and 60 there, and both offsets become `0`.
 pub fn convert_cell_resize_offsets_to_apply_after_preferred(
     layout_tree: &mut LayoutNode,
+    saved_tab_size: Option<Size>,
     pty_size_by_pane_id: &HashMap<PaneId, PtySize>,
     pane_sizing: PaneSizing,
 ) {
+    if let Some(saved_tab_size) = saved_tab_size {
+        let tab_rect = Rect::from_size_at_origin(saved_tab_size);
+        convert_cell_resize_offsets_at_rect(layout_tree, tab_rect, pane_sizing);
+        convert_resize_cell_offsets_at_rect(layout_tree, tab_rect, pane_sizing);
+        return;
+    }
     let mut measured_pane_count: usize = 0;
     if let Some(tab_size) = measure_layout_size(
         layout_tree,
@@ -116,14 +129,21 @@ pub fn convert_cell_resize_offsets_to_apply_after_preferred(
         }
     }
     fold_preferred_cell_resize_offsets(layout_tree);
-    convert_resize_cell_offsets_to_parts_per_million(layout_tree, pty_size_by_pane_id, pane_sizing);
+    convert_resize_cell_offsets_to_parts_per_million(
+        layout_tree,
+        None,
+        pty_size_by_pane_id,
+        pane_sizing,
+    );
 }
 
 /// Rewrite each resize offset in `layout_tree` from a cell count to parts per
-/// million of the cells its split distributes. `pty_size_by_pane_id` holds the
-/// terminal size each pane was last drawn at.
+/// million of the cells its split distributes. `saved_tab_size` is the size
+/// the tab was last solved at, when the saved session names it.
+/// `pty_size_by_pane_id` holds the terminal size each pane was last drawn at.
 ///
-/// The tab rect is measured from those sizes as
+/// The tab rect has `saved_tab_size` when it is `Some`. Otherwise the tab
+/// rect is measured from the pane sizes as
 /// [`convert_cell_resize_offsets_to_apply_after_preferred`] measures it. A
 /// shown pane with no carried size is measured at `pane_sizing.minimum_size`.
 /// Each directional split converts its kept children's offsets at the count of
@@ -132,18 +152,24 @@ pub fn convert_cell_resize_offsets_to_apply_after_preferred(
 /// every member subtree at the rect of the shown member.
 pub fn convert_resize_cell_offsets_to_parts_per_million(
     layout_tree: &mut LayoutNode,
+    saved_tab_size: Option<Size>,
     pty_size_by_pane_id: &HashMap<PaneId, PtySize>,
     pane_sizing: PaneSizing,
 ) {
-    let mut measured_pane_count: usize = 0;
-    let tab_size = measure_layout_size(
-        layout_tree,
-        pty_size_by_pane_id,
-        pane_sizing.gap_cell_count,
-        Some(pane_sizing.minimum_size),
-        &mut measured_pane_count,
-    )
-    .unwrap_or_else(|| compute_minimum_layout_size(layout_tree, pane_sizing));
+    let tab_size = match saved_tab_size {
+        Some(saved_tab_size) => saved_tab_size,
+        None => {
+            let mut measured_pane_count: usize = 0;
+            measure_layout_size(
+                layout_tree,
+                pty_size_by_pane_id,
+                pane_sizing.gap_cell_count,
+                Some(pane_sizing.minimum_size),
+                &mut measured_pane_count,
+            )
+            .unwrap_or_else(|| compute_minimum_layout_size(layout_tree, pane_sizing))
+        }
+    };
     convert_resize_cell_offsets_at_rect(
         layout_tree,
         Rect::from_size_at_origin(tab_size),

@@ -10,10 +10,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Number, Value};
 
-use koshi_core::geometry::Size;
-use koshi_core::ids::{ClientId, PaneId, SessionId};
+use koshi_core::geometry::{PaneArea, Size};
+use koshi_core::ids::{ClientId, PaneId, SessionId, TabId};
 use koshi_core::naming::{generate_name, NameKind};
 use koshi_core::notification::{NotificationQueue, NotificationQueueOwner, NotificationSeverity};
+use koshi_session::client::compute_default_pane_area_size;
 use koshi_session::session::state::{compute_floating_layout_size, Session};
 use koshi_storage::error::StorageError;
 use koshi_terminal::engine::{
@@ -472,12 +473,14 @@ pub(super) fn migrate_resume_body(
 
     let mut session_by_id = HashMap::with_capacity(sessions.len());
     let mut has_resize_offsets_in_cells = false;
+    let mut saved_tab_size_by_tab_id = HashMap::new();
     for (session_key, raw_session) in sessions {
         let migrated_session_bytes = migrate_previous_session_json(
             source_resume_format,
             &session_key,
             raw_session,
             &mut has_resize_offsets_in_cells,
+            &mut saved_tab_size_by_tab_id,
         )?;
         let session_id = serde_json::from_value::<SessionId>(Value::String(session_key.clone()))
             .map_err(|parse_error| {
@@ -572,6 +575,7 @@ pub(super) fn migrate_resume_body(
         left_running_child_process_ids,
         download_offers: Vec::new(),
         has_resize_offsets_in_cells,
+        saved_tab_size_by_tab_id,
     })
 }
 
@@ -613,9 +617,11 @@ fn migrate_previous_saved_view_store(
 /// `raw_session`, stored under `session_key`, and hand back the migrated
 /// session as JSON bytes in the current [`Session`] shape.
 ///
-/// A session saved at format 4 or older has its `clients` replaced with
-/// `{"client_by_id":{}}` before the first step: the migrated session holds no
-/// client. A session saved at format 5 keeps its client records.
+/// The size each tab was last solved at goes into `saved_tab_size_by_tab_id`
+/// first ([`collect_saved_tab_sizes`]). A session saved at format 4 or older
+/// then has its `clients` replaced with `{"client_by_id":{}}` before the first
+/// step: the migrated session holds no client. A session saved at format 5
+/// keeps its client records.
 ///
 /// # Errors
 /// Returns an invalid-resume error when the session JSON cannot be read, is
@@ -625,6 +631,7 @@ fn migrate_previous_session_json(
     session_key: &str,
     raw_session: &RawValue,
     has_resize_offsets_in_cells: &mut bool,
+    saved_tab_size_by_tab_id: &mut HashMap<TabId, Size>,
 ) -> Result<Vec<u8>, StorageError> {
     let mut opaque_byte_arrays = Vec::new();
     let mut session_json = parse_json_fragment(raw_session.get(), &mut opaque_byte_arrays)
@@ -639,6 +646,11 @@ fn migrate_previous_session_json(
             body_field_names.sessions_field_name
         ),
     )?;
+    collect_saved_tab_sizes(
+        source_resume_format,
+        session_fields,
+        saved_tab_size_by_tab_id,
+    );
     if source_resume_format < OLDEST_FORMAT_WITH_CARRIED_CLIENTS {
         session_fields.insert(
             "clients".to_string(),
@@ -681,9 +693,92 @@ fn migrate_previous_session_json(
     Ok(migrated_session_bytes)
 }
 
-/// The key formats 5 and older, and the format 6 files of `v0.7.0`
-/// pre-releases, write each split weight's resize offset under, in whole
-/// cells.
+/// One client record of a format 4 session: the tab it views and the sizes
+/// its pane area comes from. Every other field is ignored.
+#[derive(Deserialize)]
+struct ResumeFormat4ClientView {
+    active_tab_id: TabId,
+    viewport_size: Size,
+    pane_area: Option<PaneArea>,
+}
+
+/// Add to `saved_tab_size_by_tab_id` the size each tab of the saved session
+/// `session_fields`, saved at `source_resume_format`, was last solved at:
+///
+/// - Format 5: the tab's `solved_tab_size`. A size with no column or no row
+///   is left out.
+/// - Format 4: the per-axis minimum pane area of the clients whose
+///   `active_tab_id` names the tab. A client's pane area is its
+///   `pane_area` size within its `viewport_size`, or its `viewport_size`
+///   less two rows ([`compute_default_pane_area_size`]) when `pane_area` is
+///   `null`. A `Starving` client adds nothing, and a tab no client views is
+///   left out.
+/// - Format 3 and older: no tab.
+///
+/// A tab key that is no tab id, and a size or client record that does not
+/// read, is left out.
+///
+/// Example: format 4 clients viewing tab `T` at `100x30` with `pane_area:
+/// null` and at `80x40` with `{"Reported": {"column_count": 80,
+/// "row_count": 36}}` give `T` `80x28`.
+fn collect_saved_tab_sizes(
+    source_resume_format: u32,
+    session_fields: &Map<String, Value>,
+    saved_tab_size_by_tab_id: &mut HashMap<TabId, Size>,
+) {
+    match source_resume_format {
+        5 => {
+            let Some(Value::Object(tab_by_id)) = session_fields.get("tabs") else {
+                return;
+            };
+            for (tab_key, tab_json) in tab_by_id {
+                let Ok(tab_id) = serde_json::from_value::<TabId>(Value::String(tab_key.clone()))
+                else {
+                    continue;
+                };
+                let Some(solved_tab_size) = tab_json
+                    .get("solved_tab_size")
+                    .and_then(|size_json| Size::deserialize(size_json).ok())
+                else {
+                    continue;
+                };
+                if solved_tab_size.column_count > 0 && solved_tab_size.row_count > 0 {
+                    saved_tab_size_by_tab_id.insert(tab_id, solved_tab_size);
+                }
+            }
+        }
+        4 => {
+            let Some(Value::Object(client_by_id)) = session_fields
+                .get("clients")
+                .and_then(|clients_json| clients_json.get("client_by_id"))
+            else {
+                return;
+            };
+            for client_json in client_by_id.values() {
+                let Ok(client_view) = ResumeFormat4ClientView::deserialize(client_json) else {
+                    continue;
+                };
+                let pane_area_size = match client_view.pane_area {
+                    None => compute_default_pane_area_size(client_view.viewport_size),
+                    Some(PaneArea::Reported(reported_size)) => {
+                        reported_size.compute_minimum_axes(client_view.viewport_size)
+                    }
+                    Some(PaneArea::Starving) => continue,
+                };
+                saved_tab_size_by_tab_id
+                    .entry(client_view.active_tab_id)
+                    .and_modify(|tab_size| {
+                        *tab_size = tab_size.compute_minimum_axes(pane_area_size)
+                    })
+                    .or_insert(pane_area_size);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The key formats 5 and older write each split weight's resize offset under,
+/// in whole cells.
 pub(super) const OLD_RESIZE_OFFSET_KEY: &str = "resize_delta";
 
 /// Rename the resize offset key of every split weight in `session_json`'s tab
@@ -691,7 +786,7 @@ pub(super) const OLD_RESIZE_OFFSET_KEY: &str = "resize_delta";
 /// `resize_offset_parts_per_million`, and return whether any weight carried the
 /// old key. Every other object in the session is left as it is, including a
 /// pane's environment variables.
-pub(super) fn rename_cell_resize_offset_keys(session_json: &mut Value) -> bool {
+fn rename_cell_resize_offset_keys(session_json: &mut Value) -> bool {
     let Some(session_fields) = session_json.as_object_mut() else {
         return false;
     };

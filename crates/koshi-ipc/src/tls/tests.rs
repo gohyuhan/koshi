@@ -247,7 +247,14 @@ fn shutting_down_a_socket_whose_peer_closed_its_end_ends_a_waiting_write_at_once
     let write_error = writing_thread.join().expect("the writing thread ends");
     let write_end_duration = shutdown_started_at.elapsed();
 
-    #[cfg(unix)]
+    // On macOS a write still copying its bytes when the shutdown comes fails
+    // with `ECONNRESET` (`shut_down_tcp_stream`).
+    #[cfg(target_os = "macos")]
+    assert!(
+        [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset].contains(&write_error.kind()),
+        "the write failed with {write_error}"
+    );
+    #[cfg(all(unix, not(target_os = "macos")))]
     assert_eq!(write_error.kind(), io::ErrorKind::BrokenPipe);
     // WSAEINTR (10004) or WSAESHUTDOWN (10058): the waiting send was
     // cancelled, and the next send fails with one of the two.
@@ -277,7 +284,14 @@ fn shutting_down_a_socket_ends_a_waiting_write_while_the_peer_stays_open() {
     let write_error = writing_thread.join().expect("the writing thread ends");
     let write_end_duration = shutdown_started_at.elapsed();
 
-    #[cfg(unix)]
+    // On macOS a write still copying its bytes when the shutdown comes fails
+    // with `ECONNRESET` (`shut_down_tcp_stream`).
+    #[cfg(target_os = "macos")]
+    assert!(
+        [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset].contains(&write_error.kind()),
+        "the write failed with {write_error}"
+    );
+    #[cfg(all(unix, not(target_os = "macos")))]
     assert_eq!(write_error.kind(), io::ErrorKind::BrokenPipe);
     // WSAEINTR (10004) or WSAESHUTDOWN (10058): the waiting send was
     // cancelled, and the next send fails with one of the two.

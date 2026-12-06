@@ -1758,6 +1758,7 @@ fn build_empty_carried_state(session_start: &SessionStart) -> (ResumeHeader, Res
         left_running_child_process_ids: Vec::new(),
         download_offers: Vec::new(),
         has_resize_offsets_in_cells: false,
+        saved_tab_size_by_tab_id: HashMap::new(),
     };
     (resume_header, resume_body)
 }

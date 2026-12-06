@@ -2115,8 +2115,8 @@ share does not depend on the terminal that sends the resize.
 Example: two terminals, one 200 columns wide and one 80 columns wide, show the
 same tab with two equal panes. The user grows the right pane by 55 cells on the
 200-column terminal. That terminal then shows 45 and 155 columns. The
-80-column terminal shows the same shares: 18 and 62 columns. The program in the
-left pane runs at 18 columns.
+80-column terminal shows the same shares: 18 and 62 columns. Each pane's border
+takes one column on each side: the program in the left pane runs at 16 columns.
 
 `dump-layout` prints the floating panes after the tabs, in the order the
 floating panes were created. Each floating pane line names the floating pane id,

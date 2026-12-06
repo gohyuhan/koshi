@@ -28,7 +28,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use koshi_core::ids::{PaneId, SessionId};
+use koshi_core::geometry::Size;
+use koshi_core::ids::{PaneId, SessionId, TabId};
 use koshi_core::process::{ExitStatus, PtySize};
 use koshi_session::session::state::Session;
 use koshi_storage::error::StorageError;
@@ -189,6 +190,12 @@ pub struct ResumeBody {
     /// offset key, and the session converts them once.
     #[serde(skip)]
     pub has_resize_offsets_in_cells: bool,
+    /// The size each tab was last solved at, by tab id, when the saved session
+    /// names it: a format 5 tab's `solved_tab_size`, or the size a format 4
+    /// tab was solved at for the clients that viewed it. Empty in a format 6
+    /// body.
+    #[serde(skip)]
+    pub saved_tab_size_by_tab_id: HashMap<TabId, Size>,
 }
 
 /// One pane's terminal, as the writing process left it.
@@ -460,36 +467,10 @@ pub fn read_resume_body(
     if resume_format < RESUME_FORMAT {
         return migration::migrate_resume_body(resume_format, resume_body.get());
     }
-    let (encoded_resume_body, has_resize_offsets_in_cells) = if resume_body
-        .get()
-        .contains(&format!("\"{}\"", migration::OLD_RESIZE_OFFSET_KEY))
-    {
-        let mut resume_body_value: serde_json::Value = serde_json::from_str(resume_body.get())
-            .map_err(|parse_error| StorageError::Corrupt {
-                detail: format!("resume body is unreadable: {parse_error}"),
-            })?;
-        let has_resize_offsets_in_cells = resume_body_value
-            .get_mut("session_by_id")
-            .and_then(serde_json::Value::as_object_mut)
-            .is_some_and(|session_by_id| {
-                session_by_id
-                    .values_mut()
-                    .fold(false, |has_renamed_key, session_json| {
-                        has_renamed_key | migration::rename_cell_resize_offset_keys(session_json)
-                    })
-            });
-        let encoded_resume_body: EncodedResumeBody = serde_json::from_value(resume_body_value)
-            .map_err(|parse_error| StorageError::Corrupt {
-                detail: format!("resume body is unreadable: {parse_error}"),
-            })?;
-        (encoded_resume_body, has_resize_offsets_in_cells)
-    } else {
-        let encoded_resume_body: EncodedResumeBody = serde_json::from_str(resume_body.get())
-            .map_err(|parse_error| StorageError::Corrupt {
-                detail: format!("resume body is unreadable: {parse_error}"),
-            })?;
-        (encoded_resume_body, false)
-    };
+    let encoded_resume_body: EncodedResumeBody =
+        serde_json::from_str(resume_body.get()).map_err(|parse_error| StorageError::Corrupt {
+            detail: format!("resume body is unreadable: {parse_error}"),
+        })?;
     for refused_pane_key in &encoded_resume_body
         .carried_pane_state_by_pane_id
         .refused_pane_keys
@@ -522,7 +503,8 @@ pub fn read_resume_body(
         saved_view_store: encoded_resume_body.saved_view_store,
         left_running_child_process_ids: encoded_resume_body.left_running_child_process_ids,
         download_offers: encoded_resume_body.download_offers,
-        has_resize_offsets_in_cells,
+        has_resize_offsets_in_cells: false,
+        saved_tab_size_by_tab_id: HashMap::new(),
     })
 }
 

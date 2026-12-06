@@ -519,7 +519,7 @@ fn rep_prints_nothing_after_an_apc() {
 }
 
 #[test]
-fn rep_with_a_count_past_the_screen_leaves_the_screen_and_cursor_of_the_full_count() {
+fn rep_with_a_count_past_the_screen_matches_printing_the_character_that_many_times() {
     for requested_print_count in [16, 17, 18, 65535] {
         assert_rep_matches_full_print(6, 2, |_| {}, "A", requested_print_count);
     }
@@ -635,7 +635,7 @@ fn rep_with_a_count_past_the_screen_leaves_the_screen_and_cursor_of_the_full_cou
 }
 
 #[test]
-fn rep_leaves_the_screen_and_cursor_of_the_full_count_on_every_small_grid() {
+fn rep_matches_printing_the_character_that_many_times_on_every_small_grid() {
     for rep_grid_case in list_rep_grid_cases() {
         let screen_cell_count = usize::from(rep_grid_case.column_count * rep_grid_case.row_count);
         for repeated_character in ["A", "你", "\u{1F1E6}"] {
@@ -769,6 +769,27 @@ fn configure_rep_grid_case(terminal_state: &mut TerminalState, rep_grid_case: &R
 }
 
 #[test]
+fn rep_past_the_screen_puts_every_scrolled_row_into_the_scrollback() {
+    // On a 6x2 screen, `A` and REP 100 print 101 `A`: 16 full rows and 5
+    // more. The 15 full rows above the last two screen rows scroll into the
+    // scrollback.
+    let mut terminal_state = build_terminal_state(6, 2);
+    print_text(&mut terminal_state, "A");
+    process_terminal_bytes(&mut terminal_state, b"\x1b[100b");
+
+    assert_eq!(
+        terminal_state
+            .get_scrollback()
+            .get_total_pushed_line_count(),
+        15
+    );
+    assert_eq!(
+        terminal_state.get_scrollback().get_retained_line_count(),
+        15
+    );
+}
+
+#[test]
 fn rep_of_a_character_that_joins_its_own_cell_matches_the_full_count() {
     for repeated_character in ["\u{0600}", "\u{16D67}"] {
         for requested_print_count in [1, 2, 3, 4, 5, 7, 8, 9, 40, 65535] {
@@ -836,6 +857,14 @@ fn assert_rep_matches_full_print(
         ),
         "every cell and the cluster after REP {requested_print_count} of \
          {repeated_character:?} on {column_count}x{row_count}"
+    );
+    assert_eq!(
+        serde_json::to_value(rep_terminal_state.get_scrollback())
+            .expect("the scrollback serializes"),
+        serde_json::to_value(full_print_terminal_state.get_scrollback())
+            .expect("the scrollback serializes"),
+        "the scrollback after REP {requested_print_count} of {repeated_character:?} on \
+         {column_count}x{row_count}"
     );
 }
 

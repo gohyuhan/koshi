@@ -352,6 +352,7 @@ fn a_nested_split_is_converted_at_the_rect_its_parents_cell_offsets_give() {
 
     convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
+        None,
         &pty_size_by_pane_id,
         DEFAULT_PANE_SIZING,
     );
@@ -614,6 +615,7 @@ fn resize_offsets_that_moved_nothing_become_zero_at_the_carried_sizes() {
 
     convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
+        None,
         &pty_size_by_pane_id,
         DEFAULT_PANE_SIZING,
     );
@@ -639,6 +641,7 @@ fn three_panes_keep_the_sizes_they_were_drawn_at() {
 
     convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
+        None,
         &pty_size_by_pane_id,
         DEFAULT_PANE_SIZING,
     );
@@ -671,6 +674,7 @@ fn a_gap_between_panes_is_part_of_the_measured_tab() {
 
     convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
+        None,
         &pty_size_by_pane_id,
         pane_sizing,
     );
@@ -715,6 +719,7 @@ fn a_stack_is_measured_from_its_shown_member_and_one_header_row_per_other_member
 
     convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
+        None,
         &pty_size_by_pane_id,
         DEFAULT_PANE_SIZING,
     );
@@ -770,6 +775,7 @@ fn convert_three_pane_tree(
 
     convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
+        None,
         &pty_size_by_pane_id,
         pane_sizing,
     );
@@ -894,6 +900,7 @@ fn the_fold_reaches_a_nested_split_and_every_stack_member_and_skips_a_pane_with_
 
     convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
+        None,
         &HashMap::new(),
         DEFAULT_PANE_SIZING,
     );
@@ -927,6 +934,7 @@ fn the_fold_adds_the_missing_weight_of_the_receiver() {
 
     convert_cell_resize_offsets_to_apply_after_preferred(
         &mut layout_tree,
+        None,
         &HashMap::new(),
         DEFAULT_PANE_SIZING,
     );
@@ -1015,6 +1023,7 @@ proptest! {
         let mut converted_layout_tree = layout_tree.clone();
         convert_cell_resize_offsets_to_apply_after_preferred(
             &mut converted_layout_tree,
+            None,
             &pty_size_by_pane_id,
             pane_sizing,
         );
@@ -1122,6 +1131,7 @@ fn a_tab_with_no_measured_rect_converts_at_its_minimum_rect() {
 
     convert_resize_cell_offsets_to_parts_per_million(
         &mut layout_tree,
+        None,
         &pty_size_by_pane_id,
         DEFAULT_PANE_SIZING,
     );
@@ -1293,6 +1303,7 @@ proptest! {
         let mut converted_layout_tree = layout_tree.clone();
         convert_resize_cell_offsets_to_parts_per_million(
             &mut converted_layout_tree,
+            None,
             &pty_size_by_pane_id,
             pane_sizing,
         );

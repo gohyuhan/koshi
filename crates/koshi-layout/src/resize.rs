@@ -216,17 +216,23 @@ pub fn resize_layout_with_sizing(
         available_cell_count as u16,
     );
     // The receiver gains `added_cell_count` cells of offset and the donor
-    // loses as many. The stored share is the cell offset at the split's
-    // available cells.
+    // loses as many, each from the share it held before this resize
+    // ([`compute_moved_resize_offset_parts_per_million`]).
+    let starting_receiving_resize_offset_parts_per_million =
+        split_node.weights[receiving_child_index].resize_offset_parts_per_million;
+    let starting_donating_resize_offset_parts_per_million =
+        split_node.weights[donating_child_index].resize_offset_parts_per_million;
     let set_added_cell_count = |split_node: &mut SplitNode, added_cell_count: i64| {
         split_node.weights[receiving_child_index].resize_offset_parts_per_million =
-            compute_resize_offset_parts_per_million(
-                starting_receiving_resize_offset_cell_count + added_cell_count,
+            compute_moved_resize_offset_parts_per_million(
+                starting_receiving_resize_offset_parts_per_million,
+                added_cell_count,
                 available_cell_count as u16,
             );
         split_node.weights[donating_child_index].resize_offset_parts_per_million =
-            compute_resize_offset_parts_per_million(
-                starting_donating_resize_offset_cell_count - added_cell_count,
+            compute_moved_resize_offset_parts_per_million(
+                starting_donating_resize_offset_parts_per_million,
+                -added_cell_count,
                 available_cell_count as u16,
             );
     };
@@ -357,6 +363,53 @@ pub fn resize_layout_with_sizing(
     }
     set_added_cell_count(split_node, kept_added_cell_count);
     Ok((updated_layout_tree, moved_cell_count))
+}
+
+/// The share `stored_resize_offset_parts_per_million` moved by
+/// `added_cell_count` cells at `available_cell_count` cells. The result is the
+/// stored share plus the share between the stored share's cell count and that
+/// count plus `added_cell_count`, stepped by whole parts per million until it
+/// stands for exactly that many cells. The part of a cell the stored share
+/// holds beyond its cell count stays. `0` added cells, or `0` available
+/// cells, returns the stored share.
+///
+/// Example: `5000`, one cell of 200, stands for 0 cells of 80. One added cell
+/// at 80 gives `17500`, 1 cell, and one cell taken from `17500` at 80 gives
+/// `5000` again.
+fn compute_moved_resize_offset_parts_per_million(
+    stored_resize_offset_parts_per_million: i32,
+    added_cell_count: i64,
+    available_cell_count: u16,
+) -> i32 {
+    if added_cell_count == 0 || available_cell_count == 0 {
+        return stored_resize_offset_parts_per_million;
+    }
+    let starting_cell_count = compute_resize_offset_cell_count(
+        stored_resize_offset_parts_per_million,
+        available_cell_count,
+    );
+    let target_cell_count = starting_cell_count + added_cell_count;
+    let moved_offset = i64::from(stored_resize_offset_parts_per_million)
+        + i64::from(compute_resize_offset_parts_per_million(
+            target_cell_count,
+            available_cell_count,
+        ))
+        - i64::from(compute_resize_offset_parts_per_million(
+            starting_cell_count,
+            available_cell_count,
+        ));
+    let mut moved_offset = moved_offset.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    while moved_offset < i32::MAX
+        && compute_resize_offset_cell_count(moved_offset, available_cell_count) < target_cell_count
+    {
+        moved_offset += 1;
+    }
+    while moved_offset > i32::MIN
+        && compute_resize_offset_cell_count(moved_offset, available_cell_count) > target_cell_count
+    {
+        moved_offset -= 1;
+    }
+    moved_offset
 }
 
 /// Where the border of one resize stands at one candidate added count.

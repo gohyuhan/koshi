@@ -135,6 +135,7 @@ fn every_migrated_field_of_each_released_fixture_survives_decoding() {
                 &session_key,
                 raw_session,
                 &mut false,
+                &mut HashMap::new(),
             )
             .expect("migrate the session");
             let migrated_session: Value =

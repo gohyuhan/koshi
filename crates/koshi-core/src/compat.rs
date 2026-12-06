@@ -457,9 +457,8 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 ///
 /// Format 6 stores each split weight's user resize as
 /// `resize_offset_parts_per_million`, in parts per million of the cells the
-/// split distributes. A format 5 and older weight's offset, in cells, and a
-/// format 6 weight's offset from a `v0.7.0` pre-release, are converted at the
-/// size the tab was last drawn at. Format 6 also stores each pane state's
+/// split distributes. A format 5 and older weight's offset, in cells, is
+/// converted at the size the tab was last drawn at. Format 6 also stores each pane state's
 /// `last_printed_character`.
 pub const RESUME_FORMAT: Surface = Surface {
     surface_name: "resume file format",

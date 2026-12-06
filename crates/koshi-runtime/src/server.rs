@@ -521,11 +521,13 @@ impl Server {
                 if source_resume_format <= NEWEST_FORMAT_WITH_RESIZE_DELTAS_BEFORE_PREFERRED {
                     // The after-preferred rewrite ends in parts per million.
                     session.convert_cell_resize_offsets_to_apply_after_preferred(
+                        &body.saved_tab_size_by_tab_id,
                         &pty_size_by_pane_id,
                         pane_sizing,
                     );
                 } else {
                     session.convert_resize_cell_offsets_to_parts_per_million(
+                        &body.saved_tab_size_by_tab_id,
                         &pty_size_by_pane_id,
                         pane_sizing,
                     );
@@ -720,6 +722,7 @@ impl Server {
             left_running_child_process_ids: Vec::new(),
             download_offers: self.list_carried_download_offers(),
             has_resize_offsets_in_cells: false,
+            saved_tab_size_by_tab_id: HashMap::new(),
         };
         Some((header, resume_body))
     }

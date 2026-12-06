@@ -50,16 +50,15 @@
 //! parameter accessors ([`params`]) — while the
 //! [`vte::Perform`] trait impl itself stays here as the dispatch surface.
 
-use koshi_core::display_width::{compute_character_display_width, compute_text_display_width};
+use koshi_core::display_width::compute_character_display_width;
 use koshi_core::text::sanitize_reported_text;
 
-use crate::grid::state::{Cell, ImagePlaceholder, RowEnd, MAX_GRAPHEME_CONTINUATION_COUNT};
+use crate::grid::state::{Cell, ImagePlaceholder, RowEnd};
 use crate::state::{
     CursorShape, MouseEncoding, MouseTracking, ProgramFact, ProgramStatusFact, Screen,
     ShellIntegrationState, TerminalState,
 };
 
-use self::glyph::is_character_continuing_text;
 use self::motion::{find_next_tab_stop, find_previous_tab_stop};
 use self::notification::{
     apply_osc99_sequence, parse_osc777_notification, parse_osc9_notification,
@@ -538,8 +537,7 @@ impl vte::Perform for TerminalState {
                 self.get_active_cursor_mut().column = cursor_column_index;
                 self.clear_wrap_latch();
             }
-            // REP — repeat the preceding graphic character Ps times, cut to a
-            // count that leaves the same screen and the same cursor.
+            // REP — repeat the preceding graphic character Ps times.
             'b' => {
                 let Some(repeated_character) = last_printed_character else {
                     return;
@@ -549,12 +547,10 @@ impl vte::Perform for TerminalState {
                 {
                     return;
                 }
-                let requested_print_count = usize::from(get_cursor_move_count(csi_parameters));
-                let repeat_print_count =
-                    self.compute_repeat_print_count(requested_print_count, repeated_character);
+                let repeat_print_count = usize::from(get_cursor_move_count(csi_parameters));
                 // An ASCII character is written a row at a time through the ASCII
-                // run; any other character prints once per row and repeats the
-                // placed glyph for the rest of the row.
+                // run; any other character prints until its cell is complete and
+                // repeats the placed cell for the rest of the row.
                 let repeated_ascii_bytes =
                     u8::try_from(repeated_character).map(|repeated_byte| [repeated_byte; 256]);
                 let mut remaining_print_count = repeat_print_count;
@@ -1038,173 +1034,27 @@ impl vte::Perform for TerminalState {
 }
 
 impl TerminalState {
-    /// The print count REP runs for `requested_print_count` prints of
-    /// `repeated_character`: the requested count, cut to a count that leaves
-    /// the same screen, cursor and grapheme cluster.
-    ///
-    /// The first print starts a cell, and each next print joins that cell while
-    /// the cluster rule lets it ([`count_repeat_prints_per_cell`]); the next
-    /// print that does not join starts the next cell. The cells before the last
-    /// one are cut by [`Self::compute_repeat_cell_count`] at the width a joined
-    /// cell ends at, and every print of the last cell stays. Example: `A`
-    /// takes one print per cell, so 100 prints are 99 cells and one more print.
-    /// A regional indicator takes two prints per flag cell, so 5 prints are 2
-    /// flag cells and one more print.
-    fn compute_repeat_print_count(
-        &self,
-        requested_print_count: usize,
-        repeated_character: char,
-    ) -> usize {
-        let mapped_character = self.map_charset(repeated_character);
-        let Some((prints_per_cell, cell_width)) = count_repeat_prints_per_cell(mapped_character)
-        else {
-            return requested_print_count.min(MAX_GRAPHEME_CONTINUATION_COUNT + 1);
-        };
-        let requested_cell_count = requested_print_count.div_ceil(prints_per_cell);
-        if requested_cell_count == 0 {
-            return 0;
-        }
-        let last_cell_print_count =
-            requested_print_count - (requested_cell_count - 1) * prints_per_cell;
-        let complete_cell_count =
-            self.compute_repeat_cell_count(requested_cell_count - 1, cell_width);
-        complete_cell_count * prints_per_cell + last_cell_print_count
-    }
-
-    /// The cell count REP fills for `requested_cell_count` cells of width
-    /// `character_cell_count`, each started by one print: the requested count,
-    /// cut to a count that leaves the same screen and the same cursor.
-    ///
-    /// Each print uses the wrap bounds of the cursor column, and those bounds
-    /// change when the cursor enters the left and right margins. The column
-    /// and wrap latch after each wrap repeat in a cycle. The cap is the cells
-    /// before that cycle, plus the grid row count times the cycle's cells,
-    /// plus the remainder of the requested count past the cells before the
-    /// cycle. On a 6x2 grid with margins on columns 2 to 5 and the cursor at
-    /// column 0, the first row takes 5 cells to run into the margins, every
-    /// later row takes 4, and 100 requested cells are cut to 16.
-    fn compute_repeat_cell_count(
-        &self,
-        requested_cell_count: usize,
-        character_cell_count: usize,
-    ) -> usize {
-        let Some((transient_cell_count, cycle_cell_count)) =
-            self.compute_repeat_cell_cycle(requested_cell_count, character_cell_count)
-        else {
-            return requested_cell_count;
-        };
-        let (grid_row_count, _) = self.get_active_grid().get_grid_dimensions();
-        let screen_cell_count =
-            transient_cell_count + usize::from(grid_row_count) * cycle_cell_count;
-        if requested_cell_count <= screen_cell_count {
-            return requested_cell_count;
-        }
-        screen_cell_count + (requested_cell_count - transient_cell_count) % cycle_cell_count
-    }
-
-    /// The cells before the repeat cycle and the cells in one cycle, for REP,
-    /// or `None` when `requested_cell_count` cells end before the cycle
-    /// closes. A cell that wraps ends a segment; the column and wrap latch at
-    /// the start of each segment repeat, so the cycle closes within two grid
-    /// widths of cells. A count that ends inside the first segment counts only
-    /// its own cells and allocates nothing.
-    fn compute_repeat_cell_cycle(
-        &self,
-        requested_cell_count: usize,
-        character_cell_count: usize,
-    ) -> Option<(usize, usize)> {
-        let cursor = self.get_active_cursor();
-        let mut segment_start = (cursor.column, cursor.is_wrap_pending);
-        let mut counted_cell_count = 0;
-        let mut segment_start_states: Vec<(u16, bool)> = Vec::new();
-        let mut segment_cell_counts: Vec<usize> = Vec::new();
-        loop {
-            if let Some(cycle_start_index) = segment_start_states
-                .iter()
-                .position(|segment_start_state| *segment_start_state == segment_start)
-            {
-                let transient_cell_count = segment_cell_counts[..cycle_start_index].iter().sum();
-                let cycle_cell_count = segment_cell_counts[cycle_start_index..]
-                    .iter()
-                    .sum::<usize>()
-                    .max(1);
-                return Some((transient_cell_count, cycle_cell_count));
-            }
-            let (cell_count, next_segment_start) = self.count_repeat_cells_until_wrap(
-                segment_start,
-                character_cell_count,
-                requested_cell_count - counted_cell_count,
-            )?;
-            counted_cell_count += cell_count;
-            segment_start_states.push(segment_start);
-            segment_cell_counts.push(cell_count);
-            segment_start = next_segment_start;
-        }
-    }
-
-    /// The cells from `segment_start` until the cell that wraps, and the cursor
-    /// it leaves behind: the column and wrap latch of the next segment. `None`
-    /// when `cell_limit` cells are counted before that cell.
-    fn count_repeat_cells_until_wrap(
-        &self,
-        mut segment_start: (u16, bool),
-        character_cell_count: usize,
-        cell_limit: usize,
-    ) -> Option<(usize, (u16, bool))> {
-        let character_cell_count = character_cell_count as u16;
-        let mut cell_count = 0;
-        loop {
-            if cell_count >= cell_limit {
-                return None;
-            }
-            let (mut column_index, is_wrap_pending) = segment_start;
-            if is_wrap_pending {
-                column_index = self.get_horizontal_wrap_bounds_for_column(column_index).0;
-            }
-            let (first_column_index, last_column_index) =
-                self.get_horizontal_wrap_bounds_for_column(column_index);
-            cell_count += 1;
-            // A wide glyph at the right bound: with autowrap off it is dropped,
-            // and with autowrap on the bound is blanked and the glyph begins
-            // the next row.
-            if character_cell_count == 2
-                && column_index == last_column_index
-                && first_column_index < last_column_index
-            {
-                if !self.modes.is_autowrap_enabled {
-                    return Some((cell_count, (column_index, false)));
-                }
-                let end_column_index = first_column_index + 1;
-                if end_column_index >= last_column_index {
-                    return Some((cell_count, (last_column_index, true)));
-                }
-                return Some((cell_count, (end_column_index + 1, false)));
-            }
-            let end_column_index = column_index + character_cell_count - 1;
-            if end_column_index >= last_column_index {
-                return Some((
-                    cell_count,
-                    (last_column_index, self.modes.is_autowrap_enabled),
-                ));
-            }
-            segment_start = (end_column_index + 1, false);
-        }
-    }
-
-    /// Write the glyph the last print placed at the cluster base again at each
-    /// next column of the cursor row, for at most `print_limit` prints, and
-    /// return how many it wrote. The row, the cursor and the cluster base end as
-    /// the same prints leave them: in insert mode the cells from the cursor to
-    /// the right margin first move right by the run's width, then
-    /// [`Self::place_glyph_run`] writes the run. The writes stop before the
-    /// print that reaches the wrap bound, and before a column whose wrap bounds
-    /// differ from the first column's: a run that starts left of the left
-    /// margin ends at the column before it. Nothing is written while the wrap
-    /// latch is armed, when the cursor is not just past the cluster base, or
-    /// when a further print of the glyph joins its cell. Example: a print of
-    /// `A` at column 0 of an 8-column row leaves the cursor at column 1; with
+    /// Write the cell the last prints completed at the cluster base again at
+    /// each next column of the cursor row, for at most `print_limit` prints,
+    /// and return how many prints it wrote. A cell whose cluster holds `n`
+    /// copies of one character stands for `n` prints. The row, the cursor and
+    /// the cluster base end as the same prints leave them: in insert mode the
+    /// cells from the cursor to the right margin first move right by the width
+    /// of each cell's first print, once per cell, then
+    /// [`Self::place_glyph_run`] writes the run over the moved cells. The
+    /// writes stop before the cell that reaches the wrap bound, and before a
+    /// column whose wrap bounds differ from the first column's: a run that
+    /// starts left of the left margin ends at the column before it. A cell of
+    /// more than one print is written only where 2 columns fit before the wrap
+    /// bound. Nothing is written while the wrap latch is armed, when the cursor
+    /// is not just past the cluster base, when the cluster holds two different
+    /// characters, when a further print of the character joins the cluster, or
+    /// when the cell's first print is wider than the cell. Example: a print of `A` at
+    /// column 0 of an 8-column row leaves the cursor at column 1; with
     /// `print_limit` 10 this writes `A` at columns 1 to 6, returns 6, and
-    /// leaves the cursor at column 7.
+    /// leaves the cursor at column 7. Two prints of a regional indicator at
+    /// column 0 make one flag cell 2 columns wide; with `print_limit` 9 this
+    /// writes the flag at columns 2, 4 and 6 of a 10-column row and returns 6.
     fn repeat_placed_glyph_in_row(&mut self, print_limit: usize) -> usize {
         if print_limit == 0 || self.get_active_cursor().is_wrap_pending {
             return 0;
@@ -1212,14 +1062,18 @@ impl TerminalState {
         let Some((base_row_index, base_column_index)) = self.cluster_base else {
             return 0;
         };
-        let mut cluster_characters = self.cluster.chars();
-        let (Some(base_character), None) = (cluster_characters.next(), cluster_characters.next())
-        else {
+        let Some(base_character) = self.cluster.chars().next() else {
             return 0;
         };
-        if self.is_character_continuing_cluster(base_character) {
+        if self
+            .cluster
+            .chars()
+            .any(|cluster_character| cluster_character != base_character)
+            || self.is_character_continuing_cluster(base_character)
+        {
             return 0;
         }
+        let prints_per_cell = self.cluster.chars().count();
         let Some(base_cell) = self
             .get_active_grid()
             .get_cell(base_row_index, base_column_index)
@@ -1235,12 +1089,25 @@ impl TerminalState {
         {
             return 0;
         }
+        // A cell of more than one print starts as its first print's glyph, and
+        // each joining print widens it in place without moving other cells.
+        let first_print_width: u16 = if prints_per_cell == 1 {
+            glyph_width
+        } else if compute_character_display_width(base_character).unwrap_or(1) >= 2 {
+            2
+        } else {
+            1
+        };
+        if first_print_width > glyph_width {
+            return 0;
+        }
         let first_column_index = cursor.column;
         let run_wrap_bounds = self.get_horizontal_wrap_bounds_for_column(first_column_index);
+        let fitting_width = if prints_per_cell > 1 { 2 } else { glyph_width };
         let mut next_column_index = first_column_index;
         let mut glyph_count: u16 = 0;
-        while usize::from(glyph_count) < print_limit
-            && next_column_index + glyph_width - 1 < run_wrap_bounds.1
+        while usize::from(glyph_count) < print_limit / prints_per_cell
+            && next_column_index + (fitting_width - 1) < run_wrap_bounds.1
             && self.get_horizontal_wrap_bounds_for_column(next_column_index) == run_wrap_bounds
         {
             next_column_index += glyph_width;
@@ -1250,12 +1117,12 @@ impl TerminalState {
             return 0;
         }
         if self.modes.is_insert_mode_enabled {
-            self.edit_cells_at_cursor(glyph_count * glyph_width, CellEdit::InsertBlanks);
+            self.edit_cells_at_cursor(glyph_count * first_print_width, CellEdit::InsertBlanks);
         }
         self.place_glyph_run(base_row_index, first_column_index, base_cell, glyph_count);
         self.cluster_base = Some((base_row_index, next_column_index - glyph_width));
         self.get_active_cursor_mut().column = next_column_index;
-        usize::from(glyph_count)
+        usize::from(glyph_count) * prints_per_cell
     }
 
     /// Take the oldest queued [`OscText`](self::osc::OscText) and apply it. An empty queue and a
@@ -1605,27 +1472,6 @@ enum CellEdit {
     InsertBlanks,
     /// Remove the cells and shift the rest left (DCH).
     Delete,
-}
-
-/// The prints REP takes per cell for `repeated_character`, already mapped
-/// through the charset, and the width that cell ends at, or `None` when every
-/// print after the first joins the first cell. The first print starts the
-/// cell, and each next print joins it while [`is_character_continuing_text`]
-/// says so; the cell takes at most [`MAX_GRAPHEME_CONTINUATION_COUNT`] joined
-/// prints. Example: `A` gives `Some((1, 1))`, `你` gives `Some((1, 2))`, and
-/// a regional indicator gives `Some((2, 2))`: two make one flag cell.
-fn count_repeat_prints_per_cell(repeated_character: char) -> Option<(usize, usize)> {
-    let mut cluster_text = String::from(repeated_character);
-    let mut joined_print_count = 0;
-    while is_character_continuing_text(&mut cluster_text, repeated_character) {
-        if joined_print_count == MAX_GRAPHEME_CONTINUATION_COUNT {
-            return None;
-        }
-        cluster_text.push(repeated_character);
-        joined_print_count += 1;
-    }
-    let cell_width = compute_text_display_width(&cluster_text).clamp(1, 2);
-    Some((joined_print_count + 1, cell_width))
 }
 
 #[cfg(test)]

@@ -1882,6 +1882,80 @@ fn resize_offsets_keep_their_share_as_the_split_narrows() {
 }
 
 #[test]
+fn opposite_resizes_on_a_smaller_terminal_keep_the_share_a_bigger_terminal_stored() {
+    let (left_pane_id, right_pane_id) = (PaneId::new(), PaneId::new());
+    let layout_tree = LayoutNode::Split(SplitNode::with_equal_weights(
+        SplitDirection::Horizontal,
+        vec![
+            build_leaf_node(left_pane_id),
+            build_leaf_node(right_pane_id),
+        ],
+    ));
+    let wide_layout_area = build_cell_rect(0, 0, 200, 24);
+    let narrow_layout_area = build_cell_rect(0, 0, 80, 24);
+    // At 200 columns the left pane grows by one: 101 and 99.
+    let (grown_layout_tree, _) = resize_layout(
+        &layout_tree,
+        wide_layout_area,
+        left_pane_id,
+        Direction::Right,
+        1,
+    )
+    .unwrap();
+    // At 80 columns the left pane grows by one, then shrinks by one.
+    let (narrow_grown_layout_tree, _) = resize_layout(
+        &grown_layout_tree,
+        narrow_layout_area,
+        left_pane_id,
+        Direction::Right,
+        1,
+    )
+    .unwrap();
+    let (narrow_shrunk_layout_tree, _) = resize_layout(
+        &narrow_grown_layout_tree,
+        narrow_layout_area,
+        left_pane_id,
+        Direction::Right,
+        -1,
+    )
+    .unwrap();
+
+    let list_resize_offsets = |layout_tree: &LayoutNode| {
+        let LayoutNode::Split(split) = layout_tree else {
+            unreachable!("the tree is a split");
+        };
+        split
+            .weights
+            .iter()
+            .map(|size_weight| size_weight.resize_offset_parts_per_million)
+            .collect::<Vec<i32>>()
+    };
+    assert_eq!(list_resize_offsets(&grown_layout_tree), [5_000, -5_000]);
+    assert_eq!(
+        list_resize_offsets(&narrow_grown_layout_tree),
+        [17_500, -17_500]
+    );
+    assert_eq!(
+        list_resize_offsets(&narrow_shrunk_layout_tree),
+        [5_000, -5_000]
+    );
+    assert_eq!(
+        [left_pane_id, right_pane_id].map(|pane_id| {
+            compute_solved_pane_size(&narrow_grown_layout_tree, narrow_layout_area, pane_id)
+                .column_count
+        }),
+        [41, 39]
+    );
+    assert_eq!(
+        [left_pane_id, right_pane_id].map(|pane_id| {
+            compute_solved_pane_size(&narrow_shrunk_layout_tree, wide_layout_area, pane_id)
+                .column_count
+        }),
+        [101, 99]
+    );
+}
+
+#[test]
 fn a_border_beside_a_suppressed_pane_is_held() {
     // Three columns in nine cells: the left and middle panes solve to 4 and
     // 5, and the right pane is suppressed. The middle pane holds one column
@@ -2034,15 +2108,21 @@ fn walk_every_candidate(
         walked_split.weights[donating_child_index].resize_offset_parts_per_million,
         available_cell_count as u16,
     );
+    let starting_receiving_resize_offset_parts_per_million =
+        walked_split.weights[receiving_child_index].resize_offset_parts_per_million;
+    let starting_donating_resize_offset_parts_per_million =
+        walked_split.weights[donating_child_index].resize_offset_parts_per_million;
     let set_added_cell_count = |walked_split: &mut SplitNode, added_cell_count: i64| {
         walked_split.weights[receiving_child_index].resize_offset_parts_per_million =
-            compute_resize_offset_parts_per_million(
-                starting_receiving_resize_offset + added_cell_count,
+            compute_moved_resize_offset_parts_per_million(
+                starting_receiving_resize_offset_parts_per_million,
+                added_cell_count,
                 available_cell_count as u16,
             );
         walked_split.weights[donating_child_index].resize_offset_parts_per_million =
-            compute_resize_offset_parts_per_million(
-                starting_donating_resize_offset - added_cell_count,
+            compute_moved_resize_offset_parts_per_million(
+                starting_donating_resize_offset_parts_per_million,
+                -added_cell_count,
                 available_cell_count as u16,
             );
     };

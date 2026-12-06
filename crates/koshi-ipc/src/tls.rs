@@ -711,7 +711,10 @@ pub fn run_tls_handshake(
 /// shutdown that fails is skipped.
 ///
 /// On Unix a write that waits on the socket fails with `EPIPE` at once, and
-/// a read that waits on it returns the end of the stream. On Windows the
+/// a read that waits on it returns the end of the stream. On macOS a write
+/// that is copying its bytes into the socket when the shutdown comes fails
+/// with `ECONNRESET` instead: macOS queues those bytes after the FIN, and the
+/// peer answers them with a reset. On Windows the
 /// waiting write returns at once, and the next write fails with `WSAEINTR`
 /// (10004) or `WSAESHUTDOWN` (10058); the waiting read fails with `WSAEINTR`
 /// at once, and the next read returns the end of the stream. A write or read

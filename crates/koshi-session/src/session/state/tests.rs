@@ -5339,6 +5339,7 @@ fn every_tab_is_rewritten_at_the_sizes_its_panes_carry_and_not_at_a_client_size(
     pty_size_by_pane_id.extend(build_carried_pty_sizes(&unviewed_pane_ids, &[68, 4, 2], 22));
 
     session.convert_cell_resize_offsets_to_apply_after_preferred(
+        &HashMap::new(),
         &pty_size_by_pane_id,
         PaneSizing::default(),
     );
@@ -5371,6 +5372,7 @@ fn a_session_with_no_client_drops_the_resize_offsets_that_moved_nothing() {
     let _ = session.add_tab(build_tab(tab_id, "detached", 0, LayoutNode::Split(split)));
 
     session.convert_cell_resize_offsets_to_apply_after_preferred(
+        &HashMap::new(),
         &build_carried_pty_sizes(&pane_ids, &[18, 58], 22),
         PaneSizing::default(),
     );

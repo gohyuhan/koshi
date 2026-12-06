@@ -1192,22 +1192,26 @@ impl Session {
     }
 
     /// Rewrite the resize offsets of every tab's tree with
-    /// [`convert_cell_resize_offsets_to_apply_after_preferred`], from the terminal
-    /// size each pane was last drawn at in `pty_size_by_pane_id`, whether or
-    /// not a client views the tab. The tabs are not solved again.
+    /// [`convert_cell_resize_offsets_to_apply_after_preferred`], whether or not
+    /// a client views the tab. A tab named in `saved_tab_size_by_tab_id` is
+    /// rewritten at that size. Every other tab is rewritten from the terminal
+    /// size each pane was last drawn at in `pty_size_by_pane_id`. The tabs are
+    /// not solved again.
     ///
-    /// A tab whose carried sizes give back the rect it was drawn at solves to
-    /// those sizes at that rect. In every other tab, the `resize_offset_parts_per_million` of each
-    /// child with a `preferred` target moves onto that child's trailing-most
-    /// flexible sibling.
+    /// A tab with a saved size, or whose carried sizes give back the rect it
+    /// was drawn at, solves to the sizes it was drawn at. In every other tab,
+    /// the `resize_offset_parts_per_million` of each child with a `preferred`
+    /// target moves onto that child's trailing-most flexible sibling.
     pub fn convert_cell_resize_offsets_to_apply_after_preferred(
         &mut self,
+        saved_tab_size_by_tab_id: &HashMap<TabId, Size>,
         pty_size_by_pane_id: &HashMap<PaneId, PtySize>,
         pane_sizing: PaneSizing,
     ) {
-        for tab in self.tabs.values_mut() {
+        for (tab_id, tab) in &mut self.tabs {
             convert_cell_resize_offsets_to_apply_after_preferred(
                 &mut tab.layout_tree,
+                saved_tab_size_by_tab_id.get(tab_id).copied(),
                 pty_size_by_pane_id,
                 pane_sizing,
             );
@@ -1216,19 +1220,23 @@ impl Session {
 
     /// Rewrite every tab's resize offsets with
     /// [`convert_resize_cell_offsets_to_parts_per_million`], from a cell count
-    /// to parts per million of the cells the split distributes, from the
-    /// terminal size each pane was last drawn at in `pty_size_by_pane_id`,
-    /// whether or not a client views the tab. A tab with no measurable carried
-    /// size converts at its minimum size. The tabs are not solved again. Then
-    /// rewrite every floating pane's tree at its solved layout size.
+    /// to parts per million of the cells the split distributes, whether or not
+    /// a client views the tab. A tab named in `saved_tab_size_by_tab_id`
+    /// converts at that size. Every other tab converts at the size measured
+    /// from the terminal size each pane was last drawn at in
+    /// `pty_size_by_pane_id`, or at its minimum size when nothing measures. The
+    /// tabs are not solved again. Then rewrite every floating pane's tree at
+    /// its solved layout size.
     pub fn convert_resize_cell_offsets_to_parts_per_million(
         &mut self,
+        saved_tab_size_by_tab_id: &HashMap<TabId, Size>,
         pty_size_by_pane_id: &HashMap<PaneId, PtySize>,
         pane_sizing: PaneSizing,
     ) {
-        for tab in self.tabs.values_mut() {
+        for (tab_id, tab) in &mut self.tabs {
             convert_resize_cell_offsets_to_parts_per_million(
                 &mut tab.layout_tree,
+                saved_tab_size_by_tab_id.get(tab_id).copied(),
                 pty_size_by_pane_id,
                 pane_sizing,
             );

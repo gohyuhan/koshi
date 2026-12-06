@@ -181,7 +181,20 @@ impl TerminalState {
     /// and with no boundary the width too, then `cluster` is truncated back to
     /// its original bytes.
     pub(super) fn is_character_continuing_cluster(&mut self, character: char) -> bool {
-        is_character_continuing_text(&mut self.cluster, character)
+        if is_halfwidth_katakana_sound_mark(character) {
+            return false;
+        }
+        let cluster_byte_length = self.cluster.len();
+        self.cluster.push(character);
+        let mut grapheme_cursor =
+            GraphemeCursor::new(cluster_byte_length, self.cluster.len(), true);
+        let is_grapheme_continuation = !grapheme_cursor
+            .is_boundary(&self.cluster, 0)
+            .unwrap_or(true);
+        let is_continuation_within_two_columns =
+            is_grapheme_continuation && compute_text_display_width(&self.cluster) <= 2;
+        self.cluster.truncate(cluster_byte_length);
+        is_continuation_within_two_columns
     }
 
     /// Fold `character` into the current cluster: push it onto the base cell's
@@ -503,21 +516,4 @@ impl TerminalState {
 /// `0x7E` (`~`).
 fn is_printable_ascii_byte(text_byte: u8) -> bool {
     (0x20..=0x7e).contains(&text_byte)
-}
-
-/// Whether `character` continues `cluster_text`, the grapheme cluster built so
-/// far, by the rule [`TerminalState::is_character_continuing_cluster`]
-/// states. `cluster_text` holds the same text again on return.
-pub(super) fn is_character_continuing_text(cluster_text: &mut String, character: char) -> bool {
-    if is_halfwidth_katakana_sound_mark(character) {
-        return false;
-    }
-    let cluster_byte_length = cluster_text.len();
-    cluster_text.push(character);
-    let mut grapheme_cursor = GraphemeCursor::new(cluster_byte_length, cluster_text.len(), true);
-    let is_grapheme_continuation = !grapheme_cursor.is_boundary(cluster_text, 0).unwrap_or(true);
-    let is_continuation_within_two_columns =
-        is_grapheme_continuation && compute_text_display_width(cluster_text) <= 2;
-    cluster_text.truncate(cluster_byte_length);
-    is_continuation_within_two_columns
 }
