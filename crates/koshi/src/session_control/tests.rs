@@ -78,7 +78,6 @@ fn build_test_runtime_directory(test_label: &str) -> PathBuf {
 /// [`Command::KillSession`], or the next request is not a `Commit`.
 fn answer_prepared_kill_session(
     kill_connection: &mut Connection,
-    hello_request_id: u64,
     kill_prepare_request: IpcRequest,
 ) {
     let IpcRequestKind::Prepare(prepared_request_kind) = kill_prepare_request.request_kind else {
@@ -91,11 +90,6 @@ fn answer_prepared_kill_session(
         panic!("expected a prepared submitted command");
     };
     assert_eq!(command_envelope.command, Command::KillSession);
-    send_ipc_reply(
-        kill_connection,
-        hello_request_id,
-        build_accepted_hello_result(),
-    );
     send_ipc_reply(
         kill_connection,
         kill_prepare_request.request_id,
@@ -135,18 +129,18 @@ fn serve_kill_session(
     std::thread::spawn(move || {
         let mut discovery_connection = listener.accept().expect("accept discovery");
         let hello_request: IpcRequest = discovery_connection.recv().expect("read discovery hello");
-        let discovery_request: IpcRequest =
-            discovery_connection.recv().expect("read discovery request");
         assert_eq!(
             hello_request.request_kind,
             IpcRequestKind::build_hello_request(connection_token.clone())
         );
-        assert_eq!(discovery_request.request_kind, IpcRequestKind::Discovery);
         send_ipc_reply(
             &mut discovery_connection,
             hello_request.request_id,
             build_accepted_hello_result(),
         );
+        let discovery_request: IpcRequest =
+            discovery_connection.recv().expect("read discovery request");
+        assert_eq!(discovery_request.request_kind, IpcRequestKind::Discovery);
         send_ipc_reply(
             &mut discovery_connection,
             discovery_request.request_id,
@@ -156,12 +150,17 @@ fn serve_kill_session(
 
         let mut kill_connection = listener.accept().expect("accept kill command");
         let kill_hello_request: IpcRequest = kill_connection.recv().expect("read kill hello");
-        let kill_prepare_request: IpcRequest = kill_connection.recv().expect("read kill prepare");
-        answer_prepared_kill_session(
+        assert_eq!(
+            kill_hello_request.request_kind,
+            IpcRequestKind::build_hello_request(connection_token.clone())
+        );
+        send_ipc_reply(
             &mut kill_connection,
             kill_hello_request.request_id,
-            kill_prepare_request,
+            build_accepted_hello_result(),
         );
+        let kill_prepare_request: IpcRequest = kill_connection.recv().expect("read kill prepare");
+        answer_prepared_kill_session(&mut kill_connection, kill_prepare_request);
     })
 }
 
@@ -190,16 +189,17 @@ fn serve_kill_session_without_discovery(
     std::thread::spawn(move || {
         let mut kill_connection = listener.accept().expect("accept kill command");
         let kill_hello_request: IpcRequest = kill_connection.recv().expect("read kill hello");
-        let kill_prepare_request: IpcRequest = kill_connection.recv().expect("read kill prepare");
         assert_eq!(
             kill_hello_request.request_kind,
             IpcRequestKind::build_hello_request(connection_token.clone())
         );
-        answer_prepared_kill_session(
+        send_ipc_reply(
             &mut kill_connection,
             kill_hello_request.request_id,
-            kill_prepare_request,
+            build_accepted_hello_result(),
         );
+        let kill_prepare_request: IpcRequest = kill_connection.recv().expect("read kill prepare");
+        answer_prepared_kill_session(&mut kill_connection, kill_prepare_request);
     })
 }
 

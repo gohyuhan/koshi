@@ -211,7 +211,7 @@ impl ProfileSizing {
                 .map_or(SizeConstraint::Flex(1), |(constraint, _)| constraint),
             minimum_cell_count: self.minimum_cell_count.map(|(cell_count, _)| cell_count),
             preferred_cell_count: self.preferred_cell_count.map(|(cell_count, _)| cell_count),
-            resize_delta: 0,
+            resize_offset_parts_per_million: 0,
         }
     }
 

@@ -41,7 +41,7 @@ use koshi_core::ids::SessionId;
 use koshi_core::notification::NotificationSeverity;
 use koshi_core::text::sanitize_reported_text;
 use koshi_core::utc_time::format_utc_basic_stamp;
-use koshi_ipc::protocol::{ConnectionToken, IncomingResponse, IpcRequest, IpcRequestKind};
+use koshi_ipc::protocol::{ConnectionToken, IpcRequestKind};
 use koshi_ipc::router::SessionSelector;
 use koshi_ipc::transfer::{OsFamily, TransferEntryKind, TransferId, TransferStop};
 use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
@@ -2010,16 +2010,12 @@ fn open_other_account_transfer_connection(
                     .map_err(build_unavailable)?,
             );
             let (mut frame_reader, mut frame_writer) = session_connection.split();
-            frame_writer
-                .send(&IpcRequest {
-                    request_id: 1,
-                    request_kind: IpcRequestKind::build_hello_request(
-                        endpoint.connection_token.clone(),
-                    ),
-                })
-                .map_err(build_unavailable)?;
-            let hello_response: IncomingResponse =
-                frame_reader.recv_answer().map_err(build_unavailable)?;
+            let hello_response = ipc_client::exchange_session_hello(
+                &mut frame_reader,
+                &mut frame_writer,
+                &endpoint.connection_token,
+            )
+            .map_err(build_unavailable)?;
             talk::parse_session_hello_answer(hello_response)?;
             Ok((frame_reader, frame_writer))
         },

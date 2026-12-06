@@ -1785,7 +1785,7 @@ mod admission_answers {
                 remote_protocol_version: None,
                 server_remote_protocol_versions: Some((
                     MIN_REMOTE_PROTOCOL_VERSION,
-                    REMOTE_PROTOCOL_VERSION
+                    REMOTE_PROTOCOL_VERSION,
                 )),
             }
         );
@@ -1816,7 +1816,7 @@ mod admission_answers {
                 remote_protocol_version: None,
                 server_remote_protocol_versions: Some((
                     MIN_REMOTE_PROTOCOL_VERSION,
-                    REMOTE_PROTOCOL_VERSION
+                    REMOTE_PROTOCOL_VERSION,
                 )),
             }
         );
@@ -1861,7 +1861,7 @@ mod admission_answers {
                 remote_protocol_version: None,
                 server_remote_protocol_versions: Some((
                     MIN_REMOTE_PROTOCOL_VERSION,
-                    REMOTE_PROTOCOL_VERSION
+                    REMOTE_PROTOCOL_VERSION,
                 )),
             }]
         );

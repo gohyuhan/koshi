@@ -53,8 +53,8 @@ use koshi_ipc::endpoint::{
 use koshi_ipc::error::IpcError;
 use koshi_ipc::layout::SessionLayout;
 use koshi_ipc::previous_release::{
-    PreviousReleaseAnswer, PreviousReleaseErrorCode, PreviousReleaseRequest,
-    PreviousReleaseRequestKind, PreviousReleaseResult,
+    PreviousReleaseAnswer, PreviousReleaseErrorCode, PreviousReleaseHelloRequestKind,
+    PreviousReleaseRequest, PreviousReleaseRequestKind, PreviousReleaseResult,
 };
 use koshi_ipc::protocol::{
     ConnectionToken, IncomingResponse, IpcErrorCode, IpcRequest, IpcRequestKind, IpcResult,
@@ -63,7 +63,7 @@ use koshi_ipc::protocol::{
 use koshi_ipc::transport::{
     compute_remaining_duration_until, Connection, FrameReader, FrameWriter, CONNECT_WAIT_DURATION,
 };
-use koshi_ipc::wire::{MaybeKnown, WireName};
+use koshi_ipc::wire::{Envelope, MaybeKnown, WireName};
 use uuid::Uuid;
 
 use crate::error::CliError;
@@ -1317,19 +1317,59 @@ fn find_session_hello_answer_from_endpoint(
     let build_exchange_error =
         |ipc_error: IpcError| build_session_exchange_error(ipc_error, answer_deadline);
 
+    let hello_answer = exchange_session_hello(
+        &mut response_reader,
+        &mut request_writer,
+        &session_endpoint.connection_token,
+    )
+    .map_err(build_exchange_error)?;
+    talk::parse_session_hello_answer(hello_answer).map(Some)
+}
+
+/// Send the Hello for `connection_token` and read its answer.
+///
+/// A `MalformedRequest` answer that names no request is the answer of koshi
+/// 0.6.0: this fn sends [`PreviousReleaseHelloRequestKind::build_hello_request`]
+/// once on the same connection and returns its answer. A second
+/// `MalformedRequest` is returned as it is.
+///
+/// The Hello of this build goes out with `request_id` 1, and the Hello of
+/// koshi 0.6.0 with `request_id` 2.
+///
+/// # Errors
+/// The failure of either write or either read.
+pub fn exchange_session_hello(
+    response_reader: &mut FrameReader,
+    request_writer: &mut FrameWriter,
+    connection_token: &ConnectionToken,
+) -> Result<IncomingResponse, IpcError> {
     let hello_request = IpcRequest {
         request_id: 1,
-        request_kind: IpcRequestKind::build_hello_request(
-            session_endpoint.connection_token.clone(),
-        ),
+        request_kind: IpcRequestKind::build_hello_request(connection_token.clone()),
     };
-    request_writer
-        .send(&hello_request)
-        .map_err(build_exchange_error)?;
-    let hello_response: IncomingResponse = response_reader
-        .recv_answer()
-        .map_err(build_exchange_error)?;
-    talk::parse_session_hello_answer(hello_response).map(Some)
+    request_writer.send(&hello_request)?;
+    let hello_response = response_reader.recv_answer()?;
+    if !is_unaddressed_malformed_request(&hello_response) {
+        return Ok(hello_response);
+    }
+    request_writer.send(&Envelope {
+        request_id: 2,
+        request_kind: PreviousReleaseHelloRequestKind::build_hello_request(
+            connection_token.clone(),
+        ),
+    })?;
+    response_reader.recv_answer()
+}
+
+/// Whether `response` is a `MalformedRequest` refusal that names no request:
+/// the answer of a koshi 0.6.0 session to this build's Hello.
+fn is_unaddressed_malformed_request(response: &IncomingResponse) -> bool {
+    response.request_id.is_none()
+        && matches!(
+            &response.answer_result,
+            MaybeKnown::Known(IpcResult::Error(refusal))
+                if refusal.code == IpcErrorCode::MalformedRequest
+        )
 }
 
 /// What `ask_session` answers for each of `session_asks`, in the order of
@@ -2838,9 +2878,13 @@ pub fn commit_prepared_request(
 /// connection, which stay open, the session's answer to the Hello, and
 /// `ipc_request`'s result; a failed Hello is an error.
 ///
-/// The Hello and `ipc_request` go out back to back before either reply is read,
-/// and the server answers every request in order: the exchange costs one
-/// round trip.
+/// The Hello and `ipc_request` go out back to back before either reply is
+/// read, and the server answers every request in order: the exchange costs one
+/// round trip. A session that answers the Hello with `MalformedRequest` and no
+/// request id runs koshi 0.6.0: its answer to `ipc_request` is read and
+/// discarded (the request arrived before a Hello opened the connection), then
+/// the Hello koshi 0.6.0 decodes is sent and its answer is returned, which
+/// refuses this build's protocol version.
 ///
 /// With `answer_deadline`, the connect and every write and read after it end
 /// by that moment, as [`connect_to_session`] states, and a failure once it is
@@ -2866,14 +2910,33 @@ pub(crate) fn open_session_exchange(
     request_writer
         .send(&hello_request)
         .map_err(build_exchange_error)?;
-
     request_writer
         .send(&ipc_request)
         .map_err(build_exchange_error)?;
     let hello_response: IncomingResponse = response_reader
         .recv_answer()
         .map_err(build_exchange_error)?;
-    let hello_answer = talk::parse_session_hello_answer(hello_response)?;
+    let hello_answer = if is_unaddressed_malformed_request(&hello_response) {
+        // The pipelined request arrived before a Hello opened the connection,
+        // so its answer is a refusal.
+        let _refused_request_answer: IncomingResponse = response_reader
+            .recv_answer()
+            .map_err(build_exchange_error)?;
+        request_writer
+            .send(&Envelope {
+                request_id: 3,
+                request_kind: PreviousReleaseHelloRequestKind::build_hello_request(
+                    endpoint.connection_token.clone(),
+                ),
+            })
+            .map_err(build_exchange_error)?;
+        let previous_release_hello_response: IncomingResponse = response_reader
+            .recv_answer()
+            .map_err(build_exchange_error)?;
+        talk::parse_session_hello_answer(previous_release_hello_response)?
+    } else {
+        talk::parse_session_hello_answer(hello_response)?
+    };
 
     let ipc_response: IncomingResponse = response_reader
         .recv_answer()

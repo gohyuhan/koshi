@@ -670,12 +670,12 @@ fn format_split_direction(split_direction: SplitDirection) -> &'static str {
 /// How one split child is sized, in the words a layout file uses: `weight 2`,
 /// `size 30` for 30 cells, or `size 60%`, then ` min <cells>` and
 /// ` preferred <cells>` when the child has that floor or target, then
-/// ` resize <signed cells>` for a user resize such as `resize -3`. A floor or
+/// ` resize <signed percent>` for a user resize such as `resize -3.75%`. A floor or
 /// a target that is the whole constraint prints alone: `min 10`,
 /// `preferred 20`.
 ///
-/// Example: `Flex(2)` with a 10-cell floor and a 5-cell resize prints
-/// `weight 2 min 10 resize +5`.
+/// Example: `Flex(2)` with a 10-cell floor and a share of 62500 parts per
+/// million prints `weight 2 min 10 resize +6.25%`.
 fn format_size_weight(size_weight: SizeWeight) -> String {
     let mut size_weight_text = match size_weight.primary_constraint {
         SizeConstraint::Flex(flex_weight) => format!("weight {flex_weight}"),
@@ -690,10 +690,35 @@ fn format_size_weight(size_weight: SizeWeight) -> String {
     if let Some(preferred_cell_count) = size_weight.preferred_cell_count {
         size_weight_text.push_str(&format!(" preferred {preferred_cell_count}"));
     }
-    if size_weight.resize_delta != 0 {
-        size_weight_text.push_str(&format!(" resize {:+}", size_weight.resize_delta));
+    if size_weight.resize_offset_parts_per_million != 0 {
+        size_weight_text.push_str(" resize ");
+        size_weight_text.push_str(&format_resize_offset_percent(
+            size_weight.resize_offset_parts_per_million,
+        ));
     }
     size_weight_text
+}
+
+/// Format `resize_offset_parts_per_million` as a signed percent with up to
+/// four decimal places and no trailing zeros. `250000` gives `+25%`,
+/// `275000` gives `+27.5%`, and `-31250` gives `-3.125%`.
+fn format_resize_offset_percent(resize_offset_parts_per_million: i32) -> String {
+    let sign = if resize_offset_parts_per_million < 0 {
+        "-"
+    } else {
+        "+"
+    };
+    let magnitude = i64::from(resize_offset_parts_per_million).unsigned_abs();
+    let whole_percent = magnitude / 10_000;
+    let fraction_parts = magnitude % 10_000;
+    if fraction_parts == 0 {
+        return format!("{sign}{whole_percent}%");
+    }
+    let fraction_text = format!("{fraction_parts:04}");
+    format!(
+        "{sign}{whole_percent}.{}%",
+        fraction_text.trim_end_matches('0')
+    )
 }
 
 /// One axis of a floating pane's desired size: `80` for 80 cells, `60%` for

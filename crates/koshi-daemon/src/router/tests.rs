@@ -1447,22 +1447,19 @@ fn spawn_session_server_answering_once_released(
         let mut connection = listener.accept().expect("accept the router");
         let _ = release_receiver.recv();
         let hello_request: IpcRequest = connection.recv().expect("read hello");
-        let overview_request: IpcRequest = connection.recv().expect("read discovery request");
-        let discovery_responses = [
-            IpcResponse {
+        connection
+            .send(&IpcResponse {
                 request_id: Some(hello_request.request_id),
                 answer_result: build_accepted_hello_result(),
-            },
-            IpcResponse {
+            })
+            .expect("send the Hello answer");
+        let overview_request: IpcRequest = connection.recv().expect("read discovery request");
+        connection
+            .send(&IpcResponse {
                 request_id: Some(overview_request.request_id),
                 answer_result: IpcResult::Overview(session_overview),
-            },
-        ];
-        for discovery_response in discovery_responses {
-            connection
-                .send(&discovery_response)
-                .expect("send the scripted reply");
-        }
+            })
+            .expect("send the Overview answer");
         listener
     })
 }
@@ -2284,7 +2281,6 @@ fn spawn_version_mismatched_session_server(socket_address: &str) -> JoinHandle<(
     std::thread::spawn(move || {
         let mut connection = listener.accept().expect("accept the router");
         let hello_request: IpcRequest = connection.recv().expect("read hello");
-        let _overview_request: IpcRequest = connection.recv().expect("read discovery request");
         let _ = connection.send(&IpcResponse {
             request_id: Some(hello_request.request_id),
             answer_result: IpcResult::Hello {

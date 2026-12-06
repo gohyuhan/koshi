@@ -3150,14 +3150,14 @@ fn dump_layout_prints_each_child_weight_in_layout_file_words_in_the_table_and_js
                 primary_constraint: SizeConstraint::Flex(2),
                 minimum_cell_count: Some(10),
                 preferred_cell_count: None,
-                resize_delta: 5,
+                resize_offset_parts_per_million: 62_500,
             },
             SizeWeight::from_primary_constraint(SizeConstraint::Fixed(30)),
             SizeWeight {
                 primary_constraint: SizeConstraint::Percent(60),
                 minimum_cell_count: None,
                 preferred_cell_count: Some(20),
-                resize_delta: -3,
+                resize_offset_parts_per_million: -31_250,
             },
         ],
     );
@@ -3178,9 +3178,9 @@ session session-00000000-0000-0000-0000-000000000001 quiet-lake
   tab tab-00000000-0000-0000-0000-000000000002 editor index 0
     tree
       horizontal split
-        pane pane-00000000-0000-0000-0000-000000000004, weight 2 min 10 resize +5
+        pane pane-00000000-0000-0000-0000-000000000004, weight 2 min 10 resize +6.25%
         pane pane-00000000-0000-0000-0000-000000000005, size 30
-        pane pane-00000000-0000-0000-0000-000000000006, size 60% preferred 20 resize -3
+        pane pane-00000000-0000-0000-0000-000000000006, size 60% preferred 20 resize -3.125%
     no client views this tab
   clients
 "
@@ -3188,9 +3188,9 @@ session session-00000000-0000-0000-0000-000000000001 quiet-lake
     assert_eq!(
         parsed_json[0]["tabs"][0]["layout_tree"]["weights"],
         serde_json::json!([
-            "weight 2 min 10 resize +5",
+            "weight 2 min 10 resize +6.25%",
             "size 30",
-            "size 60% preferred 20 resize -3"
+            "size 60% preferred 20 resize -3.125%"
         ])
     );
 }
@@ -3205,7 +3205,7 @@ fn dump_layout_prints_a_floor_or_target_that_is_the_whole_constraint_alone() {
                 primary_constraint: SizeConstraint::Preferred(20),
                 minimum_cell_count: Some(5),
                 preferred_cell_count: None,
-                resize_delta: 0,
+                resize_offset_parts_per_million: 0,
             },
         ],
     );

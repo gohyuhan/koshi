@@ -980,11 +980,11 @@ fn a_refusal_naming_the_settled_version_names_expiry_and_no_old_koshi() {
 }
 
 #[test]
-fn a_version_refusal_with_the_server_range_names_the_server_both_ranges_and_the_step() {
+fn a_version_refusal_from_an_older_server_names_the_step_on_that_machine() {
     let server_frame = RemoteServerFrame::Refused {
         message: "any sentence the server wrote".to_string(),
         remote_protocol_version: None,
-        server_remote_protocol_versions: Some((4, 5)),
+        server_remote_protocol_versions: Some((2, 2)),
     };
     let Err(DialError::Refused(CliError::Runtime { detail })) =
         validate_remote_server_answer("desk.local:7654", None, &server_frame)
@@ -993,13 +993,39 @@ fn a_version_refusal_with_the_server_range_names_the_server_both_ranges_and_the_
     };
     assert_eq!(
         detail,
-        "the koshi on desk.local:7654 speaks remote protocol versions 4 to 5, and the koshi on \
-         this machine speaks 3 to 3. install the same koshi version on both machines"
+        format!(
+            "the koshi on desk.local:7654 runs an older release than this koshi {}, so the two \
+             cannot connect. update koshi on desk.local:7654 to {}",
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_VERSION"),
+        )
     );
 }
 
 #[test]
-fn a_version_refusal_without_the_server_range_names_this_koshi_and_the_step() {
+fn a_version_refusal_from_a_newer_server_names_the_step_on_this_machine() {
+    let server_frame = RemoteServerFrame::Refused {
+        message: "any sentence the server wrote".to_string(),
+        remote_protocol_version: None,
+        server_remote_protocol_versions: Some((5, 5)),
+    };
+    let Err(DialError::Refused(CliError::Runtime { detail })) =
+        validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    else {
+        panic!("a version refusal is refused");
+    };
+    assert_eq!(
+        detail,
+        format!(
+            "the koshi on desk.local:7654 runs a newer release than this koshi {}, so the two \
+             cannot connect. update koshi on this machine to the release desk.local:7654 runs",
+            env!("CARGO_PKG_VERSION"),
+        )
+    );
+}
+
+#[test]
+fn a_version_refusal_without_the_server_range_names_an_older_release_and_the_step() {
     let server_frame = RemoteServerFrame::Refused {
         message: "the caller speaks remote protocol versions 3 to 3, this koshi speaks 2 to 2"
             .to_string(),
@@ -1013,9 +1039,12 @@ fn a_version_refusal_without_the_server_range_names_this_koshi_and_the_step() {
     };
     assert_eq!(
         detail,
-        "the koshi on desk.local:7654 and the koshi on this machine speak remote protocol \
-         versions with no overlap; this koshi speaks 3 to 3. install the same koshi version on \
-         both machines"
+        format!(
+            "the koshi on desk.local:7654 runs an older release than this koshi {}, so the two \
+             cannot connect. update koshi on desk.local:7654 to {}",
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_VERSION"),
+        )
     );
 }
 

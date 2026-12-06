@@ -130,7 +130,7 @@ fn merge_is_skipped_when_a_resize_offset_is_present() {
             build_pane_leaf(third_pane_id),
         ],
     );
-    inner_split.weights[0].resize_delta = 4;
+    inner_split.weights[0].resize_offset_parts_per_million = 4;
     let layout_tree = LayoutNode::Split(SplitNode::with_equal_weights(
         SplitDirection::Horizontal,
         vec![
@@ -147,7 +147,7 @@ fn merge_is_skipped_when_a_resize_offset_is_present() {
     let LayoutNode::Split(outer_split) = &normalized_layout_tree else {
         panic!("expected a split");
     };
-    // The presence of resize_delta prevents merging; the nested split survives with its offset.
+    // The presence of resize_offset_parts_per_million prevents merging; the nested split survives with its offset.
     assert_eq!(outer_split.children.len(), 2);
     assert_eq!(normalized_layout_tree, layout_tree);
 }
@@ -309,7 +309,7 @@ fn invalid_weight_values_are_clamped() {
         primary_constraint: SizeConstraint::Percent(250),
         minimum_cell_count: Some(0),
         preferred_cell_count: Some(0),
-        resize_delta: 0,
+        resize_offset_parts_per_million: 0,
     };
     split_node.weights[1].primary_constraint = SizeConstraint::Flex(0);
     let layout_tree = LayoutNode::Split(split_node);
@@ -974,13 +974,13 @@ fn valid_overlays_and_the_resize_offset_pass_through_unchanged() {
                 primary_constraint: SizeConstraint::Percent(100),
                 minimum_cell_count: Some(5),
                 preferred_cell_count: Some(7),
-                resize_delta: -3,
+                resize_offset_parts_per_million: -3,
             },
             SizeWeight {
                 primary_constraint: SizeConstraint::Fixed(u16::MAX),
                 minimum_cell_count: None,
                 preferred_cell_count: None,
-                resize_delta: i32::MAX,
+                resize_offset_parts_per_million: i32::MAX,
             },
         ],
     );

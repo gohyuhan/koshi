@@ -136,7 +136,7 @@ tab {
                 primary_constraint: SizeConstraint::Flex(1),
                 minimum_cell_count: Some(5),
                 preferred_cell_count: Some(20),
-                resize_delta: 0,
+                resize_offset_parts_per_million: 0,
             },
             SizeWeight::from_primary_constraint(SizeConstraint::Flex(2)),
         ],

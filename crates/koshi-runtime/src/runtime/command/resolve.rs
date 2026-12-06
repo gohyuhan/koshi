@@ -1331,6 +1331,7 @@ impl Server {
                     source_pane_id,
                     layout_area_id: LayoutAreaId::Tab(tab_id),
                     focus_client_id,
+                    command_source_client_id: command_source.get_client_id(),
                 })
             }
             // An explicit command source pane wins outright, and with none the default
@@ -1367,6 +1368,7 @@ impl Server {
                     source_pane_id: pane_target.pane_id,
                     layout_area_id: pane_target.layout_area_id,
                     focus_client_id,
+                    command_source_client_id: command_source.get_client_id(),
                 })
             }
         }

@@ -35,9 +35,9 @@
 //!   facts. OSC 7501 is ignored here: the engine applies each program status
 //!   sequence that its OSC reader finishes.
 //! - `hook`/`unhook` — start/end of a DCS (device control string,
-//!   `ESC P … ST`). They only clear the in-progress grapheme cluster (a DCS
-//!   ends a text run like any non-printing event); the payload and `put`
-//!   change nothing.
+//!   `ESC P … ST`). They clear the in-progress grapheme cluster and the last
+//!   printed character (a DCS ends a text run like any non-printing event);
+//!   the payload and `put` change nothing.
 //!
 //! The performer's helpers are split across submodules by concern — charset
 //! translation ([`charset`]), device-query replies ([`device`]), grapheme
@@ -226,8 +226,10 @@ impl vte::Perform for TerminalState {
     /// Handle C0 and C1 controls that move the cursor, manage tab stops,
     /// select a charset slot, or ring the bell.
     fn execute(&mut self, control_byte: u8) {
-        // A control byte ends any text run, so no following glyph folds into it.
+        // A control byte ends any text run, so no following glyph folds into it,
+        // and a following REP repeats nothing.
         self.reset_cluster();
+        self.last_printed_character = None;
         match control_byte {
             // LF, VT, FF, IND: move down one line, scrolling at the bottom
             // margin (VT and FF act as LF).
@@ -307,6 +309,9 @@ impl vte::Perform for TerminalState {
         should_ignore: bool,
         action: char,
     ) {
+        // Every CSI clears the last printed character; REP reads the value
+        // taken here.
+        let last_printed_character = self.last_printed_character.take();
         // Every CSI but a style-only SGR ends the text run. A style-only SGR
         // (`CSI Pm m`: no intermediates, without `should_ignore` — the same
         // condition the SGR arm below applies) changes only the pen: a combining
@@ -532,25 +537,40 @@ impl vte::Perform for TerminalState {
                 self.get_active_cursor_mut().column = cursor_column_index;
                 self.clear_wrap_latch();
             }
-            // REP — repeat the preceding graphic character Ps times, up to
-            // one row of cells.
+            // REP — repeat the preceding graphic character Ps times.
             'b' => {
-                let Some(last_printed_character) = self.last_printed_character else {
+                let Some(repeated_character) = last_printed_character else {
                     return;
                 };
-                let Some(character_cell_count) =
-                    compute_character_display_width(last_printed_character)
-                        .filter(|character_width| *character_width > 0)
-                else {
+                if compute_character_display_width(repeated_character)
+                    .is_none_or(|character_width| character_width == 0)
+                {
                     return;
-                };
-                let (first_column_index, last_column_index) = self.get_horizontal_wrap_bounds();
-                let row_cell_count = usize::from(last_column_index - first_column_index + 1);
-                let repeat_count = usize::from(get_cursor_move_count(csi_parameters))
-                    .min(row_cell_count / character_cell_count);
-                for _ in 0..repeat_count {
-                    self.print(last_printed_character);
                 }
+                let repeat_print_count = usize::from(get_cursor_move_count(csi_parameters));
+                // An ASCII character is written a row at a time through the ASCII
+                // run; any other character prints until its cell is complete and
+                // repeats the placed cell for the rest of the row.
+                let repeated_ascii_bytes =
+                    u8::try_from(repeated_character).map(|repeated_byte| [repeated_byte; 256]);
+                let mut remaining_print_count = repeat_print_count;
+                while remaining_print_count > 0 {
+                    if let Ok(repeated_ascii_bytes) = &repeated_ascii_bytes {
+                        let ascii_print_count = self.print_ascii_run(
+                            &repeated_ascii_bytes
+                                [..remaining_print_count.min(repeated_ascii_bytes.len())],
+                        );
+                        if ascii_print_count > 0 {
+                            remaining_print_count -= ascii_print_count;
+                            continue;
+                        }
+                    }
+                    self.print(repeated_character);
+                    remaining_print_count -= 1;
+                    remaining_print_count -= self.repeat_placed_glyph_in_row(remaining_print_count);
+                }
+                // The prints above store the character again.
+                self.last_printed_character = None;
             }
             // TBC — clear the current tab stop (default/0) or every stop (3).
             // Only the first parameter applies.
@@ -885,8 +905,10 @@ impl vte::Perform for TerminalState {
     /// tab-stop setup, the DECALN screen alignment test (`ESC # 8`), and
     /// terminal reset ESC sequences.
     fn esc_dispatch(&mut self, intermediates: &[u8], should_ignore: bool, final_byte: u8) {
-        // Any ESC sequence ends a text run, so no following glyph folds into it.
+        // Any ESC sequence ends a text run, so no following glyph folds into it,
+        // and a following REP repeats nothing.
         self.reset_cluster();
+        self.last_printed_character = None;
         if should_ignore {
             return;
         }
@@ -943,8 +965,10 @@ impl vte::Perform for TerminalState {
     /// (`apply_next_osc_text`). Any other OSC command, `OSC 7501` among
     /// them, is ignored.
     fn osc_dispatch(&mut self, osc_parameters: &[&[u8]], _is_bell_terminated: bool) {
-        // Any OSC ends a text run, so no following glyph folds into it.
+        // Any OSC ends a text run, so no following glyph folds into it, and a
+        // following REP repeats nothing.
         self.reset_cluster();
+        self.last_printed_character = None;
         if let Some(marker) = parse_osc133(osc_parameters) {
             match marker {
                 Osc133::Prompt => {
@@ -983,9 +1007,10 @@ impl vte::Perform for TerminalState {
     }
 
     /// Begin a device control string (DCS, `ESC P … ST`): clear any
-    /// in-progress grapheme cluster. A combining mark or variation selector
-    /// after the DCS does not fold onto the glyph before it. The body bytes
-    /// arrive through `put` and print nothing; the DCS payload changes
+    /// in-progress grapheme cluster and the last printed character. A
+    /// combining mark or variation selector after the DCS does not fold onto
+    /// the glyph before it, and a following REP repeats nothing. The body
+    /// bytes arrive through `put` and print nothing; the DCS payload changes
     /// nothing.
     fn hook(
         &mut self,
@@ -995,17 +1020,111 @@ impl vte::Perform for TerminalState {
         _action: char,
     ) {
         self.reset_cluster();
+        self.last_printed_character = None;
     }
 
     /// End a device control string (DCS): clear any in-progress grapheme
-    /// cluster. A DCS closed by the 8-bit C1 ST (`0x9C`) reaches no other
-    /// callback — neither `esc_dispatch` nor `execute`.
+    /// cluster and the last printed character. A DCS closed by the 8-bit C1
+    /// ST (`0x9C`) reaches no other callback — neither `esc_dispatch` nor
+    /// `execute`.
     fn unhook(&mut self) {
         self.reset_cluster();
+        self.last_printed_character = None;
     }
 }
 
 impl TerminalState {
+    /// Write the cell the last prints completed at the cluster base again at
+    /// each next column of the cursor row, for at most `print_limit` prints,
+    /// and return how many prints it wrote. A cell whose cluster holds `n`
+    /// copies of one character stands for `n` prints. The row, the cursor and
+    /// the cluster base end as the same prints leave them: in insert mode the
+    /// cells from the cursor to the right margin first move right by the width
+    /// of each cell's first print, once per cell, then
+    /// [`Self::place_glyph_run`] writes the run over the moved cells. The
+    /// writes stop before the cell that reaches the wrap bound, and before a
+    /// column whose wrap bounds differ from the first column's: a run that
+    /// starts left of the left margin ends at the column before it. A cell of
+    /// more than one print is written only where 2 columns fit before the wrap
+    /// bound. Nothing is written while the wrap latch is armed, when the cursor
+    /// is not just past the cluster base, when the cluster holds two different
+    /// characters, when a further print of the character joins the cluster, or
+    /// when the cell's first print is wider than the cell. Example: a print of `A` at
+    /// column 0 of an 8-column row leaves the cursor at column 1; with
+    /// `print_limit` 10 this writes `A` at columns 1 to 6, returns 6, and
+    /// leaves the cursor at column 7. Two prints of a regional indicator at
+    /// column 0 make one flag cell 2 columns wide; with `print_limit` 9 this
+    /// writes the flag at columns 2, 4 and 6 of a 10-column row and returns 6.
+    fn repeat_placed_glyph_in_row(&mut self, print_limit: usize) -> usize {
+        if print_limit == 0 || self.get_active_cursor().is_wrap_pending {
+            return 0;
+        }
+        let Some((base_row_index, base_column_index)) = self.cluster_base else {
+            return 0;
+        };
+        let Some(base_character) = self.cluster.chars().next() else {
+            return 0;
+        };
+        if self
+            .cluster
+            .chars()
+            .any(|cluster_character| cluster_character != base_character)
+            || self.is_character_continuing_cluster(base_character)
+        {
+            return 0;
+        }
+        let prints_per_cell = self.cluster.chars().count();
+        let Some(base_cell) = self
+            .get_active_grid()
+            .get_cell(base_row_index, base_column_index)
+            .cloned()
+        else {
+            return 0;
+        };
+        let glyph_width = u16::from(base_cell.get_display_width());
+        let cursor = self.get_active_cursor();
+        if glyph_width == 0
+            || cursor.row != base_row_index
+            || cursor.column != base_column_index + glyph_width
+        {
+            return 0;
+        }
+        // A cell of more than one print starts as its first print's glyph, and
+        // each joining print widens it in place without moving other cells.
+        let first_print_width: u16 = if prints_per_cell == 1 {
+            glyph_width
+        } else if compute_character_display_width(base_character).unwrap_or(1) >= 2 {
+            2
+        } else {
+            1
+        };
+        if first_print_width > glyph_width {
+            return 0;
+        }
+        let first_column_index = cursor.column;
+        let run_wrap_bounds = self.get_horizontal_wrap_bounds_for_column(first_column_index);
+        let fitting_width = if prints_per_cell > 1 { 2 } else { glyph_width };
+        let mut next_column_index = first_column_index;
+        let mut glyph_count: u16 = 0;
+        while usize::from(glyph_count) < print_limit / prints_per_cell
+            && next_column_index + (fitting_width - 1) < run_wrap_bounds.1
+            && self.get_horizontal_wrap_bounds_for_column(next_column_index) == run_wrap_bounds
+        {
+            next_column_index += glyph_width;
+            glyph_count += 1;
+        }
+        if glyph_count == 0 {
+            return 0;
+        }
+        if self.modes.is_insert_mode_enabled {
+            self.edit_cells_at_cursor(glyph_count * first_print_width, CellEdit::InsertBlanks);
+        }
+        self.place_glyph_run(base_row_index, first_column_index, base_cell, glyph_count);
+        self.cluster_base = Some((base_row_index, next_column_index - glyph_width));
+        self.get_active_cursor_mut().column = next_column_index;
+        usize::from(glyph_count) * prints_per_cell
+    }
+
     /// Take the oldest queued [`OscText`](self::osc::OscText) and apply it. An empty queue and a
     /// text with `argument_bytes: None` change nothing.
     ///

@@ -100,8 +100,6 @@ fn spawn_overview_server(
     std::thread::spawn(move || {
         let mut session_connection = session_listener.accept().expect("accept the CLI");
         let hello_request: IpcRequest = session_connection.recv().expect("read hello");
-        let discovery_request: IpcRequest =
-            session_connection.recv().expect("read discovery request");
         send_ipc_reply(
             &mut session_connection,
             hello_request.request_id,
@@ -111,6 +109,8 @@ fn spawn_overview_server(
                 process_image_id: ProcessImageId::get_own(),
             },
         );
+        let discovery_request: IpcRequest =
+            session_connection.recv().expect("read discovery request");
         send_ipc_reply(
             &mut session_connection,
             discovery_request.request_id,

@@ -251,13 +251,13 @@ fn build_populated_layout_json() -> serde_json::Value {
                             "primary_constraint": { "Flex": 1 },
                             "minimum_cell_count": null,
                             "preferred_cell_count": null,
-                            "resize_delta": 0
+                            "resize_offset_parts_per_million": 0
                         },
                         {
                             "primary_constraint": { "Flex": 1 },
                             "minimum_cell_count": null,
                             "preferred_cell_count": null,
-                            "resize_delta": 0
+                            "resize_offset_parts_per_million": 0
                         }
                     ],
                     "active_child_index": 0

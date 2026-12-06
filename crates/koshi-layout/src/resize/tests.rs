@@ -6,8 +6,10 @@ use koshi_test_support::fixtures::build_cell_rect;
 use koshi_test_support::layout_assert::check_exact_tiling;
 
 use super::*;
-use crate::solver::tests::{build_pane_sizing, build_size_weight_strategy};
+use crate::solver::tests::{build_pane_sizing, build_share_weight_strategy};
 
+use crate::size::{compute_resize_offset_cell_count, compute_resize_offset_parts_per_million};
+use crate::solver::compute_split_available_cell_count;
 use crate::solver::{solve_layout, solve_layout_with_sizing};
 use crate::tree::{LayoutNode, SplitNode};
 
@@ -1519,15 +1521,15 @@ fn build_preferred_left_split(
 }
 
 #[test]
-fn a_negative_resize_delta_moves_a_pane_below_its_preferred_size() {
+fn a_negative_resize_offset_moves_a_pane_below_its_preferred_size() {
     let (left_pane_id, right_pane_id) = (PaneId::new(), PaneId::new());
     let layout_tree = build_preferred_left_split(left_pane_id, right_pane_id, 20);
     let mut offset_layout_tree = layout_tree.clone();
     let LayoutNode::Split(offset_split) = &mut offset_layout_tree else {
         unreachable!("the tree is a split");
     };
-    offset_split.weights[0].resize_delta = -10;
-    offset_split.weights[1].resize_delta = 10;
+    offset_split.weights[0].resize_offset_parts_per_million = -125_000;
+    offset_split.weights[1].resize_offset_parts_per_million = 125_000;
 
     // The left pane's 40-column share is cut to its preferred 20, and the
     // right pane takes the rest. Ten cells of offset away from the left pane
@@ -1556,16 +1558,37 @@ fn a_border_beside_a_pane_at_its_preferred_size_moves_in_every_direction() {
     // The left pane holds 20 columns, 16 above its floor of 4. A request
     // larger than that moves the border 16 columns.
     let moving_resizes = [
-        (right_pane_id, Direction::Left, 5, 5, [15, 65], [-5, 5]),
-        (left_pane_id, Direction::Right, 5, 5, [25, 55], [5, -5]),
-        (left_pane_id, Direction::Right, -5, 5, [15, 65], [-5, 5]),
+        (
+            right_pane_id,
+            Direction::Left,
+            5,
+            5,
+            [15, 65],
+            [-62_500, 62_500],
+        ),
+        (
+            left_pane_id,
+            Direction::Right,
+            5,
+            5,
+            [25, 55],
+            [62_500, -62_500],
+        ),
+        (
+            left_pane_id,
+            Direction::Right,
+            -5,
+            5,
+            [15, 65],
+            [-62_500, 62_500],
+        ),
         (
             right_pane_id,
             Direction::Left,
             i16::MAX,
             16,
             [4, 76],
-            [-16, 16],
+            [-200_000, 200_000],
         ),
     ];
     for (
@@ -1574,7 +1597,7 @@ fn a_border_beside_a_pane_at_its_preferred_size_moves_in_every_direction() {
         resize_cell_delta,
         expected_moved_cell_count,
         expected_column_counts,
-        expected_resize_deltas,
+        expected_resize_offsets,
     ) in moving_resizes
     {
         let (resized_layout_tree, moved_cell_count) = resize_layout(
@@ -1602,9 +1625,9 @@ fn a_border_beside_a_pane_at_its_preferred_size_moves_in_every_direction() {
             resized_split
                 .weights
                 .iter()
-                .map(|size_weight| size_weight.resize_delta)
+                .map(|size_weight| size_weight.resize_offset_parts_per_million)
                 .collect::<Vec<i32>>(),
-            expected_resize_deltas
+            expected_resize_offsets
         );
     }
 }
@@ -1659,9 +1682,9 @@ fn a_border_moves_until_a_donor_with_a_preferred_size_reaches_its_floor() {
         grown_to_floor_split
             .weights
             .iter()
-            .map(|size_weight| size_weight.resize_delta)
+            .map(|size_weight| size_weight.resize_offset_parts_per_million)
             .collect::<Vec<i32>>(),
-        vec![6, -6, 0]
+        vec![66_667, -66_667, 0]
     );
 }
 
@@ -1708,9 +1731,9 @@ fn a_border_beside_a_preferred_pane_moves_to_the_donors_floor() {
         grown_split
             .weights
             .iter()
-            .map(|size_weight| size_weight.resize_delta)
+            .map(|size_weight| size_weight.resize_offset_parts_per_million)
             .collect::<Vec<i32>>(),
-        vec![0, 26, -26]
+        vec![0, 433_333, -433_333]
     );
 
     // The next press finds the right pane at its floor.
@@ -1774,9 +1797,9 @@ fn an_offset_cell_that_a_floor_absorbs_is_followed_by_one_that_moves_the_border(
         pressed_split
             .weights
             .iter()
-            .map(|size_weight| size_weight.resize_delta)
+            .map(|size_weight| size_weight.resize_offset_parts_per_million)
             .collect::<Vec<i32>>(),
-        vec![-2, 2]
+        vec![-200_000, 200_000]
     );
 
     // Asking for two lands on the same tree: the top pane is then at its
@@ -1804,7 +1827,7 @@ fn an_offset_cell_that_a_floor_absorbs_is_followed_by_one_that_moves_the_border(
 }
 
 #[test]
-fn a_receiver_lifted_to_its_floor_by_a_third_pane_holds_the_border() {
+fn resize_offsets_keep_their_share_as_the_split_narrows() {
     let (left_pane_id, middle_pane_id, right_pane_id) =
         (PaneId::new(), PaneId::new(), PaneId::new());
     let layout_tree = LayoutNode::Split(SplitNode::with_equal_weights(
@@ -1841,44 +1864,95 @@ fn a_receiver_lifted_to_its_floor_by_a_third_pane_holds_the_border() {
         offset_split
             .weights
             .iter()
-            .map(|size_weight| size_weight.resize_delta)
+            .map(|size_weight| size_weight.resize_offset_parts_per_million)
             .collect::<Vec<i32>>(),
-        vec![-60, -20, 80]
+        vec![-200_000, -66_667, 266_667]
     );
 
-    // At 90 columns each share is 30. The left pane's share plus its offset
-    // is 0, and the right pane gives the 4 columns of its floor: 4, 10, 76.
+    // At 90 columns each share is 30. The left pane's offset takes 18
+    // columns, the middle pane's takes 6, and the right pane's adds 24:
+    // 12, 24, 54.
     let narrow_layout_area = build_cell_rect(0, 0, 90, 24);
     assert_eq!(
         [left_pane_id, middle_pane_id, right_pane_id].map(|pane_id| {
             compute_solved_pane_size(&offset_layout_tree, narrow_layout_area, pane_id).column_count
         }),
-        [4, 10, 76]
+        [12, 24, 54]
     );
+}
 
-    // The middle pane holds 6 columns above its floor of 4. Each offset cell
-    // it gives goes to the right pane, and the left pane stays at its floor
-    // until the middle pane is at its own.
-    let held_resizes = [
-        (left_pane_id, Direction::Right, 1, true),
-        (middle_pane_id, Direction::Left, -6, false),
-    ];
-    for (resized_pane_id, direction, resize_cell_delta, is_pane_growing) in held_resizes {
-        assert_eq!(
-            resize_layout(
-                &offset_layout_tree,
-                narrow_layout_area,
-                resized_pane_id,
-                direction,
-                resize_cell_delta,
-            ),
-            Err(ResizeError::BorderHeld {
-                pane_id: resized_pane_id,
-                direction,
-                is_pane_growing,
-            })
-        );
-    }
+#[test]
+fn opposite_resizes_on_a_smaller_terminal_keep_the_share_a_bigger_terminal_stored() {
+    let (left_pane_id, right_pane_id) = (PaneId::new(), PaneId::new());
+    let layout_tree = LayoutNode::Split(SplitNode::with_equal_weights(
+        SplitDirection::Horizontal,
+        vec![
+            build_leaf_node(left_pane_id),
+            build_leaf_node(right_pane_id),
+        ],
+    ));
+    let wide_layout_area = build_cell_rect(0, 0, 200, 24);
+    let narrow_layout_area = build_cell_rect(0, 0, 80, 24);
+    // At 200 columns the left pane grows by one: 101 and 99.
+    let (grown_layout_tree, _) = resize_layout(
+        &layout_tree,
+        wide_layout_area,
+        left_pane_id,
+        Direction::Right,
+        1,
+    )
+    .unwrap();
+    // At 80 columns the left pane grows by one, then shrinks by one.
+    let (narrow_grown_layout_tree, _) = resize_layout(
+        &grown_layout_tree,
+        narrow_layout_area,
+        left_pane_id,
+        Direction::Right,
+        1,
+    )
+    .unwrap();
+    let (narrow_shrunk_layout_tree, _) = resize_layout(
+        &narrow_grown_layout_tree,
+        narrow_layout_area,
+        left_pane_id,
+        Direction::Right,
+        -1,
+    )
+    .unwrap();
+
+    let list_resize_offsets = |layout_tree: &LayoutNode| {
+        let LayoutNode::Split(split) = layout_tree else {
+            unreachable!("the tree is a split");
+        };
+        split
+            .weights
+            .iter()
+            .map(|size_weight| size_weight.resize_offset_parts_per_million)
+            .collect::<Vec<i32>>()
+    };
+    assert_eq!(list_resize_offsets(&grown_layout_tree), [5_000, -5_000]);
+    assert_eq!(
+        list_resize_offsets(&narrow_grown_layout_tree),
+        [17_500, -17_500]
+    );
+    assert_eq!(
+        list_resize_offsets(&narrow_shrunk_layout_tree),
+        [5_000, -5_000]
+    );
+    assert_eq!(
+        [left_pane_id, right_pane_id].map(|pane_id| {
+            compute_solved_pane_size(&narrow_grown_layout_tree, narrow_layout_area, pane_id)
+                .column_count
+        }),
+        [41, 39]
+    );
+    assert_eq!(
+        [left_pane_id, right_pane_id].map(|pane_id| {
+            compute_solved_pane_size(&narrow_shrunk_layout_tree, wide_layout_area, pane_id)
+                .column_count
+        }),
+        [101, 99]
+    );
 }
 
 #[test]
@@ -1934,7 +2008,7 @@ fn offsets_at_the_i32_limits_still_move_the_border_by_the_request() {
     let LayoutNode::Split(offset_split) = &mut layout_tree else {
         unreachable!("the tree is a split");
     };
-    offset_split.weights[0].resize_delta = i32::MIN;
+    offset_split.weights[0].resize_offset_parts_per_million = i32::MIN;
     let layout_area = build_cell_rect(0, 0, 80, 24);
     let list_column_counts = |solved_layout_tree: &LayoutNode| {
         [left_pane_id, right_pane_id].map(|pane_id| {
@@ -1943,8 +2017,9 @@ fn offsets_at_the_i32_limits_still_move_the_border_by_the_request() {
     };
     assert_eq!(list_column_counts(&layout_tree), [4, 76]);
 
-    // Growing the left pane by 5 lands on 9 and 71. The left pane keeps an
-    // offset of -31, and the right pane takes the rest of the added offset.
+    // Growing the left pane by 5 lands on 9 and 71. The left pane keeps the
+    // offset of -31 cells as -387500 parts per million, and the right pane
+    // takes the rest of the added offset.
     let (grown_layout_tree, moved_cell_count) =
         resize_layout(&layout_tree, layout_area, left_pane_id, Direction::Right, 5).unwrap();
     assert_eq!(moved_cell_count, 5);
@@ -1956,9 +2031,9 @@ fn offsets_at_the_i32_limits_still_move_the_border_by_the_request() {
         grown_split
             .weights
             .iter()
-            .map(|size_weight| size_weight.resize_delta)
+            .map(|size_weight| size_weight.resize_offset_parts_per_million)
             .collect::<Vec<i32>>(),
-        vec![-31, i32::MIN + 31]
+        vec![-387_500, -2_147_100_000]
     );
 }
 
@@ -2003,6 +2078,11 @@ fn walk_every_candidate(
     walked_split
         .weights
         .resize(walked_split.children.len(), SizeWeight::default());
+    let available_cell_count = i64::from(compute_split_available_cell_count(
+        &walked_split,
+        split_rect,
+        pane_sizing,
+    ));
     let donating_slot_floor =
         compute_slot_floor(&walked_split, donating_child_index, true, pane_sizing);
     let border_child_index = receiving_child_index.max(donating_child_index);
@@ -2020,26 +2100,40 @@ fn walk_every_candidate(
             spare_cell_count,
         )
     };
-    let starting_receiving_resize_delta =
-        i64::from(walked_split.weights[receiving_child_index].resize_delta);
-    let starting_donating_resize_delta =
-        i64::from(walked_split.weights[donating_child_index].resize_delta);
+    let starting_receiving_resize_offset = compute_resize_offset_cell_count(
+        walked_split.weights[receiving_child_index].resize_offset_parts_per_million,
+        available_cell_count as u16,
+    );
+    let starting_donating_resize_offset = compute_resize_offset_cell_count(
+        walked_split.weights[donating_child_index].resize_offset_parts_per_million,
+        available_cell_count as u16,
+    );
+    let starting_receiving_resize_offset_parts_per_million =
+        walked_split.weights[receiving_child_index].resize_offset_parts_per_million;
+    let starting_donating_resize_offset_parts_per_million =
+        walked_split.weights[donating_child_index].resize_offset_parts_per_million;
     let set_added_cell_count = |walked_split: &mut SplitNode, added_cell_count: i64| {
-        walked_split.weights[receiving_child_index].resize_delta =
-            (starting_receiving_resize_delta + added_cell_count)
-                .clamp(i32::MIN.into(), i32::MAX.into()) as i32;
-        walked_split.weights[donating_child_index].resize_delta =
-            (starting_donating_resize_delta - added_cell_count)
-                .clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        walked_split.weights[receiving_child_index].resize_offset_parts_per_million =
+            compute_moved_resize_offset_parts_per_million(
+                starting_receiving_resize_offset_parts_per_million,
+                added_cell_count,
+                available_cell_count as u16,
+            );
+        walked_split.weights[donating_child_index].resize_offset_parts_per_million =
+            compute_moved_resize_offset_parts_per_million(
+                starting_donating_resize_offset_parts_per_million,
+                -added_cell_count,
+                available_cell_count as u16,
+            );
     };
 
     let column_count = i64::from(split_rect.size.column_count);
-    let mut added_cell_counts: Vec<i64> = ((1 - column_count - starting_receiving_resize_delta)
+    let mut added_cell_counts: Vec<i64> = ((1 - column_count - starting_receiving_resize_offset)
         .max(1)
-        ..=(column_count - starting_receiving_resize_delta))
+        ..=(column_count - starting_receiving_resize_offset))
         .chain(
-            (1 - column_count + starting_donating_resize_delta).max(1)
-                ..=(column_count + starting_donating_resize_delta),
+            (1 - column_count + starting_donating_resize_offset).max(1)
+                ..=(column_count + starting_donating_resize_offset),
         )
         .collect();
     added_cell_counts.sort_unstable();
@@ -2117,7 +2211,7 @@ proptest::proptest! {
 
     #[test]
     fn the_search_lands_where_a_walk_over_every_candidate_lands(
-        weights in proptest::collection::vec(build_size_weight_strategy(), 2..=4),
+        weights in proptest::collection::vec(build_share_weight_strategy(), 2..=4),
         column_count in 8u16..=120,
         minimum_column_count in 1u16..=4,
         gap_cell_count in 0u16..=2,
@@ -2159,7 +2253,7 @@ proptest::proptest! {
 
     #[test]
     fn the_border_never_moves_back_while_the_donor_has_spare(
-        weights in proptest::collection::vec(build_size_weight_strategy(), 2..=4),
+        weights in proptest::collection::vec(build_share_weight_strategy(), 2..=4),
         column_count in 8u16..=120,
         minimum_column_count in 1u16..=4,
         gap_cell_count in 0u16..=2,
@@ -2180,14 +2274,30 @@ proptest::proptest! {
         let pane_sizing = build_narrow_pane_sizing(minimum_column_count, gap_cell_count);
         let donating_slot_floor =
             compute_slot_floor(&split, donating_child_index, true, pane_sizing);
-        let starting_receiving_resize_delta = split.weights[receiving_child_index].resize_delta;
-        let starting_donating_resize_delta = split.weights[donating_child_index].resize_delta;
+        let available_cell_count = compute_split_available_cell_count(&split, split_rect, pane_sizing);
+        let starting_receiving_resize_offset = compute_resize_offset_cell_count(
+            split.weights[receiving_child_index].resize_offset_parts_per_million,
+            available_cell_count,
+        );
+        let starting_donating_resize_offset = compute_resize_offset_cell_count(
+            split.weights[donating_child_index].resize_offset_parts_per_million,
+            available_cell_count,
+        );
+        let is_every_child_shown = compute_directional_child_rects(&split, split_rect, pane_sizing)
+            .iter()
+            .all(|child_rect| !child_rect.is_empty());
         // The border cell and the donor's spare cells at `added_cell_count`.
         let mut measure_border = |added_cell_count: i32| -> (i32, u32) {
-            split.weights[receiving_child_index].resize_delta =
-                starting_receiving_resize_delta + added_cell_count;
-            split.weights[donating_child_index].resize_delta =
-                starting_donating_resize_delta - added_cell_count;
+            split.weights[receiving_child_index].resize_offset_parts_per_million =
+                compute_resize_offset_parts_per_million(
+                    starting_receiving_resize_offset + i64::from(added_cell_count),
+                    available_cell_count,
+                );
+            split.weights[donating_child_index].resize_offset_parts_per_million =
+                compute_resize_offset_parts_per_million(
+                    starting_donating_resize_offset - i64::from(added_cell_count),
+                    available_cell_count,
+                );
             let child_rects = compute_directional_child_rects(&split, split_rect, pane_sizing);
             let border_cell = i32::from(child_rects[left_child_index + 1].origin.column);
             let moved_border_cell = if is_left_child_receiving { border_cell } else { -border_cell };
@@ -2198,12 +2308,17 @@ proptest::proptest! {
 
         // Past `last_added_cell_count`, both offsets lie outside minus to plus
         // the column count, and every solve equals the one before it.
-        let last_added_cell_count = (i32::from(column_count) - starting_receiving_resize_delta)
-            .max(i32::from(column_count) + starting_donating_resize_delta)
+        let last_added_cell_count = (i64::from(column_count) - starting_receiving_resize_offset)
+            .max(i64::from(column_count) + starting_donating_resize_offset)
             + 1;
         let (mut previous_moved_border_cell, mut previous_spare_cell_count) = measure_border(0);
+        let (starting_moved_border_cell, starting_spare_cell_count) =
+            (previous_moved_border_cell, previous_spare_cell_count);
+        let mut has_measured_change = false;
         for added_cell_count in 1..=last_added_cell_count {
-            let (moved_border_cell, spare_cell_count) = measure_border(added_cell_count);
+            let (moved_border_cell, spare_cell_count) = measure_border(added_cell_count as i32);
+            has_measured_change |= (moved_border_cell, spare_cell_count)
+                != (starting_moved_border_cell, starting_spare_cell_count);
             if previous_spare_cell_count > 0 {
                 let moved_cell_count = moved_border_cell - previous_moved_border_cell;
                 proptest::prop_assert!(
@@ -2221,5 +2336,9 @@ proptest::proptest! {
             previous_moved_border_cell = moved_border_cell;
             previous_spare_cell_count = spare_cell_count;
         }
+        proptest::prop_assert!(
+            !is_every_child_shown || starting_spare_cell_count == 0 || has_measured_change,
+            "the offsets never changed the border or the donor's spare cells"
+        );
     }
 }

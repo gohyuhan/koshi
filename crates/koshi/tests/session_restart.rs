@@ -2503,6 +2503,8 @@ fn a_resume_run_that_cannot_bind_its_socket_leaves_no_resume_file_behind() {
             saved_view_store: koshi_runtime::runtime::saved_view::SavedViewStore::default(),
             left_running_child_process_ids: Vec::new(),
             download_offers: Vec::new(),
+            has_resize_offsets_in_cells: false,
+            saved_tab_size_by_tab_id: std::collections::HashMap::new(),
         },
     )
     .expect("the resume file is written");

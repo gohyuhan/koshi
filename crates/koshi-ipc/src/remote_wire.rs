@@ -255,9 +255,9 @@ pub enum RemoteServerFrame {
         remote_protocol_version: Option<u32>,
         /// The lowest and the highest remote protocol version this server
         /// speaks, on the refusal of a Hello whose versions this server does
-        /// not speak, or `None` on every other refusal. koshi 0.6.0 and
-        /// earlier never send it. Left off the wire when `None`; absent, it
-        /// reads as `None`.
+        /// not speak, or `None` on every other refusal. koshi 0.6.0, older
+        /// releases, and the v0.7.0 pre-releases leave it out. Left off the
+        /// wire when `None`; absent, it reads as `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server_remote_protocol_versions: Option<(u32, u32)>,
     },
