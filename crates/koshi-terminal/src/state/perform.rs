@@ -1197,7 +1197,9 @@ impl TerminalState {
     /// the same prints leave them: in insert mode the cells from the cursor to
     /// the right margin first move right by the run's width, then
     /// [`Self::place_glyph_run`] writes the run. The writes stop before the
-    /// print that reaches the wrap bound. Nothing is written while the wrap
+    /// print that reaches the wrap bound, and before a column whose wrap bounds
+    /// differ from the first column's: a run that starts left of the left
+    /// margin ends at the column before it. Nothing is written while the wrap
     /// latch is armed, when the cursor is not just past the cluster base, or
     /// when a further print of the glyph joins its cell. Example: a print of
     /// `A` at column 0 of an 8-column row leaves the cursor at column 1; with
@@ -1234,13 +1236,12 @@ impl TerminalState {
             return 0;
         }
         let first_column_index = cursor.column;
+        let run_wrap_bounds = self.get_horizontal_wrap_bounds_for_column(first_column_index);
         let mut next_column_index = first_column_index;
         let mut glyph_count: u16 = 0;
         while usize::from(glyph_count) < print_limit
-            && next_column_index + glyph_width - 1
-                < self
-                    .get_horizontal_wrap_bounds_for_column(next_column_index)
-                    .1
+            && next_column_index + glyph_width - 1 < run_wrap_bounds.1
+            && self.get_horizontal_wrap_bounds_for_column(next_column_index) == run_wrap_bounds
         {
             next_column_index += glyph_width;
             glyph_count += 1;

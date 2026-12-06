@@ -717,7 +717,27 @@ fn list_rep_grid_cases() -> Vec<RepGridCase> {
 }
 
 fn configure_rep_grid_case(terminal_state: &mut TerminalState, rep_grid_case: &RepGridCase) {
-    print_text(terminal_state, "a你b好cd世e界fghij");
+    // Every row holds distinct characters, narrow on odd rows and wide on
+    // even rows, so a shift or an overwrite in the wrong column shows.
+    for row_number in 1..=rep_grid_case.row_count {
+        process_terminal_bytes(terminal_state, format!("\x1b[{row_number};1H").as_bytes());
+        let row_text: String = if row_number % 2 == 1 {
+            "abcdef"
+                .chars()
+                .take(usize::from(rep_grid_case.column_count))
+                .collect()
+        } else {
+            let mut wide_row_text: String = "你好世"
+                .chars()
+                .take(usize::from(rep_grid_case.column_count / 2))
+                .collect();
+            if rep_grid_case.column_count % 2 == 1 {
+                wide_row_text.push('z');
+            }
+            wide_row_text
+        };
+        print_text(terminal_state, &row_text);
+    }
     process_terminal_bytes(terminal_state, b"\x1b[31;42m");
     if rep_grid_case.is_insert_mode_enabled {
         process_terminal_bytes(terminal_state, b"\x1b[4h");
@@ -754,6 +774,22 @@ fn rep_of_a_character_that_joins_its_own_cell_matches_the_full_count() {
         for requested_print_count in [1, 2, 3, 4, 5, 7, 8, 9, 40, 65535] {
             assert_rep_matches_full_print(3, 2, |_| {}, repeated_character, requested_print_count);
         }
+    }
+}
+
+#[test]
+fn rep_in_insert_mode_from_left_of_the_margins_shifts_each_column_the_prints_shift() {
+    for requested_print_count in [1, 2, 3, 4, 5, 6, 9, 20, 65535] {
+        assert_rep_matches_full_print(
+            10,
+            2,
+            |terminal_state| {
+                print_text(terminal_state, "abcdefghij");
+                process_terminal_bytes(terminal_state, b"\x1b[?69h\x1b[5;10s\x1b[H\x1b[4h");
+            },
+            "X",
+            requested_print_count,
+        );
     }
 }
 
