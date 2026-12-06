@@ -10,7 +10,7 @@
 # On a terminal, the script draws the koshi logo, asks what to do with one
 # keypress, and shows each long step on one animated progress line. When
 # stdout is not a terminal, or TERM is dumb, it prints plain lines and takes
-# the default action. NO_COLOR set to any value turns colors off.
+# the default action. NO_COLOR set to a non-empty value turns colors off.
 #
 # The script runs on bash 3.2 and newer.
 
@@ -165,20 +165,32 @@ worker_pid=""
 animation_pid=""
 saved_tty_state=""
 is_cursor_hidden=false
+homebrew_brew_path=""
+homebrew_prefix=""
+homebrew_formula_to_restore=""
 
 # Runs from the EXIT trap, and before koshi starts in place of this script.
-# Stops the background download or Homebrew run and the progress animation,
-# erases a half-drawn progress line, shows the cursor, restores the /dev/tty
-# settings that the menu changed, and deletes the staged copy and the staging
-# directory.
+# Stops the progress animation and the background download or Homebrew run,
+# and waits until each has ended. Links homebrew_formula_to_restore again when
+# it is set and <prefix>/bin/koshi links to no formula. Erases a half-drawn
+# progress line, shows the cursor, restores the /dev/tty settings that the
+# menu changed, and deletes the staged copy and the staging directory.
 clean_up_installation() {
   if [ -n "${animation_pid}" ]; then
     kill "${animation_pid}" 2>/dev/null || true
+    wait "${animation_pid}" 2>/dev/null || true
     animation_pid=""
   fi
   if [ -n "${worker_pid}" ]; then
     kill "${worker_pid}" 2>/dev/null || true
+    wait "${worker_pid}" 2>/dev/null || true
     worker_pid=""
+  fi
+  if [ -n "${homebrew_formula_to_restore}" ] && [ -z "$(find_linked_homebrew_formula "${homebrew_prefix}")" ]; then
+    if "${homebrew_brew_path}" link "${homebrew_formula_to_restore}" >/dev/null 2>&1; then
+      print_note "${homebrew_formula_to_restore} is linked as koshi again."
+    fi
+    homebrew_formula_to_restore=""
   fi
   if [ "${is_cursor_hidden}" = true ]; then
     printf '%s' "${line_start}"
@@ -585,7 +597,7 @@ progress_label_width_columns=0
 # The label gets up to 20 columns, the bar the rest, from
 # MINIMUM_PROGRESS_BAR_WIDTH_CELLS to PROGRESS_BAR_WIDTH_CELLS cells, and the
 # label then gets what the bar leaves. Example: 80 columns and the title
-# "Downloading" give a bar of 28 cells and a label of 35 columns.
+# "Downloading" give a bar of 28 cells and a label of 34 columns.
 compute_progress_line_widths() {
   local terminal_column_count=$1 title=$2 free_column_count
 
@@ -999,30 +1011,42 @@ find_linked_homebrew_formula() {
 # Runs the Homebrew steps of the chosen action, with every line they print on
 # standard output: "brew unlink" of homebrew_formula_to_unlink when it is set,
 # then "brew <homebrew_install_verb>" of the koshi formula, then "brew link"
-# of the koshi formula when <prefix>/bin/koshi does not link to it yet.
+# of the koshi formula when <prefix>/bin/koshi does not link to it yet. Each
+# step runs as a child of this worker (run_brew_step). TERM stops the running
+# step, waits until it has ended, and ends the worker with status 143.
 run_homebrew_steps() {
-  local brew_path=$1 homebrew_prefix=$2
+  local brew_step_pid=""
 
+  trap 'if [ -n "${brew_step_pid}" ]; then kill "${brew_step_pid}" 2>/dev/null; wait "${brew_step_pid}" || true; fi; exit 143' TERM
   if [ -n "${homebrew_formula_to_unlink}" ]; then
     printf '==> brew unlink %s\n' "${homebrew_formula_to_unlink}"
-    "${brew_path}" unlink "${homebrew_formula_to_unlink}"
+    run_brew_step unlink "${homebrew_formula_to_unlink}"
   fi
   printf '==> brew %s %s\n' "${homebrew_install_verb}" "${homebrew_tapped_formula_name}"
-  "${brew_path}" "${homebrew_install_verb}" "${homebrew_tapped_formula_name}"
+  run_brew_step "${homebrew_install_verb}" "${homebrew_tapped_formula_name}"
   if [ "$(find_linked_homebrew_formula "${homebrew_prefix}")" != "${homebrew_formula_name}" ]; then
     printf '==> brew link %s\n' "${homebrew_formula_name}"
-    "${brew_path}" link "${homebrew_formula_name}"
+    run_brew_step link "${homebrew_formula_name}"
   fi
 }
 
+# Runs brew with the arguments given in the background, sets brew_step_pid of
+# run_homebrew_steps to its process id, and waits until it ends. Returns the
+# status brew exits with.
+run_brew_step() {
+  "${homebrew_brew_path}" "$@" &
+  brew_step_pid=$!
+  wait "${brew_step_pid}"
+}
+
 install_on_macos() {
-  local brew_path="" brew_candidate homebrew_prefix linked_formula_name
+  local brew_candidate linked_formula_name
   local linked_version_line existing_koshi_path homebrew_status koshi_path
   local installed_version_line
 
   for brew_candidate in "$(command -v brew 2>/dev/null || true)" /opt/homebrew/bin/brew /usr/local/bin/brew; do
     if [ -n "${brew_candidate}" ] && [ -x "${brew_candidate}" ]; then
-      brew_path=${brew_candidate}
+      homebrew_brew_path=${brew_candidate}
       break
     fi
   done
@@ -1030,7 +1054,7 @@ install_on_macos() {
   show_logo
   show_title
 
-  if [ -z "${brew_path}" ]; then
+  if [ -z "${homebrew_brew_path}" ]; then
     log_error "koshi installs on macOS with Homebrew, and Homebrew is not installed."
     log_error "Install Homebrew from https://brew.sh, then run this installer again."
     exit 1
@@ -1038,7 +1062,7 @@ install_on_macos() {
   print_note "the newest koshi with Homebrew, as ${homebrew_tapped_formula_name}"
   printf '\n'
 
-  homebrew_prefix=$("${brew_path}" --prefix)
+  homebrew_prefix=$("${homebrew_brew_path}" --prefix)
   koshi_path="${homebrew_prefix}/bin/koshi"
   linked_formula_name=$(find_linked_homebrew_formula "${homebrew_prefix}")
   existing_koshi_path=$(command -v koshi 2>/dev/null || true)
@@ -1072,7 +1096,8 @@ install_on_macos() {
 
   staging_directory=$(mktemp -d)
   homebrew_log_path="${staging_directory}/homebrew.log"
-  run_homebrew_steps "${brew_path}" "${homebrew_prefix}" >"${homebrew_log_path}" 2>&1 </dev/null &
+  homebrew_formula_to_restore=${homebrew_formula_to_unlink}
+  run_homebrew_steps >"${homebrew_log_path}" 2>&1 </dev/null &
   worker_pid=$!
   progress_label="starting Homebrew"
   start_progress_animation "Homebrew" update_homebrew_progress
@@ -1083,6 +1108,9 @@ install_on_macos() {
   fi
   worker_pid=""
   stop_progress_animation
+  if [ "${homebrew_status}" -eq 0 ]; then
+    homebrew_formula_to_restore=""
+  fi
   if [ "${homebrew_status}" -ne 0 ]; then
     log_error "Homebrew failed with status ${homebrew_status}:"
     sed 's/^/    /' "${homebrew_log_path}" >&2

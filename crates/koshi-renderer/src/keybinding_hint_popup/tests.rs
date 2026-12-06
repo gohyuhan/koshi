@@ -73,15 +73,14 @@ const OVERSIZED_CONTENT_SIZE: Size = Size {
     row_count: 80,
 };
 
-/// A mode heading row of `heading_text`, followed by the current mode mark
-/// when `has_current_mode_mark`.
+/// A mode heading row of `heading_text`, followed by `current_mode_mark_text`.
 fn build_mode_heading_row(
     heading_text: &str,
-    has_current_mode_mark: bool,
+    current_mode_mark_text: &str,
 ) -> KeybindingHintPopupRow {
     KeybindingHintPopupRow::ModeHeading {
         heading_text: heading_text.to_owned(),
-        has_current_mode_mark,
+        current_mode_mark_text: current_mode_mark_text.to_owned(),
     }
 }
 
@@ -395,7 +394,7 @@ fn content_lists_the_current_mode_first_then_its_prefix_sections_then_every_othe
         popup_content,
         KeybindingHintPopupContent {
             rows: vec![
-                build_mode_heading_row("Normal", true),
+                build_mode_heading_row("Normal", "● current"),
                 KeybindingHintPopupRow::HeadingRule,
                 build_prefix_binding_row("Ctrl+p", "PANE"),
                 build_binding_row("Ctrl+q", "Quit"),
@@ -409,7 +408,7 @@ fn content_lists_the_current_mode_first_then_its_prefix_sections_then_every_othe
                 build_prefix_heading_row("Normal ›", " Ctrl+p s +1"),
                 build_binding_row("h", "Split Left"),
                 KeybindingHintPopupRow::Blank,
-                build_mode_heading_row("Locked", false),
+                build_mode_heading_row("Locked", ""),
                 KeybindingHintPopupRow::HeadingRule,
                 build_binding_row("Ctrl+g", "Unlock"),
             ],
@@ -466,7 +465,7 @@ fn a_key_that_fires_an_action_and_opens_longer_bindings_gets_its_own_section() {
     assert_eq!(
         popup_content.rows,
         vec![
-            build_mode_heading_row("Normal", true),
+            build_mode_heading_row("Normal", "● current"),
             KeybindingHintPopupRow::HeadingRule,
             build_prefix_binding_row("Ctrl+t", "New Tab +1"),
             KeybindingHintPopupRow::Blank,
@@ -510,7 +509,7 @@ fn a_current_mode_with_no_binding_leaves_the_current_mode_mark_unshown() {
     assert_eq!(
         popup_content.rows,
         vec![
-            build_mode_heading_row("Locked", false),
+            build_mode_heading_row("Locked", ""),
             KeybindingHintPopupRow::HeadingRule,
             build_binding_row("Ctrl+g", "Unlock"),
         ]
@@ -532,7 +531,7 @@ fn a_binding_kept_off_the_hint_bar_is_listed() {
     assert_eq!(
         popup_content.rows,
         vec![
-            build_mode_heading_row("Locked", true),
+            build_mode_heading_row("Locked", "● current"),
             KeybindingHintPopupRow::HeadingRule,
             build_binding_row("Alt+/", "Toggle Keybinding Hint Popup"),
         ]
@@ -554,7 +553,7 @@ fn each_key_of_a_ribbon_shows_its_own_modifiers() {
     assert_eq!(
         popup_content.rows,
         vec![
-            build_mode_heading_row("Normal", true),
+            build_mode_heading_row("Normal", "● current"),
             KeybindingHintPopupRow::HeadingRule,
             build_binding_row("Alt+/|Alt+h", "Toggle"),
         ]
@@ -588,8 +587,8 @@ fn keys_wider_than_a_third_of_the_text_width_wrap_in_the_key_column_and_labels_w
         popup_content,
         KeybindingHintPopupContent {
             rows: vec![
-                build_mode_heading_row("Normal", false),
-                build_mode_heading_row("", true),
+                build_mode_heading_row("Normal", ""),
+                build_mode_heading_row("", "● current"),
                 KeybindingHintPopupRow::HeadingRule,
                 build_binding_row("Ctrl+", "Delete"),
                 build_binding_row("Backs", "Word"),
@@ -622,9 +621,9 @@ fn a_prefix_heading_wraps_at_its_spaces_and_splits_the_mode_name_from_the_rest_o
     assert_eq!(
         popup_content.rows,
         vec![
-            build_mode_heading_row("Pane", false),
-            build_mode_heading_row("Placement", false),
-            build_mode_heading_row("", true),
+            build_mode_heading_row("Pane", ""),
+            build_mode_heading_row("Placement", ""),
+            build_mode_heading_row("", "● current"),
             KeybindingHintPopupRow::HeadingRule,
             build_prefix_binding_row("Ctr", "PANE"),
             build_prefix_binding_row("l+p", ""),
@@ -636,6 +635,41 @@ fn a_prefix_heading_wraps_at_its_spaces_and_splits_the_mode_name_from_the_rest_o
             build_binding_row("n", "New"),
         ]
     );
+}
+
+#[test]
+fn a_current_mode_mark_wider_than_the_text_width_wraps_at_its_space() {
+    let keymap_hints = build_keymap_hints(
+        vec![build_hint_binding(
+            &[build_chord(BindingModifierFlags::NONE, 'g')],
+            "Unlock",
+        )],
+        &[],
+    );
+
+    // A 13x6 viewer gives the narrowest text, 6 cells: `● current` takes 9.
+    let popup_content = build_keybinding_hint_popup_content(
+        &[("normal", &keymap_hints)],
+        compute_keybinding_hint_popup_text_column_count(Size {
+            column_count: 13,
+            row_count: 6,
+        })
+        .expect("a 13x6 viewer fits the popup"),
+    );
+
+    assert_eq!(
+        popup_content.rows,
+        vec![
+            build_mode_heading_row("Normal", ""),
+            build_mode_heading_row("", "●"),
+            build_mode_heading_row("", "curren"),
+            build_mode_heading_row("", "t"),
+            KeybindingHintPopupRow::HeadingRule,
+            build_binding_row("g", "Unl"),
+            build_binding_row("", "ock"),
+        ]
+    );
+    assert_eq!(popup_content.content_column_count, 6);
 }
 
 #[test]

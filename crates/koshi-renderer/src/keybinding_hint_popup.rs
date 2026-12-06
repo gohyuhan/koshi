@@ -244,9 +244,11 @@ pub enum KeybindingHintPopupRow {
         /// The heading text on this row. Empty on a row that holds only the
         /// current mode mark.
         heading_text: String,
-        /// Whether [`CURRENT_MODE_MARK_TEXT`] follows the text on this row:
-        /// on one row of the first mode's heading only.
-        has_current_mode_mark: bool,
+        /// The text of [`CURRENT_MODE_MARK_TEXT`] on this row, after the heading
+        /// text: the whole mark on one row of the first mode's heading, or one
+        /// wrapped row of it on a row with no heading text. Empty on every
+        /// other row.
+        current_mode_mark_text: String,
     },
     /// The rule under a mode heading, across the text width.
     HeadingRule,
@@ -340,8 +342,8 @@ struct PopupBinding {
 ///
 /// Headings wrap at their spaces in `text_column_count` cells
 /// ([`wrap_text_rows`]). The current mode mark follows the heading's last row
-/// two cells after its text, or takes a row of its own when it does not fit
-/// there.
+/// two cells after its text, or takes rows of its own, wrapped the same way,
+/// when it does not fit there.
 ///
 /// Every binding takes its own rows. The key column is as wide in every
 /// section: the widest key text of the content, at most a third of
@@ -431,8 +433,9 @@ pub fn build_keybinding_hint_popup_content(
 /// The cells the text of `popup_row` takes, with bindings in a key column of
 /// `key_column_count` cells:
 ///
-/// - a mode heading: its text, then the two-cell gap and the current mode
-///   mark when the row has the mark, or the mark alone on a row with no text;
+/// - a mode heading: its text, then the two-cell gap and its current mode
+///   mark text when the row has one, or the mark text alone on a row with no
+///   heading text;
 /// - a prefix heading: its path text and its heading text;
 /// - a binding: the key column, the two-cell gap and its label, or its keys
 ///   alone on a row with no label;
@@ -443,13 +446,13 @@ fn measure_row_column_count(popup_row: &KeybindingHintPopupRow, key_column_count
     match popup_row {
         KeybindingHintPopupRow::ModeHeading {
             heading_text,
-            has_current_mode_mark,
+            current_mode_mark_text,
         } => {
             let heading_column_count = get_text_width(heading_text);
-            if !*has_current_mode_mark {
+            if current_mode_mark_text.is_empty() {
                 return heading_column_count;
             }
-            let mark_column_count = get_text_width(CURRENT_MODE_MARK_TEXT);
+            let mark_column_count = get_text_width(current_mode_mark_text);
             if heading_text.is_empty() {
                 return mark_column_count;
             }
@@ -482,7 +485,8 @@ fn measure_row_column_count(popup_row: &KeybindingHintPopupRow, key_column_count
 ///
 /// A mode heading's rows come first. On the first mode, the current mode mark
 /// follows the last of them when its text, the two-cell gap and the mark fit
-/// `text_column_count`, and else takes a row of its own after them. A rule
+/// `text_column_count`. Else the mark takes rows of its own after them,
+/// wrapped at its space: in 6 cells, `●`, `curren` and `t`. A rule
 /// row follows. Each row of a prefix heading splits into the start that holds
 /// `<mode> ›` and the rest: in 10 cells, `Pane Placement › Ctrl+p PANE`
 /// gives `Pane` and ``, `Placement` and ``, `›` and ` Ctrl+p`, and `` and
@@ -502,7 +506,7 @@ fn append_heading_rows(
                     .into_iter()
                     .map(|heading_row_text| KeybindingHintPopupRow::ModeHeading {
                         heading_text: heading_row_text,
-                        has_current_mode_mark: false,
+                        current_mode_mark_text: String::new(),
                     })
                     .collect();
             if is_current_mode {
@@ -510,18 +514,22 @@ fn append_heading_rows(
                 match heading_rows.last_mut() {
                     Some(KeybindingHintPopupRow::ModeHeading {
                         heading_text,
-                        has_current_mode_mark,
+                        current_mode_mark_text,
                     }) if get_text_width(heading_text)
                         .saturating_add(CURRENT_MODE_MARK_GAP_COLUMN_COUNT)
                         .saturating_add(mark_column_count)
                         <= text_column_count =>
                     {
-                        *has_current_mode_mark = true;
+                        *current_mode_mark_text = CURRENT_MODE_MARK_TEXT.to_owned();
                     }
-                    _ => heading_rows.push(KeybindingHintPopupRow::ModeHeading {
-                        heading_text: String::new(),
-                        has_current_mode_mark: true,
-                    }),
+                    _ => heading_rows.extend(
+                        wrap_text_rows(CURRENT_MODE_MARK_TEXT, text_column_count)
+                            .into_iter()
+                            .map(|mark_row_text| KeybindingHintPopupRow::ModeHeading {
+                                heading_text: String::new(),
+                                current_mode_mark_text: mark_row_text,
+                            }),
+                    ),
                 }
             }
             rows.extend(heading_rows);

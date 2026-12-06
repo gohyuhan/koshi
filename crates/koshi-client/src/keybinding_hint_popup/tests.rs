@@ -129,15 +129,14 @@ fn find_popup_close_cell(client: &Client) -> Point {
         .origin
 }
 
-/// A mode heading row of `heading_text`, followed by the current mode mark
-/// when `has_current_mode_mark`.
+/// A mode heading row of `heading_text`, followed by `current_mode_mark_text`.
 fn build_mode_heading_row(
     heading_text: &str,
-    has_current_mode_mark: bool,
+    current_mode_mark_text: &str,
 ) -> KeybindingHintPopupRow {
     KeybindingHintPopupRow::ModeHeading {
         heading_text: heading_text.to_owned(),
-        has_current_mode_mark,
+        current_mode_mark_text: current_mode_mark_text.to_owned(),
     }
 }
 
@@ -186,7 +185,7 @@ fn the_toggle_opens_the_popup_over_normal_mode_with_its_keys_first_and_closes_it
     );
     assert_eq!(
         get_first_popup_row(&client),
-        build_mode_heading_row("Normal", true)
+        build_mode_heading_row("Normal", "● current")
     );
     assert_eq!(
         get_first_popup_binding(&client),
@@ -451,7 +450,7 @@ fn the_popup_stays_open_through_a_lock_a_link_drop_and_a_focus_loss_and_lists_th
     );
     assert_eq!(
         get_first_popup_row(&client),
-        build_mode_heading_row("Normal", true),
+        build_mode_heading_row("Normal", "● current"),
         "the rows change at the next paint"
     );
     client.update_keybinding_hint_popup_content(&build_render_snapshot_from_mouse_frame(
@@ -459,7 +458,7 @@ fn the_popup_stays_open_through_a_lock_a_link_drop_and_a_focus_loss_and_lists_th
     ));
     assert_eq!(
         get_first_popup_row(&client),
-        build_mode_heading_row("Locked", true)
+        build_mode_heading_row("Locked", "● current")
     );
     assert_eq!(
         get_first_popup_binding(&client),
@@ -508,8 +507,8 @@ fn a_resize_builds_the_rows_again_for_the_new_text_width_and_scrolls_over_them()
             .rows[..5]
             .to_vec(),
         vec![
-            build_mode_heading_row("Normal", false),
-            build_mode_heading_row("", true),
+            build_mode_heading_row("Normal", ""),
+            build_mode_heading_row("", "● current"),
             KeybindingHintPopupRow::HeadingRule,
             build_binding_row("Tab", "Next"),
             build_binding_row("", "Tab"),
@@ -573,7 +572,7 @@ fn the_popup_opens_over_the_tray_which_owns_the_keyboard_again_once_it_closes() 
     );
     assert_eq!(
         get_first_popup_row(&client),
-        build_mode_heading_row("Floating Pane Tray", true)
+        build_mode_heading_row("Floating Pane Tray", "● current")
     );
 
     client.apply_client_action(

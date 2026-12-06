@@ -43,7 +43,7 @@ const TEST_CONTENT_COLUMN_COUNT: u16 = 28;
 /// row, and another mode's heading, its rule and one binding.
 fn build_twelve_row_content() -> KeybindingHintPopupContent {
     build_test_content(vec![
-        build_mode_heading_row("Normal", true),
+        build_mode_heading_row("Normal", "● current"),
         KeybindingHintPopupRow::HeadingRule,
         build_binding_row("Ctrl+p", "PANE", true),
         build_binding_row("Ctrl+q", "Quit", false),
@@ -55,7 +55,7 @@ fn build_twelve_row_content() -> KeybindingHintPopupContent {
         build_binding_row("n", "New Pane", false),
         build_binding_row("s", "+1", true),
         KeybindingHintPopupRow::Blank,
-        build_mode_heading_row("Locked", false),
+        build_mode_heading_row("Locked", ""),
         KeybindingHintPopupRow::HeadingRule,
         build_binding_row("Ctrl+g", "Unlock", false),
     ])
@@ -71,15 +71,14 @@ fn build_test_content(rows: Vec<KeybindingHintPopupRow>) -> KeybindingHintPopupC
     }
 }
 
-/// A mode heading row of `heading_text`, followed by the current mode mark
-/// when `has_current_mode_mark`.
+/// A mode heading row of `heading_text`, followed by `current_mode_mark_text`.
 fn build_mode_heading_row(
     heading_text: &str,
-    has_current_mode_mark: bool,
+    current_mode_mark_text: &str,
 ) -> KeybindingHintPopupRow {
     KeybindingHintPopupRow::ModeHeading {
         heading_text: heading_text.to_owned(),
-        has_current_mode_mark,
+        current_mode_mark_text: current_mode_mark_text.to_owned(),
     }
 }
 
@@ -235,7 +234,7 @@ fn a_scrolled_popup_draws_its_rows_from_the_scrolled_row() {
 #[test]
 fn a_popup_takes_the_rows_of_its_content_and_draws_no_row_count_when_they_fit() {
     let popup_content = build_test_content(vec![
-        build_mode_heading_row("Locked", true),
+        build_mode_heading_row("Locked", "● current"),
         KeybindingHintPopupRow::HeadingRule,
         build_binding_row("Ctrl+g", "Unlock", false),
     ]);
@@ -265,8 +264,8 @@ fn a_popup_takes_the_rows_of_its_content_and_draws_no_row_count_when_they_fit() 
 #[test]
 fn a_current_mode_mark_on_a_row_of_its_own_starts_at_the_text_start() {
     let popup_content = build_test_content(vec![
-        build_mode_heading_row("Normal", false),
-        build_mode_heading_row("", true),
+        build_mode_heading_row("Normal", ""),
+        build_mode_heading_row("", "● current"),
     ]);
 
     let render_buffer = render_popup_frame(

@@ -5,8 +5,8 @@
 # draws the koshi logo, asks what to do with one keypress, and shows the
 # download on an animated progress line. When input or output is redirected,
 # or the console does not support virtual terminal sequences, it prints plain
-# lines and takes the default action. NO_COLOR set to any value turns colors
-# off.
+# lines and takes the default action. NO_COLOR set to a non-empty value turns
+# colors off.
 #
 # This file holds ASCII characters only. Every other character it prints is
 # built from its code point.
@@ -46,7 +46,7 @@
 
     # Prints the escape that sets the text color to the given red, green, and blue
     # values, or "" when colors are off.
-    function Format-ColorEscape([int]$red, [int]$green, [int]$blue) {
+    function format_color_escape([int]$red, [int]$green, [int]$blue) {
         if (-not $uses_color) {
             return ""
         }
@@ -65,12 +65,12 @@
     }
 
     # koshi's default theme colors.
-    $hover_border_color = Format-ColorEscape 175 95 255
-    $ramp_start_color = Format-ColorEscape 208 165 255
-    $ramp_end_color = Format-ColorEscape 125 188 255
-    $accent_color = Format-ColorEscape 245 194 255
-    $focused_border_color = Format-ColorEscape 0 175 215
-    $attention_color = Format-ColorEscape 255 175 0
+    $hover_border_color = format_color_escape 175 95 255
+    $ramp_start_color = format_color_escape 208 165 255
+    $ramp_end_color = format_color_escape 125 188 255
+    $accent_color = format_color_escape 245 194 255
+    $focused_border_color = format_color_escape 0 175 215
+    $attention_color = format_color_escape 255 175 0
 
     # The start of a redrawn line: carriage return, then erase to the end of the
     # line. Empty without terminal output.
@@ -100,26 +100,26 @@
     $PROGRESS_BAR_WIDTH_CELLS = 28
     $MINIMUM_PROGRESS_BAR_WIDTH_CELLS = 8
 
-    function Write-Text([string]$text) {
+    function write_text([string]$text) {
         [Console]::Out.Write($text)
     }
 
-    function Write-StepDone([string]$text) {
-        Write-Text "  ${focused_border_color}${check_mark}${reset_style} ${text}${newline}"
+    function print_step_done([string]$text) {
+        write_text "  ${focused_border_color}${check_mark}${reset_style} ${text}${newline}"
     }
 
-    function Write-Note([string]$text) {
-        Write-Text "  ${dim}${text}${reset_style}${newline}"
+    function print_note([string]$text) {
+        write_text "  ${dim}${text}${reset_style}${newline}"
     }
 
-    function Write-Attention([string]$text) {
-        Write-Text "  ${attention_color}${text}${reset_style}${newline}"
+    function print_warning([string]$text) {
+        write_text "  ${attention_color}${text}${reset_style}${newline}"
     }
 
     # Stops the script with an error whose message is message, then detail on
     # the lines below it. The finally blocks run on the way out, and the catch
     # block at the end prints the message.
-    function Stop-Installation([string]$message, [string]$detail) {
+    function stop_installation([string]$message, [string]$detail) {
         if ($detail) {
             throw ($message + $newline + $detail)
         }
@@ -128,16 +128,16 @@
 
     $cursor = @{ is_hidden = $false }
 
-    function Hide-Cursor {
+    function hide_cursor {
         if ($is_terminal_output) {
-            Write-Text "${escape}[?25l"
+            write_text "${escape}[?25l"
             $cursor.is_hidden = $true
         }
     }
 
-    function Show-Cursor {
+    function show_cursor {
         if ($cursor.is_hidden) {
-            Write-Text "${escape}[?25h"
+            write_text "${escape}[?25h"
             $cursor.is_hidden = $false
         }
     }
@@ -168,7 +168,7 @@
     $LOGO_LOWER_CUT_ROW = 7
     $logo_colors = @("", $hover_border_color, $ramp_start_color, $ramp_end_color, $accent_color, $focused_border_color)
 
-    # The logo state that Show-LogoFrame draws.
+    # The logo state that draw_logo_frame draws.
     # revealed_row_count: pixel rows shown, from the top.
     # vertical_cut_length: pixels of the vertical cut, from the top.
     # right_cut_length, lower_cut_length: pixels of each right-side cut, from the
@@ -188,7 +188,7 @@
 
     # Draws the logo in its current state, indented by 2 columns. Every frame after
     # the first draws over the one before.
-    function Show-LogoFrame {
+    function draw_logo_frame {
         $pixel_colors = New-Object 'int[,]' $LOGO_PIXEL_HEIGHT, $LOGO_PIXEL_WIDTH
         for ($pixel_row = 0; $pixel_row -lt $logo_animation.revealed_row_count; $pixel_row++) {
             for ($pixel_column = 0; $pixel_column -lt $LOGO_PIXEL_WIDTH; $pixel_column++) {
@@ -242,7 +242,7 @@
             }
             [void]$frame.Append($newline)
         }
-        Write-Text $frame.ToString()
+        write_text $frame.ToString()
         $logo_animation.is_drawn = $true
     }
 
@@ -250,52 +250,52 @@
     # vertical cut runs down, the cut at row 4 runs right, and the cut at row 7
     # runs right. Each finished cut recolors the panes, and the finished logo turns
     # to the default text color. Without terminal output, draws nothing.
-    function Show-Logo {
+    function show_logo {
         if (-not $is_terminal_output) {
             return
         }
         $right_pane_width = $LOGO_PIXEL_WIDTH - $LOGO_VERTICAL_CUT_COLUMN - 1
-        Write-Text $newline
-        Hide-Cursor
+        write_text $newline
+        hide_cursor
         while ($logo_animation.revealed_row_count -lt $LOGO_PIXEL_HEIGHT) {
             $logo_animation.revealed_row_count++
-            Show-LogoFrame
+            draw_logo_frame
             Start-Sleep -Milliseconds 30
         }
         Start-Sleep -Milliseconds 200
         while ($logo_animation.vertical_cut_length -lt $LOGO_PIXEL_HEIGHT) {
             $logo_animation.vertical_cut_length++
-            Show-LogoFrame
+            draw_logo_frame
             Start-Sleep -Milliseconds 30
         }
         $logo_animation.split_count = 1
-        Show-LogoFrame
+        draw_logo_frame
         Start-Sleep -Milliseconds 200
         while ($logo_animation.right_cut_length -lt $right_pane_width) {
             $logo_animation.right_cut_length++
-            Show-LogoFrame
+            draw_logo_frame
             Start-Sleep -Milliseconds 25
         }
         $logo_animation.split_count = 2
-        Show-LogoFrame
+        draw_logo_frame
         Start-Sleep -Milliseconds 200
         while ($logo_animation.lower_cut_length -lt $right_pane_width) {
             $logo_animation.lower_cut_length++
-            Show-LogoFrame
+            draw_logo_frame
             Start-Sleep -Milliseconds 25
         }
         $logo_animation.split_count = 3
-        Show-LogoFrame
+        draw_logo_frame
         Start-Sleep -Milliseconds 450
         $logo_animation.is_monochrome = $true
-        Show-LogoFrame
+        draw_logo_frame
         Start-Sleep -Milliseconds 200
-        Show-Cursor
+        show_cursor
     }
 
-    function Show-Title {
-        Write-Text "${newline}  ${bold}koshi installer${reset_style}${newline}"
-        Write-Text "  ${dim}Split panes and tabs in one terminal window${reset_style}${newline}${newline}"
+    function show_title {
+        write_text "${newline}  ${bold}koshi installer${reset_style}${newline}"
+        write_text "  ${dim}Split panes and tabs in one terminal window${reset_style}${newline}${newline}"
     }
 
     # -- Menu -----------------------------------------------------------------
@@ -308,16 +308,16 @@
         selected_index = 0
     }
 
-    function Add-MenuOption([string]$key, [string]$label, [string]$action) {
+    function add_menu_option([string]$key, [string]$label, [string]$action) {
         [void]$action_menu.options.Add(@{ key = $key; label = $label; action = $action })
     }
 
     # Draws the menu options. The selected option has the pointer and bold text;
     # the default option ends with "(default)". is_redraw first moves the cursor up
     # over the options drawn before.
-    function Show-Menu([bool]$is_redraw) {
+    function draw_menu([bool]$is_redraw) {
         if ($is_redraw) {
-            Write-Text "${escape}[$($action_menu.options.Count)A"
+            write_text "${escape}[$($action_menu.options.Count)A"
         }
         for ($option_index = 0; $option_index -lt $action_menu.options.Count; $option_index++) {
             $option = $action_menu.options[$option_index]
@@ -329,13 +329,13 @@
             if ($option_index -eq $action_menu.default_index) {
                 $line += " ${dim}(default)${reset_style}"
             }
-            Write-Text "${line_start}  ${line}${newline}"
+            write_text "${line_start}  ${line}${newline}"
         }
     }
 
     # Reads one key and returns "up" (Up arrow, k), "down" (Down arrow, j),
     # "enter" (Enter, Space), "cancel" (Esc), or the typed character in lower case.
-    function Read-MenuKey {
+    function read_menu_key {
         $key_info = [Console]::ReadKey($true)
         switch ($key_info.Key) {
             "UpArrow" { return "up" }
@@ -355,7 +355,7 @@
     }
 
     # Discards the keys typed that no read has taken yet.
-    function Clear-TypedKeys {
+    function discard_typed_keys {
         while ([Console]::KeyAvailable) {
             [void][Console]::ReadKey($true)
         }
@@ -364,26 +364,26 @@
     # Returns the action the user picks. Up and Down move the pointer, Enter picks
     # the option under it, an option's key picks that option, and Esc picks
     # "none". Without key input, the default option is picked and a line says so.
-    function Read-MenuAction {
+    function choose_menu_action {
         $action_menu.selected_index = $action_menu.default_index
         if ($can_read_keys) {
-            Clear-TypedKeys
+            discard_typed_keys
         }
-        Write-Text "  ${bold}Choose an action${reset_style}"
+        write_text "  ${bold}Choose an action${reset_style}"
         if (-not $can_read_keys) {
-            Write-Text "${newline}${newline}"
-            Show-Menu $false
-            Write-Text "${newline}  No terminal to read a key from; choosing: $($action_menu.options[$action_menu.selected_index].label)${newline}${newline}"
+            write_text "${newline}${newline}"
+            draw_menu $false
+            write_text "${newline}  No terminal to read a key from; choosing: $($action_menu.options[$action_menu.selected_index].label)${newline}${newline}"
             return $action_menu.options[$action_menu.selected_index].action
         }
-        Write-Text "  ${dim}${menu_hint}${reset_style}${newline}${newline}"
+        write_text "  ${dim}${menu_hint}${reset_style}${newline}${newline}"
 
-        Hide-Cursor
-        Show-Menu $false
+        hide_cursor
+        draw_menu $false
         $option_count = $action_menu.options.Count
         $is_picked = $false
         while (-not $is_picked) {
-            $menu_key = Read-MenuKey
+            $menu_key = read_menu_key
             if ($menu_key -eq "up") {
                 $action_menu.selected_index = ($action_menu.selected_index + $option_count - 1) % $option_count
             } elseif ($menu_key -eq "down") {
@@ -405,30 +405,30 @@
                     }
                 }
             }
-            Show-Menu $true
+            draw_menu $true
         }
-        Write-Text $newline
-        Show-Cursor
+        write_text $newline
+        show_cursor
         return $action_menu.options[$action_menu.selected_index].action
     }
 
     # Asks "Start koshi now? [Y/n]" when keys can be read. Enter, Space, or y runs
     # koshi_path in this console and returns when it ends. n or Esc returns.
-    function Request-KoshiStart([string]$koshi_path) {
+    function offer_to_start_koshi([string]$koshi_path) {
         if (-not $can_read_keys) {
             return
         }
-        Clear-TypedKeys
-        Write-Text "${newline}  ${bold}Start koshi now?${reset_style} ${dim}[Y/n]${reset_style} "
+        discard_typed_keys
+        write_text "${newline}  ${bold}Start koshi now?${reset_style} ${dim}[Y/n]${reset_style} "
         while ($true) {
-            $menu_key = Read-MenuKey
+            $menu_key = read_menu_key
             if ($menu_key -eq "enter" -or $menu_key -eq "y") {
-                Write-Text "y${newline}${newline}"
+                write_text "y${newline}${newline}"
                 & $koshi_path
                 return
             }
             if ($menu_key -eq "n" -or $menu_key -eq "cancel") {
-                Write-Text "n${newline}"
+                write_text "n${newline}"
                 return
             }
         }
@@ -446,8 +446,8 @@
     # gets up to 20 columns, the bar the rest, from
     # MINIMUM_PROGRESS_BAR_WIDTH_CELLS to PROGRESS_BAR_WIDTH_CELLS cells, and the
     # label then gets what the bar leaves. Example: 80 columns and the title
-    # "Downloading" give a bar of 28 cells and a label of 35 columns.
-    function Set-ProgressLineWidths([string]$title) {
+    # "Downloading" give a bar of 28 cells and a label of 34 columns.
+    function compute_progress_line_widths([string]$title) {
         $free_column_count = [Console]::WindowWidth - 1 - 6 - $title.Length
         $progress_line.bar_width_cells = [Math]::Min($PROGRESS_BAR_WIDTH_CELLS, [Math]::Max($MINIMUM_PROGRESS_BAR_WIDTH_CELLS, $free_column_count - 20))
         $progress_line.label_width_columns = [Math]::Max(0, $free_column_count - $progress_line.bar_width_cells)
@@ -458,7 +458,7 @@
     # the bar fills from the left to that fraction, in the theme ramp from ramp
     # start (#d0a5ff) to ramp end (#7dbcff). With -1, a run of 8 filled cells
     # sweeps across the bar, one cell per step.
-    function Write-ProgressLine([int]$step, [string]$title, [string]$label, [int]$fraction_permille) {
+    function draw_progress_line([int]$step, [string]$title, [string]$label, [int]$fraction_permille) {
         $bar_width = $progress_line.bar_width_cells
         $bar = New-Object System.Text.StringBuilder
         for ($cell_index = 0; $cell_index -lt $bar_width; $cell_index++) {
@@ -470,7 +470,7 @@
             }
             if ($is_filled) {
                 $ramp_position = $cell_index / ($bar_width - 1)
-                $cell_color = Format-ColorEscape ([int](208 - 83 * $ramp_position)) ([int](165 + 23 * $ramp_position)) 255
+                $cell_color = format_color_escape ([int](208 - 83 * $ramp_position)) ([int](165 + 23 * $ramp_position)) 255
                 [void]$bar.Append($reset_style + $cell_color + $full_block)
             } else {
                 [void]$bar.Append($reset_style + $dim + $light_shade)
@@ -480,12 +480,12 @@
             $label = $label.Substring(0, $progress_line.label_width_columns)
         }
         $spinner_frame = $spinner_frames[$step % $spinner_frames.Count]
-        Write-Text "${line_start}  ${ramp_start_color}${spinner_frame}${reset_style} $($bar.ToString())${reset_style} ${bold}${title}${reset_style} ${label}"
+        write_text "${line_start}  ${ramp_start_color}${spinner_frame}${reset_style} $($bar.ToString())${reset_style} ${bold}${title}${reset_style} ${label}"
     }
 
     # Returns the byte count in mebibytes with one decimal, rounded down: 4404019
     # gives "4.2".
-    function Format-Megabytes([long]$byte_count) {
+    function format_megabytes([long]$byte_count) {
         $whole_megabytes = [Math]::Floor($byte_count / 1048576)
         $tenth_megabytes = [Math]::Floor(($byte_count % 1048576) * 10 / 1048576)
         return "${whole_megabytes}.${tenth_megabytes}"
@@ -496,14 +496,14 @@
     # none, and redraws every 80 ms while bytes arrive and while they do not. A
     # failed request, a status other than 2xx, or a body shorter or longer than
     # its Content-Length stops the installation.
-    function Save-ReleaseArchive([string]$url, [string]$archive_path) {
+    function download_release_archive([string]$url, [string]$archive_path) {
         Add-Type -AssemblyName System.Net.Http
         $title = "Downloading"
         if ($is_terminal_output) {
-            Set-ProgressLineWidths $title
-            Hide-Cursor
+            compute_progress_line_widths $title
+            hide_cursor
         } else {
-            Write-Text "  ${title}...${newline}"
+            write_text "  ${title}...${newline}"
         }
 
         # The request has no time limit: a stalled download waits until Ctrl+C
@@ -543,16 +543,16 @@
                         }
                         if ($is_terminal_output -and ($is_read_done -eq $false -or $redraw_stopwatch.ElapsedMilliseconds -ge 80)) {
                             $redraw_stopwatch.Restart()
-                            $downloaded_megabytes = Format-Megabytes $downloaded_byte_count
+                            $downloaded_megabytes = format_megabytes $downloaded_byte_count
                             if ($total_byte_count -gt 0) {
                                 $fraction_permille = [int][Math]::Min(1000, [Math]::Floor($downloaded_byte_count * 1000 / $total_byte_count))
-                                $total_megabytes = Format-Megabytes $total_byte_count
+                                $total_megabytes = format_megabytes $total_byte_count
                                 $label = "${downloaded_megabytes} / ${total_megabytes} MB  $([Math]::Floor($fraction_permille / 10))%"
                             } else {
                                 $fraction_permille = -1
                                 $label = "${downloaded_megabytes} MB"
                             }
-                            Write-ProgressLine $step $title $label $fraction_permille
+                            draw_progress_line $step $title $label $fraction_permille
                             $step++
                         }
                     }
@@ -575,18 +575,18 @@
             if ($response_stream) { $response_stream.Dispose() }
             if ($response) { $response.Dispose() }
             $http_client.Dispose()
-            Write-Text $line_start
-            Show-Cursor
+            write_text $line_start
+            show_cursor
         }
         if ($download_error) {
-            Stop-Installation "Download failed: ${url}" $download_error
+            stop_installation "Download failed: ${url}" $download_error
         }
     }
 
     # Returns the body of url as text. A failed request or a status other than
     # 2xx stops the installation. The request has no time limit: a stalled
     # download waits until Ctrl+C stops the script.
-    function Get-ReleaseChecksumsText([string]$url) {
+    function download_release_checksums_text([string]$url) {
         Add-Type -AssemblyName System.Net.Http
         $http_client = New-Object System.Net.Http.HttpClient
         $http_client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
@@ -607,7 +607,7 @@
             $http_client.Dispose()
         }
         if ($download_error) {
-            Stop-Installation "Download failed: ${url}" $download_error
+            stop_installation "Download failed: ${url}" $download_error
         }
         return $checksums_text
     }
@@ -618,7 +618,7 @@
     # a third field, or a checksum that is not 64 hex digits stops the
     # installation. Example: a row of 64 hex digits "AB12...EF" and
     # koshi-v0.6.0-windows-amd64.zip gives "ab12...ef".
-    function Find-ReleaseArchiveChecksum([string]$checksums_text, [string]$archive_file_name) {
+    function find_release_archive_checksum([string]$checksums_text, [string]$archive_file_name) {
         $matching_checksum = $null
         foreach ($checksum_line in ($checksums_text -split "`n")) {
             $checksum_fields = @($checksum_line.Trim() -split '\s+')
@@ -626,33 +626,33 @@
                 continue
             }
             if ($checksum_fields.Count -ne 2) {
-                Stop-Installation "checksums.txt has a malformed row for release archive $archive_file_name"
+                stop_installation "checksums.txt has a malformed row for release archive $archive_file_name"
             }
             if ($checksum_fields[0] -notmatch '^[0-9A-Fa-f]{64}$') {
-                Stop-Installation "checksums.txt has an invalid SHA-256 checksum for release archive $archive_file_name"
+                stop_installation "checksums.txt has an invalid SHA-256 checksum for release archive $archive_file_name"
             }
             if ($matching_checksum) {
-                Stop-Installation "checksums.txt has multiple rows for release archive $archive_file_name"
+                stop_installation "checksums.txt has multiple rows for release archive $archive_file_name"
             }
             $matching_checksum = $checksum_fields[0].ToLowerInvariant()
         }
         if (-not $matching_checksum) {
-            Stop-Installation "checksums.txt has no row for release archive $archive_file_name"
+            stop_installation "checksums.txt has no row for release archive $archive_file_name"
         }
         return $matching_checksum
     }
 
     # Prints a line that names the koshi.exe that PATH finds, when it is not
     # koshi_path. Otherwise prints how to run koshi.
-    function Show-PathCheck([string]$koshi_path) {
+    function print_path_check([string]$koshi_path) {
         $path_command = Get-Command koshi -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($path_command -and $path_command.Source -eq $koshi_path) {
-            Write-Text "  Run it with: ${bold}koshi${reset_style}${newline}"
+            write_text "  Run it with: ${bold}koshi${reset_style}${newline}"
         } elseif ($path_command) {
-            Write-Attention "The PATH finds another koshi first: $($path_command.Source)"
-            Write-Attention "Put $(Split-Path $koshi_path) before it in PATH, or run: ${koshi_path}"
+            print_warning "The PATH finds another koshi first: $($path_command.Source)"
+            print_warning "Put $(Split-Path $koshi_path) before it in PATH, or run: ${koshi_path}"
         } else {
-            Write-Attention "$(Split-Path $koshi_path) is not on PATH in this session. Run: ${koshi_path}"
+            print_warning "$(Split-Path $koshi_path) is not on PATH in this session. Run: ${koshi_path}"
         }
     }
 
@@ -660,19 +660,19 @@
 
     # Installation paths. The new koshi.exe waits beside the installed one as
     # koshi-staged-<process id of this run>.exe until it replaces it. The finally
-    # block in Install-Koshi removes that copy when the install stops before then.
+    # block in install_koshi removes that copy when the install stops before then.
     $installation_directory = Join-Path $env:LOCALAPPDATA "koshi"
     $binary_path = Join-Path $installation_directory "koshi.exe"
     $staged_binary_path = Join-Path $installation_directory "koshi-staged-$PID.exe"
     $install_lock_path = Join-Path $installation_directory "koshi.lock"
 
-    function Install-Koshi([string]$architecture_slug) {
+    function install_koshi([string]$architecture_slug) {
         # Construct download URL
         # Naming convention: koshi-v{version}-windows-{arch}.zip
         $archive_file_name = "koshi-v$release_version_number-windows-$architecture_slug.zip"
         $release_archive_url = "https://github.com/gohyuhan/koshi/releases/download/$release_version/$archive_file_name"
         $checksums_url = "https://github.com/gohyuhan/koshi/releases/download/$release_version/checksums.txt"
-        Write-Note "From $release_archive_url"
+        print_note "From $release_archive_url"
 
         # Staging paths. Both names hold the process id of this run. The finally
         # block at the end removes both when the install succeeds, fails, or is
@@ -687,14 +687,14 @@
             # Read the archive's checksum from the release's checksums.txt, then
             # download the archive and check its SHA-256 checksum before anything
             # in it is extracted or run.
-            $release_archive_checksum = Find-ReleaseArchiveChecksum (Get-ReleaseChecksumsText $checksums_url) $archive_file_name
-            Save-ReleaseArchive $release_archive_url $archive_path
-            Write-StepDone "Downloaded $archive_file_name ${dim}($(Format-Megabytes (Get-Item $archive_path).Length) MB)${reset_style}"
+            $release_archive_checksum = find_release_archive_checksum (download_release_checksums_text $checksums_url) $archive_file_name
+            download_release_archive $release_archive_url $archive_path
+            print_step_done "Downloaded $archive_file_name ${dim}($(format_megabytes (Get-Item $archive_path).Length) MB)${reset_style}"
             $computed_archive_checksum = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive_path).Hash.ToLowerInvariant()
             if ($computed_archive_checksum -ne $release_archive_checksum) {
-                Stop-Installation "$archive_file_name does not match checksums.txt: expected $release_archive_checksum, computed $computed_archive_checksum"
+                stop_installation "$archive_file_name does not match checksums.txt: expected $release_archive_checksum, computed $computed_archive_checksum"
             }
-            Write-StepDone "Checked $archive_file_name against checksums.txt"
+            print_step_done "Checked $archive_file_name against checksums.txt"
 
             if (-not (Test-Path $installation_directory)) {
                 New-Item -ItemType Directory -Path $installation_directory | Out-Null
@@ -708,9 +708,9 @@
             # Place the binary at the install root, wherever it landed in the archive.
             $binary_file = Get-ChildItem -Path $extraction_directory -Filter "koshi.exe" -Recurse | Select-Object -First 1
             if (-not $binary_file) {
-                Stop-Installation "Binary 'koshi.exe' not found in extracted files."
+                stop_installation "Binary 'koshi.exe' not found in extracted files."
             }
-            Write-StepDone "Extracted koshi.exe"
+            print_step_done "Extracted koshi.exe"
 
             # Move the new koshi.exe to $staged_binary_path, replacing a copy that an
             # earlier run with the same process id left there, write it through to
@@ -724,7 +724,7 @@
             if ("$new_version_line" -ne "koshi $release_version_number") {
                 Write-Error "The new koshi printed '$new_version_line' for --version, not 'koshi $release_version_number'"
             }
-            Write-StepDone "Checked the new koshi: it prints koshi $release_version_number"
+            print_step_done "Checked the new koshi: it prints koshi $release_version_number"
 
             # Take the install lock: an exclusive lock on byte 0 of koshi.lock beside
             # koshi.exe. koshi update and the backup removal at each launch of a
@@ -734,7 +734,7 @@
             try {
                 $install_lock = [System.IO.File]::Open($install_lock_path, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
             } catch {
-                Stop-Installation "Failed to open ${install_lock_path}" "$_"
+                stop_installation "Failed to open ${install_lock_path}" "$_"
             }
             $is_wait_announced = $false
             while ($true) {
@@ -746,10 +746,10 @@
                     # another process holds the lock. Every other failure stops the
                     # install.
                     if ($_.Exception.GetBaseException().HResult -ne -2147024863) {
-                        Stop-Installation "Failed to lock ${install_lock_path}" "$_"
+                        stop_installation "Failed to lock ${install_lock_path}" "$_"
                     }
                     if (-not $is_wait_announced) {
-                        Write-Attention "Waiting while another koshi install holds $install_lock_path"
+                        print_warning "Waiting while another koshi install holds $install_lock_path"
                         $is_wait_announced = $true
                     }
                     Start-Sleep -Milliseconds 200
@@ -783,7 +783,7 @@
                 }
                 Move-Item $staged_binary_path $binary_path
             } catch {
-                Stop-Installation "Failed to install koshi.exe" "$_"
+                stop_installation "Failed to install koshi.exe" "$_"
             }
 
             # Remove every backup that no running koshi runs from.
@@ -791,7 +791,7 @@
                 Where-Object { $_.Name -cmatch '^koshi(\.[0-9]+)?\.old$' } |
                 Remove-Item -Force -ErrorAction SilentlyContinue
 
-            Write-StepDone "Installed to $binary_path"
+            print_step_done "Installed to $binary_path"
 
             # Add to PATH, unless an entry of the user PATH names the installation
             # directory, with or without a trailing backslash.
@@ -801,8 +801,8 @@
                 $updated_user_path = "$user_path;$installation_directory"
                 [Environment]::SetEnvironmentVariable("Path", $updated_user_path, [EnvironmentVariableTarget]::User)
                 $env:Path = "$env:Path;$installation_directory" # Update current session
-                Write-StepDone "Added $installation_directory to the user PATH"
-                Write-Attention "Other open terminals see the new PATH after they restart."
+                print_step_done "Added $installation_directory to the user PATH"
+                print_warning "Other open terminals see the new PATH after they restart."
             }
         } finally {
             # A koshi.exe that was renamed to a backup, with no new koshi.exe in its
@@ -838,13 +838,13 @@
         } elseif ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
             $architecture_slug = "arm64"
         } else {
-            Stop-Installation "Unsupported architecture: $env:PROCESSOR_ARCHITECTURE"
+            stop_installation "Unsupported architecture: $env:PROCESSOR_ARCHITECTURE"
         }
 
-        Show-Logo
-        Show-Title
-        Write-Note "koshi $release_version_number for windows-$architecture_slug"
-        Write-Text $newline
+        show_logo
+        show_title
+        print_note "koshi $release_version_number for windows-$architecture_slug"
+        write_text $newline
 
         $path_command = Get-Command koshi -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if (Test-Path $binary_path -PathType Leaf) {
@@ -857,50 +857,50 @@
             if (-not $installed_version_line) {
                 $installed_version_line = "koshi"
             }
-            Write-Text "  $installed_version_line is installed at $binary_path${newline}${newline}"
+            write_text "  $installed_version_line is installed at $binary_path${newline}${newline}"
             if ("$installed_version_line" -eq "koshi $release_version_number") {
-                Add-MenuOption "y" "Reinstall koshi $release_version_number" "install"
+                add_menu_option "y" "Reinstall koshi $release_version_number" "install"
             } else {
-                Add-MenuOption "y" "Install koshi $release_version_number in its place" "install"
+                add_menu_option "y" "Install koshi $release_version_number in its place" "install"
             }
         } elseif ($path_command) {
-            Write-Text "  Another koshi is on PATH: $($path_command.Source)${newline}"
-            Write-Text "  koshi $release_version_number installs to $binary_path beside it.${newline}"
-            Write-Text "  The one that comes first on PATH runs as koshi.${newline}${newline}"
-            Add-MenuOption "y" "Install koshi $release_version_number beside it" "install"
+            write_text "  Another koshi is on PATH: $($path_command.Source)${newline}"
+            write_text "  koshi $release_version_number installs to $binary_path beside it.${newline}"
+            write_text "  The one that comes first on PATH runs as koshi.${newline}${newline}"
+            add_menu_option "y" "Install koshi $release_version_number beside it" "install"
         } else {
-            Add-MenuOption "y" "Install koshi $release_version_number" "install"
+            add_menu_option "y" "Install koshi $release_version_number" "install"
         }
-        Add-MenuOption "n" "Do nothing" "none"
-        $chosen_menu_action = Read-MenuAction
+        add_menu_option "n" "Do nothing" "none"
+        $chosen_menu_action = choose_menu_action
 
         if ($chosen_menu_action -eq "none") {
-            Write-Text "  Nothing changed.${newline}"
+            write_text "  Nothing changed.${newline}"
         } else {
-            Install-Koshi $architecture_slug
+            install_koshi $architecture_slug
             $is_koshi_installed = $true
-            Write-Text "${newline}  ${bold}koshi $release_version_number is installed.${reset_style}${newline}"
-            Show-PathCheck $binary_path
+            write_text "${newline}  ${bold}koshi $release_version_number is installed.${reset_style}${newline}"
+            print_path_check $binary_path
         }
     } catch {
         # Every error that stops the script prints as the cross mark and its
         # first message line, with the other lines below it. The script then
         # stops with the error "koshi was not installed.".
         $failure_lines = "$($_.Exception.Message)" -split "\r?\n"
-        Write-Text "${line_start}  ${error_color}${cross_mark} $($failure_lines[0])${reset_style}${newline}"
+        write_text "${line_start}  ${error_color}${cross_mark} $($failure_lines[0])${reset_style}${newline}"
         foreach ($detail_line in ($failure_lines | Select-Object -Skip 1)) {
-            Write-Text "    ${detail_line}${newline}"
+            write_text "    ${detail_line}${newline}"
         }
         throw "koshi was not installed."
     } finally {
-        Write-Text $line_start
-        Show-Cursor
+        write_text $line_start
+        show_cursor
         if ($original_output_encoding) {
             [Console]::OutputEncoding = $original_output_encoding
         }
     }
 
     if ($is_koshi_installed) {
-        Request-KoshiStart $binary_path
+        offer_to_start_koshi $binary_path
     }
 }

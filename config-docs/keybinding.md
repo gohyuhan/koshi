@@ -892,8 +892,8 @@ is lost, and when the terminal loses focus. Its sections then follow the new
 mode: a `koshi lock --client` under the open popup moves the `Locked` section
 first, with `● current` after its heading. The popup does not open, and a resize closes it,
 when the terminal is narrower than 13 columns or shorter than 6 rows. On a
-narrow terminal, a heading, a key or a label that does not fit its column
-continues on the next rows: in a 20-column terminal, the key column takes 4
+narrow terminal, a heading, the `● current` mark, a key or a label that does
+not fit its column continues on the next rows: in a 20-column terminal, the key column takes 4
 cells, and `Ctrl+p` takes the two rows `Ctrl` and `+p`. The popup belongs to this client only. While it is
 open, the session hears only that this client keeps its keys in koshi, so
 other clients do not show this client typing in a pane.

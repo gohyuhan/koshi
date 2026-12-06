@@ -5,7 +5,7 @@ use ratatui::style::Style;
 
 use crate::keybinding_hint_popup::{
     KeybindingHintPopupContent, KeybindingHintPopupLayout, KeybindingHintPopupRow,
-    CURRENT_MODE_MARK_GAP_COLUMN_COUNT, CURRENT_MODE_MARK_TEXT, KEYBINDING_HINT_POPUP_TITLE_TEXT,
+    CURRENT_MODE_MARK_GAP_COLUMN_COUNT, KEYBINDING_HINT_POPUP_TITLE_TEXT,
     KEY_LABEL_GAP_COLUMN_COUNT,
 };
 use crate::notification::build_row_rect;
@@ -28,9 +28,9 @@ use super::{get_text_width, place_screen_rect, write_text_clipped, write_text_fi
 /// 2. Writes the content rows from `keybinding_hint_popup.first_shown_row_index`,
 ///    one per body row. The text of a row starts one blank column into the body
 ///    and ends one blank column before its end:
-///    - a mode heading in the mode heading style, then [`CURRENT_MODE_MARK_TEXT`]
-///      two cells after it in the current mode mark style, or from the text's
-///      first cell on a row with no heading text;
+///    - a mode heading in the mode heading style, then its current mode mark
+///      text two cells after it in the current mode mark style, or from the
+///      text's first cell on a row with no heading text;
 ///    - a rule row as `─` across the text width, in the heading rule style;
 ///    - a prefix heading's path text, `Normal ›`, in the heading path style,
 ///      and its heading text right after it in the prefix style;
@@ -107,27 +107,25 @@ pub(super) fn draw_keybinding_hint_popup(
         match popup_row {
             KeybindingHintPopupRow::ModeHeading {
                 heading_text,
-                has_current_mode_mark,
+                current_mode_mark_text,
             } => {
                 write_row_text(
                     text_start_column,
                     heading_text,
                     compute_popup_mode_heading_style(theme),
                 );
-                if *has_current_mode_mark {
-                    let mark_start_column = if heading_text.is_empty() {
-                        text_start_column
-                    } else {
-                        text_start_column
-                            .saturating_add(get_text_width(heading_text))
-                            .saturating_add(CURRENT_MODE_MARK_GAP_COLUMN_COUNT)
-                    };
-                    write_row_text(
-                        mark_start_column,
-                        CURRENT_MODE_MARK_TEXT,
-                        compute_popup_current_mode_mark_style(theme),
-                    );
-                }
+                let mark_start_column = if heading_text.is_empty() {
+                    text_start_column
+                } else {
+                    text_start_column
+                        .saturating_add(get_text_width(heading_text))
+                        .saturating_add(CURRENT_MODE_MARK_GAP_COLUMN_COUNT)
+                };
+                write_row_text(
+                    mark_start_column,
+                    current_mode_mark_text,
+                    compute_popup_current_mode_mark_style(theme),
+                );
             }
             KeybindingHintPopupRow::HeadingRule => write_row_text(
                 text_start_column,

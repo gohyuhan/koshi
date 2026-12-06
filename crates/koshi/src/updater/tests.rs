@@ -2826,7 +2826,7 @@ fn install_ps1_reads_the_archive_checksum_as_koshi_update_reads_it() {
     let escaped_checksums_path = checksums_path.display().to_string().replace('\'', "''");
     let function_lines = list_install_script_function_lines(
         include_str!("../../../../install.ps1"),
-        "    function Find-ReleaseArchiveChecksum([string]$checksums_text, [string]$archive_file_name) {",
+        "    function find_release_archive_checksum([string]$checksums_text, [string]$archive_file_name) {",
         "    }",
     )
     .join("\n");
@@ -2835,10 +2835,10 @@ fn install_ps1_reads_the_archive_checksum_as_koshi_update_reads_it() {
         &lookup_script_path,
         format!(
             "$ErrorActionPreference = 'Stop'\n\
-             function Stop-Installation([string]$message, [string]$detail) {{ throw $message }}\n\
+             function stop_installation([string]$message, [string]$detail) {{ throw $message }}\n\
              {function_lines}\n\
              try {{\n\
-             Find-ReleaseArchiveChecksum ([System.IO.File]::ReadAllText('{escaped_checksums_path}')) '{TEST_ARCHIVE_FILE_NAME}'\n\
+             find_release_archive_checksum ([System.IO.File]::ReadAllText('{escaped_checksums_path}')) '{TEST_ARCHIVE_FILE_NAME}'\n\
              }} catch {{\n\
              'error: ' + $_.Exception.Message\n\
              }}\n"
