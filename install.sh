@@ -17,7 +17,7 @@
 set -e
 
 # The release this script installs on Linux
-release_version="v0.6.0"
+release_version="v0.7.0"
 release_version_number="${release_version#v}"
 
 escape=$'\033'

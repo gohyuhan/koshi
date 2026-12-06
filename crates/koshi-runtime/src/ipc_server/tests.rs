@@ -3564,7 +3564,7 @@ fn a_caller_sharing_no_version_is_refused_and_serves_nothing() {
     stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
 }
 
-/// A peer that speaks only the protocol the last release spoke shares no
+/// A peer that speaks only the protocol one below this build's floor shares no
 /// version with this build. The connection is refused, and the session it
 /// aimed at goes on serving.
 #[test]
@@ -3572,8 +3572,7 @@ fn a_peer_speaking_the_previous_protocol_is_refused_and_the_session_keeps_servin
     let client_id = ClientId::new();
     let (ipc_server, session_id, runtime_directory, dispatcher_thread, received_runtime_events) =
         start_attachable_test_server("previous-protocol", client_id);
-    // The protocol the last release speaks, written as a literal.
-    let previous_release_protocol_version = 4;
+    let below_floor_protocol_version = MIN_PROTOCOL_VERSION - 1;
     let endpoint_file = load_test_endpoint_file(&runtime_directory, session_id);
 
     let mut old_peer = connect_to_session_socket(&runtime_directory, session_id);
@@ -3581,8 +3580,8 @@ fn a_peer_speaking_the_previous_protocol_is_refused_and_the_session_keeps_servin
         .send(&IpcRequest {
             request_id: 1,
             request_kind: IpcRequestKind::Hello {
-                minimum_protocol_version: previous_release_protocol_version,
-                maximum_protocol_version: previous_release_protocol_version,
+                minimum_protocol_version: below_floor_protocol_version,
+                maximum_protocol_version: below_floor_protocol_version,
                 connection_token: endpoint_file.connection_token,
                 remote_caller: None,
             },
@@ -3596,7 +3595,7 @@ fn a_peer_speaking_the_previous_protocol_is_refused_and_the_session_keeps_servin
             code: IpcErrorCode::UnsupportedVersion,
             message: format!(
                 "the caller speaks protocol versions \
-                 {previous_release_protocol_version} to {previous_release_protocol_version}, \
+                 {below_floor_protocol_version} to {below_floor_protocol_version}, \
                  this Koshi speaks {MIN_PROTOCOL_VERSION} to {PROTOCOL_VERSION}"
             ),
         }),

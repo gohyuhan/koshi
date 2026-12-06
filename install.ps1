@@ -23,7 +23,7 @@
     $ProgressPreference = "SilentlyContinue"
 
     # Release version to install
-    $release_version = "v0.6.0"
+    $release_version = "v0.7.0"
     $release_version_number = $release_version -replace "^v", ""
 
     $escape = [string][char]27

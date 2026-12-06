@@ -2,6 +2,26 @@
 
 Notable user-facing changes are recorded here.
 
+## v0.7.0
+
+- Floating panes hold split layouts: pane commands work inside a floating pane, a whole floating pane docks into a tab, and one pane undocks out of it. A floating pane sizes to the clients that show it.
+- Each attached terminal lays out a tab at its own size, and a resize keeps its share on every terminal.
+- Shared sessions show who is there: each terminal gets its own number, color, and label named by its grant and host. Chips on pane borders show where the others type, three then `+N`, with the name on hover. The session announces who joins and leaves.
+- A key typed against a screen that another terminal just changed is dropped instead of landing in a pane it was not aimed at.
+- Panes wait for a person: a bell, a desktop notification (`OSC 9`, `OSC 777`, `OSC 99`), a command that ran for 5 seconds or more, or a program status report marks the pane on every terminal. The border, the `●` before the tab name, the statusline's `N waiting`, and the floating pane tray show it. The `attention` block of `koshi.kdl` picks the signals, and the theme key `border-attention` sets the color.
+- Programs report their status on their pane with `OSC 7501`. A `blocked`, `done`, or `error` report posts one notification in the program's own words, and `koshi list-panes` shows why each pane waits.
+- A waiting pane's toast shows only on terminals that cannot see the pane, a click on a notification's arrow goes to its pane, and `attention-bell` rings your terminal once when a blocked program's toast shows.
+- `Alt+/` or the statusline's `[?]` button opens a popup that lists every key binding, the current mode's keys first, in the theme's colors.
+- Move files between your machine and a session: paste or drop files to upload them, Save or Decline a download in the notification center, and run `koshi download` or `koshi upload`. The `file-transfer` block of `koshi.kdl` sets when koshi asks first and where files land.
+- Config files reload live: `koshi.kdl`, the theme, and `keybinding.kdl` apply as soon as they change. A file with an error keeps the running settings, and a toast names the line and column.
+- Hover follows the pane under a resting pointer.
+- Remote sessions: refusals say what to do, a dead link ends within one `remote-link-timeout-ms`, attach saves a round trip, and the key exchange is `X25519MLKEM768` only.
+- `koshi doctor` reports the uploads folder, names terminals that report no focus, and counts the sessions that did not answer.
+- Sessions of v0.6.0 restart into this build and keep their panes. Version and no-room refusals name what to fix.
+- Short-line output scrolls up to 7× faster, and frames build and encode without scanning every cell.
+- `REP` repeats the last character as xterm does, and an emoji no longer shifts the rest of its row.
+- The install scripts show progress, ask before they act, and check the archive against `checksums.txt`. On macOS, `install.sh` installs through Homebrew.
+
 ## v0.6.0
 
 - Floating panes: a pane can float above its tab, fit each attached client, move and pin by keyboard or chooser, focus, minimize and restore, resize by mouse, and dock back into a tab. The floating pane tray lists and minimizes floats, and the tray and notification buttons are always shown. One key floats or docks a pane.

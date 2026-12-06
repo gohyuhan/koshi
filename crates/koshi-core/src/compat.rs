@@ -57,7 +57,7 @@ pub struct Surface {
 /// over that session's control socket.
 ///
 /// `v0.1.0` spoke 1, `v0.2.0` and `v0.3.0` spoke 2, `v0.4.0` spoke 3, `v0.5.0`
-/// spoke 4, and `v0.6.0` speaks 5. This build speaks 6. The floor is 6: a peer
+/// spoke 4, `v0.6.0` spoke 5, and `v0.7.0` speaks 6. The floor is 6: a peer
 /// that speaks 5 is refused at the handshake.
 ///
 /// The following shapes differ between 5 and 6. This build writes version 6 on
@@ -225,13 +225,13 @@ pub const SESSION_PROTOCOL: Surface = Surface {
     surface_name: "session protocol",
     minimum_version: 6,
     maximum_version: 6,
-    released_version: Some(5),
+    released_version: Some(6),
 };
 
 /// The control plane: what a caller and the router speak over the router's
 /// socket.
 ///
-/// `v0.4.0` speaks 2. `v0.5.0` speaks 3. The floor is 3.
+/// `v0.4.0` speaks 2. `v0.5.0`, `v0.6.0` and `v0.7.0` speak 3. The floor is 3.
 ///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A
@@ -255,7 +255,8 @@ pub const CONTROL_PROTOCOL: Surface = Surface {
 /// The supervisor link: what a session server and the process holding its panes
 /// speak.
 ///
-/// `v0.4.0` speaks 1, `v0.5.0` speaks 2, and `v0.6.0` speaks 3. The floor is 2.
+/// `v0.4.0` speaks 1, `v0.5.0` speaks 2, and `v0.6.0` and `v0.7.0` speak 3. The
+/// floor is 2.
 ///
 /// Version 3 gives each pane an output window: the supervisor sends at most
 /// that many bytes of one pane's output ahead of the session's
@@ -269,8 +270,8 @@ pub const SUPERVISOR_PROTOCOL: Surface = Surface {
 
 /// The remote access token store: the file this machine keeps its grants in.
 ///
-/// `v0.4.0` writes 1. `v0.5.0` writes 2. Format 1 is converted before the
-/// token store is opened.
+/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. Format 1 is converted
+/// before the token store is opened.
 pub const TOKEN_STORE_FORMAT: Surface = Surface {
     surface_name: "token store format",
     minimum_version: 1,
@@ -281,7 +282,7 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// The remote protocol: what a client on another machine and this machine's
 /// TLS listener speak before any session is reached.
 ///
-/// `v0.4.0` speaks 1. `v0.5.0` and `v0.6.0` speak 2. This build speaks 3. The
+/// `v0.4.0` speaks 1. `v0.5.0` and `v0.6.0` speak 2. `v0.7.0` speaks 3. The
 /// floor is 3: a peer that speaks 2 is refused with the sentence naming both
 /// version ranges. Its two ends are different machines. The session protocol
 /// the two ends settle after the Welcome is a separate surface,
@@ -322,13 +323,13 @@ pub const REMOTE_PROTOCOL: Surface = Surface {
     surface_name: "remote protocol",
     minimum_version: 3,
     maximum_version: 3,
-    released_version: Some(2),
+    released_version: Some(3),
 };
 
 /// The uploads folder: the folder names and the staging layout under
 /// `<state directory>/uploads` on the session machine.
 ///
-/// This build writes 1. A finished upload is the folder
+/// `v0.7.0` writes 1. A finished upload is the folder
 /// `<UTC basic ISO 8601 stamp>-<first 8 hex characters of the upload id>`,
 /// such as `20261127T100000Z-3f9a0c1d`, holding the uploaded entries. An
 /// upload in progress is the folder `.staging-<64 hex upload id>`, holding the
@@ -344,14 +345,14 @@ pub const UPLOAD_FOLDER_FORMAT: Surface = Surface {
     surface_name: "uploads folder format",
     minimum_version: 1,
     maximum_version: 1,
-    released_version: None,
+    released_version: Some(1),
 };
 
 /// The saved server file: the servers a dialling machine has saved, with the
 /// secret and the certificate fingerprint for each.
 ///
-/// `v0.4.0` writes 1. `v0.5.0` writes 2. Format 1 is converted when the
-/// dialling machine opens its saved-server store. At the same point, a saved
+/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. Format 1 is converted when
+/// the dialling machine opens its saved-server store. At the same point, a saved
 /// name with the shape of a secret, 64 lowercase hex characters, which
 /// `v0.5.0` writes, is dropped, and the store stays at 2.
 pub const SAVED_SERVER_FORMAT: Surface = Surface {
@@ -364,8 +365,8 @@ pub const SAVED_SERVER_FORMAT: Surface = Surface {
 /// The remote certificate file: the certificate and private key this machine
 /// generated for its remote listener.
 ///
-/// `v0.4.0` writes 1. `v0.5.0` writes 2. Format 1 is converted when the
-/// replacement router starts.
+/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. Format 1 is converted when
+/// the replacement router starts.
 pub const REMOTE_CERTIFICATE_FORMAT: Surface = Surface {
     surface_name: "remote certificate file format",
     minimum_version: 1,
@@ -376,8 +377,8 @@ pub const REMOTE_CERTIFICATE_FORMAT: Surface = Surface {
 /// The remote access record: the file saying the operator switched remote
 /// access on for this machine.
 ///
-/// `v0.4.0` writes 1. `v0.5.0` writes 2. Format 1 is converted when the
-/// replacement router starts.
+/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. Format 1 is converted when
+/// the replacement router starts.
 pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
     surface_name: "remote access record format",
     minimum_version: 1,
@@ -388,8 +389,8 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// The resume file: the state a session server writes before it replaces its
 /// own process image, and the next image reads back.
 ///
-/// `v0.3.0` writes 2, `v0.4.0` writes 3, `v0.5.0` writes 4, and `v0.6.0` writes
-/// 5. This build writes 6: format 6 holds each floating pane as a floating pane
+/// `v0.3.0` writes 2, `v0.4.0` writes 3, `v0.5.0` writes 4, `v0.6.0` writes 5,
+/// and `v0.7.0` writes 6: format 6 holds each floating pane as a floating pane
 /// id, a layout tree, a desired size and a solved size, where format 5 held one
 /// pane id with the two sizes. Each client's view of a floating pane, each
 /// client's shown floating panes and floating focus, and each detached client's
@@ -464,12 +465,12 @@ pub const RESUME_FORMAT: Surface = Surface {
     surface_name: "resume file format",
     minimum_version: 1,
     maximum_version: 6,
-    released_version: Some(5),
+    released_version: Some(6),
 };
 
 /// The config schema: the shape of the files under the config directory.
 ///
-/// `v0.4.0` writes 1. `v0.5.0` writes 2. `koshi serve-session` and
+/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. `koshi serve-session` and
 /// `koshi serve-router` migrate version 1 files to version 2 before they read
 /// config.
 pub const CONFIG_SCHEMA: Surface = Surface {
@@ -484,8 +485,8 @@ pub const CONFIG_SCHEMA: Surface = Surface {
 ///
 /// Format 1 is every endpoint file with no `file_format` field: `v0.4.0` writes
 /// `{socket, token, pid}`, and `v0.5.0-pr.1` writes
-/// `{socket_address, connection_token, process_id}`. `v0.5.0` writes 2, the
-/// second shape with `"file_format": 2`. A reader converts a format 1 file in
+/// `{socket_address, connection_token, process_id}`. `v0.5.0` to `v0.7.0` write
+/// 2, the second shape with `"file_format": 2`. A reader converts a format 1 file in
 /// memory and leaves it on disk: the server that wrote it rewrites it in
 /// format 2 when it restarts into this build.
 pub const ENDPOINT_FILE_FORMAT: Surface = Surface {
@@ -499,7 +500,7 @@ pub const ENDPOINT_FILE_FORMAT: Surface = Surface {
 /// file to name the koshi version it runs and the program file it restarts
 /// into.
 ///
-/// `v0.5.0` writes 1.
+/// `v0.5.0` to `v0.7.0` write 1.
 pub const PROGRAM_FILE_FORMAT: Surface = Surface {
     surface_name: "program file format",
     minimum_version: 1,

@@ -54,7 +54,7 @@ small KDL files, and shell commands can control a running session.
 - 🔍 **Fullscreen pane** — fill the tab with one pane and restore the prior layout.
 - 📐 **Resize** — move borders by keyboard or drag them with the mouse.
 - ↔️ **Pane placement** — move tiled and stacked panes with keyboard or mouse, preview affected panes, and swap or insert panes within or across tabs.
-- 🎈 **Floating panes** — float a pane above its tab, move and pin it by keyboard, resize it with the mouse, minimize and restore it, and dock it back into a tab; the floating pane tray lists every floating pane.
+- 🎈 **Floating panes** — float a pane above its tab, split panes inside it, move and pin it by keyboard, resize it with the mouse, minimize and restore it, and dock it back into a tab; the floating pane tray lists every floating pane.
 - ↔️ **Pane gaps** — `pane { gap N }` leaves blank cells between split panes; every attached terminal sees the same gaps.
 - 📑 **Tabs** — create, close, move, and switch tabs.
 - ⌨️ **Multi-key shortcuts** — use key sequences, a configurable leader, hints, and conflict checks.
@@ -64,15 +64,19 @@ small KDL files, and shell commands can control a running session.
 - 🖱️ **Mouse support** — focus panes, resize borders, scroll, and select text; `Shift`+drag selects even while a program owns the mouse.
 - 📋 **Clipboard copy** — copy mouse selections through OSC 52, including remote sessions. With `pane-clipboard-writes` on, a copy that a program in a pane makes, through OSC 52 or `pbcopy`, `xclip`, `xsel` or `wl-copy`, reaches your clipboard too.
 - 🎯 **Mouse selection mode** — select text while a program owns mouse input.
-- 👥 **Multi-client sessions** — attach several terminals to one session; each keeps its own focus, active tab, and zoom.
+- 👥 **Multi-client sessions** — attach several terminals to one session; each keeps its own focus, active tab, and zoom, and lays out each tab at its own size.
+- 👀 **Who else is here** — each attached terminal gets its own number, color, and label; chips on pane borders show where the others type, and the session announces who joins and leaves.
 - 📜 **Per-pane history** — keep separate scrollback and scroll positions.
 - 🧾 **Terminal support** — true color, text styles, alternate screens, CJK, emoji, and box drawing.
 - 🖼️ **Terminal images** — programs draw Sixel, Kitty, and iTerm2 images; each image stays at its cells through scrolling, resizing, and reattaching, and paints in every terminal that can show it.
 - 🔔 **Notification center** — a toast and a bell button show session notifications; `Alt+n` opens the notification center.
+- ⏳ **Panes that wait for you** — a bell, a desktop notification, a long command, or a program status report (`OSC 7501`) marks the pane on every terminal, and the statusline counts the waiting panes.
+- 📁 **File transfer** — paste or drop files to upload them into a session, and `koshi download` offers a session's files to your terminal, across machines and accounts.
+- ❓ **Keybinding popup** — `Alt+/` or the statusline's `[?]` lists every key, the current mode's keys first.
 - 🐚 **Shell integration** — a shell that prints OSC 133 prompt markers gives each command a start and end event; koshi never records the command line or its output.
 - 🔎 **Event log** — `koshi debug events` prints the last 1000 events a session published, filtered by age or name, with ids only and never typed text.
 - 🎨 **Themes** — use the built-in colors or copy one of 25 included themes.
-- ⚙️ **Config files** — keep app settings, themes, keybindings, and layouts separate.
+- ⚙️ **Config files** — keep app settings, themes, keybindings, and layouts separate; a change applies as soon as the file is saved.
 - 💾 **Saved layouts** — start tabs, panes, commands, directories, environment values, and locked input from a profile.
 - 🪵 **Logging** — write optional per-session and router text or JSON logs without terminal content, each file capped in size, with the logs of old sessions deleted.
 - 🌐 **Remote sessions** — attach to a session on another machine over TLS 1.3 with the hybrid post-quantum key exchange `X25519MLKEM768` only, a certificate fingerprint check, and an access token.
