@@ -40,11 +40,13 @@ followed:
 4. A koshi built from source downloads nothing. A build is a release build only
    when the release workflow built it.
 
-The SHA-256 checksum that `koshi update` checks comes from `checksums.txt` of
-the same GitHub release. It finds an archive that changed on the way, such as
-a download that stopped part way. It does not find a release whose archive and
-`checksums.txt` were both replaced. `install.sh` and `install.ps1` check no
-checksum. Every way to install or update koshi downloads from the GitHub
+The SHA-256 checksum that `koshi update`, `install.sh` on Linux and
+`install.ps1` check comes from `checksums.txt` of the same GitHub release. A
+missing `checksums.txt`, no row or several rows for the archive, or another
+checksum stops the install before anything in the archive runs. The check finds
+an archive that changed on the way, such as a download that stopped part way.
+It does not find a release whose archive and `checksums.txt` were both
+replaced. Every way to install or update koshi downloads from the GitHub
 account `gohyuhan`: its releases, its Homebrew tap and its Scoop bucket. Each
 download is as safe as that account and the permissions to change it.
 

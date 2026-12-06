@@ -1,26 +1,27 @@
 //! The keybinding hint popup: where it sits, and the rows it lists.
 //!
-//! The popup takes 80% of the viewer's columns and 90% of its rows, centered,
-//! and draws the floating chrome: a border ring, the title `Keybindings` and the
-//! close button `✕` on the titlebar row, a separator, and the body rows.
+//! The popup fits its content: its widest row and its row count, plus one
+//! blank column on each side of the text and the floating chrome, at most 80%
+//! of the viewer's columns and 90% of its rows, centered. It draws the
+//! floating chrome: a border ring, the title `Keybindings` and the close button
+//! `✕` on the titlebar row, a separator, and the body rows.
 //!
 //! [`build_keybinding_hint_popup_content`] lists the keys of every mode it is
 //! given, the current mode first. Each mode gives one section with the keys
 //! of that mode in the hint bar's order, then one section per prefix key with
 //! the keys that continue it. The popup also lists the keys the hint bar
-//! leaves out, such as `Alt+/`. The bindings of a section fill as many
-//! columns as fit the popup's text width. When one binding does not fit the
-//! width whole, the section takes one column, and a heading, a key or a label
-//! too wide for its column wraps onto the next rows.
+//! leaves out, such as `Alt+/`. Each binding takes its own row: its keys in
+//! the key column, which is as wide in every section, then its label.
 //!
 //! ```text
-//!  Normal (current)
-//! Ctrl+p  PANE        Alt+/  Toggle Keybinding Hint Popup
-//! Ctrl+q  Quit
+//! Normal  ● current
+//! ────────────────────────────────────────
+//! Ctrl+p   PANE
+//! Alt+/    Toggle Keybinding Hint Popup
 //!
 //! Normal › Ctrl+p PANE
-//! ←|↓|↑|→  Focus Pane    x  Close Pane
-//! n     New Pane
+//! ←|↓|↑|→  Focus Pane
+//! n        New Pane
 //! ```
 
 use std::collections::BTreeSet;
@@ -42,10 +43,13 @@ use crate::statusline_hints::{
 /// The title the popup's titlebar shows.
 pub const KEYBINDING_HINT_POPUP_TITLE_TEXT: &str = "Keybindings";
 
-/// The share of the viewer's columns the popup takes, in percent.
+/// The mark after the current mode's heading.
+pub const CURRENT_MODE_MARK_TEXT: &str = "● current";
+
+/// The share of the viewer's columns the popup takes at most, in percent.
 const POPUP_WIDTH_PERCENT: u32 = 80;
 
-/// The share of the viewer's rows the popup takes, in percent.
+/// The share of the viewer's rows the popup takes at most, in percent.
 const POPUP_HEIGHT_PERCENT: u32 = 90;
 
 /// The fewest columns the popup is drawn in.
@@ -55,15 +59,17 @@ const MIN_POPUP_COLUMN_COUNT: u16 = 10;
 /// one body row.
 const MIN_POPUP_ROW_COUNT: u16 = FLOATING_CHROME_SIZE.row_count + 1;
 
+/// The blank cells of a body row around its text: one on each side.
+const BODY_TEXT_PADDING_COLUMN_COUNT: u16 = 2;
+
+/// The key column takes at most one part in this many of the text width.
+const KEY_COLUMN_SHARE_DENOMINATOR: u16 = 3;
+
 /// The blank cells between a binding's key column and its label.
 pub(crate) const KEY_LABEL_GAP_COLUMN_COUNT: u16 = 2;
 
-/// The blank cells between two bindings on one row.
-pub(crate) const BINDING_COLUMN_GAP_COLUMN_COUNT: u16 = 3;
-
-/// The cells a mode heading spends around its text: one blank cell on each
-/// side, inside its colored block.
-pub(crate) const MODE_HEADING_PADDING_COLUMN_COUNT: u16 = 2;
+/// The blank cells between a mode heading and [`CURRENT_MODE_MARK_TEXT`].
+pub(crate) const CURRENT_MODE_MARK_GAP_COLUMN_COUNT: u16 = 2;
 
 /// Where the popup and its parts sit on the viewer's screen. Every rect counts
 /// screen cells from the viewer's top-left cell.
@@ -84,27 +90,58 @@ impl KeybindingHintPopupLayout {
     /// blank column on each side. A `78`-column body gives `76`.
     #[must_use]
     pub fn get_text_column_count(&self) -> u16 {
-        self.body_rect.size.column_count.saturating_sub(2)
+        self.body_rect
+            .size
+            .column_count
+            .saturating_sub(BODY_TEXT_PADDING_COLUMN_COUNT)
     }
 }
 
-/// The popup's layout on a viewer of `viewport_size`: `popup_rect` is 80% of
-/// its columns and 90% of its rows, each rounded down, centered. `None` when
-/// that box is narrower than 10 columns or shorter than 5 rows.
+/// The text width the popup takes at most on a viewer of `viewport_size`: the
+/// text width of a popup of 80% of its columns, rounded down
+/// ([`KeybindingHintPopupLayout::get_text_column_count`]). The content is built in
+/// this width. `None` when the viewer has no room for the popup
+/// ([`find_keybinding_hint_popup_layout`]).
 ///
-/// A `100x30` viewer gives `popup_rect` `(10, 1)` `80x27` and `body_rect`
-/// `(11, 4)` `78x23`. A `12x30` viewer gives `None`.
+/// A `100x30` viewer gives `76`. A `12x30` viewer gives `None`.
 #[must_use]
-pub fn find_keybinding_hint_popup_layout(viewport_size: Size) -> Option<KeybindingHintPopupLayout> {
+pub fn compute_keybinding_hint_popup_text_column_count(viewport_size: Size) -> Option<u16> {
+    let largest_popup_size = compute_largest_popup_size(viewport_size)?;
+    Some(
+        largest_popup_size
+            .column_count
+            .saturating_sub(FLOATING_CHROME_SIZE.column_count + BODY_TEXT_PADDING_COLUMN_COUNT),
+    )
+}
+
+/// The popup's layout on a viewer of `viewport_size` for content of `content_size`
+/// ([`KeybindingHintPopupContent::get_content_size`]), centered.
+///
+/// The popup takes the content's columns plus the two blank text columns and
+/// the two border columns, and the content's rows plus the four chrome rows.
+/// It takes at least 10 columns and 5 rows, and at most 80% of the viewer's
+/// columns and 90% of its rows, each rounded down. `None` when that largest box
+/// is narrower than 10 columns or shorter than 5 rows.
+///
+/// A `100x30` viewer with `40x12` content gives `popup_rect` `(28, 7)` `44x16`
+/// and `body_rect` `(29, 10)` `42x12`. With `200x80` content it gives
+/// `popup_rect` `(10, 1)` `80x27`. A `12x30` viewer gives `None`.
+#[must_use]
+pub fn find_keybinding_hint_popup_layout(
+    viewport_size: Size,
+    content_size: Size,
+) -> Option<KeybindingHintPopupLayout> {
+    let largest_popup_size = compute_largest_popup_size(viewport_size)?;
     let popup_size = Size {
-        column_count: scale_cell_count(viewport_size.column_count, POPUP_WIDTH_PERCENT),
-        row_count: scale_cell_count(viewport_size.row_count, POPUP_HEIGHT_PERCENT),
+        column_count: content_size
+            .column_count
+            .saturating_add(FLOATING_CHROME_SIZE.column_count + BODY_TEXT_PADDING_COLUMN_COUNT)
+            .clamp(MIN_POPUP_COLUMN_COUNT, largest_popup_size.column_count),
+        row_count: content_size
+            .row_count
+            .saturating_add(FLOATING_CHROME_SIZE.row_count)
+            .clamp(MIN_POPUP_ROW_COUNT, largest_popup_size.row_count),
     };
-    if popup_size.column_count < MIN_POPUP_COLUMN_COUNT
-        || popup_size.row_count < MIN_POPUP_ROW_COUNT
-    {
-        return None;
-    }
     let popup_rect = Rect::from_origin_and_size(
         viewport_size.compute_centered_origin(popup_size),
         popup_size,
@@ -116,6 +153,22 @@ pub fn find_keybinding_hint_popup_layout(viewport_size: Size) -> Option<Keybindi
         close_button_rect: titlebar.close_button_rect,
         body_rect: compute_floating_content_rect(popup_rect),
     })
+}
+
+/// The largest popup on a viewer of `viewport_size`: 80% of its columns and 90% of
+/// its rows, each rounded down. `None` when that box is narrower than 10 columns
+/// or shorter than 5 rows.
+fn compute_largest_popup_size(viewport_size: Size) -> Option<Size> {
+    let largest_popup_size = Size {
+        column_count: scale_cell_count(viewport_size.column_count, POPUP_WIDTH_PERCENT),
+        row_count: scale_cell_count(viewport_size.row_count, POPUP_HEIGHT_PERCENT),
+    };
+    if largest_popup_size.column_count < MIN_POPUP_COLUMN_COUNT
+        || largest_popup_size.row_count < MIN_POPUP_ROW_COUNT
+    {
+        return None;
+    }
+    Some(largest_popup_size)
 }
 
 /// `percent` percent of `cell_count`, rounded down: 80% of `13` is `10`.
@@ -132,6 +185,11 @@ pub struct KeybindingHintPopupContent {
     pub rows: Vec<KeybindingHintPopupRow>,
     /// The first row of each prefix section, in row order.
     pub prefix_section_starts: Vec<PrefixSectionStart>,
+    /// The cells of the key column of every binding row. Each label starts
+    /// this many cells plus two after the text's first cell.
+    pub key_column_count: u16,
+    /// The cells the text of the widest row takes.
+    pub content_column_count: u16,
 }
 
 impl KeybindingHintPopupContent {
@@ -153,6 +211,17 @@ impl KeybindingHintPopupContent {
             })
             .map(|prefix_section_start| prefix_section_start.heading_row_index)
     }
+
+    /// The cells the content takes: `content_column_count` columns, and one
+    /// row per row, at most `u16::MAX` rows. The popup fits this size
+    /// ([`find_keybinding_hint_popup_layout`]).
+    #[must_use]
+    pub fn get_content_size(&self) -> Size {
+        Size {
+            column_count: self.content_column_count,
+            row_count: u16::try_from(self.rows.len()).unwrap_or(u16::MAX),
+        }
+    }
 }
 
 /// Where the section of the keys after one prefix starts.
@@ -169,58 +238,45 @@ pub struct PrefixSectionStart {
 /// One row of the popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeybindingHintPopupRow {
-    /// One row of the heading of a mode's first section: `Normal (current)`
-    /// on the first mode, `Locked` on another.
+    /// One row of the heading of a mode's first section: the mode's name in
+    /// title case, `Normal`.
     ModeHeading {
-        /// The heading text on this row.
+        /// The heading text on this row. Empty on a row that holds only the
+        /// current mode mark.
         heading_text: String,
-        /// Whether the heading names the mode under the popup, the first mode
-        /// listed.
-        is_current_mode: bool,
+        /// The text of [`CURRENT_MODE_MARK_TEXT`] on this row, after the heading
+        /// text: the whole mark on one row of the first mode's heading, or one
+        /// wrapped row of it on a row with no heading text. Empty on every
+        /// other row.
+        current_mode_mark_text: String,
     },
+    /// The rule under a mode heading, across the text width.
+    HeadingRule,
     /// One row of the heading of a section that lists the keys after a
-    /// prefix key: `Normal › Ctrl+p PANE`.
+    /// prefix key: `Normal › Ctrl+p PANE`, as `path_text` then
+    /// `heading_text`.
     PrefixHeading {
-        /// The heading text on this row.
+        /// The start of the row that holds the mode's name and the `›` after
+        /// it: `Normal ›` on the first row. Empty on a row past them.
+        path_text: String,
+        /// The rest of the row: ` Ctrl+p PANE`.
         heading_text: String,
     },
-    /// One row of the bindings of a section, one binding per column, left to
-    /// right.
-    Bindings {
-        /// The cells of the key column and of one binding, the same on every
-        /// binding row of the section.
-        binding_columns: BindingColumns,
-        /// The bindings on this row, one per column.
-        binding_cells: Vec<BindingCell>,
+    /// One row of one binding: its keys in the key column and its label
+    /// after them, or one wrapped row of them.
+    Binding {
+        /// The keys with their modifiers: `Ctrl+p`, `←|↓|↑|→`, `Shift+Tab`.
+        /// Empty on a wrapped row past the last row of the keys.
+        key_text: String,
+        /// The action label, or the prefix label: `New Pane`, `PANE`, `+3`.
+        /// Empty on a wrapped row past the last row of the label.
+        action_label: String,
+        /// Whether a key of the binding opens longer bindings, listed in a
+        /// section of their own.
+        is_prefix_key: bool,
     },
     /// The blank row between two sections.
     Blank,
-}
-
-/// The cells every binding row of one section gives a binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BindingColumns {
-    /// The cells of the key column. Each label starts this many cells plus
-    /// two after the binding's first cell.
-    pub key_column_count: u16,
-    /// The cells of one binding: the key column, the two-cell gap and the
-    /// label column. Three blank cells separate two bindings on one row.
-    pub binding_column_count: u16,
-}
-
-/// One binding on one row: its keys and its label, or one wrapped row of
-/// them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BindingCell {
-    /// The keys with their modifiers: `Ctrl+p`, `←|↓|↑|→`, `Shift+Tab`. Empty
-    /// on a wrapped row past the last row of the keys.
-    pub key_text: String,
-    /// The action label, or the prefix label: `New Pane`, `PANE`, `+3`.
-    /// Empty on a wrapped row past the last row of the label.
-    pub action_label: String,
-    /// Whether a key of the binding opens longer bindings, listed in a
-    /// section of their own.
-    pub is_prefix_key: bool,
 }
 
 /// One section of the popup, before it is laid out in the text width.
@@ -233,11 +289,12 @@ struct PopupSection {
 
 /// The heading of one section.
 enum SectionHeading {
-    /// A mode's first section, titled `Normal (current)` or `Locked`.
+    /// A mode's first section, titled with the mode's name: `Normal`.
     Mode {
         /// The heading text.
         heading_text: String,
-        /// Whether the section is the first mode's.
+        /// Whether the section is the first mode's, whose heading ends with
+        /// [`CURRENT_MODE_MARK_TEXT`].
         is_current_mode: bool,
     },
     /// The section of the keys after a prefix key, titled
@@ -245,6 +302,8 @@ enum SectionHeading {
     Prefix {
         /// The heading text.
         heading_text: String,
+        /// The start of the heading text that names the mode: `Normal › `.
+        path_text: String,
         /// The keys pressed before the keys the section lists.
         prefix_chords: Vec<KeyChord>,
     },
@@ -268,91 +327,170 @@ struct PopupBinding {
 ///
 /// Each mode with at least one binding gives, in this order:
 ///
-/// 1. A section headed with the mode's name in title case, `(current)` after
-///    the first mode's name, that lists the entries of every binding with no
-///    key pressed, the keys the hint bar leaves out included: one binding per
-///    ribbon, the modifier groups in the hint bar's order.
+/// 1. A section headed with the mode's name in title case, followed by
+///    [`CURRENT_MODE_MARK_TEXT`] on the first mode, and a rule row. It lists
+///    the entries of every binding with no key pressed, the keys the hint bar
+///    leaves out included: one binding per ribbon, the modifier groups in the
+///    hint bar's order.
 /// 2. For each key of that section that opens longer bindings, in binding
 ///    order, a section headed `<mode> › <keys> <label>` that lists the
 ///    entries after that key, then the sections of the keys it opens in turn.
 ///
 /// A blank row separates two sections. A mode with no binding gives no
 /// section. The content records the first row of each prefix section
-/// ([`KeybindingHintPopupContent::find_prefix_section_row_index`]). A mode heading wraps at its spaces in `text_column_count` less
-/// two cells, and a prefix heading in `text_column_count` cells
-/// ([`wrap_text_rows`]).
+/// ([`KeybindingHintPopupContent::find_prefix_section_row_index`]).
 ///
-/// The bindings of one section then take one of two shapes:
+/// Headings wrap at their spaces in `text_column_count` cells
+/// ([`wrap_text_rows`]). The current mode mark follows the heading's last row
+/// two cells after its text, or takes rows of its own, wrapped the same way,
+/// when it does not fit there.
 ///
-/// - When the widest key text, the two-cell gap and the widest label fit
-///   `text_column_count`, that sum is the width of one binding. The bindings
-///   fill as many columns as fit with three blank cells between two columns,
-///   top to bottom, then left to right, in the fewest rows. 9 bindings in 4
-///   columns take 3 rows and fill 3 columns.
-/// - Otherwise they take one column. The key column is the widest key text,
-///   at most half of `text_column_count` less the two-cell gap, rounded down,
-///   and the label column takes the rest. The keys wrap after a modifier
-///   prefix or a key name, and the label at its spaces. A word or a key name
-///   wider than its column is cut between two graphemes. A binding takes one
-///   row per wrapped row of the taller of the two.
+/// Every binding takes its own rows. The key column is as wide in every
+/// section: the widest key text of the content, at most a third of
+/// `text_column_count`, rounded down. The label starts two cells after it
+/// and takes the rest of the width. The keys wrap after a modifier prefix or
+/// a key name, and the label at its spaces. A word or a key name wider than
+/// its column is cut between two graphemes. A binding takes one row per
+/// wrapped row of the taller of the two.
 ///
 /// Example: `normal` with `<C-p> n` bound to `core:new-pane` gives the
-/// heading `Normal (current)`, the binding `Ctrl+p` `PANE`, a blank row, the
-/// heading `Normal › Ctrl+p PANE` and the binding `n` `New Pane`. In 12
-/// cells, `PageUp|PageDown` with `Move` gives the rows `PageU` `Move`,
-/// `p|`, `PageD` and `own`.
+/// heading `Normal` with the current mode mark, a rule row, the binding
+/// `Ctrl+p` `PANE`, a blank row, the heading `Normal › Ctrl+p PANE` and the
+/// binding `n` `New Pane`. In 15 cells, a key column of 5 cells gives
+/// `PageUp|PageDown` with `Move` the rows `PageU` `Move`, `p|`, `PageD` and
+/// `own`.
 #[must_use]
 pub fn build_keybinding_hint_popup_content(
     mode_keymap_hints: &[(&str, &KeymapHints)],
     text_column_count: u16,
 ) -> KeybindingHintPopupContent {
-    let mut rows = Vec::new();
-    let mut prefix_section_starts = Vec::new();
+    let mut mode_sections: Vec<(&str, PopupSection)> = Vec::new();
     for (mode_index, (mode_keymap_name, keymap_hints)) in mode_keymap_hints.iter().enumerate() {
         let mode_title = format_mode_title(mode_keymap_name);
-        let is_current_mode = mode_index == 0;
-        let heading_text = if is_current_mode {
-            format!("{mode_title} (current)")
-        } else {
-            mode_title.clone()
-        };
         let prefix_key_sequences = list_prefix_key_sequences(keymap_hints);
-        let mut mode_sections = Vec::new();
+        let mut popup_sections = Vec::new();
         append_key_sections(
-            &mut mode_sections,
+            &mut popup_sections,
             keymap_hints,
             &prefix_key_sequences,
             &mode_title,
             SectionHeading::Mode {
-                heading_text,
-                is_current_mode,
+                heading_text: mode_title.clone(),
+                is_current_mode: mode_index == 0,
             },
             &[],
         );
-        for popup_section in mode_sections {
-            if !rows.is_empty() {
-                rows.push(KeybindingHintPopupRow::Blank);
-            }
-            if let SectionHeading::Prefix { prefix_chords, .. } = &popup_section.section_heading {
-                prefix_section_starts.push(PrefixSectionStart {
-                    mode_keymap_name: (*mode_keymap_name).to_owned(),
-                    prefix_chords: prefix_chords.clone(),
-                    heading_row_index: rows.len(),
-                });
-            }
-            append_heading_rows(&mut rows, popup_section.section_heading, text_column_count);
-            append_binding_rows(&mut rows, popup_section.popup_bindings, text_column_count);
-        }
+        mode_sections.extend(
+            popup_sections
+                .into_iter()
+                .map(|popup_section| (*mode_keymap_name, popup_section)),
+        );
     }
+
+    let widest_key_column_count = mode_sections
+        .iter()
+        .flat_map(|(_, popup_section)| &popup_section.popup_bindings)
+        .map(|popup_binding| get_text_width(&popup_binding.key_text_pieces.concat()))
+        .max()
+        .unwrap_or(0);
+    let key_column_count =
+        widest_key_column_count.min(text_column_count / KEY_COLUMN_SHARE_DENOMINATOR);
+
+    let mut rows = Vec::new();
+    let mut prefix_section_starts = Vec::new();
+    for (mode_keymap_name, popup_section) in mode_sections {
+        if !rows.is_empty() {
+            rows.push(KeybindingHintPopupRow::Blank);
+        }
+        if let SectionHeading::Prefix { prefix_chords, .. } = &popup_section.section_heading {
+            prefix_section_starts.push(PrefixSectionStart {
+                mode_keymap_name: mode_keymap_name.to_owned(),
+                prefix_chords: prefix_chords.clone(),
+                heading_row_index: rows.len(),
+            });
+        }
+        append_heading_rows(&mut rows, popup_section.section_heading, text_column_count);
+        append_binding_rows(
+            &mut rows,
+            popup_section.popup_bindings,
+            key_column_count,
+            text_column_count,
+        );
+    }
+    let content_column_count = rows
+        .iter()
+        .map(|popup_row| measure_row_column_count(popup_row, key_column_count))
+        .max()
+        .unwrap_or(0);
     KeybindingHintPopupContent {
         rows,
         prefix_section_starts,
+        key_column_count,
+        content_column_count,
     }
 }
 
-/// Append the rows of `section_heading` wrapped at its spaces: a mode
-/// heading in `text_column_count` less two cells, and a prefix heading in
+/// The cells the text of `popup_row` takes, with bindings in a key column of
+/// `key_column_count` cells:
+///
+/// - a mode heading: its text, then the two-cell gap and its current mode
+///   mark text when the row has one, or the mark text alone on a row with no
+///   heading text;
+/// - a prefix heading: its path text and its heading text;
+/// - a binding: the key column, the two-cell gap and its label, or its keys
+///   alone on a row with no label;
+/// - a rule row and a blank row: `0`.
+///
+/// Example: the binding `Ctrl+p` `PANE` in a key column of 9 cells takes 15.
+fn measure_row_column_count(popup_row: &KeybindingHintPopupRow, key_column_count: u16) -> u16 {
+    match popup_row {
+        KeybindingHintPopupRow::ModeHeading {
+            heading_text,
+            current_mode_mark_text,
+        } => {
+            let heading_column_count = get_text_width(heading_text);
+            if current_mode_mark_text.is_empty() {
+                return heading_column_count;
+            }
+            let mark_column_count = get_text_width(current_mode_mark_text);
+            if heading_text.is_empty() {
+                return mark_column_count;
+            }
+            heading_column_count
+                .saturating_add(CURRENT_MODE_MARK_GAP_COLUMN_COUNT)
+                .saturating_add(mark_column_count)
+        }
+        KeybindingHintPopupRow::PrefixHeading {
+            path_text,
+            heading_text,
+        } => get_text_width(path_text).saturating_add(get_text_width(heading_text)),
+        KeybindingHintPopupRow::Binding {
+            key_text,
+            action_label,
+            ..
+        } => {
+            if action_label.is_empty() {
+                return get_text_width(key_text);
+            }
+            key_column_count
+                .saturating_add(KEY_LABEL_GAP_COLUMN_COUNT)
+                .saturating_add(get_text_width(action_label))
+        }
+        KeybindingHintPopupRow::HeadingRule | KeybindingHintPopupRow::Blank => 0,
+    }
+}
+
+/// Append the rows of `section_heading` wrapped at its spaces in
 /// `text_column_count` cells.
+///
+/// A mode heading's rows come first. On the first mode, the current mode mark
+/// follows the last of them when its text, the two-cell gap and the mark fit
+/// `text_column_count`. Else the mark takes rows of its own after them,
+/// wrapped at its space: in 6 cells, `●`, `curren` and `t`. A rule
+/// row follows. Each row of a prefix heading splits into the start that holds
+/// `<mode> ›` and the rest: in 10 cells, `Pane Placement › Ctrl+p PANE`
+/// gives `Pane` and ``, `Placement` and ``, `›` and ` Ctrl+p`, and `` and
+/// `PANE`.
 fn append_heading_rows(
     rows: &mut Vec<KeybindingHintPopupRow>,
     section_heading: SectionHeading,
@@ -362,84 +500,85 @@ fn append_heading_rows(
         SectionHeading::Mode {
             heading_text,
             is_current_mode,
-        } => rows.extend(
-            wrap_text_rows(
-                &heading_text,
-                text_column_count.saturating_sub(MODE_HEADING_PADDING_COLUMN_COUNT),
-            )
-            .into_iter()
-            .map(|heading_row_text| KeybindingHintPopupRow::ModeHeading {
-                heading_text: heading_row_text,
-                is_current_mode,
-            }),
-        ),
-        SectionHeading::Prefix { heading_text, .. } => rows.extend(
-            wrap_text_rows(&heading_text, text_column_count)
-                .into_iter()
-                .map(|heading_row_text| KeybindingHintPopupRow::PrefixHeading {
-                    heading_text: heading_row_text,
-                }),
-        ),
+        } => {
+            let mut heading_rows: Vec<KeybindingHintPopupRow> =
+                wrap_text_rows(&heading_text, text_column_count)
+                    .into_iter()
+                    .map(|heading_row_text| KeybindingHintPopupRow::ModeHeading {
+                        heading_text: heading_row_text,
+                        current_mode_mark_text: String::new(),
+                    })
+                    .collect();
+            if is_current_mode {
+                let mark_column_count = get_text_width(CURRENT_MODE_MARK_TEXT);
+                match heading_rows.last_mut() {
+                    Some(KeybindingHintPopupRow::ModeHeading {
+                        heading_text,
+                        current_mode_mark_text,
+                    }) if get_text_width(heading_text)
+                        .saturating_add(CURRENT_MODE_MARK_GAP_COLUMN_COUNT)
+                        .saturating_add(mark_column_count)
+                        <= text_column_count =>
+                    {
+                        *current_mode_mark_text = CURRENT_MODE_MARK_TEXT.to_owned();
+                    }
+                    _ => heading_rows.extend(
+                        wrap_text_rows(CURRENT_MODE_MARK_TEXT, text_column_count)
+                            .into_iter()
+                            .map(|mark_row_text| KeybindingHintPopupRow::ModeHeading {
+                                heading_text: String::new(),
+                                current_mode_mark_text: mark_row_text,
+                            }),
+                    ),
+                }
+            }
+            rows.extend(heading_rows);
+            rows.push(KeybindingHintPopupRow::HeadingRule);
+        }
+        SectionHeading::Prefix {
+            heading_text,
+            path_text,
+            ..
+        } => {
+            let mut unplaced_path_character_count = path_text
+                .chars()
+                .filter(|path_character| *path_character != ' ')
+                .count();
+            for heading_row_text in wrap_text_rows(&heading_text, text_column_count) {
+                let mut path_byte_count = 0;
+                for (byte_index, row_character) in heading_row_text.char_indices() {
+                    if unplaced_path_character_count == 0 {
+                        break;
+                    }
+                    if row_character != ' ' {
+                        unplaced_path_character_count -= 1;
+                    }
+                    path_byte_count = byte_index + row_character.len_utf8();
+                }
+                let (path_row_text, heading_row_rest_text) =
+                    heading_row_text.split_at(path_byte_count);
+                rows.push(KeybindingHintPopupRow::PrefixHeading {
+                    path_text: path_row_text.to_owned(),
+                    heading_text: heading_row_rest_text.to_owned(),
+                });
+            }
+        }
     }
 }
 
-/// Append the rows of `popup_bindings`, one section's bindings, in rows
-/// `text_column_count` cells wide: in columns when one binding fits the
-/// width whole, else in one column with its keys and its label wrapped
-/// ([`build_keybinding_hint_popup_content`]).
+/// Append one binding of `popup_bindings` after another, in rows
+/// `text_column_count` cells wide with a key column of `key_column_count`
+/// cells: the keys wrapped in the key column, the label wrapped in the rest
+/// of the row after the two-cell gap, one row per wrapped row of the taller
+/// of the two ([`build_keybinding_hint_popup_content`]).
 fn append_binding_rows(
     rows: &mut Vec<KeybindingHintPopupRow>,
     popup_bindings: Vec<PopupBinding>,
+    key_column_count: u16,
     text_column_count: u16,
 ) {
-    let widest_key_column_count = popup_bindings
-        .iter()
-        .map(|popup_binding| get_text_width(&popup_binding.key_text_pieces.concat()))
-        .max()
-        .unwrap_or(0);
-    let widest_label_column_count = popup_bindings
-        .iter()
-        .map(|popup_binding| get_text_width(&popup_binding.action_label))
-        .max()
-        .unwrap_or(0);
-    let whole_binding_column_count = widest_key_column_count
-        .saturating_add(KEY_LABEL_GAP_COLUMN_COUNT)
-        .saturating_add(widest_label_column_count);
-    if whole_binding_column_count <= text_column_count {
-        let binding_columns = BindingColumns {
-            key_column_count: widest_key_column_count,
-            binding_column_count: whole_binding_column_count,
-        };
-        let column_count = usize::from(
-            (text_column_count + BINDING_COLUMN_GAP_COLUMN_COUNT)
-                / (whole_binding_column_count + BINDING_COLUMN_GAP_COLUMN_COUNT),
-        );
-        let binding_row_count = popup_bindings.len().div_ceil(column_count);
-        for binding_row_index in 0..binding_row_count {
-            rows.push(KeybindingHintPopupRow::Bindings {
-                binding_columns,
-                binding_cells: popup_bindings
-                    .iter()
-                    .skip(binding_row_index)
-                    .step_by(binding_row_count)
-                    .map(|popup_binding| BindingCell {
-                        key_text: popup_binding.key_text_pieces.concat(),
-                        action_label: popup_binding.action_label.clone(),
-                        is_prefix_key: popup_binding.is_prefix_key,
-                    })
-                    .collect(),
-            });
-        }
-        return;
-    }
-    let key_column_count = widest_key_column_count
-        .min(text_column_count.saturating_sub(KEY_LABEL_GAP_COLUMN_COUNT) / 2);
     let label_column_count =
         text_column_count.saturating_sub(key_column_count + KEY_LABEL_GAP_COLUMN_COUNT);
-    let binding_columns = BindingColumns {
-        key_column_count,
-        binding_column_count: text_column_count,
-    };
     for popup_binding in popup_bindings {
         let key_rows = wrap_word_rows_up_to(
             popup_binding.key_text_pieces.iter().map(String::as_str),
@@ -452,13 +591,10 @@ fn append_binding_rows(
         let mut key_rows = key_rows.into_iter();
         let mut label_rows = label_rows.into_iter();
         for _ in 0..binding_row_count {
-            rows.push(KeybindingHintPopupRow::Bindings {
-                binding_columns,
-                binding_cells: vec![BindingCell {
-                    key_text: key_rows.next().unwrap_or_default(),
-                    action_label: label_rows.next().unwrap_or_default(),
-                    is_prefix_key: popup_binding.is_prefix_key,
-                }],
+            rows.push(KeybindingHintPopupRow::Binding {
+                key_text: key_rows.next().unwrap_or_default(),
+                action_label: label_rows.next().unwrap_or_default(),
+                is_prefix_key: popup_binding.is_prefix_key,
             });
         }
     }
@@ -510,8 +646,9 @@ fn append_key_sections(
         popup_bindings,
     });
     for (prefix_chords, prefix_label) in opened_prefixes {
+        let path_text = format!("{mode_title} › ");
         let heading_text = format!(
-            "{mode_title} › {} {prefix_label}",
+            "{path_text}{} {prefix_label}",
             format_chord_sequence_text(&prefix_chords)
         );
         append_key_sections(
@@ -521,6 +658,7 @@ fn append_key_sections(
             mode_title,
             SectionHeading::Prefix {
                 heading_text,
+                path_text,
                 prefix_chords: prefix_chords.clone(),
             },
             &prefix_chords,

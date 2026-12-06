@@ -5497,6 +5497,10 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
         ("the open keybinding hint popup", |frame_inputs| {
             frame_inputs.viewer_chrome.keybinding_hint_popup = Some(KeybindingHintPopup {
                 first_shown_row_index: 0,
+                content_size: Size {
+                    column_count: 0,
+                    row_count: 0,
+                },
             });
         }),
         ("the keybinding hint popup rows", |frame_inputs| {

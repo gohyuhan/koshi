@@ -4343,10 +4343,10 @@ fn a_press_on_the_popup_button_opens_the_popup_during_pane_placement() {
     press_keybinding_hint_popup_button(&mut client, &mouse_frame);
 
     assert_eq!(
-        client.find_shown_keybinding_hint_popup(),
-        Some(koshi_renderer::snapshot::KeybindingHintPopup {
-            first_shown_row_index: 0
-        })
+        client
+            .find_shown_keybinding_hint_popup()
+            .map(|keybinding_hint_popup| keybinding_hint_popup.first_shown_row_index),
+        Some(0)
     );
     assert!(client.is_placement_mode_active());
 }
@@ -4367,10 +4367,10 @@ fn a_press_on_the_popup_button_opens_the_popup_during_floating_pane_move_mode() 
     press_keybinding_hint_popup_button(&mut client, &mouse_frame);
 
     assert_eq!(
-        client.find_shown_keybinding_hint_popup(),
-        Some(koshi_renderer::snapshot::KeybindingHintPopup {
-            first_shown_row_index: 0
-        })
+        client
+            .find_shown_keybinding_hint_popup()
+            .map(|keybinding_hint_popup| keybinding_hint_popup.first_shown_row_index),
+        Some(0)
     );
     assert_eq!(client.pane_move_mode, Some(floating_pane_move_mode));
 }

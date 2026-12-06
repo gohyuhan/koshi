@@ -240,11 +240,14 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
     }
 
     // The keybinding hint popup is painted over every other surface.
-    if frame_layout.viewer_chrome.keybinding_hint_popup.is_some() {
-        if let Some(popup_layout) = find_keybinding_hint_popup_layout(Size {
-            column_count: viewport_area.width,
-            row_count: viewport_area.height,
-        }) {
+    if let Some(keybinding_hint_popup) = frame_layout.viewer_chrome.keybinding_hint_popup {
+        if let Some(popup_layout) = find_keybinding_hint_popup_layout(
+            Size {
+                column_count: viewport_area.width,
+                row_count: viewport_area.height,
+            },
+            keybinding_hint_popup.content_size,
+        ) {
             if popup_layout
                 .close_button_rect
                 .is_some_and(|close_button_rect| close_button_rect.is_point_inside(screen_point))

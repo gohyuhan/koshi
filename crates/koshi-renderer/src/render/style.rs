@@ -148,26 +148,43 @@ pub(super) fn compute_popup_prefix_style(theme: &Theme) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// A mode heading of the keybinding hint popup, in bold: the theme's
-/// accent-block text color on its accent color for the current mode
-/// (`is_current_mode`), and its ramp-block text color on the ramp's end color
-/// for another mode.
-pub(super) fn compute_popup_mode_heading_style(theme: &Theme, is_current_mode: bool) -> Style {
-    let mode_heading_style = if is_current_mode {
-        Style::default()
-            .fg(theme.accent_block_text_color)
-            .bg(theme.accent_color)
-    } else {
-        Style::default()
-            .fg(theme.ramp_block_text_color)
-            .bg(theme.get_ramp_color(1, 2))
-    };
-    mode_heading_style.add_modifier(Modifier::BOLD)
+/// A mode heading of the keybinding hint popup: the ramp's start color, in
+/// bold.
+pub(super) fn compute_popup_mode_heading_style(theme: &Theme) -> Style {
+    Style::default()
+        .fg(theme.get_ramp_color(0, 2))
+        .add_modifier(Modifier::BOLD)
 }
 
-/// A key cap of the keybinding hint popup: the theme's ramp-block text color
-/// on the ramp's start color, in bold.
-pub(super) fn compute_popup_key_cap_style(theme: &Theme) -> Style {
+/// The current mode mark of the keybinding hint popup, `● current`: the
+/// theme's accent color.
+pub(super) fn compute_popup_current_mode_mark_style(theme: &Theme) -> Style {
+    Style::default().fg(theme.accent_color)
+}
+
+/// The rule under a mode heading of the keybinding hint popup: the theme's
+/// unfocused-border color.
+pub(super) fn compute_popup_heading_rule_style(theme: &Theme) -> Style {
+    Style::default().fg(theme.unfocused_border_color)
+}
+
+/// The start of a prefix heading of the keybinding hint popup that names the
+/// mode, `Normal › `: dim.
+pub(super) fn compute_popup_heading_path_style() -> Style {
+    Style::default().add_modifier(Modifier::DIM)
+}
+
+/// The keys of a binding of the keybinding hint popup: the ramp's end color,
+/// in bold.
+pub(super) fn compute_popup_key_style(theme: &Theme) -> Style {
+    Style::default()
+        .fg(theme.get_ramp_color(1, 2))
+        .add_modifier(Modifier::BOLD)
+}
+
+/// A key cap of the file upload card: the theme's ramp-block text color on
+/// the ramp's start color, in bold.
+pub(super) fn compute_key_cap_style(theme: &Theme) -> Style {
     Style::default()
         .fg(theme.ramp_block_text_color)
         .bg(theme.get_ramp_color(0, 2))

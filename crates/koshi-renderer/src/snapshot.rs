@@ -590,6 +590,11 @@ pub struct KeybindingHintPopup {
     /// The content row drawn on the popup's first body row, counted from `0`.
     /// `3` draws the content from its fourth row.
     pub first_shown_row_index: usize,
+    /// The cells the popup's content takes
+    /// ([`KeybindingHintPopupContent::get_content_size`](crate::keybinding_hint_popup::KeybindingHintPopupContent::get_content_size)).
+    /// The popup fits it
+    /// ([`find_keybinding_hint_popup_layout`](crate::keybinding_hint_popup::find_keybinding_hint_popup_layout)).
+    pub content_size: Size,
 }
 
 /// The tabline's notification button: ` ● ` while the viewer's notification

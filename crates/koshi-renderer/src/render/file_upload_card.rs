@@ -9,7 +9,7 @@ use crate::theme::Theme;
 
 use super::floating::clear_overlay_area;
 use super::style::{
-    compute_focused_border_style, compute_hover_border_style, compute_popup_key_cap_style,
+    compute_focused_border_style, compute_hover_border_style, compute_key_cap_style,
 };
 use super::{
     draw_pane_border, place_screen_rect, write_text_clipped, write_text_fitted, DrawnRows,
@@ -63,7 +63,7 @@ pub(super) fn draw_file_upload_card(
         let button_style = if file_upload_card.hovered_button == Some(*card_button) {
             compute_hover_border_style(theme)
         } else {
-            compute_popup_key_cap_style(theme)
+            compute_key_cap_style(theme)
         };
         write_text_clipped(
             screen_buffer,
