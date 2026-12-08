@@ -239,6 +239,55 @@ fn create_session_report(report_bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
     (session_directory, report_path)
 }
 
+/// Whether the entry at `entry_path` carries the download mark: on macOS a
+/// `com.apple.quarantine` attribute, on Windows a `Zone.Identifier` stream that
+/// reads `[ZoneTransfer]\r\nZoneId=3\r\n`, and on other systems mode `0600` for a
+/// file. A folder is marked on other systems.
+#[cfg(target_os = "macos")]
+fn has_download_mark(entry_path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path_text =
+        std::ffi::CString::new(entry_path.as_os_str().as_bytes()).expect("a path with no NUL byte");
+    // SAFETY: both strings end in NUL and live across the call; a null buffer
+    // of size 0 asks for the attribute's size only.
+    let attribute_byte_count = unsafe {
+        libc::getxattr(
+            path_text.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    attribute_byte_count > 0
+}
+
+/// Whether the entry at `entry_path` carries the download mark: on macOS a
+/// `com.apple.quarantine` attribute, on Windows a `Zone.Identifier` stream that
+/// reads `[ZoneTransfer]\r\nZoneId=3\r\n`, and on other systems mode `0600` for a
+/// file. A folder is marked on other systems.
+#[cfg(windows)]
+fn has_download_mark(entry_path: &Path) -> bool {
+    let mut stream_path = entry_path.as_os_str().to_os_string();
+    stream_path.push(":Zone.Identifier");
+    std::fs::read(stream_path)
+        .is_ok_and(|stream_bytes| stream_bytes == b"[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+
+/// Whether the entry at `entry_path` carries the download mark: on macOS a
+/// `com.apple.quarantine` attribute, on Windows a `Zone.Identifier` stream that
+/// reads `[ZoneTransfer]\r\nZoneId=3\r\n`, and on other systems mode `0600` for a
+/// file. A folder is marked on other systems.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn has_download_mark(entry_path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let entry_metadata = std::fs::metadata(entry_path).expect("the entry");
+    entry_metadata.is_dir() || entry_metadata.permissions().mode() & 0o777 == 0o600
+}
+
 #[cfg(unix)]
 #[test]
 fn a_downloaded_file_is_readable_by_its_owner_alone_even_when_its_source_runs() {
@@ -1260,5 +1309,133 @@ fn a_requested_download_naming_a_link_timeout_writes_keepalive_frames_after_its_
     assert_eq!(
         std::fs::read(download_directory.path().join("report.pdf")).expect("the saved file"),
         b"report"
+    );
+}
+
+#[test]
+fn every_file_and_folder_an_offered_download_saves_carries_the_download_mark() {
+    let session_directory = tempfile::tempdir().expect("a session folder");
+    let photos_path = session_directory.path().join("photos");
+    std::fs::create_dir_all(photos_path.join("trip")).expect("the folders");
+    std::fs::write(photos_path.join("a.txt"), b"aa").expect("a file");
+    std::fs::write(photos_path.join("trip/b.txt"), b"bbb").expect("a nested file");
+    let download_directory = tempfile::tempdir().expect("a download folder");
+    let own_file_path = download_directory.path().join("notes.txt");
+    std::fs::write(&own_file_path, b"mine").expect("a file of this machine");
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &own_file_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .expect("a mode a download never gives");
+    let mut download_receiving = DownloadReceiving::for_offered_download(
+        Some(download_directory.path().to_path_buf()),
+        build_download_id(),
+    );
+
+    let (receive_result, _) =
+        run_offered_download(&mut download_receiving, vec![photos_path], None);
+
+    assert_eq!(receive_result, Ok(vec!["photos".to_string()]));
+    let saved_folder = download_directory.path().join("photos");
+    for saved_entry_path in [
+        saved_folder.clone(),
+        saved_folder.join("a.txt"),
+        saved_folder.join("trip"),
+        saved_folder.join("trip/b.txt"),
+    ] {
+        assert!(
+            has_download_mark(&saved_entry_path),
+            "{} carries the download mark",
+            saved_entry_path.display()
+        );
+    }
+    assert!(!has_download_mark(&own_file_path));
+}
+
+#[test]
+fn a_requested_download_marks_the_partial_entries_an_earlier_build_left() {
+    let session_directory = tempfile::tempdir().expect("a session folder");
+    let photos_path = session_directory.path().join("photos");
+    std::fs::create_dir(&photos_path).expect("a folder");
+    std::fs::write(photos_path.join("a.txt"), b"aaaa").expect("a file");
+    let download_directory = tempfile::tempdir().expect("a download folder");
+    let partial_root = download_directory.path().join(".photos.koshi-partial");
+    std::fs::create_dir(&partial_root).expect("a partial folder with no mark");
+    std::fs::write(partial_root.join("a.txt"), b"aa").expect("a partial file with no mark");
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        false,
+        name_lock_file,
+    );
+
+    let (receive_result, session_side) = run_requested_download(
+        &mut download_receiving,
+        &["photos".to_string()],
+        vec![photos_path],
+    );
+
+    assert_eq!(receive_result, Ok(vec!["photos".to_string()]));
+    assert_eq!(
+        session_side.held_prefixes,
+        Some(vec![build_test_held_prefix(1, b"aa")])
+    );
+    let saved_folder = download_directory.path().join("photos");
+    assert_eq!(
+        std::fs::read(saved_folder.join("a.txt")).expect("a"),
+        b"aaaa"
+    );
+    assert!(has_download_mark(&saved_folder));
+    assert!(has_download_mark(&saved_folder.join("a.txt")));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_partial_folder_that_refuses_the_download_mark_fails_the_download_and_is_deleted() {
+    let session_directory = tempfile::tempdir().expect("a session folder");
+    let photos_path = session_directory.path().join("photos");
+    std::fs::create_dir(&photos_path).expect("a folder");
+    std::fs::write(photos_path.join("a.txt"), b"aaaa").expect("a file");
+    let download_directory = tempfile::tempdir().expect("a download folder");
+    let partial_root = download_directory.path().join(".photos.koshi-partial");
+    std::fs::create_dir(&partial_root).expect("a partial folder");
+    let mut partial_permissions = std::fs::metadata(&partial_root)
+        .expect("the partial folder")
+        .permissions();
+    partial_permissions.set_readonly(true);
+    std::fs::set_permissions(&partial_root, partial_permissions).expect("make it read-only");
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        false,
+        name_lock_file,
+    );
+
+    let (receive_result, session_side) = run_requested_download(
+        &mut download_receiving,
+        &["photos".to_string()],
+        vec![photos_path],
+    );
+
+    let mark_failure = TransferFailure::WriteFailed {
+        error_detail: "could not mark photos as downloaded: Access is denied. (os error 5)"
+            .to_string(),
+    };
+    assert_eq!(
+        receive_result,
+        Err(DownloadReceiveError::Failed {
+            transfer_failure: mark_failure.clone(),
+        })
+    );
+    assert_eq!(
+        session_side.send_result,
+        Some(Err(TransferSendError::Failed {
+            transfer_failure: mark_failure,
+        }))
+    );
+    assert_eq!(
+        list_directory_names(download_directory.path()),
+        Vec::<String>::new()
     );
 }

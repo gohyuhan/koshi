@@ -25,6 +25,11 @@
 //! download holds a lock for each top-level name it saves, in one lock file
 //! of this user's ([`NameLockFile`]), until the run ends. A finished
 //! top-level entry moves to its saved name ([`SaveRule`]).
+//!
+//! Each partial entry gets the download mark as it is made, or as it is taken
+//! over from an earlier run ([`koshi_paths::download_mark`]): every saved file
+//! and folder carries it. An entry that cannot take the mark is deleted, and
+//! the download fails.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -715,15 +720,18 @@ impl DownloadReceiving {
     ///    ([`remove_unneeded_partial_entries`]).
     /// 3. A folder is created when it is missing.
     /// 4. A file an earlier run left, as [`Self::collect_held_prefixes`]
-    ///    opened it, keeps its bytes when its accepted count equals them, and
-    ///    is emptied when the count is `0`. A missing file is created empty
-    ///    with create-new ([`create_partial_file`]).
+    ///    opened it, gets the download mark ([`mark_partial_entry`]), then
+    ///    keeps its bytes when its accepted count equals them, and is emptied
+    ///    when the count is `0`. A missing file is created empty with
+    ///    create-new ([`create_partial_file`]) and gets the mark. Each folder
+    ///    gets the mark once it exists.
     ///
     /// # Errors
     /// [`TransferFailure::MalformedFrame`] for an accepted count that fits no
     /// partial file, and [`TransferFailure::WriteFailed`] for an offer's
-    /// folder that exists and for an entry that cannot be deleted, made or
-    /// read.
+    /// folder that exists, for an entry that cannot be deleted, made or
+    /// read, and for an entry that cannot take the download mark
+    /// ([`mark_partial_entry`]), which is deleted.
     fn create_partial_files(
         &mut self,
         download_directory: &Path,
@@ -772,6 +780,7 @@ impl DownloadReceiving {
             self.transfer_entries.iter().zip(&partial_paths).enumerate()
         {
             let accepted_byte_count = accepted_byte_count_by_entry[entry_index];
+            let received_relative_path = &self.received_relative_paths[entry_index];
             self.work_progress.record_step();
             if transfer_entry.entry_kind == TransferEntryKind::Folder {
                 if !partial_path
@@ -781,10 +790,12 @@ impl DownloadReceiving {
                     std::fs::create_dir(partial_path)
                         .map_err(|create_error| build_write_failure(&create_error))?;
                 }
+                mark_partial_entry(partial_path, received_relative_path)?;
                 continue;
             }
             let receiving_file = match prior_file_by_partial_path.remove(partial_path) {
                 Some(mut receiving_file) => {
+                    mark_partial_entry(partial_path, received_relative_path)?;
                     receiving_file
                         .reset_for_resume(accepted_byte_count)
                         .map_err(|_| {
@@ -799,11 +810,13 @@ impl DownloadReceiving {
                         "the session named held bytes of a file this side does not hold",
                     ));
                 }
-                None => create_partial_file(partial_path)
-                    .and_then(|()| {
-                        ReceivingFile::from_path(partial_path.clone(), 0, &self.work_progress)
-                    })
-                    .map_err(|create_error| build_write_failure(&create_error))?,
+                None => {
+                    create_partial_file(partial_path)
+                        .map_err(|create_error| build_write_failure(&create_error))?;
+                    mark_partial_entry(partial_path, received_relative_path)?;
+                    ReceivingFile::from_path(partial_path.clone(), 0, &self.work_progress)
+                        .map_err(|create_error| build_write_failure(&create_error))?
+                }
             };
             self.receiving_file_by_entry_index
                 .insert(entry_index as u32, receiving_file);
@@ -985,8 +998,9 @@ impl DownloadReceiving {
 ///    must accept the held bytes as sent.
 /// 2. The entries are checked: the rules of a file list, the download
 ///    folder, and the names they take there.
-/// 3. The partial files open: each is created on the first attempt, and
-///    reopened with its held bytes on each attempt after it.
+/// 3. The partial files open: each is created with the download mark on the
+///    first attempt, and reopened with its held bytes on each attempt after
+///    it.
 /// 4. The chunks arrive ([`receive_transfer_files`]), and
 ///    `report_held_byte_count` gets the bytes held before the first one and
 ///    after each one.
@@ -1065,8 +1079,9 @@ pub fn receive_offered_download(
 /// 3. `HeldPrefixes` names the bytes and the SHA-256 that the partial copy
 ///    of each listed file holds, and `HeldBytesAccepted` names the counts the
 ///    session accepted.
-/// 4. The partial files open: each is created when this side holds none of
-///    its bytes, and reopened with its held bytes otherwise.
+/// 4. The partial files open with the download mark: each is created when
+///    this side holds none of its bytes, and reopened with its held bytes
+///    otherwise.
 /// 5. The chunks arrive ([`receive_transfer_files`]), and
 ///    `report_held_byte_count` gets the bytes held before the first one and
 ///    after each one.
@@ -1335,6 +1350,32 @@ fn remove_partial_entry(entry_path: &Path, file_type: FileType) -> io::Result<()
         return std::fs::remove_dir(entry_path);
     }
     std::fs::remove_file(entry_path)
+}
+
+/// Set the download mark on the partial entry `partial_path`
+/// ([`koshi_paths::download_mark::set_download_mark`]). A mark that cannot be
+/// set deletes the entry, a folder with what it holds. An entry that cannot
+/// be deleted stays.
+///
+/// # Errors
+/// [`TransferFailure::WriteFailed`] naming the entry by
+/// `received_relative_path`, filtered by [`sanitize_reported_text`]:
+/// `could not mark photos/a.txt as downloaded: Access is denied. (os error 5)`.
+fn mark_partial_entry(
+    partial_path: &Path,
+    received_relative_path: &str,
+) -> Result<(), TransferFailure> {
+    let Err(mark_error) = koshi_paths::download_mark::set_download_mark(partial_path) else {
+        return Ok(());
+    };
+    if let Ok(partial_metadata) = partial_path.symlink_metadata() {
+        let _ = remove_partial_entry(partial_path, partial_metadata.file_type());
+    }
+    Err(TransferFailure::WriteFailed {
+        error_detail: sanitize_reported_text(&format!(
+            "could not mark {received_relative_path} as downloaded: {mark_error}"
+        )),
+    })
 }
 
 /// The receiving state of the partial file `partial_path` an earlier run
