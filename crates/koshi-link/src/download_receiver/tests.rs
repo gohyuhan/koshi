@@ -1392,7 +1392,7 @@ fn a_requested_download_marks_the_partial_entries_an_earlier_build_left() {
 
 #[cfg(windows)]
 #[test]
-fn a_partial_folder_that_refuses_the_download_mark_fails_the_download_and_is_deleted() {
+fn a_partial_folder_that_refuses_the_download_mark_is_saved_without_it() {
     let session_directory = tempfile::tempdir().expect("a session folder");
     let photos_path = session_directory.path().join("photos");
     std::fs::create_dir(&photos_path).expect("a folder");
@@ -1418,24 +1418,19 @@ fn a_partial_folder_that_refuses_the_download_mark_fails_the_download_and_is_del
         vec![photos_path],
     );
 
-    let mark_failure = TransferFailure::WriteFailed {
-        error_detail: "could not mark photos as downloaded: Access is denied. (os error 5)"
-            .to_string(),
-    };
-    assert_eq!(
-        receive_result,
-        Err(DownloadReceiveError::Failed {
-            transfer_failure: mark_failure.clone(),
-        })
-    );
+    assert_eq!(receive_result, Ok(vec!["photos".to_string()]));
     assert_eq!(
         session_side.send_result,
-        Some(Err(TransferSendError::Failed {
-            transfer_failure: mark_failure,
+        Some(Ok(FinishedTransfer::Download {
+            saved_names: vec!["photos".to_string()]
         }))
     );
+    let saved_folder = download_directory.path().join("photos");
     assert_eq!(
-        list_directory_names(download_directory.path()),
-        Vec::<String>::new()
+        std::fs::read(saved_folder.join("a.txt")).expect("a"),
+        b"aaaa"
     );
+    assert!(!has_download_mark(&saved_folder));
+    assert!(has_download_mark(&saved_folder.join("a.txt")));
+    assert_eq!(list_directory_names(download_directory.path()), ["photos"]);
 }

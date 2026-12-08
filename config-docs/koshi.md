@@ -384,10 +384,8 @@ Every file and folder that a download saves carries the download mark of
 the OS: the `com.apple.quarantine` attribute on macOS, the `Zone.Identifier`
 stream with `ZoneId=3` on Windows, and mode `0600` with no execute bit on
 Linux. macOS and Windows then check an app or a script from the download
-before it runs. If the mark cannot be set, such as in a `download-folder` on
-a FAT32 drive on Windows, the download fails, koshi deletes the entry it could
-not mark, and the failure reads
-`the copy cannot be written: could not mark report.pdf as downloaded: <reason>`.
+before it runs. If the file system of the download folder holds no mark,
+such as a FAT32 or exFAT drive on Windows, koshi saves the entry without it.
 
 `upload-cleanup-days` takes an integer from `1` to `36500`, or `#false`.
 The router deletes an upload folder when its arrival time is that many days

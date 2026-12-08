@@ -27,9 +27,9 @@
 //! top-level entry moves to its saved name ([`SaveRule`]).
 //!
 //! Each partial entry gets the download mark as it is made, or as it is taken
-//! over from an earlier run ([`koshi_paths::download_mark`]): every saved file
-//! and folder carries it. An entry that cannot take the mark is deleted, and
-//! the download fails.
+//! over from an earlier run ([`koshi_paths::download_mark`]). An entry whose
+//! file system holds no mark, such as FAT32 on Windows, is saved without it,
+//! and a warning names it.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -729,9 +729,8 @@ impl DownloadReceiving {
     /// # Errors
     /// [`TransferFailure::MalformedFrame`] for an accepted count that fits no
     /// partial file, and [`TransferFailure::WriteFailed`] for an offer's
-    /// folder that exists, for an entry that cannot be deleted, made or
-    /// read, and for an entry that cannot take the download mark
-    /// ([`mark_partial_entry`]), which is deleted.
+    /// folder that exists and for an entry that cannot be deleted, made or
+    /// read.
     fn create_partial_files(
         &mut self,
         download_directory: &Path,
@@ -790,12 +789,12 @@ impl DownloadReceiving {
                     std::fs::create_dir(partial_path)
                         .map_err(|create_error| build_write_failure(&create_error))?;
                 }
-                mark_partial_entry(partial_path, received_relative_path)?;
+                mark_partial_entry(partial_path, received_relative_path);
                 continue;
             }
             let receiving_file = match prior_file_by_partial_path.remove(partial_path) {
                 Some(mut receiving_file) => {
-                    mark_partial_entry(partial_path, received_relative_path)?;
+                    mark_partial_entry(partial_path, received_relative_path);
                     receiving_file
                         .reset_for_resume(accepted_byte_count)
                         .map_err(|_| {
@@ -813,7 +812,7 @@ impl DownloadReceiving {
                 None => {
                     create_partial_file(partial_path)
                         .map_err(|create_error| build_write_failure(&create_error))?;
-                    mark_partial_entry(partial_path, received_relative_path)?;
+                    mark_partial_entry(partial_path, received_relative_path);
                     ReceivingFile::from_path(partial_path.clone(), 0, &self.work_progress)
                         .map_err(|create_error| build_write_failure(&create_error))?
                 }
@@ -1354,28 +1353,17 @@ fn remove_partial_entry(entry_path: &Path, file_type: FileType) -> io::Result<()
 
 /// Set the download mark on the partial entry `partial_path`
 /// ([`koshi_paths::download_mark::set_download_mark`]). A mark that cannot be
-/// set deletes the entry, a folder with what it holds. An entry that cannot
-/// be deleted stays.
-///
-/// # Errors
-/// [`TransferFailure::WriteFailed`] naming the entry by
-/// `received_relative_path`, filtered by [`sanitize_reported_text`]:
-/// `could not mark photos/a.txt as downloaded: Access is denied. (os error 5)`.
-fn mark_partial_entry(
-    partial_path: &Path,
-    received_relative_path: &str,
-) -> Result<(), TransferFailure> {
-    let Err(mark_error) = koshi_paths::download_mark::set_download_mark(partial_path) else {
-        return Ok(());
-    };
-    if let Ok(partial_metadata) = partial_path.symlink_metadata() {
-        let _ = remove_partial_entry(partial_path, partial_metadata.file_type());
+/// set leaves the entry unmarked and logs a warning that names the entry by
+/// `received_relative_path` and gives the reason, such as
+/// `photos/a.txt` and `Access is denied. (os error 5)`.
+fn mark_partial_entry(partial_path: &Path, received_relative_path: &str) {
+    if let Err(mark_error) = koshi_paths::download_mark::set_download_mark(partial_path) {
+        tracing::warn!(
+            entry_path = %sanitize_reported_text(received_relative_path),
+            %mark_error,
+            "a downloaded entry is saved without the download mark"
+        );
     }
-    Err(TransferFailure::WriteFailed {
-        error_detail: sanitize_reported_text(&format!(
-            "could not mark {received_relative_path} as downloaded: {mark_error}"
-        )),
-    })
 }
 
 /// The receiving state of the partial file `partial_path` an earlier run
