@@ -380,11 +380,12 @@ not create the folder. If the folder does not exist when a download starts,
 the download is refused:
 `download-folder /media/usb does not exist; create it or change download-folder`.
 
-Every file and folder that a download saves carries the download mark of
-the OS: the `com.apple.quarantine` attribute on macOS, the `Zone.Identifier`
-stream with `ZoneId=3` on Windows, and mode `0600` with no execute bit on
-Linux. macOS and Windows then check an app or a script from the download
-before it runs. If the file system of the download folder holds no mark,
+On macOS and Windows, every file and folder that a download saves carries the
+download mark of the OS: the `com.apple.quarantine` attribute on macOS, and the
+`Zone.Identifier` stream with `ZoneId=3` on Windows. macOS and Windows then
+check an app or a script from the download before it runs. On Linux, each saved
+file gets mode `0600` with no execute bit, and each saved folder keeps the mode
+it was created with. If the file system of the download folder holds no mark,
 such as a FAT32 or exFAT drive on Windows, koshi saves the entry without it.
 
 `upload-cleanup-days` takes an integer from `1` to `36500`, or `#false`.

@@ -1801,8 +1801,8 @@ copies land and when koshi asks first.
 
 `koshi download <path>...` in a pane offers files of the machine that holds
 the session to one terminal attached to that session. That terminal saves the
-copies in its download folder. Each saved file and folder carries the download
-mark of the OS ([koshi.md](koshi.md#file-transfer)).
+copies in its download folder. Each saved file carries the download mark of the
+OS ([koshi.md](koshi.md#file-transfer)).
 
 1. Each path must be a file or a folder. A relative path starts in the
    folder the command runs in.
@@ -1834,9 +1834,8 @@ mark of the OS ([koshi.md](koshi.md#file-transfer)).
 
 `koshi download --remote <server> <remote path>... [--to <folder>]
 [--replace]` copies files and folders of the server into this machine's
-download folder, or into `--to`. It runs in any shell. Each saved file and
-folder carries the download mark of the OS
-([koshi.md](koshi.md#file-transfer)).
+download folder, or into `--to`. It runs in any shell. Each saved file carries
+the download mark of the OS ([koshi.md](koshi.md#file-transfer)).
 
 1. A relative remote path starts in the home folder of the account that runs
    the server's sessions.
