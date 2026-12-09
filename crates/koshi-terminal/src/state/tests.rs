@@ -165,7 +165,7 @@ fn state_missing_any_field_the_writer_emits_is_refused() {
         .keys()
         .cloned()
         .collect();
-    assert_eq!(serialized_field_names.len(), 31);
+    assert_eq!(serialized_field_names.len(), 32);
 
     for serialized_field_name in serialized_field_names {
         let mut incomplete_state = serialized_state.clone();
@@ -3776,4 +3776,71 @@ fn a_resume_format_4_history_line_of_another_width_reads_back_at_the_screen_widt
     assert!(read_terminal_state
         .scrollback
         .has_only_lines_of_column_count(5));
+}
+
+#[test]
+fn a_state_whose_cell_names_an_id_the_table_lacks_is_refused() {
+    let mut terminal_state = TerminalState::from_pty_size(PtySize {
+        column_count: 20,
+        row_count: 2,
+    });
+    process_terminal_bytes(&mut terminal_state, b"\x1b]8;;https://example.com\x1b\\x");
+    let mut serialized_state = serde_json::to_value(&terminal_state).expect("state serializes");
+    serialized_state["hyperlink_table"] = serde_json::json!({"entries": [], "next_link_number": 1});
+    let parse_error = serde_json::from_value::<TerminalState>(serialized_state)
+        .expect_err("a cell naming an id the table lacks is refused");
+    assert_eq!(
+        parse_error.to_string(),
+        "hyperlink id 1 is not in the link table"
+    );
+}
+
+#[test]
+fn a_state_whose_pen_names_an_id_the_table_lacks_is_refused() {
+    let mut terminal_state = TerminalState::from_pty_size(PtySize {
+        column_count: 20,
+        row_count: 2,
+    });
+    process_terminal_bytes(&mut terminal_state, b"\x1b]8;;https://example.com\x1b\\x");
+    // Erase every cell, and only the pen names the link.
+    process_terminal_bytes(&mut terminal_state, b"\x1b[2J");
+    let mut serialized_state = serde_json::to_value(&terminal_state).expect("state serializes");
+    serialized_state["hyperlink_table"] = serde_json::json!({"entries": [], "next_link_number": 1});
+    let parse_error = serde_json::from_value::<TerminalState>(serialized_state)
+        .expect_err("a pen naming an id the table lacks is refused");
+    assert_eq!(
+        parse_error.to_string(),
+        "hyperlink id 1 is not in the link table"
+    );
+}
+
+#[test]
+fn a_state_whose_scrollback_row_names_an_id_the_table_lacks_is_refused() {
+    let mut terminal_state = TerminalState::from_pty_size(PtySize {
+        column_count: 20,
+        row_count: 2,
+    });
+    // The linked line scrolls into the history, and no live cell names it.
+    process_terminal_bytes(
+        &mut terminal_state,
+        b"\x1b]8;;https://example.com\x1b\\x\x1b]8;;\x1b\\\r\nsecond\r\nthird",
+    );
+    assert_eq!(
+        terminal_state
+            .scrollback
+            .list_retained_lines()
+            .front()
+            .expect("the linked line is in the history")
+            .list_row_hyperlink_ids()
+            .len(),
+        1
+    );
+    let mut serialized_state = serde_json::to_value(&terminal_state).expect("state serializes");
+    serialized_state["hyperlink_table"] = serde_json::json!({"entries": [], "next_link_number": 1});
+    let parse_error = serde_json::from_value::<TerminalState>(serialized_state)
+        .expect_err("a scrollback row naming an id the table lacks is refused");
+    assert_eq!(
+        parse_error.to_string(),
+        "hyperlink id 1 is not in the link table"
+    );
 }

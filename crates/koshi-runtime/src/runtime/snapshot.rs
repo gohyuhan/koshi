@@ -33,8 +33,8 @@ use koshi_core::ids::{ClientId, PaneId};
 use koshi_layout::tree::LayoutNode;
 use koshi_renderer::snapshot::{
     ClientSnapshot, CursorSnapshot, FloatingPane, FloatingPaneSlot, GridView,
-    ImagePlacementSnapshot, LayoutAreaSnapshot, PaneSnapshot, PeerSnapshot, RenderSnapshot,
-    ScrollbackMetadata, SelectionSpans, SessionSnapshot, TabMetadata, TabSnapshot,
+    ImagePlacementSnapshot, LayoutAreaSnapshot, PaneHyperlink, PaneSnapshot, PeerSnapshot,
+    RenderSnapshot, ScrollbackMetadata, SelectionSpans, SessionSnapshot, TabMetadata, TabSnapshot,
 };
 use koshi_session::client::Client;
 use koshi_session::session::state::Session;
@@ -283,6 +283,9 @@ impl Server {
     /// [`PaneSnapshot::from_empty_pane`] with `is_waiting`: no grid, a hidden
     /// cursor, and mouse tracking off. The renderer draws no cells for it, and
     /// a wheel over it asks nothing of a program.
+    ///
+    /// A server-built snapshot holds no hyperlink pane number, and the renderer
+    /// draws the pane's cells with no link.
     #[allow(clippy::needless_pass_by_value)]
     fn build_pane_snapshot(
         &self,
@@ -318,8 +321,14 @@ impl Server {
             .iter()
             .map(ImagePlacementSnapshot::from_placement)
             .collect();
+        let hyperlinks: Vec<PaneHyperlink> = terminal_state
+            .list_hyperlink_entries_for_rows(&terminal_grid_view.row_snapshots)
+            .into_iter()
+            .map(PaneHyperlink::from)
+            .collect();
         PaneSnapshot {
             pane_id,
+            hyperlink_pane_number: None,
             pane_title: resolve_pane_title(terminal_state),
             cursor_snapshot: CursorSnapshot {
                 row_index,
@@ -331,6 +340,7 @@ impl Server {
             has_selection: pane_selection.is_some(),
             is_waiting,
             image_placement_snapshots,
+            hyperlinks,
             selection_spans: pane_selection.and_then(|pane_selection| {
                 compute_selection_spans(
                     &pane_selection,

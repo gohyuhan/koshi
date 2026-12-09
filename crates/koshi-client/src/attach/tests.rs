@@ -7005,6 +7005,8 @@ fn build_native_image_snapshot() -> RenderSnapshot {
         },
         pane_snapshots: vec![PaneSnapshot {
             pane_id,
+            hyperlink_pane_number: None,
+            hyperlinks: Vec::new(),
             pane_title: None,
             cursor_snapshot: CursorSnapshot {
                 row_index: 0,
@@ -8552,6 +8554,8 @@ fn placement_presentation_describes_both_swap_destinations() {
     }];
     let build_pane_snapshot = |pane_id, pane_title| PaneSnapshot {
         pane_id,
+        hyperlink_pane_number: None,
+        hyperlinks: Vec::new(),
         pane_title: Some(String::from(pane_title)),
         cursor_snapshot: CursorSnapshot {
             row_index: 0,

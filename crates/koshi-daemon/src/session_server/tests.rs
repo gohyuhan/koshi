@@ -1095,10 +1095,13 @@ fn the_line_a_build_prints_names_the_formats_it_reads() {
 fn a_binary_reading_no_format_this_one_writes_is_refused_naming_both_ranges() {
     let executable_path = PathBuf::from("/opt/koshi/bin/koshi");
 
+    // A binary that reads only the formats after this one writes is refused.
+    let newer_minimum_resume_format = RESUME_FORMAT + 1;
+    let newer_maximum_resume_format = RESUME_FORMAT + 3;
     let compatibility_error = reads_the_format_this_build_writes(
         ResumeSupport {
-            minimum_resume_format: 7,
-            maximum_resume_format: 9,
+            minimum_resume_format: newer_minimum_resume_format,
+            maximum_resume_format: newer_maximum_resume_format,
         },
         &executable_path,
     )
@@ -1107,7 +1110,8 @@ fn a_binary_reading_no_format_this_one_writes_is_refused_naming_both_ranges() {
     assert_eq!(
         compatibility_error,
         format!(
-            "the binary at /opt/koshi/bin/koshi reads resume formats 7 to 9, and this one reads \
+            "the binary at /opt/koshi/bin/koshi reads resume formats \
+             {newer_minimum_resume_format} to {newer_maximum_resume_format}, and this one reads \
              {RESUME_FORMAT_MIN} to {RESUME_FORMAT} and writes {RESUME_FORMAT}"
         )
     );

@@ -258,9 +258,11 @@ fn shutting_down_a_socket_whose_peer_closed_its_end_ends_a_waiting_write_at_once
     assert_eq!(write_error.kind(), io::ErrorKind::BrokenPipe);
     // WSAEINTR (10004) or WSAESHUTDOWN (10058): the waiting send was
     // cancelled, and the next send fails with one of the two.
+    // WSAECONNABORTED (10053): the cancel cut a send that had copied part of
+    // its bytes, and Winsock reset the connection (`shut_down_tcp_stream`).
     #[cfg(windows)]
     assert!(
-        [Some(10004), Some(10058)].contains(&write_error.raw_os_error()),
+        [Some(10004), Some(10053), Some(10058)].contains(&write_error.raw_os_error()),
         "the write failed with {write_error}"
     );
     assert!(
@@ -295,9 +297,11 @@ fn shutting_down_a_socket_ends_a_waiting_write_while_the_peer_stays_open() {
     assert_eq!(write_error.kind(), io::ErrorKind::BrokenPipe);
     // WSAEINTR (10004) or WSAESHUTDOWN (10058): the waiting send was
     // cancelled, and the next send fails with one of the two.
+    // WSAECONNABORTED (10053): the cancel cut a send that had copied part of
+    // its bytes, and Winsock reset the connection (`shut_down_tcp_stream`).
     #[cfg(windows)]
     assert!(
-        [Some(10004), Some(10058)].contains(&write_error.raw_os_error()),
+        [Some(10004), Some(10053), Some(10058)].contains(&write_error.raw_os_error()),
         "the write failed with {write_error}"
     );
     assert!(

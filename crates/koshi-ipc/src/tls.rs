@@ -716,9 +716,12 @@ pub fn run_tls_handshake(
 /// with `ECONNRESET` instead: macOS queues those bytes after the FIN, and the
 /// peer answers them with a reset. On Windows the
 /// waiting write returns at once, and the next write fails with `WSAEINTR`
-/// (10004) or `WSAESHUTDOWN` (10058); the waiting read fails with `WSAEINTR`
-/// at once, and the next read returns the end of the stream. A write or read
-/// that starts after the shutdown ends at once on every platform.
+/// (10004) or `WSAESHUTDOWN` (10058). When the cancel cuts a write that had
+/// copied part of its bytes, Winsock resets the connection, and the next write
+/// fails with `WSAECONNABORTED` (10053) instead. The waiting read fails with
+/// `WSAEINTR` at once, and the next read returns the end of the stream. A
+/// write or read that starts after the shutdown ends at once on every
+/// platform.
 ///
 /// Example: the peer closed its end, and macOS refuses a read-direction
 /// shutdown of that socket with `ENOTCONN`. The write direction is still

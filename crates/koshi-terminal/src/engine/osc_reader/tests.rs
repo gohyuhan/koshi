@@ -20,6 +20,7 @@ fn build_osc_text(osc_text_command: OscTextCommand, argument_bytes: &[u8]) -> Os
     OscText {
         osc_text_command,
         argument_bytes: Some(argument_bytes.to_vec()),
+        is_altered: false,
     }
 }
 
@@ -43,6 +44,7 @@ fn each_text_command_number_gives_its_command() {
         ("1", OscTextCommand::Title),
         ("2", OscTextCommand::Title),
         ("7", OscTextCommand::WorkingDirectory),
+        ("8", OscTextCommand::Hyperlink),
         ("9", OscTextCommand::Osc9Notification),
         ("777", OscTextCommand::Osc777Notification),
         ("99", OscTextCommand::Osc99Notification),
@@ -58,8 +60,8 @@ fn each_text_command_number_gives_its_command() {
 #[test]
 fn every_other_command_number_gives_no_text() {
     for command_number in [
-        "", "3", "8", "52", "90", "133", "09", "7777", "9a", "9\x7f", "750", "7501", "7502",
-        "75010", "07501",
+        "", "3", "52", "90", "133", "09", "7777", "9a", "9\x7f", "750", "7501", "7502", "75010",
+        "07501",
     ] {
         assert_eq!(
             read_osc_texts(format!("\x1b]{command_number};a\x07").as_bytes()),
@@ -71,12 +73,24 @@ fn every_other_command_number_gives_no_text() {
 
 #[test]
 fn every_ending_the_vte_parser_dispatches_at_gives_the_text() {
-    for ending_bytes in [&b"\x07"[..], b"\x1b\\", b"\x18", b"\x1a", b"\x1b[0m"] {
+    // `CAN` and `SUB` give the text too, marked altered; the other endings
+    // keep it unaltered.
+    for (ending_bytes, is_altered) in [
+        (&b"\x07"[..], false),
+        (b"\x1b\\", false),
+        (b"\x1b[0m", false),
+        (b"\x18", true),
+        (b"\x1a", true),
+    ] {
         let mut sequence_bytes = b"\x1b]9;hi".to_vec();
         sequence_bytes.extend_from_slice(ending_bytes);
         assert_eq!(
             read_osc_texts(&sequence_bytes),
-            vec![build_osc_text(OscTextCommand::Osc9Notification, b"hi")],
+            vec![OscText {
+                osc_text_command: OscTextCommand::Osc9Notification,
+                argument_bytes: Some(b"hi".to_vec()),
+                is_altered,
+            }],
             "ending {ending_bytes:?}"
         );
     }
@@ -101,24 +115,44 @@ fn a_text_command_with_no_separator_gives_no_argument_bytes() {
             OscText {
                 osc_text_command: OscTextCommand::Osc9Notification,
                 argument_bytes: None,
+                is_altered: false,
             },
             OscText {
                 osc_text_command: OscTextCommand::Osc777Notification,
                 argument_bytes: None,
+                is_altered: false,
             },
         ]
     );
 }
 
 #[test]
-fn the_control_bytes_the_vte_parser_skips_are_skipped_inside_a_text() {
+fn a_text_that_skipped_a_control_byte_holds_the_rest_and_is_marked_altered() {
     assert_eq!(
         read_osc_texts(b"\x1b]9\x01;a\r\nb\x1f\x7fc\xc3\xa9\x07"),
-        vec![build_osc_text(
-            OscTextCommand::Osc9Notification,
-            b"ab\x7fc\xc3\xa9"
-        )]
+        vec![OscText {
+            osc_text_command: OscTextCommand::Osc9Notification,
+            argument_bytes: Some(b"ab\x7fc\xc3\xa9".to_vec()),
+            is_altered: true,
+        }]
     );
+}
+
+#[test]
+fn a_text_cancelled_by_can_or_sub_gives_its_bytes_and_is_marked_altered() {
+    for cancel_byte in [0x18u8, 0x1a] {
+        let mut sequence_bytes = b"\x1b]9;hi".to_vec();
+        sequence_bytes.push(cancel_byte);
+        assert_eq!(
+            read_osc_texts(&sequence_bytes),
+            vec![OscText {
+                osc_text_command: OscTextCommand::Osc9Notification,
+                argument_bytes: Some(b"hi".to_vec()),
+                is_altered: true,
+            }],
+            "cancel byte {cancel_byte:#x}"
+        );
+    }
 }
 
 #[test]

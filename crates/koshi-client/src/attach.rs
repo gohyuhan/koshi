@@ -231,6 +231,7 @@ use koshi_runtime::runtime::painted_update::{
 };
 
 use crate::terminal;
+use crate::terminal::build_hyperlink_uri_by_written_id;
 use crate::terminal::TerminalInput;
 use koshi_core::ids::{format_session_target, parse_owned_session_id, parse_prefixed_uuid};
 use koshi_ipc::endpoint::RESTART_WINDOW_DURATION;
@@ -1196,6 +1197,8 @@ impl<B: Backend> Screen<B> {
             displayed_snapshot.client_snapshot.active_tab_id,
             &mut frame_paint,
         );
+        self.frame_output
+            .set_hyperlink_uri_by_written_id(build_hyperlink_uri_by_written_id(displayed_snapshot));
         match terminal::paint_frame_with_writer(
             &mut self.frame_output,
             &mut self.paint_driver,
@@ -1415,6 +1418,8 @@ impl<B: Backend> Screen<B> {
             displayed_active_tab_id,
             &mut viewer_paint,
         );
+        self.frame_output
+            .set_hyperlink_uri_by_written_id(build_hyperlink_uri_by_written_id(displayed_snapshot));
         if !is_frame_committed(terminal::paint_frame_with_writer(
             &mut self.frame_output,
             &mut self.paint_driver,

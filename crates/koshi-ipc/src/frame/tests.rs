@@ -175,6 +175,7 @@ pub(crate) fn build_painted_frame() -> PaintedFrame {
                 column_count: 1,
                 row_count: 1,
             }],
+            hyperlinks: vec![],
             is_reverse_video: false,
             mouse_tracking: MouseTracking::ButtonMotion,
             is_alternate_scroll_enabled: false,
@@ -841,4 +842,43 @@ fn absent_optional_values_encode_as_null() {
     let decoded_frame: PaintedFrame =
         serde_json::from_str(&encoded_frame_json.to_string()).expect("a bare frame decodes");
     assert_eq!(decoded_frame, bare_frame);
+}
+
+#[test]
+fn a_frame_pane_without_hyperlinks_decodes_to_an_empty_list() {
+    let mut encoded_json = serde_json::to_value(build_painted_frame()).expect("frame encodes");
+    encoded_json["pane_snapshots"][0]
+        .as_object_mut()
+        .expect("a pane encodes as an object")
+        .remove("hyperlinks");
+
+    let decoded_painted_frame: PaintedFrame =
+        serde_json::from_str(&encoded_json.to_string()).expect("a pane without the field decodes");
+    assert_eq!(
+        decoded_painted_frame.pane_snapshots[0].hyperlinks,
+        Vec::new()
+    );
+
+    // A pane that carries links writes them, and reads them back.
+    let mut linked_painted_frame = build_painted_frame();
+    linked_painted_frame.pane_snapshots[0].hyperlinks = vec![FrameHyperlink {
+        hyperlink_id: 3,
+        link_number: 17,
+        uri: "https://example.com".to_string(),
+    }];
+    let linked_encoded_json =
+        serde_json::to_value(&linked_painted_frame).expect("the linked frame encodes");
+    assert_eq!(
+        linked_encoded_json["pane_snapshots"][0]["hyperlinks"],
+        serde_json::json!([{
+            "hyperlink_id": 3,
+            "link_number": 17,
+            "uri": "https://example.com"
+        }])
+    );
+    assert_eq!(
+        serde_json::from_value::<PaintedFrame>(linked_encoded_json)
+            .expect("the linked frame decodes"),
+        linked_painted_frame
+    );
 }

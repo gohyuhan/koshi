@@ -14,7 +14,7 @@ use crate::scrollback::tests::list_line_texts;
 use crate::scrollback::{Scrollback, ScrollbackLimit};
 use crate::state::tests::{process_terminal_bytes, switch_to_alternate_screen};
 use crate::state::{AlternateScreen, Charset, RenderState, TerminalModes};
-use crate::style::{Color, Style, UnderlineStyle};
+use crate::style::{Color, HyperlinkId, Style, UnderlineStyle, MAX_HYPERLINK_ENTRY_COUNT};
 use koshi_core::process::PtySize;
 use std::path::Path;
 #[cfg(unix)]
@@ -8207,4 +8207,852 @@ fn a_cleared_screen_shrinks_without_pushing_blank_rows_into_history() {
         (10, 80)
     );
     assert_eq!(terminal_state.get_active_cursor_position(), (0, 0));
+}
+
+/// The hyperlink id that the cell at `(row_index, column_index)` names, or
+/// `None` for a cell in no link.
+fn get_cell_hyperlink_id(
+    terminal_state: &TerminalState,
+    row_index: u16,
+    column_index: u16,
+) -> Option<HyperlinkId> {
+    terminal_state
+        .get_active_grid()
+        .get_cell(row_index, column_index)
+        .and_then(|cell| cell.get_style().get_hyperlink_id())
+}
+
+/// The pen's hyperlink id, or `None` for a pen in no link.
+fn get_pen_hyperlink_id(terminal_state: &TerminalState) -> Option<HyperlinkId> {
+    terminal_state.get_active_render().style.get_hyperlink_id()
+}
+
+/// The count of entries the pane's link table holds.
+fn get_hyperlink_entry_count(terminal_state: &TerminalState) -> usize {
+    usize::from(MAX_HYPERLINK_ENTRY_COUNT) - terminal_state.hyperlink_table.get_free_id_count()
+}
+
+/// Every entry of the pane's link table, ascending by link number, as its id
+/// number, its link number and its URI.
+fn list_hyperlink_entries(terminal_state: &TerminalState) -> Vec<(u16, u64, String)> {
+    terminal_state
+        .hyperlink_table
+        .list_ids_by_ascending_link_number()
+        .into_iter()
+        .map(|hyperlink_id| {
+            let hyperlink_entry = terminal_state
+                .hyperlink_table
+                .get_entry(hyperlink_id)
+                .expect("a listed id is held");
+            (
+                hyperlink_id.get_number(),
+                hyperlink_entry.link_number,
+                hyperlink_entry.uri.to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The URI and link number that `hyperlink_id` names, or `None` for an id the
+/// table does not hold.
+fn get_hyperlink_entry(
+    terminal_state: &TerminalState,
+    hyperlink_id: HyperlinkId,
+) -> Option<(String, u64)> {
+    terminal_state
+        .hyperlink_table
+        .get_entry(hyperlink_id)
+        .map(|hyperlink_entry| (hyperlink_entry.uri.to_string(), hyperlink_entry.link_number))
+}
+
+/// An OSC 8 open for `uri` with no `id`, ended by `ESC \`.
+fn build_hyperlink_open_bytes(uri: &str) -> Vec<u8> {
+    let mut open_bytes = b"\x1b]8;;".to_vec();
+    open_bytes.extend_from_slice(uri.as_bytes());
+    open_bytes.extend_from_slice(b"\x1b\\");
+    open_bytes
+}
+
+/// An OSC 8 close, ended by `ESC \`.
+fn build_hyperlink_close_bytes() -> Vec<u8> {
+    b"\x1b]8;;\x1b\\".to_vec()
+}
+
+/// An OSC 8 open for `uri` with the program id `program_link_id`.
+fn build_hyperlink_open_with_id_bytes(program_link_id: &str, uri: &str) -> Vec<u8> {
+    let mut open_bytes = format!("\x1b]8;id={program_link_id};").into_bytes();
+    open_bytes.extend_from_slice(uri.as_bytes());
+    open_bytes.extend_from_slice(b"\x1b\\");
+    open_bytes
+}
+
+#[test]
+fn osc8_links_the_cells_of_the_specification_example() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    let mut input_bytes = build_hyperlink_open_bytes("file://host/home/user/project/notes.md");
+    input_bytes.extend_from_slice(b"notes.md");
+    input_bytes.extend(build_hyperlink_close_bytes());
+    process_terminal_bytes(&mut terminal_state, &input_bytes);
+
+    let hyperlink_id = get_cell_hyperlink_id(&terminal_state, 0, 0)
+        .expect("the first cell of the name names the link");
+    for column_index in 0..8u16 {
+        assert_eq!(
+            get_cell_hyperlink_id(&terminal_state, 0, column_index),
+            Some(hyperlink_id),
+            "column {column_index}"
+        );
+        assert_eq!(
+            get_terminal_glyph(&terminal_state, 0, column_index),
+            Some(b"notes.md"[usize::from(column_index)] as char),
+            "column {column_index}"
+        );
+    }
+    assert_eq!(get_cell_hyperlink_id(&terminal_state, 0, 8), None);
+    assert_eq!(
+        get_hyperlink_entry(&terminal_state, hyperlink_id),
+        Some((String::from("file://host/home/user/project/notes.md"), 1))
+    );
+    assert_eq!(
+        list_hyperlink_entries(&terminal_state),
+        vec![(1, 1, String::from("file://host/home/user/project/notes.md"))]
+    );
+    assert_eq!(get_pen_hyperlink_id(&terminal_state), None);
+}
+
+#[test]
+fn osc8_ends_at_bel_as_at_st() {
+    for terminator in [b"\x07".as_slice(), b"\x1b\\".as_slice()] {
+        let mut terminal_state = build_terminal_state(20, 2);
+        let mut open_bytes = b"\x1b]8;;https://example.com".to_vec();
+        open_bytes.extend_from_slice(terminator);
+        open_bytes.extend_from_slice(b"x");
+        let mut close_bytes = b"\x1b]8;;".to_vec();
+        close_bytes.extend_from_slice(terminator);
+        open_bytes.extend(close_bytes);
+        process_terminal_bytes(&mut terminal_state, &open_bytes);
+
+        let hyperlink_id = get_cell_hyperlink_id(&terminal_state, 0, 0)
+            .expect("the cell names the link whichever byte ends the sequence");
+        assert_eq!(
+            get_hyperlink_entry(&terminal_state, hyperlink_id),
+            Some((String::from("https://example.com"), 1))
+        );
+        assert_eq!(get_cell_hyperlink_id(&terminal_state, 0, 1), None);
+    }
+}
+
+#[test]
+fn osc8_keys_a_uri_with_semicolons_whole() {
+    for uri in [
+        "https://example.com/a;b",
+        "https://example.com/a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p;q;r;s;t",
+    ] {
+        let mut terminal_state = build_terminal_state(20, 2);
+        let mut input_bytes = build_hyperlink_open_bytes(uri);
+        input_bytes.extend_from_slice(b"x");
+        input_bytes.extend(build_hyperlink_close_bytes());
+        process_terminal_bytes(&mut terminal_state, &input_bytes);
+
+        let hyperlink_id =
+            get_cell_hyperlink_id(&terminal_state, 0, 0).expect("the cell names the link");
+        assert_eq!(
+            get_hyperlink_entry(&terminal_state, hyperlink_id),
+            Some((String::from(uri), 1)),
+            "uri {uri}"
+        );
+    }
+}
+
+#[test]
+fn osc8_refusals_open_no_link_and_close_the_open_one() {
+    // Every refused text below starts from an open link with `x` printed in
+    // it; the refusal closes the pen's link and leaves the cell.
+    let mut refused_texts: Vec<Vec<u8>> = Vec::new();
+    let mut long_uri_text = b"\x1b]8;;".to_vec();
+    long_uri_text.extend(vec![
+        b'a';
+        crate::state::hyperlink::MAX_HYPERLINK_URI_BYTE_COUNT
+            + 1
+    ]);
+    long_uri_text.extend_from_slice(b"\x1b\\");
+    refused_texts.push(long_uri_text);
+    let mut long_id_text = b"\x1b]8;id=".to_vec();
+    long_id_text.extend(vec![
+        b'a';
+        crate::state::hyperlink::MAX_HYPERLINK_PROGRAM_ID_BYTE_COUNT
+            + 1
+    ]);
+    long_id_text.extend_from_slice(b";https://example.com\x1b\\");
+    refused_texts.push(long_id_text);
+    refused_texts.push(b"\x1b]8;;https://example.com/\x7f\x1b\\".to_vec());
+    // A text with no second `;`.
+    refused_texts.push(b"\x1b]8\x1b\\".to_vec());
+    // A text the reader may have cut.
+    let mut cut_text = b"\x1b]8;".to_vec();
+    cut_text.extend(vec![b'a'; crate::engine::OSC_BUFFER_BYTE_CAPACITY]);
+    cut_text.extend_from_slice(b"\x1b\\");
+    refused_texts.push(cut_text);
+
+    for refused_text in refused_texts {
+        let mut terminal_state = build_terminal_state(20, 2);
+        let mut opened_text = build_hyperlink_open_bytes("https://example.com");
+        opened_text.extend_from_slice(b"x");
+        process_terminal_bytes(&mut terminal_state, &opened_text);
+        let opened_hyperlink_id =
+            get_cell_hyperlink_id(&terminal_state, 0, 0).expect("the printed cell names the link");
+        assert_eq!(
+            get_pen_hyperlink_id(&terminal_state),
+            Some(opened_hyperlink_id),
+            "the pen and the cell name one link before the refusal"
+        );
+        assert_eq!(
+            get_hyperlink_entry(&terminal_state, opened_hyperlink_id),
+            Some((String::from("https://example.com"), 1))
+        );
+
+        let mut refused_input_bytes = refused_text.clone();
+        refused_input_bytes.extend_from_slice(b"y");
+        process_terminal_bytes(&mut terminal_state, &refused_input_bytes);
+
+        assert_eq!(
+            get_pen_hyperlink_id(&terminal_state),
+            None,
+            "a refused text closes the open link: {:?}",
+            String::from_utf8_lossy(&refused_text)
+        );
+        assert_eq!(
+            get_cell_hyperlink_id(&terminal_state, 0, 0),
+            Some(opened_hyperlink_id),
+            "the cell printed before the refusal keeps its link"
+        );
+        assert_eq!(
+            get_cell_hyperlink_id(&terminal_state, 0, 1),
+            None,
+            "the text after a refused text prints with no link"
+        );
+        assert_eq!(
+            list_hyperlink_entries(&terminal_state),
+            vec![(1, 1, String::from("https://example.com"))],
+            "a refused text makes no entry"
+        );
+    }
+}
+
+#[test]
+fn osc8_a_wide_glyph_and_a_combining_base_carry_the_link() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    let mut input_bytes = build_hyperlink_open_bytes("https://example.com");
+    input_bytes.extend_from_slice("世e\u{0301}é".as_bytes());
+    input_bytes.extend(build_hyperlink_close_bytes());
+    process_terminal_bytes(&mut terminal_state, &input_bytes);
+
+    let hyperlink_id =
+        get_cell_hyperlink_id(&terminal_state, 0, 0).expect("the wide base cell names the link");
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 0, 1),
+        Some(hyperlink_id),
+        "the continuation half of the wide glyph names the link"
+    );
+    assert_eq!(get_terminal_glyph(&terminal_state, 0, 1), Some(' '));
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 0, 2),
+        Some(hyperlink_id),
+        "the base cell of the combining sequence names the link"
+    );
+    assert_eq!(get_terminal_glyph(&terminal_state, 0, 2), Some('e'));
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 0, 3),
+        Some(hyperlink_id),
+        "the precomposed glyph names the link"
+    );
+}
+
+#[test]
+fn osc8_erase_insert_and_scroll_fill_write_no_link() {
+    // Each sequence below runs after ten linked cells are printed at row 0
+    // column 0, with the cursor at column 10. Those ten cells keep their link,
+    // and every other cell names none. `ESC [ L` moves the printed cells down
+    // one row.
+    for (erase_bytes, printed_row_index) in [
+        (b"\x1b[K".as_slice(), 0u16),
+        (b"\x1b[J".as_slice(), 0),
+        (b"\x1b[5X".as_slice(), 0),
+        (b"\x1b[5@".as_slice(), 0),
+        (b"\x1b[L".as_slice(), 1),
+    ] {
+        let mut terminal_state = build_terminal_state(20, 4);
+        let mut opened_text = build_hyperlink_open_bytes("https://example.com");
+        opened_text.extend_from_slice(b"abcdefghij");
+        opened_text.extend(build_hyperlink_close_bytes());
+        opened_text.extend_from_slice(erase_bytes);
+        process_terminal_bytes(&mut terminal_state, &opened_text);
+
+        let hyperlink_id = get_cell_hyperlink_id(&terminal_state, printed_row_index, 0)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{:?} lost the link of the printed cells",
+                    String::from_utf8_lossy(erase_bytes)
+                )
+            });
+        assert_eq!(
+            get_hyperlink_entry(&terminal_state, hyperlink_id),
+            Some((String::from("https://example.com"), 1))
+        );
+        for row_index in 0..4u16 {
+            for column_index in 0..20u16 {
+                let is_printed_cell = row_index == printed_row_index && column_index < 10;
+                let expected_hyperlink_id = if is_printed_cell {
+                    Some(hyperlink_id)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    get_cell_hyperlink_id(&terminal_state, row_index, column_index),
+                    expected_hyperlink_id,
+                    "{:?} at ({row_index}, {column_index})",
+                    String::from_utf8_lossy(erase_bytes)
+                );
+            }
+        }
+    }
+
+    // The row a scroll fills has no link although the pen holds an open one.
+    let mut terminal_state = build_terminal_state(20, 3);
+    let mut opened_text = build_hyperlink_open_bytes("https://example.com");
+    opened_text.extend_from_slice(b"one\r\ntwo\r\nthree");
+    // The next line feed scrolls the top row out and fills the bottom row.
+    opened_text.extend_from_slice(b"\r\n");
+    process_terminal_bytes(&mut terminal_state, &opened_text);
+    let printed_hyperlink_id = get_cell_hyperlink_id(&terminal_state, 0, 0)
+        .expect("the first printed cell names the link");
+    assert_eq!(
+        get_pen_hyperlink_id(&terminal_state),
+        Some(printed_hyperlink_id)
+    );
+    for column_index in 0..20u16 {
+        assert_eq!(
+            get_cell_hyperlink_id(&terminal_state, 2, column_index),
+            None,
+            "the scrolled-in row writes no link at column {column_index}"
+        );
+    }
+    // The printed rows keep their links.
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 0, 0),
+        Some(printed_hyperlink_id)
+    );
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 1, 0),
+        Some(printed_hyperlink_id)
+    );
+}
+
+#[test]
+fn rep_repeats_the_link() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    let mut input_bytes = build_hyperlink_open_bytes("https://example.com");
+    input_bytes.push(b'A');
+    input_bytes.extend_from_slice(b"\x1b[5b");
+    process_terminal_bytes(&mut terminal_state, &input_bytes);
+
+    let hyperlink_id =
+        get_cell_hyperlink_id(&terminal_state, 0, 0).expect("the cell names the link");
+    for column_index in 0..6u16 {
+        assert_eq!(
+            get_cell_hyperlink_id(&terminal_state, 0, column_index),
+            Some(hyperlink_id),
+            "column {column_index}"
+        );
+        assert_eq!(
+            get_terminal_glyph(&terminal_state, 0, column_index),
+            Some('A')
+        );
+    }
+}
+
+#[test]
+fn sgr_zero_and_a_bare_csi_m_keep_the_open_link() {
+    for reset_bytes in [b"\x1b[0m".as_slice(), b"\x1b[m".as_slice()] {
+        let mut terminal_state = build_terminal_state(20, 2);
+        let mut input_bytes = build_hyperlink_open_bytes("https://example.com");
+        input_bytes.push(b'a');
+        input_bytes.extend_from_slice(b"\x1b[1m");
+        input_bytes.extend_from_slice(reset_bytes);
+        input_bytes.push(b'b');
+        process_terminal_bytes(&mut terminal_state, &input_bytes);
+
+        let hyperlink_id = get_cell_hyperlink_id(&terminal_state, 0, 0)
+            .expect("the cell before the reset names the link");
+        assert_eq!(
+            get_cell_hyperlink_id(&terminal_state, 0, 1),
+            Some(hyperlink_id),
+            "the cell after {:?} names the link",
+            String::from_utf8_lossy(reset_bytes)
+        );
+        assert_eq!(
+            get_pen_hyperlink_id(&terminal_state),
+            Some(hyperlink_id),
+            "the pen keeps the link"
+        );
+    }
+}
+
+#[test]
+fn decsc_and_decrc_save_and_restore_the_link() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    let mut input_bytes = build_hyperlink_open_bytes("https://first.example");
+    input_bytes.push(b'a');
+    // DECSC saves the render state, DECRC restores it.
+    input_bytes.extend_from_slice(b"\x1b7");
+    input_bytes.extend(build_hyperlink_open_bytes("https://second.example"));
+    input_bytes.push(b'b');
+    // DECRC restores the pen and the position saved at column 1, and the next
+    // cell moves on before it prints.
+    input_bytes.extend_from_slice(b"\x1b8");
+    input_bytes.extend_from_slice(b"\x1b[1;3H");
+    input_bytes.push(b'c');
+    process_terminal_bytes(&mut terminal_state, &input_bytes);
+
+    let first_hyperlink_id =
+        get_cell_hyperlink_id(&terminal_state, 0, 0).expect("the first cell names its link");
+    let second_hyperlink_id =
+        get_cell_hyperlink_id(&terminal_state, 0, 1).expect("the second cell names its link");
+    assert_ne!(first_hyperlink_id, second_hyperlink_id);
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 0, 2),
+        Some(first_hyperlink_id),
+        "the cell after DECRC names the saved link"
+    );
+    assert_eq!(get_terminal_glyph(&terminal_state, 0, 2), Some('c'));
+    assert_eq!(get_terminal_glyph(&terminal_state, 0, 1), Some('b'));
+    assert_eq!(
+        get_hyperlink_entry(&terminal_state, first_hyperlink_id),
+        Some((String::from("https://first.example"), 1))
+    );
+    assert_eq!(
+        get_hyperlink_entry(&terminal_state, second_hyperlink_id),
+        Some((String::from("https://second.example"), 2))
+    );
+}
+
+#[test]
+fn ris_closes_the_link_and_clears_the_table() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    let mut input_bytes = build_hyperlink_open_bytes("https://example.com");
+    input_bytes.push(b'a');
+    process_terminal_bytes(&mut terminal_state, &input_bytes);
+    let opened_hyperlink_id =
+        get_cell_hyperlink_id(&terminal_state, 0, 0).expect("the printed cell names the link");
+    assert_eq!(
+        get_pen_hyperlink_id(&terminal_state),
+        Some(opened_hyperlink_id)
+    );
+
+    process_terminal_bytes(&mut terminal_state, b"\x1bc");
+
+    assert_eq!(get_pen_hyperlink_id(&terminal_state), None);
+    assert_eq!(list_hyperlink_entries(&terminal_state), Vec::new());
+    // The next link takes the next number, and a number is never reused.
+    let mut next_input_bytes = build_hyperlink_open_bytes("https://example.com");
+    next_input_bytes.push(b'b');
+    process_terminal_bytes(&mut terminal_state, &next_input_bytes);
+    let next_hyperlink_id =
+        get_cell_hyperlink_id(&terminal_state, 0, 0).expect("the cell after RIS names its link");
+    assert_eq!(
+        get_hyperlink_entry(&terminal_state, next_hyperlink_id),
+        Some((String::from("https://example.com"), 2))
+    );
+}
+
+#[test]
+fn decstr_closes_the_active_pen_and_keeps_the_other_screen() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    let mut input_bytes = build_hyperlink_open_bytes("https://primary.example");
+    input_bytes.push(b'a');
+    process_terminal_bytes(&mut terminal_state, &input_bytes);
+    let primary_hyperlink_id =
+        get_pen_hyperlink_id(&terminal_state).expect("the primary pen holds the link");
+
+    switch_to_alternate_screen(&mut terminal_state);
+    let mut alternate_input_bytes = build_hyperlink_open_bytes("https://alternate.example");
+    alternate_input_bytes.push(b'b');
+    process_terminal_bytes(&mut terminal_state, &alternate_input_bytes);
+    let alternate_hyperlink_id =
+        get_pen_hyperlink_id(&terminal_state).expect("the alternate pen holds its link");
+    assert_ne!(primary_hyperlink_id, alternate_hyperlink_id);
+
+    // DECSTR resets the active screen's render state.
+    process_terminal_bytes(&mut terminal_state, b"\x1b[!p");
+    assert_eq!(
+        get_pen_hyperlink_id(&terminal_state),
+        None,
+        "DECSTR closes the active pen's link"
+    );
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 0, 0),
+        Some(alternate_hyperlink_id),
+        "the alternate cell keeps its link"
+    );
+    assert_eq!(
+        list_hyperlink_entries(&terminal_state),
+        vec![
+            (1, 1, String::from("https://primary.example")),
+            (2, 2, String::from("https://alternate.example")),
+        ]
+    );
+}
+
+#[test]
+fn osc8_joins_by_program_id_and_uri() {
+    // Two opens with the same id and URI join one entry.
+    let mut terminal_state = build_terminal_state(20, 2);
+    let mut input_bytes = build_hyperlink_open_with_id_bytes("a", "https://example.com");
+    input_bytes.push(b'x');
+    input_bytes.extend(build_hyperlink_close_bytes());
+    input_bytes.extend(build_hyperlink_open_with_id_bytes(
+        "a",
+        "https://example.com",
+    ));
+    input_bytes.push(b'y');
+    process_terminal_bytes(&mut terminal_state, &input_bytes);
+    let first_hyperlink_id =
+        get_cell_hyperlink_id(&terminal_state, 0, 0).expect("the first cell names the joined link");
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 0, 1),
+        Some(first_hyperlink_id)
+    );
+    assert_eq!(
+        list_hyperlink_entries(&terminal_state),
+        vec![(1, 1, String::from("https://example.com"))]
+    );
+
+    // Two opens with no id make two entries.
+    let mut terminal_state = build_terminal_state(20, 2);
+    let mut input_bytes = build_hyperlink_open_bytes("https://example.com");
+    input_bytes.push(b'x');
+    input_bytes.extend(build_hyperlink_close_bytes());
+    input_bytes.extend(build_hyperlink_open_bytes("https://example.com"));
+    input_bytes.push(b'y');
+    process_terminal_bytes(&mut terminal_state, &input_bytes);
+    assert_ne!(
+        get_cell_hyperlink_id(&terminal_state, 0, 0),
+        get_cell_hyperlink_id(&terminal_state, 0, 1)
+    );
+    assert_eq!(
+        list_hyperlink_entries(&terminal_state),
+        vec![
+            (1, 1, String::from("https://example.com")),
+            (2, 2, String::from("https://example.com")),
+        ]
+    );
+
+    // One id with two URIs makes two entries.
+    let mut terminal_state = build_terminal_state(20, 2);
+    let mut input_bytes = build_hyperlink_open_with_id_bytes("a", "https://first.example");
+    input_bytes.push(b'x');
+    input_bytes.extend(build_hyperlink_close_bytes());
+    input_bytes.extend(build_hyperlink_open_with_id_bytes(
+        "a",
+        "https://second.example",
+    ));
+    input_bytes.push(b'y');
+    process_terminal_bytes(&mut terminal_state, &input_bytes);
+    assert_ne!(
+        get_cell_hyperlink_id(&terminal_state, 0, 0),
+        get_cell_hyperlink_id(&terminal_state, 0, 1)
+    );
+    assert_eq!(
+        list_hyperlink_entries(&terminal_state),
+        vec![
+            (1, 1, String::from("https://first.example")),
+            (2, 2, String::from("https://second.example")),
+        ]
+    );
+}
+
+#[test]
+fn link_numbers_never_repeat_in_one_pane() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    let mut link_numbers = Vec::new();
+    for open_index in 0..4100u64 {
+        let mut open_bytes = build_hyperlink_open_bytes("https://example.com");
+        open_bytes.push(b'x');
+        process_terminal_bytes(&mut terminal_state, &open_bytes);
+        let hyperlink_id =
+            get_pen_hyperlink_id(&terminal_state).expect("every open puts a link on the pen");
+        let (_, link_number) = get_hyperlink_entry(&terminal_state, hyperlink_id)
+            .expect("an open link is held in the table");
+        link_numbers.push(link_number);
+        assert_eq!(link_number, open_index + 1);
+    }
+    assert_eq!(link_numbers, (1..=4100).collect::<Vec<u64>>());
+}
+
+/// One step of a repainting dashboard: 40 links with no id, each printed into
+/// one cell of the first row.
+fn paint_one_dashboard_step(terminal_state: &mut TerminalState, dashboard_step: u64) {
+    let mut step_bytes = b"\x1b[1;1H".to_vec();
+    for link_index in 0..40u64 {
+        let uri = format!("https://example.com/{dashboard_step}/{link_index}");
+        step_bytes.extend(build_hyperlink_open_bytes(&uri));
+        step_bytes.push(b'x');
+        step_bytes.extend(build_hyperlink_close_bytes());
+    }
+    process_terminal_bytes(terminal_state, &step_bytes);
+}
+
+#[test]
+fn a_dashboard_of_forty_links_a_step_fills_the_table_at_step_103() {
+    let mut terminal_state = build_terminal_state(60, 4);
+    for dashboard_step in 0..102u64 {
+        paint_one_dashboard_step(&mut terminal_state, dashboard_step);
+    }
+    assert_eq!(
+        terminal_state.hyperlink_table.get_free_id_count(),
+        16,
+        "102 steps of 40 links hold 4080 entries"
+    );
+
+    paint_one_dashboard_step(&mut terminal_state, 102);
+    assert!(
+        terminal_state.hyperlink_table.get_free_id_count() >= 1024,
+        "the sweep runs inside step 103 and leaves 1024 free ids"
+    );
+
+    // The sweep keeps the 40 links on the screen: every cell of the row names
+    // an entry the table holds, and those entries are the newest 40 numbers.
+    let mut link_numbers = Vec::new();
+    for column_index in 0..40u16 {
+        let hyperlink_id = get_cell_hyperlink_id(&terminal_state, 0, column_index)
+            .unwrap_or_else(|| panic!("column {column_index} lost its link"));
+        let (_, link_number) = get_hyperlink_entry(&terminal_state, hyperlink_id)
+            .unwrap_or_else(|| panic!("column {column_index} names an id the table lost"));
+        link_numbers.push(link_number);
+    }
+    let mut sorted_link_numbers = link_numbers.clone();
+    sorted_link_numbers.sort_unstable();
+    assert_eq!(sorted_link_numbers, (4081..=4120).collect::<Vec<u64>>());
+}
+
+#[test]
+fn sixty_thousand_names_keep_at_most_4096_links_and_their_text() {
+    let mut terminal_state = build_terminal_state(200, 4);
+    let mut painted_name_count = 0u64;
+    while painted_name_count < 60_000 {
+        let mut names_bytes = Vec::new();
+        for name_index in painted_name_count..painted_name_count + 20 {
+            let uri = format!("https://example.com/{name_index}");
+            names_bytes.extend(build_hyperlink_open_bytes(&uri));
+            names_bytes.extend_from_slice(format!("name{name_index:05}").as_bytes());
+            names_bytes.extend(build_hyperlink_close_bytes());
+            names_bytes.push(b' ');
+        }
+        process_terminal_bytes(&mut terminal_state, &names_bytes);
+        painted_name_count += 20;
+    }
+
+    assert!(
+        get_hyperlink_entry_count(&terminal_state)
+            <= usize::from(crate::style::MAX_HYPERLINK_ENTRY_COUNT),
+        "the table holds at most 4096 links"
+    );
+    // The live screen shows the last four rows of names, and each linked cell
+    // names the entry of its own name. Column 9 of each ten-column block is
+    // the space after the name, which carries no link.
+    for row_index in 0..4u16 {
+        for column_index in 0..200u16 {
+            let name_index = 59_920 + u64::from(row_index) * 20 + u64::from(column_index) / 10;
+            let is_space_after_name = column_index % 10 == 9;
+            let cell_hyperlink_id = get_cell_hyperlink_id(&terminal_state, row_index, column_index);
+            if is_space_after_name {
+                assert_eq!(cell_hyperlink_id, None, "({row_index}, {column_index})");
+                continue;
+            }
+            let hyperlink_id = cell_hyperlink_id
+                .unwrap_or_else(|| panic!("({row_index}, {column_index}) lost its link"));
+            assert_eq!(
+                get_hyperlink_entry(&terminal_state, hyperlink_id),
+                Some((format!("https://example.com/{name_index}"), name_index + 1)),
+                "({row_index}, {column_index})"
+            );
+        }
+    }
+    // A row whose link the sweep cleared keeps its text.
+    let first_row_text: String = terminal_state.scrollback.list_retained_lines()[0]
+        .list_row_cells()
+        .iter()
+        .map(Cell::get_character)
+        .collect();
+    let mut expected_first_row_text = String::new();
+    for name_index in 0..20u64 {
+        expected_first_row_text.push_str(&format!("name{name_index:05} "));
+    }
+    assert_eq!(first_row_text, expected_first_row_text);
+}
+
+#[test]
+fn the_sweep_keeps_the_open_link_and_the_saved_cursor_link() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    // A link the saved cursor alone holds: print it, save, then erase.
+    let mut input_bytes = build_hyperlink_open_bytes("https://saved.example");
+    input_bytes.push(b'a');
+    input_bytes.extend_from_slice(b"\x1b7");
+    input_bytes.extend_from_slice(b"\x1b[2J");
+    process_terminal_bytes(&mut terminal_state, &input_bytes);
+    let saved_hyperlink_id = terminal_state
+        .primary_cursor
+        .saved
+        .expect("DECSC saved a cursor")
+        .render
+        .style
+        .get_hyperlink_id()
+        .expect("the saved cursor holds a link");
+
+    // Fill the table with opens that print nothing, then force one more open.
+    // The saved link holds one entry already, and 4095 opens fill the table.
+    for open_index in 0..4095u64 {
+        let uri = format!("https://example.com/{open_index}");
+        let open_bytes = build_hyperlink_open_bytes(&uri);
+        process_terminal_bytes(&mut terminal_state, &open_bytes);
+    }
+    assert_eq!(terminal_state.hyperlink_table.get_free_id_count(), 0);
+    let open_hyperlink_id =
+        get_pen_hyperlink_id(&terminal_state).expect("the pen holds the last open link");
+    let sweep_open_bytes = build_hyperlink_open_bytes("https://sweep.example");
+    process_terminal_bytes(&mut terminal_state, &sweep_open_bytes);
+
+    assert_eq!(
+        get_hyperlink_entry(&terminal_state, saved_hyperlink_id),
+        Some((String::from("https://saved.example"), 1)),
+        "the sweep keeps the saved cursor's link"
+    );
+    assert_eq!(
+        get_hyperlink_entry(&terminal_state, open_hyperlink_id),
+        Some((String::from("https://example.com/4094"), 4096)),
+        "the sweep keeps the open link"
+    );
+    // DECRC restores the saved link, and the cell printed after it names it.
+    let mut restored_bytes = b"\x1b8".to_vec();
+    restored_bytes.push(b'b');
+    process_terminal_bytes(&mut terminal_state, &restored_bytes);
+    // DECRC also restores the position saved at column 1 of row 0.
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 0, 1),
+        Some(saved_hyperlink_id)
+    );
+    assert_eq!(get_terminal_glyph(&terminal_state, 0, 1), Some('b'));
+}
+
+#[test]
+fn osc8_refuses_a_uri_with_a_control_byte_the_reader_dropped() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    let mut opened_text = build_hyperlink_open_bytes("https://example.com");
+    opened_text.push(b'x');
+    opened_text.extend_from_slice(b"\x1b]8;;https://example.com/a\tb\x1b\\");
+    opened_text.push(b'y');
+    process_terminal_bytes(&mut terminal_state, &opened_text);
+
+    let opened_hyperlink_id =
+        get_cell_hyperlink_id(&terminal_state, 0, 0).expect("the first cell names its link");
+    assert_eq!(
+        list_hyperlink_entries(&terminal_state),
+        vec![(1, 1, String::from("https://example.com"))]
+    );
+    assert_eq!(
+        get_pen_hyperlink_id(&terminal_state),
+        None,
+        "the altered text closes the open link"
+    );
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 0, 1),
+        None,
+        "the cell after the altered text names no link"
+    );
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 0, 0),
+        Some(opened_hyperlink_id)
+    );
+}
+
+#[test]
+fn osc8_refuses_a_text_cancelled_by_can_or_sub() {
+    for cancel_byte in [0x18u8, 0x1a] {
+        let mut terminal_state = build_terminal_state(20, 2);
+        let mut opened_text = build_hyperlink_open_bytes("https://example.com");
+        opened_text.push(b'x');
+        opened_text.extend_from_slice(b"\x1b]8;;https://example.com/cancelled");
+        opened_text.push(cancel_byte);
+        opened_text.push(b'y');
+        process_terminal_bytes(&mut terminal_state, &opened_text);
+
+        let opened_hyperlink_id = get_cell_hyperlink_id(&terminal_state, 0, 0)
+            .unwrap_or_else(|| panic!("cancel byte {cancel_byte:#x}"));
+        assert_eq!(
+            list_hyperlink_entries(&terminal_state),
+            vec![(1, 1, String::from("https://example.com"))],
+            "cancel byte {cancel_byte:#x}"
+        );
+        assert_eq!(
+            get_pen_hyperlink_id(&terminal_state),
+            None,
+            "cancel byte {cancel_byte:#x} closes the open link"
+        );
+        assert_eq!(
+            get_cell_hyperlink_id(&terminal_state, 0, 1),
+            None,
+            "cancel byte {cancel_byte:#x} leaves the next cell in no link"
+        );
+        assert_eq!(
+            get_cell_hyperlink_id(&terminal_state, 0, 0),
+            Some(opened_hyperlink_id),
+            "cancel byte {cancel_byte:#x}"
+        );
+    }
+}
+
+#[test]
+fn osc_2_keeps_a_title_without_a_control_byte_the_reader_dropped() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    process_terminal_bytes(&mut terminal_state, b"\x1b]2;a\tb\x07");
+    assert_eq!(terminal_state.get_title(), Some("ab"));
+}
+
+#[test]
+fn a_sweep_that_removes_only_unnamed_entries_keeps_every_history_row() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    // A linked line that the next two lines push into the history.
+    let mut input_bytes = build_hyperlink_open_bytes("https://example.com/history");
+    input_bytes.extend_from_slice(b"first\r\nsecond\r\nthird");
+    process_terminal_bytes(&mut terminal_state, &input_bytes);
+    let history_row = terminal_state
+        .scrollback
+        .list_retained_lines()
+        .front()
+        .expect("the linked line is in the history")
+        .clone();
+
+    // Opens that print nothing fill the table; the pen names the last one.
+    for open_index in 0..4095u64 {
+        let uri = format!("https://example.com/{open_index}");
+        let open_bytes = build_hyperlink_open_bytes(&uri);
+        process_terminal_bytes(&mut terminal_state, &open_bytes);
+    }
+    assert_eq!(terminal_state.hyperlink_table.get_free_id_count(), 0);
+    let sweep_open_bytes = build_hyperlink_open_bytes("https://example.com/sweep");
+    process_terminal_bytes(&mut terminal_state, &sweep_open_bytes);
+
+    // The sweep removed only entries that no cell names, and it left every
+    // history row the snapshot it was.
+    assert!(
+        terminal_state.hyperlink_table.get_free_id_count() >= 1024,
+        "the sweep ran and left 1024 free ids"
+    );
+    let swept_history_row = terminal_state
+        .scrollback
+        .list_retained_lines()
+        .front()
+        .expect("the linked line is still in the history");
+    assert!(std::sync::Arc::ptr_eq(&history_row, swept_history_row));
+    assert_eq!(history_row.list_row_hyperlink_ids().len(), 1);
 }

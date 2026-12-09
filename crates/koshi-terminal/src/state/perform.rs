@@ -63,7 +63,7 @@ use self::motion::{find_next_tab_stop, find_previous_tab_stop};
 use self::notification::{
     apply_osc99_sequence, parse_osc777_notification, parse_osc9_notification,
 };
-use self::osc::{parse_osc133, parse_osc7_working_directory, Osc133, OscTextCommand};
+use self::osc::{parse_osc133, parse_osc7_working_directory, Osc133, OscText, OscTextCommand};
 use self::params::{
     get_cursor_coordinate, get_cursor_move_count, get_first_parameter_number,
     get_parameter_number_at,
@@ -960,10 +960,10 @@ impl vte::Perform for TerminalState {
     /// Handle an Operating System Command (OSC) sequence. A shell marker
     /// (OSC 133) is read from `osc_parameters`; `OSC 133 ; A` adds a
     /// [`ProgramStatusFact::PromptStarted`]. The window/icon title (OSC
-    /// 0/1/2), the working-directory report (OSC 7) and the desktop
-    /// notifications (OSC 9, OSC 777, OSC 99) take the oldest queued OSC text
-    /// (`apply_next_osc_text`). Any other OSC command, `OSC 7501` among
-    /// them, is ignored.
+    /// 0/1/2), the working-directory report (OSC 7), the hyperlink (OSC 8) and
+    /// the desktop notifications (OSC 9, OSC 777, OSC 99) take the oldest
+    /// queued OSC text (`apply_next_osc_text`). Any other OSC command,
+    /// `OSC 7501` among them, is ignored.
     fn osc_dispatch(&mut self, osc_parameters: &[&[u8]], _is_bell_terminated: bool) {
         // Any OSC ends a text run, so no following glyph folds into it, and a
         // following REP repeats nothing.
@@ -1133,19 +1133,34 @@ impl TerminalState {
     /// - `WorkingDirectory`: the text, parsed by
     ///   `parse_osc7_working_directory`, becomes the reported working
     ///   directory. A text that does not parse leaves the last one in place.
+    /// - `Hyperlink`: the link the text opens, joins or closes becomes the
+    ///   pen's link, and the cells printed after it carry it
+    ///   (`apply_osc8_hyperlink_text`). An altered text opens no link and
+    ///   closes the open one.
     /// - `Osc9Notification`, `Osc777Notification` and `Osc99Notification`:
     ///   the notification fact the text completes, if any, is added.
     ///
-    /// `Title` with `a;b;c` sets the title `a;b;c`.
+    /// `Title` with `a;b;c` sets the title `a;b;c`. An OSC 8 with no `;` holds
+    /// no argument bytes, and it still opens no link and closes the open one.
     fn apply_next_osc_text(&mut self) {
         let Some(osc_text) = self.osc_texts.pop_front() else {
             return;
         };
-        let Some(argument_bytes) = osc_text.argument_bytes else {
-            return;
-        };
-        let program_fact = match osc_text.osc_text_command {
-            OscTextCommand::Title => {
+        let OscText {
+            osc_text_command,
+            argument_bytes,
+            is_altered,
+        } = osc_text;
+        let program_fact = match (osc_text_command, argument_bytes) {
+            (OscTextCommand::Hyperlink, argument_bytes) => {
+                self.apply_osc8_hyperlink_text(
+                    argument_bytes.as_deref().unwrap_or_default(),
+                    is_altered,
+                );
+                None
+            }
+            (_, None) => None,
+            (OscTextCommand::Title, Some(argument_bytes)) => {
                 let title = Some(sanitize_reported_text(&String::from_utf8_lossy(
                     &argument_bytes,
                 )));
@@ -1155,7 +1170,7 @@ impl TerminalState {
                 }
                 None
             }
-            OscTextCommand::WorkingDirectory => {
+            (OscTextCommand::WorkingDirectory, Some(argument_bytes)) => {
                 if let Some(reported_working_directory) =
                     parse_osc7_working_directory(&argument_bytes)
                 {
@@ -1167,9 +1182,13 @@ impl TerminalState {
                 }
                 None
             }
-            OscTextCommand::Osc9Notification => parse_osc9_notification(&argument_bytes),
-            OscTextCommand::Osc777Notification => parse_osc777_notification(&argument_bytes),
-            OscTextCommand::Osc99Notification => {
+            (OscTextCommand::Osc9Notification, Some(argument_bytes)) => {
+                parse_osc9_notification(&argument_bytes)
+            }
+            (OscTextCommand::Osc777Notification, Some(argument_bytes)) => {
+                parse_osc777_notification(&argument_bytes)
+            }
+            (OscTextCommand::Osc99Notification, Some(argument_bytes)) => {
                 apply_osc99_sequence(&mut self.open_osc99_notification, &argument_bytes)
             }
         };

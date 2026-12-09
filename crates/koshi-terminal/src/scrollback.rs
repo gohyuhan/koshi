@@ -185,6 +185,22 @@ impl Scrollback {
         }
     }
 
+    /// Replace the retained row at `row_index` with `row_snapshot`, and keep
+    /// the byte total right. The pushed-line count does not change: no line was
+    /// pushed or evicted. A `row_index` past the last row changes nothing.
+    pub(crate) fn replace_retained_row(
+        &mut self,
+        row_index: usize,
+        row_snapshot: Arc<RowSnapshot>,
+    ) {
+        let Some(retained_row) = self.retained_lines.get_mut(row_index) else {
+            return;
+        };
+        self.retained_byte_count -= retained_row.compute_history_byte_count();
+        self.retained_byte_count += row_snapshot.compute_history_byte_count();
+        *retained_row = row_snapshot;
+    }
+
     /// Drop every retained row (xterm `CSI 3 J`, "erase saved lines") and zero
     /// `retained_byte_count`.
     /// [`get_total_pushed_line_count`](Self::get_total_pushed_line_count) keeps its value.

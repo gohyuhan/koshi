@@ -10,10 +10,11 @@
 //! 150 000 bytes leaves in three writes of 65 536, 65 536 and 18 928 bytes.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, IntoCrossterm, WindowSize};
 use ratatui::buffer::{Buffer, Cell, CellDiffOption, CellWidth};
@@ -28,6 +29,11 @@ use ratatui::style::{Color, Modifier};
 
 use koshi_core::display_width::compute_character_display_width;
 use koshi_core::geometry::Size;
+use koshi_renderer::render::hyperlink::{
+    format_hyperlink_open_sequence, format_hyperlink_written_id, split_linked_cell_symbol,
+    HYPERLINK_CLOSE_SEQUENCE,
+};
+use koshi_renderer::snapshot::RenderSnapshot;
 use koshi_renderer::DrawnRows;
 
 /// The most bytes one write to the terminal carries, and the most bytes a
@@ -93,6 +99,8 @@ pub(crate) struct TerminalOutput {
     /// The held bytes and the terminal, shared by every handle built from one
     /// [`TerminalOutput::from_terminal_sink`].
     held_terminal_output: Rc<RefCell<HeldTerminalOutput>>,
+    /// The URI each written link id of the frame being drawn names.
+    hyperlink_uri_by_written_id: Rc<RefCell<HashMap<String, Arc<str>>>>,
     /// Whether a flush through this handle writes nothing.
     is_flush_held: bool,
 }
@@ -107,6 +115,7 @@ impl TerminalOutput {
                 held_bytes: Vec::with_capacity(TERMINAL_OUTPUT_SLICE_BYTE_COUNT),
                 terminal_sink,
             })),
+            hyperlink_uri_by_written_id: Rc::new(RefCell::new(HashMap::new())),
             is_flush_held: false,
         }
     }
@@ -118,9 +127,47 @@ impl TerminalOutput {
     pub(crate) fn build_held_flush_output(&self) -> Self {
         Self {
             held_terminal_output: Rc::clone(&self.held_terminal_output),
+            hyperlink_uri_by_written_id: Rc::clone(&self.hyperlink_uri_by_written_id),
             is_flush_held: true,
         }
     }
+
+    /// Replace the URI written for each written link id of the frame drawn
+    /// next. A written id the map does not hold draws its glyph with no link.
+    pub(crate) fn set_hyperlink_uri_by_written_id(
+        &self,
+        hyperlink_uri_by_written_id: HashMap<String, Arc<str>>,
+    ) {
+        *self.hyperlink_uri_by_written_id.borrow_mut() = hyperlink_uri_by_written_id;
+    }
+
+    /// The handle to the URIs written for the frame drawn next.
+    fn get_hyperlink_uri_by_written_id(&self) -> Rc<RefCell<HashMap<String, Arc<str>>>> {
+        Rc::clone(&self.hyperlink_uri_by_written_id)
+    }
+}
+
+/// The URI each written link id of `render_snapshot` names: one entry over
+/// every pane's kept links, keyed by the id its cells draw.
+///
+/// Example: pane 4 at frame position 3, holding link number 17 toward
+/// `https://example.com`, gives the key `koshi-4-17`.
+pub(crate) fn build_hyperlink_uri_by_written_id(
+    render_snapshot: &RenderSnapshot,
+) -> HashMap<String, Arc<str>> {
+    let mut hyperlink_uri_by_written_id = HashMap::new();
+    for pane_snapshot in &render_snapshot.pane_snapshots {
+        for pane_hyperlink in &pane_snapshot.hyperlinks {
+            let Some(hyperlink_pane_number) = pane_snapshot.hyperlink_pane_number else {
+                continue;
+            };
+            hyperlink_uri_by_written_id.insert(
+                format_hyperlink_written_id(hyperlink_pane_number, pane_hyperlink.link_number),
+                Arc::clone(&pane_hyperlink.uri),
+            );
+        }
+    }
+    hyperlink_uri_by_written_id
 }
 
 impl Write for TerminalOutput {
@@ -181,6 +228,15 @@ impl Backend for TerminalOutputBackend {
     /// with no attribute and reset colors. The foreground, background and
     /// underline colors and the attributes are reset after the last cell.
     ///
+    /// The cells of one hyperlink form one run: the open sequence is written
+    /// once, when the run starts, then each cell writes its glyph alone while
+    /// the next cell is the next column of the same row in the same link. The
+    /// open sequence names the run's written id and the URI the output holds
+    /// for it. A written id the output holds no URI for writes its glyph with
+    /// no link. The close sequence is written before a `MoveTo`, before a cell
+    /// of another link or of no link, and before the resets. A frame with no
+    /// link writes the bytes it wrote before links existed.
+    ///
     /// The cells are written in the order of `cell_updates`, except the cells
     /// that follow a glyph and lie under it ([`is_cell_under_glyph`]): they
     /// are written before the glyph, and the cell after the glyph gets its
@@ -218,10 +274,25 @@ impl Backend for TerminalOutputBackend {
                 None => Some(glyph_update),
             }
         });
+        let hyperlink_uri_by_written_id = self.cell_output.get_hyperlink_uri_by_written_id();
+        let hyperlink_uri_by_written_id = hyperlink_uri_by_written_id.borrow();
+        let mut open_written_id: Option<&'a str> = None;
         for (column_index, row_index, cell) in ordered_cell_updates {
             let is_after_last_cell = last_position.is_some_and(|last_position| {
                 last_position.y == row_index && last_position.x.checked_add(1) == Some(column_index)
             });
+            let linked_cell = split_linked_cell_symbol(cell.symbol());
+            let continues_open_link = is_after_last_cell
+                && match (open_written_id, linked_cell) {
+                    (Some(open_written_id), Some((cell_written_id, _))) => {
+                        cell_written_id == open_written_id
+                    }
+                    _ => false,
+                };
+            if !continues_open_link && open_written_id.take().is_some() {
+                self.cell_output
+                    .write_all(HYPERLINK_CLOSE_SEQUENCE.as_bytes())?;
+            }
             if !is_after_last_cell {
                 queue!(self.cell_output, MoveTo(column_index, row_index))?;
             }
@@ -248,10 +319,27 @@ impl Backend for TerminalOutputBackend {
                 )?;
                 underline_color = cell.underline_color;
             }
-            queue!(self.cell_output, Print(cell.symbol()))?;
+            match linked_cell {
+                Some((cell_written_id, glyph)) => {
+                    if open_written_id.is_none() {
+                        if let Some(uri) = hyperlink_uri_by_written_id.get(cell_written_id) {
+                            let open_sequence =
+                                format_hyperlink_open_sequence(cell_written_id, uri);
+                            self.cell_output.write_all(open_sequence.as_bytes())?;
+                            open_written_id = Some(cell_written_id);
+                        }
+                    }
+                    queue!(self.cell_output, Print(glyph))?;
+                }
+                None => queue!(self.cell_output, Print(cell.symbol()))?,
+            }
             if find_uncertain_drawn_width(cell).is_some() {
                 last_position = None;
             }
+        }
+        if open_written_id.take().is_some() {
+            self.cell_output
+                .write_all(HYPERLINK_CLOSE_SEQUENCE.as_bytes())?;
         }
         queue!(
             self.cell_output,
@@ -313,6 +401,14 @@ fn is_cell_under_glyph(cell_update: (u16, u16, &Cell), glyph_update: (u16, u16, 
         && u32::from(column_index) < glyph_end_column_index
 }
 
+/// The glyph `symbol` draws: what follows a linked cell's symbol prefix, and
+/// the whole symbol for a cell in no link.
+///
+/// Example: `ESC ] 8 ; id=koshi-1-17 ESC \ x` gives `x`, and `x` gives `x`.
+fn get_drawn_glyph(symbol: &str) -> &str {
+    split_linked_cell_symbol(symbol).map_or(symbol, |(_, glyph)| glyph)
+}
+
 /// The most columns a terminal can draw the symbol of `cell` across, when a
 /// terminal can draw it across another number of columns than the cell's width
 /// ([`CellWidth::cell_width`]): the larger of that width and the sum of the
@@ -327,7 +423,7 @@ fn is_cell_under_glyph(cell_update: (u16, u16, &Cell), glyph_update: (u16, u16, 
 /// `Some(2)`. `🇯🇵` in a 2-column cell and `é` (`e` `U+0301`) in a 1-column
 /// cell give `None`.
 fn find_uncertain_drawn_width(cell: &Cell) -> Option<u16> {
-    let symbol = cell.symbol();
+    let symbol = get_drawn_glyph(cell.symbol());
     if symbol.chars().count() < 2 {
         return None;
     }

@@ -40,6 +40,8 @@ fn build_engine_pane_snapshot(
     let scrollback = terminal_state.get_scrollback();
     PaneSnapshot {
         pane_id,
+        hyperlink_pane_number: None,
+        hyperlinks: Vec::new(),
         pane_title: None,
         cursor_snapshot: CursorSnapshot {
             row_index,

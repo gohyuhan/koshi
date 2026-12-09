@@ -38,9 +38,10 @@ use crate::grid::row_snapshot::RowSnapshot;
 use crate::grid::state::{Cell, CellRowGrid, Grid, RowMetadata};
 use crate::scrollback::{CellRowScrollback, Scrollback, ScrollbackLimit};
 use crate::selection::TextView;
-use crate::style::Style;
+use crate::style::{HyperlinkId, Style};
 
 mod cursor;
+pub(crate) mod hyperlink;
 pub(crate) mod images;
 mod keyboard;
 mod modes;
@@ -51,6 +52,10 @@ mod screen;
 mod working_directory;
 
 pub(crate) use cursor::{Cursor, SavedCursor};
+pub(crate) use hyperlink::HyperlinkTable;
+pub use hyperlink::{
+    HyperlinkSnapshot, MAX_HYPERLINK_PROGRAM_ID_BYTE_COUNT, MAX_HYPERLINK_URI_BYTE_COUNT,
+};
 pub(crate) use images::SixelImageSource;
 pub use images::{ImagePlacement, ImagePlacementError, ImagePlacementId};
 pub(crate) use keyboard::KeyboardStack;
@@ -305,6 +310,10 @@ pub struct TerminalState {
     /// oldest. The resume file does not carry them: a state read back holds
     /// none.
     osc_texts: VecDeque<OscText>,
+    /// The pane's hyperlink entries, shared by both screens and the scrollback.
+    /// A cell names its entry by the id in its style, and the pen holds the open
+    /// link.
+    hyperlink_table: HyperlinkTable,
     /// Lines that have scrolled off the top of the primary screen.
     scrollback: Scrollback,
     /// Primary screen's DECSTBM scroll-region margins, 0-based inclusive
@@ -369,6 +378,7 @@ struct TerminalStateSerializeFields<'a> {
     title: &'a Option<String>,
     reported_working_directory: &'a Option<ReportedWorkingDirectory>,
     shell_integration_state: ShellIntegrationState,
+    hyperlink_table: &'a HyperlinkTable,
     scrollback: &'a Scrollback,
     primary_scroll_region: &'a Option<(u16, u16)>,
     alternate_scroll_region: &'a Option<(u16, u16)>,
@@ -446,6 +456,7 @@ impl Serialize for TerminalState {
             title: &self.title,
             reported_working_directory: &self.reported_working_directory,
             shell_integration_state: self.shell_integration_state,
+            hyperlink_table: &self.hyperlink_table,
             scrollback: &self.scrollback,
             primary_scroll_region: &self.primary_scroll_region,
             alternate_scroll_region: &self.alternate_scroll_region,
@@ -482,6 +493,7 @@ struct TerminalStateFields {
     title: Option<String>,
     reported_working_directory: Option<ReportedWorkingDirectory>,
     shell_integration_state: ShellIntegrationState,
+    hyperlink_table: HyperlinkTable,
     scrollback: Scrollback,
     primary_scroll_region: Option<(u16, u16)>,
     alternate_scroll_region: Option<(u16, u16)>,
@@ -516,6 +528,7 @@ struct RawTerminalStateFields {
     title: Option<String>,
     reported_working_directory: Option<ReportedWorkingDirectory>,
     shell_integration_state: ShellIntegrationState,
+    hyperlink_table: HyperlinkTable,
     scrollback: Scrollback,
     primary_scroll_region: Option<(u16, u16)>,
     alternate_scroll_region: Option<(u16, u16)>,
@@ -611,6 +624,7 @@ enum RawTerminalStateField {
     Title,
     ReportedWorkingDirectory,
     ShellIntegrationState,
+    HyperlinkTable,
     Scrollback,
     PrimaryScrollRegion,
     AlternateScrollRegion,
@@ -664,6 +678,7 @@ impl<'de> Deserialize<'de> for RawTerminalStateField {
                     "title" => RawTerminalStateField::Title,
                     "reported_working_directory" => RawTerminalStateField::ReportedWorkingDirectory,
                     "shell_integration_state" => RawTerminalStateField::ShellIntegrationState,
+                    "hyperlink_table" => RawTerminalStateField::HyperlinkTable,
                     "scrollback" => RawTerminalStateField::Scrollback,
                     "primary_scroll_region" => RawTerminalStateField::PrimaryScrollRegion,
                     "alternate_scroll_region" => RawTerminalStateField::AlternateScrollRegion,
@@ -736,6 +751,7 @@ impl<'de> Visitor<'de> for RawTerminalStateVisitor<'_> {
         let mut title = None;
         let mut reported_working_directory = None;
         let mut shell_integration_state = None;
+        let mut hyperlink_table = None;
         let mut scrollback = None;
         let mut primary_scroll_region = None;
         let mut alternate_scroll_region = None;
@@ -904,6 +920,12 @@ impl<'de> Visitor<'de> for RawTerminalStateVisitor<'_> {
                     }
                     shell_integration_state = Some(map_access.next_value()?);
                 }
+                RawTerminalStateField::HyperlinkTable => {
+                    if hyperlink_table.is_some() {
+                        return Err(serde::de::Error::duplicate_field("hyperlink_table"));
+                    }
+                    hyperlink_table = Some(map_access.next_value()?);
+                }
                 RawTerminalStateField::Scrollback => {
                     if scrollback.is_some() {
                         return Err(serde::de::Error::duplicate_field("scrollback"));
@@ -1019,6 +1041,8 @@ impl<'de> Visitor<'de> for RawTerminalStateVisitor<'_> {
                 .ok_or_else(|| serde::de::Error::missing_field("reported_working_directory"))?,
             shell_integration_state: shell_integration_state
                 .ok_or_else(|| serde::de::Error::missing_field("shell_integration_state"))?,
+            hyperlink_table: hyperlink_table
+                .ok_or_else(|| serde::de::Error::missing_field("hyperlink_table"))?,
             scrollback: scrollback.ok_or_else(|| serde::de::Error::missing_field("scrollback"))?,
             primary_scroll_region: primary_scroll_region
                 .ok_or_else(|| serde::de::Error::missing_field("primary_scroll_region"))?,
@@ -1121,6 +1145,7 @@ impl TerminalStateFields {
             title: serialized_terminal_state.title,
             reported_working_directory: serialized_terminal_state.reported_working_directory,
             shell_integration_state: serialized_terminal_state.shell_integration_state,
+            hyperlink_table: serialized_terminal_state.hyperlink_table,
             scrollback: serialized_terminal_state.scrollback,
             primary_scroll_region: serialized_terminal_state.primary_scroll_region,
             alternate_scroll_region: serialized_terminal_state.alternate_scroll_region,
@@ -1212,6 +1237,7 @@ impl TerminalState {
         }
         validate_alternate_screen(&fields).map_err(serde::de::Error::custom)?;
         images::validate_image_state(&fields).map_err(serde::de::Error::custom)?;
+        validate_hyperlink_state(&fields).map_err(serde::de::Error::custom)?;
 
         let mut terminal_state = TerminalState {
             native_images: Vec::new(),
@@ -1238,6 +1264,7 @@ impl TerminalState {
             is_title_changed: false,
             is_working_directory_changed: false,
             shell_integration_state: fields.shell_integration_state,
+            hyperlink_table: fields.hyperlink_table,
             program_facts: Vec::new(),
             open_osc99_notification: None,
             osc_texts: VecDeque::new(),
@@ -1258,6 +1285,73 @@ impl TerminalState {
             .map_err(serde::de::Error::custom)?;
         Ok(terminal_state)
     }
+}
+
+/// Checks that every hyperlink id a stored cell, scrollback row, pen or saved
+/// cursor names is an entry of the stored link table.
+///
+/// A scrollback row is read through its style table, which decodes no cell.
+///
+/// # Errors
+/// `"hyperlink id <n> is not in the link table"` names the id that has no
+/// entry.
+fn validate_hyperlink_state(fields: &TerminalStateFields) -> Result<(), String> {
+    for row_cells in fields.primary.list_row_cells() {
+        validate_hyperlink_style_in_cells(row_cells, &fields.hyperlink_table)?;
+    }
+    if let Some(alternate_grid) = fields.alternate.get_allocated_grid() {
+        for row_cells in alternate_grid.list_row_cells() {
+            validate_hyperlink_style_in_cells(row_cells, &fields.hyperlink_table)?;
+        }
+    }
+    for retained_line in fields.scrollback.list_retained_lines() {
+        for hyperlink_id in retained_line.list_row_hyperlink_ids() {
+            validate_hyperlink_id(hyperlink_id, &fields.hyperlink_table)?;
+        }
+    }
+    for style in [fields.primary_render.style, fields.alternate_render.style] {
+        validate_hyperlink_style(style, &fields.hyperlink_table)?;
+    }
+    for cursor in [&fields.primary_cursor, &fields.alternate_cursor] {
+        if let Some(saved_cursor) = &cursor.saved {
+            validate_hyperlink_style(saved_cursor.render.style, &fields.hyperlink_table)?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks that every cell of `row_cells` names a hyperlink of
+/// `hyperlink_table` or none.
+fn validate_hyperlink_style_in_cells(
+    row_cells: &[Cell],
+    hyperlink_table: &HyperlinkTable,
+) -> Result<(), String> {
+    for cell in row_cells {
+        validate_hyperlink_style(cell.get_style(), hyperlink_table)?;
+    }
+    Ok(())
+}
+
+/// Checks that `style` names a hyperlink of `hyperlink_table` or none.
+fn validate_hyperlink_style(style: Style, hyperlink_table: &HyperlinkTable) -> Result<(), String> {
+    let Some(hyperlink_id) = style.get_hyperlink_id() else {
+        return Ok(());
+    };
+    validate_hyperlink_id(hyperlink_id, hyperlink_table)
+}
+
+/// Checks that `hyperlink_id` is an entry of `hyperlink_table`.
+fn validate_hyperlink_id(
+    hyperlink_id: HyperlinkId,
+    hyperlink_table: &HyperlinkTable,
+) -> Result<(), String> {
+    if hyperlink_table.get_entry(hyperlink_id).is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "hyperlink id {} is not in the link table",
+        hyperlink_id.get_number()
+    ))
 }
 
 /// Checks that a stored alternate screen with no grid is not the active
@@ -1434,6 +1528,7 @@ impl TerminalState {
             program_facts: Vec::new(),
             open_osc99_notification: None,
             osc_texts: VecDeque::new(),
+            hyperlink_table: HyperlinkTable::new(),
             scrollback: Scrollback::from_scrollback_limit(scrollback_limit),
             primary_scroll_region: None,
             alternate_scroll_region: None,

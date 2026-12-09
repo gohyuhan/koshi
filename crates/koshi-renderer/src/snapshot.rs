@@ -29,7 +29,7 @@
 //! floating pane it moves. The session stores none of them.
 
 use std::collections::HashSet;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use koshi_config::types::ToastPosition;
@@ -60,6 +60,7 @@ use koshi_terminal::graphics::{
 use koshi_terminal::grid::row_snapshot::RowSnapshot;
 use koshi_terminal::grid::state::{Cell, Grid};
 use koshi_terminal::state::{CursorShape, ImagePlacement, ImagePlacementId};
+use koshi_terminal::style::HyperlinkId;
 
 use crate::file_upload_card::FileUploadCard;
 use crate::hit_test::{compute_frame_pane_area, compute_viewport_area};
@@ -1627,6 +1628,10 @@ pub struct PaneSnapshot {
     /// The pane this content belongs to, matched to a [`PaneSlot`] or a
     /// [`FloatingPaneSlot`] by id.
     pub pane_id: PaneId,
+    /// The number this client gives the pane in its written link ids, or `None`
+    /// in a snapshot the server builds, which draws the pane's cells with no
+    /// link. The client sets `Some` on every snapshot it builds.
+    pub hyperlink_pane_number: Option<NonZeroU32>,
     /// The pane's resolved display title: on the alternate screen the running
     /// app's OSC 0/1/2 title; on the primary screen the shell's OSC 7 working
     /// directory (`~`-shortened), falling back to the OSC title. `None` when
@@ -1641,6 +1646,10 @@ pub struct PaneSnapshot {
     /// viewer can hold the rectangle before its image record arrives. Their
     /// anchors use the same pane-local rows and columns as `terminal_grid_view`.
     pub image_placement_snapshots: Vec<ImagePlacementSnapshot>,
+    /// The hyperlinks the visible rows name, top row first and left to right,
+    /// each once. Empty when the pane shows no link, or when no entry fit the
+    /// frame's byte budget.
+    pub hyperlinks: Vec<PaneHyperlink>,
     /// Whether the whole screen is in reverse video (DECSCNM): the renderer
     /// swaps the default foreground and background for every cell.
     pub is_reverse_video: bool,
@@ -1687,6 +1696,7 @@ impl PaneSnapshot {
     pub fn from_empty_pane(pane_id: PaneId) -> Self {
         Self {
             pane_id,
+            hyperlink_pane_number: None,
             pane_title: None,
             cursor_snapshot: CursorSnapshot {
                 row_index: 0,
@@ -1697,6 +1707,7 @@ impl PaneSnapshot {
             },
             terminal_grid_view: None,
             image_placement_snapshots: Vec::new(),
+            hyperlinks: Vec::new(),
             is_reverse_video: false,
             mouse_tracking: MouseTracking::Off,
             is_alternate_scroll_enabled: false,
@@ -1708,6 +1719,32 @@ impl PaneSnapshot {
             scrollback_metadata: ScrollbackMetadata {
                 retained_line_count: 0,
             },
+        }
+    }
+}
+
+/// One hyperlink that a pane's visible rows name: the id the pane's cells
+/// carry, the number the client writes, and the target.
+///
+/// Example: a pane showing the eight linked cells of `notes.md` holds one
+/// entry with link number 17 and the URI `file://host/home/user/project/notes.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneHyperlink {
+    /// The id the pane's cells carry in their style.
+    pub hyperlink_id: HyperlinkId,
+    /// The entry's link number in the pane.
+    pub link_number: u64,
+    /// The link target.
+    pub uri: Arc<str>,
+}
+
+impl From<koshi_terminal::state::HyperlinkSnapshot> for PaneHyperlink {
+    /// The same entry, in the form the renderer draws from.
+    fn from(hyperlink_snapshot: koshi_terminal::state::HyperlinkSnapshot) -> Self {
+        PaneHyperlink {
+            hyperlink_id: hyperlink_snapshot.hyperlink_id,
+            link_number: hyperlink_snapshot.link_number,
+            uri: hyperlink_snapshot.uri,
         }
     }
 }

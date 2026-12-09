@@ -450,8 +450,8 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// `is_recovery_notice_visible`. A format 4 session gets a queue in a
 /// new epoch, which holds one `Error` entry when its
 /// `is_recovery_notice_visible` was `true`, and is empty otherwise. Formats 4
-/// through 6 use the declared field names in the saved records. Formats 1
-/// through 5 pass through the ordered migration steps before they are restored.
+/// through 7 use the declared field names in the saved records. Formats 1
+/// through 6 pass through the ordered migration steps before they are restored.
 ///
 /// The build being installed states which format it writes. The running server
 /// reads that answer before it commits to the swap.
@@ -461,10 +461,15 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// split distributes. A format 5 and older weight's offset, in cells, is
 /// converted at the size the tab was last drawn at. Format 6 also stores each pane state's
 /// `last_printed_character`.
+///
+/// Format 7 adds each pane state's hyperlink table, and a 2-byte hyperlink id
+/// in the style of every cell that a program linked. A pane state of format 6
+/// or older comes back with an empty table, and every cell of it comes back in
+/// no link.
 pub const RESUME_FORMAT: Surface = Surface {
     surface_name: "resume file format",
     minimum_version: 1,
-    maximum_version: 6,
+    maximum_version: 7,
     released_version: Some(6),
 };
 

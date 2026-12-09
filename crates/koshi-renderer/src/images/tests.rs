@@ -78,6 +78,8 @@ fn build_render_snapshot(
     };
     let pane_snapshot = PaneSnapshot {
         pane_id,
+        hyperlink_pane_number: None,
+        hyperlinks: Vec::new(),
         pane_title: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,

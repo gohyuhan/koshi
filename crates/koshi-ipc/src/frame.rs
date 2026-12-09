@@ -40,6 +40,9 @@ pub const MAX_FRAME_IMAGE_TRANSFER_BYTE_COUNT: u64 = 67_108_864;
 /// ([`image_chunk`](crate::image_chunk)).
 pub const MAX_FRAME_IMAGE_CHUNK_BYTE_COUNT: usize = 1_048_576;
 
+/// The most URI bytes one frame's hyperlinks carry over all its panes: 1 MiB.
+pub const MAX_FRAME_HYPERLINK_BYTE_COUNT: usize = 1_048_576;
+
 /// The most image transfers a client accepts after one painted update:
 /// 4096.
 pub const MAX_FRAME_IMAGE_TRANSFER_COUNT: usize = 4_096;
@@ -748,6 +751,10 @@ pub struct FramePane {
     /// visible window. Empty when the pane has no image to draw.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_placement_snapshots: Vec<FrameImagePlacement>,
+    /// The hyperlinks this pane's visible rows name, top row first and left to
+    /// right, each once. Empty when the pane shows no link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hyperlinks: Vec<FrameHyperlink>,
     /// Whether the whole screen is in reverse video (DECSCNM): the client swaps
     /// the default foreground and background for every cell.
     pub is_reverse_video: bool,
@@ -772,6 +779,23 @@ pub struct FramePane {
     /// Whether the pane waits for a person. A frame without it fails to
     /// decode.
     pub is_waiting: bool,
+}
+
+/// One hyperlink that a pane's rows name: the id the pane's cells carry, the
+/// number the client writes into its own terminal, and the target.
+///
+/// The client keeps an entry only when `hyperlink_id` is 1 to 4096 and `uri`
+/// is 1 to 2083 bytes of printable ASCII. Example: a pane whose cells carry id
+/// 3 in link number 17 of `https://example.com` sends
+/// `{hyperlink_id: 3, link_number: 17, uri: "https://example.com"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameHyperlink {
+    /// The id the pane's cells carry in their style.
+    pub hyperlink_id: u16,
+    /// The entry's link number in the pane.
+    pub link_number: u64,
+    /// The link target.
+    pub uri: String,
 }
 
 /// Which cells of a pane are highlighted this frame, as a column range per

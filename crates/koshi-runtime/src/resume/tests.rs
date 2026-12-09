@@ -3741,7 +3741,7 @@ fn a_carried_session_with_its_client_comes_back_whole() {
             read_resume_body(read_header.resume_format, &raw_body).expect("read the body back");
 
         assert_eq!(read_header.resume_format, RESUME_FORMAT);
-        assert_eq!(RESUME_FORMAT, 6);
+        assert_eq!(RESUME_FORMAT, 7);
         let resumed_session = &read_body.session_by_id[&session_id];
         assert_eq!(resumed_session.session_id, session_id);
         let resumed_client = resumed_session
@@ -4172,5 +4172,168 @@ fn rename_json_object_keys(
             has_renamed_key
         }
         _ => false,
+    }
+}
+
+/// A carried pane state whose screen holds the eight linked cells of the
+/// specification's example, then one blank row.
+fn build_linked_carried_pane_state() -> CarriedPaneState {
+    let mut terminal_engine = koshi_terminal::engine::TerminalEngine::from_pty_size(PtySize {
+        column_count: 80,
+        row_count: 2,
+    });
+    let device_query_replies = terminal_engine.process_pty_output(
+        b"\x1b]8;;file://host/home/user/project/notes.md\x1b\\notes.md\x1b]8;;\x1b\\",
+    );
+    assert_eq!(device_query_replies, Vec::<u8>::new());
+    CarriedPaneState {
+        terminal_state: terminal_engine.into_terminal_state(),
+        undecoded_bytes: Vec::new(),
+        graphics_events: Vec::new(),
+        graphics_transport: None,
+        synchronized_output: None,
+    }
+}
+
+/// The hyperlink entries the visible rows of `terminal_state` name.
+fn list_visible_hyperlink_entries(
+    terminal_state: &TerminalState,
+) -> Vec<koshi_terminal::state::HyperlinkSnapshot> {
+    let row_snapshots: Vec<Arc<koshi_terminal::grid::row_snapshot::RowSnapshot>> = terminal_state
+        .get_active_grid()
+        .list_row_snapshots()
+        .collect();
+    terminal_state.list_hyperlink_entries_for_rows(&row_snapshots)
+}
+
+/// The set of hyperlink ids the cells of `terminal_state`'s active screen name.
+fn list_named_hyperlink_ids(terminal_state: &TerminalState) -> Vec<u16> {
+    let mut hyperlink_ids = Vec::new();
+    for row_cells in terminal_state.get_active_grid().list_row_cells() {
+        for cell in row_cells {
+            if let Some(hyperlink_id) = cell.get_style().get_hyperlink_id() {
+                hyperlink_ids.push(hyperlink_id.get_number());
+            }
+        }
+    }
+    hyperlink_ids
+}
+
+#[test]
+fn a_pane_state_round_trips_its_hyperlink_table_and_its_linked_cells() {
+    let carried_pane_state = build_linked_carried_pane_state();
+    let named_hyperlink_ids = list_named_hyperlink_ids(&carried_pane_state.terminal_state);
+    assert_eq!(named_hyperlink_ids, vec![1u16; 8]);
+    let pane_state_json =
+        serde_json::to_value(&carried_pane_state).expect("the pane state encodes");
+
+    let restored_carried_pane_state: CarriedPaneState =
+        serde_json::from_value(pane_state_json).expect("the pane state reads back");
+    assert_eq!(
+        list_named_hyperlink_ids(&restored_carried_pane_state.terminal_state),
+        vec![1u16; 8]
+    );
+    assert_eq!(
+        list_visible_hyperlink_entries(&restored_carried_pane_state.terminal_state),
+        vec![koshi_terminal::state::HyperlinkSnapshot {
+            hyperlink_id: koshi_terminal::style::HyperlinkId::from_number(1).expect("1 is an id"),
+            link_number: 1,
+            uri: Arc::from("file://host/home/user/project/notes.md"),
+        }]
+    );
+}
+
+/// Remove every hyperlink field from `json_value`: the link table of a pane
+/// state and the link id of a cell style. A build without hyperlinks writes
+/// neither.
+fn remove_hyperlink_fields(json_value: &mut serde_json::Value) {
+    match json_value {
+        serde_json::Value::Object(fields) => {
+            fields.remove("hyperlink_table");
+            fields.remove("hyperlink_id");
+            for field_value in fields.values_mut() {
+                remove_hyperlink_fields(field_value);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                remove_hyperlink_fields(item);
+            }
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
+    }
+}
+
+/// Every carried pane's screen text, ascending by pane id.
+fn list_pane_screen_texts(resume_body: &ResumeBody) -> Vec<(PaneId, String)> {
+    let mut pane_screen_texts: Vec<(PaneId, String)> = resume_body
+        .carried_pane_state_by_pane_id
+        .iter()
+        .map(|(pane_id, carried_pane_state)| {
+            (
+                *pane_id,
+                get_joined_screen_text(&carried_pane_state.terminal_state),
+            )
+        })
+        .collect();
+    pane_screen_texts.sort_unstable_by_key(|(pane_id, _)| *pane_id);
+    pane_screen_texts
+}
+
+#[test]
+fn a_format_six_resume_body_reads_back_with_its_text_and_an_empty_link_table() {
+    // The build's own body, holding plain screens and no link on any cell.
+    let resume_test_directory = TempDir::new().expect("create temp dir");
+    let resume_file_path = resume_test_directory.path().join("session.resume");
+    let mut populated_server = build_populated_server();
+    let session_id = populated_server.session_id;
+    let carried_pty_panes = build_carried_pty_panes(&populated_server.server, session_id);
+    let (resume_header, resume_body) = populated_server
+        .server
+        .carry_out(&carried_pty_panes)
+        .expect("a session to carry");
+    for carried_pane_state in resume_body.carried_pane_state_by_pane_id.values() {
+        assert_eq!(
+            list_visible_hyperlink_entries(&carried_pane_state.terminal_state),
+            Vec::new(),
+            "no pane of the populated server holds a link"
+        );
+    }
+    let expected_pane_screen_texts = list_pane_screen_texts(&resume_body);
+    write_resume_file(&resume_file_path, &resume_header, &resume_body)
+        .expect("write the resume file");
+
+    // The same whole file, written as a build without hyperlinks writes it: a
+    // format 6 header, and no link table in any pane state.
+    let mut resume_file_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&resume_file_path).expect("read the file"))
+            .expect("the resume file is JSON");
+    resume_file_json["header"]["resume_format"] = serde_json::json!(6);
+    remove_hyperlink_fields(&mut resume_file_json);
+    std::fs::write(
+        &resume_file_path,
+        serde_json::to_vec(&resume_file_json).expect("the format 6 file encodes"),
+    )
+    .expect("write the format 6 file");
+
+    let (read_header, raw_body) =
+        read_resume_header(&resume_file_path).expect("the format 6 header reads");
+    assert_eq!(read_header.resume_format, 6);
+    let read_body =
+        read_resume_body(read_header.resume_format, &raw_body).expect("the format 6 body reads");
+
+    // Each pane comes back with its exact text and an empty link table.
+    assert_eq!(
+        list_pane_screen_texts(&read_body),
+        expected_pane_screen_texts
+    );
+    for carried_pane_state in read_body.carried_pane_state_by_pane_id.values() {
+        assert_eq!(
+            list_visible_hyperlink_entries(&carried_pane_state.terminal_state),
+            Vec::new()
+        );
     }
 }

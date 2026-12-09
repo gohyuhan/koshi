@@ -874,7 +874,7 @@ fn migrate_previous_pane_state(
 ) -> Result<CarriedPaneState, StorageError> {
     if source_resume_format >= OLDEST_FORMAT_WITH_CURRENT_TERMINAL_STATE {
         let pane_state_bytes =
-            add_last_printed_character_to_pane_state(raw_pane_state.get(), pane_id_text)?;
+            add_missing_terminal_state_fields_to_pane_state(raw_pane_state.get(), pane_id_text)?;
         return serde_json::from_slice::<ResumeFormat5CarriedPaneState>(&pane_state_bytes)
             .map(ResumeFormat5CarriedPaneState::into_carried_pane_state)
             .map_err(|parse_error| {
@@ -885,7 +885,7 @@ fn migrate_previous_pane_state(
     }
     if source_resume_format >= OLDEST_FORMAT_WITH_CURRENT_PANE_FIELDS {
         let pane_state_bytes =
-            add_last_printed_character_to_pane_state(raw_pane_state.get(), pane_id_text)?;
+            add_missing_terminal_state_fields_to_pane_state(raw_pane_state.get(), pane_id_text)?;
         return serde_json::from_slice::<ResumeFormat4CarriedPaneState>(&pane_state_bytes)
             .map(ResumeFormat4CarriedPaneState::into_carried_pane_state)
             .map_err(|parse_error| {
@@ -966,7 +966,7 @@ fn migrate_previous_pane_json(
             "body.carried_pane_state_by_pane_id.{pane_id_text} is missing"
         ))
     })?;
-    insert_last_printed_character(migrated_pane, pane_id_text)?;
+    insert_missing_terminal_state_fields(migrated_pane, pane_id_text)?;
     let mut migrated_pane_bytes = Vec::new();
     write_migrated_json(
         &mut migrated_pane_bytes,
@@ -978,9 +978,10 @@ fn migrate_previous_pane_json(
     Ok(migrated_pane_bytes)
 }
 
-/// Reads a pane state written before resume format 6, adds the last printed
-/// character that format 6 carries, and writes the state back as JSON bytes.
-fn add_last_printed_character_to_pane_state(
+/// Reads a pane state written before resume format 7, adds the last printed
+/// character that format 6 carries and the hyperlink table that format 7
+/// carries, and writes the state back as JSON bytes.
+fn add_missing_terminal_state_fields_to_pane_state(
     raw_pane_state: &str,
     pane_id_text: &str,
 ) -> Result<Vec<u8>, StorageError> {
@@ -989,7 +990,7 @@ fn add_last_printed_character_to_pane_state(
         .map_err(|parse_error| {
             build_invalid_resume_error(format!("pane {pane_id_text} is unreadable: {parse_error}"))
         })?;
-    insert_last_printed_character(&mut pane_state_json, pane_id_text)?;
+    insert_missing_terminal_state_fields(&mut pane_state_json, pane_id_text)?;
     let mut pane_state_bytes = Vec::new();
     write_migrated_json(
         &mut pane_state_bytes,
@@ -1001,9 +1002,10 @@ fn add_last_printed_character_to_pane_state(
     Ok(pane_state_bytes)
 }
 
-/// Adds the last printed character that resume format 6 carries to the
-/// terminal state of `pane_state`, when that state holds none.
-fn insert_last_printed_character(
+/// Adds the fields a newer format carries to the terminal state of
+/// `pane_state`, when that state holds them not: the last printed character
+/// that format 6 carries, and the empty hyperlink table that format 7 carries.
+fn insert_missing_terminal_state_fields(
     pane_state: &mut Value,
     pane_id_text: &str,
 ) -> Result<(), StorageError> {
@@ -1018,6 +1020,9 @@ fn insert_last_printed_character(
     terminal_state_object
         .entry("last_printed_character".to_string())
         .or_insert(Value::Null);
+    terminal_state_object
+        .entry("hyperlink_table".to_string())
+        .or_insert(serde_json::json!({"entries": [], "next_link_number": 1}));
     Ok(())
 }
 
@@ -1062,8 +1067,10 @@ fn write_migrated_json(
 /// notification queue and each tab's `solved_tab_size`, and removes each pane
 /// record's `lifecycle` and `close_policy`. Step 5 converts each session's
 /// floating members, tabs and client views, and each saved view, to format 6
-/// ([`migrate_resume_five_to_six`]). A body saved at format 3 also gets the
-/// step-2 fields before step 3. Steps 2 and 4 add only the fields that are
+/// ([`migrate_resume_five_to_six`]). Step 6 changes nothing in the session
+/// body: format 7 adds each pane state's hyperlink table, which
+/// [`migrate_previous_pane_state`] inserts. A body saved at format 3 also gets
+/// the step-2 fields before step 3. Steps 2 and 4 add only the fields that are
 /// missing.
 ///
 /// # Errors
@@ -1084,6 +1091,7 @@ fn apply_resume_migrations(
             }
             4 => migrate_resume_four_to_five(resume_body)?,
             5 => migrate_resume_five_to_six(resume_body)?,
+            6 => {}
             _ => {
                 return Err(build_invalid_resume_error(format!(
                     "no resume migration from format {migration_format}"

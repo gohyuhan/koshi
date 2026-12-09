@@ -1,10 +1,70 @@
-//! Cell foreground/background colors and boolean text attributes set by SGR
-//! (Select Graphic Rendition) escape codes such as `ESC[1m` for bold. `Style`
-//! stores the pen state applied to each printed character until it changes.
+//! Cell foreground/background colors, boolean text attributes set by SGR
+//! (Select Graphic Rendition) escape codes such as `ESC[1m` for bold, and the
+//! hyperlink a cell belongs to. `Style` stores the pen state applied to each
+//! printed character until it changes.
 
 use std::fmt;
+use std::num::NonZeroU16;
 
 use serde::{Deserialize, Deserializer, Serialize};
+
+/// The most hyperlink entries one pane's link table holds, and the highest
+/// [`HyperlinkId`] number a cell can name: 4096.
+pub const MAX_HYPERLINK_ENTRY_COUNT: u16 = 4096;
+
+/// The identity of one hyperlink entry in a pane's link table, `1` through
+/// [`MAX_HYPERLINK_ENTRY_COUNT`]. A style with no link holds `None` in the
+/// hyperlink id field.
+///
+/// The stored form is the bare number. A number outside the range is refused
+/// with the message `"hyperlink id <n> is outside the 1 to 4096 range"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HyperlinkId(NonZeroU16);
+
+impl HyperlinkId {
+    /// The id `hyperlink_id_number` names, or `None` for `0` and for a number
+    /// above [`MAX_HYPERLINK_ENTRY_COUNT`].
+    #[must_use]
+    pub fn from_number(hyperlink_id_number: u16) -> Option<Self> {
+        NonZeroU16::new(hyperlink_id_number)
+            .filter(|hyperlink_id_number| hyperlink_id_number.get() <= MAX_HYPERLINK_ENTRY_COUNT)
+            .map(Self)
+    }
+
+    /// The number this id names, `1` through [`MAX_HYPERLINK_ENTRY_COUNT`].
+    #[must_use]
+    pub fn get_number(self) -> u16 {
+        self.0.get()
+    }
+}
+
+impl Serialize for HyperlinkId {
+    fn serialize<SerializerType>(
+        &self,
+        serializer: SerializerType,
+    ) -> Result<SerializerType::Ok, SerializerType::Error>
+    where
+        SerializerType: serde::Serializer,
+    {
+        serializer.serialize_u16(self.get_number())
+    }
+}
+
+impl<'de> Deserialize<'de> for HyperlinkId {
+    fn deserialize<DeserializerType>(
+        deserializer: DeserializerType,
+    ) -> Result<Self, DeserializerType::Error>
+    where
+        DeserializerType: Deserializer<'de>,
+    {
+        let hyperlink_id_number = u16::deserialize(deserializer)?;
+        Self::from_number(hyperlink_id_number).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "hyperlink id {hyperlink_id_number} is outside the 1 to {MAX_HYPERLINK_ENTRY_COUNT} range"
+            ))
+        })
+    }
+}
 
 /// The visual style of a single cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -18,13 +78,21 @@ pub struct Style {
     /// Underline color (SGR `58`). `None`, the default restored by SGR `59`,
     /// follows the foreground color.
     underline_color: Option<Color>,
+    /// The hyperlink this style's cells belong to, or `None` for a style that
+    /// carries no link. An OSC 8 open sets it on the pen, SGR `0` and a bare
+    /// `CSI m` keep it, and RIS and DECSTR close it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hyperlink_id: Option<HyperlinkId>,
 }
 
 impl Style {
     /// Reset the pen to terminal defaults: default colors, no attributes, and
-    /// no underline color (SGR `0`).
+    /// no underline color (SGR `0`). The open hyperlink stays: a style in
+    /// `a`'s link that then reads `ESC[0m` keeps `a`'s link.
     pub fn clear_style(&mut self) {
+        let hyperlink_id = self.hyperlink_id;
         *self = Style::default();
+        self.hyperlink_id = hyperlink_id;
     }
 
     /// Set or clear the bold attribute (SGR `1` / `22`).
@@ -127,18 +195,32 @@ impl Style {
         self.underline_color
     }
 
-    /// The style with exactly these four parts.
+    /// The hyperlink this style's cells belong to, or `None` for a style that
+    /// carries no link.
+    pub fn get_hyperlink_id(&self) -> Option<HyperlinkId> {
+        self.hyperlink_id
+    }
+
+    /// Set the hyperlink this style's cells belong to, or pass `None` to close
+    /// it.
+    pub fn set_hyperlink_id(&mut self, hyperlink_id: Option<HyperlinkId>) {
+        self.hyperlink_id = hyperlink_id;
+    }
+
+    /// The style with exactly these five parts.
     pub(crate) fn from_style_parts(
         foreground_color: Color,
         background_color: Color,
         attributes: AttributeFlags,
         underline_color: Option<Color>,
+        hyperlink_id: Option<HyperlinkId>,
     ) -> Self {
         Style {
             foreground_color,
             background_color,
             attributes,
             underline_color,
+            hyperlink_id,
         }
     }
 }

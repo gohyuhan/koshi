@@ -46,6 +46,8 @@
 
 use koshi_test_support::fixtures::build_floating_pane_id;
 
+use std::num::NonZeroU32;
+
 use super::*;
 use koshi_core::client::ClientOrigin;
 
@@ -176,6 +178,8 @@ pub(crate) fn build_render_snapshot(
         .map(|(pane_id, _, _)| PaneSnapshot {
             view_top_row_index: 0,
             pane_id: *pane_id,
+            hyperlink_pane_number: None,
+            hyperlinks: Vec::new(),
             pane_title: None,
             cursor_snapshot: CursorSnapshot {
                 row_index: 0,
@@ -6285,4 +6289,225 @@ fn a_change_of_a_waiting_mark_repaints_the_whole_frame() {
             "waiting mark change {waiting_mark_change_index}"
         );
     }
+}
+
+/// A render snapshot of `grid`, whose pane holds the links `hyperlinks` under
+/// the hyperlink pane number `hyperlink_pane_number`.
+fn build_linked_render_snapshot(
+    grid: Grid,
+    hyperlinks: Vec<PaneHyperlink>,
+    hyperlink_pane_number: u32,
+) -> RenderSnapshot {
+    let mut render_snapshot = build_content_render_snapshot(
+        grid,
+        build_cell_rect(0, 1, 40, 6),
+        false,
+        Size {
+            column_count: 40,
+            row_count: 8,
+        },
+    );
+    render_snapshot.pane_snapshots[0].hyperlinks = hyperlinks;
+    render_snapshot.pane_snapshots[0].hyperlink_pane_number =
+        NonZeroU32::new(hyperlink_pane_number);
+    render_snapshot
+}
+
+/// A style in `hyperlink_id_number` with the default colors.
+fn build_linked_cell_style(hyperlink_id_number: u16) -> TermStyle {
+    let mut linked_style = TermStyle::default();
+    linked_style.set_hyperlink_id(HyperlinkId::from_number(hyperlink_id_number));
+    linked_style
+}
+
+/// The link entry of `hyperlink_id_number`, link number 17 and `uri`.
+fn build_test_pane_hyperlink(hyperlink_id_number: u16, uri: &str) -> PaneHyperlink {
+    PaneHyperlink {
+        hyperlink_id: HyperlinkId::from_number(hyperlink_id_number).expect("the id is in range"),
+        link_number: 17,
+        uri: Arc::from(uri),
+    }
+}
+
+#[test]
+fn a_linked_cell_draws_its_written_id_and_its_glyph() {
+    let mut grid = Grid::build_blank(4, 38, TermStyle::default());
+    *grid.get_cell_mut(0, 0).unwrap() = Cell::from_character('n', 1, build_linked_cell_style(3));
+    let render_snapshot = build_linked_render_snapshot(
+        grid,
+        vec![build_test_pane_hyperlink(3, "https://example.com/notes")],
+        4,
+    );
+    let render_buffer = render_test_snapshot(&render_snapshot, 40, 8);
+
+    // Pane 4 of the frame, link number 17.
+    assert_eq!(
+        render_buffer[(1, 2)].symbol(),
+        "\u{1b}]8;id=koshi-4-17\u{1b}\\n"
+    );
+    assert_eq!(
+        render_buffer[(1, 2)].diff_option,
+        CellDiffOption::ForcedWidth(NonZeroU16::new(1).expect("1 is not zero"))
+    );
+    // The cell after it draws no link.
+    assert_eq!(render_buffer[(2, 2)].symbol(), " ");
+}
+
+#[test]
+fn a_linked_wide_glyph_forces_its_two_columns() {
+    let mut grid = Grid::build_blank(4, 38, TermStyle::default());
+    *grid.get_cell_mut(0, 0).unwrap() = Cell::from_character('世', 2, build_linked_cell_style(3));
+    *grid.get_cell_mut(0, 1).unwrap() = Cell::from_character(' ', 0, build_linked_cell_style(3));
+    let render_snapshot = build_linked_render_snapshot(
+        grid,
+        vec![build_test_pane_hyperlink(3, "https://example.com")],
+        1,
+    );
+    let render_buffer = render_test_snapshot(&render_snapshot, 40, 8);
+
+    assert_eq!(
+        render_buffer[(1, 2)].symbol(),
+        "\u{1b}]8;id=koshi-1-17\u{1b}\\世"
+    );
+    assert_eq!(
+        render_buffer[(1, 2)].diff_option,
+        CellDiffOption::ForcedWidth(NonZeroU16::new(2).expect("2 is not zero"))
+    );
+}
+
+#[test]
+fn a_linked_cell_with_combining_marks_draws_one_link_around_them() {
+    let mut grid = Grid::build_blank(4, 38, TermStyle::default());
+    let mut cell = Cell::from_character('e', 1, build_linked_cell_style(3));
+    cell.push_combining('\u{0301}');
+    *grid.get_cell_mut(0, 0).unwrap() = cell;
+    let render_snapshot = build_linked_render_snapshot(
+        grid,
+        vec![build_test_pane_hyperlink(3, "https://example.com")],
+        1,
+    );
+    let render_buffer = render_test_snapshot(&render_snapshot, 40, 8);
+
+    assert_eq!(
+        render_buffer[(1, 2)].symbol(),
+        "\u{1b}]8;id=koshi-1-17\u{1b}\\e\u{0301}"
+    );
+}
+
+#[test]
+fn a_cell_whose_link_the_pane_does_not_hold_draws_no_link() {
+    // One cell names link 3, another names link 9, and the pane holds only
+    // link 3.
+    let mut grid = Grid::build_blank(4, 38, TermStyle::default());
+    *grid.get_cell_mut(0, 0).unwrap() = Cell::from_character('a', 1, build_linked_cell_style(3));
+    *grid.get_cell_mut(0, 1).unwrap() = Cell::from_character('b', 1, build_linked_cell_style(9));
+    let render_snapshot = build_linked_render_snapshot(
+        grid,
+        vec![build_test_pane_hyperlink(3, "https://example.com")],
+        1,
+    );
+    let render_buffer = render_test_snapshot(&render_snapshot, 40, 8);
+
+    assert_eq!(
+        render_buffer[(1, 2)].symbol(),
+        "\u{1b}]8;id=koshi-1-17\u{1b}\\a"
+    );
+    assert_eq!(render_buffer[(2, 2)].symbol(), "b");
+    assert_eq!(render_buffer[(2, 2)].diff_option, CellDiffOption::None);
+}
+
+#[test]
+fn two_panes_that_hold_one_link_number_write_different_ids() {
+    // Two panes, each holding link number 17 under its own id, at frame
+    // positions 0 and 1.
+    let mut first_grid = Grid::build_blank(4, 38, TermStyle::default());
+    *first_grid.get_cell_mut(0, 0).unwrap() =
+        Cell::from_character('a', 1, build_linked_cell_style(3));
+    let mut second_grid = Grid::build_blank(4, 38, TermStyle::default());
+    *second_grid.get_cell_mut(0, 0).unwrap() =
+        Cell::from_character('b', 1, build_linked_cell_style(3));
+    let first_render_snapshot = build_linked_render_snapshot(
+        first_grid,
+        vec![build_test_pane_hyperlink(3, "https://first.example")],
+        1,
+    );
+    let second_render_snapshot = build_linked_render_snapshot(
+        second_grid,
+        vec![build_test_pane_hyperlink(3, "https://second.example")],
+        2,
+    );
+
+    assert_eq!(
+        render_test_snapshot(&first_render_snapshot, 40, 8)[(1, 2)].symbol(),
+        "\u{1b}]8;id=koshi-1-17\u{1b}\\a"
+    );
+    assert_eq!(
+        render_test_snapshot(&second_render_snapshot, 40, 8)[(1, 2)].symbol(),
+        "\u{1b}]8;id=koshi-2-17\u{1b}\\b"
+    );
+}
+
+#[test]
+fn a_linked_cell_symbol_holds_no_uri() {
+    let mut grid = Grid::build_blank(4, 38, TermStyle::default());
+    *grid.get_cell_mut(0, 0).unwrap() = Cell::from_character('n', 1, build_linked_cell_style(3));
+    let uri = format!("https://example.com/{}", "a".repeat(1000));
+    let render_snapshot =
+        build_linked_render_snapshot(grid, vec![build_test_pane_hyperlink(3, &uri)], 4);
+    let render_buffer = render_test_snapshot(&render_snapshot, 40, 8);
+
+    // The symbol holds the written id and the glyph, and no part of the URI.
+    assert_eq!(
+        render_buffer[(1, 2)].symbol(),
+        "\u{1b}]8;id=koshi-4-17\u{1b}\\n"
+    );
+    assert!(!render_buffer[(1, 2)].symbol().contains(&uri));
+}
+
+#[test]
+fn a_changed_hyperlink_list_lists_no_rows_and_a_changed_hyperlink_pane_number_neither() {
+    // A link entry that changed draws another symbol on cells whose rows did
+    // not change, and the answer is `None`.
+    let (previous_render_snapshot, _) = build_one_grid_render_snapshot();
+    let mut next_render_snapshot = previous_render_snapshot.clone();
+    next_render_snapshot.pane_snapshots[0].hyperlinks =
+        vec![build_test_pane_hyperlink(3, "https://example.com")];
+    assert_eq!(
+        list_core_changed_screen_rows(&previous_render_snapshot, &next_render_snapshot),
+        None
+    );
+
+    let mut next_render_snapshot = previous_render_snapshot.clone();
+    next_render_snapshot.pane_snapshots[0].hyperlink_pane_number = NonZeroU32::new(4);
+    assert_eq!(
+        list_core_changed_screen_rows(&previous_render_snapshot, &next_render_snapshot),
+        None
+    );
+}
+
+#[test]
+fn a_snapshot_with_no_hyperlink_pane_number_draws_no_link_symbol() {
+    // A server-built snapshot holds no hyperlink pane number, and its linked
+    // cells draw their glyph alone.
+    let mut grid = Grid::build_blank(4, 38, TermStyle::default());
+    *grid.get_cell_mut(0, 0).unwrap() = Cell::from_character('n', 1, build_linked_cell_style(3));
+    let mut render_snapshot = build_content_render_snapshot(
+        grid,
+        build_cell_rect(0, 1, 40, 6),
+        false,
+        Size {
+            column_count: 40,
+            row_count: 8,
+        },
+    );
+    render_snapshot.pane_snapshots[0].hyperlinks =
+        vec![build_test_pane_hyperlink(3, "https://example.com/notes")];
+    assert_eq!(
+        render_snapshot.pane_snapshots[0].hyperlink_pane_number,
+        None
+    );
+    let render_buffer = render_test_snapshot(&render_snapshot, 40, 8);
+
+    assert_eq!(render_buffer[(1, 2)].symbol(), "n");
+    assert_eq!(render_buffer[(1, 2)].diff_option, CellDiffOption::None);
 }

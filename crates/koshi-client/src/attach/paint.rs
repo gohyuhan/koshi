@@ -33,14 +33,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use koshi_core::ids::PaneId;
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::frame::{
-    FrameFloatingPane, FrameGraphicsProtocol, FrameImageAction, FrameImageDimension,
-    FrameImageDisplay, FrameImagePlacement, FrameImageRecordHeader, FrameImageTransfer,
-    FrameLayoutArea, FramePane, FrameSixelBackground, FrameSlot, FrameTab, FrameTabMetadata,
-    MAX_FRAME_IMAGE_CHUNK_BYTE_COUNT, MAX_FRAME_IMAGE_TRANSFER_BYTE_COUNT,
+    FrameFloatingPane, FrameGraphicsProtocol, FrameHyperlink, FrameImageAction,
+    FrameImageDimension, FrameImageDisplay, FrameImagePlacement, FrameImageRecordHeader,
+    FrameImageTransfer, FrameLayoutArea, FramePane, FrameSixelBackground, FrameSlot, FrameTab,
+    FrameTabMetadata, MAX_FRAME_IMAGE_CHUNK_BYTE_COUNT, MAX_FRAME_IMAGE_TRANSFER_BYTE_COUNT,
     MAX_FRAME_IMAGE_TRANSFER_COUNT,
 };
 use koshi_ipc::image_chunk::ImageChunkFrame;
@@ -48,15 +50,17 @@ use koshi_ipc::placement::{PanePlacementPreview, PanePlacementSource, PanePlacem
 use koshi_layout::solver::PaneSizing;
 use koshi_renderer::snapshot::{
     ClientSnapshot, FloatingPane, FloatingPaneSlot, ImagePlacementSnapshot, LayoutAreaSnapshot,
-    PaneSlot, PaneSnapshot, PeerSnapshot, PlacementPreview, PlacementSnapshot, PlacementSource,
-    PlacementTabSnapshot, RenderSnapshot, ScrollbackMetadata, SelectionSpans, SessionSnapshot,
-    TabMetadata, TabSnapshot,
+    PaneHyperlink, PaneSlot, PaneSnapshot, PeerSnapshot, PlacementPreview, PlacementSnapshot,
+    PlacementSource, PlacementTabSnapshot, RenderSnapshot, ScrollbackMetadata, SelectionSpans,
+    SessionSnapshot, TabMetadata, TabSnapshot,
 };
 use koshi_runtime::runtime::painted_update::{ReceivedPaintedFrame, ReceivedPaneView};
 use koshi_terminal::graphics::{
     DecodedImage, GraphicsProtocol, ImageAction, ImageDimension, ImageDisplay, ImageRecord,
     SixelBackground,
 };
+use koshi_terminal::state::MAX_HYPERLINK_URI_BYTE_COUNT;
+use koshi_terminal::style::HyperlinkId;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -75,18 +79,27 @@ pub fn build_render_snapshot(received_painted_frame: &ReceivedPaintedFrame) -> R
         .placement_preview
         .as_deref()
         .map(|placement_preview| Arc::new(build_placement_preview(placement_preview)));
-    build_render_snapshot_with_images(received_painted_frame, &HashMap::new(), placement_preview)
+    build_render_snapshot_with_images(
+        received_painted_frame,
+        &HashMap::new(),
+        placement_preview,
+        &mut HyperlinkPaneNumbers::new(),
+    )
 }
 
 /// Turn one painted update into a render snapshot using image records already
 /// received, with `placement_preview` as its placement preview. Pane `n` of
-/// the JSON part takes pane view `n`.
+/// the JSON part takes pane view `n`, and `hyperlink_pane_numbers` gives the
+/// pane at that position its hyperlink pane number.
 fn build_render_snapshot_with_images(
     received_painted_frame: &ReceivedPaintedFrame,
     image_record_by_content_id: &HashMap<u64, Arc<ImageRecord>>,
     placement_preview: Option<Arc<PlacementPreview>>,
+    hyperlink_pane_numbers: &mut HyperlinkPaneNumbers,
 ) -> RenderSnapshot {
     let painted_frame = &received_painted_frame.painted_frame;
+    let hyperlink_pane_numbers =
+        hyperlink_pane_numbers.update_hyperlink_pane_numbers(&painted_frame.pane_snapshots);
     RenderSnapshot {
         session_snapshot: SessionSnapshot {
             session_id: painted_frame.session_snapshot.session_id,
@@ -158,8 +171,14 @@ fn build_render_snapshot_with_images(
             .pane_snapshots
             .iter()
             .zip(&received_painted_frame.pane_views)
-            .map(|(frame_pane, pane_view)| {
-                build_pane_snapshot(frame_pane, pane_view, image_record_by_content_id)
+            .zip(hyperlink_pane_numbers)
+            .map(|((frame_pane, pane_view), hyperlink_pane_number)| {
+                build_pane_snapshot(
+                    frame_pane,
+                    pane_view,
+                    hyperlink_pane_number,
+                    image_record_by_content_id,
+                )
             })
             .collect(),
         client_snapshot: ClientSnapshot {
@@ -263,6 +282,70 @@ fn build_placement_tab_snapshot(
     }
 }
 
+/// The hyperlink pane numbers of one attached client connection, held beside
+/// the image cache that reads the same frames.
+///
+/// A pane keeps its number while it stays in consecutive frames. A pane that
+/// leaves the frame leaves the map, and a pane that comes back takes a new
+/// number. The counter only counts up, and a cleared cache takes no number
+/// back.
+pub(crate) struct HyperlinkPaneNumbers {
+    /// The number each pane of the newest frame holds, by pane id.
+    number_by_pane_id: HashMap<PaneId, NonZeroU32>,
+    /// The number the next pane takes.
+    next_hyperlink_pane_number: NonZeroU32,
+}
+
+impl HyperlinkPaneNumbers {
+    /// Empty numbering: no pane holds a number, and the next pane takes 1.
+    pub(crate) fn new() -> Self {
+        Self {
+            number_by_pane_id: HashMap::new(),
+            next_hyperlink_pane_number: NonZeroU32::MIN,
+        }
+    }
+
+    /// Let every pane go: each pane of the next frame takes a new number, and
+    /// the counter keeps counting.
+    pub(crate) fn clear_pane_numbers(&mut self) {
+        self.number_by_pane_id.clear();
+    }
+
+    /// Change the numbering to `pane_snapshots`' frame, and return the
+    /// hyperlink pane number of every pane of that frame, in frame order. A
+    /// pane of the newest frame keeps its number, a pane of no earlier frame
+    /// takes the next one, and a pane of an earlier frame that is not in this
+    /// one leaves the map.
+    pub(crate) fn update_hyperlink_pane_numbers(
+        &mut self,
+        pane_snapshots: &[FramePane],
+    ) -> Vec<NonZeroU32> {
+        let mut latest_pane_ids: HashSet<PaneId> = HashSet::new();
+        let mut hyperlink_pane_numbers = Vec::with_capacity(pane_snapshots.len());
+        for frame_pane in pane_snapshots {
+            let pane_id = frame_pane.pane_id;
+            latest_pane_ids.insert(pane_id);
+            let hyperlink_pane_number = match self.number_by_pane_id.get(&pane_id) {
+                Some(hyperlink_pane_number) => *hyperlink_pane_number,
+                None => {
+                    let hyperlink_pane_number = self.next_hyperlink_pane_number;
+                    self.number_by_pane_id
+                        .insert(pane_id, hyperlink_pane_number);
+                    self.next_hyperlink_pane_number = self
+                        .next_hyperlink_pane_number
+                        .checked_add(1)
+                        .expect("an attach names fewer than four billion panes");
+                    hyperlink_pane_number
+                }
+            };
+            hyperlink_pane_numbers.push(hyperlink_pane_number);
+        }
+        self.number_by_pane_id
+            .retain(|pane_id, _| latest_pane_ids.contains(pane_id));
+        hyperlink_pane_numbers
+    }
+}
+
 /// Image records retained by one attached client connection, with the newest
 /// painted update and its placement preview as the renderer reads it.
 ///
@@ -284,6 +367,8 @@ pub(crate) struct ImageCache {
     image_transfer_count: usize,
     /// The record whose chunks are currently arriving.
     pending_image_transfer: Option<PendingImageTransfer>,
+    /// The hyperlink pane numbers of this connection.
+    hyperlink_pane_numbering: HyperlinkPaneNumbers,
 }
 
 /// The placement preview of one painted update, as it arrived and as the
@@ -441,11 +526,13 @@ impl ImageCache {
             missing_painted_image_content_ids: HashSet::new(),
             image_transfer_count: 0,
             pending_image_transfer: None,
+            hyperlink_pane_numbering: HyperlinkPaneNumbers::new(),
         }
     }
 
     /// Discard every connection-local image record and incomplete transfer,
-    /// and the newest painted update with its placement preview.
+    /// the newest painted update with its placement preview, and every pane's
+    /// hyperlink pane number: each pane of the next frame takes a new number.
     pub(crate) fn clear_image_cache(&mut self) {
         self.image_record_by_content_id.clear();
         self.retained_image_byte_count = 0;
@@ -454,6 +541,7 @@ impl ImageCache {
         self.missing_painted_image_content_ids.clear();
         self.image_transfer_count = 0;
         self.pending_image_transfer = None;
+        self.hyperlink_pane_numbering.clear_pane_numbers();
     }
 
     /// Drop the record of each identity in `image_content_ids`.
@@ -815,18 +903,18 @@ impl ImageCache {
     /// Rebuild the newest painted update with each available cached record and
     /// the held placement preview, or `None` when the cache holds no painted
     /// update.
-    fn build_render_snapshot(&self) -> Option<RenderSnapshot> {
-        self.painted_frame.as_deref().map(|received_painted_frame| {
-            build_render_snapshot_with_images(
-                received_painted_frame,
-                &self.image_record_by_content_id,
-                self.placement_preview
-                    .as_ref()
-                    .map(|held_placement_preview| {
-                        Arc::clone(&held_placement_preview.placement_preview)
-                    }),
-            )
-        })
+    fn build_render_snapshot(&mut self) -> Option<RenderSnapshot> {
+        let received_painted_frame = self.painted_frame.as_deref()?;
+        let placement_preview = self
+            .placement_preview
+            .as_ref()
+            .map(|held_placement_preview| Arc::clone(&held_placement_preview.placement_preview));
+        Some(build_render_snapshot_with_images(
+            received_painted_frame,
+            &self.image_record_by_content_id,
+            placement_preview,
+            &mut self.hyperlink_pane_numbering,
+        ))
     }
 }
 
@@ -858,17 +946,59 @@ fn build_tab_metadata(frame_tab_metadata: &FrameTabMetadata) -> TabMetadata {
     }
 }
 
+/// The hyperlinks `frame_hyperlinks` carries that this client keeps, in the
+/// order the frame lists them.
+///
+/// An entry is kept only when its id is 1 to 4096, its URI is 1 to 2083
+/// bytes, and every URI byte is printable ASCII. A repeated id keeps the first
+/// entry.
+/// Example: an entry with the id 0, and one whose URI holds `ESC`, are both
+/// dropped, and the cells that name them draw with no link.
+fn build_pane_hyperlinks(frame_hyperlinks: &[FrameHyperlink]) -> Vec<PaneHyperlink> {
+    let mut kept_hyperlink_ids: HashSet<HyperlinkId> = HashSet::new();
+    let mut pane_hyperlinks = Vec::new();
+    for frame_hyperlink in frame_hyperlinks {
+        let Some(hyperlink_id) = HyperlinkId::from_number(frame_hyperlink.hyperlink_id) else {
+            continue;
+        };
+        if !kept_hyperlink_ids.insert(hyperlink_id) {
+            continue;
+        }
+        if frame_hyperlink.uri.is_empty()
+            || frame_hyperlink.uri.len() > MAX_HYPERLINK_URI_BYTE_COUNT
+        {
+            continue;
+        }
+        if !frame_hyperlink
+            .uri
+            .bytes()
+            .all(|uri_byte| (32..=126).contains(&uri_byte))
+        {
+            continue;
+        }
+        pane_hyperlinks.push(PaneHyperlink {
+            hyperlink_id,
+            link_number: frame_hyperlink.link_number,
+            uri: Arc::from(frame_hyperlink.uri.as_str()),
+        });
+    }
+    pane_hyperlinks
+}
+
 /// One pane's content, as the renderer reads it: the JSON part's
 /// `frame_pane`, and the cursor, scroll position and rows of `pane_view`. A
 /// pane that sent no window has no grid. The title is filtered by
-/// [`sanitize_reported_text`]; the cells are not.
+/// [`sanitize_reported_text`]; the cells are not. `hyperlink_pane_number` is
+/// the number this client gives the pane in its written link ids.
 fn build_pane_snapshot(
     frame_pane: &FramePane,
     pane_view: &ReceivedPaneView,
+    hyperlink_pane_number: NonZeroU32,
     image_record_by_content_id: &HashMap<u64, Arc<ImageRecord>>,
 ) -> PaneSnapshot {
     PaneSnapshot {
         pane_id: frame_pane.pane_id,
+        hyperlink_pane_number: Some(hyperlink_pane_number),
         pane_title: frame_pane.pane_title.as_deref().map(sanitize_reported_text),
         cursor_snapshot: pane_view.cursor_snapshot,
         terminal_grid_view: pane_view.terminal_grid_view.clone(),
@@ -879,6 +1009,7 @@ fn build_pane_snapshot(
                 build_image_placement_snapshot(frame_image_placement, image_record_by_content_id)
             })
             .collect(),
+        hyperlinks: build_pane_hyperlinks(&frame_pane.hyperlinks),
         is_reverse_video: frame_pane.is_reverse_video,
         mouse_tracking: frame_pane.mouse_tracking,
         is_alternate_scroll_enabled: frame_pane.is_alternate_scroll_enabled,

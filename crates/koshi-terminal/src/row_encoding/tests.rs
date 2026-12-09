@@ -289,6 +289,7 @@ fn build_seeded_style(seeded_sequence: &mut SeededSequence) -> Style {
         build_seeded_color(seeded_sequence),
         AttributeFlags::from_attribute_word(seeded_sequence.compute_next_value() as u16),
         underline_color,
+        None,
     )
 }
 
@@ -519,12 +520,16 @@ fn every_output_workload_round_trips_every_screen_row_and_keeps_every_history_ro
 
 #[test]
 fn a_style_entry_with_unknown_trailing_fields_decodes_and_skips_them() {
+    // The entry holds the hyperlink id `0x11` after the underline color, then
+    // three bytes a newer build appends. The id reads, and the bytes after it
+    // are skipped.
     let encoded_row_bytes = prefix_byte_count(&[
-        0x01, 0x00, 0x00, 0x01, 0x08, 0x00, 0x01, 0x05, 0x00, 0x00, 0xaa, 0xbb, 0xcc, 0x01, 0x00,
-        0x01, 0x01, b'z', 0x00,
+        0x01, 0x00, 0x00, 0x01, 0x09, 0x00, 0x01, 0x05, 0x00, 0x00, 0x11, 0xaa, 0xbb, 0xcc, 0x01,
+        0x00, 0x01, 0x01, b'z', 0x00,
     ]);
     let mut expected_style = Style::default();
     expected_style.set_background_color(Color::Indexed(5));
+    expected_style.set_hyperlink_id(HyperlinkId::from_number(17));
     assert_eq!(
         decode_row_cells(&encoded_row_bytes),
         Ok(DecodedRow {
@@ -839,4 +844,167 @@ fn a_plain_row_encodes_to_the_same_bytes_with_and_without_its_style() {
             }
         }
     }
+}
+
+/// A style in link `hyperlink_id_number`, with the default colors.
+fn build_linked_style(hyperlink_id_number: u16) -> Style {
+    let mut style = Style::default();
+    style.set_hyperlink_id(HyperlinkId::from_number(hyperlink_id_number));
+    style
+}
+
+#[test]
+fn a_linked_row_round_trips() {
+    let row_cells = vec![
+        Cell::from_character('a', 1, build_linked_style(17)),
+        Cell::from_character('b', 1, build_linked_style(3)),
+        Cell::from_character('c', 1, Style::default()),
+    ];
+    let encoded_row_bytes = encode_to_bytes(&row_cells, RowEnd::Hard);
+    assert_eq!(
+        decode_row_cells(&encoded_row_bytes),
+        Ok(DecodedRow {
+            row_cells,
+            row_end: RowEnd::Hard
+        })
+    );
+}
+
+#[test]
+fn a_hyperlinked_row_encodes_to_the_documented_bytes() {
+    // The doc example: the hard-ended 4-column row `ab` in link 17, followed
+    // by 2 default blanks.
+    let row_cells = vec![
+        Cell::from_character('a', 1, build_linked_style(17)),
+        Cell::from_character('b', 1, build_linked_style(17)),
+    ];
+    let mut encoded_row_bytes = Vec::new();
+    encode_padded_row_cells(&row_cells, 4, None, RowEnd::Hard, &mut encoded_row_bytes);
+    assert_eq!(
+        encoded_row_bytes,
+        vec![
+            0x11, 0x04, 0x00, 0x02, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x11, 0x01, 0x00, 0x02,
+            0x02, b'a', b'b', 0x00
+        ]
+    );
+}
+
+#[test]
+fn a_row_encoded_without_the_hyperlink_field_decodes_with_no_link() {
+    // A row a build without hyperlinks wrote: the style entry ends after the
+    // underline color.
+    let encoded_row_bytes = prefix_byte_count(&[
+        0x04, 0x00, 0x02, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x02, b'a', b'b',
+        0x00,
+    ]);
+    let DecodedRow { row_cells, .. } =
+        decode_row_cells(&encoded_row_bytes).expect("a row without the field decodes");
+    assert_eq!(
+        row_cells,
+        vec![
+            Cell::from_character('a', 1, Style::default()),
+            Cell::from_character('b', 1, Style::default()),
+            Cell::build_blank(),
+            Cell::build_blank(),
+        ]
+    );
+}
+
+#[test]
+fn two_styles_that_differ_only_in_the_link_are_keyed_apart() {
+    let mut unlinked_style = Style::default();
+    unlinked_style.set_background_color(Color::Indexed(4));
+    let mut linked_style = unlinked_style;
+    linked_style.set_hyperlink_id(HyperlinkId::from_number(9));
+    let mut other_linked_style = unlinked_style;
+    other_linked_style.set_hyperlink_id(HyperlinkId::from_number(10));
+    let mut same_linked_style = unlinked_style;
+    same_linked_style.set_hyperlink_id(HyperlinkId::from_number(9));
+    assert_ne!(
+        compute_style_key(unlinked_style),
+        compute_style_key(linked_style)
+    );
+    assert_ne!(
+        compute_style_key(linked_style),
+        compute_style_key(other_linked_style)
+    );
+    assert_eq!(
+        compute_style_key(linked_style),
+        compute_style_key(same_linked_style)
+    );
+    assert_eq!(
+        (compute_style_key(linked_style) >> 112) as u16,
+        9,
+        "the link id sits in bits 112-127"
+    );
+    assert_eq!(compute_style_key(unlinked_style) >> 112, 0);
+}
+
+#[test]
+fn a_hyperlink_id_of_4097_and_of_65536_are_refused() {
+    // The entry holds `0x11` where the id goes, one byte after the underline
+    // color. `0x81 0x20` is 4097 and `0x80 0x80 0x04` is 65536.
+    for (hyperlink_id_bytes, decoded_value) in [
+        (vec![0x81u8, 0x20], 4097u64),
+        (vec![0x80, 0x80, 0x04], 65_536),
+    ] {
+        let mut entry_fields = vec![0x00, 0x00, 0x00, 0x00];
+        entry_fields.extend_from_slice(&hyperlink_id_bytes);
+        let mut row_fields = vec![
+            0x04,
+            0x00,
+            0x02,
+            0x01,
+            u8::try_from(entry_fields.len()).expect("the entry fits a byte"),
+        ];
+        row_fields.extend_from_slice(&entry_fields);
+        row_fields.extend_from_slice(&[0x01, 0x00, 0x02, 0x02, b'a', b'b', 0x00]);
+        let encoded_row_bytes = prefix_byte_count(&row_fields);
+        assert_eq!(
+            decode_row_cells(&encoded_row_bytes),
+            Err(RowDecodeError::ValueOutOfRange {
+                field_name: "hyperlink_id",
+                decoded_value
+            }),
+            "id {decoded_value}"
+        );
+    }
+}
+
+#[test]
+fn list_encoded_row_hyperlink_ids_lists_the_style_table_ids() {
+    // The first cell in link 17 is bold and the last one is italic: the table
+    // holds two style entries for link 17, and the list names 17 twice.
+    let mut bold_linked_style = build_linked_style(17);
+    bold_linked_style.set_bold(true);
+    let mut italic_linked_style = build_linked_style(17);
+    italic_linked_style.set_italic(true);
+    let row_cells = vec![
+        Cell::from_character('a', 1, bold_linked_style),
+        Cell::from_character('b', 1, Style::default()),
+        Cell::from_character('c', 1, build_linked_style(3)),
+        Cell::from_character('d', 1, italic_linked_style),
+    ];
+    let encoded_row_bytes = encode_to_bytes(&row_cells, RowEnd::Hard);
+    assert_eq!(
+        list_encoded_row_hyperlink_ids(&encoded_row_bytes),
+        Ok(vec![
+            HyperlinkId::from_number(17).expect("17 is an id"),
+            HyperlinkId::from_number(3).expect("3 is an id"),
+            HyperlinkId::from_number(17).expect("17 is an id")
+        ])
+    );
+
+    // A row with no link gives no id.
+    let unlinked_row_bytes = encode_to_bytes(
+        &[
+            Cell::from_character('a', 1, Style::default()),
+            Cell::from_character('b', 1, Style::default()),
+        ],
+        RowEnd::Hard,
+    );
+    assert_eq!(
+        list_encoded_row_hyperlink_ids(&unlinked_row_bytes),
+        Ok(Vec::new())
+    );
 }
