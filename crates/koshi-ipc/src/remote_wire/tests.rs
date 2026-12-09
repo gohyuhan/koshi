@@ -293,7 +293,7 @@ fn a_mutated_length_prefix_is_refused_or_read_and_never_panics() {
 fn a_remote_protocol_version_refusal_names_this_builds_range_then_the_callers_then_the_step() {
     assert_eq!(
         format_version_refusal(1, 2),
-        "this server speaks remote protocol versions 3 to 3 and your koshi speaks 1 to 2; \
+        "this server speaks remote protocol versions 4 to 4 and your koshi speaks 1 to 2; \
          install the same koshi version on both machines"
     );
 }
@@ -315,9 +315,9 @@ fn a_refusal_without_the_server_range_reads_as_none() {
 }
 
 #[test]
-fn this_build_speaks_remote_protocol_versions_three_to_three() {
-    assert_eq!(MIN_REMOTE_PROTOCOL_VERSION, 3);
-    assert_eq!(REMOTE_PROTOCOL_VERSION, 3);
+fn this_build_speaks_remote_protocol_versions_four_to_four() {
+    assert_eq!(MIN_REMOTE_PROTOCOL_VERSION, 4);
+    assert_eq!(REMOTE_PROTOCOL_VERSION, 4);
 }
 
 /// Every client frame, pinned byte for byte. The version numbers are written
@@ -351,6 +351,34 @@ fn every_client_frame_travels_as_these_exact_bytes() {
                 link_timeout_ms: Some(30_000),
             },
             r#"{"Attach":{"session_selector":{"SessionId":"00000000-0000-0000-0000-000000000001"},"link_timeout_ms":30000}}"#,
+        ),
+        (
+            RemoteClientFrame::ForwardHello {
+                minimum_remote_version: 4,
+                maximum_remote_version: 4,
+                forward_credential: ForwardCredential::GrantSecret(ConnectionToken::from_secret(
+                    "k7QxSecret",
+                )),
+                forward_return: None,
+            },
+            r#"{"ForwardHello":{"minimum_remote_version":4,"maximum_remote_version":4,"forward_credential":{"GrantSecret":"k7QxSecret"}}}"#,
+        ),
+        (
+            RemoteClientFrame::ForwardHello {
+                minimum_remote_version: 4,
+                maximum_remote_version: 4,
+                forward_credential: ForwardCredential::TransferTicket(
+                    ConnectionToken::from_secret("k7QxSecret"),
+                ),
+                forward_return: Some(ForwardReturn {
+                    forward_resume_token: ConnectionToken::from_secret("r3TurnToken"),
+                    written_byte_counts: vec![StreamWrittenByteCount {
+                        stream_id: 7,
+                        written_byte_count: 12345,
+                    }],
+                }),
+            },
+            r#"{"ForwardHello":{"minimum_remote_version":4,"maximum_remote_version":4,"forward_credential":{"TransferTicket":"k7QxSecret"},"forward_return":{"forward_resume_token":"r3TurnToken","written_byte_counts":[{"stream_id":7,"written_byte_count":12345}]}}}"#,
         ),
     ] {
         assert_eq!(
@@ -405,7 +433,7 @@ fn every_server_frame_travels_as_these_exact_bytes() {
                 remote_protocol_version: None,
                 server_remote_protocol_versions: Some((3, 3)),
             },
-            r#"{"Refused":{"message":"this server speaks remote protocol versions 3 to 3 and your koshi speaks 2 to 2; install the same koshi version on both machines","server_remote_protocol_versions":[3,3]}}"#,
+            r#"{"Refused":{"message":"this server speaks remote protocol versions 4 to 4 and your koshi speaks 2 to 2; install the same koshi version on both machines","server_remote_protocol_versions":[3,3]}}"#,
         ),
         (
             RemoteServerFrame::Sessions {
@@ -421,6 +449,25 @@ fn every_server_frame_travels_as_these_exact_bytes() {
                 session_rows: Vec::new(),
             },
             r#"{"Sessions":{"session_rows":[]}}"#,
+        ),
+        (
+            RemoteServerFrame::ForwardAdmitted {
+                remote_protocol_version: 4,
+                forward_resume_token: ConnectionToken::from_secret("n3wResumeToken"),
+                resumed_streams: None,
+            },
+            r#"{"ForwardAdmitted":{"remote_protocol_version":4,"forward_resume_token":"n3wResumeToken"}}"#,
+        ),
+        (
+            RemoteServerFrame::ForwardAdmitted {
+                remote_protocol_version: 4,
+                forward_resume_token: ConnectionToken::from_secret("n3wResumeToken"),
+                resumed_streams: Some(vec![StreamWrittenByteCount {
+                    stream_id: 9,
+                    written_byte_count: 67890,
+                }]),
+            },
+            r#"{"ForwardAdmitted":{"remote_protocol_version":4,"forward_resume_token":"n3wResumeToken","resumed_streams":[{"stream_id":9,"written_byte_count":67890}]}}"#,
         ),
     ] {
         assert_eq!(
@@ -676,5 +723,38 @@ fn the_largest_hello_a_generated_secret_makes_fits_the_pre_admission_cap() {
     assert!(
         largest_hello_payload_byte_count < REMOTE_HELLO_MAX_BYTE_COUNT,
         "the largest hello of {largest_hello_payload_byte_count} bytes fits the {REMOTE_HELLO_MAX_BYTE_COUNT}-byte cap"
+    );
+}
+
+#[test]
+fn a_forward_hello_with_256_stream_counts_fits_the_forward_cap() {
+    let largest_forward_hello_frame = RemoteClientFrame::ForwardHello {
+        minimum_remote_version: u32::MAX,
+        maximum_remote_version: u32::MAX,
+        forward_credential: ForwardCredential::GrantSecret(ConnectionToken::from_secret(
+            "7f".repeat(32),
+        )),
+        forward_return: Some(ForwardReturn {
+            forward_resume_token: ConnectionToken::from_secret("7f".repeat(32)),
+            written_byte_counts: (0..256)
+                .map(|stream_index| StreamWrittenByteCount {
+                    stream_id: u32::MAX - stream_index,
+                    written_byte_count: u64::MAX - u64::from(stream_index),
+                })
+                .collect(),
+        }),
+    };
+
+    let largest_forward_hello_payload_byte_count =
+        build_framed_remote_client_frame(&largest_forward_hello_frame).len() as u32 - 4;
+
+    assert_eq!(largest_forward_hello_payload_byte_count, 17479);
+    assert!(
+        largest_forward_hello_payload_byte_count > REMOTE_HELLO_MAX_BYTE_COUNT,
+        "the largest forward hello of {largest_forward_hello_payload_byte_count} bytes passes the {REMOTE_HELLO_MAX_BYTE_COUNT}-byte hello cap"
+    );
+    assert!(
+        largest_forward_hello_payload_byte_count < FORWARD_HELLO_MAX_BYTE_COUNT,
+        "the largest forward hello of {largest_forward_hello_payload_byte_count} bytes fits the {FORWARD_HELLO_MAX_BYTE_COUNT}-byte cap"
     );
 }

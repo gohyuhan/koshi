@@ -519,6 +519,24 @@ fn wait_for_pipe_caller(pipe_instance: &OwnedHandle) -> io::Result<()> {
 /// ends with a timed-out error.
 pub const CONNECT_WAIT_DURATION: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Connect a caller end to the named pipe `\\.\pipe\<pipe_name>`, waiting
+/// at most `connect_wait_duration` for a free pipe instance, and hand it
+/// back as a forward stream socket. Windows only.
+///
+/// # Errors
+/// [`io::ErrorKind::InvalidInput`] when `pipe_name` holds a NUL character,
+/// [`io::ErrorKind::TimedOut`] when no instance frees within the wait, and
+/// the pipe open failure otherwise.
+#[cfg(windows)]
+pub fn connect_forward_pipe_stream(
+    pipe_name: &str,
+    connect_wait_duration: Duration,
+) -> io::Result<crate::forward_stream::StreamSocket> {
+    open_pipe_caller_end(pipe_name, connect_wait_duration)
+        .and_then(wrap_pipe_handle)
+        .map(crate::forward_stream::StreamSocket::from_named_pipe_stream)
+}
+
 /// One open control-socket connection. Both ends hold one: a caller's comes
 /// from [`Connection::connect`], the server's from [`Listener::accept`].
 #[derive(Debug)]

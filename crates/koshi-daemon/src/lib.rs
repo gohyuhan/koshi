@@ -30,6 +30,10 @@ pub(crate) mod process;
 /// terminal, and outlives a session server that replaces its own image.
 pub mod pty_supervisor;
 
+/// The router side of a forward connection: the away registry and the
+/// end a stream connects to.
+pub(crate) mod forward_service;
+
 /// The TLS port this machine serves remote clients on: the router opens it,
 /// admits a caller by the secret it presents, and carries that caller's bytes
 /// to and from one session server.

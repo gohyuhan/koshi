@@ -186,7 +186,7 @@ fn the_table_pins_every_surface_by_name_and_numbers() {
             ("control plane", 3, 3, Some(3)),
             ("supervisor link", 2, 3, Some(3)),
             ("token store format", 1, 2, Some(2)),
-            ("remote protocol", 3, 3, Some(3)),
+            ("remote protocol", 4, 4, Some(3)),
             ("uploads folder format", 1, 1, Some(1)),
             ("saved server file format", 1, 2, Some(2)),
             ("remote certificate file format", 1, 2, Some(2)),

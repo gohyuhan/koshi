@@ -130,6 +130,7 @@ use koshi_ipc::endpoint::{
     EndpointFile, ServerProgramFile,
 };
 use koshi_ipc::error::{IpcError, RemoteFile};
+use koshi_ipc::forward_stream::ForwardStreamEngine;
 use koshi_ipc::plane::{self, RequestDisposition};
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, RemoteCaller};
 use koshi_ipc::remote_migration::migrate_remote_listener_files;
@@ -138,10 +139,13 @@ use koshi_ipc::remote_state::{
     REMOTE_ACCESS_RECORD_FILE_FORMAT,
 };
 use koshi_ipc::remote_tokens::{
-    hash_connection_token, resolve_token_store_lock_path, resolve_token_store_path, TokenScope,
-    TokenStore, MAX_TOKEN_LIFETIME_DURATION, TOKEN_LIFETIME_TOO_LONG_MESSAGE,
+    hash_connection_token, is_token_hash_matching, resolve_token_store_lock_path,
+    resolve_token_store_path, TokenScope, TokenStore, MAX_TOKEN_LIFETIME_DURATION,
+    TOKEN_LIFETIME_TOO_LONG_MESSAGE,
 };
-use koshi_ipc::remote_wire::{RemoteSessionRow, MAX_LIVE_TRANSFER_CONNECTION_COUNT};
+use koshi_ipc::remote_wire::{
+    ForwardCredential, ForwardReturn, RemoteSessionRow, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
+};
 use koshi_ipc::router::{
     compute_router_socket_address, resolve_router_endpoint_path, resolve_router_lock_path,
     resolve_router_program_file_path, ControlPlane, RouterHandshake, RouterRequestKind,
@@ -162,12 +166,15 @@ use koshi_observability::repeated_warning::WarningRateLimiter;
 use koshi_runtime::executable_watch::ExecutableWatch;
 use koshi_runtime::server::is_binary_runnable;
 
+use crate::forward_service::{
+    create_router_forward_engine, AwayForwardConnection, ForwardConnectionRegistry,
+};
 #[cfg(unix)]
 use crate::process;
 use crate::remote_listener::{
-    self, AdmissionAsk, BoundRemoteListener, LocateRefusal, LocatedSession,
-    RemoteConnectionAdmission, RemoteLocatePurpose, RemoteSessionOpening, TransferAdmission,
-    TransferRefusal,
+    self, AdmissionAsk, BoundRemoteListener, ForwardAdmission, ForwardRefusal, LocateRefusal,
+    LocatedSession, RemoteConnectionAdmission, RemoteLocatePurpose, RemoteSessionOpening,
+    TransferAdmission, TransferRefusal,
 };
 #[cfg(unix)]
 use crate::runtime_file_keeper::RuntimeFileKeeper;
@@ -739,6 +746,15 @@ enum RemoteConnectionRole {
         /// connection an `OpenTransfer` opened.
         ticket_attach_connection_id: Option<u64>,
     },
+    /// A forward connection: streams to ends on this machine, by grant.
+    Forward {
+        /// The stream engine serving the connection.
+        forward_engine: ForwardStreamEngine,
+        /// The hash of the resume token the last admitted answer carried.
+        current_resume_token_hash: String,
+        /// The hash carried before that one, when it stands.
+        previous_resume_token_hash: Option<String>,
+    },
     /// A transfer connection waiting for one of its grant's places.
     WaitingForTransferPlace {
         /// The number of the attach whose ticket opened it, or `None` for a
@@ -780,7 +796,9 @@ impl RemoteConnectionRole {
                 ticket_attach_connection_id,
                 ..
             } => *ticket_attach_connection_id,
-            RemoteConnectionRole::Admitted | RemoteConnectionRole::Attached(_) => None,
+            RemoteConnectionRole::Admitted
+            | RemoteConnectionRole::Attached(_)
+            | RemoteConnectionRole::Forward { .. } => None,
         }
     }
 }
@@ -818,6 +836,8 @@ struct RemoteState {
     /// `None` when this machine has no token store or the thread could not
     /// start.
     token_use_writer: Option<TokenUseWriter>,
+    /// The forward connections that are away, by grant and resume token.
+    forward_registry: ForwardConnectionRegistry,
 }
 
 impl RemoteState {
@@ -831,6 +851,8 @@ impl RemoteState {
     /// Called on a revoke and on a grant that replaces a standing one. An
     /// expiry calls nothing.
     fn close_connections_for_token_hashes(&mut self, token_hashes: &[String]) {
+        self.forward_registry
+            .end_away_connections_for_token_hashes(token_hashes);
         self.admitted_remote_connections
             .retain(|remote_connection| {
                 if !token_hashes.contains(&remote_connection.token_hash) {
@@ -1088,6 +1110,247 @@ impl RemoteState {
             },
             link_timeout_ms,
         })
+    }
+
+    /// Admit a connection that presented `forward_credential` as a forward
+    /// connection of its grant.
+    ///
+    /// A grant secret admits only with a whole-machine scope. A transfer
+    /// ticket admits only from a live attach whose grant is whole-machine.
+    /// A return token that matches an away or a live entry of the same grant
+    /// takes that entry's engine back; anything else is a first dial with a
+    /// fresh engine. Every admission mints a new resume token and rotates
+    /// the current hash to the previous one.
+    ///
+    /// [`ForwardRefusal::NotAdmitted`] when the credential reaches nothing
+    /// the router admits, and when the router holds
+    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`] connections; that count is read
+    /// before the credential.
+    fn admit_forward_connection(
+        &mut self,
+        token_store_path: Option<&Path>,
+        forward_credential: ForwardCredential,
+        forward_return: Option<ForwardReturn>,
+        remote_connection_stream: TcpStream,
+    ) -> Result<ForwardAdmission, ForwardRefusal> {
+        if self.admitted_remote_connections.len() >= MAX_LIVE_REMOTE_CONNECTION_COUNT {
+            if self
+                .full_capacity_warning
+                .record_warning_if_due(Instant::now())
+            {
+                tracing::warn!(
+                    "{MAX_LIVE_REMOTE_CONNECTION_COUNT} remote connections are already admitted; \
+                     refusing the ones that arrive until some of them end"
+                );
+            }
+            return Err(ForwardRefusal::NotAdmitted);
+        }
+        let (grant_token_hash, granted_identity, grant_expires_at) = match &forward_credential {
+            ForwardCredential::GrantSecret(connection_token) => {
+                let Ok(token_store) =
+                    require_token_store_path(token_store_path).and_then(load_token_store)
+                else {
+                    return Err(ForwardRefusal::NotAdmitted);
+                };
+                let used_at = SystemTime::now();
+                let Some(admitted_grant) = token_store.find_token_grant(connection_token, used_at)
+                else {
+                    return Err(ForwardRefusal::NotAdmitted);
+                };
+                if admitted_grant.token_scope != TokenScope::HostWide {
+                    return Err(ForwardRefusal::NotAdmitted);
+                }
+                let grant_token_hash = hash_connection_token(connection_token);
+                if let Some(token_use_writer) = &self.token_use_writer {
+                    token_use_writer.record_token_use(grant_token_hash.clone(), used_at);
+                }
+                (
+                    grant_token_hash,
+                    sanitize_client_label(&admitted_grant.granted_identity),
+                    admitted_grant.grant_expires_at,
+                )
+            }
+            ForwardCredential::TransferTicket(transfer_ticket) => {
+                let mut matched_attach: Option<&AdmittedRemoteConnection> = None;
+                for remote_connection in &self.admitted_remote_connections {
+                    if let RemoteConnectionRole::Attached(attach_ticket) =
+                        &remote_connection.connection_role
+                    {
+                        if attach_ticket.transfer_ticket == *transfer_ticket {
+                            matched_attach = Some(remote_connection);
+                        }
+                    }
+                }
+                let Some(ticket_attach) = matched_attach else {
+                    return Err(ForwardRefusal::NotAdmitted);
+                };
+                if !ticket_attach.has_whole_machine_grant {
+                    return Err(ForwardRefusal::NotAdmitted);
+                }
+                (
+                    ticket_attach.token_hash.clone(),
+                    ticket_attach.granted_identity.clone(),
+                    ticket_attach.grant_expires_at,
+                )
+            }
+        };
+        let presented_resume_token_hash = forward_return
+            .as_ref()
+            .map(|forward_return| hash_connection_token(&forward_return.forward_resume_token));
+        let mut forward_engine: Option<ForwardStreamEngine> = None;
+        let mut previous_resume_token_hash: Option<String> = None;
+        let mut has_matching_resume_entry = false;
+        if let Some(presented_resume_token_hash) = &presented_resume_token_hash {
+            if let Some(away_entry) = self
+                .forward_registry
+                .take_away_for_return(&grant_token_hash, presented_resume_token_hash)
+            {
+                previous_resume_token_hash = Some(away_entry.current_resume_token_hash);
+                forward_engine = Some(away_entry.engine);
+                has_matching_resume_entry = true;
+            } else {
+                let mut matched_live_index: Option<usize> = None;
+                let mut matched_live_current_hash: Option<String> = None;
+                for (connection_index, remote_connection) in
+                    self.admitted_remote_connections.iter().enumerate()
+                {
+                    if remote_connection.token_hash != grant_token_hash {
+                        continue;
+                    }
+                    if let RemoteConnectionRole::Forward {
+                        current_resume_token_hash,
+                        previous_resume_token_hash: live_previous_resume_token_hash,
+                        ..
+                    } = &remote_connection.connection_role
+                    {
+                        let is_current_matching = is_token_hash_matching(
+                            current_resume_token_hash,
+                            presented_resume_token_hash,
+                        );
+                        let is_previous_matching: bool = live_previous_resume_token_hash
+                            .as_deref()
+                            .is_some_and(|previous_hash| {
+                                is_token_hash_matching(previous_hash, presented_resume_token_hash)
+                            });
+                        if is_current_matching || is_previous_matching {
+                            matched_live_index = Some(connection_index);
+                            matched_live_current_hash = Some(current_resume_token_hash.clone());
+                        }
+                    }
+                }
+                if let Some(connection_index) = matched_live_index {
+                    let taken_connection =
+                        self.admitted_remote_connections.remove(connection_index);
+                    if let RemoteConnectionRole::Forward {
+                        forward_engine: live_engine,
+                        ..
+                    } = &taken_connection.connection_role
+                    {
+                        forward_engine = Some(live_engine.clone());
+                    }
+                    koshi_ipc::tls::shut_down_tcp_stream(&taken_connection.tcp_stream);
+                    previous_resume_token_hash = matched_live_current_hash;
+                    has_matching_resume_entry = true;
+                }
+            }
+        }
+        let forward_engine = forward_engine.unwrap_or_else(create_router_forward_engine);
+        let forward_resume_token = ConnectionToken::generate();
+        let current_resume_token_hash = hash_connection_token(&forward_resume_token);
+        let remote_connection_id = self.next_remote_connection_id;
+        self.next_remote_connection_id += 1;
+        self.admitted_remote_connections
+            .push(AdmittedRemoteConnection {
+                token_hash: grant_token_hash.clone(),
+                tcp_stream: remote_connection_stream,
+                remote_connection_id,
+                granted_identity,
+                has_whole_machine_grant: true,
+                grant_expires_at,
+                connection_role: RemoteConnectionRole::Forward {
+                    forward_engine: forward_engine.clone(),
+                    current_resume_token_hash: current_resume_token_hash.clone(),
+                    previous_resume_token_hash,
+                },
+            });
+        Ok(ForwardAdmission {
+            remote_connection_id,
+            current_resume_token_hash,
+            forward_resume_token,
+            forward_engine,
+            has_matching_resume_entry,
+        })
+    }
+
+    /// Hold or end the engine of the forward connection numbered
+    /// `remote_connection_id`, which the listener reported ended.
+    ///
+    /// A dropped link (`keep_away`) holds the engine away under its grant
+    /// and token hashes. Any other end closes it. A registration that is
+    /// gone (a revoke landed first, or a return took the engine over)
+    /// changes nothing when another entry holds the same engine; otherwise
+    /// the engine closes.
+    fn handle_forward_connection_ended(
+        &mut self,
+        remote_connection_id: u64,
+        forward_engine: ForwardStreamEngine,
+        current_resume_token_hash: String,
+        keep_away: bool,
+    ) {
+        let Some(connection_index) =
+            self.admitted_remote_connections
+                .iter()
+                .position(|remote_connection| {
+                    remote_connection.remote_connection_id == remote_connection_id
+                })
+        else {
+            if !self.forward_engine_in_use(&forward_engine) {
+                forward_engine.close_all();
+            }
+            return;
+        };
+        let removed_connection = self.admitted_remote_connections.remove(connection_index);
+        let is_current_forward = matches!(
+            &removed_connection.connection_role,
+            RemoteConnectionRole::Forward {
+                current_resume_token_hash: registered_resume_token_hash,
+                ..
+            } if *registered_resume_token_hash == current_resume_token_hash
+        );
+        if keep_away && is_current_forward {
+            let previous_resume_token_hash = match &removed_connection.connection_role {
+                RemoteConnectionRole::Forward {
+                    previous_resume_token_hash,
+                    ..
+                } => previous_resume_token_hash.clone(),
+                _ => None,
+            };
+            self.forward_registry
+                .insert_away_connection(AwayForwardConnection {
+                    grant_token_hash: removed_connection.token_hash.clone(),
+                    current_resume_token_hash,
+                    previous_resume_token_hash,
+                    engine: forward_engine,
+                    went_away_at: Instant::now(),
+                });
+        } else if !self.forward_engine_in_use(&forward_engine) {
+            forward_engine.close_all();
+        }
+    }
+
+    /// Whether a live forward role or an away entry holds `forward_engine`.
+    fn forward_engine_in_use(&self, forward_engine: &ForwardStreamEngine) -> bool {
+        let is_live = self
+            .admitted_remote_connections
+            .iter()
+            .any(|remote_connection| {
+                matches!(
+                    &remote_connection.connection_role,
+                    RemoteConnectionRole::Forward { forward_engine: live_engine, .. }
+                        if live_engine.is_same_engine_as(forward_engine)
+                )
+            });
+        is_live || self.forward_registry.away_engine_in_use(forward_engine)
     }
 }
 
@@ -1353,6 +1616,7 @@ pub fn run_router(
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: token_store_path.clone().and_then(TokenUseWriter::start),
+        forward_registry: ForwardConnectionRegistry::new(),
     };
     open_remote_listener(&mut remote_state, &executable_watch, &router_events_sender);
 
@@ -1899,6 +2163,9 @@ fn run_dispatch_loop(
             );
             next_liveness_check_at = Instant::now() + liveness_check_interval;
         }
+        remote_state
+            .forward_registry
+            .expire_away_connections(Instant::now());
         let turn_started_at = Instant::now();
         advance_waiting_requests(
             runtime_directory,
@@ -1933,14 +2200,18 @@ fn run_dispatch_loop(
         let has_unwaited_child = !router_sessions.unwaited_child_process_ids.is_empty();
         #[cfg(not(unix))]
         let has_unwaited_child = false;
+        let next_away_wake_at = remote_state.forward_registry.next_away_deadline();
         let next_wake_at = [
             (has_unwatched_session || has_unwaited_child).then_some(next_liveness_check_at),
             find_next_waiting_request_wake_at(router_sessions, turn_started_at),
+            next_away_wake_at,
         ]
         .into_iter()
         .flatten()
         .min();
-        let received_event = if router_sessions.session_registry.is_empty() && !has_waiting_request
+        let received_event = if router_sessions.session_registry.is_empty()
+            && !has_waiting_request
+            && next_away_wake_at.is_none()
         {
             match router_events_receiver.recv_timeout(idle_timeout) {
                 Err(RecvTimeoutError::Timeout) => {
@@ -2317,6 +2588,36 @@ fn serve_remote_admission(
             }
             let _ = response_sender.send(
                 remote_state.admit_transfer_ticket(&transfer_ticket, remote_connection_stream),
+            );
+        }
+        AdmissionAsk::AdmitForward {
+            forward_credential,
+            forward_return,
+            remote_connection_stream,
+            response_sender,
+        } => {
+            if router_sessions.is_restart_pending {
+                let _ = response_sender.send(Err(ForwardRefusal::RouterRestarting));
+                return;
+            }
+            let _ = response_sender.send(remote_state.admit_forward_connection(
+                token_store_path,
+                forward_credential,
+                forward_return,
+                remote_connection_stream,
+            ));
+        }
+        AdmissionAsk::ForwardConnectionEnded {
+            remote_connection_id,
+            forward_engine,
+            current_resume_token_hash,
+            keep_away,
+        } => {
+            remote_state.handle_forward_connection_ended(
+                remote_connection_id,
+                forward_engine,
+                current_resume_token_hash,
+                keep_away,
             );
         }
         AdmissionAsk::RemoveConnection {

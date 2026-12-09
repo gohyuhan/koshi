@@ -282,11 +282,25 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// The remote protocol: what a client on another machine and this machine's
 /// TLS listener speak before any session is reached.
 ///
-/// `v0.4.0` speaks 1. `v0.5.0` and `v0.6.0` speak 2. `v0.7.0` speaks 3. The
-/// floor is 3: a peer that speaks 2 is refused with the sentence naming both
-/// version ranges. Its two ends are different machines. The session protocol
-/// the two ends settle after the Welcome is a separate surface,
-/// [`SESSION_PROTOCOL`].
+/// `v0.4.0` speaks 1. `v0.5.0` and `v0.6.0` speak 2. `v0.7.0` speaks 3.
+/// This build speaks 4. The floor is 4: a peer that speaks 3 is refused
+/// with the sentence naming both version ranges. Its two ends are different
+/// machines. The session protocol the two ends settle after the Welcome is a
+/// separate surface, [`SESSION_PROTOCOL`].
+///
+/// The following frames are in 4 and not in 3:
+///
+/// - `ForwardHello` opens a forward connection: it names the remote
+///   protocol versions, a forward credential, and, on a return dial, the
+///   resume token of the last `ForwardAdmitted` with the written byte
+///   count of each stream the client still holds.
+/// - `ForwardAdmitted` answers a `ForwardHello`: it carries the settled
+///   remote protocol version, a new resume token, and, when the router took
+///   a returning connection back, the written byte count of each stream it
+///   still holds.
+/// - The frames a forward connection carries after its `ForwardAdmitted`:
+///   stream open, opened, and refusal frames, window grants, end-of-input
+///   and reset frames, data frames, and the viewer's `Goodbye`.
 ///
 /// The following frames are in 3 and not in 2:
 ///
@@ -321,8 +335,8 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// both sentences the same way.
 pub const REMOTE_PROTOCOL: Surface = Surface {
     surface_name: "remote protocol",
-    minimum_version: 3,
-    maximum_version: 3,
+    minimum_version: 4,
+    maximum_version: 4,
     released_version: Some(3),
 };
 

@@ -1,0 +1,40 @@
+//! The stream frames of a forward connection, and the shape of one stream.
+//!
+//! A forward connection opens with `ForwardHello` and answers with
+//! `ForwardAdmitted` (see `crate::remote_wire`). From that answer on, the
+//! connection carries only the frames of this module, over the framed
+//! transport: JSON control frames (`ForwardControlFrame`) and binary data
+//! frames. A data frame payload is the kind byte
+//! `FORWARD_DATA_FRAME_KIND`, the stream id as 4 bytes big-endian, then 1
+//! to `MAX_FORWARD_DATA_BYTE_COUNT` payload bytes. A data frame carries no
+//! byte offset: both sides count the same bytes. An empty binary frame is
+//! the transport keepalive frame.
+//!
+//! Each direction of a stream holds at most
+//! `STREAM_RECEIVE_WINDOW_BYTE_COUNT` bytes that the peer has not granted
+//! back. The sender keeps every byte it read from its socket until a
+//! `GrantWindow` frame covers it, and sends again from the peer's written
+//! count after a dropped link.
+
+pub mod engine;
+pub mod frame;
+pub mod stream_socket;
+
+pub use engine::{
+    ForwardLinkEndReason, ForwardStreamEngine, ForwardStreamRole, OpenStreamOutcome,
+    PrepareResumeError, ReserveStreamError,
+};
+pub use frame::{
+    build_forward_data_frame_head, classify_connect_error, decode_forward_data_frame,
+    ForwardConnectEnd, ForwardControlFrame, ForwardDataFrame, ForwardDataFrameDecodeError,
+    StreamRefusal, FORWARD_DATA_FRAME_HEAD_BYTE_COUNT, FORWARD_DATA_FRAME_KIND,
+    FORWARD_KEEPALIVE_INTERVAL_DURATION, FORWARD_LINK_SILENCE_LIMIT_DURATION,
+    MAX_FORWARD_DATA_BYTE_COUNT, MAX_STREAM_COUNT_PER_CONNECTION, STREAM_RECEIVE_WINDOW_BYTE_COUNT,
+};
+pub use stream_socket::StreamSocket;
+
+#[cfg(test)]
+use engine::lock_stream_table;
+
+#[cfg(test)]
+mod tests;
