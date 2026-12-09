@@ -122,6 +122,8 @@ fn build_image_placement_snapshot() -> ImagePlacementSnapshot {
 fn build_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
     PaneSnapshot {
         pane_id,
+        frame_pane_index: 0,
+        hyperlinks: Vec::new(),
         pane_title: Some(String::from("~/work")),
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
@@ -978,5 +980,110 @@ fn the_tab_stack_headers_and_all_suppressed_flag_travel_with_the_frame() {
             .active_tab_snapshot
             .layout_area
             .is_every_pane_suppressed
+    );
+}
+
+/// The link entry `hyperlink_id_number` of link number `link_number` and
+/// `uri`, in the renderer's form.
+fn build_test_pane_hyperlink(
+    hyperlink_id_number: u16,
+    link_number: u64,
+    uri: &str,
+) -> koshi_renderer::snapshot::PaneHyperlink {
+    koshi_renderer::snapshot::PaneHyperlink {
+        hyperlink_id: koshi_terminal::style::HyperlinkId::from_number(hyperlink_id_number)
+            .expect("the id is in range"),
+        link_number,
+        uri: Arc::from(uri),
+    }
+}
+
+#[test]
+fn a_pane_travels_its_visible_links_in_row_order() {
+    let source_pane_id = PaneId::new();
+    let mut render_snapshot = build_render_snapshot(source_pane_id, PaneId::new());
+    render_snapshot.pane_snapshots[0].hyperlinks = vec![
+        build_test_pane_hyperlink(3, 17, "https://example.com/notes"),
+        build_test_pane_hyperlink(4, 18, "https://example.com/other"),
+    ];
+    let painted_frame = build_wire_frame(&render_snapshot);
+
+    assert_eq!(
+        painted_frame.pane_snapshots[0].hyperlinks,
+        vec![
+            FrameHyperlink {
+                hyperlink_id: 3,
+                link_number: 17,
+                uri: String::from("https://example.com/notes"),
+            },
+            FrameHyperlink {
+                hyperlink_id: 4,
+                link_number: 18,
+                uri: String::from("https://example.com/other"),
+            },
+        ]
+    );
+    // A pane that shows no link travels with no field.
+    assert_eq!(painted_frame.pane_snapshots[1].hyperlinks, Vec::new());
+}
+
+/// The entry numbers a pane's wire hyperlinks name, with their URI lengths.
+fn list_frame_hyperlink_shape(frame_hyperlinks: &[FrameHyperlink]) -> Vec<(u16, u64, usize)> {
+    frame_hyperlinks
+        .iter()
+        .map(|frame_hyperlink| {
+            (
+                frame_hyperlink.hyperlink_id,
+                frame_hyperlink.link_number,
+                frame_hyperlink.uri.len(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_frame_past_one_mib_of_uris_leaves_out_the_entries_that_do_not_fit() {
+    let almost_half_budget_uri = "a".repeat(MAX_FRAME_HYPERLINK_BYTE_COUNT / 2 - 8);
+    let half_budget_uri = "b".repeat(MAX_FRAME_HYPERLINK_BYTE_COUNT / 2);
+    let small_uri = "c".repeat(16);
+    let large_uri = "d".repeat(32);
+
+    // The first pane takes all but 8 bytes of the budget, and neither entry of
+    // the second pane fits.
+    let mut render_snapshot = build_render_snapshot(PaneId::new(), PaneId::new());
+    render_snapshot.pane_snapshots[0].hyperlinks = vec![
+        build_test_pane_hyperlink(3, 17, &half_budget_uri),
+        build_test_pane_hyperlink(4, 18, &almost_half_budget_uri),
+    ];
+    render_snapshot.pane_snapshots[1].hyperlinks = vec![
+        build_test_pane_hyperlink(5, 19, &large_uri),
+        build_test_pane_hyperlink(6, 20, &small_uri),
+    ];
+    let painted_frame = build_wire_frame(&render_snapshot);
+    assert_eq!(
+        list_frame_hyperlink_shape(&painted_frame.pane_snapshots[0].hyperlinks),
+        vec![
+            (3, 17, MAX_FRAME_HYPERLINK_BYTE_COUNT / 2),
+            (4, 18, MAX_FRAME_HYPERLINK_BYTE_COUNT / 2 - 8),
+        ]
+    );
+    assert_eq!(painted_frame.pane_snapshots[1].hyperlinks, Vec::new());
+
+    // The first pane takes all but 16 bytes of the budget: the second pane's
+    // first entry does not fit, and its second one still joins.
+    let mut render_snapshot = build_render_snapshot(PaneId::new(), PaneId::new());
+    render_snapshot.pane_snapshots[0].hyperlinks = vec![build_test_pane_hyperlink(
+        3,
+        17,
+        &"a".repeat(MAX_FRAME_HYPERLINK_BYTE_COUNT - 16),
+    )];
+    render_snapshot.pane_snapshots[1].hyperlinks = vec![
+        build_test_pane_hyperlink(5, 19, &large_uri),
+        build_test_pane_hyperlink(6, 20, &small_uri),
+    ];
+    let painted_frame = build_wire_frame(&render_snapshot);
+    assert_eq!(
+        list_frame_hyperlink_shape(&painted_frame.pane_snapshots[1].hyperlinks),
+        vec![(6, 20, 16)]
     );
 }

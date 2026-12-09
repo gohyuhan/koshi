@@ -33,8 +33,8 @@ use koshi_core::ids::{ClientId, PaneId};
 use koshi_layout::tree::LayoutNode;
 use koshi_renderer::snapshot::{
     ClientSnapshot, CursorSnapshot, FloatingPane, FloatingPaneSlot, GridView,
-    ImagePlacementSnapshot, LayoutAreaSnapshot, PaneSnapshot, PeerSnapshot, RenderSnapshot,
-    ScrollbackMetadata, SelectionSpans, SessionSnapshot, TabMetadata, TabSnapshot,
+    ImagePlacementSnapshot, LayoutAreaSnapshot, PaneHyperlink, PaneSnapshot, PeerSnapshot,
+    RenderSnapshot, ScrollbackMetadata, SelectionSpans, SessionSnapshot, TabMetadata, TabSnapshot,
 };
 use koshi_session::client::Client;
 use koshi_session::session::state::Session;
@@ -198,9 +198,12 @@ impl Server {
         }
         let pane_snapshots: Vec<PaneSnapshot> = pane_ids
             .into_iter()
-            .map(|pane_id| {
+            .enumerate()
+            .map(|(frame_pane_index, pane_id)| {
                 self.build_pane_snapshot(
                     pane_id,
+                    u32::try_from(frame_pane_index)
+                        .expect("a frame holds fewer than four billion panes"),
                     client.get_scroll_offset(pane_id),
                     client.get_selection(pane_id),
                     waiting_pane_ids.contains(&pane_id),
@@ -283,16 +286,22 @@ impl Server {
     /// [`PaneSnapshot::from_empty_pane`] with `is_waiting`: no grid, a hidden
     /// cursor, and mouse tracking off. The renderer draws no cells for it, and
     /// a wheel over it asks nothing of a program.
+    ///
+    /// `frame_pane_index` is the pane's 0-based position in the frame's pane
+    /// list, which the client writes into each hyperlink id it sends to its own
+    /// terminal.
     #[allow(clippy::needless_pass_by_value)]
     fn build_pane_snapshot(
         &self,
         pane_id: PaneId,
+        frame_pane_index: u32,
         scrollback_offset: usize,
         pane_selection: Option<Selection>,
         is_waiting: bool,
     ) -> PaneSnapshot {
         let Some(terminal_engine) = self.terminal_engine_by_pane_id.get(&pane_id) else {
             return PaneSnapshot {
+                frame_pane_index,
                 is_waiting,
                 ..PaneSnapshot::from_empty_pane(pane_id)
             };
@@ -318,8 +327,14 @@ impl Server {
             .iter()
             .map(ImagePlacementSnapshot::from_placement)
             .collect();
+        let hyperlinks: Vec<PaneHyperlink> = terminal_state
+            .list_hyperlink_entries_for_rows(&terminal_grid_view.row_snapshots)
+            .into_iter()
+            .map(PaneHyperlink::from)
+            .collect();
         PaneSnapshot {
             pane_id,
+            frame_pane_index,
             pane_title: resolve_pane_title(terminal_state),
             cursor_snapshot: CursorSnapshot {
                 row_index,
@@ -331,6 +346,7 @@ impl Server {
             has_selection: pane_selection.is_some(),
             is_waiting,
             image_placement_snapshots,
+            hyperlinks,
             selection_spans: pane_selection.and_then(|pane_selection| {
                 compute_selection_spans(
                     &pane_selection,

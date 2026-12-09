@@ -435,6 +435,12 @@ impl Cell {
     pub fn get_style(&self) -> Style {
         self.style
     }
+
+    /// Replace the cell's style, keeping its character, its continuation code
+    /// points and its image data.
+    pub(crate) fn set_style(&mut self, style: Style) {
+        self.style = style;
+    }
 }
 
 const IMAGE_PLACEHOLDER_DIACRITICS: [char; 256] = [
@@ -828,6 +834,32 @@ impl Grid {
     /// Every row's cells, top to bottom.
     pub fn list_row_cells(&self) -> impl ExactSizeIterator<Item = &[Cell]> {
         self.rows.iter().map(|grid_row| grid_row.cells.as_slice())
+    }
+
+    /// Remove every hyperlink that `hyperlink_ids` names from the grid's cells.
+    /// A row whose cells change gives up its published snapshot. Example: a
+    /// grid holding link 3 on two cells, cleared of link 3, names no link.
+    pub(crate) fn clear_hyperlink_ids(
+        &mut self,
+        hyperlink_ids: &std::collections::HashSet<crate::style::HyperlinkId>,
+    ) {
+        for grid_row in &mut self.rows {
+            let mut has_cleared_cell = false;
+            for cell in &mut grid_row.cells {
+                let Some(hyperlink_id) = cell.style.get_hyperlink_id() else {
+                    continue;
+                };
+                if !hyperlink_ids.contains(&hyperlink_id) {
+                    continue;
+                }
+                cell.style.set_hyperlink_id(None);
+                has_cleared_cell = true;
+            }
+            if has_cleared_cell {
+                grid_row.published_row_snapshot.take();
+                grid_row.plain_row_style = None;
+            }
+        }
     }
 
     /// The snapshot of `row_index`, or `None` past the last row. A row that

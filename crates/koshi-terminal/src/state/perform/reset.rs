@@ -41,10 +41,11 @@ impl TerminalState {
     /// image-placement lists, resets both render states, every mode, both
     /// vertical and horizontal margin pairs, both Kitty keyboard flag stacks,
     /// the tab stops (every eighth column), the
-    /// title, and the OSC 133 shell state, ends the in-progress grapheme
-    /// cluster, and adds a [`ProgramStatusFact::TerminalReset`] fact. The
-    /// reported cwd, queued device replies, the program facts not yet taken,
-    /// and the scrollback's total pushed line count stay.
+    /// title, the OSC 133 shell state and the link table, ends the in-progress
+    /// grapheme cluster, and adds a [`ProgramStatusFact::TerminalReset`] fact.
+    /// The next link number keeps counting. The reported cwd, queued device
+    /// replies, the program facts not yet taken, and the scrollback's total
+    /// pushed line count stay.
     pub(super) fn apply_hard_reset(&mut self) {
         self.last_printed_character = None;
         let (row_count, column_count) = self.primary.get_grid_dimensions();
@@ -55,6 +56,7 @@ impl TerminalState {
         self.active_screen = Screen::Primary;
         self.clear_all_image_placements();
         self.scrollback.clear_scrollback();
+        self.hyperlink_table.clear_entries();
 
         let reset_cursor = Cursor {
             row: 0,

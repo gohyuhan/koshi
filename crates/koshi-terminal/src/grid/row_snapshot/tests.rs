@@ -516,3 +516,132 @@ fn a_history_line_counts_the_spare_capacity_its_reused_buffer_keeps() {
         fixed_byte_count + kept_capacity
     );
 }
+
+/// A style in link `hyperlink_id_number` with the default colors.
+fn build_linked_style(hyperlink_id_number: u16) -> Style {
+    let mut linked_style = Style::default();
+    linked_style.set_hyperlink_id(HyperlinkId::from_number(hyperlink_id_number));
+    linked_style
+}
+
+#[test]
+fn a_linked_row_lists_its_hyperlink_ids() {
+    let row_cells = vec![
+        Cell::from_character('a', 1, build_linked_style(17)),
+        Cell::from_character('b', 1, Style::default()),
+        Cell::from_character('c', 1, build_linked_style(3)),
+        Cell::from_character('d', 1, build_linked_style(17)),
+    ];
+    let row_snapshot = RowSnapshot::from_row_cells(
+        &row_cells,
+        RowMetadata {
+            row_end: RowEnd::Hard,
+            has_prompt_mark: false,
+        },
+        Vec::new(),
+    );
+    assert_eq!(
+        row_snapshot.list_row_hyperlink_ids(),
+        vec![
+            HyperlinkId::from_number(17).expect("17 is an id"),
+            HyperlinkId::from_number(3).expect("3 is an id")
+        ]
+    );
+    // The cells give back their links.
+    let decoded_row_cells = row_snapshot.decode_row_cells();
+    assert_eq!(
+        decoded_row_cells[0].get_style().get_hyperlink_id(),
+        HyperlinkId::from_number(17)
+    );
+    assert_eq!(decoded_row_cells[1].get_style().get_hyperlink_id(), None);
+}
+
+#[test]
+fn a_row_with_no_link_lists_no_hyperlink_id() {
+    let row_snapshot = RowSnapshot::from_row_cells(
+        &build_line_cells("ab"),
+        RowMetadata {
+            row_end: RowEnd::Hard,
+            has_prompt_mark: false,
+        },
+        Vec::new(),
+    );
+    assert_eq!(row_snapshot.list_row_hyperlink_ids(), Vec::new());
+    // A plain row takes the plain-style path, which reads the style it holds.
+    let plain_row_snapshot = RowSnapshot::from_padded_row_cells(
+        &build_line_cells("ab"),
+        4,
+        Some(Style::default()),
+        RowMetadata {
+            row_end: RowEnd::Hard,
+            has_prompt_mark: false,
+        },
+        Vec::new(),
+    );
+    assert_eq!(plain_row_snapshot.list_row_hyperlink_ids(), Vec::new());
+    // A plain row in one link names that link.
+    let linked_plain_row_snapshot = RowSnapshot::from_padded_row_cells(
+        &[
+            Cell::from_character('a', 1, build_linked_style(5)),
+            Cell::from_character('b', 1, build_linked_style(5)),
+        ],
+        4,
+        Some(build_linked_style(5)),
+        RowMetadata {
+            row_end: RowEnd::Hard,
+            has_prompt_mark: false,
+        },
+        Vec::new(),
+    );
+    assert_eq!(
+        linked_plain_row_snapshot.list_row_hyperlink_ids(),
+        vec![HyperlinkId::from_number(5).expect("5 is an id")]
+    );
+}
+
+#[test]
+fn rebuild_without_hyperlink_ids_clears_the_named_links_only() {
+    let row_cells = vec![
+        Cell::from_character('a', 1, build_linked_style(17)),
+        Cell::from_character('b', 1, build_linked_style(3)),
+        Cell::build_blank_with_style(build_linked_style(3)),
+    ];
+    let row_metadata = RowMetadata {
+        row_end: RowEnd::Hard,
+        has_prompt_mark: true,
+    };
+    let row_snapshot =
+        RowSnapshot::from_padded_row_cells(&row_cells, 4, None, row_metadata, Vec::new());
+    let cleared_hyperlink_ids = HashSet::from([HyperlinkId::from_number(3).expect("3 is an id")]);
+    let cleared_row_snapshot = row_snapshot
+        .rebuild_without_hyperlink_ids(&cleared_hyperlink_ids)
+        .expect("a row that names link 3 rebuilds");
+
+    assert_eq!(cleared_row_snapshot.get_row_metadata(), row_metadata);
+    assert_eq!(cleared_row_snapshot.get_encoded_row_shape().column_count, 4);
+    assert_eq!(
+        cleared_row_snapshot.list_row_hyperlink_ids(),
+        vec![HyperlinkId::from_number(17).expect("17 is an id")]
+    );
+    let decoded_row_cells = cleared_row_snapshot.decode_row_cells();
+    assert_eq!(
+        decoded_row_cells[0].get_style().get_hyperlink_id(),
+        HyperlinkId::from_number(17)
+    );
+    assert_eq!(decoded_row_cells[1].get_style().get_hyperlink_id(), None);
+    assert_eq!(decoded_row_cells[1].get_character(), 'b');
+    assert_eq!(decoded_row_cells[2].get_style().get_hyperlink_id(), None);
+
+    // A row that names none of the ids is not rebuilt.
+    let untouched_hyperlink_ids = HashSet::from([HyperlinkId::from_number(9).expect("9 is an id")]);
+    assert!(row_snapshot
+        .rebuild_without_hyperlink_ids(&untouched_hyperlink_ids)
+        .is_none());
+}
+
+#[test]
+fn a_row_snapshot_stays_at_its_size() {
+    // The hyperlink flag lands in the padding the other fields leave, and the
+    // struct stays at 72 bytes.
+    assert_eq!(std::mem::size_of::<RowSnapshot>(), 72);
+}

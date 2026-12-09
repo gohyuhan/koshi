@@ -10,6 +10,7 @@
 //! [`RowSnapshot::decode_row_cells`] gives back the cells `a`, `b` and two
 //! default blanks.
 
+use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter};
 use std::sync::{Arc, OnceLock};
 
@@ -22,7 +23,7 @@ use crate::grid::state::{Cell, CellExtra, RowEnd, RowMetadata};
 use crate::row_encoding::{
     self, encode_padded_row_cells, DecodedRow, EncodedRowShape, RowDecodeError,
 };
-use crate::style::Style;
+use crate::style::{HyperlinkId, Style};
 
 /// One cell of a row that carries a Kitty placeholder or a native image
 /// fragment: its column and its whole continuation tail.
@@ -57,6 +58,10 @@ pub struct RowSnapshot {
     /// The cells that carry a Kitty placeholder or a native image fragment, by
     /// rising column. Empty for a row with no image cell.
     image_cells: Box<[RowImageCell]>,
+    /// Whether any style entry of the encoded row names a hyperlink.
+    /// [`list_row_hyperlink_ids`](Self::list_row_hyperlink_ids) reads no style
+    /// entry when it is false.
+    has_hyperlink: bool,
     /// The decoded cells, filled by the first
     /// [`list_row_cells`](Self::list_row_cells) and kept for the life of the
     /// snapshot.
@@ -173,12 +178,17 @@ impl RowSnapshot {
             encoded_row_bytes.shrink_to_fit();
         }
         let mut image_cells = Vec::new();
+        // A plain row holds one style for every cell, and that style alone says
+        // whether the row names a link.
+        let mut has_hyperlink = plain_row_style
+            .is_some_and(|plain_row_style| plain_row_style.get_hyperlink_id().is_some());
         let cells_with_image_data = if plain_row_style.is_some() {
             &[]
         } else {
             row_cells
         };
         for (column_index, cell) in cells_with_image_data.iter().enumerate() {
+            has_hyperlink |= cell.get_style().get_hyperlink_id().is_some();
             if let Some(cell_extra) = cell.get_image_cell_extra() {
                 image_cells.push(RowImageCell {
                     column_index: column_index as u16,
@@ -190,6 +200,7 @@ impl RowSnapshot {
             encoded_row_bytes,
             row_metadata,
             image_cells: image_cells.into_boxed_slice(),
+            has_hyperlink,
             decoded_row_cells: OnceLock::new(),
         }
     }
@@ -216,6 +227,9 @@ impl RowSnapshot {
             });
         }
         let DecodedRow { row_cells, row_end } = row_encoding::decode_row_cells(&encoded_row_bytes)?;
+        let has_hyperlink = row_cells
+            .iter()
+            .any(|row_cell| row_cell.get_style().get_hyperlink_id().is_some());
         Ok(RowSnapshot {
             encoded_row_bytes,
             row_metadata: RowMetadata {
@@ -223,6 +237,7 @@ impl RowSnapshot {
                 has_prompt_mark: false,
             },
             image_cells: Box::default(),
+            has_hyperlink,
             decoded_row_cells: OnceLock::from(row_cells.into_boxed_slice()),
         })
     }
@@ -280,6 +295,63 @@ impl RowSnapshot {
             .iter()
             .map(|image_cell| (image_cell.column_index, &image_cell.cell_extra))
             .collect()
+    }
+
+    /// The hyperlink ids this row's style table names, in the order its style
+    /// entries hold them, with each id once. A row with no link gives an empty
+    /// list without reading its style table.
+    ///
+    /// # Panics
+    /// Never: every constructor checks that the bytes decode.
+    #[must_use]
+    pub fn list_row_hyperlink_ids(&self) -> Vec<HyperlinkId> {
+        if !self.has_hyperlink {
+            return Vec::new();
+        }
+        row_encoding::list_encoded_row_hyperlink_ids(&self.encoded_row_bytes)
+            .expect("a row snapshot holds bytes that decode")
+    }
+
+    /// The snapshot of this row with `hyperlink_ids` cleared from every cell
+    /// that names one. The row keeps its column count, its row end, its prompt
+    /// mark and its image cells. `None` for a row that names no link, and for a
+    /// row that names none of `hyperlink_ids`.
+    ///
+    /// Example — a hard-ended row of `ab` whose cells name links 3 and 4,
+    /// rebuilt without link 3, holds `ab` with the first cell in no link and the
+    /// second in link 4.
+    pub(crate) fn rebuild_without_hyperlink_ids(
+        &self,
+        hyperlink_ids: &HashSet<HyperlinkId>,
+    ) -> Option<Self> {
+        if !self.has_hyperlink {
+            return None;
+        }
+        let mut row_cells = self.decode_row_cells();
+        let mut has_cleared_cell = false;
+        for row_cell in &mut row_cells {
+            let Some(hyperlink_id) = row_cell.get_style().get_hyperlink_id() else {
+                continue;
+            };
+            if !hyperlink_ids.contains(&hyperlink_id) {
+                continue;
+            }
+            let mut row_cell_style = row_cell.get_style();
+            row_cell_style.set_hyperlink_id(None);
+            row_cell.set_style(row_cell_style);
+            has_cleared_cell = true;
+        }
+        if !has_cleared_cell {
+            return None;
+        }
+        let column_count = self.get_encoded_row_shape().column_count;
+        Some(Self::from_padded_row_cells(
+            &row_cells,
+            column_count,
+            None,
+            self.row_metadata,
+            Vec::new(),
+        ))
     }
 
     /// The row in the row encoding.
@@ -365,6 +437,7 @@ impl RowSnapshot {
                 encoded_row_bytes: repadded_row_bytes,
                 row_metadata: self.row_metadata,
                 image_cells: self.image_cells.clone(),
+                has_hyperlink: self.has_hyperlink,
                 decoded_row_cells: OnceLock::new(),
             },
             run_cell_count,

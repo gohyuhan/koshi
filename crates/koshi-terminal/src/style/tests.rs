@@ -63,6 +63,7 @@ fn style_default_is_default_colors_and_no_attributes() {
             background_color: Color::Default,
             attributes: AttributeFlags::default(),
             underline_color: None,
+            hyperlink_id: None,
         }
     );
 }
@@ -78,6 +79,7 @@ fn set_foreground_color_changes_only_the_foreground_color() {
             background_color: Color::Default,
             attributes: AttributeFlags::default(),
             underline_color: None,
+            hyperlink_id: None,
         }
     );
 }
@@ -93,6 +95,7 @@ fn set_background_color_changes_only_the_background_color() {
             background_color: Color::Rgb(1, 2, 3),
             attributes: AttributeFlags::default(),
             underline_color: None,
+            hyperlink_id: None,
         }
     );
 }
@@ -181,6 +184,7 @@ fn background_fill_style_keeps_only_the_background() {
             background_color: Color::Indexed(4),
             attributes: AttributeFlags::default(),
             underline_color: None,
+            hyperlink_id: None,
         }
     );
 }
@@ -508,4 +512,123 @@ fn an_attribute_word_read_back_keeps_only_the_bits_the_getters_read() {
         serde_json::from_value(serde_json::to_value(defined_attribute_flags).expect("serializes"))
             .expect("deserializes");
     assert_eq!(restored_attribute_flags, defined_attribute_flags);
+}
+
+#[test]
+fn style_is_sixteen_bytes() {
+    // Fourteen bytes of colours, attributes and underline colour, then the
+    // two-byte link id. `Cell` holds one `Style` and stays at 32 bytes.
+    assert_eq!(std::mem::size_of::<Style>(), 16);
+    assert_eq!(std::mem::size_of::<Option<HyperlinkId>>(), 2);
+}
+
+#[test]
+fn set_hyperlink_id_changes_only_the_hyperlink() {
+    let mut style = Style::default();
+    style.set_hyperlink_id(HyperlinkId::from_number(7));
+    assert_eq!(style.get_hyperlink_id(), HyperlinkId::from_number(7));
+    assert_eq!(
+        style,
+        Style {
+            foreground_color: Color::Default,
+            background_color: Color::Default,
+            attributes: AttributeFlags::default(),
+            underline_color: None,
+            hyperlink_id: HyperlinkId::from_number(7),
+        }
+    );
+    style.set_hyperlink_id(None);
+    assert_eq!(style, Style::default());
+}
+
+#[test]
+fn clear_style_keeps_the_open_hyperlink() {
+    let mut style = Style::default();
+    style.set_hyperlink_id(HyperlinkId::from_number(17));
+    style.set_foreground_color(Color::Indexed(4));
+    style.set_bold(true);
+    style.set_underline_color(Some(Color::Rgb(1, 2, 3)));
+    style.clear_style();
+    assert_eq!(
+        style,
+        Style {
+            foreground_color: Color::Default,
+            background_color: Color::Default,
+            attributes: AttributeFlags::default(),
+            underline_color: None,
+            hyperlink_id: HyperlinkId::from_number(17),
+        }
+    );
+}
+
+#[test]
+fn background_fill_style_carries_no_hyperlink() {
+    // Erased, inserted and scrolled cells are built with the fill style, which
+    // carries no hyperlink.
+    let mut style = Style::default();
+    style.set_background_color(Color::Indexed(4));
+    style.set_hyperlink_id(HyperlinkId::from_number(17));
+    assert_eq!(
+        style.get_background_fill_style(),
+        Style {
+            foreground_color: Color::Default,
+            background_color: Color::Indexed(4),
+            attributes: AttributeFlags::default(),
+            underline_color: None,
+            hyperlink_id: None,
+        }
+    );
+}
+
+#[test]
+fn hyperlink_id_round_trips_through_serde() {
+    // A style with no link writes no field, and a stored style without the
+    // field reads back with no link.
+    let mut json_value = serde_json::to_value(Style::default()).expect("serializes");
+    assert_eq!(json_value.get("hyperlink_id"), None);
+    json_value["hyperlink_id"] = serde_json::json!(null);
+    let restored_with_null: Style = serde_json::from_value(json_value).expect("deserializes");
+    assert_eq!(restored_with_null, Style::default());
+
+    // A style with a link writes the bare number and reads it back.
+    let mut linked_style = Style::default();
+    linked_style.set_hyperlink_id(HyperlinkId::from_number(4096));
+    let linked_json_value = serde_json::to_value(linked_style).expect("serializes");
+    assert_eq!(
+        linked_json_value.get("hyperlink_id"),
+        Some(&serde_json::json!(4096))
+    );
+    let restored_linked_style: Style =
+        serde_json::from_value(linked_json_value).expect("deserializes");
+    assert_eq!(restored_linked_style, linked_style);
+
+    // `0` and a number above 4096 are refused, and the message names the range.
+    for refused_number in [0u16, MAX_HYPERLINK_ENTRY_COUNT + 1, u16::MAX] {
+        let mut refused_json_value = serde_json::to_value(Style::default()).expect("serializes");
+        refused_json_value["hyperlink_id"] = serde_json::json!(refused_number);
+        let decode_error = serde_json::from_value::<Style>(refused_json_value)
+            .expect_err("an out-of-range hyperlink id is refused");
+        assert_eq!(
+            decode_error.to_string(),
+            format!("hyperlink id {refused_number} is outside the 1 to 4096 range")
+        );
+    }
+}
+
+#[test]
+fn hyperlink_id_numbers_are_pinned() {
+    assert_eq!(MAX_HYPERLINK_ENTRY_COUNT, 4096);
+    assert_eq!(HyperlinkId::from_number(0), None);
+    assert_eq!(
+        HyperlinkId::from_number(1).map(HyperlinkId::get_number),
+        Some(1)
+    );
+    assert_eq!(
+        HyperlinkId::from_number(MAX_HYPERLINK_ENTRY_COUNT).map(HyperlinkId::get_number),
+        Some(MAX_HYPERLINK_ENTRY_COUNT)
+    );
+    assert_eq!(
+        HyperlinkId::from_number(MAX_HYPERLINK_ENTRY_COUNT + 1),
+        None
+    );
 }

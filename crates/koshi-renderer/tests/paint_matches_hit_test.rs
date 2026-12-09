@@ -144,6 +144,8 @@ fn build_pane_snapshot(
 ) -> PaneSnapshot {
     PaneSnapshot {
         pane_id,
+        frame_pane_index: 0,
+        hyperlinks: Vec::new(),
         pane_title: None,
         cursor_snapshot: CursorSnapshot {
             row_index: cursor_row_index,

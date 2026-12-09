@@ -27,8 +27,8 @@ use super::style::{
     compute_unfocused_border_style,
 };
 use super::{
-    compute_symbol_display_width, draw_pane_border, place_screen_rect, write_text_clipped,
-    write_text_ending_in_ellipsis, write_text_fitted, DrawnRows,
+    compute_symbol_display_width, draw_pane_border, place_screen_rect, split_linked_cell_symbol,
+    write_text_clipped, write_text_ending_in_ellipsis, write_text_fitted, DrawnRows,
 };
 
 /// Draw the center `center_layout` over every cell drawn before it, on the
@@ -362,7 +362,11 @@ fn copy_slid_box(
                 box_row,
             )]
                 .clone();
-            let glyph_column_count = compute_symbol_display_width(screen_cell.symbol()).max(1);
+            let glyph_column_count = compute_symbol_display_width(
+                split_linked_cell_symbol(screen_cell.symbol())
+                    .map_or(screen_cell.symbol(), |(_, glyph)| glyph),
+            )
+            .max(1);
             if drawn_column_index + glyph_column_count > drawn_area.width {
                 screen_cell.set_symbol(" ");
             }

@@ -28,6 +28,7 @@ use ratatui::style::{Color, Modifier};
 
 use koshi_core::display_width::compute_character_display_width;
 use koshi_core::geometry::Size;
+use koshi_renderer::render::hyperlink::{split_linked_cell_symbol, HYPERLINK_CLOSE_SEQUENCE};
 use koshi_renderer::DrawnRows;
 
 /// The most bytes one write to the terminal carries, and the most bytes a
@@ -181,6 +182,13 @@ impl Backend for TerminalOutputBackend {
     /// with no attribute and reset colors. The foreground, background and
     /// underline colors and the attributes are reset after the last cell.
     ///
+    /// The cells of one hyperlink form one run: the open sequence is written
+    /// once, when the run starts, then each cell writes its glyph alone while
+    /// the next cell is the next column of the same row in the same link. The
+    /// close sequence is written before a `MoveTo`, before a cell of another
+    /// link or of no link, and before the resets. A frame with no link writes
+    /// the bytes it wrote before links existed.
+    ///
     /// The cells are written in the order of `cell_updates`, except the cells
     /// that follow a glyph and lie under it ([`is_cell_under_glyph`]): they
     /// are written before the glyph, and the cell after the glyph gets its
@@ -218,10 +226,23 @@ impl Backend for TerminalOutputBackend {
                 None => Some(glyph_update),
             }
         });
+        let mut open_link_sequence: Option<&'a str> = None;
         for (column_index, row_index, cell) in ordered_cell_updates {
             let is_after_last_cell = last_position.is_some_and(|last_position| {
                 last_position.y == row_index && last_position.x.checked_add(1) == Some(column_index)
             });
+            let linked_cell = split_linked_cell_symbol(cell.symbol());
+            let continues_open_link = is_after_last_cell
+                && match (open_link_sequence, linked_cell) {
+                    (Some(open_link_sequence), Some((cell_open_link_sequence, _))) => {
+                        cell_open_link_sequence == open_link_sequence
+                    }
+                    _ => false,
+                };
+            if !continues_open_link && open_link_sequence.take().is_some() {
+                self.cell_output
+                    .write_all(HYPERLINK_CLOSE_SEQUENCE.as_bytes())?;
+            }
             if !is_after_last_cell {
                 queue!(self.cell_output, MoveTo(column_index, row_index))?;
             }
@@ -248,10 +269,24 @@ impl Backend for TerminalOutputBackend {
                 )?;
                 underline_color = cell.underline_color;
             }
-            queue!(self.cell_output, Print(cell.symbol()))?;
+            match linked_cell {
+                Some((cell_open_link_sequence, glyph)) => {
+                    if open_link_sequence.is_none() {
+                        self.cell_output
+                            .write_all(cell_open_link_sequence.as_bytes())?;
+                        open_link_sequence = Some(cell_open_link_sequence);
+                    }
+                    queue!(self.cell_output, Print(glyph))?;
+                }
+                None => queue!(self.cell_output, Print(cell.symbol()))?,
+            }
             if find_uncertain_drawn_width(cell).is_some() {
                 last_position = None;
             }
+        }
+        if open_link_sequence.take().is_some() {
+            self.cell_output
+                .write_all(HYPERLINK_CLOSE_SEQUENCE.as_bytes())?;
         }
         queue!(
             self.cell_output,
@@ -313,6 +348,15 @@ fn is_cell_under_glyph(cell_update: (u16, u16, &Cell), glyph_update: (u16, u16, 
         && u32::from(column_index) < glyph_end_column_index
 }
 
+/// The glyph `symbol` draws: what a linked cell's symbol holds between its open
+/// and close sequences, and the whole symbol for a cell in no link.
+///
+/// Example: `ESC ] 8 ; id=koshi-1-17 ; https://example.com ESC \ x ESC ] 8 ; ; ESC \`
+/// gives `x`, and `x` gives `x`.
+fn get_drawn_glyph(symbol: &str) -> &str {
+    split_linked_cell_symbol(symbol).map_or(symbol, |(_, glyph)| glyph)
+}
+
 /// The most columns a terminal can draw the symbol of `cell` across, when a
 /// terminal can draw it across another number of columns than the cell's width
 /// ([`CellWidth::cell_width`]): the larger of that width and the sum of the
@@ -327,7 +371,7 @@ fn is_cell_under_glyph(cell_update: (u16, u16, &Cell), glyph_update: (u16, u16, 
 /// `Some(2)`. `🇯🇵` in a 2-column cell and `é` (`e` `U+0301`) in a 1-column
 /// cell give `None`.
 fn find_uncertain_drawn_width(cell: &Cell) -> Option<u16> {
-    let symbol = cell.symbol();
+    let symbol = get_drawn_glyph(cell.symbol());
     if symbol.chars().count() < 2 {
         return None;
     }
@@ -414,7 +458,8 @@ fn queue_uncertain_width_repairs<'cells>(
     for covered_column_index in column_index + 1..covered_end_column_index {
         let covered_cell = &next_buffer[(covered_column_index, row_index)];
         if covered_cell.diff_option != CellDiffOption::Skip
-            && covered_cell.symbol() != shown_buffer[(covered_column_index, row_index)].symbol()
+            && get_drawn_glyph(covered_cell.symbol())
+                != get_drawn_glyph(shown_buffer[(covered_column_index, row_index)].symbol())
         {
             queued_repairs.push_back((covered_column_index, row_index, covered_cell));
         }

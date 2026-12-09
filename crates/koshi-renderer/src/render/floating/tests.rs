@@ -23,6 +23,10 @@
 
 use koshi_test_support::fixtures::build_floating_pane_id;
 
+use std::num::NonZeroU16;
+
+use ratatui::buffer::CellDiffOption;
+
 use super::*;
 
 use crate::snapshot::CommittedRegions;
@@ -60,6 +64,8 @@ use crate::snapshot::{
 fn build_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
     PaneSnapshot {
         pane_id,
+        frame_pane_index: 0,
+        hyperlinks: Vec::new(),
         pane_title: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
@@ -1463,4 +1469,48 @@ fn a_waiting_floating_pane_takes_the_attention_style_over_its_focus_and_the_poin
             );
         }
     }
+}
+
+#[test]
+fn an_overlay_over_a_linked_cell_clears_the_link_and_leaves_the_rest() {
+    // Two linked cells, the second of which an overlay covers, and a glyph
+    // whose second column the overlay's left edge cuts.
+    let mut screen_buffer = Buffer::empty(RatatuiRect::new(0, 0, 6, 1));
+    screen_buffer[(0, 0)]
+        .set_symbol("\u{1b}]8;id=koshi-1-17;https://example.com\u{1b}\\a\u{1b}]8;;\u{1b}\\");
+    screen_buffer.set_string(
+        1,
+        0,
+        "\u{1b}]8;id=koshi-1-17;https://example.com\u{1b}\\世\u{1b}]8;;\u{1b}\\",
+        ratatui::style::Style::default(),
+    );
+    screen_buffer[(2, 0)]
+        .set_symbol("\u{1b}]8;id=koshi-1-17;https://example.com\u{1b}\\b\u{1b}]8;;\u{1b}\\");
+    screen_buffer[(2, 0)].set_diff_option(CellDiffOption::ForcedWidth(
+        NonZeroU16::new(2).expect("2 is not zero"),
+    ));
+
+    // The overlay starts at column 1, over the wide glyph and the cell after
+    // it.
+    clear_overlay_area(
+        RatatuiRect::new(1, 0, 5, 1),
+        DrawnRows::Every,
+        &mut screen_buffer,
+    );
+
+    // The cell left of the overlay keeps its link.
+    assert_eq!(
+        split_linked_cell_symbol(screen_buffer[(0, 0)].symbol()),
+        Some(("\u{1b}]8;id=koshi-1-17;https://example.com\u{1b}\\", "a"))
+    );
+    // Every cell the overlay covers draws no link, and the glyph the overlay's
+    // edge cuts is a blank.
+    for column_index in 1..6u16 {
+        assert_eq!(
+            split_linked_cell_symbol(screen_buffer[(column_index, 0)].symbol()),
+            None,
+            "column {column_index} under the overlay draws no link"
+        );
+    }
+    assert_eq!(screen_buffer[(1, 0)].symbol(), " ");
 }

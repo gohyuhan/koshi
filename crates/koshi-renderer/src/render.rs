@@ -36,6 +36,7 @@
 //! measures at another width gets that width as its forced width: a cell that
 //! holds `U+17D8` takes 1 column, not the 3 that ratatui measures.
 
+use std::collections::HashMap;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
@@ -51,8 +52,11 @@ use koshi_core::ids::{PaneId, TabId};
 use koshi_core::key::KeySequence;
 use koshi_core::lock::LockMode;
 use koshi_layout::solver::StackHeader;
-use koshi_terminal::style::{Color as CellColor, Style as CellStyle, UnderlineStyle};
+use koshi_terminal::style::{Color as CellColor, HyperlinkId, Style as CellStyle, UnderlineStyle};
 
+use self::hyperlink::{
+    format_hyperlink_open_sequence, split_linked_cell_symbol, HYPERLINK_CLOSE_SEQUENCE,
+};
 use crate::file_upload_card::{find_file_upload_card_layout, FileUploadCardLayout};
 use crate::floating_pane_tray::{find_drawn_floating_pane_tray_layout, FloatingPaneTrayLayout};
 use crate::hit_test::{compute_tabline_area, compute_tiled_pane_top_border};
@@ -69,9 +73,9 @@ use crate::notification::{
 };
 use crate::region::{LinkTag, StatuslineInputs};
 use crate::snapshot::{
-    CommittedRegions, CursorStyle, GridView, KeymapHints, LayoutAreaSnapshot,
+    CommittedRegions, CursorStyle, GridView, KeymapHints, LayoutAreaSnapshot, PaneHyperlink,
     PanePlacementPresentation, PaneSnapshot, PlacementHandleHover, Reconnecting, RenderSnapshot,
-    SelectionSpans, SessionSnapshot, ViewerChrome,
+    SessionSnapshot, ViewerChrome,
 };
 use crate::statusline_hints::draw_statusline;
 use crate::theme::{ClientColor, Theme};
@@ -89,6 +93,7 @@ mod client_chip_tooltip;
 mod file_upload_card;
 mod floating;
 mod floating_pane_tray;
+pub mod hyperlink;
 mod keybinding_hint_popup;
 mod notification;
 mod pane_chip;
@@ -1163,10 +1168,14 @@ pub fn list_changed_screen_rows(
 }
 
 /// Whether `previous_pane_snapshot` and `next_pane_snapshot` draw the same
-/// cells apart from their grid rows: the same pane, title, image placements,
-/// reverse video, selection, scroll position text and wait for a person, and
-/// grid views with the same row count, column count and scroll offset, or no
-/// grid view in both.
+/// cells apart from their grid rows: the same pane, its position in the frame,
+/// title, image placements, hyperlinks, reverse video, selection, scroll
+/// position text and wait for a person, and grid views with the same row count,
+/// column count and scroll offset, or no grid view in both.
+///
+/// A hyperlink entry or a frame position that changed draws another symbol on a
+/// cell whose row did not change. This answers `false`, and the caller draws
+/// every row of the pane.
 /// The fields drawn into no cell are not compared.
 fn is_pane_drawn_alike_except_rows(
     previous_pane_snapshot: &PaneSnapshot,
@@ -1174,10 +1183,12 @@ fn is_pane_drawn_alike_except_rows(
 ) -> bool {
     let PaneSnapshot {
         pane_id,
+        frame_pane_index,
         pane_title,
         cursor_snapshot: _,
         terminal_grid_view,
         image_placement_snapshots,
+        hyperlinks,
         is_reverse_video,
         mouse_tracking: _,
         is_alternate_scroll_enabled: _,
@@ -1207,8 +1218,10 @@ fn is_pane_drawn_alike_except_rows(
     };
     is_grid_shape_alike
         && previous_pane_snapshot.pane_id == *pane_id
+        && previous_pane_snapshot.frame_pane_index == *frame_pane_index
         && previous_pane_snapshot.pane_title == *pane_title
         && previous_pane_snapshot.image_placement_snapshots == *image_placement_snapshots
+        && previous_pane_snapshot.hyperlinks == *hyperlinks
         && previous_pane_snapshot.is_reverse_video == *is_reverse_video
         && previous_pane_snapshot.selection_spans == *selection_spans
         && previous_pane_snapshot.is_waiting == *is_waiting
@@ -1878,9 +1891,8 @@ fn draw_pane_contents(
         }
         draw_grid(
             terminal_grid_view,
+            pane_snapshot,
             content_area,
-            pane_snapshot.is_reverse_video,
-            pane_snapshot.selection_spans.as_ref(),
             drawn_rows,
             screen_buffer,
         );
@@ -1908,20 +1920,36 @@ fn draw_pane_contents(
 /// style and one reverse state converts the style once, and the symbol of
 /// each cell with combining marks is built in one string that the call
 /// reuses.
+///
+/// A cell whose style names an entry of the pane's `hyperlinks` draws the
+/// entry's open sequence, its glyph and the close sequence, and takes its own
+/// display width as its forced width. A cell whose id the pane's list does not
+/// hold draws with no link. The pane's `frame_pane_index` names the pane inside
+/// the written link id.
 fn draw_grid(
     grid_view: &GridView,
+    pane_snapshot: &PaneSnapshot,
     target_area: RatatuiRect,
-    is_reverse_video: bool,
-    selection_spans: Option<&SelectionSpans>,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
 ) {
+    let hyperlinks = &pane_snapshot.hyperlinks;
+    let frame_pane_index = pane_snapshot.frame_pane_index;
+    let selection_spans = pane_snapshot.selection_spans.as_ref();
+    let is_reverse_video = pane_snapshot.is_reverse_video;
     let clipped_area = target_area.intersection(screen_buffer.area);
     let (grid_row_count, grid_column_count) = grid_view.get_view_dimensions();
     let visible_row_count = grid_row_count.min(clipped_area.height);
     let visible_column_count = grid_column_count.min(clipped_area.width);
     let mut converted_style: Option<(CellStyle, bool, Style)> = None;
     let mut cell_symbol = String::new();
+    let mut linked_cell_symbol = String::new();
+    let mut hyperlink_open_sequence = String::new();
+    let mut last_hyperlink_id: Option<HyperlinkId> = None;
+    let hyperlink_by_id: HashMap<HyperlinkId, &PaneHyperlink> = hyperlinks
+        .iter()
+        .map(|pane_hyperlink| (pane_hyperlink.hyperlink_id, pane_hyperlink))
+        .collect();
     for screen_row in
         drawn_rows.list_rows_between(clipped_area.y, clipped_area.y + visible_row_count)
     {
@@ -1965,20 +1993,54 @@ fn draw_grid(
                     .set_style(cell_style);
                 continue;
             }
+            let cell_hyperlink = cell
+                .get_style()
+                .get_hyperlink_id()
+                .and_then(|hyperlink_id| hyperlink_by_id.get(&hyperlink_id).copied());
             let screen_cell = &mut screen_buffer[(screen_column, screen_row)];
             screen_cell.set_style(cell_style);
-            if cell.list_combining_characters().is_empty() {
+            // A cell in no link with no continuation code point draws its base
+            // character alone, with no symbol string.
+            if cell_hyperlink.is_none() && cell.list_combining_characters().is_empty() {
                 screen_cell.set_char(cell.get_character());
                 continue;
             }
+            // The glyph: the base character alone, or with its continuation
+            // code points when they fit the cell.
             cell_symbol.clear();
             cell_symbol.push(cell.get_character());
-            cell_symbol.extend(cell.list_combining_characters().iter().copied());
-            if compute_symbol_display_width(&cell_symbol) > u16::from(cell_width) {
-                screen_cell.set_char(cell.get_character());
-            } else {
-                screen_cell.set_symbol(&cell_symbol);
+            if !cell.list_combining_characters().is_empty() {
+                cell_symbol.extend(cell.list_combining_characters().iter().copied());
+                if compute_symbol_display_width(&cell_symbol) > u16::from(cell_width) {
+                    cell_symbol.clear();
+                    cell_symbol.push(cell.get_character());
+                }
             }
+            let Some(cell_hyperlink) = cell_hyperlink else {
+                if cell_symbol.chars().count() == 1 {
+                    screen_cell.set_char(cell.get_character());
+                } else {
+                    screen_cell.set_symbol(&cell_symbol);
+                }
+                continue;
+            };
+            if last_hyperlink_id != Some(cell_hyperlink.hyperlink_id) {
+                hyperlink_open_sequence = format_hyperlink_open_sequence(
+                    frame_pane_index,
+                    cell_hyperlink.link_number,
+                    &cell_hyperlink.uri,
+                );
+                last_hyperlink_id = Some(cell_hyperlink.hyperlink_id);
+            }
+            linked_cell_symbol.clear();
+            linked_cell_symbol.push_str(&hyperlink_open_sequence);
+            linked_cell_symbol.push_str(&cell_symbol);
+            linked_cell_symbol.push_str(HYPERLINK_CLOSE_SEQUENCE);
+            screen_cell.set_symbol(&linked_cell_symbol);
+            screen_cell.set_diff_option(CellDiffOption::ForcedWidth(
+                NonZeroU16::new(u16::from(cell_width))
+                    .expect("a drawn cell is at least one column"),
+            ));
         }
     }
 }
@@ -1986,7 +2048,8 @@ fn draw_grid(
 /// Give each cell of `viewport_area` whose symbol ratatui measures at another
 /// width ([`CellWidth::cell_width`]) than [`compute_symbol_display_width`]
 /// that width as its forced width ([`CellDiffOption::ForcedWidth`]). A cell
-/// whose symbol takes 0 columns keeps ratatui's width.
+/// whose symbol takes 0 columns keeps ratatui's width, and a cell that draws a
+/// link keeps the width it took when it was drawn.
 ///
 /// Example: ratatui measures `U+17D8` 3 columns wide, and
 /// [`compute_symbol_display_width`] gives it 1. Its cell gets the forced width
@@ -2001,6 +2064,10 @@ fn apply_display_widths(
     for row_index in drawn_rows.list_rows_between(drawn_area.top(), drawn_area.bottom()) {
         for column_index in drawn_area.left()..drawn_area.right() {
             let screen_cell = &mut screen_buffer[(column_index, row_index)];
+            // A linked cell already took its own width as its forced width.
+            if split_linked_cell_symbol(screen_cell.symbol()).is_some() {
+                continue;
+            }
             let display_width = compute_symbol_display_width(screen_cell.symbol());
             if screen_cell.cell_width() == display_width {
                 continue;

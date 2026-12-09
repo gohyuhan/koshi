@@ -15,6 +15,8 @@ pub(crate) enum OscTextCommand {
     Title,
     /// `OSC 7`: the working-directory URI.
     WorkingDirectory,
+    /// `OSC 8`: the params and the URI of a hyperlink.
+    Hyperlink,
     /// `OSC 9`: a notification body.
     Osc9Notification,
     /// `OSC 777`: a subcommand and its fields.
@@ -26,11 +28,13 @@ pub(crate) enum OscTextCommand {
 impl OscTextCommand {
     /// The command that `command_number_bytes`, the bytes of an OSC before
     /// its first `;`, names, or `None` for every other command number:
-    /// `2` → `Title`, `99` → `Osc99Notification`, `52` and `02` → `None`.
+    /// `2` → `Title`, `99` → `Osc99Notification`, `8` → `Hyperlink`, `52` and
+    /// `02` → `None`.
     pub(crate) fn from_command_number(command_number_bytes: &[u8]) -> Option<Self> {
         match command_number_bytes {
             b"0" | b"1" | b"2" => Some(Self::Title),
             b"7" => Some(Self::WorkingDirectory),
+            b"8" => Some(Self::Hyperlink),
             b"9" => Some(Self::Osc9Notification),
             b"777" => Some(Self::Osc777Notification),
             b"99" => Some(Self::Osc99Notification),

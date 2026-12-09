@@ -1,7 +1,7 @@
 //! The operating system commands (OSC) whose whole text koshi reads beside
 //! the VTE parser: the `OSC 52` clipboard copies, the text of every OSC whose
-//! command is an [`OscTextCommand`] (`OSC 0`, `1`, `2`, `7`, `9`, `777` and
-//! `99`), and the `OSC 7501` program status sequences.
+//! command is an [`OscTextCommand`] (`OSC 0`, `1`, `2`, `7`, `8`, `9`, `777`
+//! and `99`), and the `OSC 7501` program status sequences.
 //!
 //! The VTE parser hands its performer at most 16 parameters of one OSC, and
 //! no byte after the 16th `;`. [`OscReader`] reads the bytes that the VTE

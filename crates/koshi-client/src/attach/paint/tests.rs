@@ -5,6 +5,7 @@
 //! slots in their order.
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use koshi_core::client::ClientOrigin;
 use koshi_core::geometry::{Point, Rect, Size};
@@ -13,14 +14,15 @@ use koshi_core::lock::LockMode;
 use koshi_core::mouse::MouseTracking;
 use koshi_ipc::frame::PaintedFrame;
 use koshi_ipc::frame::{
-    FrameGraphicsProtocol, FrameImageAction, FrameImageDisplay, FrameImagePlacement,
-    FrameImageRecordHeader, FrameImageTransfer, MAX_FRAME_IMAGE_CHUNK_BYTE_COUNT,
-    MAX_FRAME_IMAGE_TRANSFER_BYTE_COUNT, MAX_FRAME_IMAGE_TRANSFER_COUNT,
+    FrameGraphicsProtocol, FrameHyperlink, FrameImageAction, FrameImageDisplay,
+    FrameImagePlacement, FrameImageRecordHeader, FrameImageTransfer,
+    MAX_FRAME_IMAGE_CHUNK_BYTE_COUNT, MAX_FRAME_IMAGE_TRANSFER_BYTE_COUNT,
+    MAX_FRAME_IMAGE_TRANSFER_COUNT,
 };
 use koshi_ipc::image_chunk::ImageChunkFrame;
 use koshi_ipc::transport::ReceivedFrame;
 use koshi_layout::mode::LayoutMode;
-use koshi_renderer::snapshot::{CursorSnapshot, DrawnNotifications, GridView};
+use koshi_renderer::snapshot::{CursorSnapshot, DrawnNotifications, GridView, PaneHyperlink};
 use koshi_runtime::runtime::frame::build_wire_frame;
 use koshi_runtime::runtime::painted_update::{
     PaintedUpdateReceiver, PaintedUpdateSender, SessionFrame,
@@ -31,7 +33,9 @@ use koshi_terminal::graphics::{
 };
 use koshi_terminal::grid::state::{Cell, Grid, RowEnd};
 use koshi_terminal::state::CursorShape;
+use koshi_terminal::state::MAX_HYPERLINK_URI_BYTE_COUNT;
 use koshi_terminal::style::{Color, Style, UnderlineStyle};
+use koshi_terminal::style::{HyperlinkId, MAX_HYPERLINK_ENTRY_COUNT};
 use koshi_test_support::fixtures::build_image_chunk_frame;
 
 use koshi_test_support::fixtures::build_floating_pane_id;
@@ -263,6 +267,8 @@ fn build_test_grid() -> Grid {
 fn build_content_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
     PaneSnapshot {
         pane_id,
+        frame_pane_index: 0,
+        hyperlinks: Vec::new(),
         pane_title: Some(String::from("~/work")),
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
@@ -299,7 +305,13 @@ fn build_content_pane_snapshot_with_image(pane_id: PaneId) -> PaneSnapshot {
 }
 
 /// A frame with one tab, two slots, and the two panes handed in.
-fn build_two_pane_render_snapshot(pane_snapshots: Vec<PaneSnapshot>) -> RenderSnapshot {
+fn build_two_pane_render_snapshot(mut pane_snapshots: Vec<PaneSnapshot>) -> RenderSnapshot {
+    // The frame carries the panes in this order, and the client numbers them by
+    // the order it reads them in.
+    for (frame_pane_index, pane_snapshot) in pane_snapshots.iter_mut().enumerate() {
+        pane_snapshot.frame_pane_index =
+            u32::try_from(frame_pane_index).expect("a test frame holds few panes");
+    }
     let content_pane_id = pane_snapshots[0].pane_id;
     let empty_pane_id = pane_snapshots[1].pane_id;
     let active_tab_id = TabId::new();
@@ -2104,5 +2116,62 @@ fn a_typed_character_lists_only_its_row_after_the_painted_updates_travel() {
             )
         ),
         Some(vec![3])
+    );
+}
+
+#[test]
+fn a_frame_hyperlink_is_kept_only_when_the_client_accepts_it() {
+    let good_hyperlink = || FrameHyperlink {
+        hyperlink_id: 3,
+        link_number: 17,
+        uri: "https://example.com/notes".to_string(),
+    };
+    let mut long_uri_hyperlink = good_hyperlink();
+    long_uri_hyperlink.hyperlink_id = 4;
+    long_uri_hyperlink.uri = "a".repeat(MAX_HYPERLINK_URI_BYTE_COUNT + 1);
+    let mut escape_byte_hyperlink = good_hyperlink();
+    escape_byte_hyperlink.hyperlink_id = 5;
+    escape_byte_hyperlink.uri = "https://example.com/\u{1b}".to_string();
+    let mut empty_uri_hyperlink = good_hyperlink();
+    empty_uri_hyperlink.hyperlink_id = 6;
+    empty_uri_hyperlink.uri = String::new();
+    let mut zero_id_hyperlink = good_hyperlink();
+    zero_id_hyperlink.hyperlink_id = 0;
+    let mut out_of_range_id_hyperlink = good_hyperlink();
+    out_of_range_id_hyperlink.hyperlink_id = MAX_HYPERLINK_ENTRY_COUNT + 1;
+    let mut repeated_id_hyperlink = good_hyperlink();
+    repeated_id_hyperlink.uri = "https://example.com/other".to_string();
+
+    let kept_hyperlinks = build_pane_hyperlinks(&[
+        good_hyperlink(),
+        long_uri_hyperlink,
+        escape_byte_hyperlink,
+        empty_uri_hyperlink,
+        zero_id_hyperlink,
+        out_of_range_id_hyperlink,
+        repeated_id_hyperlink,
+    ]);
+
+    // One good entry survives, and the repeated id keeps the first entry.
+    assert_eq!(
+        kept_hyperlinks,
+        vec![PaneHyperlink {
+            hyperlink_id: HyperlinkId::from_number(3).expect("3 is an id"),
+            link_number: 17,
+            uri: Arc::from("https://example.com/notes"),
+        }]
+    );
+
+    // A URI of the exact limit and a printable byte of 0x7e are kept.
+    let mut boundary_hyperlink = good_hyperlink();
+    boundary_hyperlink.hyperlink_id = 7;
+    boundary_hyperlink.uri = "a".repeat(MAX_HYPERLINK_URI_BYTE_COUNT);
+    assert_eq!(
+        build_pane_hyperlinks(&[boundary_hyperlink]),
+        vec![PaneHyperlink {
+            hyperlink_id: HyperlinkId::from_number(7).expect("7 is an id"),
+            link_number: 17,
+            uri: Arc::from("a".repeat(MAX_HYPERLINK_URI_BYTE_COUNT).as_str()),
+        }]
     );
 }

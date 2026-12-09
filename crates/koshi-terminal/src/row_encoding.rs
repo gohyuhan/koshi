@@ -19,7 +19,8 @@
 //! trailing_blank_count   default blanks at the row's end, held in no run
 //! style_count, then each style entry:
 //!     entry_byte_count   the byte count of the fields after this varint
-//!     foreground color, background color, attribute word, underline color
+//!     foreground color, background color, attribute word, underline color,
+//!     hyperlink id       only when the style names a link; 0 is not written
 //! run_count, then each run of cells in one style:
 //!     style_index, cell_count, text_byte_count, the text as UTF-8,
 //!     exception_count, then each exception:
@@ -28,8 +29,9 @@
 //!
 //! A color is `0` (the default color), `1` and one palette byte, or `2` and
 //! three bytes red, green, blue. An underline color is `0` for none, or `1`
-//! and a color. A decoder reads the style fields it knows and skips the rest
-//! of the entry, so a field that a newer build appends reads in an older one.
+//! and a color. The trailing hyperlink id is the id's number, `1` to 4096. A
+//! decoder reads the style fields it knows and skips the rest of the entry, so
+//! a field that a newer build appends reads in an older one.
 //!
 //! The text of a run holds one base character per item. An item is one cell
 //! of width 1 with no continuation code point, unless an exception says
@@ -53,6 +55,10 @@
 //! bytes holding the default style, and one run of style 0 holding 2 cells as
 //! the text `ab` with no exception.
 //!
+//! Example — the same row with both cells in link 17: the style entry holds one
+//! more byte, the id's varint `11`, and its byte count reads 5:
+//! `11 04 00 02 01 05 00 00 00 00 11 01 00 02 02 61 62 00`.
+//!
 //! Image data in a cell — a Kitty placeholder and native image fragments — is
 //! not part of the encoding, and a Kitty placeholder cell travels without its
 //! continuation code points. History keeps both beside the encoded row.
@@ -64,7 +70,7 @@ use std::fmt::{self, Display, Formatter};
 use koshi_core::varint::{read_varint, write_varint, VarintError};
 
 use crate::grid::state::{count_row_content_cells, Cell, RowEnd, MAX_GRAPHEME_CONTINUATION_COUNT};
-use crate::style::{AttributeFlags, Color, Style};
+use crate::style::{AttributeFlags, Color, HyperlinkId, Style, MAX_HYPERLINK_ENTRY_COUNT};
 
 const ROW_END_HARD_CODE: u64 = 0;
 const ROW_END_SOFT_CODE: u64 = 1;
@@ -295,16 +301,21 @@ impl RowStyleTable {
 
 /// A number that two styles share exactly when they are equal: the
 /// foreground color key in bits 0–31, the background color key in bits
-/// 32–63, the attribute word in bits 64–79, and in bits 80–111 `0` for no
-/// underline color or `1` plus the underline color key.
+/// 32–63, the attribute word in bits 64–79, bits 80–111 `0` for no
+/// underline color or `1` plus the underline color key, and the hyperlink id
+/// in bits 112–127 (`0` for no link).
 fn compute_style_key(style: Style) -> u128 {
     let underline_color_key = style
         .get_underline_color()
         .map_or(0, |underline_color| 1 + compute_color_key(underline_color));
+    let hyperlink_id_key = style
+        .get_hyperlink_id()
+        .map_or(0, |hyperlink_id| u128::from(hyperlink_id.get_number()));
     u128::from(compute_color_key(style.get_foreground_color()))
         | u128::from(compute_color_key(style.get_background_color())) << 32
         | u128::from(style.get_attributes().get_attribute_word()) << 64
         | u128::from(underline_color_key) << 80
+        | hyperlink_id_key << 112
 }
 
 /// A number that two colors share exactly when they are equal: `0` for the
@@ -706,7 +717,9 @@ fn write_exception_header(
 }
 
 /// Append one style entry: its byte count, then its fields. The fields take
-/// at most 15 bytes, and the byte count takes one byte.
+/// at most 17 bytes, and the byte count takes one byte. A style that names a
+/// link writes the id's number as the last field; a style that does not writes
+/// no field for it.
 fn write_style_entry(style: Style, output_bytes: &mut Vec<u8>) {
     let entry_byte_count_index = output_bytes.len();
     output_bytes.push(0);
@@ -722,6 +735,9 @@ fn write_style_entry(style: Style, output_bytes: &mut Vec<u8>) {
             write_varint(1, output_bytes);
             write_color(underline_color, output_bytes);
         }
+    }
+    if let Some(hyperlink_id) = style.get_hyperlink_id() {
+        write_varint(u64::from(hyperlink_id.get_number()), output_bytes);
     }
     output_bytes[entry_byte_count_index] = (output_bytes.len() - entry_byte_count_index - 1) as u8;
 }
@@ -949,6 +965,44 @@ pub(crate) fn read_encoded_row_shape(
     .read_row_header()
 }
 
+/// The hyperlink ids the style table of `encoded_row_bytes` names, in the
+/// order its style entries hold them, with each id once. A row whose styles
+/// name no link gives an empty list.
+///
+/// Only the header and the style table are read: the runs are not decoded, so
+/// no cell is built. Example — a row whose first style entry names link 17
+/// gives `[17]`.
+///
+/// # Errors
+/// The errors of [`decode_row_cells`] for a header or a style table that does
+/// not read.
+pub(crate) fn list_encoded_row_hyperlink_ids(
+    encoded_row_bytes: &[u8],
+) -> Result<Vec<HyperlinkId>, RowDecodeError> {
+    let mut byte_reader = ByteReader {
+        remaining_bytes: encoded_row_bytes,
+    };
+    byte_reader.read_row_header()?;
+    let style_count = byte_reader
+        .read_bounded_varint("style_count", byte_reader.remaining_bytes.len() as u64)?
+        as usize;
+    let mut hyperlink_ids: Vec<HyperlinkId> = Vec::new();
+    for _ in 0..style_count {
+        let style_entry_byte_count = byte_reader.read_varint()?;
+        let style_entry_bytes = byte_reader
+            .read_bytes(style_entry_byte_count)
+            .map_err(|_| RowDecodeError::StyleEntryPastEnd)?;
+        let style = read_style_fields(style_entry_bytes)?;
+        let Some(hyperlink_id) = style.get_hyperlink_id() else {
+            continue;
+        };
+        if !hyperlink_ids.contains(&hyperlink_id) {
+            hyperlink_ids.push(hyperlink_id);
+        }
+    }
+    Ok(hyperlink_ids)
+}
+
 /// The column count, the row end and the trailing default blank count of one
 /// encoded row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1076,11 +1130,26 @@ fn read_style_fields(style_entry_bytes: &[u8]) -> Result<Style, RowDecodeError> 
         1 => Some(entry_reader.read_color()?),
         color_kind => return Err(RowDecodeError::UnknownColorKind { color_kind }),
     };
+    // The hyperlink id is the last field a build appends. An entry that ends
+    // before it names no link, and bytes after it are skipped.
+    let hyperlink_id = if entry_reader.remaining_bytes.is_empty() {
+        None
+    } else {
+        let hyperlink_id_number = entry_reader
+            .read_bounded_varint("hyperlink_id", u64::from(MAX_HYPERLINK_ENTRY_COUNT))?;
+        Some(HyperlinkId::from_number(hyperlink_id_number as u16).ok_or(
+            RowDecodeError::ValueOutOfRange {
+                field_name: "hyperlink_id",
+                decoded_value: hyperlink_id_number,
+            },
+        )?)
+    };
     Ok(Style::from_style_parts(
         foreground_color,
         background_color,
         AttributeFlags::from_attribute_word(attribute_word as u16),
         underline_color,
+        hyperlink_id,
     ))
 }
 

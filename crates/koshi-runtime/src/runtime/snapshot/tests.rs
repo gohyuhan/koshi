@@ -7,7 +7,7 @@ use koshi_core::client::TerminalFocus;
 
 use super::*;
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Instant, SystemTime};
 
 use crate::runtime::pty_inbox::InboxSink;
@@ -2534,4 +2534,51 @@ fn a_waiting_pane_in_a_shown_floating_pane_marks_its_pane_snapshot_and_no_tab() 
         [("t".to_string(), false)]
     );
     assert_eq!(render_snapshot.session_snapshot.waiting_pane_count, 1);
+}
+
+#[test]
+fn build_snapshot_lists_only_the_links_the_visible_rows_name() {
+    let mut server = build_test_runtime();
+    let (session, session_id, _tab_id, pane_id, client_id) = build_session_with_client(Size {
+        column_count: 80,
+        row_count: 3,
+    });
+    server.session_by_id.insert(session_id, session);
+    let mut terminal_engine = TerminalEngine::from_pty_size(PtySize {
+        column_count: 80,
+        row_count: 3,
+    });
+    // A linked line, then enough lines to push it into the scrollback.
+    let device_query_replies = terminal_engine.process_pty_output(
+        b"\x1b]8;;https://example.com/notes\x1b\\notes\x1b]8;;\x1b\\\r\none\r\ntwo\r\nthree",
+    );
+    assert_eq!(device_query_replies, Vec::<u8>::new());
+    server
+        .terminal_engine_by_pane_id
+        .insert(pane_id, terminal_engine);
+
+    // Following the live tail, the linked line is above the window.
+    let render_snapshot = server.build_snapshot(client_id).expect("snapshot");
+    let pane_snapshot = &render_snapshot.pane_snapshots[0];
+    assert_eq!(pane_snapshot.hyperlinks, Vec::new());
+
+    // The scrolled-back view holds the linked row, and the pane lists its
+    // entry.
+    let hyperlink_entries = {
+        let terminal_engine = server
+            .terminal_engine_by_pane_id
+            .get(&pane_id)
+            .expect("the pane has an engine");
+        let terminal_state = terminal_engine.get_terminal_state();
+        let (row_snapshots, _) = terminal_state.get_scrolled_view(1);
+        terminal_state.list_hyperlink_entries_for_rows(&row_snapshots)
+    };
+    assert_eq!(
+        hyperlink_entries,
+        vec![koshi_terminal::state::HyperlinkSnapshot {
+            hyperlink_id: koshi_terminal::style::HyperlinkId::from_number(1).expect("1 is an id"),
+            link_number: 1,
+            uri: Arc::from("https://example.com/notes"),
+        }]
+    );
 }

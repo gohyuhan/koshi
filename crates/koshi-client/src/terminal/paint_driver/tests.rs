@@ -1485,3 +1485,131 @@ fn an_emoji_cluster_at_the_right_edge_writes_no_cell_past_the_row() {
         );
     }
 }
+
+/// A cell that draws `glyph` inside the link `open_sequence`.
+fn build_linked_cell(glyph: &str, open_sequence: &str) -> Cell {
+    let mut linked_cell = Cell::default();
+    linked_cell.set_symbol(&format!("{open_sequence}{glyph}{HYPERLINK_CLOSE_SEQUENCE}"));
+    linked_cell.set_diff_option(CellDiffOption::ForcedWidth(
+        NonZeroU16::new(
+            u16::try_from(koshi_core::display_width::compute_text_display_width(glyph))
+                .expect("a glyph fits a u16"),
+        )
+        .expect("a drawn glyph is at least one column"),
+    ));
+    linked_cell
+}
+
+#[test]
+fn a_linked_run_writes_one_open_sequence_one_close_sequence_and_each_glyph() {
+    let recording_sink = RecordingSink::default();
+    let mut frame_output = TerminalOutput::from_terminal_sink(Box::new(recording_sink.clone()));
+    let mut terminal_output_backend = TerminalOutputBackend::from_terminal_output(&frame_output);
+    let open_sequence = koshi_renderer::render::hyperlink::format_hyperlink_open_sequence(
+        3,
+        17,
+        "file://host/home/user/project/notes.md",
+    );
+    let linked_cells: Vec<Cell> = ["n", "o", "t", "e"]
+        .map(|glyph| build_linked_cell(glyph, &open_sequence))
+        .to_vec();
+    let mut plain_cell = Cell::default();
+    plain_cell.set_symbol("x");
+
+    let cell_updates = linked_cells
+        .iter()
+        .enumerate()
+        .map(|(column_index, linked_cell)| {
+            (
+                u16::try_from(column_index).expect("a small column"),
+                0u16,
+                linked_cell,
+            )
+        })
+        .chain(std::iter::once((4, 0, &plain_cell)));
+    Backend::draw(&mut terminal_output_backend, cell_updates).expect("the cells draw");
+    frame_output.flush().expect("the frame writes out");
+
+    assert_eq!(
+        String::from_utf8_lossy(&recording_sink.take_recorded_bytes()),
+        format!(
+            "\u{1b}[1;1H\u{1b}]8;id=koshi-4-17;file://host/home/user/project/notes.md\u{1b}\\note\u{1b}]8;;\u{1b}\\x\u{1b}[39m\u{1b}[49m\u{1b}[59m\u{1b}[0m"
+        )
+    );
+}
+
+#[test]
+fn a_half_repaint_of_a_link_writes_the_same_id() {
+    let recording_sink = RecordingSink::default();
+    let mut frame_output = TerminalOutput::from_terminal_sink(Box::new(recording_sink.clone()));
+    let mut terminal_output_backend = TerminalOutputBackend::from_terminal_output(&frame_output);
+    let open_sequence = koshi_renderer::render::hyperlink::format_hyperlink_open_sequence(
+        0,
+        3,
+        "https://example.com",
+    );
+    let open_cell = build_linked_cell("o", &open_sequence);
+    let close_cell = build_linked_cell("o", &open_sequence);
+
+    // The whole run first.
+    Backend::draw(
+        &mut terminal_output_backend,
+        [(0u16, 0u16, &open_cell), (1, 0, &close_cell)].into_iter(),
+    )
+    .expect("the run draws");
+    frame_output.flush().expect("the frame writes out");
+    let run_bytes = String::from_utf8_lossy(&recording_sink.take_recorded_bytes()).into_owned();
+    assert_eq!(
+        run_bytes,
+        format!(
+            "\u{1b}[1;1H{open_sequence}oo{HYPERLINK_CLOSE_SEQUENCE}\u{1b}[39m\u{1b}[49m\u{1b}[59m\u{1b}[0m"
+        )
+    );
+
+    // Then the second cell alone: the same id, written again.
+    Backend::draw(
+        &mut terminal_output_backend,
+        std::iter::once((1u16, 0u16, &close_cell)),
+    )
+    .expect("the cell draws");
+    frame_output.flush().expect("the frame writes out");
+    assert_eq!(
+        String::from_utf8_lossy(&recording_sink.take_recorded_bytes()),
+        format!(
+            "\u{1b}[1;2H{open_sequence}o{HYPERLINK_CLOSE_SEQUENCE}\u{1b}[39m\u{1b}[49m\u{1b}[59m\u{1b}[0m"
+        )
+    );
+}
+
+#[test]
+fn two_links_beside_each_other_write_their_own_sequences() {
+    let recording_sink = RecordingSink::default();
+    let mut frame_output = TerminalOutput::from_terminal_sink(Box::new(recording_sink.clone()));
+    let mut terminal_output_backend = TerminalOutputBackend::from_terminal_output(&frame_output);
+    let first_open_sequence = koshi_renderer::render::hyperlink::format_hyperlink_open_sequence(
+        0,
+        3,
+        "https://first.example",
+    );
+    let second_open_sequence = koshi_renderer::render::hyperlink::format_hyperlink_open_sequence(
+        1,
+        3,
+        "https://second.example",
+    );
+    let first_cell = build_linked_cell("a", &first_open_sequence);
+    let second_cell = build_linked_cell("b", &second_open_sequence);
+
+    Backend::draw(
+        &mut terminal_output_backend,
+        [(0u16, 0u16, &first_cell), (1, 0, &second_cell)].into_iter(),
+    )
+    .expect("the cells draw");
+    frame_output.flush().expect("the frame writes out");
+
+    assert_eq!(
+        String::from_utf8_lossy(&recording_sink.take_recorded_bytes()),
+        format!(
+            "\u{1b}[1;1H{first_open_sequence}a{HYPERLINK_CLOSE_SEQUENCE}{second_open_sequence}b{HYPERLINK_CLOSE_SEQUENCE}\u{1b}[39m\u{1b}[49m\u{1b}[59m\u{1b}[0m"
+        )
+    );
+}

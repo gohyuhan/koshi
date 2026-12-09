@@ -24,8 +24,8 @@ use super::{
     draw_pane_border, draw_pane_contents, draw_panes, draw_peer_cursor_markers,
     draw_placement_hover_tints, draw_stack_headers, draw_too_small_overlay, get_area_origin,
     get_area_rect, list_visible_layout_area_panes, place_cell_rect, place_screen_rect,
-    set_line_clipped, write_text_clipped, DrawnRows, FrameGeometry, FrameLayer, LayoutAreaSurface,
-    PlacedLayoutArea,
+    set_line_clipped, split_linked_cell_symbol, write_text_clipped, DrawnRows, FrameGeometry,
+    FrameLayer, LayoutAreaSurface, PlacedLayoutArea,
 };
 
 /// The grab handle a floating pane draws on its titlebar strip.
@@ -360,7 +360,11 @@ pub(super) fn clear_overlay_area(
             let Some(glyph_cell) = screen_buffer.cell_mut((column_index, row_index)) else {
                 break;
             };
-            let glyph_width = compute_symbol_display_width(glyph_cell.symbol()).max(1);
+            let glyph_width = compute_symbol_display_width(
+                split_linked_cell_symbol(glyph_cell.symbol())
+                    .map_or(glyph_cell.symbol(), |(_, glyph)| glyph),
+            )
+            .max(1);
             if column_index.saturating_add(glyph_width) > overlay_area.x {
                 glyph_cell.set_symbol(" ");
             }

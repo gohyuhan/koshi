@@ -20,11 +20,11 @@
 
 use koshi_core::ids::PaneId;
 use koshi_ipc::frame::{
-    FrameClient, FrameFloatingPane, FrameFloatingPaneSlot, FrameGraphicsProtocol, FrameImageAction,
-    FrameImageDimension, FrameImageDisplay, FrameImagePlacement, FrameImageRecordHeader,
-    FrameImageTransfer, FrameLayoutArea, FramePane, FramePeer, FrameSelection, FrameSession,
-    FrameSixelBackground, FrameSlot, FrameTab, FrameTabMetadata, PaintedFrame,
-    MAX_FRAME_IMAGE_CHUNK_BYTE_COUNT,
+    FrameClient, FrameFloatingPane, FrameFloatingPaneSlot, FrameGraphicsProtocol, FrameHyperlink,
+    FrameImageAction, FrameImageDimension, FrameImageDisplay, FrameImagePlacement,
+    FrameImageRecordHeader, FrameImageTransfer, FrameLayoutArea, FramePane, FramePeer,
+    FrameSelection, FrameSession, FrameSixelBackground, FrameSlot, FrameTab, FrameTabMetadata,
+    PaintedFrame, MAX_FRAME_HYPERLINK_BYTE_COUNT, MAX_FRAME_IMAGE_CHUNK_BYTE_COUNT,
 };
 use koshi_ipc::placement::{
     PanePlacementPreview as WirePlacementPreview, PanePlacementSizing as WirePlacementSizing,
@@ -68,6 +68,7 @@ pub(crate) fn build_wire_frame_with_content_ids(
 ) -> PaintedFrame {
     let session_snapshot = &render_snapshot.session_snapshot;
     let client_snapshot = &render_snapshot.client_snapshot;
+    let mut remaining_hyperlink_byte_count = MAX_FRAME_HYPERLINK_BYTE_COUNT;
     PaintedFrame {
         session_snapshot: FrameSession {
             session_id: session_snapshot.session_id,
@@ -132,7 +133,13 @@ pub(crate) fn build_wire_frame_with_content_ids(
         pane_snapshots: render_snapshot
             .pane_snapshots
             .iter()
-            .map(|pane_snapshot| build_wire_pane(pane_snapshot, &mut assign_image_content_id))
+            .map(|pane_snapshot| {
+                build_wire_pane(
+                    pane_snapshot,
+                    &mut assign_image_content_id,
+                    &mut remaining_hyperlink_byte_count,
+                )
+            })
             .collect(),
         client_snapshot: FrameClient {
             client_id: client_snapshot.client_id,
@@ -291,11 +298,27 @@ fn build_wire_tab_metadata(tab_metadata: &TabMetadata) -> FrameTabMetadata {
     }
 }
 
-/// One pane's title, modes, highlight and image placements, as they travel.
+/// One pane's title, modes, highlight, image placements and hyperlinks, as
+/// they travel. A hyperlink whose URI does not fit `remaining_hyperlink_byte_count`
+/// is left out, and the entries after it still travel while they fit.
 fn build_wire_pane(
     pane_snapshot: &PaneSnapshot,
     assign_image_content_id: &mut impl FnMut(PaneId, &ImagePlacementSnapshot) -> Option<u64>,
+    remaining_hyperlink_byte_count: &mut usize,
 ) -> FramePane {
+    let mut hyperlinks = Vec::new();
+    for pane_hyperlink in &pane_snapshot.hyperlinks {
+        let uri_byte_count = pane_hyperlink.uri.len();
+        if uri_byte_count > *remaining_hyperlink_byte_count {
+            continue;
+        }
+        *remaining_hyperlink_byte_count -= uri_byte_count;
+        hyperlinks.push(FrameHyperlink {
+            hyperlink_id: pane_hyperlink.hyperlink_id.get_number(),
+            link_number: pane_hyperlink.link_number,
+            uri: pane_hyperlink.uri.to_string(),
+        });
+    }
     FramePane {
         pane_id: pane_snapshot.pane_id,
         pane_title: pane_snapshot.pane_title.clone(),
@@ -310,6 +333,7 @@ fn build_wire_pane(
                 )
             })
             .collect(),
+        hyperlinks,
         is_reverse_video: pane_snapshot.is_reverse_video,
         mouse_tracking: pane_snapshot.mouse_tracking,
         is_alternate_scroll_enabled: pane_snapshot.is_alternate_scroll_enabled,

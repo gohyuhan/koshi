@@ -37,10 +37,10 @@ use std::sync::Arc;
 
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::frame::{
-    FrameFloatingPane, FrameGraphicsProtocol, FrameImageAction, FrameImageDimension,
-    FrameImageDisplay, FrameImagePlacement, FrameImageRecordHeader, FrameImageTransfer,
-    FrameLayoutArea, FramePane, FrameSixelBackground, FrameSlot, FrameTab, FrameTabMetadata,
-    MAX_FRAME_IMAGE_CHUNK_BYTE_COUNT, MAX_FRAME_IMAGE_TRANSFER_BYTE_COUNT,
+    FrameFloatingPane, FrameGraphicsProtocol, FrameHyperlink, FrameImageAction,
+    FrameImageDimension, FrameImageDisplay, FrameImagePlacement, FrameImageRecordHeader,
+    FrameImageTransfer, FrameLayoutArea, FramePane, FrameSixelBackground, FrameSlot, FrameTab,
+    FrameTabMetadata, MAX_FRAME_IMAGE_CHUNK_BYTE_COUNT, MAX_FRAME_IMAGE_TRANSFER_BYTE_COUNT,
     MAX_FRAME_IMAGE_TRANSFER_COUNT,
 };
 use koshi_ipc::image_chunk::ImageChunkFrame;
@@ -48,15 +48,17 @@ use koshi_ipc::placement::{PanePlacementPreview, PanePlacementSource, PanePlacem
 use koshi_layout::solver::PaneSizing;
 use koshi_renderer::snapshot::{
     ClientSnapshot, FloatingPane, FloatingPaneSlot, ImagePlacementSnapshot, LayoutAreaSnapshot,
-    PaneSlot, PaneSnapshot, PeerSnapshot, PlacementPreview, PlacementSnapshot, PlacementSource,
-    PlacementTabSnapshot, RenderSnapshot, ScrollbackMetadata, SelectionSpans, SessionSnapshot,
-    TabMetadata, TabSnapshot,
+    PaneHyperlink, PaneSlot, PaneSnapshot, PeerSnapshot, PlacementPreview, PlacementSnapshot,
+    PlacementSource, PlacementTabSnapshot, RenderSnapshot, ScrollbackMetadata, SelectionSpans,
+    SessionSnapshot, TabMetadata, TabSnapshot,
 };
 use koshi_runtime::runtime::painted_update::{ReceivedPaintedFrame, ReceivedPaneView};
 use koshi_terminal::graphics::{
     DecodedImage, GraphicsProtocol, ImageAction, ImageDimension, ImageDisplay, ImageRecord,
     SixelBackground,
 };
+use koshi_terminal::state::MAX_HYPERLINK_URI_BYTE_COUNT;
+use koshi_terminal::style::HyperlinkId;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -158,8 +160,15 @@ fn build_render_snapshot_with_images(
             .pane_snapshots
             .iter()
             .zip(&received_painted_frame.pane_views)
-            .map(|(frame_pane, pane_view)| {
-                build_pane_snapshot(frame_pane, pane_view, image_record_by_content_id)
+            .enumerate()
+            .map(|(frame_pane_index, (frame_pane, pane_view))| {
+                build_pane_snapshot(
+                    frame_pane,
+                    pane_view,
+                    u32::try_from(frame_pane_index)
+                        .expect("a frame holds fewer than four billion panes"),
+                    image_record_by_content_id,
+                )
             })
             .collect(),
         client_snapshot: ClientSnapshot {
@@ -858,17 +867,60 @@ fn build_tab_metadata(frame_tab_metadata: &FrameTabMetadata) -> TabMetadata {
     }
 }
 
+/// The hyperlinks `frame_hyperlinks` carries that this client keeps, in the
+/// order the frame lists them.
+///
+/// An entry is kept only when its id is 1 to 4096, its URI is 1 to 2083
+/// bytes, and every URI byte is printable ASCII. A repeated id keeps the first
+/// entry.
+/// Example: an entry with the id 0, and one whose URI holds `ESC`, are both
+/// dropped, and the cells that name them draw with no link.
+fn build_pane_hyperlinks(frame_hyperlinks: &[FrameHyperlink]) -> Vec<PaneHyperlink> {
+    let mut kept_hyperlink_ids: HashSet<HyperlinkId> = HashSet::new();
+    let mut pane_hyperlinks = Vec::new();
+    for frame_hyperlink in frame_hyperlinks {
+        let Some(hyperlink_id) = HyperlinkId::from_number(frame_hyperlink.hyperlink_id) else {
+            continue;
+        };
+        if !kept_hyperlink_ids.insert(hyperlink_id) {
+            continue;
+        }
+        if frame_hyperlink.uri.is_empty()
+            || frame_hyperlink.uri.len() > MAX_HYPERLINK_URI_BYTE_COUNT
+        {
+            continue;
+        }
+        if !frame_hyperlink
+            .uri
+            .bytes()
+            .all(|uri_byte| (32..=126).contains(&uri_byte))
+        {
+            continue;
+        }
+        pane_hyperlinks.push(PaneHyperlink {
+            hyperlink_id,
+            link_number: frame_hyperlink.link_number,
+            uri: Arc::from(frame_hyperlink.uri.as_str()),
+        });
+    }
+    pane_hyperlinks
+}
+
 /// One pane's content, as the renderer reads it: the JSON part's
 /// `frame_pane`, and the cursor, scroll position and rows of `pane_view`. A
 /// pane that sent no window has no grid. The title is filtered by
-/// [`sanitize_reported_text`]; the cells are not.
+/// [`sanitize_reported_text`]; the cells are not. `frame_pane_index` is the
+/// pane's 0-based position in the frame's pane list, which `draw_grid` writes
+/// into each hyperlink id.
 fn build_pane_snapshot(
     frame_pane: &FramePane,
     pane_view: &ReceivedPaneView,
+    frame_pane_index: u32,
     image_record_by_content_id: &HashMap<u64, Arc<ImageRecord>>,
 ) -> PaneSnapshot {
     PaneSnapshot {
         pane_id: frame_pane.pane_id,
+        frame_pane_index,
         pane_title: frame_pane.pane_title.as_deref().map(sanitize_reported_text),
         cursor_snapshot: pane_view.cursor_snapshot,
         terminal_grid_view: pane_view.terminal_grid_view.clone(),
@@ -879,6 +931,7 @@ fn build_pane_snapshot(
                 build_image_placement_snapshot(frame_image_placement, image_record_by_content_id)
             })
             .collect(),
+        hyperlinks: build_pane_hyperlinks(&frame_pane.hyperlinks),
         is_reverse_video: frame_pane.is_reverse_video,
         mouse_tracking: frame_pane.mouse_tracking,
         is_alternate_scroll_enabled: frame_pane.is_alternate_scroll_enabled,

@@ -191,7 +191,7 @@ fn the_table_pins_every_surface_by_name_and_numbers() {
             ("saved server file format", 1, 2, Some(2)),
             ("remote certificate file format", 1, 2, Some(2)),
             ("remote access record format", 1, 2, Some(2)),
-            ("resume file format", 1, 6, Some(6)),
+            ("resume file format", 1, 7, Some(6)),
             ("config schema", 1, 2, Some(2)),
             ("endpoint file format", 1, 2, Some(2)),
             ("program file format", 1, 1, Some(1)),

@@ -1,8 +1,12 @@
 //! Tests for conversion of saved sessions, images, and placement errors.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::resume::read_resume_body;
 use koshi_core::notification::{NotificationEntry, NotificationSource};
+use koshi_core::process::PtySize;
+use koshi_terminal::grid::state::Cell;
 
 /// Every path in `migrated_json` whose value `decoded_json` does not hold at the
 /// same path. `.name` extends a path into an object field and `[index]` into an
@@ -167,9 +171,11 @@ fn every_migrated_field_of_each_released_fixture_survives_decoding() {
             if source_resume_format >= OLDEST_FORMAT_WITH_CURRENT_TERMINAL_STATE {
                 let saved_pane: Value =
                     serde_json::from_str(raw_pane_state.get()).expect("read the saved pane");
-                let migrated_pane_bytes =
-                    add_last_printed_character_to_pane_state(raw_pane_state.get(), &pane_key)
-                        .expect("migrate the pane");
+                let migrated_pane_bytes = add_missing_terminal_state_fields_to_pane_state(
+                    raw_pane_state.get(),
+                    &pane_key,
+                )
+                .expect("migrate the pane");
                 let decoded_pane =
                     serde_json::from_slice::<ResumeFormat5CarriedPaneState>(&migrated_pane_bytes)
                         .expect("decode the saved pane")
@@ -183,7 +189,7 @@ fn every_migrated_field_of_each_released_fixture_survives_decoding() {
             }
             let migrated_pane_bytes =
                 if source_resume_format >= OLDEST_FORMAT_WITH_CURRENT_PANE_FIELDS {
-                    add_last_printed_character_to_pane_state(raw_pane_state.get(), &pane_key)
+                    add_missing_terminal_state_fields_to_pane_state(raw_pane_state.get(), &pane_key)
                         .expect("migrate the pane")
                 } else {
                     migrate_previous_pane_json(
@@ -1610,4 +1616,84 @@ fn rename_cell_resize_offset_keys_reports_no_change_without_the_old_key() {
     });
 
     assert!(!rename_cell_resize_offset_keys(&mut session_json));
+}
+
+/// Remove every hyperlink field from `json_value`: the link table of a pane
+/// state and the link id of a cell style. A build without hyperlinks writes
+/// neither.
+fn remove_hyperlink_fields(json_value: &mut Value) {
+    match json_value {
+        Value::Object(fields) => {
+            fields.remove("hyperlink_table");
+            fields.remove("hyperlink_id");
+            for field_value in fields.values_mut() {
+                remove_hyperlink_fields(field_value);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                remove_hyperlink_fields(item);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+#[test]
+fn a_format_six_pane_state_gains_an_empty_hyperlink_table_and_keeps_its_text() {
+    // A format 6 pane state is the state a build without hyperlinks wrote: the
+    // same screen, no link on any cell, and no link table.
+    let mut terminal_engine = koshi_terminal::engine::TerminalEngine::from_pty_size(PtySize {
+        column_count: 80,
+        row_count: 2,
+    });
+    let device_query_replies = terminal_engine.process_pty_output(b"notes.md");
+    assert_eq!(device_query_replies, Vec::<u8>::new());
+    let carried_pane_state = CarriedPaneState {
+        terminal_state: terminal_engine.into_terminal_state(),
+        undecoded_bytes: Vec::new(),
+        graphics_events: Vec::new(),
+        graphics_transport: None,
+        synchronized_output: None,
+    };
+    let mut pane_state_json =
+        serde_json::to_value(&carried_pane_state).expect("the pane state encodes");
+    remove_hyperlink_fields(&mut pane_state_json);
+    let pane_state_text = pane_state_json.to_string();
+    assert!(!pane_state_text.contains("hyperlink"));
+
+    let migrated_pane_state_bytes =
+        add_missing_terminal_state_fields_to_pane_state(&pane_state_text, "P1")
+            .expect("a format 6 pane state migrates");
+    let restored_carried_pane_state: CarriedPaneState =
+        serde_json::from_slice(&migrated_pane_state_bytes).expect("the migrated pane state reads");
+    let restored_terminal_state = &restored_carried_pane_state.terminal_state;
+
+    // The table the migration added is empty, and no cell names a link.
+    let row_snapshots: Vec<Arc<koshi_terminal::grid::row_snapshot::RowSnapshot>> =
+        restored_terminal_state
+            .get_active_grid()
+            .list_row_snapshots()
+            .collect();
+    assert_eq!(
+        restored_terminal_state.list_hyperlink_entries_for_rows(&row_snapshots),
+        Vec::new()
+    );
+    for row_cells in restored_terminal_state.get_active_grid().list_row_cells() {
+        for cell in row_cells {
+            assert_eq!(cell.get_style().get_hyperlink_id(), None);
+        }
+    }
+    // The text survives.
+    assert_eq!(
+        (0..8u16)
+            .map(|column_index| {
+                restored_terminal_state
+                    .get_active_grid()
+                    .get_cell(0, column_index)
+                    .map_or(' ', Cell::get_character)
+            })
+            .collect::<String>(),
+        "notes.md"
+    );
 }
