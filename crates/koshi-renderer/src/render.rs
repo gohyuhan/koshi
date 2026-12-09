@@ -1171,9 +1171,9 @@ pub fn list_changed_screen_rows(
 /// position text and wait for a person, and grid views with the same row count,
 /// column count and scroll offset, or no grid view in both.
 ///
-/// A hyperlink entry or a frame position that changed draws another symbol on a
-/// cell whose row did not change. This answers `false`, and the caller draws
-/// every row of the pane.
+/// A hyperlink entry or a hyperlink pane number that changed draws another
+/// symbol on a cell whose row did not change. This answers `false`, and the
+/// caller draws every row of the pane.
 /// The fields drawn into no cell are not compared.
 fn is_pane_drawn_alike_except_rows(
     previous_pane_snapshot: &PaneSnapshot,
@@ -1181,7 +1181,7 @@ fn is_pane_drawn_alike_except_rows(
 ) -> bool {
     let PaneSnapshot {
         pane_id,
-        frame_pane_index,
+        hyperlink_pane_number,
         pane_title,
         cursor_snapshot: _,
         terminal_grid_view,
@@ -1216,7 +1216,7 @@ fn is_pane_drawn_alike_except_rows(
     };
     is_grid_shape_alike
         && previous_pane_snapshot.pane_id == *pane_id
-        && previous_pane_snapshot.frame_pane_index == *frame_pane_index
+        && previous_pane_snapshot.hyperlink_pane_number == *hyperlink_pane_number
         && previous_pane_snapshot.pane_title == *pane_title
         && previous_pane_snapshot.image_placement_snapshots == *image_placement_snapshots
         && previous_pane_snapshot.hyperlinks == *hyperlinks
@@ -1921,8 +1921,9 @@ fn draw_pane_contents(
 ///
 /// A cell whose style names an entry of the pane's `hyperlinks` draws the
 /// entry's written-id prefix then its glyph, and takes its own display width as
-/// its forced width. A cell whose id the pane's list does not hold draws with no
-/// link. The pane's `frame_pane_index` names the pane inside the written id.
+/// its forced width. A cell whose id the pane's list does not hold, and every
+/// cell of a pane with no hyperlink pane number, draws with no link. The pane's
+/// `hyperlink_pane_number` names the pane inside the written id.
 fn draw_grid(
     grid_view: &GridView,
     pane_snapshot: &PaneSnapshot,
@@ -1931,7 +1932,7 @@ fn draw_grid(
     screen_buffer: &mut Buffer,
 ) {
     let hyperlinks = &pane_snapshot.hyperlinks;
-    let frame_pane_index = pane_snapshot.frame_pane_index;
+    let hyperlink_pane_number = pane_snapshot.hyperlink_pane_number;
     let selection_spans = pane_snapshot.selection_spans.as_ref();
     let is_reverse_video = pane_snapshot.is_reverse_video;
     let clipped_area = target_area.intersection(screen_buffer.area);
@@ -1994,11 +1995,17 @@ fn draw_grid(
                 .get_style()
                 .get_hyperlink_id()
                 .and_then(|hyperlink_id| hyperlink_by_id.get(&hyperlink_id).copied());
+            let cell_hyperlink_entry = match (hyperlink_pane_number, cell_hyperlink) {
+                (Some(hyperlink_pane_number), Some(cell_hyperlink)) => {
+                    Some((hyperlink_pane_number, cell_hyperlink))
+                }
+                _ => None,
+            };
             let screen_cell = &mut screen_buffer[(screen_column, screen_row)];
             screen_cell.set_style(cell_style);
             // A cell in no link with no continuation code point draws its base
             // character alone, with no symbol string.
-            if cell_hyperlink.is_none() && cell.list_combining_characters().is_empty() {
+            if cell_hyperlink_entry.is_none() && cell.list_combining_characters().is_empty() {
                 screen_cell.set_char(cell.get_character());
                 continue;
             }
@@ -2013,7 +2020,7 @@ fn draw_grid(
                     cell_symbol.push(cell.get_character());
                 }
             }
-            let Some(cell_hyperlink) = cell_hyperlink else {
+            let Some((hyperlink_pane_number, cell_hyperlink)) = cell_hyperlink_entry else {
                 if cell_symbol.chars().count() == 1 {
                     screen_cell.set_char(cell.get_character());
                 } else {
@@ -2022,8 +2029,10 @@ fn draw_grid(
                 continue;
             };
             if last_hyperlink_id != Some(cell_hyperlink.hyperlink_id) {
-                hyperlink_symbol_prefix =
-                    format_hyperlink_symbol_prefix(frame_pane_index, cell_hyperlink.link_number);
+                hyperlink_symbol_prefix = format_hyperlink_symbol_prefix(
+                    hyperlink_pane_number,
+                    cell_hyperlink.link_number,
+                );
                 last_hyperlink_id = Some(cell_hyperlink.hyperlink_id);
             }
             linked_cell_symbol.clear();

@@ -4,7 +4,7 @@
 //! mode, a pane with no grid at all, the highlight rows, and the floating pane
 //! slots in their order.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use koshi_core::client::ClientOrigin;
@@ -267,7 +267,7 @@ fn build_test_grid() -> Grid {
 fn build_content_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
     PaneSnapshot {
         pane_id,
-        frame_pane_index: 0,
+        hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
         pane_title: Some(String::from("~/work")),
         cursor_snapshot: CursorSnapshot {
@@ -308,9 +308,9 @@ fn build_content_pane_snapshot_with_image(pane_id: PaneId) -> PaneSnapshot {
 fn build_two_pane_render_snapshot(mut pane_snapshots: Vec<PaneSnapshot>) -> RenderSnapshot {
     // The frame carries the panes in this order, and the client numbers them by
     // the order it reads them in.
-    for (frame_pane_index, pane_snapshot) in pane_snapshots.iter_mut().enumerate() {
-        pane_snapshot.frame_pane_index =
-            u32::try_from(frame_pane_index).expect("a test frame holds few panes");
+    for (pane_index, pane_snapshot) in pane_snapshots.iter_mut().enumerate() {
+        pane_snapshot.hyperlink_pane_number =
+            NonZeroU32::new(u32::try_from(pane_index + 1).expect("a test frame holds few panes"));
     }
     let content_pane_id = pane_snapshots[0].pane_id;
     let empty_pane_id = pane_snapshots[1].pane_id;
@@ -2173,5 +2173,166 @@ fn a_frame_hyperlink_is_kept_only_when_the_client_accepts_it() {
             link_number: 17,
             uri: Arc::from("a".repeat(MAX_HYPERLINK_URI_BYTE_COUNT).as_str()),
         }]
+    );
+}
+
+/// A render snapshot whose one pane holds the eight linked cells of
+/// `notes.md` toward `uri`, in a two-pane frame.
+fn build_linked_tab_snapshot(pane_id: PaneId, uri: &str) -> RenderSnapshot {
+    let mut pane_snapshot = build_content_pane_snapshot(pane_id);
+    pane_snapshot.hyperlinks = vec![PaneHyperlink {
+        hyperlink_id: HyperlinkId::from_number(1).expect("1 is an id"),
+        link_number: 17,
+        uri: Arc::from(uri),
+    }];
+    build_two_pane_render_snapshot(vec![
+        pane_snapshot,
+        PaneSnapshot::from_empty_pane(PaneId::new()),
+    ])
+}
+
+#[test]
+fn two_panes_of_different_tabs_draw_their_own_uri() {
+    let first_pane_id = PaneId::new();
+    let second_pane_id = PaneId::new();
+    let first_tab_snapshot = build_linked_tab_snapshot(first_pane_id, "https://example.com/first");
+    let second_tab_snapshot =
+        build_linked_tab_snapshot(second_pane_id, "https://example.com/second");
+    let mut image_cache = ImageCache::new();
+
+    let first_read_snapshot = image_cache
+        .adopt_painted_frame(Box::new(carry_first_painted_frame(
+            &first_tab_snapshot,
+            &build_wire_frame(&first_tab_snapshot),
+        )))
+        .expect("the first frame reads")
+        .expect("the first frame holds no image");
+    assert_eq!(
+        first_read_snapshot.pane_snapshots[0].hyperlink_pane_number,
+        NonZeroU32::new(1)
+    );
+    assert_eq!(first_read_snapshot.pane_snapshots[0].pane_id, first_pane_id);
+    assert_eq!(
+        first_read_snapshot.pane_snapshots[1].hyperlink_pane_number,
+        NonZeroU32::new(2)
+    );
+
+    // The second tab's panes are other panes, and their numbers count up from
+    // the first frame's.
+    let second_read_snapshot = image_cache
+        .adopt_painted_frame(Box::new(carry_first_painted_frame(
+            &second_tab_snapshot,
+            &build_wire_frame(&second_tab_snapshot),
+        )))
+        .expect("the second frame reads")
+        .expect("the second frame holds no image");
+    assert_eq!(
+        second_read_snapshot.pane_snapshots[0].pane_id,
+        second_pane_id
+    );
+    assert_eq!(
+        second_read_snapshot.pane_snapshots[0].hyperlink_pane_number,
+        NonZeroU32::new(3)
+    );
+    assert_eq!(
+        second_read_snapshot.pane_snapshots[1].hyperlink_pane_number,
+        NonZeroU32::new(4)
+    );
+    assert_eq!(
+        second_read_snapshot.pane_snapshots[0].hyperlink_pane_number,
+        NonZeroU32::new(3)
+    );
+    assert_eq!(
+        second_read_snapshot.pane_snapshots[0].hyperlinks,
+        vec![PaneHyperlink {
+            hyperlink_id: HyperlinkId::from_number(1).expect("1 is an id"),
+            link_number: 17,
+            uri: Arc::from("https://example.com/second"),
+        }]
+    );
+}
+
+#[test]
+fn a_cleared_cache_gives_every_pane_a_new_hyperlink_pane_number() {
+    let pane_id = PaneId::new();
+    let tab_snapshot = build_linked_tab_snapshot(pane_id, "https://example.com/first");
+    let mut image_cache = ImageCache::new();
+    let adopt_frame = |image_cache: &mut ImageCache| {
+        image_cache
+            .adopt_painted_frame(Box::new(carry_first_painted_frame(
+                &tab_snapshot,
+                &build_wire_frame(&tab_snapshot),
+            )))
+            .expect("the frame reads")
+            .expect("the frame holds no image")
+    };
+
+    let first_read_snapshot = adopt_frame(&mut image_cache);
+    assert_eq!(
+        first_read_snapshot.pane_snapshots[0].hyperlink_pane_number,
+        NonZeroU32::new(1)
+    );
+
+    // A new connection clears the cache: the same pane takes the next number.
+    image_cache.clear_image_cache();
+    let second_read_snapshot = adopt_frame(&mut image_cache);
+    assert_eq!(second_read_snapshot.pane_snapshots[0].pane_id, pane_id);
+    assert_eq!(
+        second_read_snapshot.pane_snapshots[0].hyperlink_pane_number,
+        NonZeroU32::new(3)
+    );
+}
+
+#[test]
+fn a_pane_keeps_its_hyperlink_pane_number_across_frames_and_takes_a_new_one_when_it_returns() {
+    let pane_id = PaneId::new();
+    let other_pane_id = PaneId::new();
+    let first_tab_snapshot = build_linked_tab_snapshot(pane_id, "https://example.com/first");
+    let second_tab_snapshot =
+        build_linked_tab_snapshot(other_pane_id, "https://example.com/second");
+    let mut image_cache = ImageCache::new();
+    let adopt_frame = |image_cache: &mut ImageCache, render_snapshot: &RenderSnapshot| {
+        image_cache
+            .adopt_painted_frame(Box::new(carry_first_painted_frame(
+                render_snapshot,
+                &build_wire_frame(render_snapshot),
+            )))
+            .expect("the frame reads")
+            .expect("the frame holds no image")
+    };
+
+    // Frame 1 numbers its two panes 1 and 2.
+    let first_read_snapshot = adopt_frame(&mut image_cache, &first_tab_snapshot);
+    assert_eq!(
+        first_read_snapshot.pane_snapshots[0].hyperlink_pane_number,
+        NonZeroU32::new(1)
+    );
+    assert_eq!(
+        first_read_snapshot.pane_snapshots[1].hyperlink_pane_number,
+        NonZeroU32::new(2)
+    );
+
+    // Frame 2 is an other tab: its panes take 3 and 4, and its first pane is
+    // the one carrying the link.
+    let second_read_snapshot = adopt_frame(&mut image_cache, &second_tab_snapshot);
+    assert_eq!(
+        second_read_snapshot.pane_snapshots[0].pane_id,
+        other_pane_id
+    );
+    assert_eq!(
+        second_read_snapshot.pane_snapshots[0].hyperlink_pane_number,
+        NonZeroU32::new(3)
+    );
+
+    // The same pane back again takes a new number.
+    let first_read_snapshot_again = adopt_frame(&mut image_cache, &first_tab_snapshot);
+    assert_eq!(
+        first_read_snapshot_again.pane_snapshots[0].hyperlink_pane_number,
+        NonZeroU32::new(5)
+    );
+    assert_eq!(first_read_snapshot_again.pane_snapshots[0].pane_id, pane_id);
+    assert_eq!(
+        first_read_snapshot_again.pane_snapshots[1].hyperlink_pane_number,
+        NonZeroU32::new(6)
     );
 }

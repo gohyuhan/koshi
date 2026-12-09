@@ -13,7 +13,7 @@
 
 use super::*;
 
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
 
 use ratatui::backend::TestBackend;
 use ratatui::buffer::CellDiffOption;
@@ -1486,14 +1486,14 @@ fn an_emoji_cluster_at_the_right_edge_writes_no_cell_past_the_row() {
     }
 }
 
-/// A cell that draws `glyph` in the link `link_number` of the pane at
-/// `frame_pane_index`.
-fn build_linked_cell(glyph: &str, frame_pane_index: u32, link_number: u64) -> Cell {
+/// A cell that draws `glyph` in the link `link_number` of the pane the client
+/// numbers `hyperlink_pane_number`.
+fn build_linked_cell(glyph: &str, hyperlink_pane_number: u32, link_number: u64) -> Cell {
     let mut linked_cell = Cell::default();
     linked_cell.set_symbol(&format!(
         "{}{glyph}",
         koshi_renderer::render::hyperlink::format_hyperlink_symbol_prefix(
-            frame_pane_index,
+            NonZeroU32::new(hyperlink_pane_number).expect("a hyperlink pane number is not zero"),
             link_number
         )
     ));
@@ -1525,7 +1525,7 @@ fn a_linked_run_writes_one_open_sequence_one_close_sequence_and_each_glyph() {
         "file://host/home/user/project/notes.md",
     ));
     let linked_cells: Vec<Cell> = ["n", "o", "t", "e"]
-        .map(|glyph| build_linked_cell(glyph, 3, 17))
+        .map(|glyph| build_linked_cell(glyph, 4, 17))
         .to_vec();
     let mut plain_cell = Cell::default();
     plain_cell.set_symbol("x");
@@ -1565,8 +1565,8 @@ fn a_half_repaint_of_a_link_writes_the_same_id() {
         "koshi-1-3",
         "https://example.com",
     );
-    let open_cell = build_linked_cell("o", 0, 3);
-    let close_cell = build_linked_cell("o", 0, 3);
+    let open_cell = build_linked_cell("o", 1, 3);
+    let close_cell = build_linked_cell("o", 1, 3);
 
     // The whole run first.
     Backend::draw(
@@ -1621,8 +1621,8 @@ fn two_links_beside_each_other_write_their_own_sequences() {
         "koshi-2-3",
         "https://second.example",
     );
-    let first_cell = build_linked_cell("a", 0, 3);
-    let second_cell = build_linked_cell("b", 1, 3);
+    let first_cell = build_linked_cell("a", 1, 3);
+    let second_cell = build_linked_cell("b", 2, 3);
 
     Backend::draw(
         &mut terminal_output_backend,
@@ -1648,10 +1648,14 @@ fn a_covered_cell_whose_link_changed_is_written_again() {
         TerminalOutputBackend::from_terminal_output(&frame_output),
         terminal_size,
     );
-    let first_symbol_prefix =
-        koshi_renderer::render::hyperlink::format_hyperlink_symbol_prefix(0, 17);
-    let second_symbol_prefix =
-        koshi_renderer::render::hyperlink::format_hyperlink_symbol_prefix(0, 18);
+    let first_symbol_prefix = koshi_renderer::render::hyperlink::format_hyperlink_symbol_prefix(
+        NonZeroU32::new(1).expect("1 is not zero"),
+        17,
+    );
+    let second_symbol_prefix = koshi_renderer::render::hyperlink::format_hyperlink_symbol_prefix(
+        NonZeroU32::new(1).expect("1 is not zero"),
+        18,
+    );
     let covered_uri = "https://example.com/covered";
     frame_output.set_hyperlink_uri_by_written_id(build_one_hyperlink_uri_by_written_id(
         "koshi-1-18",
@@ -1711,9 +1715,9 @@ fn the_written_run_holds_the_uri_from_the_map_exactly_once() {
     // Three cells in one link, then a cell of a written id the output does not
     // hold.
     let linked_cells: Vec<Cell> = ["n", "o", "t"]
-        .map(|glyph| build_linked_cell(glyph, 0, 17))
+        .map(|glyph| build_linked_cell(glyph, 1, 17))
         .to_vec();
-    let unknown_link_cell = build_linked_cell("e", 0, 18);
+    let unknown_link_cell = build_linked_cell("e", 1, 18);
 
     let cell_updates = linked_cells
         .iter()

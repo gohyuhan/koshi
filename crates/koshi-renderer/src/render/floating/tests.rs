@@ -23,7 +23,7 @@
 
 use koshi_test_support::fixtures::build_floating_pane_id;
 
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
 
 use ratatui::buffer::CellDiffOption;
 
@@ -65,7 +65,7 @@ use crate::snapshot::{
 fn build_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
     PaneSnapshot {
         pane_id,
-        frame_pane_index: 0,
+        hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
         pane_title: None,
         cursor_snapshot: CursorSnapshot {
@@ -1477,7 +1477,8 @@ fn an_overlay_over_a_linked_cell_clears_the_link_and_leaves_the_rest() {
     // Two linked cells, the second of which an overlay covers, and a glyph
     // whose second column the overlay's left edge cuts.
     let mut screen_buffer = Buffer::empty(RatatuiRect::new(0, 0, 6, 1));
-    let symbol_prefix = format_hyperlink_symbol_prefix(0, 17);
+    let symbol_prefix =
+        format_hyperlink_symbol_prefix(NonZeroU32::new(1).expect("1 is not zero"), 17);
     screen_buffer[(0, 0)].set_symbol(&format!("{symbol_prefix}a"));
     screen_buffer.set_string(
         1,

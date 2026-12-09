@@ -142,7 +142,7 @@ impl TerminalOutput {
     }
 
     /// The handle to the URIs written for the frame drawn next.
-    fn hyperlink_uri_by_written_id(&self) -> Rc<RefCell<HashMap<String, Arc<str>>>> {
+    fn get_hyperlink_uri_by_written_id(&self) -> Rc<RefCell<HashMap<String, Arc<str>>>> {
         Rc::clone(&self.hyperlink_uri_by_written_id)
     }
 }
@@ -158,11 +158,11 @@ pub(crate) fn build_hyperlink_uri_by_written_id(
     let mut hyperlink_uri_by_written_id = HashMap::new();
     for pane_snapshot in &render_snapshot.pane_snapshots {
         for pane_hyperlink in &pane_snapshot.hyperlinks {
+            let Some(hyperlink_pane_number) = pane_snapshot.hyperlink_pane_number else {
+                continue;
+            };
             hyperlink_uri_by_written_id.insert(
-                format_hyperlink_written_id(
-                    pane_snapshot.frame_pane_index,
-                    pane_hyperlink.link_number,
-                ),
+                format_hyperlink_written_id(hyperlink_pane_number, pane_hyperlink.link_number),
                 Arc::clone(&pane_hyperlink.uri),
             );
         }
@@ -274,7 +274,7 @@ impl Backend for TerminalOutputBackend {
                 None => Some(glyph_update),
             }
         });
-        let hyperlink_uri_by_written_id = self.cell_output.hyperlink_uri_by_written_id();
+        let hyperlink_uri_by_written_id = self.cell_output.get_hyperlink_uri_by_written_id();
         let hyperlink_uri_by_written_id = hyperlink_uri_by_written_id.borrow();
         let mut open_written_id: Option<&'a str> = None;
         for (column_index, row_index, cell) in ordered_cell_updates {
@@ -401,11 +401,10 @@ fn is_cell_under_glyph(cell_update: (u16, u16, &Cell), glyph_update: (u16, u16, 
         && u32::from(column_index) < glyph_end_column_index
 }
 
-/// The glyph `symbol` draws: what a linked cell's symbol holds between its open
-/// and close sequences, and the whole symbol for a cell in no link.
+/// The glyph `symbol` draws: what follows a linked cell's symbol prefix, and
+/// the whole symbol for a cell in no link.
 ///
-/// Example: `ESC ] 8 ; id=koshi-1-17 ; https://example.com ESC \ x ESC ] 8 ; ; ESC \`
-/// gives `x`, and `x` gives `x`.
+/// Example: `ESC ] 8 ; id=koshi-1-17 ESC \ x` gives `x`, and `x` gives `x`.
 fn get_drawn_glyph(symbol: &str) -> &str {
     split_linked_cell_symbol(symbol).map_or(symbol, |(_, glyph)| glyph)
 }

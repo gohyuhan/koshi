@@ -227,7 +227,7 @@ fn build_image_snapshot(client_id: ClientId, image_record: Arc<ImageRecord>) -> 
         },
         pane_snapshots: vec![PaneSnapshot {
             pane_id,
-            frame_pane_index: 0,
+            hyperlink_pane_number: None,
             hyperlinks: Vec::new(),
             pane_title: None,
             cursor_snapshot: CursorSnapshot {

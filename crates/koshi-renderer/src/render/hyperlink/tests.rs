@@ -1,26 +1,38 @@
 //! Tests for the OSC 8 bytes of a drawn linked cell and of a written run.
 
+use std::num::NonZeroU32;
+
 use super::*;
 
 #[test]
 fn format_hyperlink_written_id_writes_the_pane_number_and_the_link_number() {
-    // Pane 4 is the pane at frame position 3, and link number 17.
-    assert_eq!(format_hyperlink_written_id(3, 17), "koshi-4-17");
-    assert_eq!(format_hyperlink_written_id(0, 1), "koshi-1-1");
-    assert_eq!(format_hyperlink_written_id(1, 4096), "koshi-2-4096");
+    // The pane number is the client's, 1-based, and link number 17.
+    assert_eq!(
+        format_hyperlink_written_id(NonZeroU32::new(4).expect("4 is not zero"), 17),
+        "koshi-4-17"
+    );
+    assert_eq!(
+        format_hyperlink_written_id(NonZeroU32::new(1).expect("1 is not zero"), 1),
+        "koshi-1-1"
+    );
+    assert_eq!(
+        format_hyperlink_written_id(NonZeroU32::new(2).expect("2 is not zero"), 4096),
+        "koshi-2-4096"
+    );
 }
 
 #[test]
 fn format_hyperlink_symbol_prefix_writes_the_written_id() {
     assert_eq!(
-        format_hyperlink_symbol_prefix(3, 17),
+        format_hyperlink_symbol_prefix(NonZeroU32::new(4).expect("4 is not zero"), 17),
         "\u{1b}]8;id=koshi-4-17\u{1b}\\"
     );
 }
 
 #[test]
 fn split_linked_cell_symbol_gives_the_written_id_and_the_glyph() {
-    let symbol_prefix = format_hyperlink_symbol_prefix(3, 17);
+    let symbol_prefix =
+        format_hyperlink_symbol_prefix(NonZeroU32::new(4).expect("4 is not zero"), 17);
     for glyph in ["x", "notes.md", "世", "e\u{0301}"] {
         let symbol = format!("{symbol_prefix}{glyph}");
         assert_eq!(

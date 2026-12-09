@@ -198,12 +198,9 @@ impl Server {
         }
         let pane_snapshots: Vec<PaneSnapshot> = pane_ids
             .into_iter()
-            .enumerate()
-            .map(|(frame_pane_index, pane_id)| {
+            .map(|pane_id| {
                 self.build_pane_snapshot(
                     pane_id,
-                    u32::try_from(frame_pane_index)
-                        .expect("a frame holds fewer than four billion panes"),
                     client.get_scroll_offset(pane_id),
                     client.get_selection(pane_id),
                     waiting_pane_ids.contains(&pane_id),
@@ -287,21 +284,18 @@ impl Server {
     /// cursor, and mouse tracking off. The renderer draws no cells for it, and
     /// a wheel over it asks nothing of a program.
     ///
-    /// `frame_pane_index` is the pane's 0-based position in the frame's pane
-    /// list, which the client writes into each hyperlink id it sends to its own
-    /// terminal.
+    /// A server-built snapshot holds no hyperlink pane number, and the renderer
+    /// draws the pane's cells with no link.
     #[allow(clippy::needless_pass_by_value)]
     fn build_pane_snapshot(
         &self,
         pane_id: PaneId,
-        frame_pane_index: u32,
         scrollback_offset: usize,
         pane_selection: Option<Selection>,
         is_waiting: bool,
     ) -> PaneSnapshot {
         let Some(terminal_engine) = self.terminal_engine_by_pane_id.get(&pane_id) else {
             return PaneSnapshot {
-                frame_pane_index,
                 is_waiting,
                 ..PaneSnapshot::from_empty_pane(pane_id)
             };
@@ -334,7 +328,7 @@ impl Server {
             .collect();
         PaneSnapshot {
             pane_id,
-            frame_pane_index,
+            hyperlink_pane_number: None,
             pane_title: resolve_pane_title(terminal_state),
             cursor_snapshot: CursorSnapshot {
                 row_index,

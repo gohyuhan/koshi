@@ -29,7 +29,7 @@
 //! floating pane it moves. The session stores none of them.
 
 use std::collections::HashSet;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use koshi_config::types::ToastPosition;
@@ -1628,10 +1628,10 @@ pub struct PaneSnapshot {
     /// The pane this content belongs to, matched to a [`PaneSlot`] or a
     /// [`FloatingPaneSlot`] by id.
     pub pane_id: PaneId,
-    /// The pane's 0-based position in the frame's pane list. The client writes
-    /// this position plus one as the pane number of every hyperlink id it sends
-    /// to its terminal.
-    pub frame_pane_index: u32,
+    /// The number this client gives the pane in its written link ids, or `None`
+    /// in a snapshot the server builds, which draws the pane's cells with no
+    /// link. The client sets `Some` on every snapshot it builds.
+    pub hyperlink_pane_number: Option<NonZeroU32>,
     /// The pane's resolved display title: on the alternate screen the running
     /// app's OSC 0/1/2 title; on the primary screen the shell's OSC 7 working
     /// directory (`~`-shortened), falling back to the OSC title. `None` when
@@ -1696,7 +1696,7 @@ impl PaneSnapshot {
     pub fn from_empty_pane(pane_id: PaneId) -> Self {
         Self {
             pane_id,
-            frame_pane_index: 0,
+            hyperlink_pane_number: None,
             pane_title: None,
             cursor_snapshot: CursorSnapshot {
                 row_index: 0,

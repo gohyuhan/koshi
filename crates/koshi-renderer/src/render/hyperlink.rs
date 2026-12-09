@@ -2,15 +2,22 @@
 //! cell's symbol carries, the symbol itself, the split of a drawn symbol, and
 //! the open sequence the client writes.
 //!
+//! A written id is `koshi-<hyperlink pane number>-<link number>`. A client
+//! gives each pane of a frame a number that only counts up for the life of one
+//! attach, and a pane keeps its number while it stays in consecutive frames.
+//! Two drawn symbols are equal only when they name one URI.
+//!
 //! A program in a pane marks text as a link with OSC 8, and koshi keeps the
 //! link with the cells. A drawn cell carries the link's written id only: its
 //! symbol is the prefix `ESC ] 8 ; id=koshi-4-17 ESC \` and the glyph. The URI
 //! stays in the pane's link list, which the client reads once per frame.
 //!
-//! Example: the eight cells of `notes.md` in pane `4` in link number `17` draw
-//! with the symbol `ESC ] 8 ; id=koshi-4-17 ESC \` and one glyph each, and the
-//! client writes
+//! Example: the eight cells of `notes.md` in the pane the client numbers `4`,
+//! in link number `17`, draw with the symbol `ESC ] 8 ; id=koshi-4-17 ESC \`
+//! and one glyph each, and the client writes
 //! `ESC ] 8 ; id=koshi-4-17 ; file://host/home/user/project/notes.md ESC \ notes.md ESC ] 8 ; ; ESC \`.
+
+use std::num::NonZeroU32;
 
 /// The bytes that close one linked run: `ESC ] 8 ; ; ESC \`.
 pub const HYPERLINK_CLOSE_SEQUENCE: &str = "\u{1b}]8;;\u{1b}\\";
@@ -24,27 +31,31 @@ const MAX_WRITTEN_ID_BYTE_COUNT: usize = 64;
 /// The two bytes that end an OSC 8 sequence: `ESC \`.
 const STRING_TERMINATOR: &str = "\u{1b}\\";
 
-/// The written id of the entry `link_number` of the pane at
-/// `frame_pane_index`: `koshi-<pane number>-<link number>`, at most 37 bytes.
+/// The written id of the entry `link_number` of the pane the client numbers
+/// `hyperlink_pane_number`: `koshi-<hyperlink pane number>-<link number>`, at
+/// most 37 bytes.
 ///
 /// Two panes write different pane numbers, and two entries of one pane write
 /// different link numbers.
 ///
-/// Example: `format_hyperlink_written_id(3, 17)` gives `koshi-4-17`.
+/// Example: `format_hyperlink_written_id(4, 17)` gives `koshi-4-17`.
 #[must_use]
-pub fn format_hyperlink_written_id(frame_pane_index: u32, link_number: u64) -> String {
-    format!("koshi-{}-{link_number}", u64::from(frame_pane_index) + 1)
+pub fn format_hyperlink_written_id(hyperlink_pane_number: NonZeroU32, link_number: u64) -> String {
+    format!("koshi-{}-{link_number}", hyperlink_pane_number.get())
 }
 
 /// The symbol prefix of a linked cell: `ESC ] 8 ; id=<written id> ESC \`.
 ///
-/// Example: `format_hyperlink_symbol_prefix(3, 17)` gives
+/// Example: `format_hyperlink_symbol_prefix(4, 17)` gives
 /// `ESC ] 8 ; id=koshi-4-17 ESC \`.
 #[must_use]
-pub fn format_hyperlink_symbol_prefix(frame_pane_index: u32, link_number: u64) -> String {
+pub fn format_hyperlink_symbol_prefix(
+    hyperlink_pane_number: NonZeroU32,
+    link_number: u64,
+) -> String {
     format!(
         "{HYPERLINK_SYMBOL_PREFIX}{}{STRING_TERMINATOR}",
-        format_hyperlink_written_id(frame_pane_index, link_number)
+        format_hyperlink_written_id(hyperlink_pane_number, link_number)
     )
 }
 

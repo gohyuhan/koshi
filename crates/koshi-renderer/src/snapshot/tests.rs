@@ -124,7 +124,7 @@ fn build_render_snapshot_fixture(terminal_grid: Grid) -> RenderSnapshot {
 
     let pane_snapshot = PaneSnapshot {
         pane_id,
-        frame_pane_index: 0,
+        hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
         pane_title: Some("bash".to_string()),
         cursor_snapshot: CursorSnapshot {

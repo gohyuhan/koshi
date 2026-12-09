@@ -122,7 +122,7 @@ fn build_image_placement_snapshot() -> ImagePlacementSnapshot {
 fn build_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
     PaneSnapshot {
         pane_id,
-        frame_pane_index: 0,
+        hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
         pane_title: Some(String::from("~/work")),
         cursor_snapshot: CursorSnapshot {
