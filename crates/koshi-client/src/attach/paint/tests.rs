@@ -4,7 +4,10 @@
 //! mode, a pane with no grid at all, the highlight rows, and the floating pane
 //! slots in their order.
 
+use std::cell::RefCell;
+use std::io::Write;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use koshi_core::client::ClientOrigin;
@@ -22,7 +25,13 @@ use koshi_ipc::frame::{
 use koshi_ipc::image_chunk::ImageChunkFrame;
 use koshi_ipc::transport::ReceivedFrame;
 use koshi_layout::mode::LayoutMode;
-use koshi_renderer::snapshot::{CursorSnapshot, DrawnNotifications, GridView, PaneHyperlink};
+use koshi_renderer::images::ImageRenderMode;
+use koshi_renderer::notification::{NotificationCenterEntries, NotificationView};
+use koshi_renderer::snapshot::{
+    CommittedRegions, CursorSnapshot, DrawnNotifications, GridView, KeymapHints, PaneHyperlink,
+    ViewerChrome,
+};
+use koshi_renderer::theme::Theme;
 use koshi_runtime::runtime::frame::build_wire_frame;
 use koshi_runtime::runtime::painted_update::{
     PaintedUpdateReceiver, PaintedUpdateSender, SessionFrame,
@@ -2176,19 +2185,64 @@ fn a_frame_hyperlink_is_kept_only_when_the_client_accepts_it() {
     );
 }
 
-/// A render snapshot whose one pane holds the eight linked cells of
-/// `notes.md` toward `uri`, in a two-pane frame.
+/// A terminal sink that keeps every byte written to it.
+#[derive(Clone, Default)]
+struct CapturedTerminalSink {
+    captured_bytes: Rc<RefCell<Vec<u8>>>,
+}
+
+impl CapturedTerminalSink {
+    fn drain_captured_bytes(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.captured_bytes.borrow_mut())
+    }
+}
+
+impl Write for CapturedTerminalSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.captured_bytes.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A two-pane render snapshot whose first pane shows `notes.md` in hyperlink
+/// id 1 toward `uri`, in an eight-column content rect.
 fn build_linked_tab_snapshot(pane_id: PaneId, uri: &str) -> RenderSnapshot {
     let mut pane_snapshot = build_content_pane_snapshot(pane_id);
+    let mut linked_grid = Grid::build_blank(2, 80, Style::default());
+    let mut linked_style = Style::default();
+    linked_style.set_hyperlink_id(Some(HyperlinkId::from_number(1).expect("1 is an id")));
+    for (column_index, character) in "notes.md".chars().enumerate() {
+        let column_index = u16::try_from(column_index).expect("a small column");
+        *linked_grid
+            .get_cell_mut(0, column_index)
+            .expect("the grid has a cell") = Cell::from_character(character, 1, linked_style);
+    }
+    pane_snapshot.terminal_grid_view = Some(GridView::from_grid(&linked_grid, 0));
+    pane_snapshot.selection_spans = None;
+    pane_snapshot.has_selection = false;
     pane_snapshot.hyperlinks = vec![PaneHyperlink {
         hyperlink_id: HyperlinkId::from_number(1).expect("1 is an id"),
         link_number: 17,
         uri: Arc::from(uri),
     }];
-    build_two_pane_render_snapshot(vec![
+    let mut render_snapshot = build_two_pane_render_snapshot(vec![
         pane_snapshot,
         PaneSnapshot::from_empty_pane(PaneId::new()),
-    ])
+    ]);
+    let layout_area = &mut render_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .layout_area;
+    layout_area.solved_size.column_count = 10;
+    layout_area.pane_slots[0].outer_rect.size.column_count = 10;
+    if let Some(content_rect) = &mut layout_area.pane_slots[0].content_rect {
+        content_rect.size.column_count = 8;
+    }
+    render_snapshot
 }
 
 #[test]
@@ -2200,47 +2254,98 @@ fn two_panes_of_different_tabs_draw_their_own_uri() {
         build_linked_tab_snapshot(second_pane_id, "https://example.com/second");
     let mut image_cache = ImageCache::new();
 
-    let first_read_snapshot = image_cache
-        .adopt_painted_frame(Box::new(carry_first_painted_frame(
-            &first_tab_snapshot,
-            &build_wire_frame(&first_tab_snapshot),
-        )))
-        .expect("the first frame reads")
-        .expect("the first frame holds no image");
-    assert_eq!(
-        first_read_snapshot.pane_snapshots[0].hyperlink_pane_number,
-        NonZeroU32::new(1)
+    let captured_sink = CapturedTerminalSink::default();
+    let mut frame_output =
+        crate::terminal::TerminalOutput::from_terminal_sink(Box::new(captured_sink.clone()));
+    let viewport_size = first_tab_snapshot.client_snapshot.viewport_size;
+    let mut paint_driver = crate::terminal::PaintDriver::from_backend(
+        crate::terminal::TerminalOutputBackend::from_terminal_output(&frame_output),
+        viewport_size,
     );
-    assert_eq!(first_read_snapshot.pane_snapshots[0].pane_id, first_pane_id);
-    assert_eq!(
-        first_read_snapshot.pane_snapshots[1].hyperlink_pane_number,
-        NonZeroU32::new(2)
-    );
+    let mut adopt_and_paint = |render_snapshot: &RenderSnapshot| {
+        let read_snapshot = image_cache
+            .adopt_painted_frame(Box::new(carry_first_painted_frame(
+                render_snapshot,
+                &build_wire_frame(render_snapshot),
+            )))
+            .expect("the frame reads")
+            .expect("the frame holds no image");
+        frame_output.set_hyperlink_uri_by_written_id(
+            crate::terminal::build_hyperlink_uri_by_written_id(&read_snapshot),
+        );
+        let committed_regions =
+            CommittedRegions::build_core(read_snapshot.client_snapshot.viewport_size, 0);
+        paint_driver
+            .draw_frame(
+                read_snapshot.client_snapshot.viewport_size,
+                None,
+                |frame_buffer, drawn_rows| {
+                    let notification_center_entries = NotificationCenterEntries::default();
+                    let theme = Theme::default();
+                    let keymap_hints = KeymapHints::default();
+                    let frame_geometry = koshi_renderer::build_frame_geometry(
+                        &read_snapshot,
+                        &committed_regions,
+                        ViewerChrome::default(),
+                        frame_buffer.area,
+                        &theme,
+                        &keymap_hints,
+                    );
+                    koshi_renderer::render_frame(
+                        &frame_geometry,
+                        None,
+                        ImageRenderMode::Placeholder,
+                        &[],
+                        None,
+                        None,
+                        NotificationView {
+                            center_entries: &notification_center_entries,
+                            dropped_entry_count: 0,
+                            shown_toast: None,
+                        },
+                        None,
+                        None,
+                        drawn_rows,
+                        frame_buffer,
+                    );
+                    None
+                },
+            )
+            .expect("the frame paints");
+        frame_output.flush().expect("the frame writes out");
+        read_snapshot
+    };
 
-    // The second tab's panes are other panes, and their numbers count up from
-    // the first frame's.
-    let second_read_snapshot = image_cache
-        .adopt_painted_frame(Box::new(carry_first_painted_frame(
-            &second_tab_snapshot,
-            &build_wire_frame(&second_tab_snapshot),
-        )))
-        .expect("the second frame reads")
-        .expect("the second frame holds no image");
+    let first_read_snapshot = adopt_and_paint(&first_tab_snapshot);
+    let first_frame_bytes =
+        String::from_utf8_lossy(&captured_sink.drain_captured_bytes()).into_owned();
+    let second_read_snapshot = adopt_and_paint(&second_tab_snapshot);
+    let second_frame_bytes =
+        String::from_utf8_lossy(&captured_sink.drain_captured_bytes()).into_owned();
+
+    assert_eq!(
+        first_frame_bytes
+            .matches("\u{1b}]8;id=koshi-1-17;https://example.com/first\u{1b}\\notes.md\u{1b}]8;;\u{1b}\\")
+            .count(),
+        1
+    );
+    assert_eq!(
+        second_frame_bytes
+            .matches("\u{1b}]8;id=koshi-3-17;https://example.com/second\u{1b}\\notes.md\u{1b}]8;;\u{1b}\\")
+            .count(),
+        1
+    );
+    assert_eq!(
+        second_frame_bytes
+            .matches("https://example.com/second")
+            .count(),
+        1
+    );
+    assert!(!second_frame_bytes.contains("https://example.com/first"));
+    assert_eq!(first_read_snapshot.pane_snapshots[0].pane_id, first_pane_id);
     assert_eq!(
         second_read_snapshot.pane_snapshots[0].pane_id,
         second_pane_id
-    );
-    assert_eq!(
-        second_read_snapshot.pane_snapshots[0].hyperlink_pane_number,
-        NonZeroU32::new(3)
-    );
-    assert_eq!(
-        second_read_snapshot.pane_snapshots[1].hyperlink_pane_number,
-        NonZeroU32::new(4)
-    );
-    assert_eq!(
-        second_read_snapshot.pane_snapshots[0].hyperlink_pane_number,
-        NonZeroU32::new(3)
     );
     assert_eq!(
         second_read_snapshot.pane_snapshots[0].hyperlinks,

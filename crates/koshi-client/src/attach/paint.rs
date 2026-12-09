@@ -99,7 +99,7 @@ fn build_render_snapshot_with_images(
 ) -> RenderSnapshot {
     let painted_frame = &received_painted_frame.painted_frame;
     let hyperlink_pane_numbers =
-        hyperlink_pane_numbers.list_hyperlink_pane_numbers(&painted_frame.pane_snapshots);
+        hyperlink_pane_numbers.update_hyperlink_pane_numbers(&painted_frame.pane_snapshots);
     RenderSnapshot {
         session_snapshot: SessionSnapshot {
             session_id: painted_frame.session_snapshot.session_id,
@@ -311,11 +311,12 @@ impl HyperlinkPaneNumbers {
         self.number_by_pane_id.clear();
     }
 
-    /// The hyperlink pane number of every pane of `pane_snapshots`' frame,
-    /// in frame order. A pane of the newest frame keeps its number, a pane of
-    /// no earlier frame takes the next one, and a pane of an earlier frame that
-    /// is not in this one leaves the map.
-    pub(crate) fn list_hyperlink_pane_numbers(
+    /// Change the numbering to `pane_snapshots`' frame, and return the
+    /// hyperlink pane number of every pane of that frame, in frame order. A
+    /// pane of the newest frame keeps its number, a pane of no earlier frame
+    /// takes the next one, and a pane of an earlier frame that is not in this
+    /// one leaves the map.
+    pub(crate) fn update_hyperlink_pane_numbers(
         &mut self,
         pane_snapshots: &[FramePane],
     ) -> Vec<NonZeroU32> {
