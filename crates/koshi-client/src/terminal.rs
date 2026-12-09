@@ -71,7 +71,9 @@ mod platform;
 mod reader;
 
 pub(crate) use self::image_output::{ImageOutputKind, ImageOutputState};
-pub(crate) use self::paint_driver::{PaintDriver, TerminalOutput, TerminalOutputBackend};
+pub(crate) use self::paint_driver::{
+    build_hyperlink_uri_by_written_id, PaintDriver, TerminalOutput, TerminalOutputBackend,
+};
 
 const TERMINAL_QUERY_TIMEOUT_DURATION: Duration = Duration::from_millis(300);
 

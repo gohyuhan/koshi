@@ -291,13 +291,13 @@ impl HyperlinkTable {
         self.released_hyperlink_ids.len() + never_used_id_count
     }
 
-    /// Remove every entry whose id `named_hyperlink_ids` does not hold, and
-    /// give back the ids it removed. `named_hyperlink_ids` are the ids that a
-    /// grid cell, a scrollback row, a pen or a saved cursor names.
+    /// Remove every entry whose id `named_hyperlink_ids` does not hold.
+    /// `named_hyperlink_ids` are the ids that a grid cell, a scrollback row, a
+    /// pen or a saved cursor names, and no cell names an entry this removes.
     pub(crate) fn remove_unreferenced_entries(
         &mut self,
         named_hyperlink_ids: &std::collections::HashSet<HyperlinkId>,
-    ) -> Vec<HyperlinkId> {
+    ) {
         let removed_hyperlink_ids: Vec<HyperlinkId> = self
             .entry_by_id
             .keys()
@@ -307,7 +307,6 @@ impl HyperlinkTable {
         for hyperlink_id in &removed_hyperlink_ids {
             self.remove_entry(*hyperlink_id);
         }
-        removed_hyperlink_ids
     }
 
     /// Remove `hyperlink_id` and give back its entry, or `None` for an id the
@@ -618,11 +617,15 @@ fn add_cell_hyperlink_ids(hyperlink_ids: &mut HashSet<HyperlinkId>, grid: &Grid)
 impl TerminalState {
     /// Apply one finished OSC 8 text: open or join the link it names, or close
     /// the open link. The cells printed after it carry the link until the next
-    /// open or close.
+    /// open or close. An altered text opens no link and closes the open one.
     ///
     /// Example: the text `;https://example.com` opens a link, the cells printed
     /// after it carry it, and a second text `;` closes it.
-    pub(super) fn apply_osc8_hyperlink_text(&mut self, argument_bytes: &[u8]) {
+    pub(super) fn apply_osc8_hyperlink_text(&mut self, argument_bytes: &[u8], is_altered: bool) {
+        if is_altered {
+            self.close_hyperlink();
+            return;
+        }
         match parse_osc8_hyperlink_text(argument_bytes) {
             Osc8HyperlinkText::Open {
                 program_link_id,
@@ -685,11 +688,10 @@ impl TerminalState {
         // A pen and a saved cursor name their entry as a cell does.
         named_hyperlink_ids.extend(protected_hyperlink_ids.iter().copied());
 
-        let mut cleared_hyperlink_ids: HashSet<HyperlinkId> = self
-            .hyperlink_table
-            .remove_unreferenced_entries(&named_hyperlink_ids)
-            .into_iter()
-            .collect();
+        // No grid cell and no history row names an entry this removes.
+        self.hyperlink_table
+            .remove_unreferenced_entries(&named_hyperlink_ids);
+        let mut cleared_hyperlink_ids: HashSet<HyperlinkId> = HashSet::new();
         if self.hyperlink_table.get_free_id_count() < MIN_FREE_HYPERLINK_ENTRY_COUNT_AFTER_SWEEP {
             for hyperlink_id in self.hyperlink_table.list_ids_by_ascending_link_number() {
                 if self.hyperlink_table.get_free_id_count()

@@ -8385,8 +8385,6 @@ fn osc8_refusals_open_no_link_and_close_the_open_one() {
     ]);
     long_id_text.extend_from_slice(b";https://example.com\x1b\\");
     refused_texts.push(long_id_text);
-    let mut unprintable_uri_text = b"\x1b]8;;https://example.com/\x7f\x1b\\".to_vec();
-    unprintable_uri_text.push(0);
     refused_texts.push(b"\x1b]8;;https://example.com/\x7f\x1b\\".to_vec());
     // A text with no second `;`.
     refused_texts.push(b"\x1b]8\x1b\\".to_vec());
@@ -8944,4 +8942,117 @@ fn the_sweep_keeps_the_open_link_and_the_saved_cursor_link() {
         Some(saved_hyperlink_id)
     );
     assert_eq!(get_terminal_glyph(&terminal_state, 0, 1), Some('b'));
+}
+
+#[test]
+fn osc8_refuses_a_uri_with_a_control_byte_the_reader_dropped() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    let mut opened_text = build_hyperlink_open_bytes("https://example.com");
+    opened_text.push(b'x');
+    opened_text.extend_from_slice(b"\x1b]8;;https://example.com/a\tb\x1b\\");
+    opened_text.push(b'y');
+    process_terminal_bytes(&mut terminal_state, &opened_text);
+
+    let opened_hyperlink_id =
+        get_cell_hyperlink_id(&terminal_state, 0, 0).expect("the first cell names its link");
+    assert_eq!(
+        list_hyperlink_entries(&terminal_state),
+        vec![(1, 1, String::from("https://example.com"))]
+    );
+    assert_eq!(
+        get_pen_hyperlink_id(&terminal_state),
+        None,
+        "the altered text closes the open link"
+    );
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 0, 1),
+        None,
+        "the cell after the altered text names no link"
+    );
+    assert_eq!(
+        get_cell_hyperlink_id(&terminal_state, 0, 0),
+        Some(opened_hyperlink_id)
+    );
+}
+
+#[test]
+fn osc8_refuses_a_text_cancelled_by_can_or_sub() {
+    for cancel_byte in [0x18u8, 0x1a] {
+        let mut terminal_state = build_terminal_state(20, 2);
+        let mut opened_text = build_hyperlink_open_bytes("https://example.com");
+        opened_text.push(b'x');
+        opened_text.extend_from_slice(b"\x1b]8;;https://example.com/cancelled");
+        opened_text.push(cancel_byte);
+        opened_text.push(b'y');
+        process_terminal_bytes(&mut terminal_state, &opened_text);
+
+        let opened_hyperlink_id = get_cell_hyperlink_id(&terminal_state, 0, 0)
+            .unwrap_or_else(|| panic!("cancel byte {cancel_byte:#x}"));
+        assert_eq!(
+            list_hyperlink_entries(&terminal_state),
+            vec![(1, 1, String::from("https://example.com"))],
+            "cancel byte {cancel_byte:#x}"
+        );
+        assert_eq!(
+            get_pen_hyperlink_id(&terminal_state),
+            None,
+            "cancel byte {cancel_byte:#x} closes the open link"
+        );
+        assert_eq!(
+            get_cell_hyperlink_id(&terminal_state, 0, 1),
+            None,
+            "cancel byte {cancel_byte:#x} leaves the next cell in no link"
+        );
+        assert_eq!(
+            get_cell_hyperlink_id(&terminal_state, 0, 0),
+            Some(opened_hyperlink_id),
+            "cancel byte {cancel_byte:#x}"
+        );
+    }
+}
+
+#[test]
+fn osc_2_keeps_a_title_without_a_control_byte_the_reader_dropped() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    process_terminal_bytes(&mut terminal_state, b"\x1b]2;a\tb\x07");
+    assert_eq!(terminal_state.get_title(), Some("ab"));
+}
+
+#[test]
+fn a_sweep_that_removes_only_unnamed_entries_keeps_every_history_row() {
+    let mut terminal_state = build_terminal_state(20, 2);
+    // A linked line that the next two lines push into the history.
+    let mut input_bytes = build_hyperlink_open_bytes("https://example.com/history");
+    input_bytes.extend_from_slice(b"first\r\nsecond\r\nthird");
+    process_terminal_bytes(&mut terminal_state, &input_bytes);
+    let history_row = terminal_state
+        .scrollback
+        .list_retained_lines()
+        .front()
+        .expect("the linked line is in the history")
+        .clone();
+
+    // Opens that print nothing fill the table; the pen names the last one.
+    for open_index in 0..4095u64 {
+        let uri = format!("https://example.com/{open_index}");
+        let open_bytes = build_hyperlink_open_bytes(&uri);
+        process_terminal_bytes(&mut terminal_state, &open_bytes);
+    }
+    assert_eq!(terminal_state.hyperlink_table.get_free_id_count(), 0);
+    let sweep_open_bytes = build_hyperlink_open_bytes("https://example.com/sweep");
+    process_terminal_bytes(&mut terminal_state, &sweep_open_bytes);
+
+    // The sweep removed only entries that no cell names, and it left every
+    // history row the snapshot it was.
+    assert!(
+        terminal_state.hyperlink_table.get_free_id_count() >= 1024,
+        "the sweep ran and left 1024 free ids"
+    );
+    let swept_history_row = terminal_state
+        .scrollback
+        .list_retained_lines()
+        .front()
+        .expect("the linked line is still in the history");
+    assert!(std::sync::Arc::ptr_eq(&history_row, swept_history_row));
+    assert_eq!(history_row.list_row_hyperlink_ids().len(), 1);
 }

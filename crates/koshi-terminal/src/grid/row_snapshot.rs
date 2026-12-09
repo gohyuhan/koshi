@@ -298,8 +298,8 @@ impl RowSnapshot {
     }
 
     /// The hyperlink ids this row's style table names, in the order its style
-    /// entries hold them, with each id once. A row with no link gives an empty
-    /// list without reading its style table.
+    /// entries hold them, a repeated id included. A row with no link gives an
+    /// empty list without reading its style table.
     ///
     /// # Panics
     /// Never: every constructor checks that the bytes decode.
@@ -325,6 +325,13 @@ impl RowSnapshot {
         hyperlink_ids: &HashSet<HyperlinkId>,
     ) -> Option<Self> {
         if !self.has_hyperlink {
+            return None;
+        }
+        if !self
+            .list_row_hyperlink_ids()
+            .iter()
+            .any(|hyperlink_id| hyperlink_ids.contains(hyperlink_id))
+        {
             return None;
         }
         let mut row_cells = self.decode_row_cells();

@@ -5,20 +5,15 @@ use super::*;
 /// The URI the specification's example uses.
 const NOTES_URI: &str = "file://host/home/user/project/notes.md";
 
-/// One parse result built from `argument_bytes`.
-fn parse(argument_bytes: &[u8]) -> Osc8HyperlinkText<'_> {
-    parse_osc8_hyperlink_text(argument_bytes)
-}
-
-/// `expected_number` bytes of `a`, which is printable and holds no `;`.
-fn printable_bytes(byte_count: usize) -> Vec<u8> {
+/// `byte_count` bytes of `a`, which is printable and holds no `;`.
+fn build_printable_ascii_bytes(byte_count: usize) -> Vec<u8> {
     vec![b'a'; byte_count]
 }
 
 #[test]
 fn parse_reads_the_specification_example() {
     assert_eq!(
-        parse(format!(";{NOTES_URI}").as_bytes()),
+        parse_osc8_hyperlink_text(format!(";{NOTES_URI}").as_bytes()),
         Osc8HyperlinkText::Open {
             program_link_id: None,
             uri: NOTES_URI,
@@ -29,7 +24,7 @@ fn parse_reads_the_specification_example() {
 #[test]
 fn parse_reads_the_id_key() {
     assert_eq!(
-        parse(b"id=a;https://example.com"),
+        parse_osc8_hyperlink_text(b"id=a;https://example.com"),
         Osc8HyperlinkText::Open {
             program_link_id: Some("a"),
             uri: "https://example.com",
@@ -40,14 +35,14 @@ fn parse_reads_the_id_key() {
 #[test]
 fn parse_ignores_every_other_key() {
     assert_eq!(
-        parse(b"x=y:id=a:z=;https://example.com"),
+        parse_osc8_hyperlink_text(b"x=y:id=a:z=;https://example.com"),
         Osc8HyperlinkText::Open {
             program_link_id: Some("a"),
             uri: "https://example.com",
         }
     );
     assert_eq!(
-        parse(b"x=y;https://example.com"),
+        parse_osc8_hyperlink_text(b"x=y;https://example.com"),
         Osc8HyperlinkText::Open {
             program_link_id: None,
             uri: "https://example.com",
@@ -58,7 +53,7 @@ fn parse_ignores_every_other_key() {
 #[test]
 fn parse_reads_an_empty_id_as_no_id() {
     assert_eq!(
-        parse(b"id=;https://example.com"),
+        parse_osc8_hyperlink_text(b"id=;https://example.com"),
         Osc8HyperlinkText::Open {
             program_link_id: None,
             uri: "https://example.com",
@@ -69,7 +64,7 @@ fn parse_reads_an_empty_id_as_no_id() {
 #[test]
 fn parse_reads_the_first_id_when_it_repeats() {
     assert_eq!(
-        parse(b"id=a:id=b;https://example.com"),
+        parse_osc8_hyperlink_text(b"id=a:id=b;https://example.com"),
         Osc8HyperlinkText::Open {
             program_link_id: Some("a"),
             uri: "https://example.com",
@@ -81,7 +76,7 @@ fn parse_reads_the_first_id_when_it_repeats() {
 fn parse_keys_the_uri_whole() {
     // Twenty `;` after the first one stay in the URI.
     assert_eq!(
-        parse(b";https://example.com/a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p;q;r;s;t"),
+        parse_osc8_hyperlink_text(b";https://example.com/a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p;q;r;s;t"),
         Osc8HyperlinkText::Open {
             program_link_id: None,
             uri: "https://example.com/a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p;q;r;s;t",
@@ -91,22 +86,28 @@ fn parse_keys_the_uri_whole() {
 
 #[test]
 fn parse_closes_the_link_for_an_empty_uri() {
-    assert_eq!(parse(b";"), Osc8HyperlinkText::Close);
-    assert_eq!(parse(b"id=a;"), Osc8HyperlinkText::Close);
+    assert_eq!(parse_osc8_hyperlink_text(b";"), Osc8HyperlinkText::Close);
+    assert_eq!(
+        parse_osc8_hyperlink_text(b"id=a;"),
+        Osc8HyperlinkText::Close
+    );
 }
 
 #[test]
 fn parse_refuses_a_text_with_no_field_separator() {
-    assert_eq!(parse(b"id=a"), Osc8HyperlinkText::Refuse);
-    assert_eq!(parse(b""), Osc8HyperlinkText::Refuse);
+    assert_eq!(
+        parse_osc8_hyperlink_text(b"id=a"),
+        Osc8HyperlinkText::Refuse
+    );
+    assert_eq!(parse_osc8_hyperlink_text(b""), Osc8HyperlinkText::Refuse);
 }
 
 #[test]
 fn parse_reads_a_uri_of_the_exact_limit_and_refuses_one_byte_more() {
     let mut accepted_text = vec![b';'];
-    accepted_text.extend(printable_bytes(MAX_HYPERLINK_URI_BYTE_COUNT));
+    accepted_text.extend(build_printable_ascii_bytes(MAX_HYPERLINK_URI_BYTE_COUNT));
     assert_eq!(
-        parse(&accepted_text),
+        parse_osc8_hyperlink_text(&accepted_text),
         Osc8HyperlinkText::Open {
             program_link_id: None,
             uri: &"a".repeat(MAX_HYPERLINK_URI_BYTE_COUNT),
@@ -114,17 +115,24 @@ fn parse_reads_a_uri_of_the_exact_limit_and_refuses_one_byte_more() {
     );
 
     let mut refused_text = vec![b';'];
-    refused_text.extend(printable_bytes(MAX_HYPERLINK_URI_BYTE_COUNT + 1));
-    assert_eq!(parse(&refused_text), Osc8HyperlinkText::Refuse);
+    refused_text.extend(build_printable_ascii_bytes(
+        MAX_HYPERLINK_URI_BYTE_COUNT + 1,
+    ));
+    assert_eq!(
+        parse_osc8_hyperlink_text(&refused_text),
+        Osc8HyperlinkText::Refuse
+    );
 }
 
 #[test]
 fn parse_reads_a_program_id_of_the_exact_limit_and_refuses_one_byte_more() {
     let mut accepted_text = b"id=".to_vec();
-    accepted_text.extend(printable_bytes(MAX_HYPERLINK_PROGRAM_ID_BYTE_COUNT));
+    accepted_text.extend(build_printable_ascii_bytes(
+        MAX_HYPERLINK_PROGRAM_ID_BYTE_COUNT,
+    ));
     accepted_text.extend(b";https://example.com");
     assert_eq!(
-        parse(&accepted_text),
+        parse_osc8_hyperlink_text(&accepted_text),
         Osc8HyperlinkText::Open {
             program_link_id: Some(&"a".repeat(MAX_HYPERLINK_PROGRAM_ID_BYTE_COUNT)),
             uri: "https://example.com",
@@ -132,9 +140,14 @@ fn parse_reads_a_program_id_of_the_exact_limit_and_refuses_one_byte_more() {
     );
 
     let mut refused_text = b"id=".to_vec();
-    refused_text.extend(printable_bytes(MAX_HYPERLINK_PROGRAM_ID_BYTE_COUNT + 1));
+    refused_text.extend(build_printable_ascii_bytes(
+        MAX_HYPERLINK_PROGRAM_ID_BYTE_COUNT + 1,
+    ));
     refused_text.extend(b";https://example.com");
-    assert_eq!(parse(&refused_text), Osc8HyperlinkText::Refuse);
+    assert_eq!(
+        parse_osc8_hyperlink_text(&refused_text),
+        Osc8HyperlinkText::Refuse
+    );
 }
 
 #[test]
@@ -143,7 +156,7 @@ fn parse_refuses_a_byte_outside_the_printable_range() {
         let mut refused_text = b";https://example.com/".to_vec();
         refused_text.push(refused_byte);
         assert_eq!(
-            parse(&refused_text),
+            parse_osc8_hyperlink_text(&refused_text),
             Osc8HyperlinkText::Refuse,
             "uri byte {refused_byte}"
         );
@@ -152,7 +165,7 @@ fn parse_refuses_a_byte_outside_the_printable_range() {
         refused_params_text.push(refused_byte);
         refused_params_text.extend(b";https://example.com");
         assert_eq!(
-            parse(&refused_params_text),
+            parse_osc8_hyperlink_text(&refused_params_text),
             Osc8HyperlinkText::Refuse,
             "params byte {refused_byte}"
         );
@@ -163,11 +176,11 @@ fn parse_refuses_a_byte_outside_the_printable_range() {
 fn parse_refuses_a_text_the_reader_may_have_cut() {
     // A text one byte below the reader's capacity opens, however long its
     // params field is.
-    let mut largest_open_text = printable_bytes(OSC_BUFFER_BYTE_CAPACITY - 3);
+    let mut largest_open_text = build_printable_ascii_bytes(OSC_BUFFER_BYTE_CAPACITY - 3);
     largest_open_text.extend(b";x");
     assert_eq!(largest_open_text.len(), OSC_BUFFER_BYTE_CAPACITY - 1);
     assert_eq!(
-        parse(&largest_open_text),
+        parse_osc8_hyperlink_text(&largest_open_text),
         Osc8HyperlinkText::Open {
             program_link_id: None,
             uri: "x",
@@ -175,10 +188,13 @@ fn parse_refuses_a_text_the_reader_may_have_cut() {
     );
 
     // A text at the reader's capacity opens no link.
-    let mut refused_text = printable_bytes(OSC_BUFFER_BYTE_CAPACITY - 2);
+    let mut refused_text = build_printable_ascii_bytes(OSC_BUFFER_BYTE_CAPACITY - 2);
     refused_text.extend(b";x");
     assert_eq!(refused_text.len(), OSC_BUFFER_BYTE_CAPACITY);
-    assert_eq!(parse(&refused_text), Osc8HyperlinkText::Refuse);
+    assert_eq!(
+        parse_osc8_hyperlink_text(&refused_text),
+        Osc8HyperlinkText::Refuse
+    );
 }
 
 #[test]
@@ -607,14 +623,11 @@ fn remove_unreferenced_entries_keeps_the_named_entries() {
     let named_hyperlink_id = hyperlink_table
         .insert_entry(None, "https://a.example")
         .expect("a new table holds a free id");
-    let unnamed_hyperlink_id = hyperlink_table
+    hyperlink_table
         .insert_entry(None, "https://b.example")
         .expect("a new table holds a free id");
     let named_hyperlink_ids = std::collections::HashSet::from([named_hyperlink_id]);
-    assert_eq!(
-        hyperlink_table.remove_unreferenced_entries(&named_hyperlink_ids),
-        vec![unnamed_hyperlink_id]
-    );
+    hyperlink_table.remove_unreferenced_entries(&named_hyperlink_ids);
     assert_eq!(
         hyperlink_table.list_ids_by_ascending_link_number(),
         vec![named_hyperlink_id]

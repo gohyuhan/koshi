@@ -55,6 +55,9 @@ pub(crate) struct OscText {
     /// skips, and cut to [`OSC_BUFFER_BYTE_CAPACITY`](crate::engine::OSC_BUFFER_BYTE_CAPACITY)
     /// bytes. `None` when the OSC holds no `;`.
     pub(crate) argument_bytes: Option<Vec<u8>>,
+    /// Whether a byte below `0x20` was skipped inside the arguments, or `CAN`
+    /// or `SUB` ended the command.
+    pub(crate) is_altered: bool,
 }
 
 /// A semantic shell marker carried by OSC 133.

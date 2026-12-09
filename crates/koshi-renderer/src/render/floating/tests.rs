@@ -29,6 +29,7 @@ use ratatui::buffer::CellDiffOption;
 
 use super::*;
 
+use crate::render::hyperlink::format_hyperlink_symbol_prefix;
 use crate::snapshot::CommittedRegions;
 use crate::theme::Theme;
 
@@ -1476,16 +1477,15 @@ fn an_overlay_over_a_linked_cell_clears_the_link_and_leaves_the_rest() {
     // Two linked cells, the second of which an overlay covers, and a glyph
     // whose second column the overlay's left edge cuts.
     let mut screen_buffer = Buffer::empty(RatatuiRect::new(0, 0, 6, 1));
-    screen_buffer[(0, 0)]
-        .set_symbol("\u{1b}]8;id=koshi-1-17;https://example.com\u{1b}\\a\u{1b}]8;;\u{1b}\\");
+    let symbol_prefix = format_hyperlink_symbol_prefix(0, 17);
+    screen_buffer[(0, 0)].set_symbol(&format!("{symbol_prefix}a"));
     screen_buffer.set_string(
         1,
         0,
-        "\u{1b}]8;id=koshi-1-17;https://example.com\u{1b}\\世\u{1b}]8;;\u{1b}\\",
+        format!("{symbol_prefix}世"),
         ratatui::style::Style::default(),
     );
-    screen_buffer[(2, 0)]
-        .set_symbol("\u{1b}]8;id=koshi-1-17;https://example.com\u{1b}\\b\u{1b}]8;;\u{1b}\\");
+    screen_buffer[(2, 0)].set_symbol(&format!("{symbol_prefix}b"));
     screen_buffer[(2, 0)].set_diff_option(CellDiffOption::ForcedWidth(
         NonZeroU16::new(2).expect("2 is not zero"),
     ));
@@ -1501,7 +1501,7 @@ fn an_overlay_over_a_linked_cell_clears_the_link_and_leaves_the_rest() {
     // The cell left of the overlay keeps its link.
     assert_eq!(
         split_linked_cell_symbol(screen_buffer[(0, 0)].symbol()),
-        Some(("\u{1b}]8;id=koshi-1-17;https://example.com\u{1b}\\", "a"))
+        Some(("koshi-1-17", "a"))
     );
     // Every cell the overlay covers draws no link, and the glyph the overlay's
     // edge cuts is a blank.

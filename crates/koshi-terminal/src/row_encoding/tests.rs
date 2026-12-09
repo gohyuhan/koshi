@@ -973,18 +973,25 @@ fn a_hyperlink_id_of_4097_and_of_65536_are_refused() {
 
 #[test]
 fn list_encoded_row_hyperlink_ids_lists_the_style_table_ids() {
+    // The first cell in link 17 is bold and the last one is italic: the table
+    // holds two style entries for link 17, and the list names 17 twice.
+    let mut bold_linked_style = build_linked_style(17);
+    bold_linked_style.set_bold(true);
+    let mut italic_linked_style = build_linked_style(17);
+    italic_linked_style.set_italic(true);
     let row_cells = vec![
-        Cell::from_character('a', 1, build_linked_style(17)),
+        Cell::from_character('a', 1, bold_linked_style),
         Cell::from_character('b', 1, Style::default()),
         Cell::from_character('c', 1, build_linked_style(3)),
-        Cell::from_character('d', 1, build_linked_style(17)),
+        Cell::from_character('d', 1, italic_linked_style),
     ];
     let encoded_row_bytes = encode_to_bytes(&row_cells, RowEnd::Hard);
     assert_eq!(
         list_encoded_row_hyperlink_ids(&encoded_row_bytes),
         Ok(vec![
             HyperlinkId::from_number(17).expect("17 is an id"),
-            HyperlinkId::from_number(3).expect("3 is an id")
+            HyperlinkId::from_number(3).expect("3 is an id"),
+            HyperlinkId::from_number(17).expect("17 is an id")
         ])
     );
 

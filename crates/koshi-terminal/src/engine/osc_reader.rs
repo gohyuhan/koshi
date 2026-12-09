@@ -32,7 +32,8 @@
 //! VTE parser dispatches the command. A command with no `;` gives
 //! `argument_bytes: None`. The reader keeps at most
 //! [`OSC_BUFFER_BYTE_CAPACITY`] argument bytes of one command, and drops the
-//! rest.
+//! rest. A text is altered when a byte below `0x20` was skipped inside its
+//! arguments, and when `CAN` or `SUB` ended it.
 //!
 //! A copy finishes only at `BEL` and at the string terminator `ESC \`.
 //! `CAN`, `SUB`, and `ESC` followed by a byte other than `\`, make no copy.
@@ -122,9 +123,11 @@ enum OscReaderState {
         has_skipped_byte: bool,
     },
     /// After the first `;` of a command whose text the reader keeps.
+    /// `has_skipped_byte` is set once a byte below `0x20` came after the `;`.
     TextArguments {
         osc_text_command: OscTextCommand,
         argument_bytes: Vec<u8>,
+        has_skipped_byte: bool,
     },
     /// In an operating system command that the reader keeps nothing of, until
     /// its end.
@@ -437,7 +440,7 @@ impl OscReader {
                 {
                     self.finish_clipboard_copy(clipboard_targets, &payload_bytes);
                 } else {
-                    self.finish_osc_text(command_state);
+                    self.finish_osc_text(command_state, false);
                 }
                 OscReaderState::Ground
             }
@@ -451,14 +454,14 @@ impl OscReader {
                     has_skipped_byte: false,
                 },
                 other_command_state => {
-                    self.finish_osc_text(other_command_state);
+                    self.finish_osc_text(other_command_state, false);
                     OscReaderState::Escape {
                         has_skipped_byte: false,
                     }
                 }
             },
             CANCEL_BYTE | SUBSTITUTE_BYTE => {
-                self.finish_osc_text(command_state);
+                self.finish_osc_text(command_state, true);
                 OscReaderState::Ground
             }
             0x00..=0x1f => match command_state {
@@ -469,6 +472,15 @@ impl OscReader {
                 } => OscReaderState::CommandNumber {
                     command_number_bytes,
                     command_number_byte_count,
+                    has_skipped_byte: true,
+                },
+                OscReaderState::TextArguments {
+                    osc_text_command,
+                    argument_bytes,
+                    ..
+                } => OscReaderState::TextArguments {
+                    osc_text_command,
+                    argument_bytes,
                     has_skipped_byte: true,
                 },
                 other_command_state => other_command_state,
@@ -519,6 +531,7 @@ impl OscReader {
                         Some(osc_text_command) => OscReaderState::TextArguments {
                             osc_text_command,
                             argument_bytes: Vec::new(),
+                            has_skipped_byte: false,
                         },
                         None => OscReaderState::SkippedCommand,
                     };
@@ -552,16 +565,16 @@ impl OscReader {
     /// Keep the text that `command_state` gives at the end of its command: the
     /// argument bytes of a text, and `argument_bytes: None` for a command
     /// number that names an [`OscTextCommand`]. Every other state keeps
-    /// nothing.
-    fn finish_osc_text(&mut self, command_state: OscReaderState) {
-        let osc_text = match command_state {
+    /// nothing. `is_cancelled` is true when `CAN` or `SUB` ended the command.
+    /// The text is altered when it is cancelled, and when a byte below `0x20`
+    /// was skipped inside its arguments.
+    fn finish_osc_text(&mut self, command_state: OscReaderState, is_cancelled: bool) {
+        let (osc_text_command, argument_bytes, has_skipped_byte) = match command_state {
             OscReaderState::TextArguments {
                 osc_text_command,
                 argument_bytes,
-            } => OscText {
-                osc_text_command,
-                argument_bytes: Some(argument_bytes),
-            },
+                has_skipped_byte,
+            } => (osc_text_command, Some(argument_bytes), has_skipped_byte),
             OscReaderState::CommandNumber {
                 command_number_bytes,
                 command_number_byte_count,
@@ -572,14 +585,15 @@ impl OscReader {
                 ) else {
                     return;
                 };
-                OscText {
-                    osc_text_command,
-                    argument_bytes: None,
-                }
+                (osc_text_command, None, false)
             }
             _ => return,
         };
-        self.osc_texts.push(osc_text);
+        self.osc_texts.push(OscText {
+            osc_text_command,
+            argument_bytes,
+            is_altered: is_cancelled || has_skipped_byte,
+        });
     }
 
     /// Keep the copy that a payload of `payload_bytes` for `clipboard_targets`

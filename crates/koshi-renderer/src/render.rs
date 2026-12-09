@@ -54,9 +54,7 @@ use koshi_core::lock::LockMode;
 use koshi_layout::solver::StackHeader;
 use koshi_terminal::style::{Color as CellColor, HyperlinkId, Style as CellStyle, UnderlineStyle};
 
-use self::hyperlink::{
-    format_hyperlink_open_sequence, split_linked_cell_symbol, HYPERLINK_CLOSE_SEQUENCE,
-};
+use self::hyperlink::{format_hyperlink_symbol_prefix, split_linked_cell_symbol};
 use crate::file_upload_card::{find_file_upload_card_layout, FileUploadCardLayout};
 use crate::floating_pane_tray::{find_drawn_floating_pane_tray_layout, FloatingPaneTrayLayout};
 use crate::hit_test::{compute_tabline_area, compute_tiled_pane_top_border};
@@ -1922,10 +1920,9 @@ fn draw_pane_contents(
 /// reuses.
 ///
 /// A cell whose style names an entry of the pane's `hyperlinks` draws the
-/// entry's open sequence, its glyph and the close sequence, and takes its own
-/// display width as its forced width. A cell whose id the pane's list does not
-/// hold draws with no link. The pane's `frame_pane_index` names the pane inside
-/// the written link id.
+/// entry's written-id prefix then its glyph, and takes its own display width as
+/// its forced width. A cell whose id the pane's list does not hold draws with no
+/// link. The pane's `frame_pane_index` names the pane inside the written id.
 fn draw_grid(
     grid_view: &GridView,
     pane_snapshot: &PaneSnapshot,
@@ -1944,7 +1941,7 @@ fn draw_grid(
     let mut converted_style: Option<(CellStyle, bool, Style)> = None;
     let mut cell_symbol = String::new();
     let mut linked_cell_symbol = String::new();
-    let mut hyperlink_open_sequence = String::new();
+    let mut hyperlink_symbol_prefix = String::new();
     let mut last_hyperlink_id: Option<HyperlinkId> = None;
     let hyperlink_by_id: HashMap<HyperlinkId, &PaneHyperlink> = hyperlinks
         .iter()
@@ -2025,17 +2022,13 @@ fn draw_grid(
                 continue;
             };
             if last_hyperlink_id != Some(cell_hyperlink.hyperlink_id) {
-                hyperlink_open_sequence = format_hyperlink_open_sequence(
-                    frame_pane_index,
-                    cell_hyperlink.link_number,
-                    &cell_hyperlink.uri,
-                );
+                hyperlink_symbol_prefix =
+                    format_hyperlink_symbol_prefix(frame_pane_index, cell_hyperlink.link_number);
                 last_hyperlink_id = Some(cell_hyperlink.hyperlink_id);
             }
             linked_cell_symbol.clear();
-            linked_cell_symbol.push_str(&hyperlink_open_sequence);
+            linked_cell_symbol.push_str(&hyperlink_symbol_prefix);
             linked_cell_symbol.push_str(&cell_symbol);
-            linked_cell_symbol.push_str(HYPERLINK_CLOSE_SEQUENCE);
             screen_cell.set_symbol(&linked_cell_symbol);
             screen_cell.set_diff_option(CellDiffOption::ForcedWidth(
                 NonZeroU16::new(u16::from(cell_width))

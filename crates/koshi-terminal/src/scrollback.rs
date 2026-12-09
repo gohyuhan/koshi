@@ -185,9 +185,6 @@ impl Scrollback {
         }
     }
 
-    /// Drop every retained row (xterm `CSI 3 J`, "erase saved lines") and zero
-    /// `retained_byte_count`.
-    /// [`get_total_pushed_line_count`](Self::get_total_pushed_line_count) keeps its value.
     /// Replace the retained row at `row_index` with `row_snapshot`, and keep
     /// the byte total right. The pushed-line count does not change: no line was
     /// pushed or evicted. A `row_index` past the last row changes nothing.
@@ -204,6 +201,9 @@ impl Scrollback {
         *retained_row = row_snapshot;
     }
 
+    /// Drop every retained row (xterm `CSI 3 J`, "erase saved lines") and zero
+    /// `retained_byte_count`.
+    /// [`get_total_pushed_line_count`](Self::get_total_pushed_line_count) keeps its value.
     pub fn clear_scrollback(&mut self) {
         self.retained_lines.clear();
         self.retained_byte_count = 0;

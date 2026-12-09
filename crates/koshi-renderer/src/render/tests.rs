@@ -6327,7 +6327,7 @@ fn build_test_pane_hyperlink(hyperlink_id_number: u16, uri: &str) -> PaneHyperli
 }
 
 #[test]
-fn a_linked_cell_draws_the_open_sequence_the_glyph_and_the_close() {
+fn a_linked_cell_draws_its_written_id_and_its_glyph() {
     let mut grid = Grid::build_blank(4, 38, TermStyle::default());
     *grid.get_cell_mut(0, 0).unwrap() = Cell::from_character('n', 1, build_linked_cell_style(3));
     let render_snapshot = build_linked_render_snapshot(
@@ -6340,7 +6340,7 @@ fn a_linked_cell_draws_the_open_sequence_the_glyph_and_the_close() {
     // Pane 4 of the frame, link number 17.
     assert_eq!(
         render_buffer[(1, 2)].symbol(),
-        "\u{1b}]8;id=koshi-4-17;https://example.com/notes\u{1b}\\n\u{1b}]8;;\u{1b}\\"
+        "\u{1b}]8;id=koshi-4-17\u{1b}\\n"
     );
     assert_eq!(
         render_buffer[(1, 2)].diff_option,
@@ -6364,7 +6364,7 @@ fn a_linked_wide_glyph_forces_its_two_columns() {
 
     assert_eq!(
         render_buffer[(1, 2)].symbol(),
-        "\u{1b}]8;id=koshi-1-17;https://example.com\u{1b}\\世\u{1b}]8;;\u{1b}\\"
+        "\u{1b}]8;id=koshi-1-17\u{1b}\\世"
     );
     assert_eq!(
         render_buffer[(1, 2)].diff_option,
@@ -6387,7 +6387,7 @@ fn a_linked_cell_with_combining_marks_draws_one_link_around_them() {
 
     assert_eq!(
         render_buffer[(1, 2)].symbol(),
-        "\u{1b}]8;id=koshi-1-17;https://example.com\u{1b}\\e\u{0301}\u{1b}]8;;\u{1b}\\"
+        "\u{1b}]8;id=koshi-1-17\u{1b}\\e\u{0301}"
     );
 }
 
@@ -6407,7 +6407,7 @@ fn a_cell_whose_link_the_pane_does_not_hold_draws_no_link() {
 
     assert_eq!(
         render_buffer[(1, 2)].symbol(),
-        "\u{1b}]8;id=koshi-1-17;https://example.com\u{1b}\\a\u{1b}]8;;\u{1b}\\"
+        "\u{1b}]8;id=koshi-1-17\u{1b}\\a"
     );
     assert_eq!(render_buffer[(2, 2)].symbol(), "b");
     assert_eq!(render_buffer[(2, 2)].diff_option, CellDiffOption::None);
@@ -6436,12 +6436,29 @@ fn two_panes_that_hold_one_link_number_write_different_ids() {
 
     assert_eq!(
         render_test_snapshot(&first_render_snapshot, 40, 8)[(1, 2)].symbol(),
-        "\u{1b}]8;id=koshi-1-17;https://first.example\u{1b}\\a\u{1b}]8;;\u{1b}\\"
+        "\u{1b}]8;id=koshi-1-17\u{1b}\\a"
     );
     assert_eq!(
         render_test_snapshot(&second_render_snapshot, 40, 8)[(1, 2)].symbol(),
-        "\u{1b}]8;id=koshi-2-17;https://second.example\u{1b}\\b\u{1b}]8;;\u{1b}\\"
+        "\u{1b}]8;id=koshi-2-17\u{1b}\\b"
     );
+}
+
+#[test]
+fn a_linked_cell_symbol_holds_no_uri() {
+    let mut grid = Grid::build_blank(4, 38, TermStyle::default());
+    *grid.get_cell_mut(0, 0).unwrap() = Cell::from_character('n', 1, build_linked_cell_style(3));
+    let uri = format!("https://example.com/{}", "a".repeat(1000));
+    let render_snapshot =
+        build_linked_render_snapshot(grid, vec![build_test_pane_hyperlink(3, &uri)], 3);
+    let render_buffer = render_test_snapshot(&render_snapshot, 40, 8);
+
+    // The symbol holds the written id and the glyph, and no part of the URI.
+    assert_eq!(
+        render_buffer[(1, 2)].symbol(),
+        "\u{1b}]8;id=koshi-4-17\u{1b}\\n"
+    );
+    assert!(!render_buffer[(1, 2)].symbol().contains(&uri));
 }
 
 #[test]

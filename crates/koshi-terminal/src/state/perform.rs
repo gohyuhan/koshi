@@ -1135,7 +1135,8 @@ impl TerminalState {
     ///   directory. A text that does not parse leaves the last one in place.
     /// - `Hyperlink`: the link the text opens, joins or closes becomes the
     ///   pen's link, and the cells printed after it carry it
-    ///   (`apply_osc8_hyperlink_text`).
+    ///   (`apply_osc8_hyperlink_text`). An altered text opens no link and
+    ///   closes the open one.
     /// - `Osc9Notification`, `Osc777Notification` and `Osc99Notification`:
     ///   the notification fact the text completes, if any, is added.
     ///
@@ -1148,10 +1149,14 @@ impl TerminalState {
         let OscText {
             osc_text_command,
             argument_bytes,
+            is_altered,
         } = osc_text;
         let program_fact = match (osc_text_command, argument_bytes) {
             (OscTextCommand::Hyperlink, argument_bytes) => {
-                self.apply_osc8_hyperlink_text(argument_bytes.as_deref().unwrap_or_default());
+                self.apply_osc8_hyperlink_text(
+                    argument_bytes.as_deref().unwrap_or_default(),
+                    is_altered,
+                );
                 None
             }
             (_, None) => None,

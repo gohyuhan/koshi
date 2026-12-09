@@ -966,12 +966,12 @@ pub(crate) fn read_encoded_row_shape(
 }
 
 /// The hyperlink ids the style table of `encoded_row_bytes` names, in the
-/// order its style entries hold them, with each id once. A row whose styles
-/// name no link gives an empty list.
+/// order its style entries hold them, a repeated id included. A row whose
+/// styles name no link gives an empty list.
 ///
 /// Only the header and the style table are read: the runs are not decoded, so
-/// no cell is built. Example — a row whose first style entry names link 17
-/// gives `[17]`.
+/// no cell is built. Example — a row whose style entries name links 17, none
+/// and 17 gives `[17, 17]`.
 ///
 /// # Errors
 /// The errors of [`decode_row_cells`] for a header or a style table that does
@@ -993,10 +993,7 @@ pub(crate) fn list_encoded_row_hyperlink_ids(
             .read_bytes(style_entry_byte_count)
             .map_err(|_| RowDecodeError::StyleEntryPastEnd)?;
         let style = read_style_fields(style_entry_bytes)?;
-        let Some(hyperlink_id) = style.get_hyperlink_id() else {
-            continue;
-        };
-        if !hyperlink_ids.contains(&hyperlink_id) {
+        if let Some(hyperlink_id) = style.get_hyperlink_id() {
             hyperlink_ids.push(hyperlink_id);
         }
     }
