@@ -2,6 +2,7 @@
 //! error classification, and end-to-end exchanges over a real socket.
 
 use std::io::Cursor;
+use std::net::{Shutdown, TcpListener};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -2521,4 +2522,29 @@ fn closing_the_connection_ends_a_waiting_read_a_waiting_write_and_every_later_wr
     let Err(IpcError::Disconnected) = later_send_result else {
         panic!("the closed connection fails a later write: {later_send_result:?}");
     };
+}
+
+#[test]
+fn every_clone_of_a_connected_tcp_stream_shuts_its_write_side_down() {
+    const CONNECT_COUNT: usize = 200;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the listener");
+    let listener_address = listener.local_addr().expect("the listener address");
+    let accept_thread = thread::spawn(move || {
+        let mut accepted_streams = Vec::new();
+        for _connect_index in 0..CONNECT_COUNT {
+            let (accepted_stream, _) = listener.accept().expect("accept the connect");
+            accepted_streams.push(accepted_stream);
+        }
+        accepted_streams
+    });
+    for _connect_index in 0..CONNECT_COUNT {
+        let stream = connect_tcp_stream(&listener_address, Duration::from_secs(10))
+            .expect("the connect finishes");
+        let writer_clone = stream.try_clone().expect("the stream clones");
+        writer_clone
+            .shutdown(Shutdown::Write)
+            .expect("the clone shuts its write side down");
+    }
+    let accepted_streams = accept_thread.join().expect("the accept thread ends");
+    assert_eq!(accepted_streams.len(), CONNECT_COUNT);
 }

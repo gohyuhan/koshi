@@ -48,7 +48,8 @@ use windows_sys::Win32::System::IO::CancelIoEx;
 
 use crate::error::IpcError;
 use crate::transport::{
-    compute_remaining_duration_until, compute_step_deadline, is_io_timeout, is_peer_gone_error,
+    compute_remaining_duration_until, compute_step_deadline, connect_tcp_stream, is_io_timeout,
+    is_peer_gone_error,
 };
 
 /// How many raw bytes [`TlsReader`] takes off the socket in one read.
@@ -979,7 +980,7 @@ fn connect_first_reachable_address(
             let dial_thread = std::thread::Builder::new()
                 .name("koshi-dial".to_string())
                 .spawn(move || {
-                    let dial_result = TcpStream::connect_timeout(&dial_address, remaining_duration);
+                    let dial_result = connect_tcp_stream(&dial_address, remaining_duration);
                     let _ = thread_dial_result_sender.send((dial_index, dial_address, dial_result));
                 });
             if let Err(thread_start_error) = dial_thread {

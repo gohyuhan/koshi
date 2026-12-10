@@ -79,16 +79,18 @@ use serde::Deserialize;
 use koshi_core::constant::MIN_LINK_TIMEOUT_MS;
 use koshi_core::ids::SessionId;
 use koshi_ipc::endpoint::{is_replacing_its_image, EndpointFile};
+use koshi_ipc::forward_stream::{ForwardLinkEndReason, ForwardStreamEngine};
 use koshi_ipc::protocol::{
     compute_agreed_protocol_version, ConnectionToken, IpcRequest, IpcRequestKind, RemoteCaller,
 };
 use koshi_ipc::remote_state::CertificateFile;
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::remote_wire::{
-    format_version_refusal, RemoteClientFrame, RemoteServerFrame, RemoteSessionRow,
-    MAX_ADMISSION_COUNT, MAX_LIVE_TRANSFER_CONNECTION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT,
-    MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION, REMOTE_HELLO_MAX_BYTE_COUNT,
-    REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED, SESSION_NOT_ANSWERING_MESSAGE,
+    format_version_refusal, ForwardCredential, ForwardReturn, RemoteClientFrame, RemoteServerFrame,
+    RemoteSessionRow, MAX_ADMISSION_COUNT, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
+    MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION,
+    REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+    SESSION_NOT_ANSWERING_MESSAGE,
 };
 use koshi_ipc::router::{SessionSelector, ROUTER_RESTARTING_MESSAGE};
 use koshi_ipc::tls::{self, TlsReader, TlsWriter};
@@ -183,6 +185,33 @@ pub(crate) enum AdmissionAsk {
         /// Where the answer goes.
         response_sender: Sender<Result<TransferAdmission, TransferRefusal>>,
     },
+    /// What a presented forward credential reaches. A credential that
+    /// reaches a whole-machine grant registers this connection with the
+    /// router as a forward connection of that grant.
+    AdmitForward {
+        /// What admits the connection.
+        forward_credential: ForwardCredential,
+        /// Present when the client returns after a dropped link.
+        forward_return: Option<ForwardReturn>,
+        /// The connection's socket. A revoke shuts it.
+        remote_connection_stream: TcpStream,
+        /// Where the answer goes.
+        response_sender: Sender<Result<ForwardAdmission, ForwardRefusal>>,
+    },
+    /// A forward connection ended. The listener hands its engine to the
+    /// router, which holds it away when `should_keep_away` holds.
+    ForwardConnectionEnded {
+        /// The number that connection is registered under.
+        remote_connection_id: u64,
+        /// The stream engine the connection served.
+        forward_engine: ForwardStreamEngine,
+        /// The hash of the resume token the connection's admitted answer
+        /// carried.
+        current_resume_token_hash: String,
+        /// Whether the link dropped (the engine stays for a return) or the
+        /// connection ended on purpose.
+        should_keep_away: bool,
+    },
     /// Remove one admitted connection that has ended from the router's list.
     RemoveConnection {
         /// The number that connection was registered under.
@@ -234,6 +263,39 @@ pub(crate) struct TransferAdmission {
     pub(crate) remote_session_opening: RemoteSessionOpening,
     /// The `link_timeout_ms` of the attach that minted the ticket.
     pub(crate) link_timeout_ms: Option<u32>,
+}
+
+/// What a presented forward credential reached.
+pub(crate) struct ForwardAdmission {
+    /// The number this connection is registered under.
+    pub(crate) remote_connection_id: u64,
+    /// The hash of the resume token in `forward_resume_token`.
+    pub(crate) current_resume_token_hash: String,
+    /// The new resume token for the next return. The router keeps only its
+    /// hash.
+    pub(crate) forward_resume_token: ConnectionToken,
+    /// The stream engine to serve, taken from the away table or from a live
+    /// connection on a return, fresh on a first dial.
+    pub(crate) forward_engine: ForwardStreamEngine,
+    /// The link generation this admission claimed on `forward_engine`.
+    /// Only this generation prepares a resume and attaches.
+    pub(crate) claimed_link_generation: u64,
+    /// Whether the presented resume token matched an away or a live entry
+    /// of the same grant.
+    pub(crate) has_matching_resume_entry: bool,
+}
+
+/// Why the dispatcher refused a forward credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForwardRefusal {
+    /// The credential reaches no whole-machine grant, or the router holds
+    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
+    /// connections. The caller gets [`REMOTE_REFUSED`], as for a secret the
+    /// router does not admit.
+    NotAdmitted,
+    /// The router has decided to restart into a new build. The caller gets
+    /// [`ROUTER_RESTARTING_MESSAGE`].
+    RouterRestarting,
 }
 
 /// Why the dispatcher refused a transfer ticket.
@@ -773,6 +835,28 @@ fn serve_remote_connection(
             );
             return;
         }
+        RemoteClientFrameRead::Frame(RemoteClientFrame::ForwardHello {
+            minimum_remote_version,
+            maximum_remote_version,
+            forward_credential,
+            forward_return,
+        }) => {
+            serve_forward_hello(
+                reader,
+                writer,
+                control_stream,
+                ForwardHelloOpening {
+                    remote_protocol_versions: (minimum_remote_version, maximum_remote_version),
+                    forward_credential,
+                    forward_return,
+                    admission_deadline,
+                },
+                dispatcher_events_sender,
+                admission_slot,
+                counted_attempt,
+            );
+            return;
+        }
         RemoteClientFrameRead::PreviousReleaseHello {
             minimum_remote_version,
             maximum_remote_version,
@@ -1008,6 +1092,208 @@ fn serve_transfer_hello(
     );
 }
 
+/// What a [`RemoteClientFrame::ForwardHello`] named, and when its admission
+/// window ends.
+struct ForwardHelloOpening {
+    /// The remote protocol range the caller speaks, as `(minimum, maximum)`.
+    remote_protocol_versions: (u32, u32),
+    /// What admits the connection.
+    forward_credential: ForwardCredential,
+    /// Present when the client returns after a dropped link.
+    forward_return: Option<ForwardReturn>,
+    /// When the admission window of this connection ends.
+    admission_deadline: Instant,
+}
+
+/// Serve a connection that opened with a [`RemoteClientFrame::ForwardHello`]:
+/// check its remote protocol range, admit its credential, prepare a return
+/// when one matched, answer `ForwardAdmitted`, and serve the stream engine
+/// until the link ends.
+///
+/// A range that does not overlap gets the refusal naming both ranges. A
+/// credential that reaches no whole-machine grant gets the refusal an
+/// unknown secret gets: the same sentence, [`REMOTE_REFUSED`], and the
+/// settled version. A credential that arrives while the router is about to
+/// restart gets [`ROUTER_RESTARTING_MESSAGE`].
+///
+/// When serving ends, the engine goes back to the dispatcher on
+/// [`AdmissionAsk::ForwardConnectionEnded`] before the ended report: the
+/// dispatcher holds it away on a dropped link and ends it on any other end.
+/// A return whose peer counts break their range ends the connection before
+/// any `ForwardAdmitted` goes out.
+fn serve_forward_hello(
+    mut reader: TlsReader,
+    mut writer: TlsWriter,
+    control_stream: TcpStream,
+    forward_hello_opening: ForwardHelloOpening,
+    dispatcher_events_sender: &Sender<RouterEvent>,
+    admission_slot: AdmissionSlot,
+    counted_attempt: CountedAttempt,
+) {
+    let ForwardHelloOpening {
+        remote_protocol_versions: (minimum_remote_version, maximum_remote_version),
+        forward_credential,
+        forward_return,
+        admission_deadline,
+    } = forward_hello_opening;
+    let peer_stream_resume_counts = forward_return
+        .as_ref()
+        .map(|forward_return| forward_return.stream_resume_counts.clone())
+        .unwrap_or_default();
+    let Some(agreed_remote_protocol_version) = compute_agreed_protocol_version(
+        minimum_remote_version,
+        maximum_remote_version,
+        MIN_REMOTE_PROTOCOL_VERSION,
+        REMOTE_PROTOCOL_VERSION,
+    ) else {
+        send_version_refusal(
+            &mut writer,
+            minimum_remote_version,
+            maximum_remote_version,
+            admission_deadline,
+        );
+        return;
+    };
+    let Ok(registered_stream) = control_stream.try_clone() else {
+        return;
+    };
+    let admission_response = ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
+        AdmissionAsk::AdmitForward {
+            forward_credential,
+            forward_return,
+            remote_connection_stream: registered_stream,
+            response_sender,
+        }
+    });
+    let forward_admission = match admission_response {
+        Some(Ok(forward_admission)) => forward_admission,
+        Some(Err(ForwardRefusal::RouterRestarting)) => {
+            send_refusal_message(
+                &mut writer,
+                ROUTER_RESTARTING_MESSAGE,
+                None,
+                compute_refusal_deadline(admission_deadline),
+            );
+            return;
+        }
+        Some(Err(ForwardRefusal::NotAdmitted)) | None => {
+            send_refusal_message(
+                &mut writer,
+                REMOTE_REFUSED,
+                Some(agreed_remote_protocol_version),
+                compute_refusal_deadline(admission_deadline),
+            );
+            return;
+        }
+    };
+    drop(admission_slot);
+    counted_attempt.remove_attempt();
+
+    reader.set_deadline(None);
+    writer.set_deadline(None);
+    reader.set_idle_timeout(Some(ADMITTED_FRAME_TIMEOUT_DURATION));
+    writer.set_idle_timeout(Some(ADMITTED_FRAME_TIMEOUT_DURATION));
+    let ForwardAdmission {
+        remote_connection_id,
+        current_resume_token_hash,
+        forward_resume_token,
+        forward_engine,
+        claimed_link_generation,
+        has_matching_resume_entry,
+        ..
+    } = forward_admission;
+    let resumed_streams = if has_matching_resume_entry {
+        let resume_outcome = forward_engine
+            .prepare_resume(claimed_link_generation, &peer_stream_resume_counts)
+            .and_then(|()| forward_engine.take_stream_resume_counts(claimed_link_generation));
+        match resume_outcome {
+            Ok(own_stream_resume_counts) => Some(own_stream_resume_counts),
+            Err(_) => {
+                report_forward_connection_ended(
+                    dispatcher_events_sender,
+                    remote_connection_id,
+                    forward_engine.clone(),
+                    current_resume_token_hash,
+                    false,
+                );
+                report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    if send_remote_frame(
+        &mut writer,
+        &RemoteServerFrame::ForwardAdmitted {
+            remote_protocol_version: agreed_remote_protocol_version,
+            forward_resume_token,
+            resumed_streams,
+        },
+    )
+    .is_err()
+    {
+        report_forward_connection_ended(
+            dispatcher_events_sender,
+            remote_connection_id,
+            forward_engine.clone(),
+            current_resume_token_hash,
+            true,
+        );
+        report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
+        return;
+    }
+    let (frame_reader, frame_writer) =
+        koshi_ipc::transport::build_frame_halves(Box::new(reader), Box::new(writer));
+    let Some(link_generation) =
+        forward_engine.attach_link(claimed_link_generation, frame_reader, frame_writer)
+    else {
+        let should_keep_away = forward_engine
+            .is_claimed_link_generation_current(claimed_link_generation)
+            && !forward_engine.is_closed();
+        report_forward_connection_ended(
+            dispatcher_events_sender,
+            remote_connection_id,
+            forward_engine.clone(),
+            current_resume_token_hash,
+            should_keep_away,
+        );
+        report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
+        return;
+    };
+    forward_engine.wait_for_link_drop(link_generation);
+    let should_keep_away = matches!(
+        forward_engine.get_link_end_reason(),
+        Some(ForwardLinkEndReason::Dropped)
+    );
+    report_forward_connection_ended(
+        dispatcher_events_sender,
+        remote_connection_id,
+        forward_engine,
+        current_resume_token_hash,
+        should_keep_away,
+    );
+    report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
+}
+
+/// Tell the dispatcher that one forward connection ended, with its engine.
+fn report_forward_connection_ended(
+    dispatcher_events_sender: &Sender<RouterEvent>,
+    remote_connection_id: u64,
+    forward_engine: ForwardStreamEngine,
+    current_resume_token_hash: String,
+    should_keep_away: bool,
+) {
+    let _ = dispatcher_events_sender.send(RouterEvent::Admission(
+        AdmissionAsk::ForwardConnectionEnded {
+            remote_connection_id,
+            forward_engine,
+            current_resume_token_hash,
+            should_keep_away,
+        },
+    ));
+}
+
 /// Wait for a free place among the transfer connections of this connection's
 /// grant, when `transfer_place_wait` is `Some`: write one
 /// [`RemoteServerFrame::TransferWaiting`] to `writer`, then block until the
@@ -1241,7 +1527,9 @@ fn process_admitted_remote_frames(
                 link_timeout_ms,
                 RemoteLocatePurpose::OpenTransfer,
             ),
-            RemoteClientFrame::Hello { .. } | RemoteClientFrame::TransferHello { .. } => {
+            RemoteClientFrame::Hello { .. }
+            | RemoteClientFrame::TransferHello { .. }
+            | RemoteClientFrame::ForwardHello { .. } => {
                 send_refusal(writer);
                 return AdmittedFramesEnd::Refused;
             }

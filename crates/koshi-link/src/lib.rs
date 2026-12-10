@@ -40,6 +40,9 @@ pub mod download_offer_client;
 pub mod download_receiver;
 mod environment_variable;
 pub mod error;
+/// The viewer side of a forward connection: dial it, open streams on it,
+/// and return on it after a dropped link.
+pub mod forward_client;
 pub mod in_session;
 pub mod ipc_client;
 #[cfg(unix)]

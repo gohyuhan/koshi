@@ -1576,6 +1576,12 @@ mod admission_answers {
                     } => {
                         let _ = response_sender.send(Err(TransferRefusal::NotAdmitted));
                     }
+                    AdmissionAsk::AdmitForward {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
+                    }
+                    AdmissionAsk::ForwardConnectionEnded { .. } => {}
                     AdmissionAsk::RemoveConnection { .. } => {}
                 }
             }
@@ -1729,6 +1735,332 @@ mod admission_answers {
         }
     }
 
+    /// A `ForwardHello` naming the remote protocol versions
+    /// `minimum_remote_version` to `maximum_remote_version`, a credential of
+    /// `forward_credential_text`, and no return.
+    fn build_forward_hello(
+        minimum_remote_version: u32,
+        maximum_remote_version: u32,
+        forward_credential_text: &str,
+    ) -> RemoteClientFrame {
+        RemoteClientFrame::ForwardHello {
+            minimum_remote_version,
+            maximum_remote_version,
+            forward_credential: koshi_ipc::remote_wire::ForwardCredential::GrantSecret(
+                ConnectionToken::from_secret(forward_credential_text),
+            ),
+            forward_return: None,
+        }
+    }
+
+    #[test]
+    fn a_forward_hello_with_an_unknown_credential_gets_the_refusal_an_unknown_secret_gets() {
+        let unknown_secret_answer = request_test_remote_listener(
+            &start_test_remote_listener(false),
+            &build_remote_hello(
+                REMOTE_PROTOCOL_VERSION,
+                REMOTE_PROTOCOL_VERSION,
+                "unknownSecret",
+            ),
+        );
+
+        let unknown_forward_answer = request_test_remote_listener(
+            &start_test_remote_listener(false),
+            &build_forward_hello(
+                REMOTE_PROTOCOL_VERSION,
+                REMOTE_PROTOCOL_VERSION,
+                "unknownSecret",
+            ),
+        );
+
+        assert_eq!(
+            unknown_forward_answer,
+            RemoteServerFrame::Refused {
+                message: REMOTE_REFUSED.to_string(),
+                remote_protocol_version: Some(REMOTE_PROTOCOL_VERSION),
+                server_remote_protocol_versions: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_vec(&unknown_forward_answer).expect("the answer encodes"),
+            serde_json::to_vec(&unknown_secret_answer).expect("the answer encodes"),
+        );
+    }
+
+    #[test]
+    fn a_return_taking_over_a_live_forward_connection_leaves_the_new_link_serving_streams() {
+        use koshi_ipc::forward_stream::{
+            ForwardConnectEnd, ForwardControlFrame, ForwardStreamEngine, ForwardStreamRole,
+        };
+        use koshi_ipc::remote_tokens::hash_connection_token;
+        use koshi_ipc::remote_wire::{ForwardReturn, StreamResumeCount};
+
+        let echo_listener = TcpListener::bind("127.0.0.1:0").expect("bind the echo listener");
+        let echo_port = echo_listener
+            .local_addr()
+            .expect("read the echo address")
+            .port();
+        let tcp_connect_end = ForwardConnectEnd::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: echo_port,
+        };
+
+        let (listener, tls_config, certificate_fingerprint) = bind_test_tls_listener();
+        let remote_listen_address = listener
+            .local_addr()
+            .expect("read the bound address")
+            .to_string();
+        let (dispatcher_events_sender, dispatcher_events_receiver) = mpsc::channel::<RouterEvent>();
+        let (ended_sender, ended_receiver) = mpsc::channel::<u64>();
+        std::thread::spawn(move || {
+            let mut live_forward: Option<(ForwardStreamEngine, String, TcpStream)> = None;
+            let mut next_connection_id = 1u64;
+            while let Ok(RouterEvent::Admission(admission_ask)) = dispatcher_events_receiver.recv()
+            {
+                match admission_ask {
+                    AdmissionAsk::AdmitForward {
+                        forward_return,
+                        remote_connection_stream,
+                        response_sender,
+                        ..
+                    } => {
+                        let admission = match forward_return {
+                            None => {
+                                let forward_engine = ForwardStreamEngine::new(
+                                    ForwardStreamRole::Router,
+                                    Some(crate::forward_service::connect_forward_end),
+                                );
+                                let claimed_link_generation = forward_engine
+                                    .claim_link_generation()
+                                    .expect("the fresh engine claims a generation");
+                                let forward_resume_token = ConnectionToken::generate();
+                                let current_resume_token_hash =
+                                    hash_connection_token(&forward_resume_token);
+                                live_forward = Some((
+                                    forward_engine.clone(),
+                                    current_resume_token_hash.clone(),
+                                    remote_connection_stream,
+                                ));
+                                Some(ForwardAdmission {
+                                    remote_connection_id: next_connection_id,
+                                    current_resume_token_hash,
+                                    forward_resume_token,
+                                    forward_engine,
+                                    claimed_link_generation,
+                                    has_matching_resume_entry: false,
+                                })
+                            }
+                            Some(forward_return) => {
+                                let presented_hash =
+                                    hash_connection_token(&forward_return.forward_resume_token);
+                                let is_live_matching = live_forward.as_ref().is_some_and(
+                                    |(_, current_resume_token_hash, _)| {
+                                        koshi_ipc::remote_tokens::is_token_hash_matching(
+                                            current_resume_token_hash,
+                                            &presented_hash,
+                                        )
+                                    },
+                                );
+                                if is_live_matching {
+                                    let (forward_engine, _, _previous_stream) =
+                                        live_forward.take().expect("the live forward stands");
+                                    let forward_resume_token = ConnectionToken::generate();
+                                    let current_resume_token_hash =
+                                        hash_connection_token(&forward_resume_token);
+                                    live_forward = Some((
+                                        forward_engine.clone(),
+                                        current_resume_token_hash.clone(),
+                                        remote_connection_stream,
+                                    ));
+                                    let claimed_link_generation = forward_engine
+                                        .claim_link_generation()
+                                        .expect("the taken engine claims a generation");
+                                    Some(ForwardAdmission {
+                                        remote_connection_id: next_connection_id,
+                                        current_resume_token_hash,
+                                        forward_resume_token,
+                                        forward_engine,
+                                        claimed_link_generation,
+                                        has_matching_resume_entry: true,
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        let _ = response_sender.send(match admission {
+                            Some(forward_admission) => Ok(forward_admission),
+                            None => Err(ForwardRefusal::NotAdmitted),
+                        });
+                        next_connection_id += 1;
+                    }
+                    AdmissionAsk::ForwardConnectionEnded {
+                        remote_connection_id,
+                        ..
+                    } => {
+                        let _ = ended_sender.send(remote_connection_id);
+                    }
+                    AdmissionAsk::Admit {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(None);
+                    }
+                    AdmissionAsk::AdmitTransfer {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(TransferRefusal::NotAdmitted));
+                    }
+                    AdmissionAsk::ListRows {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Vec::new());
+                    }
+                    AdmissionAsk::Locate {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(LocateRefusal::NotReached));
+                    }
+                    AdmissionAsk::RemoveConnection { .. } => {}
+                }
+            }
+        });
+        let program_directory = build_test_runtime_directory();
+        let executable_watch = Arc::new(ExecutableWatch::from_executable_path(
+            program_directory.path().join("koshi-that-is-not-there"),
+            "1.0.0",
+        ));
+        std::thread::spawn(move || {
+            run_remote_accept_loop(
+                &listener,
+                &tls_config,
+                &dispatcher_events_sender,
+                &executable_watch,
+            );
+        });
+
+        let (mut first_reader, mut first_writer, first_answer) =
+            remote_wire::open_remote_connection(
+                &remote_listen_address,
+                &certificate_fingerprint,
+                &build_forward_hello(
+                    REMOTE_PROTOCOL_VERSION,
+                    REMOTE_PROTOCOL_VERSION,
+                    "testSecret",
+                ),
+                REMOTE_DIAL_TIMEOUT_DURATION,
+                None,
+                None,
+                || {},
+            )
+            .expect("the first forward connection dials");
+        let first_resume_token = match first_answer {
+            RemoteServerFrame::ForwardAdmitted {
+                forward_resume_token,
+                ..
+            } => forward_resume_token,
+            other_answer => panic!("want ForwardAdmitted, got {other_answer:?}"),
+        };
+        first_writer
+            .send(&ForwardControlFrame::OpenStream {
+                stream_id: 1,
+                connect_end: tcp_connect_end.clone(),
+            })
+            .expect("the first open goes out");
+        first_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+        assert_eq!(
+            first_reader
+                .recv::<ForwardControlFrame>()
+                .expect("the first stream opens"),
+            ForwardControlFrame::StreamOpened { stream_id: 1 }
+        );
+
+        let return_hello = RemoteClientFrame::ForwardHello {
+            minimum_remote_version: REMOTE_PROTOCOL_VERSION,
+            maximum_remote_version: REMOTE_PROTOCOL_VERSION,
+            forward_credential: koshi_ipc::remote_wire::ForwardCredential::GrantSecret(
+                ConnectionToken::from_secret("testSecret"),
+            ),
+            forward_return: Some(ForwardReturn {
+                forward_resume_token: first_resume_token,
+                stream_resume_counts: vec![StreamResumeCount {
+                    stream_id: 1,
+                    written_byte_count: 0,
+                    received_byte_count: 0,
+                }],
+            }),
+        };
+        let (mut second_reader, mut second_writer, second_answer) =
+            remote_wire::open_remote_connection(
+                &remote_listen_address,
+                &certificate_fingerprint,
+                &return_hello,
+                REMOTE_DIAL_TIMEOUT_DURATION,
+                None,
+                None,
+                || {},
+            )
+            .expect("the return dials");
+        assert!(
+            matches!(second_answer, RemoteServerFrame::ForwardAdmitted { .. }),
+            "want ForwardAdmitted, got {second_answer:?}"
+        );
+
+        let ended_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ended_connection_id = ended_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the first serve thread reports its end");
+            if ended_connection_id == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < ended_deadline,
+                "the first serve thread never reported its end"
+            );
+        }
+
+        second_writer
+            .send(&ForwardControlFrame::OpenStream {
+                stream_id: 3,
+                connect_end: tcp_connect_end,
+            })
+            .expect("the second open goes out on the returned link");
+        second_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+        assert_eq!(
+            second_reader
+                .recv::<ForwardControlFrame>()
+                .expect("the returned link opens the second stream"),
+            ForwardControlFrame::StreamOpened { stream_id: 3 }
+        );
+    }
+
+    #[test]
+    fn a_forward_hello_speaking_no_remote_protocol_version_this_build_speaks_is_told_both_ranges() {
+        let response_frame = request_test_remote_listener(
+            &start_test_remote_listener(false),
+            &build_forward_hello(
+                REMOTE_PROTOCOL_VERSION - 1,
+                REMOTE_PROTOCOL_VERSION - 1,
+                "neverReadSecret",
+            ),
+        );
+
+        assert_eq!(
+            response_frame,
+            RemoteServerFrame::Refused {
+                message: format_version_refusal(
+                    REMOTE_PROTOCOL_VERSION - 1,
+                    REMOTE_PROTOCOL_VERSION - 1,
+                ),
+                remote_protocol_version: None,
+                server_remote_protocol_versions: Some((
+                    MIN_REMOTE_PROTOCOL_VERSION,
+                    REMOTE_PROTOCOL_VERSION,
+                )),
+            }
+        );
+    }
+
     #[test]
     fn a_ticket_no_attach_holds_gets_the_refusal_an_unknown_secret_gets() {
         let unknown_secret_answer = request_test_remote_listener(
@@ -1855,7 +2187,7 @@ mod admission_answers {
             parse_remote_server_frames(&answer_frame_bytes),
             vec![RemoteServerFrame::Refused {
                 message:
-                    "this server speaks remote protocol versions 3 to 3 and your koshi speaks \
+                    "this server speaks remote protocol versions 4 to 4 and your koshi speaks \
                           1 to 1; install the same koshi version on both machines"
                         .to_string(),
                 remote_protocol_version: None,
@@ -2453,6 +2785,12 @@ mod bridge_round_trip {
                             link_timeout_ms: None,
                         }));
                     }
+                    AdmissionAsk::AdmitForward {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
+                    }
+                    AdmissionAsk::ForwardConnectionEnded { .. } => {}
                     AdmissionAsk::RemoveConnection {
                         remote_connection_id,
                     } => {

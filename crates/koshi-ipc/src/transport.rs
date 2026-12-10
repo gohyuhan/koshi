@@ -75,6 +75,7 @@ use std::cell::{Cell, RefCell};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::net::Shutdown;
+use std::net::{SocketAddr, TcpStream};
 use std::ops::Deref;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -518,6 +519,44 @@ fn wait_for_pipe_caller(pipe_instance: &OwnedHandle) -> io::Result<()> {
 /// the connect waiting until the listener accepts. After this long the connect
 /// ends with a timed-out error.
 pub const CONNECT_WAIT_DURATION: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Connect a TCP stream to `socket_address`, waiting at most
+/// `connect_timeout_duration`, then read its peer address.
+///
+/// On Windows, a socket that [`TcpStream::connect_timeout`] connected gives
+/// clones that report it not connected, and fail `shutdown`, until the first
+/// peer address read on it. After this function returns, every clone of the
+/// stream shuts down.
+///
+/// # Errors
+/// The connect failure, or the peer address failure, that the operating
+/// system reports.
+pub fn connect_tcp_stream(
+    socket_address: &SocketAddr,
+    connect_timeout_duration: Duration,
+) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(socket_address, connect_timeout_duration)?;
+    stream.peer_addr()?;
+    Ok(stream)
+}
+
+/// Connect a caller end to the named pipe `\\.\pipe\<pipe_name>`, waiting
+/// at most `connect_wait_duration` for a free pipe instance, and hand it
+/// back as a forward stream socket. Windows only.
+///
+/// # Errors
+/// [`io::ErrorKind::InvalidInput`] when `pipe_name` holds a NUL character,
+/// [`io::ErrorKind::TimedOut`] when no instance frees within the wait, and
+/// the pipe open failure otherwise.
+#[cfg(windows)]
+pub fn connect_forward_pipe_stream(
+    pipe_name: &str,
+    connect_wait_duration: Duration,
+) -> io::Result<crate::forward_stream::StreamSocket> {
+    open_pipe_caller_end(pipe_name, connect_wait_duration)
+        .and_then(wrap_pipe_handle)
+        .map(crate::forward_stream::StreamSocket::from_named_pipe_stream)
+}
 
 /// One open control-socket connection. Both ends hold one: a caller's comes
 /// from [`Connection::connect`], the server's from [`Listener::accept`].
@@ -1330,7 +1369,7 @@ thread_local! {
 /// and held by a [`PipeDirectionWatch`] and by the pipe step running on a thread.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PipeHandle(HANDLE);
+pub(crate) struct PipeHandle(pub(crate) HANDLE);
 
 // SAFETY: a pipe handle names a kernel object; any thread of the process may
 // hold it. Only the thread that runs a step on the pipe passes it to
@@ -1690,7 +1729,7 @@ fn run_pipe_step_canceller(shared_step_watch: &(Mutex<PipeStepWatch>, Condvar)) 
 /// `Ok(0)`, and the reading thread sees the end of the stream.
 #[cfg(windows)]
 #[derive(Debug)]
-struct PipeDirectionWatch {
+pub(crate) struct PipeDirectionWatch {
     /// The pipe the steps run on.
     pipe_handle: PipeHandle,
     /// Whether the direction is closed and which step runs, under one lock.
@@ -1712,7 +1751,7 @@ struct PipeDirectionState {
 impl PipeDirectionWatch {
     /// A watch over one direction of `pipe_handle`, open and with no step
     /// running.
-    fn from_pipe_handle(pipe_handle: PipeHandle) -> PipeDirectionWatch {
+    pub(crate) fn from_pipe_handle(pipe_handle: PipeHandle) -> PipeDirectionWatch {
         PipeDirectionWatch {
             pipe_handle,
             direction_state: Mutex::new(PipeDirectionState::default()),
@@ -1727,7 +1766,7 @@ impl PipeDirectionWatch {
     /// # Errors
     /// The failure of recording the step ([`start_pipe_step`]), the closed
     /// outcome, or the step's own failure.
-    fn run_pipe_step(
+    pub(crate) fn run_pipe_step(
         &self,
         run_step: impl FnOnce() -> io::Result<usize>,
         build_closed_outcome: impl Fn() -> io::Result<usize>,
@@ -1754,7 +1793,7 @@ impl PipeDirectionWatch {
     /// Close the direction, and return at once. A step that runs is cancelled
     /// on its own thread ([`queue_pipe_step_cancel`]), and ends with the
     /// closed outcome. A step in the other direction keeps running.
-    fn close_direction(&self) {
+    pub(crate) fn close_direction(&self) {
         let mut direction_state = self.lock_direction_state();
         direction_state.is_direction_closed = true;
         if let Some(running_step) = direction_state.running_step {
@@ -1775,7 +1814,7 @@ impl PipeDirectionWatch {
 /// [`ConnectionCloser`] closed: `BrokenPipe` with the text `the write
 /// direction is closed`.
 #[cfg(windows)]
-fn build_write_direction_closed_error() -> io::Result<usize> {
+pub(crate) fn build_write_direction_closed_error() -> io::Result<usize> {
     Err(io::Error::new(
         io::ErrorKind::BrokenPipe,
         "the write direction is closed",

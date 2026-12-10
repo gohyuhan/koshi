@@ -6,8 +6,8 @@
 //! router, and a session server to the supervisor holding its panes. A session
 //! server also sends its attached clients binary frames: bit 31 of the length
 //! marks one, and the first payload byte names its kind, `1` for a painted
-//! update, `2` for an image chunk and `3` for a file transfer chunk, which
-//! a client sends a session server too. Each protocol opens
+//! update, `2` for an image chunk, `3` for a file transfer chunk, and `4`
+//! for forward stream data. Each protocol opens
 //! with a Hello that settles the version both ends speak and presents a secret,
 //! and each refuses a request kind this build has no name for without closing
 //! the link.
@@ -29,6 +29,8 @@ pub mod endpoint;
 pub mod error;
 /// The events an attached client receives after the attach reply.
 pub mod event;
+/// The stream frames of a forward connection, and the shape of one stream.
+pub mod forward_stream;
 /// One painted frame: the structure of the picture a client draws.
 pub mod frame;
 /// Connection handshake checks.

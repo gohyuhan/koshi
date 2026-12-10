@@ -21,6 +21,18 @@
 //! carries the stream to the session of the attach that the ticket came from,
 //! timed by that attach's `link_timeout_ms`.
 //!
+//! A client opens a forward connection with
+//! [`ForwardHello`](crate::remote_wire::RemoteClientFrame::ForwardHello) in
+//! place of the Hello. The hello names the remote protocol versions, a
+//! forward credential (a transfer ticket or a grant secret), and, on a
+//! return dial, a forward return. The server answers
+//! [`ForwardAdmitted`](crate::remote_wire::RemoteServerFrame::ForwardAdmitted)
+//! with the settled remote protocol version, a new forward resume token, and
+//! on a return the router took back, the resume counts of each stream it
+//! still holds. The bytes after that answer are the stream frames of
+//! `crate::forward_stream`. One refusal sentence answers a credential the
+//! server does not admit, as it answers a Hello.
+//!
 //! Once an [`Attach`](crate::remote_wire::RemoteClientFrame::Attach) or an
 //! [`OpenTransfer`](crate::remote_wire::RemoteClientFrame::OpenTransfer) is
 //! admitted, the server opens the session and sends one
@@ -79,11 +91,18 @@ pub const MIN_REMOTE_PROTOCOL_VERSION: u32 = koshi_core::compat::REMOTE_PROTOCOL
 /// [`RemoteClientFrame::OpenTransfer`] opened.
 pub const MAX_LIVE_TRANSFER_CONNECTION_COUNT: u32 = 4;
 
-/// The largest frame the server accepts before a Hello is admitted: 4 KiB.
+/// The largest first frame the server accepts before a connection is
+/// admitted: 32 KiB.
 ///
-/// A Hello carries four version numbers and one secret. One carrying a
-/// generated secret fits inside the cap at every value the versions can hold.
-pub const REMOTE_HELLO_MAX_BYTE_COUNT: u32 = 4096;
+/// The cap covers the first frame of every remote connection.
+///
+/// A `ForwardHello` that returns carries up to 256 resume counts. One count
+/// at the largest values is 109 bytes:
+/// `{"stream_id":4294967295,"written_byte_count":18446744073709551615,"received_byte_count":18446744073709551615}`.
+/// 256 counts with their separators are 28159 bytes. The credential, the
+/// resume token, and the frame keys add under 1000 bytes. A test pins the
+/// exact encoded size of the largest such hello.
+pub const REMOTE_HELLO_MAX_BYTE_COUNT: u32 = 32 * 1024;
 
 /// How long the server counts one address's connection attempts over: 60 s.
 pub const RATE_WINDOW_DURATION: Duration = Duration::from_secs(60);
@@ -132,8 +151,8 @@ pub const SESSION_NOT_ANSWERING_MESSAGE: &str = "the session did not answer";
 /// [`ROUTER_RESTARTING_MESSAGE`](crate::router::ROUTER_RESTARTING_MESSAGE) and
 /// [`SESSION_NOT_ANSWERING_MESSAGE`].
 ///
-/// Example — a caller speaking 2 to 2 against a build speaking 3 to 3 reads
-/// `"this server speaks remote protocol versions 3 to 3 and your koshi speaks
+/// Example — a caller speaking 2 to 2 against a build speaking 4 to 4 reads
+/// `"this server speaks remote protocol versions 4 to 4 and your koshi speaks
 /// 2 to 2; install the same koshi version on both machines"`.
 #[must_use]
 pub fn format_version_refusal(
@@ -195,6 +214,26 @@ pub enum RemoteClientFrame {
         /// The ticket from the attach's `Bridged`.
         transfer_ticket: ConnectionToken,
     },
+    /// Opens a forward connection: names the remote protocol versions the
+    /// client speaks, presents what admits the connection, and, on a return
+    /// after a dropped link, presents the last resume token with the resume
+    /// count of each stream the client still holds. Sent in place of a
+    /// [`Hello`](Self::Hello), before any other frame. The server answers
+    /// [`ForwardAdmitted`](RemoteServerFrame::ForwardAdmitted), and the
+    /// connection then carries stream frames only.
+    ForwardHello {
+        /// The lowest remote protocol version the client speaks.
+        minimum_remote_version: u32,
+        /// The highest remote protocol version the client speaks.
+        maximum_remote_version: u32,
+        /// What admits the connection.
+        forward_credential: ForwardCredential,
+        /// Present when the client returns after a dropped link; absent on a
+        /// first dial. Left off the wire when `None`; absent, it reads as
+        /// `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forward_return: Option<ForwardReturn>,
+    },
     /// Open a transfer connection to one session, with no attach and no
     /// ticket: the connection a script's `koshi download --remote` and
     /// `koshi upload --remote` move files over.
@@ -224,11 +263,46 @@ pub enum RemoteClientFrame {
     },
 }
 
+/// What admits a forward connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardCredential {
+    /// The transfer ticket a `Bridged` frame handed an attached terminal.
+    TransferTicket(ConnectionToken),
+    /// The secret of a saved server's grant, for a command the person runs
+    /// on the viewer machine.
+    GrantSecret(ConnectionToken),
+}
+
+/// What a returning client presents: the token the last `ForwardAdmitted`
+/// carried, and, for each stream the client still holds, its resume counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardReturn {
+    /// The token the last `ForwardAdmitted` carried.
+    pub forward_resume_token: ConnectionToken,
+    /// For each stream the client still holds: how many bytes the client
+    /// wrote to its own socket, and how many bytes the client received off
+    /// the link.
+    pub stream_resume_counts: Vec<StreamResumeCount>,
+}
+
+/// The resume counts of one stream, from one side of a forward connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamResumeCount {
+    /// The stream the counts belong to.
+    pub stream_id: u32,
+    /// How many bytes this side wrote to its own socket for the stream.
+    pub written_byte_count: u64,
+    /// How many bytes this side received off the link for the stream: the
+    /// written count plus the bytes still queued for the socket.
+    pub received_byte_count: u64,
+}
+
 /// One message from the machine serving a remote client back to it.
 ///
 /// A field this build does not know is ignored. A server that adds one still
 /// decodes here. Every field below but `remote_protocol_version` and
-/// `server_remote_protocol_versions` on `Refused` is required: a misspelled
+/// `server_remote_protocol_versions` on `Refused`, and `resumed_streams`
+/// on `ForwardAdmitted`, is required: a misspelled
 /// name is the missing-field error for the name it displaced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteServerFrame {
@@ -276,6 +350,23 @@ pub enum RemoteServerFrame {
         /// while this attach connection lives. `None` after an
         /// `OpenTransfer`.
         transfer_ticket: Option<ConnectionToken>,
+    },
+    /// Answers [`RemoteClientFrame::ForwardHello`]: the forward connection
+    /// is open, and the stream frames of `crate::forward_stream` follow.
+    ForwardAdmitted {
+        /// The remote protocol version both ends settled on: the highest they
+        /// both speak.
+        remote_protocol_version: u32,
+        /// A new token for the next return. The router keeps only its hash.
+        forward_resume_token: ConnectionToken,
+        /// Present when the router took the connection back: for each stream
+        /// it still holds, how many bytes it wrote to its own socket, and
+        /// how many bytes it received off the link.
+        /// Absent on a first dial, and when the router holds nothing for the
+        /// presented token: every stream the client held has ended. Left off
+        /// the wire when `None`; absent, it reads as `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resumed_streams: Option<Vec<StreamResumeCount>>,
     },
     /// Sent once to a transfer connection that arrived while its grant already
     /// held [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] transfer connections,

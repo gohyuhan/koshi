@@ -362,12 +362,9 @@ impl TokenStore {
         let presented_token_hash = hash_connection_token(connection_token);
         let mut matching_token_record = None;
         for token_record in &self.token_records {
-            let is_token_hash_matching: bool = token_record
-                .token_hash
-                .as_bytes()
-                .ct_eq(presented_token_hash.as_bytes())
-                .into();
-            if is_token_hash_matching && token_record.is_active_at(current_time) {
+            if is_token_hash_matching(&token_record.token_hash, &presented_token_hash)
+                && token_record.is_active_at(current_time)
+            {
                 matching_token_record = Some(token_record);
             }
         }
@@ -476,6 +473,19 @@ pub fn resolve_token_store_lock_path(token_store_path: &Path) -> PathBuf {
 #[must_use]
 pub fn hash_connection_token(connection_token: &ConnectionToken) -> String {
     crate::bytes::format_hex(&Sha256::digest(connection_token.expose_secret().as_bytes()))
+}
+
+/// Whether `presented_token_hash` equals `stored_token_hash`, compared in
+/// constant time over the bytes of the two hashes.
+///
+/// Example — the same 64 hex characters give `true`; a hash that differs in
+/// its last character gives `false`.
+#[must_use]
+pub fn is_token_hash_matching(stored_token_hash: &str, presented_token_hash: &str) -> bool {
+    stored_token_hash
+        .as_bytes()
+        .ct_eq(presented_token_hash.as_bytes())
+        .into()
 }
 
 #[cfg(test)]
