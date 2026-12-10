@@ -71,21 +71,24 @@ struct Osc99Metadata {
 /// none. `argument_bytes` is the text after `9 ;`.
 ///
 /// The whole text is the body, with its `;` kept. A text whose first field,
-/// up to the first `;`, is a ConEmu subcommand number from `1` to `12`
+/// up to the first `;` once [`sanitize_reported_text`] has removed its
+/// refused characters, is a ConEmu subcommand number from `1` to `12`
 /// carries none:
 ///
 /// - `hello` → `Notify { title: None, body: "hello", notification_id: None,
 ///   notification_sequence: Osc9 }`
 /// - `a;b` → body `"a;b"`
 /// - `4;1;40` and `12` → `None`
+/// - `\u{202E}4;1;40` → `None`
 pub(super) fn parse_osc9_notification(argument_bytes: &[u8]) -> Option<ProgramFact> {
-    let (first_field_bytes, _) = split_first_osc_field(argument_bytes);
+    let body = sanitize_notification_text(argument_bytes);
+    let (first_field_bytes, _) = split_first_osc_field(body.as_bytes());
     if CONEMU_OSC9_SUBCOMMAND_NUMBERS.contains(&first_field_bytes) {
         return None;
     }
     Some(ProgramFact::Notify {
         title: None,
-        body: sanitize_notification_text(argument_bytes),
+        body,
         notification_id: None,
         notification_sequence: NotificationSequence::Osc9,
     })

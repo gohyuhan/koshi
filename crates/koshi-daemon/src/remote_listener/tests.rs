@@ -2998,7 +2998,7 @@ mod bridge_round_trip {
                     painted_input_view: None,
                     is_viewer_local_input_mode_on: false,
                     viewer_consent: koshi_ipc::protocol::ViewerConsent {
-                        can_open_on_viewer: false,
+                        can_server_act_on_viewer: false,
                         should_show_system_notifications: false,
                     },
                 },

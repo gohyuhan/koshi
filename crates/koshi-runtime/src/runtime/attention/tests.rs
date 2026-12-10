@@ -129,7 +129,7 @@ fn build_attention_fixture() -> AttentionFixture {
     server.viewer_consent_by_client_id.insert(
         alice_client_id,
         koshi_ipc::protocol::ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: true,
         },
     );

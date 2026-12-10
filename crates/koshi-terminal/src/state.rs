@@ -80,11 +80,6 @@ enum ShellIntegrationState {
     Running,
 }
 
-/// A fact a pane's program wrote in its output that koshi acts on outside the
-/// screen: an OSC 133 command marker, a bell, a desktop notification, the
-/// withdrawal of one, or a [`ProgramStatusFact`]. [`TerminalState`] keeps the
-/// facts in the order the program wrote them until the engine caller takes
-/// them.
 /// The escape sequence a program's desktop notification arrived in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationSequence {
@@ -96,6 +91,11 @@ pub enum NotificationSequence {
     Osc99,
 }
 
+/// A fact a pane's program wrote in its output that koshi acts on outside the
+/// screen: an OSC 133 command marker, a bell, a desktop notification, the
+/// withdrawal of one, or a [`ProgramStatusFact`]. [`TerminalState`] keeps the
+/// facts in the order the program wrote them until the engine caller takes
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgramFact {
     /// `OSC 133 ; C` while no command runs: the shell started a command.

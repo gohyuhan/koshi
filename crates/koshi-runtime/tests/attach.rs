@@ -256,7 +256,7 @@ fn nothing_in_the_request_can_raise_the_clients_authority() {
                                 "max_frames_per_second": 60,
                                 "painted_input_view": null,
                                 "is_viewer_local_input_mode_on": false,
-                                "viewer_consent": {"can_open_on_viewer": false, "should_show_system_notifications": false},
+                                "viewer_consent": {"can_server_act_on_viewer": false, "should_show_system_notifications": false},
                                 "tier": "admin"
                             }
                         }

@@ -1527,7 +1527,7 @@ fn a_remote_join_whose_answer_receipt_cannot_be_written_leaves_its_attach_unansw
         None,
         false,
         ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
         MIN_LINK_TIMEOUT_MS,
@@ -1571,7 +1571,7 @@ fn a_local_join_says_it_read_the_attached_answer_right_after_it() {
             None,
             false,
             ViewerConsent {
-                can_open_on_viewer: false,
+                can_server_act_on_viewer: false,
                 should_show_system_notifications: false,
             },
             None,
@@ -1670,7 +1670,7 @@ fn a_remote_join_prepares_under_the_link_deadline_commits_under_a_fresh_join_tim
         None,
         false,
         ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
         MIN_LINK_TIMEOUT_MS,
@@ -1769,11 +1769,11 @@ fn a_remote_server_block_matches_its_saved_server_by_name_or_unnamed_address() {
 fn a_remote_join_carries_the_viewer_consent_it_is_given_in_its_attach() {
     for viewer_consent in [
         ViewerConsent {
-            can_open_on_viewer: true,
+            can_server_act_on_viewer: true,
             should_show_system_notifications: true,
         },
         ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
     ] {
@@ -1912,7 +1912,7 @@ fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_m
             Some(painted_input_view),
             true,
             ViewerConsent {
-                can_open_on_viewer: false,
+                can_server_act_on_viewer: false,
                 should_show_system_notifications: false,
             },
             MIN_LINK_TIMEOUT_MS,
@@ -2090,7 +2090,7 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             None,
             false,
             ViewerConsent {
-                can_open_on_viewer: false,
+                can_server_act_on_viewer: false,
                 should_show_system_notifications: false,
             },
             MIN_LINK_TIMEOUT_MS,
@@ -2129,7 +2129,7 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             None,
             false,
             ViewerConsent {
-                can_open_on_viewer: false,
+                can_server_act_on_viewer: false,
                 should_show_system_notifications: false
             },
         )
@@ -2248,7 +2248,7 @@ fn coming_back_after_a_restart_presents_the_resume_token_and_keeps_the_one_it_mi
             max_frames_per_second: DEFAULT_MAX_FRAMES_PER_SECOND,
             placement_preview_target: None,
             painted_input_view: None,
-            is_viewer_local_input_mode_on: false,            viewer_consent: ViewerConsent { can_open_on_viewer: false, should_show_system_notifications: false },
+            is_viewer_local_input_mode_on: false,            viewer_consent: ViewerConsent { can_server_act_on_viewer: false, should_show_system_notifications: false },
 
         }),
         "the restart path claims the client record with its token and reports this terminal's capability"
@@ -2282,7 +2282,7 @@ fn attach_asks_for_the_frame_rate_its_settings_name() {
             None,
             false,
             ViewerConsent {
-                can_open_on_viewer: false,
+                can_server_act_on_viewer: false,
                 should_show_system_notifications: false,
             },
         );
@@ -2312,7 +2312,7 @@ fn attach_advertises_the_selected_native_protocol() {
         None,
         false,
         ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
     );
@@ -2333,7 +2333,7 @@ fn attach_advertises_the_selected_native_protocol() {
         None,
         false,
         ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
     );
@@ -3666,7 +3666,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         sent_placement_preview_target: None,
         sent_is_viewer_local_input_mode_on: false,
         sent_viewer_consent: ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
         sent_is_terminal_focused: None,
@@ -3699,7 +3699,7 @@ fn build_test_control_socket() -> TestControlSocket {
             sent_placement_preview_target: None,
             sent_is_viewer_local_input_mode_on: false,
             sent_viewer_consent: ViewerConsent {
-                can_open_on_viewer: false,
+                can_server_act_on_viewer: false,
                 should_show_system_notifications: false,
             },
             sent_is_terminal_focused: None,
@@ -3737,7 +3737,7 @@ fn a_new_connection_starts_from_what_its_attach_named() {
         None,
         false,
         ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
     );
@@ -3766,19 +3766,19 @@ fn the_viewer_consent_goes_up_only_when_it_changes() {
 
     for viewer_consent in [
         ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
         ViewerConsent {
-            can_open_on_viewer: true,
+            can_server_act_on_viewer: true,
             should_show_system_notifications: true,
         },
         ViewerConsent {
-            can_open_on_viewer: true,
+            can_server_act_on_viewer: true,
             should_show_system_notifications: true,
         },
         ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: true,
         },
     ] {
@@ -3792,7 +3792,7 @@ fn the_viewer_consent_goes_up_only_when_it_changes() {
                 request_id: FIRST_POST_ATTACH_REQUEST_ID,
                 request_kind: IpcRequestKind::SetViewerConsent {
                     viewer_consent: ViewerConsent {
-                        can_open_on_viewer: true,
+                        can_server_act_on_viewer: true,
                         should_show_system_notifications: true,
                     },
                 },
@@ -3801,7 +3801,7 @@ fn the_viewer_consent_goes_up_only_when_it_changes() {
                 request_id: FIRST_POST_ATTACH_REQUEST_ID + 1,
                 request_kind: IpcRequestKind::SetViewerConsent {
                     viewer_consent: ViewerConsent {
-                        can_open_on_viewer: false,
+                        can_server_act_on_viewer: false,
                         should_show_system_notifications: true,
                     },
                 },
@@ -3823,13 +3823,13 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
         None,
         false,
         ViewerConsent {
-            can_open_on_viewer: true,
+            can_server_act_on_viewer: true,
             should_show_system_notifications: true,
         },
     );
 
     uplink.send_viewer_consent(ViewerConsent {
-        can_open_on_viewer: true,
+        can_server_act_on_viewer: true,
         should_show_system_notifications: true,
     });
     assert_eq!(
@@ -3838,7 +3838,7 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
     );
 
     uplink.send_viewer_consent(ViewerConsent {
-        can_open_on_viewer: false,
+        can_server_act_on_viewer: false,
         should_show_system_notifications: true,
     });
     assert_eq!(
@@ -3847,7 +3847,7 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
             request_id: FIRST_POST_ATTACH_REQUEST_ID,
             request_kind: IpcRequestKind::SetViewerConsent {
                 viewer_consent: ViewerConsent {
-                    can_open_on_viewer: false,
+                    can_server_act_on_viewer: false,
                     should_show_system_notifications: true,
                 },
             },
@@ -3909,7 +3909,7 @@ fn a_new_connection_reports_the_terminal_focus_again() {
         None,
         false,
         ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
     );
@@ -10726,7 +10726,7 @@ fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
         connection_token: ConnectionToken::from_secret(NEW_CONNECTION_TOKEN),
         transfer_ticket: None,
         attach_viewer_consent: ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
         attach_answer: SessionAttachAnswer {
@@ -12778,7 +12778,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         sent_placement_preview_target: None,
         sent_is_viewer_local_input_mode_on: false,
         sent_viewer_consent: ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
         sent_is_terminal_focused: None,
@@ -14831,7 +14831,7 @@ fn an_attach_request_carries_the_link_timeout_it_is_given() {
             None,
             false,
             ViewerConsent {
-                can_open_on_viewer: false,
+                can_server_act_on_viewer: false,
                 should_show_system_notifications: false,
             },
         );

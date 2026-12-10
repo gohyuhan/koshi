@@ -376,7 +376,7 @@ pub struct ViewerConsent {
     /// Whether a program in a pane may act on the terminal's machine: the
     /// `allow-remote-actions` key of the `remote-server` block of this server.
     /// `false` on a local attach.
-    pub can_open_on_viewer: bool,
+    pub can_server_act_on_viewer: bool,
     /// Whether a program's desktop notification may reach the terminal app:
     /// the `system-notifications` key of the `notifications` block.
     pub should_show_system_notifications: bool,

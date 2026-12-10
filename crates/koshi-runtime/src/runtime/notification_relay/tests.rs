@@ -57,7 +57,7 @@ fn build_fixture() -> RelayFixture {
     server.viewer_consent_by_client_id.insert(
         host_client_id,
         ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: true,
         },
     );
@@ -185,7 +185,7 @@ fn an_osc99_notification_with_title_and_body_relays_two_packets_with_the_program
         .server
         .record_pane_typist(fixture.host_client_id, fixture.pane_id);
     let relay_id = format!(
-        "koshi-{}-{}-1",
+        "koshi-{}-{}-6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
         fixture.session_id.get_uuid(),
         fixture.pane_id
     );
@@ -216,7 +216,7 @@ fn an_osc99_title_only_notification_relays_one_packet() {
         .server
         .record_pane_typist(fixture.host_client_id, fixture.pane_id);
     let relay_id = format!(
-        "koshi-{}-{}-1",
+        "koshi-{}-{}-6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
         fixture.session_id.get_uuid(),
         fixture.pane_id
     );
@@ -244,7 +244,7 @@ fn an_osc99_body_only_notification_relays_one_body_packet() {
         .server
         .record_pane_typist(fixture.host_client_id, fixture.pane_id);
     let relay_id = format!(
-        "koshi-{}-{}-1",
+        "koshi-{}-{}-6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
         fixture.session_id.get_uuid(),
         fixture.pane_id
     );
@@ -295,6 +295,23 @@ fn an_osc99_notification_without_an_id_relays_with_the_read_time_id() {
 }
 
 #[test]
+fn program_ids_that_share_their_first_428_bytes_keep_distinct_bounded_relay_ids() {
+    let session_id = SessionId::new();
+    let pane_id = PaneId::new();
+    let first_program_id = format!("{}x", "a".repeat(428));
+    let second_program_id = format!("{}y", "a".repeat(428));
+
+    let first_relay_id = build_program_relay_id(session_id, pane_id, &first_program_id);
+    let second_relay_id = build_program_relay_id(session_id, pane_id, &second_program_id);
+
+    assert_ne!(first_relay_id, second_relay_id);
+    assert_eq!(
+        first_relay_id.len(),
+        format!("koshi-{}-{pane_id}-", session_id.get_uuid()).len() + 64
+    );
+}
+
+#[test]
 fn a_withdrawal_relays_a_close_packet_for_the_program_id() {
     let mut fixture = build_fixture();
     fixture
@@ -308,12 +325,123 @@ fn a_withdrawal_relays_a_close_packet_for_the_program_id() {
     assert_eq!(
         fixture.host_writer_handoff.take_host_write_bytes(),
         format!(
-            "\x1b]99;i=koshi-{}-{}-1:p=close;\x1b\\",
+            "\x1b]99;i=koshi-{}-{}-6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b:p=close;\x1b\\",
             fixture.session_id.get_uuid(),
             fixture.pane_id
         )
         .into_bytes()
     );
+}
+
+#[test]
+fn a_withdrawal_reaches_every_terminal_whose_origin_can_receive_and_no_other() {
+    let mut fixture = build_fixture();
+    let (_whole_machine_client_id, whole_machine_writer_handoff) = attach_terminal(
+        &mut fixture,
+        WHOLE_MACHINE_REMOTE,
+        "laptop",
+        ViewerConsent {
+            can_server_act_on_viewer: false,
+            should_show_system_notifications: false,
+        },
+    );
+    let (_one_session_client_id, one_session_writer_handoff) = attach_terminal(
+        &mut fixture,
+        ONE_SESSION_REMOTE,
+        "guest",
+        ViewerConsent {
+            can_server_act_on_viewer: true,
+            should_show_system_notifications: true,
+        },
+    );
+    let (_other_account_client_id, other_account_writer_handoff) = attach_terminal(
+        &mut fixture,
+        ClientOrigin::Local {
+            is_same_user: false,
+        },
+        "other-account",
+        ViewerConsent {
+            can_server_act_on_viewer: true,
+            should_show_system_notifications: true,
+        },
+    );
+    let close_bytes = format!(
+        "\x1b]99;i=koshi-{}-{}-6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b:p=close;\x1b\\",
+        fixture.session_id.get_uuid(),
+        fixture.pane_id
+    )
+    .into_bytes();
+
+    fixture
+        .server
+        .relay_notification_withdrawal(fixture.pane_id, "1", Instant::now());
+
+    assert_eq!(
+        fixture.host_writer_handoff.take_host_write_bytes(),
+        close_bytes
+    );
+    assert_eq!(
+        whole_machine_writer_handoff.take_host_write_bytes(),
+        close_bytes
+    );
+    assert_eq!(
+        one_session_writer_handoff.take_host_write_bytes(),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        other_account_writer_handoff.take_host_write_bytes(),
+        Vec::<u8>::new()
+    );
+}
+
+#[test]
+fn a_withdrawal_reaches_the_terminal_that_got_the_notification_after_another_typed() {
+    let mut fixture = build_fixture();
+    let (second_client_id, second_writer_handoff) = attach_terminal(
+        &mut fixture,
+        ClientOrigin::Local { is_same_user: true },
+        "second",
+        ViewerConsent {
+            can_server_act_on_viewer: false,
+            should_show_system_notifications: true,
+        },
+    );
+    let relay_id = format!(
+        "koshi-{}-{}-6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+        fixture.session_id.get_uuid(),
+        fixture.pane_id
+    );
+    fixture
+        .server
+        .record_pane_typist(fixture.host_client_id, fixture.pane_id);
+    let read_instant = Instant::now();
+    fixture.server.relay_program_notification(
+        fixture.pane_id,
+        &Some("Build".to_string()),
+        "",
+        &Some("1".to_string()),
+        NotificationSequence::Osc99,
+        read_instant,
+        SystemTime::UNIX_EPOCH,
+    );
+    assert_eq!(
+        fixture.host_writer_handoff.take_host_write_bytes(),
+        format!("\x1b]99;i={relay_id};Build\x1b\\").into_bytes()
+    );
+
+    fixture
+        .server
+        .record_pane_typist(second_client_id, fixture.pane_id);
+    fixture
+        .server
+        .relay_notification_withdrawal(fixture.pane_id, "1", read_instant);
+
+    let close_bytes = format!("\x1b]99;i={relay_id}:p=close;\x1b\\").into_bytes();
+    assert_eq!(
+        fixture.host_writer_handoff.take_host_write_bytes(),
+        close_bytes
+    );
+    assert_eq!(second_writer_handoff.take_host_write_bytes(), close_bytes);
 }
 
 #[test]
@@ -359,11 +487,55 @@ fn a_second_notification_inside_one_second_is_dropped_and_the_next_after_it_rela
     assert_eq!(
         fixture.host_writer_handoff.take_host_write_bytes(),
         format!(
-            "\x1b]99;i=koshi-{}-{}-1:p=close;\x1b\\",
+            "\x1b]99;i=koshi-{}-{}-6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b:p=close;\x1b\\",
             fixture.session_id.get_uuid(),
             fixture.pane_id
         )
         .into_bytes()
+    );
+}
+
+#[test]
+fn a_refused_notification_still_starts_the_one_second_window() {
+    let mut fixture = build_fixture();
+    fixture
+        .server
+        .record_pane_typist(fixture.host_client_id, fixture.pane_id);
+    fixture.server.viewer_consent_by_client_id.insert(
+        fixture.host_client_id,
+        ViewerConsent {
+            can_server_act_on_viewer: false,
+            should_show_system_notifications: false,
+        },
+    );
+    let first_read_instant = Instant::now();
+
+    relay_osc9(&mut fixture, "refused", first_read_instant);
+    fixture.server.viewer_consent_by_client_id.insert(
+        fixture.host_client_id,
+        ViewerConsent {
+            can_server_act_on_viewer: false,
+            should_show_system_notifications: true,
+        },
+    );
+    relay_osc9(
+        &mut fixture,
+        "inside",
+        first_read_instant + Duration::from_millis(999),
+    );
+    assert_eq!(
+        fixture.host_writer_handoff.take_host_write_bytes(),
+        Vec::<u8>::new()
+    );
+
+    relay_osc9(
+        &mut fixture,
+        "after",
+        first_read_instant + Duration::from_millis(1000),
+    );
+    assert_eq!(
+        fixture.host_writer_handoff.take_host_write_bytes(),
+        b"\x1b]9;after\x1b\\".to_vec()
     );
 }
 
@@ -375,7 +547,7 @@ fn a_remote_terminal_without_action_consent_gets_nothing_until_it_allows_and_aft
         WHOLE_MACHINE_REMOTE,
         "bob (laptop)",
         ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: true,
         },
     );
@@ -394,7 +566,7 @@ fn a_remote_terminal_without_action_consent_gets_nothing_until_it_allows_and_aft
     fixture.server.set_viewer_consent(
         bob_client_id,
         ViewerConsent {
-            can_open_on_viewer: true,
+            can_server_act_on_viewer: true,
             should_show_system_notifications: true,
         },
     );
@@ -413,7 +585,7 @@ fn a_remote_terminal_without_action_consent_gets_nothing_until_it_allows_and_aft
         .handle_runtime_event(RuntimeEvent::SetViewerConsent {
             client_id: bob_client_id,
             viewer_consent: ViewerConsent {
-                can_open_on_viewer: false,
+                can_server_act_on_viewer: false,
                 should_show_system_notifications: true,
             },
         });
@@ -435,7 +607,7 @@ fn a_local_terminal_with_system_notifications_off_gets_nothing() {
     fixture.server.set_viewer_consent(
         fixture.host_client_id,
         ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
     );
@@ -459,7 +631,7 @@ fn a_remote_terminal_with_actions_allowed_and_system_notifications_off_gets_noth
         WHOLE_MACHINE_REMOTE,
         "bob (laptop)",
         ViewerConsent {
-            can_open_on_viewer: true,
+            can_server_act_on_viewer: true,
             should_show_system_notifications: false,
         },
     );
@@ -484,7 +656,7 @@ fn the_last_typist_is_the_only_terminal_that_gets_the_notification() {
         WHOLE_MACHINE_REMOTE,
         "bob (laptop)",
         ViewerConsent {
-            can_open_on_viewer: true,
+            can_server_act_on_viewer: true,
             should_show_system_notifications: true,
         },
     );
@@ -526,7 +698,7 @@ fn a_one_session_token_last_typist_gets_nothing_to_anyone() {
         ONE_SESSION_REMOTE,
         "bob (tablet)",
         ViewerConsent {
-            can_open_on_viewer: true,
+            can_server_act_on_viewer: true,
             should_show_system_notifications: true,
         },
     );
@@ -551,7 +723,7 @@ fn with_no_last_typist_the_only_capable_terminal_gets_it_and_two_capable_get_not
         WHOLE_MACHINE_REMOTE,
         "bob (laptop)",
         ViewerConsent {
-            can_open_on_viewer: true,
+            can_server_act_on_viewer: true,
             should_show_system_notifications: true,
         },
     );

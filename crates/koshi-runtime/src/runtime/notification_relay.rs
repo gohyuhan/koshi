@@ -3,35 +3,38 @@
 //! bytes the terminal shows as a system notification.
 //!
 //! [`Server::relay_program_notification`] runs for every finished program
-//! notification, watched pane or not, and
-//! [`Server::relay_notification_withdrawal`] for every withdrawal. Each
-//! picks the receiving terminal by the shared picker
-//! ([`Server::pick_receiving_client`]) with the notification check
-//! ([`Server::find_notification_block`]), holds at most one relayed
-//! notification and one relayed withdrawal per pane per second, and queues
-//! the sequence bytes on that terminal. A refusal drops the notification.
+//! notification, watched pane or not. It picks the receiving terminal by
+//! the shared picker ([`Server::pick_receiving_client`]) with the
+//! notification check ([`Server::find_notification_block`]) and queues the
+//! sequence bytes on that terminal. [`Server::relay_notification_withdrawal`]
+//! runs for every withdrawal. It goes to every attached terminal whose
+//! origin can receive a relayed notification. At most one notification and
+//! one withdrawal per pane per second reach the relay. A refusal drops the
+//! notification.
 
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi_core::client::ClientOrigin;
 use koshi_core::ids::{ClientId, PaneId, SessionId};
+use koshi_ipc::bytes::format_hex;
 use koshi_ipc::protocol::ViewerConsent;
 use koshi_terminal::state::NotificationSequence;
+use sha2::{Digest, Sha256};
 
 use crate::runtime::bus::HostWrite;
 use crate::runtime::command::download_offer::PickRefusal;
 use crate::server::Server;
 
-/// The read instants of the last relayed program notification and the last
-/// relayed withdrawal of one pane.
+/// The read instants of the last program notification and the last
+/// withdrawal of one pane that reached the relay.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct NotificationRelayWindows {
-    /// The read instant of the last relayed notification, or `None` when
-    /// none was relayed.
-    last_notification_relay_instant: Option<Instant>,
-    /// The read instant of the last relayed withdrawal, or `None` when none
-    /// was relayed.
-    last_withdrawal_relay_instant: Option<Instant>,
+    /// The read instant of the pane's last notification that reached the
+    /// relay, relayed or not, or `None` before the first.
+    last_notification_read_instant: Option<Instant>,
+    /// The read instant of the pane's last withdrawal that reached the
+    /// relay, relayed or not, or `None` before the first.
+    last_withdrawal_read_instant: Option<Instant>,
 }
 
 /// Why a terminal does not get a program's notification.
@@ -48,17 +51,17 @@ pub(crate) enum NotificationBlock {
     RemoteActionsNotAllowed,
 }
 
-/// The least time between two relayed notifications of one pane, and
-/// between two relayed withdrawals of one pane: one second.
+/// The least time between two program notifications of one pane that reach
+/// the relay, and between two withdrawals: one second.
 const RELAY_WINDOW_DURATION: Duration = Duration::from_secs(1);
 
 impl Server {
     /// Relay the program notification of `pane_id` to its receiving
     /// terminal. `title`, `body` and `notification_id` are the sanitized
     /// fields of the finished notification; `read_instant` and `read_at`
-    /// are its read times. A notification inside the pane's relay window
-    /// after the last relayed one is dropped. A refused terminal or a
-    /// refused host write drops it with one debug line.
+    /// are its read times. A notification inside one second of the pane's
+    /// previous notification, relayed or refused, is dropped. A refused
+    /// terminal or a refused host write drops it with one debug line.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn relay_program_notification(
         &mut self,
@@ -75,9 +78,10 @@ impl Server {
                 .notification_relay_windows_by_pane_id
                 .entry(pane_id)
                 .or_default();
-            if !is_relay_allowed(windows.last_notification_relay_instant, read_instant) {
+            if !is_relay_allowed(windows.last_notification_read_instant, read_instant) {
                 return;
             }
+            windows.last_notification_read_instant = Some(read_instant);
         }
         let client_id = match self.pick_notification_receiving_client(pane_id) {
             Ok(client_id) => client_id,
@@ -101,23 +105,21 @@ impl Server {
             notification_sequence,
             read_at,
         );
-        if self.queue_host_write(
+        if !self.queue_host_write(
             client_id,
             &HostWrite::from_program_notification(host_write_bytes),
         ) {
-            self.notification_relay_windows_by_pane_id
-                .entry(pane_id)
-                .or_default()
-                .last_notification_relay_instant = Some(read_instant);
-        } else {
             tracing::debug!(%pane_id, %client_id, "program notification host write refused");
         }
     }
 
-    /// Relay the withdrawal `notification_id` of `pane_id` to the pane's
-    /// receiving terminal at this moment. A withdrawal inside the pane's
-    /// withdrawal window after the last relayed one is dropped. A refused
-    /// terminal or a refused host write drops it with one debug line.
+    /// Relay the withdrawal `notification_id` of `pane_id` to every attached
+    /// terminal of the pane's session whose origin can receive a relayed
+    /// notification: a terminal of the account that runs the session on this
+    /// machine, and a terminal on another machine whose grant reaches the
+    /// whole machine. Its consent is not read. A withdrawal inside the pane's
+    /// withdrawal window after its previous withdrawal is dropped. A refused
+    /// host write drops the close for that terminal with one debug line.
     pub(crate) fn relay_notification_withdrawal(
         &mut self,
         pane_id: PaneId,
@@ -129,35 +131,35 @@ impl Server {
                 .notification_relay_windows_by_pane_id
                 .entry(pane_id)
                 .or_default();
-            if !is_relay_allowed(windows.last_withdrawal_relay_instant, read_instant) {
+            if !is_relay_allowed(windows.last_withdrawal_read_instant, read_instant) {
                 return;
             }
+            windows.last_withdrawal_read_instant = Some(read_instant);
         }
-        let client_id = match self.pick_notification_receiving_client(pane_id) {
-            Ok(client_id) => client_id,
-            Err(block_reason_text) => {
-                tracing::debug!(%pane_id, %block_reason_text, "program notification withdrawal not relayed");
-                return;
-            }
-        };
-        let Some(session_id) = self
-            .get_session_for_pane(pane_id)
-            .map(|session| session.session_id)
-        else {
+        let Some(session) = self.get_session_for_pane(pane_id) else {
             return;
         };
-        let host_write_bytes =
-            build_notification_withdrawal_bytes(session_id, pane_id, notification_id);
-        if self.queue_host_write(
-            client_id,
-            &HostWrite::from_program_notification(host_write_bytes),
-        ) {
-            self.notification_relay_windows_by_pane_id
-                .entry(pane_id)
-                .or_default()
-                .last_withdrawal_relay_instant = Some(read_instant);
-        } else {
-            tracing::debug!(%pane_id, %client_id, "program notification withdrawal host write refused");
+        let session_id = session.session_id;
+        let receiving_client_ids: Vec<ClientId> = session
+            .clients
+            .list_attached_clients()
+            .filter(|client| {
+                !matches!(
+                    self.find_notification_block(client.get_client_id(), client.get_origin()),
+                    Some(NotificationBlock::OtherAccount | NotificationBlock::OneSessionToken)
+                )
+            })
+            .map(|client| client.get_client_id())
+            .collect();
+        let host_write = HostWrite::from_program_notification(build_notification_withdrawal_bytes(
+            session_id,
+            pane_id,
+            notification_id,
+        ));
+        for client_id in receiving_client_ids {
+            if !self.queue_host_write(client_id, &host_write) {
+                tracing::debug!(%pane_id, %client_id, "program notification withdrawal host write refused");
+            }
         }
     }
 
@@ -199,7 +201,7 @@ impl Server {
             .get(&client_id)
             .copied()
             .unwrap_or(ViewerConsent {
-                can_open_on_viewer: false,
+                can_server_act_on_viewer: false,
                 should_show_system_notifications: false,
             });
         match client_origin {
@@ -221,7 +223,7 @@ impl Server {
             } => {
                 if !viewer_consent.should_show_system_notifications {
                     Some(NotificationBlock::SystemNotificationsOff)
-                } else if viewer_consent.can_open_on_viewer {
+                } else if viewer_consent.can_server_act_on_viewer {
                     None
                 } else {
                     Some(NotificationBlock::RemoteActionsNotAllowed)
@@ -231,11 +233,12 @@ impl Server {
     }
 }
 
-/// Whether a relay at `read_instant` opens after the last relayed one at
-/// `last_relay_instant`: at most one relay per [`RELAY_WINDOW_DURATION`].
-fn is_relay_allowed(last_relay_instant: Option<Instant>, read_instant: Instant) -> bool {
-    last_relay_instant.is_none_or(|last_relay_instant| {
-        read_instant.saturating_duration_since(last_relay_instant) >= RELAY_WINDOW_DURATION
+/// Whether a notification read at `read_instant` reaches the relay after
+/// the previous one read at `last_read_instant`: at most one per
+/// [`RELAY_WINDOW_DURATION`].
+fn is_relay_allowed(last_read_instant: Option<Instant>, read_instant: Instant) -> bool {
+    last_read_instant.is_none_or(|last_read_instant| {
+        read_instant.saturating_duration_since(last_read_instant) >= RELAY_WINDOW_DURATION
     })
 }
 
@@ -281,21 +284,38 @@ fn build_notification_host_write_bytes(
 ///
 /// Example: session `00000000-0000-0000-0000-000000000001`, pane
 /// `pane-00000000-0000-0000-0000-000000000002` and id `1` give
-/// `ESC ] 99 ; i=koshi-<session uuid>-pane-<pane uuid>-1:p=close ; ESC \`.
+/// `ESC ] 99 ; i=koshi-<session uuid>-pane-<pane uuid>-6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b:p=close ; ESC \`.
 fn build_notification_withdrawal_bytes(
     session_id: SessionId,
     pane_id: PaneId,
     notification_id: &str,
 ) -> Vec<u8> {
     format!(
-        "\x1b]99;i=koshi-{}-{pane_id}-{notification_id}:p=close;\x1b\\",
-        session_id.get_uuid()
+        "\x1b]99;i={}:p=close;\x1b\\",
+        build_program_relay_id(session_id, pane_id, notification_id)
     )
     .into_bytes()
 }
 
-/// The `i` key of a relayed OSC 99 notification: `koshi-<session uuid>-<pane
-/// id>-<program id>` when the program sent an `i`, else
+/// The relay id of the program id `program_notification_id` in `pane_id`:
+/// `koshi-<session uuid>-<pane id>-<SHA-256 of program_notification_id as 64 lowercase hex characters>`.
+///
+/// Example: program id `1` gives
+/// `koshi-<session uuid>-<pane id>-6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b`.
+fn build_program_relay_id(
+    session_id: SessionId,
+    pane_id: PaneId,
+    program_notification_id: &str,
+) -> String {
+    format!(
+        "koshi-{}-{pane_id}-{}",
+        session_id.get_uuid(),
+        format_hex(&Sha256::digest(program_notification_id.as_bytes()))
+    )
+}
+
+/// The `i` key of a relayed OSC 99 notification: [`build_program_relay_id`]
+/// when the program sent an `i`, else
 /// `koshi-<session uuid>-<pane id>-u<read time in nanoseconds since the Unix
 /// epoch>`.
 fn build_osc99_relay_id(
@@ -306,10 +326,7 @@ fn build_osc99_relay_id(
 ) -> String {
     match notification_id {
         Some(program_notification_id) => {
-            format!(
-                "koshi-{}-{pane_id}-{program_notification_id}",
-                session_id.get_uuid()
-            )
+            build_program_relay_id(session_id, pane_id, program_notification_id)
         }
         None => {
             let read_time_nanoseconds = read_at

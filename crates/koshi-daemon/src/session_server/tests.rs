@@ -216,7 +216,7 @@ fn attach_test_client(server: &mut Server) -> AttachAccepted {
         painted_input_view: None,
         is_viewer_local_input_mode_on: false,
         viewer_consent: koshi_ipc::protocol::ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications: false,
         },
     });
@@ -2563,7 +2563,7 @@ fn a_line_a_client_sends_after_reading_the_restart_frame_reaches_its_pane_before
             painted_input_view: None,
             is_viewer_local_input_mode_on: false,
             viewer_consent: koshi_ipc::protocol::ViewerConsent {
-                can_open_on_viewer: false,
+                can_server_act_on_viewer: false,
                 should_show_system_notifications: false,
             },
         },

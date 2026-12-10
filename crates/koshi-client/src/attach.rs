@@ -4699,7 +4699,7 @@ fn dial_session(
                         None,
                         false,
                         ViewerConsent {
-                            can_open_on_viewer: false,
+                            can_server_act_on_viewer: false,
                             should_show_system_notifications,
                         },
                         None,
@@ -4711,7 +4711,7 @@ fn dial_session(
                         attach_answer,
                         transfer_ticket: None,
                         attach_viewer_consent: ViewerConsent {
-                            can_open_on_viewer: false,
+                            can_server_act_on_viewer: false,
                             should_show_system_notifications,
                         },
                     })
@@ -4767,13 +4767,14 @@ fn compute_viewer_consent(
     should_show_system_notifications: bool,
     server_address: &str,
 ) -> ViewerConsent {
-    let can_open_on_viewer = match remote_client::find_saved_server_at_address(server_address) {
+    let can_server_act_on_viewer = match remote_client::find_saved_server_at_address(server_address)
+    {
         Ok(saved_server) => find_remote_server_config(remote_servers, &saved_server)
             .is_some_and(|remote_server_config| remote_server_config.can_server_act_on_viewer),
         Err(_) => false,
     };
     ViewerConsent {
-        can_open_on_viewer,
+        can_server_act_on_viewer,
         should_show_system_notifications,
     }
 }
@@ -4792,7 +4793,7 @@ fn compute_viewer_consent_for_home(
             server_address,
         ),
         Home::Local { .. } => ViewerConsent {
-            can_open_on_viewer: false,
+            can_server_act_on_viewer: false,
             should_show_system_notifications,
         },
     }
@@ -4860,7 +4861,7 @@ fn dial_remote(
         dial_progress_line.show_text(&format_dial_stage_text(DialStage::Attaching));
     }
     let viewer_consent = ViewerConsent {
-        can_open_on_viewer: find_remote_server_config(remote_servers, &saved_server)
+        can_server_act_on_viewer: find_remote_server_config(remote_servers, &saved_server)
             .is_some_and(|remote_server_config| remote_server_config.can_server_act_on_viewer),
         should_show_system_notifications,
     };
@@ -6622,7 +6623,7 @@ fn rejoin_session(
     should_show_system_notifications: bool,
 ) -> Result<JoinedSession, AttachmentEnding> {
     let viewer_consent = ViewerConsent {
-        can_open_on_viewer: false,
+        can_server_act_on_viewer: false,
         should_show_system_notifications,
     };
     if connection_token.expose_secret().is_empty() {

@@ -57,6 +57,20 @@ fn osc9_text_is_a_notification_body_with_its_semicolons_kept() {
 }
 
 #[test]
+fn osc9_conemu_subcommand_is_checked_after_refused_characters_are_removed() {
+    assert_eq!(parse_osc9_notification("\u{202E}4;1;40".as_bytes()), None);
+    assert_eq!(
+        parse_osc9_notification("\u{202E}hello".as_bytes()),
+        Some(ProgramFact::Notify {
+            title: None,
+            body: "hello".to_string(),
+            notification_id: None,
+            notification_sequence: NotificationSequence::Osc9,
+        })
+    );
+}
+
+#[test]
 fn osc9_conemu_subcommands_one_to_twelve_are_not_notifications() {
     for subcommand_number in 1..=12 {
         let subcommand_text = subcommand_number.to_string();
