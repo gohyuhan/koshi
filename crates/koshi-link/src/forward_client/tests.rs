@@ -127,8 +127,7 @@ fn a_place_reserved_against_a_closed_connection_opens_nothing() {
     assert!(!stream_place.is_place_live);
     let (socket, _peer_socket) = build_tcp_pair();
     assert_eq!(
-        forward_connection.open_stream(
-            stream_place,
+        stream_place.open_stream(
             ForwardConnectEnd::Tcp {
                 host: "127.0.0.1".to_string(),
                 port: 5173,

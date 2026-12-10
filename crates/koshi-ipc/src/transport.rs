@@ -75,6 +75,7 @@ use std::cell::{Cell, RefCell};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::net::Shutdown;
+use std::net::{SocketAddr, TcpStream};
 use std::ops::Deref;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -518,6 +519,26 @@ fn wait_for_pipe_caller(pipe_instance: &OwnedHandle) -> io::Result<()> {
 /// the connect waiting until the listener accepts. After this long the connect
 /// ends with a timed-out error.
 pub const CONNECT_WAIT_DURATION: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Connect a TCP stream to `socket_address`, waiting at most
+/// `connect_timeout_duration`, then read its peer address.
+///
+/// On Windows, a socket that [`TcpStream::connect_timeout`] connected gives
+/// clones that report it not connected, and fail `shutdown`, until the first
+/// peer address read on it. After this function returns, every clone of the
+/// stream shuts down.
+///
+/// # Errors
+/// The connect failure, or the peer address failure, that the operating
+/// system reports.
+pub fn connect_tcp_stream(
+    socket_address: &SocketAddr,
+    connect_timeout_duration: Duration,
+) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(socket_address, connect_timeout_duration)?;
+    stream.peer_addr()?;
+    Ok(stream)
+}
 
 /// Connect a caller end to the named pipe `\\.\pipe\<pipe_name>`, waiting
 /// at most `connect_wait_duration` for a free pipe instance, and hand it

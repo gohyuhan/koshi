@@ -125,7 +125,7 @@ pub enum ForwardReturnOutcome {
 /// One reserved place among the streams of a connection. A place holds
 /// capacity only: it holds no stream identifier. The caller holds it until
 /// its next local connection is accepted, then hands it to
-/// [`ForwardConnection::open_stream`](crate::forward_client::ForwardConnection::open_stream).
+/// [`StreamPlace::open_stream`].
 /// Dropping it gives the place back.
 pub struct StreamPlace {
     engine: ForwardStreamEngine,
@@ -136,6 +136,59 @@ impl Drop for StreamPlace {
     fn drop(&mut self) {
         if self.is_place_live {
             self.engine.release_reserved_place();
+        }
+    }
+}
+
+impl StreamPlace {
+    /// Open the stream at this place, on the connection that reserved it, to
+    /// `connect_end` on the session machine, relaying `socket` on this
+    /// machine. The stream identifier is chosen under the engine lock when
+    /// the open frame queues, so identifiers go on the wire in increasing
+    /// order.
+    ///
+    /// # Errors
+    /// [`OpenStreamError::Refused`] when the router cannot connect the end,
+    /// [`OpenStreamError::LinkDropped`] when the link drops while the open
+    /// is pending (the engine closes `socket`),
+    /// [`OpenStreamError::SocketFailed`] when `socket` does not split for
+    /// its workers, and [`OpenStreamError::Closed`] on a closed
+    /// connection.
+    ///
+    /// Returns the stream identifier on success.
+    pub fn open_stream(
+        mut self,
+        connect_end: ForwardConnectEnd,
+        socket: StreamSocket,
+    ) -> Result<u32, OpenStreamError> {
+        if !self.is_place_live {
+            return Err(OpenStreamError::Closed);
+        }
+        let stream_id = match self.engine.open_stream_entry(socket, connect_end) {
+            Ok(stream_id) => {
+                self.is_place_live = false;
+                stream_id
+            }
+            Err(OpenStreamOutcome::SocketFailed) => {
+                return Err(OpenStreamError::SocketFailed);
+            }
+            Err(OpenStreamOutcome::LinkDropped) => {
+                return Err(OpenStreamError::LinkDropped);
+            }
+            Err(OpenStreamOutcome::Closed)
+            | Err(OpenStreamOutcome::Opened)
+            | Err(OpenStreamOutcome::Refused(_)) => {
+                return Err(OpenStreamError::Closed);
+            }
+        };
+        match self.engine.wait_for_open_outcome(stream_id) {
+            OpenStreamOutcome::Opened => Ok(stream_id),
+            OpenStreamOutcome::Refused(stream_refusal) => {
+                Err(OpenStreamError::Refused(stream_refusal))
+            }
+            OpenStreamOutcome::LinkDropped => Err(OpenStreamError::LinkDropped),
+            OpenStreamOutcome::SocketFailed => Err(OpenStreamError::SocketFailed),
+            OpenStreamOutcome::Closed => Err(OpenStreamError::Closed),
         }
     }
 }
@@ -221,63 +274,12 @@ impl ForwardConnection {
     /// identifier: the identifier comes when the place opens its stream.
     ///
     /// A place reserved against a closed connection is not live. Handing
-    /// it to [`Self::open_stream`] fails with [`OpenStreamError::Closed`].
+    /// it to [`StreamPlace::open_stream`] fails with [`OpenStreamError::Closed`].
     #[must_use]
     pub fn reserve_stream_place(&self) -> StreamPlace {
         StreamPlace {
             engine: self.engine.clone(),
             is_place_live: self.engine.reserve_stream_place(),
-        }
-    }
-
-    /// Open the stream at `stream_place` to `connect_end` on the session
-    /// machine, relaying `socket` on this machine. The stream identifier
-    /// is chosen under the engine lock when the open frame queues, so
-    /// identifiers go on the wire in increasing order.
-    ///
-    /// # Errors
-    /// [`OpenStreamError::Refused`] when the router cannot connect the end,
-    /// [`OpenStreamError::LinkDropped`] when the link drops while the open
-    /// is pending (the engine closes `socket`),
-    /// [`OpenStreamError::SocketFailed`] when `socket` does not split for
-    /// its workers, and [`OpenStreamError::Closed`] on a closed
-    /// connection.
-    ///
-    /// Returns the stream identifier on success.
-    pub fn open_stream(
-        &self,
-        mut stream_place: StreamPlace,
-        connect_end: ForwardConnectEnd,
-        socket: StreamSocket,
-    ) -> Result<u32, OpenStreamError> {
-        if !stream_place.is_place_live {
-            return Err(OpenStreamError::Closed);
-        }
-        let stream_id = match self.engine.open_stream_entry(socket, connect_end) {
-            Ok(stream_id) => {
-                stream_place.is_place_live = false;
-                stream_id
-            }
-            Err(OpenStreamOutcome::SocketFailed) => {
-                return Err(OpenStreamError::SocketFailed);
-            }
-            Err(OpenStreamOutcome::LinkDropped) => {
-                return Err(OpenStreamError::LinkDropped);
-            }
-            Err(OpenStreamOutcome::Closed)
-            | Err(OpenStreamOutcome::Opened)
-            | Err(OpenStreamOutcome::Refused(_)) => {
-                return Err(OpenStreamError::Closed);
-            }
-        };
-        match self.engine.wait_for_open_outcome(stream_id) {
-            OpenStreamOutcome::Opened => Ok(stream_id),
-            OpenStreamOutcome::Refused(stream_refusal) => {
-                Err(OpenStreamError::Refused(stream_refusal))
-            }
-            OpenStreamOutcome::LinkDropped => Err(OpenStreamError::LinkDropped),
-            OpenStreamOutcome::SocketFailed => Err(OpenStreamError::SocketFailed),
-            OpenStreamOutcome::Closed => Err(OpenStreamError::Closed),
         }
     }
 

@@ -12,9 +12,10 @@
 //!
 //! Each direction of a stream holds at most
 //! `STREAM_RECEIVE_WINDOW_BYTE_COUNT` bytes that the peer has not granted
-//! back. The sender keeps every byte it read from its socket until a
-//! `GrantWindow` frame covers it, and sends again from the peer's written
-//! count after a dropped link.
+//! back. The sender keeps every byte it read from its socket until the
+//! peer's written count covers it, through a `GrantWindow` frame or the
+//! resume counts. After a dropped link, it sends again from the peer's
+//! received count.
 
 pub mod engine;
 pub mod frame;

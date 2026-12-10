@@ -4,8 +4,9 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
@@ -288,12 +289,30 @@ fn connect_test_end_keeping_stream(
     Ok(StreamSocket::from_tcp_stream(engine_end_stream))
 }
 
-/// Connect a test end that blocks far past the test: the connect worker
-/// stands inside the connect.
-fn connect_test_end_that_blocks(
+/// How many connects [`connect_test_end_at_gate`] has entered.
+static GATED_CONNECT_STARTED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether [`connect_test_end_at_gate`] lets its connects end, and the
+/// condition variable that wakes them.
+static GATED_CONNECT_RELEASE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Connect a test end that counts itself in
+/// [`GATED_CONNECT_STARTED_COUNT`], then waits until
+/// [`GATED_CONNECT_RELEASE`] lets it end, refused with
+/// [`StreamRefusal::ConnectFailed`].
+fn connect_test_end_at_gate(
     _connect_end: &ForwardConnectEnd,
 ) -> Result<StreamSocket, StreamRefusal> {
-    std::thread::sleep(Duration::from_secs(60));
+    GATED_CONNECT_STARTED_COUNT.fetch_add(1, Ordering::SeqCst);
+    let (is_released_lock, release_condvar) = &GATED_CONNECT_RELEASE;
+    let mut is_released = is_released_lock
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner());
+    while !*is_released {
+        is_released = release_condvar
+            .wait(is_released)
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+    }
     Err(StreamRefusal::ConnectFailed)
 }
 
@@ -310,12 +329,26 @@ fn claim_and_attach_link(engine: &ForwardStreamEngine, stream: &TcpStream) -> u6
 }
 
 /// The router side of a test: an engine, the program ends its listener
-/// accepted in connect order, and the host its connects name.
+/// accepted in connect order, and the host its connects name. Dropping it
+/// stops and joins the listener thread, then closes the listener and every
+/// accepted program end.
 struct RouterHarness {
     engine: ForwardStreamEngine,
     accepted_program_ends: Arc<Mutex<Vec<TcpStream>>>,
     listener_port: u16,
     connect_host: String,
+    is_listener_stopped: Arc<AtomicBool>,
+    listener_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RouterHarness {
+    fn drop(&mut self) {
+        self.is_listener_stopped.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.listener_port));
+        if let Some(listener_thread) = self.listener_thread.take() {
+            let _ = listener_thread.join();
+        }
+    }
 }
 
 fn build_router_harness(
@@ -326,8 +359,13 @@ fn build_router_harness(
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the router test listener");
     let listener_port = listener.local_addr().expect("the listener address").port();
     let accepted_for_thread = Arc::clone(&accepted_program_ends);
-    std::thread::spawn(move || {
+    let is_listener_stopped = Arc::new(AtomicBool::new(false));
+    let is_stopped_for_thread = Arc::clone(&is_listener_stopped);
+    let listener_thread = std::thread::spawn(move || {
         for accepted_stream in listener.incoming() {
+            if is_stopped_for_thread.load(Ordering::SeqCst) {
+                return;
+            }
             let Ok(accepted_stream) = accepted_stream else {
                 continue;
             };
@@ -349,6 +387,8 @@ fn build_router_harness(
         accepted_program_ends,
         listener_port,
         connect_host,
+        is_listener_stopped,
+        listener_thread: Some(listener_thread),
     }
 }
 
@@ -1746,34 +1786,48 @@ fn closing_a_split_socket_closer_ends_a_reader_blocked_on_the_socket() {
 }
 
 #[test]
-fn running_connect_workers_never_exceed_the_stream_cap_under_open_reset_pairs() {
-    let router_engine = ForwardStreamEngine::new(
-        ForwardStreamRole::Router,
-        Some(connect_test_end_that_blocks),
-    );
+fn a_stream_opened_while_every_connect_worker_is_busy_waits_in_the_connect_queue() {
+    let router_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_test_end_at_gate));
     let (viewer_link_stream, router_link_stream) = build_tcp_pair();
     let (_peer_reader, mut peer_writer) = build_link_halves(&viewer_link_stream);
     let _router_link_generation = claim_and_attach_link(&router_engine, &router_link_stream);
-    for stream_number in 0..1000u32 {
-        let stream_id = stream_number * 2 + 1;
+    let mut stream_id = 1;
+    for started_connect_count in 1..=MAX_STREAM_COUNT_PER_CONNECTION {
         peer_writer
             .send(&open_stream_frame(stream_id))
             .expect("send the open");
+        wait_until(|| GATED_CONNECT_STARTED_COUNT.load(Ordering::SeqCst) == started_connect_count);
         peer_writer
             .send(&ForwardControlFrame::ResetStream { stream_id })
             .expect("send the reset");
+        stream_id += 2;
     }
-    let mut running_connect_worker_count = 0;
+    peer_writer
+        .send(&open_stream_frame(stream_id))
+        .expect("send the open past the busy workers");
     wait_until(|| {
-        running_connect_worker_count =
-            lock_stream_table(&router_engine.shared_table).running_connect_worker_count;
-        running_connect_worker_count == MAX_STREAM_COUNT_PER_CONNECTION
+        let table = lock_stream_table(&router_engine.shared_table);
+        table.stream_by_id.len() == 1 && table.stream_by_id.contains_key(&stream_id)
     });
+    {
+        let table = lock_stream_table(&router_engine.shared_table);
+        assert_eq!(
+            table.running_connect_worker_count,
+            MAX_STREAM_COUNT_PER_CONNECTION
+        );
+        assert_eq!(table.connect_queue, VecDeque::from([stream_id]));
+    }
     assert_eq!(
-        running_connect_worker_count,
+        GATED_CONNECT_STARTED_COUNT.load(Ordering::SeqCst),
         MAX_STREAM_COUNT_PER_CONNECTION
     );
     router_engine.close_all();
+    let (is_released_lock, release_condvar) = &GATED_CONNECT_RELEASE;
+    *is_released_lock
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner()) = true;
+    release_condvar.notify_all();
 }
 
 #[test]

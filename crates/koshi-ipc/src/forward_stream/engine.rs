@@ -187,7 +187,7 @@ pub(super) struct StreamTable {
     role: ForwardStreamRole,
     pub(super) reserved_place_count: usize,
     next_viewer_stream_id: u64,
-    connect_queue: VecDeque<u32>,
+    pub(super) connect_queue: VecDeque<u32>,
     pub(super) running_connect_worker_count: usize,
     connect_stream_end: Option<ConnectStreamEndFunction>,
 }

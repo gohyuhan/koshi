@@ -335,9 +335,8 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
 
     let (engine_end_stream, viewer_program_stream) = build_tcp_pair();
     let stream_place = forward_connection.reserve_stream_place();
-    let stream_id = forward_connection
+    let stream_id = stream_place
         .open_stream(
-            stream_place,
             koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
                 host: "127.0.0.1".to_string(),
                 port: echo_port,
@@ -461,9 +460,8 @@ fn a_forward_place_with_no_stream_survives_a_return_and_opens_after_it() {
     viewer_program_stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set the read timeout");
-    let stream_id = forward_connection
+    let stream_id = stream_place
         .open_stream(
-            stream_place,
             koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
                 host: "127.0.0.1".to_string(),
                 port: echo_port,
@@ -500,8 +498,8 @@ fn dropping_a_forward_connection_ends_its_registration_on_the_router() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set the read timeout");
     let stream_id = forward_connection
+        .reserve_stream_place()
         .open_stream(
-            forward_connection.reserve_stream_place(),
             koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
                 host: "127.0.0.1".to_string(),
                 port: echo_port,
@@ -566,8 +564,8 @@ fn two_concurrent_returns_resume_once_and_the_other_finds_the_link_live() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set the read timeout");
     let stream_id = forward_connection
+        .reserve_stream_place()
         .open_stream(
-            forward_connection.reserve_stream_place(),
             koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
                 host: "127.0.0.1".to_string(),
                 port: echo_port,

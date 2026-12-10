@@ -11,7 +11,7 @@
 //! wire name list before it connects.
 
 use std::io;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use koshi_ipc::forward_stream::{
     classify_connect_error, ForwardConnectEnd, ForwardStreamEngine, StreamRefusal, StreamSocket,
 };
 use koshi_ipc::remote_tokens::is_token_hash_matching;
-use koshi_ipc::transport::CONNECT_WAIT_DURATION;
+use koshi_ipc::transport::{connect_tcp_stream, CONNECT_WAIT_DURATION};
 
 /// How many away forward connections one grant holds at once: 8. A ninth
 /// going away ends the one away longest.
@@ -220,7 +220,7 @@ fn connect_tcp_end(host: &str, port: u16) -> Result<StreamSocket, StreamRefusal>
     };
     let mut last_connect_error: Option<io::Error> = None;
     for socket_address in std::iter::once(first_socket_address).chain(socket_addresses) {
-        match TcpStream::connect_timeout(&socket_address, CONNECT_WAIT_DURATION) {
+        match connect_tcp_stream(&socket_address, CONNECT_WAIT_DURATION) {
             Ok(stream) => return Ok(StreamSocket::from_tcp_stream(stream)),
             Err(connect_error) => last_connect_error = Some(connect_error),
         }
