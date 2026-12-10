@@ -204,15 +204,27 @@ pub struct WriterHandoff {
     is_frame_owed: Mutex<bool>,
 }
 
-/// One write for the terminal a client runs in: a whole `OSC 52` sequence,
-/// and the clipboard targets it sets.
+/// One write for the terminal a client runs in: a whole escape sequence the
+/// bus hands to that terminal as host-write bytes.
 #[derive(Debug, Clone)]
 pub(crate) struct HostWrite {
-    /// The clipboard targets the sequence sets, in byte order: targets `pc`
-    /// are kept as `cp`.
-    sorted_clipboard_targets: Vec<u8>,
+    /// What the write is.
+    kind: HostWriteKind,
     /// The whole sequence.
     host_write_bytes: Vec<u8>,
+}
+
+/// What a [`HostWrite`] is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostWriteKind {
+    /// An `OSC 52` clipboard copy setting `sorted_clipboard_targets`, in byte
+    /// order: targets `pc` are kept as `cp`.
+    ClipboardCopy {
+        /// The clipboard targets the sequence sets, in byte order.
+        sorted_clipboard_targets: Vec<u8>,
+    },
+    /// A program notification relayed to the terminal.
+    ProgramNotification,
 }
 
 impl HostWrite {
@@ -226,8 +238,37 @@ impl HostWrite {
         let mut sorted_clipboard_targets = clipboard_targets.as_bytes().to_vec();
         sorted_clipboard_targets.sort_unstable();
         HostWrite {
-            sorted_clipboard_targets,
+            kind: HostWriteKind::ClipboardCopy {
+                sorted_clipboard_targets,
+            },
             host_write_bytes: encode_osc52_copy(clipboard_targets, copied_bytes),
+        }
+    }
+
+    /// The program notification sequence `host_write_bytes`.
+    ///
+    /// Example: `b"\x1b]9;done\x1b\\"` gives a write holding those bytes.
+    #[must_use]
+    pub(crate) fn from_program_notification(host_write_bytes: Vec<u8>) -> HostWrite {
+        HostWrite {
+            kind: HostWriteKind::ProgramNotification,
+            host_write_bytes,
+        }
+    }
+
+    /// Whether this write and `other_write` are clipboard copies setting the
+    /// same targets.
+    fn is_clipboard_copy_for_same_targets(&self, other_write: &HostWrite) -> bool {
+        match (&self.kind, &other_write.kind) {
+            (
+                HostWriteKind::ClipboardCopy {
+                    sorted_clipboard_targets: own_targets,
+                },
+                HostWriteKind::ClipboardCopy {
+                    sorted_clipboard_targets: other_targets,
+                },
+            ) => own_targets == other_targets,
+            _ => false,
         }
     }
 }
@@ -874,23 +915,24 @@ impl EventBus {
     }
 
     /// Add `host_write` behind the host writes that wait for the terminal
-    /// subscriber `subscriber_id`'s client runs in, live or desynced alike. Each
-    /// waiting host write that sets the same clipboard targets, in any order,
-    /// is removed first: `pc` and `cp` are the same targets, and `c` and `pc`
-    /// are not. Then, when no wake is on its queue, put one
-    /// [`Delivery::HostWrite`] there to wake the thread that writes the
-    /// client's connection. A full queue drops that wake and changes no
+    /// subscriber `subscriber_id`'s client runs in, live or desynced alike. A
+    /// waiting clipboard copy that sets the same clipboard targets, in any
+    /// order, is removed first: `pc` and `cp` are the same targets, and `c`
+    /// and `pc` are not. A program notification replaces no waiting write,
+    /// and no waiting write replaces it. Then, when no wake is on its queue,
+    /// put one [`Delivery::HostWrite`] there to wake the thread that writes
+    /// the client's connection. A full queue drops that wake and changes no
     /// delivery state: the thread takes the waiting host writes before the
     /// next delivery it reads.
     ///
-    /// When host writes that set other clipboard targets wait, and their bytes
+    /// When host writes the new write does not replace wait, and their bytes
     /// and the bytes of `host_write` together are more than
     /// [`MAX_HOST_WRITE_BYTE_COUNT`], `host_write` is refused: no waiting host
     /// write changes, no wake is queued, and a warning is logged. Example:
     /// while a 7 MiB sequence for `c` waits, a 7 MiB sequence for `p` is
     /// refused, and a 7 MiB sequence for `c` replaces the one that waits. A
     /// sequence longer than [`MAX_HOST_WRITE_BYTE_COUNT`] waits when no host
-    /// write that sets other clipboard targets waits.
+    /// write it does not replace waits.
     ///
     /// Returns `true` once `host_write` waits. Returns `false`, and adds
     /// nothing, when `subscriber_id` is not registered, awaits its client's
@@ -925,8 +967,7 @@ impl EventBus {
             let kept_byte_count: usize = waiting_host_writes
                 .iter()
                 .filter(|waiting_host_write| {
-                    waiting_host_write.sorted_clipboard_targets
-                        != host_write.sorted_clipboard_targets
+                    !host_write.is_clipboard_copy_for_same_targets(waiting_host_write)
                 })
                 .map(|waiting_host_write| waiting_host_write.host_write_bytes.len())
                 .sum();
@@ -942,7 +983,7 @@ impl EventBus {
                 return false;
             }
             waiting_host_writes.retain(|waiting_host_write| {
-                waiting_host_write.sorted_clipboard_targets != host_write.sorted_clipboard_targets
+                !host_write.is_clipboard_copy_for_same_targets(waiting_host_write)
             });
             waiting_host_writes.push(host_write.clone());
         }

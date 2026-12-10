@@ -62,12 +62,13 @@ use crate::parser::{
     parse_supported_schema_version, set_parsed_field, ParseProblems,
 };
 use crate::types::{
-    ToastPosition, WheelScroll, HIGHEST_MAX_LOG_FILE_SIZE_IN_MB, HIGHEST_TOAST_DURATION_MS,
-    HIGHEST_UPLOAD_CLEANUP_DAYS, LOWEST_MAX_LOG_FILE_SIZE_IN_MB, LOWEST_TOAST_DURATION_MS,
-    LOWEST_UPLOAD_CLEANUP_DAYS, SCHEMA_VERSION,
+    RemoteServerConfig, ToastPosition, WheelScroll, HIGHEST_MAX_LOG_FILE_SIZE_IN_MB,
+    HIGHEST_TOAST_DURATION_MS, HIGHEST_UPLOAD_CLEANUP_DAYS, LOWEST_MAX_LOG_FILE_SIZE_IN_MB,
+    LOWEST_TOAST_DURATION_MS, LOWEST_UPLOAD_CLEANUP_DAYS, SCHEMA_VERSION,
 };
 
-/// The top-level node names. Each may appear at most once; an unknown name is
+/// The top-level node names. Each may appear at most once, except
+/// `remote-server`, which may appear once per server. An unknown name is
 /// matched against these for the `did you mean` hint.
 const APP_CONFIG_SECTION_NAMES: &[&str] = &[
     "version",
@@ -95,6 +96,7 @@ const APP_CONFIG_SECTION_NAMES: &[&str] = &[
     "pane-clipboard-writes",
     "attention",
     "file-transfer",
+    "remote-server",
 ];
 
 /// A parsed `koshi.kdl`.
@@ -169,6 +171,7 @@ pub(crate) fn parse_app_config_from_document(
         // refusal; a repeated field-partial section is a warning. The repeat
         // is not read, and the first stands.
         if APP_CONFIG_SECTION_NAMES.contains(&config_section_name)
+            && config_section_name != "remote-server"
             && !seen_config_section_names.insert(config_section_name)
         {
             if config_section_name == "version" || config_section_name == "update" {
@@ -333,6 +336,11 @@ pub(crate) fn parse_app_config_from_document(
                 partial_koshi_config.file_transfer =
                     Some(parse_file_transfer_config(config_node, &mut parse_problems));
             }
+            "remote-server" => parse_remote_server_config(
+                config_node,
+                &mut partial_koshi_config.remote_servers,
+                &mut parse_problems,
+            ),
             unknown_section_name => parse_problems.record_warning(
                 config_node.span(),
                 format!(
@@ -672,6 +680,13 @@ fn parse_notification_config(
                 field_node,
                 parse_problems,
             ),
+            "system-notifications" => set_parsed_field(
+                &mut partial_notification_config.should_show_system_notifications,
+                parse_boolean_kdl_value(field_node),
+                "notifications",
+                field_node,
+                parse_problems,
+            ),
             "toast-position" => set_parsed_field(
                 &mut partial_notification_config.toast_position,
                 parse_toast_position(field_node),
@@ -698,6 +713,7 @@ fn parse_notification_config(
                         &[
                             "notifications.toast",
                             "notifications.attention-bell",
+                            "notifications.system-notifications",
                             "notifications.toast-position",
                             "notifications.toast-duration-ms",
                         ],
@@ -970,6 +986,96 @@ fn parse_file_transfer_config(
         }
     }
     partial_file_transfer_config
+}
+
+/// Reads one `remote-server "<server>" { … }` block and appends it to
+/// `remote_server_configs`: `allow-remote-actions`, a boolean. A block with
+/// no string argument, an empty argument, or a server an earlier block
+/// already names records a warning and appends nothing.
+///
+/// `remote-server "desk" { allow-remote-actions #true }` appends
+/// `RemoteServerConfig { server_reference: "desk", can_server_act_on_viewer:
+/// true }`. `remote-server { allow-remote-actions #true }` records
+/// ``ignored `remote-server`: expected a string``.
+fn parse_remote_server_config(
+    config_node: &KdlNode,
+    remote_server_configs: &mut Option<Vec<RemoteServerConfig>>,
+    parse_problems: &mut ParseProblems,
+) {
+    let server_reference = match config_node.entries() {
+        [argument_entry] if argument_entry.name().is_none() => {
+            match argument_entry.value().as_string() {
+                Some(server_reference_text) => {
+                    let trimmed_server_reference = server_reference_text.trim();
+                    if trimmed_server_reference.is_empty() {
+                        parse_problems.record_warning(
+                            config_node.span(),
+                            "ignored `remote-server`: must not be empty".to_string(),
+                        );
+                        return;
+                    }
+                    trimmed_server_reference.to_string()
+                }
+                None => {
+                    parse_problems.record_warning(
+                        config_node.span(),
+                        "ignored `remote-server`: expected a string".to_string(),
+                    );
+                    return;
+                }
+            }
+        }
+        _ => {
+            parse_problems.record_warning(
+                config_node.span(),
+                "ignored `remote-server`: expected a string".to_string(),
+            );
+            return;
+        }
+    };
+    if remote_server_configs
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|remote_server_config| remote_server_config.server_reference == server_reference)
+    {
+        parse_problems.record_warning(
+            config_node.span(),
+            format!("ignored duplicate `remote-server` section for `{server_reference}`"),
+        );
+        return;
+    }
+    let mut can_server_act_on_viewer: Option<bool> = None;
+    if let Some(section_children) = config_node.children() {
+        for field_node in section_children.nodes() {
+            let field_name = field_node.name().value();
+            match field_name {
+                "allow-remote-actions" => set_parsed_field(
+                    &mut can_server_act_on_viewer,
+                    parse_boolean_kdl_value(field_node),
+                    "remote-server",
+                    field_node,
+                    parse_problems,
+                ),
+                unknown_field_name => parse_problems.record_warning(
+                    field_node.span(),
+                    format!(
+                        "ignored {}",
+                        format_unknown_key(
+                            &format!("remote-server.{unknown_field_name}"),
+                            &["remote-server.allow-remote-actions"],
+                        )
+                    ),
+                ),
+            }
+        }
+    }
+    remote_server_configs
+        .get_or_insert_with(Vec::new)
+        .push(RemoteServerConfig {
+            server_reference,
+            can_server_act_on_viewer: can_server_act_on_viewer.unwrap_or(false),
+        });
 }
 
 /// Reads `upload-cleanup-days`: `#false` gives `None`, and an integer from

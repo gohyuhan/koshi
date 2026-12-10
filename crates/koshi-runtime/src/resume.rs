@@ -13,7 +13,7 @@
 //! [`ResumeHeader::resume_format`] numbers its shape: [`RESUME_FORMAT`] is what
 //! this build writes, [`RESUME_FORMAT_MIN`] the oldest it reads, and
 //! [`read_resume_body`] refuses anything outside that range. This build writes
-//! format 6 and converts formats 1 through 5 through adjacent migration steps
+//! format 7 and converts formats 1 through 6 through adjacent migration steps
 //! before it restores the body.
 //!
 //! Each pane's screen is one [`CarriedPaneState`]. An unreadable pane state is
@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use koshi_core::geometry::Size;
-use koshi_core::ids::{PaneId, SessionId, TabId};
+use koshi_core::ids::{ClientId, PaneId, SessionId, TabId};
 use koshi_core::process::{ExitStatus, PtySize};
 use koshi_session::session::state::Session;
 use koshi_storage::error::StorageError;
@@ -186,6 +186,10 @@ pub struct ResumeBody {
     /// `koshi download` binds to it again. Empty in a body converted from
     /// format 5 or older.
     pub download_offers: Vec<CarriedDownloadOffer>,
+    /// Each pane's last typist, by pane id. The next image drops an entry
+    /// whose pane or client the resumed session does not hold. Empty in a
+    /// body converted from format 6 or older.
+    pub last_typist_client_id_by_pane_id: HashMap<PaneId, ClientId>,
     /// `true` when the saved weights hold cell counts under the old resize
     /// offset key, and the session converts them once.
     #[serde(skip)]
@@ -286,6 +290,7 @@ struct EncodedResumeBody {
     saved_view_store: SavedViewStore,
     left_running_child_process_ids: Vec<u32>,
     download_offers: Vec<CarriedDownloadOffer>,
+    last_typist_client_id_by_pane_id: HashMap<PaneId, ClientId>,
 }
 
 fn deserialize_unique_sessions<'de, D>(
@@ -503,6 +508,7 @@ pub fn read_resume_body(
         saved_view_store: encoded_resume_body.saved_view_store,
         left_running_child_process_ids: encoded_resume_body.left_running_child_process_ids,
         download_offers: encoded_resume_body.download_offers,
+        last_typist_client_id_by_pane_id: encoded_resume_body.last_typist_client_id_by_pane_id,
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),
     })

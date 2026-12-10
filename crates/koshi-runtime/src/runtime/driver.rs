@@ -450,6 +450,7 @@ impl Server {
                 placement_preview_target,
                 painted_input_view,
                 is_viewer_local_input_mode_on,
+                viewer_consent,
                 response_sender,
             } => {
                 // The client and its subscription are registered together here:
@@ -474,6 +475,10 @@ impl Server {
                     (&attach_accepted, remote_attachment)
                 {
                     self.file_remote_attachment(attach_accepted.client_id, remote_attachment);
+                }
+                if let Some(attach_accepted) = &attach_accepted {
+                    self.viewer_consent_by_client_id
+                        .insert(attach_accepted.client_id, viewer_consent);
                 }
                 let _ = response_sender.send(attach_accepted);
             }
@@ -509,6 +514,10 @@ impl Server {
                 client_id,
                 is_viewer_local_input_mode_on,
             } => self.set_viewer_local_input_mode(client_id, is_viewer_local_input_mode_on),
+            RuntimeEvent::SetViewerConsent {
+                client_id,
+                viewer_consent,
+            } => self.set_viewer_consent(client_id, viewer_consent),
             RuntimeEvent::ConfirmPanePlacement {
                 client_id,
                 command_id,

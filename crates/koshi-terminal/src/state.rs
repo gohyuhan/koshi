@@ -80,6 +80,17 @@ enum ShellIntegrationState {
     Running,
 }
 
+/// The escape sequence a program's desktop notification arrived in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationSequence {
+    /// `OSC 9`.
+    Osc9,
+    /// `OSC 777 ; notify`.
+    Osc777,
+    /// `OSC 99`.
+    Osc99,
+}
+
 /// A fact a pane's program wrote in its output that koshi acts on outside the
 /// screen: an OSC 133 command marker, a bell, a desktop notification, the
 /// withdrawal of one, or a [`ProgramStatusFact`]. [`TerminalState`] keeps the
@@ -117,6 +128,8 @@ pub enum ProgramFact {
         /// The OSC 99 `i` key that names the notification, or `None` for OSC 9,
         /// OSC 777, and an OSC 99 notification with no `i`.
         notification_id: Option<String>,
+        /// The escape sequence the notification arrived in.
+        notification_sequence: NotificationSequence,
     },
     /// `OSC 99 ; i=<id> : p=close`: the program withdrew notification `<id>`.
     NotificationWithdrawn {

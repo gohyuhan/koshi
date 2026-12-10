@@ -163,7 +163,17 @@ impl Server {
                     title,
                     body,
                     notification_id,
+                    notification_sequence,
                 } => {
+                    self.relay_program_notification(
+                        pane_id,
+                        &title,
+                        &body,
+                        &notification_id,
+                        notification_sequence,
+                        read_instant,
+                        read_at,
+                    );
                     if !is_pane_watched {
                         raised_reason_kinds.extend(self.raise_pane_attention(
                             pane_id,
@@ -174,6 +184,7 @@ impl Server {
                     }
                 }
                 ProgramFact::NotificationWithdrawn { notification_id } => {
+                    self.relay_notification_withdrawal(pane_id, &notification_id, read_instant);
                     self.withdraw_pane_notification(pane_id, &notification_id);
                 }
                 ProgramFact::ProgramStatus(program_status_fact) => {

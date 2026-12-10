@@ -34,8 +34,9 @@ use crate::key::Leader;
 use crate::types::{
     AttentionConfig, ClientConfig, ColorPalette, CopyConfig, FileTransferConfig, KeybindingsConfig,
     LayoutDefaults, LoggingConfig, ModeBindings, ModeName, MouseConfig, NotificationConfig,
-    PaneClipboardWriteConfig, PaneConfig, RgbColor, ScrollbackLimits, ScrollbackView, ServerConfig,
-    TerminalConfig, ThemeConfig, ToastPosition, UpdateConfig, WheelScroll,
+    PaneClipboardWriteConfig, PaneConfig, RemoteServerConfig, RgbColor, ScrollbackLimits,
+    ScrollbackView, ServerConfig, TerminalConfig, ThemeConfig, ToastPosition, UpdateConfig,
+    WheelScroll,
 };
 
 /// Folds `config_layers` onto `base_server_config` in order and returns the
@@ -323,6 +324,9 @@ pub struct PartialKoshiConfig {
     pub attention: Option<PartialAttentionConfig>,
     /// File transfer overrides.
     pub file_transfer: Option<PartialFileTransferConfig>,
+    /// Remote server blocks. The outer `Option` is whether this layer sets
+    /// any block; the vector replaces the viewer's blocks whole.
+    pub remote_servers: Option<Vec<RemoteServerConfig>>,
 }
 
 impl PartialKoshiConfig {
@@ -432,6 +436,9 @@ impl PartialKoshiConfig {
         );
         if let Some(file_transfer) = self.file_transfer {
             file_transfer.apply_to_file_transfer_config(&mut client_config.file_transfer);
+        }
+        if let Some(remote_servers) = self.remote_servers {
+            client_config.remote_servers = remote_servers;
         }
     }
 
@@ -634,6 +641,9 @@ pub struct PartialNotificationConfig {
     pub should_show_toasts: Option<bool>,
     /// Whether a toast about a blocked program rings this viewer's terminal.
     pub should_ring_attention_bell: Option<bool>,
+    /// Whether a program's desktop notification reaches this viewer's own
+    /// terminal app.
+    pub should_show_system_notifications: Option<bool>,
     /// The corner of the pane area the toast sits in.
     pub toast_position: Option<ToastPosition>,
     /// How long a toast stays in place, in milliseconds.
@@ -649,6 +659,10 @@ impl PartialNotificationConfig {
         merge_override_field(
             &mut notification_config.should_ring_attention_bell,
             self.should_ring_attention_bell,
+        );
+        merge_override_field(
+            &mut notification_config.should_show_system_notifications,
+            self.should_show_system_notifications,
         );
         merge_override_field(&mut notification_config.toast_position, self.toast_position);
         merge_override_field(

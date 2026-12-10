@@ -10,7 +10,7 @@ use koshi_core::client::{is_same_shown_label, resolve_client_label};
 use koshi_core::geometry::PixelCellSize;
 use koshi_core::notification::NotificationSubject;
 use koshi_ipc::placement::PanePlacementPreviewTarget;
-use koshi_ipc::protocol::{ConnectionToken, PaintedInputView};
+use koshi_ipc::protocol::{ConnectionToken, PaintedInputView, ViewerConsent};
 
 use crate::runtime::event::AttachAccepted;
 use crate::runtime::presence_notice::{
@@ -255,6 +255,7 @@ impl Server {
         // arrive; a record awaiting its re-attach goes with no notice.
         let mut is_taking_over_waiting_record = false;
         let mut is_taking_over_attached_record = false;
+        let mut taken_over_typist_pane_ids: Vec<PaneId> = Vec::new();
         if let (None, Some(resume_token)) = (claimed_client_view, resume_token.as_ref()) {
             if let Some(previous_client_id) = self
                 .saved_view_store
@@ -265,6 +266,12 @@ impl Server {
                     .remove(&previous_client_id);
                 is_taking_over_waiting_record = !is_listed_as_peer;
                 is_taking_over_attached_record = is_listed_as_peer;
+                taken_over_typist_pane_ids = self
+                    .last_typist_client_id_by_pane_id
+                    .iter()
+                    .filter(|(_, typist_client_id)| **typist_client_id == previous_client_id)
+                    .map(|(pane_id, _)| *pane_id)
+                    .collect();
                 self.save_client_view(previous_client_id, attached_at);
                 self.remove_client_record(
                     previous_client_id,
@@ -336,6 +343,10 @@ impl Server {
                 active_tab_id,
                 &saved_view,
             ));
+        }
+        for taken_over_pane_id in taken_over_typist_pane_ids {
+            self.last_typist_client_id_by_pane_id
+                .insert(taken_over_pane_id, client_id);
         }
         if claimed_client_view.is_none() {
             if let Some(client) = self
@@ -1022,6 +1033,19 @@ impl Server {
         emitted_events
     }
 
+    /// Set what the server may do on the machine of the terminal `client_id`
+    /// runs in. A client with no consent record keeps no value and ignores
+    /// the change.
+    pub(crate) fn set_viewer_consent(
+        &mut self,
+        client_id: ClientId,
+        viewer_consent: ViewerConsent,
+    ) {
+        if let Some(consent_slot) = self.viewer_consent_by_client_id.get_mut(&client_id) {
+            *consent_slot = viewer_consent;
+        }
+    }
+
     /// Release every mouse button the client `client_id` holds
     /// ([`release_client_mouse_buttons`](Self::release_client_mouse_buttons)),
     /// drop the transfer ticket and grant filed for it, answer every viewer action
@@ -1074,8 +1098,9 @@ impl Server {
             self.note_departed_client_offers_away(client_id, SystemTime::now());
         }
         self.remote_attachment_by_client_id.remove(&client_id);
-        self.last_input_client_id_by_pane_id
-            .retain(|_, last_input_client_id| *last_input_client_id != client_id);
+        self.viewer_consent_by_client_id.remove(&client_id);
+        self.last_typist_client_id_by_pane_id
+            .retain(|_, typist_client_id| *typist_client_id != client_id);
         // A detach for a client no session holds is dropped.
         let session = self.get_session_for_client_mut(client_id)?;
         let session_id = session.session_id;

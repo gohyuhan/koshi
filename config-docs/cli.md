@@ -1807,8 +1807,11 @@ OS ([koshi.md](koshi.md#file-transfer)).
 1. Each path must be a file or a folder. A relative path starts in the
    folder the command runs in.
 2. `--client <id>` names the terminal that receives. Without it, the
-   terminal whose input last reached the pane receives. If no terminal typed
-   in the pane, the only terminal that can receive receives.
+   terminal that last typed in the pane receives. Keys, pasted text, and a
+   key binding that writes to the pane count as typing. A mouse report or a
+   scroll does not count. Example: alice typed `make` in pane 3 and bob only
+   scrolled it: the download goes to alice. If no terminal typed in the pane,
+   the only terminal that can receive receives.
 3. A terminal of the account that runs the session gets no copy. The verb
    prints `report.pdf is already on this machine: /home/user/report.pdf`
    and exits 0.

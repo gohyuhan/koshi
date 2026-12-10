@@ -204,6 +204,12 @@ goes to a file or a pipe writes no bell. Example: `codex` reports `blocked` in
 a pane of a tab you do not view. The toast slides in, and your terminal beeps
 once.
 
+With `system-notifications #true`, a program's desktop notification reaches
+this terminal app, which shows it as a system notification. The notification
+goes to the terminal of the person who last typed in that pane. Example:
+`notifications { system-notifications #true }` lets a build that prints
+`OSC 777 ; notify ; Build ; done` show a system notification on this terminal.
+
 A value the key does not accept is skipped with a warning, and the key keeps
 the value it had.
 
@@ -215,6 +221,7 @@ there for 5 s.
 |---|---|---|---|
 | `toast` | boolean — show a toast for each new notification | `#true` | ≥ 0.6.0 |
 | `attention-bell` | boolean — write one BEL to this terminal when a toast about a blocked program starts to show, at most once a second | `#true` | ≥ 0.7.0 |
+| `system-notifications` | boolean — pass a program's desktop notification (OSC 9, OSC 777 `notify`, OSC 99) from a pane you typed in last to this terminal app, which shows it as a system notification | `#false` | ≥ 0.8.0 |
 | `toast-position` | `"top-right"`, `"top-left"`, `"bottom-right"` or `"bottom-left"` — the corner of the pane area the toast sits in | `"top-right"` | ≥ 0.6.0 |
 | `toast-duration-ms` | integer, `1000` to `60000` — how long a toast stays in place, in milliseconds | `3000` | ≥ 0.6.0 |
 
@@ -406,6 +413,43 @@ parse when a pass runs, that pass deletes no finished upload.
 | `ask-before-download` | boolean — ask before a file that a pane offers downloads to this machine | `#true` | ≥ 0.7.0 |
 | `download-folder` | string — absolute folder that downloads land in | the OS download folder | ≥ 0.7.0 |
 | `upload-cleanup-days` | integer, `1` to `36500`, or `#false` — days an upload stays on the session machine | `30` | ≥ 0.7.0 |
+
+## `remote-server`
+
+The terminal you are sitting at reads a `remote-server "<server>"` block for
+each saved server. You may write any number of blocks. Each block names one
+saved server by its name, or by its address when the saved server has no name.
+`allow-remote-actions` says whether a program in a pane of that server may act
+on the machine of this terminal. A terminal on another machine shows a
+program's notification only when `allow-remote-actions #true` for that server
+and `system-notifications #true` ([`notifications`](#notifications)) are both
+set. A terminal on the session machine needs `system-notifications #true`
+alone.
+
+```kdl
+remote-server "desk" {
+    allow-remote-actions #true
+}
+```
+
+A program in a pane sends a desktop notification with `OSC 9`, `OSC 777`
+`notify`, or `OSC 99`. Each of the three reaches this terminal from a session
+on each system. The terminal that shows the notification is the terminal of
+the person who last typed in that pane. A program that calls `notify-send`,
+`osascript`, or a toast API does not reach this terminal. That call runs on
+the session machine and shows on the session machine. Linux uses the D-Bus
+notification service there. macOS runs
+`osascript -e 'display notification …'`. Windows shows a toast.
+
+A block with no string argument is ignored with a warning, such as
+``ignored `remote-server`: expected a string``. A second block that names the
+same server is ignored with a warning. An unknown key in a block is ignored
+with a warning. A change applies at once to each server this terminal
+connects to next, and to each connection this terminal already holds.
+
+| Key | Value / type | Default | Since |
+|---|---|---|---|
+| `allow-remote-actions` | boolean — let a program in a pane of this server act on this machine | `#false` | ≥ 0.8.0 |
 
 ## `pane-clipboard-writes`
 
@@ -1226,8 +1270,8 @@ same machine. Neither key turns the other on.
 ## Full example
 
 This shows every app setting. Fixed values match defaults. `default-shell`,
-`remote-listen`, `shared-sessions-dir` and `download-folder` are commented
-out — they have no fixed default. `default-shell` comes from `$SHELL` or
+`remote-listen`, `shared-sessions-dir`, `download-folder` and `remote-server`
+are commented out — they have no fixed default. `default-shell` comes from `$SHELL` or
 `%COMSPEC%`, `remote-listen` is unset, the shared sessions directory is
 `/tmp/koshi`, and downloads land in the OS download folder.
 
@@ -1277,6 +1321,7 @@ copy {
 notifications {
     toast #true
     attention-bell #true
+    system-notifications #false
     toast-position "top-right"
     toast-duration-ms 3000
 }
@@ -1301,6 +1346,10 @@ file-transfer {
     // download-folder "/home/user/Downloads"  // optional override
     upload-cleanup-days 30
 }
+
+// remote-server "desk" {
+//     allow-remote-actions #false
+// }
 
 terminal {
     term "xterm-256color"

@@ -574,6 +574,7 @@ pub(super) fn migrate_resume_body(
         saved_view_store,
         left_running_child_process_ids,
         download_offers: Vec::new(),
+        last_typist_client_id_by_pane_id: HashMap::new(),
         has_resize_offsets_in_cells,
         saved_tab_size_by_tab_id,
     })

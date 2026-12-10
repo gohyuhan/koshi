@@ -547,6 +547,10 @@ fn an_attach_paces_its_client_at_the_frame_rate_the_attach_names() {
         placement_preview_target: None,
         painted_input_view: None,
         is_viewer_local_input_mode_on: false,
+        viewer_consent: koshi_ipc::protocol::ViewerConsent {
+            can_server_act_on_viewer: false,
+            should_show_system_notifications: false,
+        },
     });
     let attach_accepted = attach_response_receiver
         .try_recv()
@@ -2410,6 +2414,10 @@ fn attach_client_naming_painted_input_view(
         placement_preview_target: None,
         painted_input_view,
         is_viewer_local_input_mode_on: false,
+        viewer_consent: koshi_ipc::protocol::ViewerConsent {
+            can_server_act_on_viewer: false,
+            should_show_system_notifications: false,
+        },
         response_sender: attach_response_sender,
     });
     attach_response_receiver

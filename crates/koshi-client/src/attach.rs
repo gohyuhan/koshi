@@ -183,6 +183,7 @@ use crate::mouse::MouseAction;
 use crate::PlacementInputAction;
 use crate::{compute_core_pane_area, Client, LinkStatus, PlacementTargetOutcome};
 use koshi_config::layer::PartialKoshiConfig;
+use koshi_config::types::RemoteServerConfig;
 use koshi_core::action::{ActionReference, ClientActionKind};
 use koshi_core::attention::HeldPane;
 use koshi_core::command::{
@@ -207,8 +208,9 @@ use koshi_ipc::image_chunk::ImageChunkFrame;
 use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::{
     ClientActionRefusal, ConnectionToken, FiredAction, IncomingResponse, IpcRequest,
-    IpcRequestKind, IpcResult, PaintedInputView, WireMouseAction,
+    IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent, WireMouseAction,
 };
+use koshi_ipc::remote_servers::SavedServer;
 use koshi_ipc::remote_wire::RemoteSessionRow;
 use koshi_ipc::router::{
     resolve_router_endpoint_path, RouterRequestKind, RouterResult, SessionAddress, SessionSelector,
@@ -2394,6 +2396,9 @@ struct Uplink {
     /// Whether this link last said that the client keeps its keys in a local
     /// input mode, in its Attach or in its last `SetViewerLocalInputMode`.
     sent_is_viewer_local_input_mode_on: bool,
+    /// Whether this link last said the session may act on this machine, in
+    /// its Attach or in its last `SetViewerConsent`.
+    sent_viewer_consent: ViewerConsent,
     /// The terminal focus this link last reported in a `TerminalFocus`, or
     /// `None` when it reported none.
     sent_is_terminal_focused: Option<bool>,
@@ -2497,20 +2502,23 @@ impl Uplink {
     /// Point the uplink at `uplink_writer`, a new connection to the session:
     /// each request the loop sends goes there, numbered from
     /// [`FIRST_POST_ATTACH_REQUEST_ID`]. The placement
-    /// target and the local input mode this link last named become
-    /// `sent_placement_preview_target` and `sent_is_viewer_local_input_mode_on`,
-    /// the ones the new connection's Attach named, and the link has reported
-    /// no terminal focus. The action table stays.
+    /// target, the local input mode and the machine-action consent this link
+    /// last named become `sent_placement_preview_target`,
+    /// `sent_is_viewer_local_input_mode_on` and `sent_viewer_consent`, the
+    /// ones the new connection's Attach named, and the link has reported no
+    /// terminal focus. The action table stays.
     fn start_connection(
         &mut self,
         uplink_writer: UplinkWriter,
         sent_placement_preview_target: Option<PanePlacementPreviewTarget>,
         sent_is_viewer_local_input_mode_on: bool,
+        sent_viewer_consent: ViewerConsent,
     ) {
         self.uplink_writer = Some(uplink_writer);
         self.next_request_id = FIRST_POST_ATTACH_REQUEST_ID;
         self.sent_placement_preview_target = sent_placement_preview_target;
         self.sent_is_viewer_local_input_mode_on = sent_is_viewer_local_input_mode_on;
+        self.sent_viewer_consent = sent_viewer_consent;
         self.sent_is_terminal_focused = None;
     }
 
@@ -2574,6 +2582,17 @@ impl Uplink {
             is_viewer_local_input_mode_on,
         });
         self.sent_is_viewer_local_input_mode_on = is_viewer_local_input_mode_on;
+    }
+
+    /// Say what the session may do on this machine (`SetViewerConsent`)
+    /// when `viewer_consent` differs from what this link said last. Sends
+    /// nothing when they are equal.
+    fn send_viewer_consent(&mut self, viewer_consent: ViewerConsent) {
+        if self.sent_viewer_consent == viewer_consent {
+            return;
+        }
+        self.send_request(IpcRequestKind::SetViewerConsent { viewer_consent });
+        self.sent_viewer_consent = viewer_consent;
     }
 
     /// Queue `command` under `command_id`, issued by `client`'s key binding,
@@ -2985,6 +3004,8 @@ struct JoinedSession {
     /// transfer connections while the attach lives. `None` on a connection to
     /// a session on this machine.
     transfer_ticket: Option<ConnectionToken>,
+    /// The exact consent this connection's Attach carried.
+    attach_viewer_consent: ViewerConsent,
 }
 
 /// What a session answered to this client's Attach.
@@ -3538,6 +3559,8 @@ fn attach_once(
         cell_size_query.get_current_cell_size(),
         shared_sessions_base_directory.as_deref(),
         client_config.remote_link_timeout_ms,
+        &client_config.remote_servers,
+        client_config.notifications.should_show_system_notifications,
     )?;
     let client_id = joined_session.attach_answer.client_id;
     initialize_session_log(
@@ -3604,6 +3627,7 @@ fn attach_once(
                 held_panes,
             },
         transfer_ticket,
+        attach_viewer_consent,
     } = joined_session_guard.release_joined_session();
     if should_read_input {
         spawn_input_relay(input_receiver, incoming_sender.clone());
@@ -3673,6 +3697,7 @@ fn attach_once(
         next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
         sent_placement_preview_target: None,
         sent_is_viewer_local_input_mode_on: false,
+        sent_viewer_consent: attach_viewer_consent,
         sent_is_terminal_focused: None,
         session_name: session_id.to_string(),
         is_linked: true,
@@ -3682,6 +3707,14 @@ fn attach_once(
         paste_upload: PasteUpload::from_destination(upload_destination, incoming_sender.clone()),
         pane_download: PaneDownload::from_remote_session(remote_session, incoming_sender.clone()),
     };
+    uplink.send_viewer_consent(compute_viewer_consent_for_home(
+        home,
+        &client.get_client_config().remote_servers,
+        client
+            .get_client_config()
+            .notifications
+            .should_show_system_notifications,
+    ));
     // Every frame is drawn at the client's viewport size, read here and on
     // each resize event. A terminal that reports no size, which is what a
     // `koshi attach` with redirected output finds, draws at
@@ -4251,6 +4284,15 @@ fn run_attachment<B: Backend, W: Write>(
                 }
                 Incoming::ConfigFilesRead(config_files_read) => {
                     viewer_config_watch::apply_config_files_read(client, *config_files_read);
+                    let viewer_consent = compute_viewer_consent_for_home(
+                        home,
+                        &client.get_client_config().remote_servers,
+                        client
+                            .get_client_config()
+                            .notifications
+                            .should_show_system_notifications,
+                    );
+                    uplink.send_viewer_consent(viewer_consent);
                 }
                 // The pass ends with the refresh that paints the result.
                 Incoming::ImageOutputReady => {}
@@ -4281,6 +4323,11 @@ fn run_attachment<B: Backend, W: Write>(
                     let rejoin_home = home.clone();
                     let rejoin_connection_token = connection_token.clone();
                     let rejoin_resume_token = resume_token.clone();
+                    let rejoin_remote_servers = client.get_client_config().remote_servers.clone();
+                    let rejoin_should_show_system_notifications = client
+                        .get_client_config()
+                        .notifications
+                        .should_show_system_notifications;
                     let cell_size = cell_size_query.get_current_cell_size();
                     (
                         LinkRecovery::RestartRejoin {
@@ -4298,6 +4345,8 @@ fn run_attachment<B: Backend, W: Write>(
                                 placement_preview_target,
                                 painted_input_view,
                                 is_viewer_local_input_mode_on,
+                                &rejoin_remote_servers,
+                                rejoin_should_show_system_notifications,
                                 remote_link_timeout_ms,
                             ) {
                                 Ok(joined_session) => RejoinAnswer::Joined(Box::new(
@@ -4315,6 +4364,11 @@ fn run_attachment<B: Backend, W: Write>(
                 {
                     let redial_server_address = server_address.clone();
                     let redial_resume_token = resume_token.clone();
+                    let redial_remote_servers = client.get_client_config().remote_servers.clone();
+                    let redial_should_show_system_notifications = client
+                        .get_client_config()
+                        .notifications
+                        .should_show_system_notifications;
                     let cell_size = cell_size_query.get_current_cell_size();
                     (
                         LinkRecovery::Redial(RedialSchedule::from_link_drop_at(Instant::now())),
@@ -4329,6 +4383,8 @@ fn run_attachment<B: Backend, W: Write>(
                                 placement_preview_target,
                                 painted_input_view,
                                 is_viewer_local_input_mode_on,
+                                &redial_remote_servers,
+                                redial_should_show_system_notifications,
                                 remote_link_timeout_ms,
                                 None,
                             ))
@@ -4400,7 +4456,16 @@ fn run_attachment<B: Backend, W: Write>(
                 spawn_uplink_writer(joined_session.writer),
                 placement_preview_target,
                 is_viewer_local_input_mode_on,
+                joined_session.attach_viewer_consent,
             );
+            uplink.send_viewer_consent(compute_viewer_consent_for_home(
+                home,
+                &client.get_client_config().remote_servers,
+                client
+                    .get_client_config()
+                    .notifications
+                    .should_show_system_notifications,
+            ));
             let locally_measured_cell_size = terminal::read_local_cell_size();
             report_terminal_size_with_cell_size(
                 client,
@@ -4585,6 +4650,7 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
 /// client back when it still holds the record, no attach has claimed the
 /// record since the swap, and the token proves the claim, and mints a new
 /// client otherwise: the claim never makes the dial fail.
+#[allow(clippy::too_many_arguments)]
 fn dial_session(
     home: &Home,
     session_selector: &SessionSelector,
@@ -4593,6 +4659,8 @@ fn dial_session(
     cell_size: Option<PixelCellSize>,
     shared_sessions_base_directory: Option<&Path>,
     remote_link_timeout_ms: u32,
+    remote_servers: &[RemoteServerConfig],
+    should_show_system_notifications: bool,
 ) -> Result<JoinedSession, CliError> {
     let resume_client_id = rejoin_claim.map(|rejoin_claim| rejoin_claim.client_id);
     let resume_token = rejoin_claim.map(|rejoin_claim| &rejoin_claim.resume_token);
@@ -4630,6 +4698,10 @@ fn dial_session(
                         None,
                         None,
                         false,
+                        ViewerConsent {
+                            can_server_act_on_viewer: false,
+                            should_show_system_notifications,
+                        },
                         None,
                     )?;
                     Ok(JoinedSession {
@@ -4638,6 +4710,10 @@ fn dial_session(
                         connection_token: endpoint.connection_token.clone(),
                         attach_answer,
                         transfer_ticket: None,
+                        attach_viewer_consent: ViewerConsent {
+                            can_server_act_on_viewer: false,
+                            should_show_system_notifications,
+                        },
                     })
                 },
             )
@@ -4655,12 +4731,71 @@ fn dial_session(
                     None,
                     None,
                     false,
+                    remote_servers,
+                    should_show_system_notifications,
                     remote_link_timeout_ms,
                     Some(&mut dial_progress_line),
                 )
             })
             .map_err(CliError::from)
         }
+    }
+}
+
+/// The block of `remote_servers` naming `saved_server`: its
+/// `server_reference` equals the server's name, or its address when the
+/// server has no name.
+fn find_remote_server_config<'a>(
+    remote_servers: &'a [RemoteServerConfig],
+    saved_server: &SavedServer,
+) -> Option<&'a RemoteServerConfig> {
+    let server_reference = saved_server
+        .server_name
+        .as_deref()
+        .unwrap_or(&saved_server.server_address);
+    remote_servers
+        .iter()
+        .find(|remote_server_config| remote_server_config.server_reference == server_reference)
+}
+
+/// Whether a program in a pane of the saved server at `server_address` may
+/// act on this machine, and whether system notifications show here: the
+/// matching block's `can_server_act_on_viewer` (or `false` when no block
+/// matches or the store does not read) and `should_show_system_notifications`.
+fn compute_viewer_consent(
+    remote_servers: &[RemoteServerConfig],
+    should_show_system_notifications: bool,
+    server_address: &str,
+) -> ViewerConsent {
+    let can_server_act_on_viewer = match remote_client::find_saved_server_at_address(server_address)
+    {
+        Ok(saved_server) => find_remote_server_config(remote_servers, &saved_server)
+            .is_some_and(|remote_server_config| remote_server_config.can_server_act_on_viewer),
+        Err(_) => false,
+    };
+    ViewerConsent {
+        can_server_act_on_viewer,
+        should_show_system_notifications,
+    }
+}
+
+/// [`compute_viewer_consent`] for the attachment's `home`: a local attach
+/// allows nothing on this machine.
+fn compute_viewer_consent_for_home(
+    home: &Home,
+    remote_servers: &[RemoteServerConfig],
+    should_show_system_notifications: bool,
+) -> ViewerConsent {
+    match home {
+        Home::Remote { server_address } => compute_viewer_consent(
+            remote_servers,
+            should_show_system_notifications,
+            server_address,
+        ),
+        Home::Local { .. } => ViewerConsent {
+            can_server_act_on_viewer: false,
+            should_show_system_notifications,
+        },
     }
 }
 
@@ -4704,6 +4839,8 @@ fn dial_remote(
     placement_preview_target: Option<PanePlacementPreviewTarget>,
     painted_input_view: Option<PaintedInputView>,
     is_viewer_local_input_mode_on: bool,
+    remote_servers: &[RemoteServerConfig],
+    should_show_system_notifications: bool,
     remote_link_timeout_ms: u32,
     mut dial_progress_line: Option<&mut ProgressLine>,
 ) -> Result<JoinedSession, DialError> {
@@ -4723,6 +4860,11 @@ fn dial_remote(
     if let Some(dial_progress_line) = dial_progress_line {
         dial_progress_line.show_text(&format_dial_stage_text(DialStage::Attaching));
     }
+    let viewer_consent = ViewerConsent {
+        can_server_act_on_viewer: find_remote_server_config(remote_servers, &saved_server)
+            .is_some_and(|remote_server_config| remote_server_config.can_server_act_on_viewer),
+        should_show_system_notifications,
+    };
     join_remote_session(
         remote_link,
         &saved_server.server_address,
@@ -4735,6 +4877,7 @@ fn dial_remote(
         placement_preview_target,
         painted_input_view,
         is_viewer_local_input_mode_on,
+        viewer_consent,
         remote_link_timeout_ms,
     )
 }
@@ -4802,6 +4945,7 @@ fn join_remote_session(
     placement_preview_target: Option<PanePlacementPreviewTarget>,
     painted_input_view: Option<PaintedInputView>,
     is_viewer_local_input_mode_on: bool,
+    viewer_consent: ViewerConsent,
     remote_link_timeout_ms: u32,
 ) -> Result<JoinedSession, DialError> {
     let link_timeout = Duration::from_millis(u64::from(remote_link_timeout_ms));
@@ -4818,6 +4962,7 @@ fn join_remote_session(
             placement_preview_target,
             painted_input_view,
             is_viewer_local_input_mode_on,
+            viewer_consent,
         ))
         .map_err(build_link_failure)?;
     let forwarded_hello_answer =
@@ -4866,6 +5011,7 @@ fn join_remote_session(
         connection_token,
         attach_answer,
         transfer_ticket: forwarded_hello_answer.transfer_ticket,
+        attach_viewer_consent: viewer_consent,
     })
 }
 
@@ -5007,6 +5153,8 @@ fn reconnect_after_restart(
     placement_preview_target: Option<PanePlacementPreviewTarget>,
     painted_input_view: Option<PaintedInputView>,
     is_viewer_local_input_mode_on: bool,
+    remote_servers: &[RemoteServerConfig],
+    should_show_system_notifications: bool,
     remote_link_timeout_ms: u32,
 ) -> Result<JoinedSession, AttachmentEnding> {
     let restart_deadline = Instant::now() + RESTART_WINDOW_DURATION;
@@ -5031,6 +5179,7 @@ fn reconnect_after_restart(
                 placement_preview_target,
                 painted_input_view,
                 is_viewer_local_input_mode_on,
+                should_show_system_notifications,
             );
             if rejoin_result.as_ref().is_err_and(|rejoin_ending| {
                 matches!(
@@ -5068,6 +5217,8 @@ fn reconnect_after_restart(
                     placement_preview_target,
                     painted_input_view,
                     is_viewer_local_input_mode_on,
+                    remote_servers,
+                    should_show_system_notifications,
                     remote_link_timeout_ms,
                     None,
                 )
@@ -6251,6 +6402,7 @@ fn join_session(
     placement_preview_target: Option<PanePlacementPreviewTarget>,
     painted_input_view: Option<PaintedInputView>,
     is_viewer_local_input_mode_on: bool,
+    viewer_consent: ViewerConsent,
     commit_timeout: Option<Duration>,
 ) -> Result<SessionAttachAnswer, DialError> {
     let hello = IpcRequest {
@@ -6268,6 +6420,7 @@ fn join_session(
             placement_preview_target,
             painted_input_view,
             is_viewer_local_input_mode_on,
+            viewer_consent,
         ))
         .map_err(build_link_failure)?;
 
@@ -6331,6 +6484,7 @@ fn build_attach_prepare_request(
     placement_preview_target: Option<PanePlacementPreviewTarget>,
     painted_input_view: Option<PaintedInputView>,
     is_viewer_local_input_mode_on: bool,
+    viewer_consent: ViewerConsent,
 ) -> IpcRequest {
     let viewport_size = get_terminal_viewport_size();
     IpcRequest {
@@ -6349,6 +6503,7 @@ fn build_attach_prepare_request(
             placement_preview_target,
             painted_input_view,
             is_viewer_local_input_mode_on,
+            viewer_consent,
         })),
     }
 }
@@ -6465,7 +6620,12 @@ fn rejoin_session(
     placement_preview_target: Option<PanePlacementPreviewTarget>,
     painted_input_view: Option<PaintedInputView>,
     is_viewer_local_input_mode_on: bool,
+    should_show_system_notifications: bool,
 ) -> Result<JoinedSession, AttachmentEnding> {
+    let viewer_consent = ViewerConsent {
+        can_server_act_on_viewer: false,
+        should_show_system_notifications,
+    };
     if connection_token.expose_secret().is_empty() {
         tracing::warn!(
             %session_id,
@@ -6504,6 +6664,7 @@ fn rejoin_session(
             placement_preview_target,
             painted_input_view,
             is_viewer_local_input_mode_on,
+            viewer_consent,
             Some(RESTART_WINDOW_DURATION),
         );
         let attach_answer = match join_result {
@@ -6541,6 +6702,7 @@ fn rejoin_session(
             connection_token: endpoint.connection_token,
             attach_answer,
             transfer_ticket: None,
+            attach_viewer_consent: viewer_consent,
         });
     }
 }

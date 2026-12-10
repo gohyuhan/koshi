@@ -1447,7 +1447,12 @@ fn a_host_write_is_its_osc52_sequence_and_the_targets_it_sets_in_byte_order() {
     let host_write = HostWrite::from_clipboard_copy("pc", b"hello");
 
     assert_eq!(host_write.host_write_bytes, b"\x1b]52;pc;aGVsbG8=\x07");
-    assert_eq!(host_write.sorted_clipboard_targets, b"cp");
+    assert_eq!(
+        host_write.kind,
+        HostWriteKind::ClipboardCopy {
+            sorted_clipboard_targets: b"cp".to_vec(),
+        }
+    );
 }
 
 #[test]
@@ -1500,6 +1505,43 @@ fn host_writes_behind_a_queued_wake_wait_in_order_with_no_second_wake() {
         ]
         .concat()
     );
+}
+
+#[test]
+fn a_program_notification_and_a_clipboard_copy_never_replace_each_other() {
+    let mut bus = EventBus::new();
+    let (subscriber_id, _subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
+    let notification_bytes = b"\x1b]9;done\x1b\\".to_vec();
+
+    assert!(bus.queue_host_write(
+        subscriber_id,
+        &HostWrite::from_clipboard_copy("c", b"first")
+    ));
+    assert!(bus.queue_host_write(
+        subscriber_id,
+        &HostWrite::from_program_notification(notification_bytes.clone())
+    ));
+    assert!(bus.queue_host_write(
+        subscriber_id,
+        &HostWrite::from_clipboard_copy("c", b"second")
+    ));
+
+    let mut expected_bytes = notification_bytes.clone();
+    expected_bytes.extend_from_slice(&encode_osc52_copy("c", b"second"));
+    assert_eq!(writer_handoff.take_host_write_bytes(), expected_bytes);
+
+    assert!(bus.queue_host_write(
+        subscriber_id,
+        &HostWrite::from_program_notification(notification_bytes.clone())
+    ));
+    assert!(bus.queue_host_write(
+        subscriber_id,
+        &HostWrite::from_clipboard_copy("p", b"third")
+    ));
+
+    let mut expected_bytes = notification_bytes;
+    expected_bytes.extend_from_slice(&encode_osc52_copy("p", b"third"));
+    assert_eq!(writer_handoff.take_host_write_bytes(), expected_bytes);
 }
 
 #[test]

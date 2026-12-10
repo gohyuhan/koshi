@@ -19,7 +19,10 @@ use koshi_test_support::output_workloads::{
 
 use crate::graphics::{DecodedGraphics, DecodedImage, GraphicsProtocol, ImageAction, ImageDisplay};
 use crate::grid::state::{Cell, RowEnd};
-use crate::state::{ImagePlacementError, ProgramFact, ProgramStatusFact, Screen, TerminalState};
+use crate::state::{
+    ImagePlacementError, NotificationSequence, ProgramFact, ProgramStatusFact, Screen,
+    TerminalState,
+};
 use crate::style::{Color, Style};
 
 use super::*;
@@ -3855,16 +3858,19 @@ fn build_program_fact_sequence_cases() -> Vec<(Vec<u8>, Vec<ProgramFact>)> {
         title: None,
         body: "hello".to_string(),
         notification_id: None,
+        notification_sequence: NotificationSequence::Osc9,
     };
     let build_notification = ProgramFact::Notify {
         title: Some("Build".to_string()),
         body: "done".to_string(),
         notification_id: None,
+        notification_sequence: NotificationSequence::Osc777,
     };
     let kitty_notification = ProgramFact::Notify {
         title: Some("Hi".to_string()),
         body: String::new(),
         notification_id: Some("1".to_string()),
+        notification_sequence: NotificationSequence::Osc99,
     };
     let kitty_withdrawal = ProgramFact::NotificationWithdrawn {
         notification_id: "1".to_string(),
@@ -4004,6 +4010,7 @@ fn a_bel_that_ends_or_sits_inside_a_string_is_not_a_bell() {
             title: None,
             body: "hi".to_string(),
             notification_id: None,
+            notification_sequence: NotificationSequence::Osc9,
         }]
     );
 }
@@ -4023,6 +4030,7 @@ fn bells_in_one_read_fold_into_one_bell_until_another_fact() {
                 title: None,
                 body: "x".to_string(),
                 notification_id: None,
+                notification_sequence: NotificationSequence::Osc9,
             },
             ProgramFact::Bell,
         ]
@@ -4049,6 +4057,7 @@ fn a_long_osc777_body_keeps_its_first_512_bytes() {
             title: Some("Buildgpj".to_string()),
             body: "b".repeat(512),
             notification_id: None,
+            notification_sequence: NotificationSequence::Osc777,
         }]
     );
 }
@@ -4064,6 +4073,7 @@ fn an_osc9_body_keeps_every_field_past_the_sixteenth_separator() {
             title: None,
             body: field_letters.join(";"),
             notification_id: None,
+            notification_sequence: NotificationSequence::Osc9,
         }]
     );
 }
@@ -4114,6 +4124,7 @@ fn an_osc_text_cut_by_a_process_swap_completes_in_the_next_engine() {
                 title: None,
                 body: "a;b;c".to_string(),
                 notification_id: None,
+                notification_sequence: NotificationSequence::Osc9,
             }],
             "reads copies: {should_read_clipboard_copies}"
         );
@@ -4147,6 +4158,7 @@ fn an_open_osc99_notification_does_not_ride_a_state_round_trip() {
             title: None,
             body: "New".to_string(),
             notification_id: Some("1".to_string()),
+            notification_sequence: NotificationSequence::Osc99,
         }]
     );
 }

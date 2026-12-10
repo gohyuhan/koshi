@@ -765,7 +765,9 @@ pub enum DownloadRefusal {
         /// Why it cannot receive.
         receive_block: ReceiveBlock,
     },
-    /// The terminal whose input last reached the pane cannot receive files.
+    /// The terminal that last typed in the pane cannot receive files. Keys,
+    /// pasted text, and a key binding that writes to the pane count as
+    /// typing. A mouse report or a scroll does not count.
     #[error(
         "{client_label} {receive_block} and cannot receive files; name a terminal with --client"
     )]

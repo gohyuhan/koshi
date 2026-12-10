@@ -316,6 +316,7 @@ update {
                 notifications: Some(PartialNotificationConfig {
                     should_show_toasts: Some(false),
                     should_ring_attention_bell: Some(false),
+                    should_show_system_notifications: None,
                     toast_position: Some(ToastPosition::BottomLeft),
                     toast_duration_ms: Some(5000),
                 }),
@@ -366,6 +367,7 @@ update {
                     download_directory: Some(PathBuf::from(TEST_DOWNLOAD_FOLDER)),
                     upload_cleanup_days: Some(Some(7)),
                 }),
+                remote_servers: None,
             },
             theme_name: Some("midnight".to_string()),
             parse_warnings: Vec::new(),

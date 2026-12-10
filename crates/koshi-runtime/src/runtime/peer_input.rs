@@ -265,8 +265,6 @@ impl Server {
         else {
             return;
         };
-        self.last_input_client_id_by_pane_id
-            .insert(pane_id, client_id);
         let input_at = Instant::now();
         for subscription_index in 0..self.subscriptions.len() {
             let viewing_client_id = self.subscriptions[subscription_index].client_id;
@@ -286,6 +284,26 @@ impl Server {
             }
         }
         self.clear_attended_pane_attention(client_id, pane_id);
+    }
+
+    /// Record `client_id` as the last typist of `pane_id` in
+    /// `last_typist_client_id_by_pane_id`. A client no session holds records
+    /// nothing.
+    ///
+    /// Three paths call it, each once the pane took the bytes: keystrokes
+    /// ([`Server::handle_key_inputs`]), pasted text
+    /// ([`Server::handle_host_paste`]), and a `core:write-to-pane` write from
+    /// a key binding or a mouse binding of `client_id`.
+    ///
+    /// Example: Alice types `make` in pane 3, then Bob turns the wheel over
+    /// pane 3 in a program with mouse reporting on: the last typist of pane 3
+    /// stays Alice.
+    pub(crate) fn record_pane_typist(&mut self, client_id: ClientId, pane_id: PaneId) {
+        if self.get_session_for_client(client_id).is_none() {
+            return;
+        }
+        self.last_typist_client_id_by_pane_id
+            .insert(pane_id, client_id);
     }
 
     /// Count the queued marks of subscription `subscription_index` as taken at

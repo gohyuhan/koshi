@@ -8,6 +8,8 @@
 //! client's event stream until a frame, a read failure, or a write failure ends
 //! it. [`read_next_session_event`] reads the next event on that stream and
 //! reports each painted update it passes.
+//! [`forward_session_frames`] forwards an attached client's events and
+//! painted updates to a queue the test reads with a deadline.
 //! [`send_session_request`], [`submit_session_command`] and [`create_pane`]
 //! ask the session for something on a connection that carries no client's
 //! event stream. [`read_offer_update_within_wait`] reads the next update of a
@@ -15,6 +17,7 @@
 
 use std::path::Path;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use koshi_core::command::{
@@ -75,6 +78,10 @@ pub fn build_attach_request() -> IpcRequest {
             placement_preview_target: None,
             painted_input_view: None,
             is_viewer_local_input_mode_on: false,
+            viewer_consent: koshi_ipc::protocol::ViewerConsent {
+                can_server_act_on_viewer: false,
+                should_show_system_notifications: false,
+            },
         },
     }
 }
@@ -330,6 +337,46 @@ pub fn read_next_session_event(
             Some(SessionFrame::ImageChunk(_)) | None => {}
         }
     }
+}
+
+/// Read `session_frame_reader` on a thread of its own and forward every event
+/// and every applied painted update into the queue this returns, in arrival
+/// order, then the read that ended the stream. Each applied painted update is
+/// reported painted on `request_writer` before it is forwarded. The thread
+/// ends after it forwards a failed read, or once the queue's receiver is
+/// dropped.
+pub fn forward_session_frames(
+    mut session_frame_reader: FrameReader,
+    request_writer: Arc<Mutex<FrameWriter>>,
+) -> mpsc::Receiver<Result<SessionFrame<SessionEvent>, IpcError>> {
+    let (session_frame_sender, session_frames) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut painted_update_receiver = PaintedUpdateReceiver::new();
+        loop {
+            let session_frame_result = session_frame_reader
+                .recv_message_or_binary::<SessionEvent>()
+                .and_then(|received_frame| {
+                    painted_update_receiver.accept_session_frame(received_frame)
+                })
+                .transpose();
+            let Some(session_frame_result) = session_frame_result else {
+                continue;
+            };
+            if let Ok(SessionFrame::Painted(received_painted_frame)) = &session_frame_result {
+                let update_sequence = received_painted_frame.update_sequence;
+                // A connection the session closed fails the next read.
+                let _ = request_writer
+                    .lock()
+                    .expect("the request writer")
+                    .send(&build_paint_report_request(update_sequence));
+            }
+            let is_stream_ended = session_frame_result.is_err();
+            if session_frame_sender.send(session_frame_result).is_err() || is_stream_ended {
+                return;
+            }
+        }
+    });
+    session_frames
 }
 
 /// Read the next update of `offer_connection` on a thread, and hand back the

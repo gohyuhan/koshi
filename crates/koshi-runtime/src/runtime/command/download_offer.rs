@@ -343,6 +343,38 @@ enum ReceivingClient {
     HostAccount,
 }
 
+/// Why [`Server::pick_receiving_client`] gives no terminal, with the reason
+/// type `BlockReason` the caller's check returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PickRefusal<BlockReason> {
+    /// The named client is not held by the session of the pane.
+    NamedClientNotAttached {
+        /// The named client.
+        client_id: ClientId,
+    },
+    /// The named client cannot receive, for `block_reason`.
+    NamedClientBlocked {
+        /// The named client.
+        client_id: ClientId,
+        /// Why the client cannot receive.
+        block_reason: BlockReason,
+    },
+    /// The last typist of the pane cannot receive, for `block_reason`.
+    LastTypistBlocked {
+        /// The last typist.
+        client_id: ClientId,
+        /// Why the client cannot receive.
+        block_reason: BlockReason,
+    },
+    /// Several attached clients can receive, in client id order.
+    SeveralClientsCanReceive {
+        /// The clients that can receive.
+        client_ids: Vec<ClientId>,
+    },
+    /// No attached client can receive, or no session holds the pane.
+    NoClientCanReceive,
+}
+
 impl DownloadOffers {
     /// The earliest rebind deadline of an offer a restart kept, live or
     /// ended, or `None`.
@@ -441,10 +473,48 @@ impl Server {
         let receiving_client_id = match self.pick_receiving_client(
             download_offer_request.pane_id,
             download_offer_request.receiving_client_id,
+            |_client_id, client_origin| find_receive_block(client_origin),
         ) {
-            Ok(ReceivingClient::Remote(receiving_client_id)) => receiving_client_id,
-            Ok(ReceivingClient::HostAccount) => return IpcResult::DownloadAlreadyHere,
-            Err(download_refusal) => return IpcResult::DownloadRefused { download_refusal },
+            Ok((receiving_client_id, receiving_client_origin)) => {
+                match build_receiving_client(receiving_client_id, receiving_client_origin) {
+                    ReceivingClient::Remote(receiving_client_id) => receiving_client_id,
+                    ReceivingClient::HostAccount => return IpcResult::DownloadAlreadyHere,
+                }
+            }
+            Err(pick_refusal) => {
+                return IpcResult::DownloadRefused {
+                    download_refusal: match pick_refusal {
+                        PickRefusal::NamedClientNotAttached { client_id } => {
+                            DownloadRefusal::ClientNotAttached {
+                                client_id: client_id.to_string(),
+                            }
+                        }
+                        PickRefusal::NamedClientBlocked {
+                            client_id,
+                            block_reason,
+                        } => DownloadRefusal::NamedClientCannotReceive {
+                            client_label: self.format_client_label(client_id),
+                            receive_block: block_reason,
+                        },
+                        PickRefusal::LastTypistBlocked {
+                            client_id,
+                            block_reason,
+                        } => DownloadRefusal::LastTypistCannotReceive {
+                            client_label: self.format_client_label(client_id),
+                            receive_block: block_reason,
+                        },
+                        PickRefusal::SeveralClientsCanReceive { client_ids } => {
+                            DownloadRefusal::SeveralClientsCanReceive {
+                                client_labels: client_ids
+                                    .iter()
+                                    .map(|client_id| self.format_client_label(*client_id))
+                                    .collect(),
+                            }
+                        }
+                        PickRefusal::NoClientCanReceive => DownloadRefusal::NoClientCanReceive,
+                    },
+                };
+            }
         };
         let Some(receiving_grant) = self
             .remote_attachment_by_client_id
@@ -562,81 +632,77 @@ impl Server {
         })
     }
 
-    /// The terminal an offer from the pane `pane_id` goes to:
+    /// The terminal of the pane `pane_id` that gets what the pane sends:
     ///
-    /// 1. `named_client_id`, the terminal `--client` names. A client the
-    ///    session of the pane does not hold is
-    ///    [`DownloadRefusal::ClientNotAttached`], and one that cannot receive
-    ///    ([`find_receive_block`]) is
-    ///    [`DownloadRefusal::NamedClientCannotReceive`].
-    /// 2. Else the attached terminal whose input last reached the pane. One
-    ///    that cannot receive is [`DownloadRefusal::LastTypistCannotReceive`].
-    /// 3. Else the only attached terminal that can receive.
-    /// 4. Else [`DownloadRefusal::SeveralClientsCanReceive`] with their
-    ///    labels in client id order, or [`DownloadRefusal::NoClientCanReceive`]
-    ///    when none can.
+    /// 1. `named_client_id`, when the caller names one. A client the session
+    ///    of the pane does not hold gives
+    ///    [`PickRefusal::NamedClientNotAttached`]. One that `find_block`
+    ///    refuses gives [`PickRefusal::NamedClientBlocked`].
+    /// 2. Else the last typist of the pane (`last_typist_client_id_by_pane_id`),
+    ///    when the session of the pane still holds that client. One that
+    ///    `find_block` refuses gives [`PickRefusal::LastTypistBlocked`].
+    /// 3. Else the only attached client `find_block` does not refuse.
+    /// 4. Else [`PickRefusal::SeveralClientsCanReceive`] with their ids in
+    ///    client id order, or [`PickRefusal::NoClientCanReceive`] when none
+    ///    can, and when no session holds the pane.
     ///
-    /// A terminal of the account that runs the session is
-    /// [`ReceivingClient::HostAccount`]. A pane that no session holds is
-    /// [`DownloadRefusal::NoClientCanReceive`].
-    fn pick_receiving_client(
+    /// On success it returns the chosen client's id and origin.
+    pub(crate) fn pick_receiving_client<BlockReason>(
         &self,
         pane_id: PaneId,
         named_client_id: Option<ClientId>,
-    ) -> Result<ReceivingClient, DownloadRefusal> {
+        find_block: impl Fn(ClientId, ClientOrigin) -> Option<BlockReason>,
+    ) -> Result<(ClientId, ClientOrigin), PickRefusal<BlockReason>> {
         let Some(session) = self.get_session_for_pane(pane_id) else {
-            return Err(DownloadRefusal::NoClientCanReceive);
+            return Err(PickRefusal::NoClientCanReceive);
         };
         if let Some(named_client_id) = named_client_id {
             let Some(named_client) = session.clients.get_client_by_id(named_client_id) else {
-                return Err(DownloadRefusal::ClientNotAttached {
-                    client_id: named_client_id.to_string(),
+                return Err(PickRefusal::NamedClientNotAttached {
+                    client_id: named_client_id,
                 });
             };
-            if let Some(receive_block) = find_receive_block(named_client.get_origin()) {
-                return Err(DownloadRefusal::NamedClientCannotReceive {
-                    client_label: named_client.get_label().to_string(),
-                    receive_block,
+            if let Some(block_reason) = find_block(named_client_id, named_client.get_origin()) {
+                return Err(PickRefusal::NamedClientBlocked {
+                    client_id: named_client_id,
+                    block_reason,
                 });
             }
-            return Ok(build_receiving_client(
-                named_client_id,
-                named_client.get_origin(),
-            ));
+            return Ok((named_client_id, named_client.get_origin()));
         }
-        let last_input_client =
-            self.last_input_client_id_by_pane_id
-                .get(&pane_id)
-                .and_then(|last_input_client_id| {
-                    session.clients.get_client_by_id(*last_input_client_id)
-                });
-        if let Some(last_input_client) = last_input_client {
-            if let Some(receive_block) = find_receive_block(last_input_client.get_origin()) {
-                return Err(DownloadRefusal::LastTypistCannotReceive {
-                    client_label: last_input_client.get_label().to_string(),
-                    receive_block,
+        let last_typist_client = self
+            .last_typist_client_id_by_pane_id
+            .get(&pane_id)
+            .and_then(|last_typist_client_id| {
+                session.clients.get_client_by_id(*last_typist_client_id)
+            });
+        if let Some(last_typist_client) = last_typist_client {
+            let last_typist_client_id = last_typist_client.get_client_id();
+            if let Some(block_reason) =
+                find_block(last_typist_client_id, last_typist_client.get_origin())
+            {
+                return Err(PickRefusal::LastTypistBlocked {
+                    client_id: last_typist_client_id,
+                    block_reason,
                 });
             }
-            return Ok(build_receiving_client(
-                last_input_client.get_client_id(),
-                last_input_client.get_origin(),
-            ));
+            return Ok((last_typist_client_id, last_typist_client.get_origin()));
         }
         let receiving_clients: Vec<_> = session
             .clients
             .list_attached_clients()
-            .filter(|client| find_receive_block(client.get_origin()).is_none())
+            .filter(|client| find_block(client.get_client_id(), client.get_origin()).is_none())
             .collect();
         match receiving_clients.as_slice() {
-            [] => Err(DownloadRefusal::NoClientCanReceive),
-            [only_receiving_client] => Ok(build_receiving_client(
+            [] => Err(PickRefusal::NoClientCanReceive),
+            [only_receiving_client] => Ok((
                 only_receiving_client.get_client_id(),
                 only_receiving_client.get_origin(),
             )),
-            _ => Err(DownloadRefusal::SeveralClientsCanReceive {
-                client_labels: receiving_clients
+            _ => Err(PickRefusal::SeveralClientsCanReceive {
+                client_ids: receiving_clients
                     .iter()
-                    .map(|client| client.get_label().to_string())
+                    .map(|client| client.get_client_id())
                     .collect(),
             }),
         }

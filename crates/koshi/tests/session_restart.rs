@@ -22,7 +22,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,16 +49,15 @@ use koshi_ipc::protocol::{
 use koshi_ipc::router::{RouterResult, SessionSelector};
 use koshi_ipc::transport::{Connection, FrameWriter};
 use koshi_layout::mode::LayoutMode;
-use koshi_runtime::runtime::painted_update::{
-    PaintedUpdateReceiver, ReceivedPaintedFrame, SessionFrame,
-};
+use koshi_runtime::runtime::painted_update::{ReceivedPaintedFrame, SessionFrame};
 
 mod common;
 
 #[cfg(unix)]
 use common::resolve_config_directory_under_home;
 use common::session_connection::{
-    create_pane, send_session_request, submit_session_command, wait_for_session_connection,
+    create_pane, forward_session_frames, send_session_request, submit_session_command,
+    wait_for_session_connection,
 };
 use common::{
     build_koshi_command_at, build_no_such_session_result, build_shell_spawn_spec,
@@ -72,8 +71,7 @@ use common::{
     RunningClient,
 };
 use koshi_test_support::fixtures::{
-    build_paint_report_request, send_attach_answer_received, send_committed_request,
-    start_program_process,
+    send_attach_answer_received, send_committed_request, start_program_process,
 };
 
 /// How long a poll in this suite pauses between attempts: 50 milliseconds.
@@ -376,6 +374,10 @@ impl AttachedClientStream {
                 placement_preview_target: None,
                 painted_input_view: None,
                 is_viewer_local_input_mode_on: false,
+                viewer_consent: koshi_ipc::protocol::ViewerConsent {
+                    can_server_act_on_viewer: false,
+                    should_show_system_notifications: false,
+                },
             },
         };
         send_committed_request(&mut connection, attach_request);
@@ -397,36 +399,10 @@ impl AttachedClientStream {
         assert_eq!(joined_session_id, session_id);
         send_attach_answer_received(&mut connection, 3);
 
-        let (mut session_event_reader, request_writer) = connection.split();
+        let (session_event_reader, request_writer) = connection.split();
         let request_writer = Arc::new(Mutex::new(request_writer));
-        let reporting_request_writer = Arc::clone(&request_writer);
-        let (session_events_sender, session_events) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut painted_update_receiver = PaintedUpdateReceiver::new();
-            loop {
-                let session_frame_result = session_event_reader
-                    .recv_message_or_binary::<SessionEvent>()
-                    .and_then(|received_frame| {
-                        painted_update_receiver.accept_session_frame(received_frame)
-                    })
-                    .transpose();
-                let Some(session_frame_result) = session_frame_result else {
-                    continue;
-                };
-                if let Ok(SessionFrame::Painted(received_painted_frame)) = &session_frame_result {
-                    let update_sequence = received_painted_frame.update_sequence;
-                    // A connection the session closed fails the next read.
-                    let _ = reporting_request_writer
-                        .lock()
-                        .expect("the request writer")
-                        .send(&build_paint_report_request(update_sequence));
-                }
-                let is_stream_ended = session_frame_result.is_err();
-                if session_events_sender.send(session_frame_result).is_err() || is_stream_ended {
-                    return;
-                }
-            }
-        });
+        let session_events =
+            forward_session_frames(session_event_reader, Arc::clone(&request_writer));
         (
             AttachedClientStream {
                 client_id,
@@ -2503,6 +2479,7 @@ fn a_resume_run_that_cannot_bind_its_socket_leaves_no_resume_file_behind() {
             saved_view_store: koshi_runtime::runtime::saved_view::SavedViewStore::default(),
             left_running_child_process_ids: Vec::new(),
             download_offers: Vec::new(),
+            last_typist_client_id_by_pane_id: std::collections::HashMap::new(),
             has_resize_offsets_in_cells: false,
             saved_tab_size_by_tab_id: std::collections::HashMap::new(),
         },

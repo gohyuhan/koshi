@@ -343,6 +343,7 @@ fn the_terminal_whose_input_last_reached_the_pane_gets_the_offer() {
         "carol (desk)",
     );
     runtime.record_client_input_in_pane(laptop_client_id, pane_id);
+    runtime.record_pane_typist(laptop_client_id, pane_id);
 
     let offer_caller = offer_report(&mut runtime, build_download_id(1), pane_id, None, 7);
 
@@ -370,6 +371,7 @@ fn a_last_typist_that_cannot_receive_is_refused_and_no_other_terminal_is_picked(
         "bob (tablet)",
     );
     runtime.record_client_input_in_pane(tablet_client_id, pane_id);
+    runtime.record_pane_typist(tablet_client_id, pane_id);
 
     let offer_caller = offer_report(&mut runtime, build_download_id(1), pane_id, None, 7);
 
@@ -392,6 +394,7 @@ fn a_last_typist_of_the_host_account_is_answered_already_here() {
         "alice (laptop)",
     );
     runtime.record_client_input_in_pane(host_client_id, pane_id);
+    runtime.record_pane_typist(host_client_id, pane_id);
 
     let offer_caller = offer_report(&mut runtime, build_download_id(1), pane_id, None, 7);
 
@@ -492,6 +495,7 @@ fn a_typist_whose_record_left_with_its_pane_no_longer_picks_the_terminal() {
         "alice (laptop)",
     );
     runtime.record_client_input_in_pane(laptop_client_id, pane_id);
+    runtime.record_pane_typist(laptop_client_id, pane_id);
     let session_id = runtime
         .get_session_for_pane(pane_id)
         .map(|session| session.session_id)
@@ -499,7 +503,7 @@ fn a_typist_whose_record_left_with_its_pane_no_longer_picks_the_terminal() {
 
     runtime.release_pane_bookkeeping(session_id, pane_id);
 
-    assert_eq!(runtime.last_input_client_id_by_pane_id.get(&pane_id), None);
+    assert_eq!(runtime.last_typist_client_id_by_pane_id.get(&pane_id), None);
 }
 
 #[test]
@@ -1656,4 +1660,54 @@ fn a_transfer_connection_that_takes_over_closes_the_replaced_one_in_both_directi
     taking_over_writer
         .send(&"still open".to_string())
         .expect("the connection that took over stays open");
+}
+
+#[test]
+fn a_write_to_pane_from_a_key_binding_sets_the_last_typist() {
+    let (mut runtime, host_client_id, pane_id) = build_runtime_with_host_client();
+    let (laptop_client_id, _laptop_queue) = attach_test_client(
+        &mut runtime,
+        host_client_id,
+        WHOLE_MACHINE_REMOTE,
+        "alice (laptop)",
+    );
+    runtime.record_pane_typist(host_client_id, pane_id);
+
+    let write_result = runtime.handle_write_to_pane(
+        koshi_core::ids::CommandId::new(),
+        &koshi_core::command::CommandSource::KeyBinding {
+            client_id: laptop_client_id,
+        },
+        &koshi_core::command::WriteToPaneArgs {
+            pane_id: Some(pane_id),
+            pane_input_bytes: b"echo hi\n".to_vec(),
+        },
+    );
+    assert!(write_result.is_ok());
+
+    assert_eq!(
+        runtime.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&laptop_client_id)
+    );
+}
+
+#[test]
+fn a_view_takeover_by_resume_token_moves_the_last_typist_to_the_new_client_id() {
+    let (mut runtime, host_client_id, pane_id) = build_runtime_with_host_client();
+    let (laptop_client_id, _laptop_queue) = attach_test_client(
+        &mut runtime,
+        host_client_id,
+        WHOLE_MACHINE_REMOTE,
+        "alice (laptop)",
+    );
+    runtime.record_pane_typist(laptop_client_id, pane_id);
+    let resume_token = runtime.saved_view_store.mint_resume_token(laptop_client_id);
+
+    let new_client_id = attach_laptop_again(&mut runtime, resume_token, SystemTime::UNIX_EPOCH);
+
+    assert_ne!(new_client_id, laptop_client_id);
+    assert_eq!(
+        runtime.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&new_client_id)
+    );
 }
