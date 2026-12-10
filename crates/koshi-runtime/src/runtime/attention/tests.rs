@@ -30,7 +30,7 @@ use koshi_renderer::snapshot::{Delivery, RenderSnapshot};
 use koshi_session::client::ClientRegistry;
 use koshi_session::session::state::Session;
 use koshi_terminal::engine::{TerminalEngine, SYNCHRONIZED_OUTPUT_TIMEOUT_DURATION};
-use koshi_terminal::state::ProgramStatusFact;
+use koshi_terminal::state::{NotificationSequence, ProgramStatusFact};
 use koshi_test_support::fake_pty::FakePtyBackend;
 use koshi_test_support::fixtures::build_spawn_spec;
 
@@ -126,6 +126,13 @@ fn build_attention_fixture() -> AttentionFixture {
     server.session_by_id.insert(session_id, session);
     let (alice_delivery_receiver, _) = server.subscribe(alice_client_id, 60, None);
     server.handle_attach_answer_received(alice_client_id);
+    server.viewer_consent_by_client_id.insert(
+        alice_client_id,
+        koshi_ipc::protocol::ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: true,
+        },
+    );
     AttentionFixture {
         server,
         fake_pty_backend,
@@ -519,6 +526,7 @@ fn a_signal_whose_kind_koshi_kdl_switches_off_is_dropped() {
                 title: None,
                 body: "done".to_string(),
                 notification_id: None,
+                notification_sequence: NotificationSequence::Osc9,
             },
         ),
         (
@@ -813,12 +821,15 @@ fn five_hundred_bells_raise_once_and_a_notification_after_them_shows_over_them_f
     };
     assert_eq!(
         fixture.take_alice_deliveries(),
-        [build_raised_delivery(
-            fixture.build_pane_id,
-            fixture.code_tab_id,
-            notify_reason.clone(),
-            first_read_at
-        )]
+        [
+            Delivery::HostWrite,
+            build_raised_delivery(
+                fixture.build_pane_id,
+                fixture.code_tab_id,
+                notify_reason.clone(),
+                first_read_at
+            )
+        ]
     );
     assert_eq!(
         fixture.find_pane_attention(fixture.build_pane_id),
@@ -861,12 +872,15 @@ fn alternating_bells_and_notifications_in_one_read_raise_once_and_show_the_notif
     };
     assert_eq!(
         fixture.take_alice_deliveries(),
-        [build_raised_delivery(
-            fixture.build_pane_id,
-            fixture.code_tab_id,
-            notify_reason.clone(),
-            read_at
-        )]
+        [
+            Delivery::HostWrite,
+            build_raised_delivery(
+                fixture.build_pane_id,
+                fixture.code_tab_id,
+                notify_reason.clone(),
+                read_at
+            )
+        ]
     );
     assert_eq!(
         fixture.find_pane_attention(fixture.build_pane_id),
@@ -929,15 +943,18 @@ fn withdrawing_the_notification_by_its_id_clears_with_no_client() {
     fixture.write_build_pane_output(b"\x1b]99;i=7:p=body;deploy done\x1b\\", read_at);
     assert_eq!(
         fixture.take_alice_deliveries(),
-        [build_raised_delivery(
-            fixture.build_pane_id,
-            fixture.code_tab_id,
-            AttentionReason::Notify {
-                title: None,
-                body: "deploy done".to_string(),
-            },
-            read_at
-        )]
+        [
+            Delivery::HostWrite,
+            build_raised_delivery(
+                fixture.build_pane_id,
+                fixture.code_tab_id,
+                AttentionReason::Notify {
+                    title: None,
+                    body: "deploy done".to_string(),
+                },
+                read_at
+            )
+        ]
     );
 
     fixture.write_build_pane_output(b"\x1b]99;i=8:p=close;\x1b\\", build_wall_time(1_001));
@@ -963,15 +980,18 @@ fn a_withdrawn_notification_leaves_the_bell_beneath_it_pending() {
     fixture.write_build_pane_output(b"\x07", build_wall_time(1_001));
     assert_eq!(
         fixture.take_alice_deliveries(),
-        [build_raised_delivery(
-            fixture.build_pane_id,
-            fixture.code_tab_id,
-            AttentionReason::Notify {
-                title: None,
-                body: "deploy done".to_string(),
-            },
-            first_read_at
-        )],
+        [
+            Delivery::HostWrite,
+            build_raised_delivery(
+                fixture.build_pane_id,
+                fixture.code_tab_id,
+                AttentionReason::Notify {
+                    title: None,
+                    body: "deploy done".to_string(),
+                },
+                first_read_at
+            )
+        ],
         "the bell does not show over the notification"
     );
 
@@ -1001,7 +1021,7 @@ fn a_notification_withdrawn_in_the_same_read_raises_nothing() {
         build_wall_time(1_000),
     );
 
-    assert_eq!(fixture.take_alice_deliveries(), Vec::new());
+    assert_eq!(fixture.take_alice_deliveries(), [Delivery::HostWrite]);
     assert_eq!(fixture.find_pane_attention(fixture.build_pane_id), None);
 }
 
@@ -2394,6 +2414,7 @@ fn build_notify_fact(title: Option<&str>, body: &str) -> ProgramFact {
         title: title.map(str::to_string),
         body: body.to_string(),
         notification_id: None,
+        notification_sequence: NotificationSequence::Osc777,
     }
 }
 
@@ -2936,6 +2957,7 @@ fn a_read_that_raises_nothing_it_keeps_posts_no_entry() {
             title: None,
             body: "Build done".to_string(),
             notification_id: Some("7".to_string()),
+            notification_sequence: NotificationSequence::Osc99,
         },
         ProgramFact::NotificationWithdrawn {
             notification_id: "7".to_string(),

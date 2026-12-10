@@ -85,6 +85,17 @@ enum ShellIntegrationState {
 /// withdrawal of one, or a [`ProgramStatusFact`]. [`TerminalState`] keeps the
 /// facts in the order the program wrote them until the engine caller takes
 /// them.
+/// The escape sequence a program's desktop notification arrived in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationSequence {
+    /// `OSC 9`.
+    Osc9,
+    /// `OSC 777 ; notify`.
+    Osc777,
+    /// `OSC 99`.
+    Osc99,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgramFact {
     /// `OSC 133 ; C` while no command runs: the shell started a command.
@@ -117,6 +128,8 @@ pub enum ProgramFact {
         /// The OSC 99 `i` key that names the notification, or `None` for OSC 9,
         /// OSC 777, and an OSC 99 notification with no `i`.
         notification_id: Option<String>,
+        /// The escape sequence the notification arrived in.
+        notification_sequence: NotificationSequence,
     },
     /// `OSC 99 ; i=<id> : p=close`: the program withdrew notification `<id>`.
     NotificationWithdrawn {

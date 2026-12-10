@@ -1426,6 +1426,7 @@ fn serve_connection(
                 placement_preview_target,
                 painted_input_view,
                 is_viewer_local_input_mode_on,
+                viewer_consent,
             } => {
                 // A connection that ends before its first request after this
                 // attach reports its client as returning when it came from
@@ -1461,6 +1462,7 @@ fn serve_connection(
                         placement_preview_target,
                         painted_input_view,
                         is_viewer_local_input_mode_on,
+                        viewer_consent,
                         response_sender,
                     },
                 );
@@ -1536,6 +1538,7 @@ fn serve_connection(
             | IpcRequestKind::Mouse(_)
             | IpcRequestKind::SetPanePlacementPreview { .. }
             | IpcRequestKind::SetViewerLocalInputMode { .. }
+            | IpcRequestKind::SetViewerConsent { .. }
             | IpcRequestKind::TerminalFocus { .. }
             | IpcRequestKind::ConfirmPanePlacement { .. }
             | IpcRequestKind::Ping
@@ -2483,6 +2486,10 @@ fn stream_events(
             } => RuntimeEvent::SetViewerLocalInputMode {
                 client_id,
                 is_viewer_local_input_mode_on,
+            },
+            IpcRequestKind::SetViewerConsent { viewer_consent } => RuntimeEvent::SetViewerConsent {
+                client_id,
+                viewer_consent,
             },
             IpcRequestKind::TerminalFocus {
                 is_terminal_focused,

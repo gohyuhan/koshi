@@ -1438,6 +1438,10 @@ fn build_attach_request(
             placement_preview_target: None,
             painted_input_view: None,
             is_viewer_local_input_mode_on: false,
+            viewer_consent: koshi_ipc::protocol::ViewerConsent {
+                can_open_on_viewer: false,
+                should_show_system_notifications: false,
+            },
         },
     }
 }
@@ -1485,6 +1489,10 @@ fn attach_test_client_with_graphics(
                 placement_preview_target: None,
                 painted_input_view: None,
                 is_viewer_local_input_mode_on: false,
+                viewer_consent: koshi_ipc::protocol::ViewerConsent {
+                    can_open_on_viewer: false,
+                    should_show_system_notifications: false,
+                },
             },
         },
     );
@@ -1552,6 +1560,10 @@ fn an_attach_forwards_its_initial_cell_measurement_and_painted_input_view_before
                 placement_preview_target: None,
                 painted_input_view: Some(painted_input_view),
                 is_viewer_local_input_mode_on: false,
+                viewer_consent: koshi_ipc::protocol::ViewerConsent {
+                    can_open_on_viewer: false,
+                    should_show_system_notifications: false,
+                },
             },
         },
     );
@@ -8077,6 +8089,10 @@ fn an_attach_with_a_link_timeout_below_the_minimum_is_refused_and_the_connection
                 placement_preview_target: None,
                 painted_input_view: None,
                 is_viewer_local_input_mode_on: false,
+                viewer_consent: koshi_ipc::protocol::ViewerConsent {
+                    can_open_on_viewer: false,
+                    should_show_system_notifications: false,
+                },
             },
         };
 
@@ -8138,6 +8154,10 @@ fn an_attach_with_a_viewport_over_the_cell_limit_is_refused_and_the_connection_k
             placement_preview_target: None,
             painted_input_view: None,
             is_viewer_local_input_mode_on: false,
+            viewer_consent: koshi_ipc::protocol::ViewerConsent {
+                can_open_on_viewer: false,
+                should_show_system_notifications: false,
+            },
         },
     };
 
@@ -8225,6 +8245,10 @@ fn an_attach_with_a_frame_rate_outside_30_to_120_is_refused_and_the_connection_k
                 placement_preview_target: None,
                 painted_input_view: None,
                 is_viewer_local_input_mode_on: false,
+                viewer_consent: koshi_ipc::protocol::ViewerConsent {
+                    can_open_on_viewer: false,
+                    should_show_system_notifications: false,
+                },
             },
         };
 

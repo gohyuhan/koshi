@@ -215,6 +215,10 @@ fn attach_test_client(server: &mut Server) -> AttachAccepted {
         placement_preview_target: None,
         painted_input_view: None,
         is_viewer_local_input_mode_on: false,
+        viewer_consent: koshi_ipc::protocol::ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: false,
+        },
     });
     let attach_accepted = attach_response_receiver
         .try_recv()
@@ -1761,6 +1765,7 @@ fn build_empty_carried_state(session_start: &SessionStart) -> (ResumeHeader, Res
         saved_view_store: SavedViewStore::default(),
         left_running_child_process_ids: Vec::new(),
         download_offers: Vec::new(),
+        last_typist_client_id_by_pane_id: HashMap::new(),
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),
     };
@@ -2557,6 +2562,10 @@ fn a_line_a_client_sends_after_reading_the_restart_frame_reaches_its_pane_before
             placement_preview_target: None,
             painted_input_view: None,
             is_viewer_local_input_mode_on: false,
+            viewer_consent: koshi_ipc::protocol::ViewerConsent {
+                can_open_on_viewer: false,
+                should_show_system_notifications: false,
+            },
         },
     );
     frame_writer

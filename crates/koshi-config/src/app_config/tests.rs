@@ -2255,13 +2255,14 @@ fn a_repeated_image_support_line_keeps_the_first_and_warns() {
 #[test]
 fn the_notifications_section_records_each_key() {
     let (app_config_layer, parse_warnings) = parse_with_warnings(
-        "notifications {\n    toast #false\n    attention-bell #false\n    toast-position \"bottom-left\"\n    toast-duration-ms 5000\n}",
+        "notifications {\n    toast #false\n    attention-bell #false\n    system-notifications #true\n    toast-position \"bottom-left\"\n    toast-duration-ms 5000\n}",
     );
     assert_eq!(
         app_config_layer.notifications,
         Some(PartialNotificationConfig {
             should_show_toasts: Some(false),
             should_ring_attention_bell: Some(false),
+            should_show_system_notifications: Some(true),
             toast_position: Some(ToastPosition::BottomLeft),
             toast_duration_ms: Some(5_000),
         })
@@ -2352,6 +2353,27 @@ fn a_toast_duration_past_its_range_is_skipped_with_a_warning() {
 }
 
 #[test]
+fn a_non_boolean_system_notifications_is_skipped_with_a_warning() {
+    let (app_config_layer, parse_warnings) =
+        parse_with_warnings("notifications {\n    system-notifications \"yes\"\n}");
+    assert_eq!(
+        app_config_layer.notifications,
+        Some(PartialNotificationConfig {
+            should_show_system_notifications: None,
+            ..PartialNotificationConfig::default()
+        })
+    );
+    assert_eq!(
+        parse_warnings,
+        vec![
+            "line 3, column 5: ignored `notifications.system-notifications`: expected a boolean \
+             (#true or #false)"
+                .to_string()
+        ]
+    );
+}
+
+#[test]
 fn a_file_without_the_notifications_section_reads_the_defaults() {
     let app_config_file = parse_file("reduced-motion #true");
     assert_eq!(app_config_file.layer.notifications, None);
@@ -2361,6 +2383,7 @@ fn a_file_without_the_notifications_section_reads_the_defaults() {
         NotificationConfig {
             should_show_toasts: true,
             should_ring_attention_bell: true,
+            should_show_system_notifications: false,
             toast_position: ToastPosition::TopRight,
             toast_duration_ms: 3_000,
         }
@@ -2383,6 +2406,140 @@ fn the_file_transfer_section_records_each_key() {
         })
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
+}
+
+#[test]
+fn an_absent_remote_server_section_sets_no_layer_and_no_viewer_blocks() {
+    assert_eq!(parse_config("").remote_servers, None);
+    assert_eq!(
+        ClientConfig::default().remote_servers,
+        Vec::<RemoteServerConfig>::new()
+    );
+}
+
+#[test]
+fn a_remote_server_section_records_its_server_and_key() {
+    let (app_config_layer, parse_warnings) =
+        parse_with_warnings("remote-server \"desk\" {\n    allow-remote-actions #true\n}");
+    assert_eq!(
+        app_config_layer.remote_servers,
+        Some(vec![RemoteServerConfig {
+            server_reference: "desk".to_string(),
+            can_server_act_on_viewer: true,
+        }])
+    );
+    assert_eq!(parse_warnings, Vec::<String>::new());
+}
+
+#[test]
+fn two_remote_server_sections_record_in_file_order_with_the_default_off() {
+    let (app_config_layer, parse_warnings) = parse_with_warnings(
+        "remote-server \"desk\" {\n    allow-remote-actions #true\n}\nremote-server \"laptop\" {\n}",
+    );
+    assert_eq!(
+        app_config_layer.remote_servers,
+        Some(vec![
+            RemoteServerConfig {
+                server_reference: "desk".to_string(),
+                can_server_act_on_viewer: true,
+            },
+            RemoteServerConfig {
+                server_reference: "laptop".to_string(),
+                can_server_act_on_viewer: false,
+            },
+        ])
+    );
+    assert_eq!(parse_warnings, Vec::<String>::new());
+}
+
+#[test]
+fn an_unknown_remote_server_key_warns_with_a_suggestion_and_the_block_records_off() {
+    let (app_config_layer, parse_warnings) =
+        parse_with_warnings("remote-server \"desk\" {\n    allow-remote-action #true\n}");
+    assert_eq!(
+        app_config_layer.remote_servers,
+        Some(vec![RemoteServerConfig {
+            server_reference: "desk".to_string(),
+            can_server_act_on_viewer: false,
+        }])
+    );
+    assert_eq!(
+        parse_warnings,
+        vec![
+            "line 3, column 5: ignored unknown key `remote-server.allow-remote-action`; did you \
+             mean `remote-server.allow-remote-actions`?"
+                .to_string()
+        ]
+    );
+}
+
+#[test]
+fn a_non_boolean_allow_remote_actions_warns_and_the_block_records_off() {
+    let (app_config_layer, parse_warnings) =
+        parse_with_warnings("remote-server \"desk\" {\n    allow-remote-actions \"yes\"\n}");
+    assert_eq!(
+        app_config_layer.remote_servers,
+        Some(vec![RemoteServerConfig {
+            server_reference: "desk".to_string(),
+            can_server_act_on_viewer: false,
+        }])
+    );
+    assert_eq!(
+        parse_warnings,
+        vec![
+            "line 3, column 5: ignored `remote-server.allow-remote-actions`: expected a boolean \
+             (#true or #false)"
+                .to_string()
+        ]
+    );
+}
+
+#[test]
+fn a_remote_server_without_a_string_argument_warns_and_records_nothing() {
+    for (config_source_text, expected_warning) in [
+        (
+            "remote-server {\n    allow-remote-actions #true\n}",
+            "line 2, column 1: ignored `remote-server`: expected a string",
+        ),
+        (
+            "remote-server 5 {\n    allow-remote-actions #true\n}",
+            "line 2, column 1: ignored `remote-server`: expected a string",
+        ),
+        (
+            "remote-server \"\" {\n    allow-remote-actions #true\n}",
+            "line 2, column 1: ignored `remote-server`: must not be empty",
+        ),
+    ] {
+        let (app_config_layer, parse_warnings) = parse_with_warnings(config_source_text);
+        assert_eq!(
+            app_config_layer.remote_servers, None,
+            "{config_source_text}"
+        );
+        assert_eq!(
+            parse_warnings,
+            vec![expected_warning.to_string()],
+            "{config_source_text}"
+        );
+    }
+}
+
+#[test]
+fn a_second_remote_server_naming_the_same_server_warns_and_is_ignored() {
+    let (app_config_layer, parse_warnings) = parse_with_warnings(
+        "remote-server \"desk\" {\n    allow-remote-actions #true\n}\nremote-server \"desk\" {\n    \
+         allow-remote-actions #false\n}",
+    );
+    assert_eq!(
+        app_config_layer.remote_servers,
+        Some(vec![RemoteServerConfig {
+            server_reference: "desk".to_string(),
+            can_server_act_on_viewer: true,
+        }])
+    );
+    assert_eq!(
+        parse_warnings,
+        vec!["line 5, column 1: ignored duplicate `remote-server` section for `desk`".to_string()]
+    );
 }
 
 #[test]

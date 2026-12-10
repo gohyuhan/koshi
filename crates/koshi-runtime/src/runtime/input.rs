@@ -131,6 +131,7 @@ impl Server {
             .is_ok()
         {
             self.record_client_input_in_pane(client_id, pane_id);
+            self.record_pane_typist(client_id, pane_id);
             self.handle_input_reached_pane(client_id, pane_id);
         }
     }
@@ -257,6 +258,7 @@ impl Server {
             .is_ok()
         {
             self.record_client_input_in_pane(client_id, pane_id);
+            self.record_pane_typist(client_id, pane_id);
             self.handle_input_reached_pane(client_id, pane_id);
         }
     }

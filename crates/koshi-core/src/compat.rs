@@ -57,165 +57,18 @@ pub struct Surface {
 /// over that session's control socket.
 ///
 /// `v0.1.0` spoke 1, `v0.2.0` and `v0.3.0` spoke 2, `v0.4.0` spoke 3, `v0.5.0`
-/// spoke 4, `v0.6.0` spoke 5, and `v0.7.0` speaks 6. The floor is 6: a peer
-/// that speaks 5 is refused at the handshake.
+/// spoke 4, `v0.6.0` spoke 5, and `v0.7.0` speaks 6. This build speaks 7. The
+/// floor is 7: a peer that speaks 6 is refused at the handshake.
 ///
-/// The following shapes differ between 5 and 6. This build writes version 6 on
+/// The following shapes differ between 6 and 7. This build writes version 7 on
 /// every session connection:
 ///
-/// - The `SetFloatingPanePinned`, `ToggleFloatingPanePinned`,
-///   `SetFloatingPaneMinimized` and `ToggleFloatingPaneMinimized` commands
-///   carry the fields that 5's `SetPanePinned`, `TogglePanePinned`,
-///   `SetPaneMinimized` and `TogglePaneMinimized` carried. Each acts on the
-///   floating pane that holds the pane it names. 6 has none of the four names
-///   of 5.
-/// - The `FloatingPaneMoved`, `FloatingPanePinChanged` and
-///   `FloatingPaneMinimizedChanged` events in a command result carry
-///   `pane_ids`: every pane of the floating pane, in layout order. 5 carried
-///   one `pane_id`, and named the last two `PanePinChanged` and
-///   `PaneMinimizedChanged`.
-/// - A floating pane of a `Layout` answer carries `pane_ids`: every pane of the
-///   floating pane, in layout order. 5 carried one `pane_id`.
-/// - A floating pane of a `Layout` answer carries `floating_pane_id`, the
-///   floating pane's id inside its session. A floating pane without it fails
-///   to decode. 5 has no such field.
-/// - A tab of a painted frame carries its solved tree in `layout_area`:
-///   `solved_size`, `pane_slots`, `stack_headers`, `layout_mode`,
-///   `is_every_pane_suppressed` and `gap_cell_count`. 5 carried these fields
-///   on the tab, with `tab_size` in place of `solved_size`, and read a missing
-///   `gap_cell_count` as `0`. 6 refuses a frame with no `gap_cell_count`.
-/// - A floating pane slot of a painted frame carries `layout_area`: the
-///   floating pane's tree as the viewing client draws it. A slot whose
-///   `layout_area` holds no pane slot, or no slot of the slot's `pane_id`,
-///   fails to decode.
-/// - A minimized floating pane of a painted frame carries `pane_count`: the
-///   panes the floating pane holds. A frame with `0` fails to decode.
-/// - Each floating pane slot and each shown or minimized floating pane of a
-///   painted frame carries `floating_pane_id`, the floating pane's id inside
-///   its session. A frame without it fails to decode.
-/// - The `CloseFloatingPane` command closes every pane of the floating pane
-///   that holds the pane it names.
-/// - The `FloatingPaneLayoutChanged` event in a command result carries
-///   `pane_ids`: every pane of a floating pane whose tree, or one client's
-///   zoom or shown stack member in it, changed, in layout order.
-/// - The `DockFloatingPane` command docks every pane of the floating pane
-///   that holds the pane it names into a tab, as one subtree with its split
-///   weights. 5 has no such command.
-/// - A `PlacePane` command with a `Floating` target moves a pane of a
-///   floating pane of 2 or more panes into a new floating pane. 5 refused
-///   every pane of a floating pane.
-/// - The `PanePlacementCommitted` event, in a command result and on the
-///   session's event stream, carries `source_pane_ids`: every pane the
-///   placement takes from its source, in layout order. 5 carried one
-///   `source_pane_id`.
-/// - The viewing client of a painted frame carries `color_index`, the index
-///   the session gave that client and no other attached client holds. 5 has
-///   no such field.
-/// - Each client of a `Discovery` answer carries `label` and `color_index`.
-///   5 has neither field.
-/// - Each pane of a `Discovery` answer carries `layout_area_id`: `Tab` with
-///   the id of the tab that holds the pane, or `FloatingPane` with the id of
-///   the floating pane that holds it. 5 carried `tab_id`, `null` for a
-///   floating pane.
-/// - Each client of a `Discovery` answer carries `origin`, and a row without
-///   it fails to decode. Its `Local` arm carries `is_same_user`: whether the
-///   client runs as the user who started the session. 5 wrote `Local` with no
-///   field.
-/// - Each client of a `Discovery` answer carries `terminal_focus`:
-///   `Unreported`, `Focused` or `Unfocused`, and a row without it fails to
-///   decode. 5 has no such field.
-/// - The Hello carries `remote_caller`: the caller on another machine the
-///   router opened the connection for, with `granted_identity`,
-///   `grant_token_hash`, `has_whole_machine_grant` and `transfer_ticket`, or
-///   `null`. A Hello without it reads as `null`, so a Hello of 5 still
-///   reaches the version check. 5 carried `is_remote` and no such field.
-/// - The `Remote` origin of a `Discovery` client carries
-///   `has_whole_machine_grant`. 5 wrote `Remote` with no field.
-/// - The `OpenUpload`, `OfferDownload`, `OpenDownload`, `RequestDownload`
-///   and `DeclineDownload` requests, their answers, the transfer frames that
-///   follow an opened transfer or a `DownloadListed` answer, and binary
-///   frames of kind 3 move file bytes. `OpenUpload`, `OpenDownload` and
-///   `RequestDownload` carry `link_timeout_ms`. From those requests on, the
-///   connection carries keepalive frames, binary frames with an empty
-///   payload, in both directions, from a side that waits or still finishes
-///   steps of its work. 5 has none of them.
-/// - The session's event stream carries `DownloadOffered` and
-///   `DownloadOfferWithdrawn`. 5 has neither event.
-/// - The `Resync` event carries `download_offers`: every pane download
-///   offered to the client that has not ended. A `Resync` without it fails
-///   to decode. 5 has no such field.
-/// - The `Keyboard` and `Paste` requests carry
-///   `painted_input_pane_moved_by_others_count`: the move count of the newest
-///   frame the client wrote before it read the input. 5 has no such field.
-/// - The `fired_action` of the `SubmitCommand` and `ConfirmPanePlacement`
-///   requests is an object of `action_reference` and
-///   `painted_input_pane_moved_by_others_count`. 5 carried the action
-///   reference alone.
-/// - The `Attach` request carries `painted_input_view`: the input fields of
-///   the newest frame the caller painted on an earlier connection, or `null`.
-///   5 has no such field.
-/// - The viewing client of a painted frame carries `typed_pane_id`,
-///   `input_pane_moved_by_others_count`, `dropped_input_request_count` and
-///   `last_settled_lock_command_id`. 5 has the first three nowhere, and
-///   carried the last as `last_applied_lock_command_id`.
-/// - A `CommandRejected` event can carry the reject reason `ViewChanged`. 5
-///   has no such reason.
-/// - The `Attach` request carries `is_viewer_local_input_mode_on`: whether the
-///   caller keeps its keys in a local input mode. 5 has no such field.
-/// - The `SetViewerLocalInputMode` request says whether an attached client
-///   keeps its keys in a local input mode. While it is on, every other
-///   client's frame names no `typed_pane_id` for that client. 5 has no such
+/// - The `Attach` request carries `viewer_consent`: what the caller lets
+///   this server do on the caller's machine. An `Attach` without the field
+///   fails to decode. 6 has no such field.
+/// - The `SetViewerConsent` request says what the attached client lets the
+///   session do on its machine, changed after the attach. 6 has no such
 ///   request.
-/// - The session of a painted frame carries `peers`: every other attached
-///   client, with its `client_id`, `color_index`, `typed_pane_id` and
-///   `recent_input_pane_ids`. A frame without it, or a peer without
-///   `recent_input_pane_ids`, fails to decode. 5 has no such field.
-/// - A notification entry carries `subject`: `Client` with the client a
-///   join or leave notice reports on, `Pane` with the pane and the reason
-///   kind of an attention raise, or `null` for every other entry. 5 has no
-///   such field.
-/// - A `NotificationPosted` that carries the id of an entry posted before, at
-///   a higher `repeat_count`, can carry another `text` and `subject`: a `disconnected` or `reconnected` notice that
-///   takes the place of the same terminal's opposite notice. The client keeps
-///   the newest fields under that id.
-/// - The `AttachAnswerReceived` request says that the client read the
-///   `Attached` answer to its `Attach`. Until it arrives, the session sends
-///   the client no frame, event or host write, and any request other than it,
-///   `Ping` and `Leaving` ends the connection. 5 has no such request.
-/// - The `TerminalFocus` request says whether the terminal the client runs in
-///   has keyboard focus. 5 has no such request.
-/// - The session's event stream carries `PaneAttentionRaised` and
-///   `PaneAttentionCleared`: a pane that began or stopped waiting for a
-///   person. 5 has neither event.
-/// - The session's event stream carries `PaneRemoved` with the `pane_id` of
-///   a pane that closed. 5 has no such event.
-/// - The `Attached` answer and the `Resync` event carry `held_panes`: every
-///   pane the session holds, each with its `pane_id` and `is_waiting`. An
-///   answer or a `Resync` without it fails to decode. 5 has no such field.
-/// - A painted frame says which panes wait for a person: the session carries
-///   `waiting_pane_count`, each tab entry `has_waiting_pane`, each pane
-///   `is_waiting`, and each minimized floating pane `is_waiting`. A frame
-///   without one of them fails to decode. 5 has none of the four.
-/// - Each pane of a `Discovery` answer carries `attention`: the reason kind
-///   and the start of the pane's wait for a person, or `null`. A row without
-///   it fails to decode. 5 has no such field.
-/// - The reason of a `PaneAttentionRaised` and the reason kind of a
-///   `Discovery` pane's `attention` can be `ProgramBlocked`, `ProgramDone` or
-///   `ProgramFailed`: a program status record of the pane moved into
-///   `blocked`, `done` or `error`. 5 has none of the three.
-/// - Each pane of a `Discovery` answer carries `program_status`: the state,
-///   the blocked kind, the progress and the app name of the pane's root
-///   program status record, or `null`. A row without it fails to decode. 5
-///   has no such field.
-/// - A notification entry's `source` can be `Program { pane_label }`: an
-///   entry a program in a pane raised, shown under its pane label. 5 has only
-///   `Core`.
-/// - Each floating pane of a `Layout` answer carries `layout_tree`, its
-///   split tree, in place of `pane_ids`. An entry without it fails to
-///   decode. 5 carries `pane_ids` alone.
-/// - Each split weight carries `resize_offset_parts_per_million`: the user
-///   resize as parts per million of the cells the split distributes. A
-///   weight without it fails to decode. 5 carried the offset in whole cells.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A
@@ -223,8 +76,8 @@ pub struct Surface {
 /// it with the `MalformedRequest` code and the same kind of sentence.
 pub const SESSION_PROTOCOL: Surface = Surface {
     surface_name: "session protocol",
-    minimum_version: 6,
-    maximum_version: 6,
+    minimum_version: 7,
+    maximum_version: 7,
     released_version: Some(6),
 };
 
@@ -479,7 +332,9 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// Format 7 adds each pane state's hyperlink table, and a 2-byte hyperlink id
 /// in the style of every cell that a program linked. A pane state of format 6
 /// or older comes back with an empty table, and every cell of it comes back in
-/// no link.
+/// no link. Format 7 also holds each pane's last typist on the body, as
+/// `last_typist_client_id_by_pane_id`; a body of format 6 or older takes an
+/// empty map.
 pub const RESUME_FORMAT: Surface = Surface {
     surface_name: "resume file format",
     minimum_version: 1,

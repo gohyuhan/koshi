@@ -729,7 +729,8 @@ impl Server {
         self.pty_size_by_pane_id.remove(&pane_id);
         self.terminal_engine_by_pane_id.remove(&pane_id);
         self.command_started_at_by_pane_id.remove(&pane_id);
-        self.last_input_client_id_by_pane_id.remove(&pane_id);
+        self.last_typist_client_id_by_pane_id.remove(&pane_id);
+        self.notification_relay_windows_by_pane_id.remove(&pane_id);
         self.pane_animation_deadlines
             .set_pane_render_deadline(pane_id, None);
         self.pane_synchronized_output_deadlines
@@ -2868,6 +2869,7 @@ impl Server {
                 command_source
             {
                 self.record_client_input_in_pane(*client_id, pane_target.pane_id);
+                self.record_pane_typist(*client_id, pane_target.pane_id);
             }
             if let Some(client_id) = pane_target
                 .focusing_client_id

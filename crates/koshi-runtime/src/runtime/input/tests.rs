@@ -22,13 +22,14 @@ use koshi_core::command::{
     ClosePaneArgs, Command, FocusPaneArgs, FocusTarget, NewPaneArgs, NewPanePlacement,
     PanePlacementTarget, PlacePaneArgs, TiledPlacementTarget,
 };
-use koshi_core::geometry::{Direction, PaneArea, Size};
+use koshi_core::geometry::{Direction, PaneArea, Point, Size};
 use koshi_core::ids::SessionId;
 use koshi_core::key::{
     BindingModifierFlags, ExtendedKeysMode, Key, KeyChord, KeyEventKind, KeyIdentity,
     KeyModifierFlags, KeySequence, NamedKey,
 };
 use koshi_core::lock::LockMode;
+use koshi_core::mouse::{MouseButton, MouseKind};
 use koshi_layout::edit::split_leaf;
 use koshi_layout::tree::{LayoutNode, SplitNode};
 use koshi_test_support::fake_pty::FakePtyBackend;
@@ -3100,5 +3101,60 @@ fn a_keyboard_event_with_no_keys_writes_nothing() {
             .list_pane_write_bytes(pane_id)
             .expect("writes"),
         Vec::<Vec<u8>>::new()
+    );
+}
+
+#[test]
+fn keys_and_paste_set_the_last_typist_and_mouse_input_does_not() {
+    let (mut server, _fake_pty_backend, alice_client_id, _viewer) = build_test_server();
+    let pane_id = get_only_pane_id(&server);
+    let bob_client_id = attach_second_client(&mut server, alice_client_id, Some(pane_id));
+
+    server.handle_key_inputs(
+        alice_client_id,
+        &[build_key_input_for_chord(build_key_chord(
+            BindingModifierFlags::NONE,
+            'x',
+        ))],
+    );
+    assert_eq!(
+        server.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&alice_client_id)
+    );
+
+    server.handle_host_paste(bob_client_id, "ls\n");
+    assert_eq!(
+        server.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&bob_client_id)
+    );
+
+    server.handle_pty_output(
+        pane_id,
+        b"\x1b[?1000h\x1b[?1006h",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+    server.forward_mouse_to_pane(
+        alice_client_id,
+        pane_id,
+        MouseKind::Press(MouseButton::Left),
+        BindingModifierFlags::NONE,
+        Point { column: 0, row: 0 },
+    );
+    assert_eq!(
+        server.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&bob_client_id)
+    );
+
+    server.handle_pty_output(
+        pane_id,
+        b"\x1b[?1049h\x1b[?1007h",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+    server.write_alternate_scroll_arrows(alice_client_id, pane_id, true, 1);
+    assert_eq!(
+        server.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&bob_client_id)
     );
 }

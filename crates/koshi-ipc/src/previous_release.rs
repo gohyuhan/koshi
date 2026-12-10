@@ -59,7 +59,7 @@ pub enum PreviousReleaseRequestKind {
 /// What a Hello to a koshi 0.6.0 session asks, inside the current envelope
 /// [`Envelope`](crate::wire::Envelope).
 ///
-/// Example — `{"request_id":3,"request_kind":{"Hello":{"minimum_protocol_version":6,"maximum_protocol_version":6,"connection_token":"<token>","is_remote":false}}}`.
+/// Example — `{"request_id":3,"request_kind":{"Hello":{"minimum_protocol_version":7,"maximum_protocol_version":7,"connection_token":"<token>","is_remote":false}}}`.
 #[derive(Debug, Serialize)]
 pub enum PreviousReleaseHelloRequestKind {
     /// Opens the connection: the range of session protocol versions the caller

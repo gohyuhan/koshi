@@ -758,6 +758,10 @@ fn an_attach_carries_its_payload_through_to_the_callers_dispatch() {
                     placement_preview_target: None,
                     painted_input_view: None,
                     is_viewer_local_input_mode_on: false,
+                    viewer_consent: crate::protocol::ViewerConsent {
+                        can_open_on_viewer: false,
+                        should_show_system_notifications: false,
+                    },
                 },
             })
             .expect("send attach");
@@ -781,6 +785,10 @@ fn an_attach_carries_its_payload_through_to_the_callers_dispatch() {
                         placement_preview_target: None,
                         painted_input_view: None,
                         is_viewer_local_input_mode_on: false,
+                        viewer_consent: crate::protocol::ViewerConsent {
+                            can_open_on_viewer: false,
+                            should_show_system_notifications: false
+                        },
                     },
                 },
                 RequestDisposition::Stop,

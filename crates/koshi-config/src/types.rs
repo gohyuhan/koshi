@@ -312,6 +312,8 @@ pub struct ClientConfig {
     /// Whether this viewer asks before it uploads, and where its downloads
     /// land.
     pub file_transfer: FileTransferConfig,
+    /// The viewer's `remote-server "<server>"` blocks, in file order.
+    pub remote_servers: Vec<RemoteServerConfig>,
 }
 
 impl Default for ClientConfig {
@@ -334,8 +336,19 @@ impl Default for ClientConfig {
             remote_link_timeout_ms: 30_000,
             max_frames_per_second: DEFAULT_MAX_FRAMES_PER_SECOND,
             file_transfer: FileTransferConfig::default(),
+            remote_servers: Vec::new(),
         }
     }
+}
+
+/// The viewer's keys of one `remote-server "<server>"` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteServerConfig {
+    /// The saved server the block names: its name, or its address when it has no name.
+    pub server_reference: String,
+    /// Whether a program in a pane of that server may act on this machine:
+    /// the `allow-remote-actions` key. `false` by default.
+    pub can_server_act_on_viewer: bool,
 }
 
 /// The viewer's keys of the `file-transfer` block.
@@ -459,6 +472,10 @@ pub struct NotificationConfig {
     /// Whether a toast about a blocked program writes one BEL (`0x07`) to
     /// this viewer's terminal as it starts to show. `false` writes none.
     pub should_ring_attention_bell: bool,
+    /// Whether a program's desktop notification reaches this viewer's own
+    /// terminal app, which shows it as a system notification. `false`
+    /// relays none to this terminal.
+    pub should_show_system_notifications: bool,
     /// The corner of the pane area the toast sits in.
     pub toast_position: ToastPosition,
     /// How long a toast stays in place between sliding in and sliding out,
@@ -473,6 +490,7 @@ impl Default for NotificationConfig {
         Self {
             should_show_toasts: true,
             should_ring_attention_bell: true,
+            should_show_system_notifications: false,
             toast_position: ToastPosition::TopRight,
             toast_duration_ms: 3_000,
         }

@@ -25,6 +25,7 @@ pub mod frame;
 pub mod input;
 pub mod layout;
 pub mod mouse;
+pub(crate) mod notification_relay;
 pub mod painted_update;
 pub mod peer_input;
 pub(crate) mod placement_preview;

@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT;
 use base64::Engine as _;
 use koshi_core::text::sanitize_reported_text;
 
-use crate::state::ProgramFact;
+use crate::state::{NotificationSequence, ProgramFact};
 
 /// The OSC 9 first parameters that name a ConEmu subcommand. An OSC 9 whose
 /// first parameter is one of them is not a notification: `OSC 9 ; 4 ; 1 ; 40`
@@ -74,7 +74,8 @@ struct Osc99Metadata {
 /// up to the first `;`, is a ConEmu subcommand number from `1` to `12`
 /// carries none:
 ///
-/// - `hello` → `Notify { title: None, body: "hello", notification_id: None }`
+/// - `hello` → `Notify { title: None, body: "hello", notification_id: None,
+///   notification_sequence: Osc9 }`
 /// - `a;b` → body `"a;b"`
 /// - `4;1;40` and `12` → `None`
 pub(super) fn parse_osc9_notification(argument_bytes: &[u8]) -> Option<ProgramFact> {
@@ -86,6 +87,7 @@ pub(super) fn parse_osc9_notification(argument_bytes: &[u8]) -> Option<ProgramFa
         title: None,
         body: sanitize_notification_text(argument_bytes),
         notification_id: None,
+        notification_sequence: NotificationSequence::Osc9,
     })
 }
 
@@ -96,8 +98,9 @@ pub(super) fn parse_osc9_notification(argument_bytes: &[u8]) -> Option<ProgramFa
 /// is the body, with its `;` kept:
 ///
 /// - `notify;Build;done;3 s` → `Notify { title: Some("Build"),
-///   body: "done;3 s", notification_id: None }`
-/// - `notify` → `Notify { title: None, body: "", notification_id: None }`
+///   body: "done;3 s", notification_id: None, notification_sequence: Osc777 }`
+/// - `notify` → `Notify { title: None, body: "", notification_id: None,
+///   notification_sequence: Osc777 }`
 /// - `preexec;ls` → `None`
 pub(super) fn parse_osc777_notification(argument_bytes: &[u8]) -> Option<ProgramFact> {
     let (subcommand_bytes, notify_field_bytes) = split_first_osc_field(argument_bytes);
@@ -109,6 +112,7 @@ pub(super) fn parse_osc777_notification(argument_bytes: &[u8]) -> Option<Program
         title: build_notification_title(sanitize_notification_text(title_bytes)),
         body: sanitize_notification_text(body_bytes),
         notification_id: None,
+        notification_sequence: NotificationSequence::Osc777,
     })
 }
 
@@ -132,7 +136,8 @@ pub(super) fn parse_osc777_notification(argument_bytes: &[u8]) -> Option<Program
 ///   empty.
 ///
 /// `i=1:d=0;Hello`, then `i=1:p=body;This is cool` →
-/// `Notify { title: Some("Hello"), body: "This is cool", notification_id: Some("1") }`.
+/// `Notify { title: Some("Hello"), body: "This is cool",
+/// notification_id: Some("1"), notification_sequence: Osc99 }`.
 pub(super) fn apply_osc99_sequence(
     open_osc99_notification: &mut Option<Osc99Notification>,
     argument_bytes: &[u8],
@@ -182,6 +187,7 @@ pub(super) fn apply_osc99_sequence(
         title: build_notification_title(osc99_notification.title),
         body: osc99_notification.body,
         notification_id: osc99_notification.notification_id,
+        notification_sequence: NotificationSequence::Osc99,
     })
 }
 

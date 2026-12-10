@@ -1167,6 +1167,7 @@ fn a_skipped_notifications_value_keeps_the_lower_layers_value() {
         notifications: Some(PartialNotificationConfig {
             should_show_toasts: Some(false),
             should_ring_attention_bell: Some(false),
+            should_show_system_notifications: None,
             toast_position: Some(ToastPosition::BottomRight),
             toast_duration_ms: Some(5_000),
         }),
@@ -1176,6 +1177,7 @@ fn a_skipped_notifications_value_keeps_the_lower_layers_value() {
         notifications: Some(PartialNotificationConfig {
             should_show_toasts: None,
             should_ring_attention_bell: None,
+            should_show_system_notifications: None,
             toast_position: Some(ToastPosition::TopLeft),
             toast_duration_ms: None,
         }),
@@ -1189,6 +1191,7 @@ fn a_skipped_notifications_value_keeps_the_lower_layers_value() {
         NotificationConfig {
             should_show_toasts: false,
             should_ring_attention_bell: false,
+            should_show_system_notifications: false,
             toast_position: ToastPosition::TopLeft,
             toast_duration_ms: 5_000,
         }
@@ -1199,6 +1202,7 @@ fn a_skipped_notifications_value_keeps_the_lower_layers_value() {
             notifications: Some(PartialNotificationConfig {
                 should_show_toasts: Some(false),
                 should_ring_attention_bell: Some(false),
+                should_show_system_notifications: None,
                 toast_position: None,
                 toast_duration_ms: None,
             }),

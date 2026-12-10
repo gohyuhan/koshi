@@ -903,8 +903,9 @@ pub enum CliCommand {
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<String>,
         /// Terminal that receives, by client id; defaults to the terminal
-        /// whose input last reached the pane, else the only terminal that can
-        /// receive. In a pane only.
+        /// that last typed in the pane (keys, pasted text, or a key binding
+        /// that writes to it; a mouse report or a scroll does not count),
+        /// else the only terminal that can receive. In a pane only.
         #[arg(
             long = "client",
             value_parser = parse_client_id,

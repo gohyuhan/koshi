@@ -32,7 +32,7 @@ use koshi_core::geometry::Size;
 use koshi_core::ids::{ClientId, CommandId, PaneId, SessionId, SubscriberId, TabId};
 use koshi_core::notification::{NotificationSeverity, NotificationSubject};
 use koshi_core::process::{ExitStatus, KillPolicy, PtySize};
-use koshi_ipc::protocol::PaintedInputView;
+use koshi_ipc::protocol::{PaintedInputView, ViewerConsent};
 use koshi_layout::solver::{PaneSizing, MIN_PANE_SIZE};
 use koshi_observability::logging::event_log::log_event;
 use koshi_observability::logging::recent_events::RecentEventRing;
@@ -367,15 +367,28 @@ pub struct Server {
     /// presenting the ticket acts for that client. Never carried across an
     /// image swap.
     pub(crate) remote_attachment_by_client_id: HashMap<ClientId, RemoteAttachment>,
+    /// What each attached client lets this server do on its terminal's
+    /// machine ([`ViewerConsent`]), by client, local clients included.
+    /// Filed at the attach, updated by `SetViewerConsent`, removed with the
+    /// client's record. Never carried across an image swap: the re-attach
+    /// sends it again.
+    pub(crate) viewer_consent_by_client_id: HashMap<ClientId, ViewerConsent>,
     /// The pane downloads that wait for their terminal or move their files
     /// ([`offer_download`](Self::offer_download)). An image swap carries each
     /// one ([`carry_out`](Self::carry_out), [`resume`](Self::resume)).
     pub(crate) download_offers: DownloadOffers,
-    /// The client whose keys, paste, or mouse report last reached each pane
-    /// ([`record_client_input_in_pane`](Self::record_client_input_in_pane)),
-    /// by pane. An entry goes with its pane, and with its client's record.
-    /// Never carried across an image swap.
-    pub(crate) last_input_client_id_by_pane_id: HashMap<PaneId, ClientId>,
+    /// The client whose keys, paste, or binding write last reached each pane
+    /// ([`record_pane_typist`](Self::record_pane_typist)), by pane. An entry
+    /// goes with its pane, and with its client's record. An image swap
+    /// carries the map ([`carry_out`](Self::carry_out), [`resume`](Self::resume));
+    /// an entry whose pane or client the resumed session does not hold is
+    /// dropped.
+    pub(crate) last_typist_client_id_by_pane_id: HashMap<PaneId, ClientId>,
+    /// The read instants of the last relayed program notifications and
+    /// withdrawals per pane ([`crate::runtime::notification_relay`]). An
+    /// entry goes with its pane. Never carried across an image swap.
+    pub(crate) notification_relay_windows_by_pane_id:
+        HashMap<PaneId, crate::runtime::notification_relay::NotificationRelayWindows>,
 }
 
 impl Server {
@@ -422,8 +435,10 @@ impl Server {
             device_reply_failure_warning: WarningRateLimiter::new(),
             command_started_at_by_pane_id: HashMap::new(),
             remote_attachment_by_client_id: HashMap::new(),
+            viewer_consent_by_client_id: HashMap::new(),
             download_offers: DownloadOffers::default(),
-            last_input_client_id_by_pane_id: HashMap::new(),
+            last_typist_client_id_by_pane_id: HashMap::new(),
+            notification_relay_windows_by_pane_id: HashMap::new(),
             app_layer,
             config,
             client_config,
@@ -514,6 +529,15 @@ impl Server {
             .collect();
         server.saved_view_store = body.saved_view_store;
         server.session_by_id = body.session_by_id;
+        server.last_typist_client_id_by_pane_id = body
+            .last_typist_client_id_by_pane_id
+            .into_iter()
+            .filter(|(pane_id, client_id)| {
+                server
+                    .get_session_for_pane(*pane_id)
+                    .is_some_and(|session| session.clients.get_client_by_id(*client_id).is_some())
+            })
+            .collect();
         server.restore_download_offers(body.download_offers, Instant::now());
         if body.has_resize_offsets_in_cells {
             let pane_sizing = server.get_pane_sizing();
@@ -721,6 +745,9 @@ impl Server {
             saved_view_store: std::mem::take(&mut self.saved_view_store),
             left_running_child_process_ids: Vec::new(),
             download_offers: self.list_carried_download_offers(),
+            last_typist_client_id_by_pane_id: std::mem::take(
+                &mut self.last_typist_client_id_by_pane_id,
+            ),
             has_resize_offsets_in_cells: false,
             saved_tab_size_by_tab_id: HashMap::new(),
         };

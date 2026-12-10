@@ -370,6 +370,18 @@ impl GraphicsCapabilities {
     }
 }
 
+/// What the person at an attached terminal lets the session do on that terminal's machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerConsent {
+    /// Whether a program in a pane may act on the terminal's machine: the
+    /// `allow-remote-actions` key of the `remote-server` block of this server.
+    /// `false` on a local attach.
+    pub can_open_on_viewer: bool,
+    /// Whether a program's desktop notification may reach the terminal app:
+    /// the `system-notifications` key of the `notifications` block.
+    pub should_show_system_notifications: bool,
+}
+
 /// What a request asks for.
 ///
 /// On a connection already serving an attached client's event stream,
@@ -391,6 +403,7 @@ impl GraphicsCapabilities {
 ///
 /// A field this build does not know is ignored. A peer that adds one still
 /// decodes here.
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcRequestKind {
     /// Opens the connection: names the protocol versions the caller speaks and
@@ -516,6 +529,9 @@ pub enum IpcRequestKind {
         /// ([`SetViewerLocalInputMode`](Self::SetViewerLocalInputMode)) as it
         /// attaches. `false` on a first attach.
         is_viewer_local_input_mode_on: bool,
+        /// What the caller lets this server do on the caller's machine, as
+        /// it attaches ([`SetViewerConsent`](Self::SetViewerConsent)).
+        viewer_consent: ViewerConsent,
     },
     /// The keyboard events an attached client sends for the pane it is typing
     /// into, from one read of its terminal: its keymap bound nothing to each
@@ -618,6 +634,13 @@ pub enum IpcRequestKind {
     SetViewerLocalInputMode {
         /// Whether the client keeps its keys in a local input mode.
         is_viewer_local_input_mode_on: bool,
+    },
+    /// Say what the session may do on this client's machine, changed after
+    /// the attach. Nothing answers it. On a connection with no attached
+    /// client, it closes the connection.
+    SetViewerConsent {
+        /// What the client lets the session do on its machine.
+        viewer_consent: ViewerConsent,
     },
     /// Say whether the terminal the client runs in has keyboard focus, as that
     /// terminal last reported it: `CSI I` gives `true`, `CSI O` gives
@@ -1134,6 +1157,7 @@ impl IpcRequestKind {
             IpcRequestKind::Layout { .. } => "Layout",
             IpcRequestKind::SetPanePlacementPreview { .. } => "SetPanePlacementPreview",
             IpcRequestKind::SetViewerLocalInputMode { .. } => "SetViewerLocalInputMode",
+            IpcRequestKind::SetViewerConsent { .. } => "SetViewerConsent",
             IpcRequestKind::TerminalFocus { .. } => "TerminalFocus",
             IpcRequestKind::ConfirmPanePlacement { .. } => "ConfirmPanePlacement",
             IpcRequestKind::RecentEvents => "RecentEvents",
@@ -1476,6 +1500,7 @@ impl WireVariants for IpcRequestKind {
         "Layout",
         "SetPanePlacementPreview",
         "SetViewerLocalInputMode",
+        "SetViewerConsent",
         "TerminalFocus",
         "ConfirmPanePlacement",
         "RecentEvents",

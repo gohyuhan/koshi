@@ -34,7 +34,8 @@ use koshi_core::{
 use koshi_ipc::layout::SessionLayout;
 use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::{
-    ClientActionRefusal, ConnectionToken, FiredAction, IpcResult, PaintedInputView, WireMouseAction,
+    ClientActionRefusal, ConnectionToken, FiredAction, IpcResult, PaintedInputView, ViewerConsent,
+    WireMouseAction,
 };
 use koshi_ipc::transfer::{DownloadRefusal, TransferFailure, TransferId};
 use koshi_layout::placement::PlacedTabLayout;
@@ -389,6 +390,8 @@ pub enum RuntimeEvent {
         /// Whether the caller keeps its keys in one of its local input modes
         /// as it attaches (`Server::set_viewer_local_input_mode`).
         is_viewer_local_input_mode_on: bool,
+        /// What the caller lets the session do on its machine, as it attaches.
+        viewer_consent: ViewerConsent,
         /// Where the dispatcher sends what it minted.
         response_sender: Sender<Option<AttachAccepted>>,
     },
@@ -426,6 +429,14 @@ pub enum RuntimeEvent {
         client_id: ClientId,
         /// Whether the viewer keeps its keys in a local input mode.
         is_viewer_local_input_mode_on: bool,
+    },
+    /// A client says what the server may do on its terminal's machine
+    /// (`Server::set_viewer_consent`).
+    SetViewerConsent {
+        /// The client whose viewer sent it.
+        client_id: ClientId,
+        /// What the client lets the session do on its machine.
+        viewer_consent: ViewerConsent,
     },
     /// A client confirms one tiled pane placement that it previews
     /// (`Server::confirm_pane_placement`).
@@ -588,6 +599,7 @@ impl RuntimeEvent {
             | RuntimeEvent::ClientDeclineDownload { client_id, .. }
             | RuntimeEvent::SetPanePlacementPreview { client_id, .. }
             | RuntimeEvent::SetViewerLocalInputMode { client_id, .. }
+            | RuntimeEvent::SetViewerConsent { client_id, .. }
             | RuntimeEvent::ConfirmPanePlacement { client_id, .. } => Some(*client_id),
             RuntimeEvent::Ipc {
                 command_envelope, ..

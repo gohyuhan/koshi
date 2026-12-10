@@ -2,11 +2,17 @@
 
 use super::*;
 
-fn build_notify(title: Option<&str>, body: &str, notification_id: Option<&str>) -> ProgramFact {
+fn build_notify(
+    title: Option<&str>,
+    body: &str,
+    notification_id: Option<&str>,
+    notification_sequence: NotificationSequence,
+) -> ProgramFact {
     ProgramFact::Notify {
         title: title.map(str::to_string),
         body: body.to_string(),
         notification_id: notification_id.map(str::to_string),
+        notification_sequence,
     }
 }
 
@@ -25,23 +31,28 @@ fn apply_osc99_payloads(
 fn osc9_text_is_a_notification_body_with_its_semicolons_kept() {
     assert_eq!(
         parse_osc9_notification(b"hello"),
-        Some(build_notify(None, "hello", None))
+        Some(build_notify(
+            None,
+            "hello",
+            None,
+            NotificationSequence::Osc9
+        ))
     );
     assert_eq!(
         parse_osc9_notification(b"a;b"),
-        Some(build_notify(None, "a;b", None))
+        Some(build_notify(None, "a;b", None, NotificationSequence::Osc9))
     );
     assert_eq!(
         parse_osc9_notification(b""),
-        Some(build_notify(None, "", None))
+        Some(build_notify(None, "", None, NotificationSequence::Osc9))
     );
     assert_eq!(
         parse_osc9_notification(b"13"),
-        Some(build_notify(None, "13", None))
+        Some(build_notify(None, "13", None, NotificationSequence::Osc9))
     );
     assert_eq!(
         parse_osc9_notification(b"04"),
-        Some(build_notify(None, "04", None))
+        Some(build_notify(None, "04", None, NotificationSequence::Osc9))
     );
 }
 
@@ -66,19 +77,34 @@ fn osc9_conemu_subcommands_one_to_twelve_are_not_notifications() {
 fn osc777_notify_splits_the_title_from_the_body() {
     assert_eq!(
         parse_osc777_notification(b"notify;Build;done;3 s"),
-        Some(build_notify(Some("Build"), "done;3 s", None))
+        Some(build_notify(
+            Some("Build"),
+            "done;3 s",
+            None,
+            NotificationSequence::Osc777
+        ))
     );
     assert_eq!(
         parse_osc777_notification(b"notify;Build"),
-        Some(build_notify(Some("Build"), "", None))
+        Some(build_notify(
+            Some("Build"),
+            "",
+            None,
+            NotificationSequence::Osc777
+        ))
     );
     assert_eq!(
         parse_osc777_notification(b"notify;;body"),
-        Some(build_notify(None, "body", None))
+        Some(build_notify(
+            None,
+            "body",
+            None,
+            NotificationSequence::Osc777
+        ))
     );
     assert_eq!(
         parse_osc777_notification(b"notify"),
-        Some(build_notify(None, "", None))
+        Some(build_notify(None, "", None, NotificationSequence::Osc777))
     );
 }
 
@@ -93,15 +119,25 @@ fn notification_text_is_sanitized_and_cut_to_512_bytes() {
     let long_body = "b".repeat(5000);
     assert_eq!(
         parse_osc777_notification(format!("notify;Build\u{202E}gpj;{long_body}").as_bytes()),
-        Some(build_notify(Some("Buildgpj"), &"b".repeat(512), None))
+        Some(build_notify(
+            Some("Buildgpj"),
+            &"b".repeat(512),
+            None,
+            NotificationSequence::Osc777
+        ))
     );
     assert_eq!(
         parse_osc777_notification("notify;\u{202E};x".as_bytes()),
-        Some(build_notify(None, "x", None))
+        Some(build_notify(None, "x", None, NotificationSequence::Osc777))
     );
     assert_eq!(
         parse_osc9_notification(b"a\xffb"),
-        Some(build_notify(None, "a\u{FFFD}b", None))
+        Some(build_notify(
+            None,
+            "a\u{FFFD}b",
+            None,
+            NotificationSequence::Osc9
+        ))
     );
 }
 
@@ -110,7 +146,12 @@ fn osc99_single_sequence_with_no_keys_is_a_title() {
     let mut open_osc99_notification = None;
     assert_eq!(
         apply_osc99_payloads(&mut open_osc99_notification, b"", b"Hello world"),
-        Some(build_notify(Some("Hello world"), "", None))
+        Some(build_notify(
+            Some("Hello world"),
+            "",
+            None,
+            NotificationSequence::Osc99
+        ))
     );
     assert_eq!(open_osc99_notification, None);
 }
@@ -132,7 +173,12 @@ fn osc99_parts_join_by_id_until_a_done_part() {
     );
     assert_eq!(
         apply_osc99_payloads(&mut open_osc99_notification, b"i=1:p=body", b"This is cool"),
-        Some(build_notify(Some("Hello world"), "This is cool", Some("1")))
+        Some(build_notify(
+            Some("Hello world"),
+            "This is cool",
+            Some("1"),
+            NotificationSequence::Osc99
+        ))
     );
     assert_eq!(open_osc99_notification, None);
 }
@@ -150,7 +196,12 @@ fn osc99_repeated_title_parts_are_joined() {
     );
     assert_eq!(
         apply_osc99_payloads(&mut open_osc99_notification, b"i=a", b""),
-        Some(build_notify(Some("Hello"), "", Some("a")))
+        Some(build_notify(
+            Some("Hello"),
+            "",
+            Some("a"),
+            NotificationSequence::Osc99
+        ))
     );
 }
 
@@ -163,7 +214,12 @@ fn osc99_parts_with_no_id_join_each_other() {
     );
     assert_eq!(
         apply_osc99_payloads(&mut open_osc99_notification, b"p=body", b"World"),
-        Some(build_notify(Some("Hello"), "World", None))
+        Some(build_notify(
+            Some("Hello"),
+            "World",
+            None,
+            NotificationSequence::Osc99
+        ))
     );
 }
 
@@ -176,7 +232,12 @@ fn osc99_part_with_another_id_drops_the_open_notification() {
     );
     assert_eq!(
         apply_osc99_payloads(&mut open_osc99_notification, b"i=2:p=body", b"B"),
-        Some(build_notify(None, "B", Some("2")))
+        Some(build_notify(
+            None,
+            "B",
+            Some("2"),
+            NotificationSequence::Osc99
+        ))
     );
     assert_eq!(open_osc99_notification, None);
 
@@ -256,11 +317,21 @@ fn osc99_base64_payloads_decode_with_or_without_padding() {
     let mut open_osc99_notification = None;
     assert_eq!(
         apply_osc99_payloads(&mut open_osc99_notification, b"e=1", b"SGVsbG8="),
-        Some(build_notify(Some("Hello"), "", None))
+        Some(build_notify(
+            Some("Hello"),
+            "",
+            None,
+            NotificationSequence::Osc99
+        ))
     );
     assert_eq!(
         apply_osc99_payloads(&mut open_osc99_notification, b"e=1:p=body", b"SGVsbG8"),
-        Some(build_notify(None, "Hello", None))
+        Some(build_notify(
+            None,
+            "Hello",
+            None,
+            NotificationSequence::Osc99
+        ))
     );
     assert_eq!(
         apply_osc99_payloads(&mut open_osc99_notification, b"e=1", b"!!!"),
@@ -268,7 +339,12 @@ fn osc99_base64_payloads_decode_with_or_without_padding() {
     );
     assert_eq!(
         apply_osc99_payloads(&mut open_osc99_notification, b"e=0", b"SGVsbG8="),
-        Some(build_notify(Some("SGVsbG8="), "", None))
+        Some(build_notify(
+            Some("SGVsbG8="),
+            "",
+            None,
+            NotificationSequence::Osc99
+        ))
     );
 }
 
@@ -281,7 +357,12 @@ fn osc99_untexted_part_completes_the_notification() {
     );
     assert_eq!(
         apply_osc99_payloads(&mut open_osc99_notification, b"i=1:p=icon:e=1", b"AAAA"),
-        Some(build_notify(Some("Title"), "", Some("1")))
+        Some(build_notify(
+            Some("Title"),
+            "",
+            Some("1"),
+            NotificationSequence::Osc99
+        ))
     );
     assert_eq!(
         apply_osc99_payloads(&mut open_osc99_notification, b"p=buttons", b"Yes"),
@@ -316,11 +397,21 @@ fn osc99_metadata_skips_unknown_keys_and_entries_without_a_value() {
             b"i=1:zz:x=5:u=2:p=title",
             b"T"
         ),
-        Some(build_notify(Some("T"), "", Some("1")))
+        Some(build_notify(
+            Some("T"),
+            "",
+            Some("1"),
+            NotificationSequence::Osc99
+        ))
     );
     assert_eq!(
         apply_osc99_payloads(&mut open_osc99_notification, b"p=body:p=title", b"T"),
-        Some(build_notify(Some("T"), "", None))
+        Some(build_notify(
+            Some("T"),
+            "",
+            None,
+            NotificationSequence::Osc99
+        ))
     );
 }
 
@@ -368,6 +459,11 @@ fn osc99_joined_text_keeps_at_most_512_bytes() {
             b"p=body",
             body_part.as_bytes()
         ),
-        Some(build_notify(None, &"b".repeat(512), None))
+        Some(build_notify(
+            None,
+            &"b".repeat(512),
+            None,
+            NotificationSequence::Osc99
+        ))
     );
 }

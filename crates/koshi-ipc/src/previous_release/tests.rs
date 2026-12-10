@@ -34,7 +34,7 @@ fn the_hello_of_koshi_0_6_0_travels_in_the_current_envelope_with_is_remote() {
 
     assert_eq!(
         serde_json::to_string(&hello_request).expect("the request serializes"),
-        r#"{"request_id":3,"request_kind":{"Hello":{"minimum_protocol_version":6,"maximum_protocol_version":6,"connection_token":"k7QxSecret","is_remote":false}}}"#
+        r#"{"request_id":3,"request_kind":{"Hello":{"minimum_protocol_version":7,"maximum_protocol_version":7,"connection_token":"k7QxSecret","is_remote":false}}}"#
     );
 }
 
@@ -80,8 +80,8 @@ fn the_hello_of_koshi_0_6_0_reads_as_koshi_0_6_0_reads_it() {
         connection_token,
         is_remote,
     } = decoded.request_kind;
-    assert_eq!(minimum_protocol_version, 6);
-    assert_eq!(maximum_protocol_version, 6);
+    assert_eq!(minimum_protocol_version, 7);
+    assert_eq!(maximum_protocol_version, 7);
     assert_eq!(connection_token, ConnectionToken::from_secret("k7QxSecret"));
     assert!(!is_remote);
 }

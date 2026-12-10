@@ -1265,6 +1265,7 @@ fn coming_back_to_a_session_that_restarts_again_waits_for_its_next_image_and_joi
         None,
         None,
         false,
+        false,
     )
     .expect("the next image hands the client record back");
 
@@ -1525,6 +1526,10 @@ fn a_remote_join_whose_answer_receipt_cannot_be_written_leaves_its_attach_unansw
         None,
         None,
         false,
+        ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: false,
+        },
         MIN_LINK_TIMEOUT_MS,
     );
 
@@ -1565,6 +1570,10 @@ fn a_local_join_says_it_read_the_attached_answer_right_after_it() {
             None,
             None,
             false,
+            ViewerConsent {
+                can_open_on_viewer: false,
+                should_show_system_notifications: false,
+            },
             None,
         )
         .map(|attach_answer| attach_answer.client_id)
@@ -1660,6 +1669,10 @@ fn a_remote_join_prepares_under_the_link_deadline_commits_under_a_fresh_join_tim
         None,
         None,
         false,
+        ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: false,
+        },
         MIN_LINK_TIMEOUT_MS,
     )
     .expect("the session joins");
@@ -1710,6 +1723,160 @@ fn a_remote_join_prepares_under_the_link_deadline_commits_under_a_fresh_join_tim
 }
 
 #[test]
+fn a_remote_server_block_matches_its_saved_server_by_name_or_unnamed_address() {
+    let desk_block = RemoteServerConfig {
+        server_reference: "desk".to_string(),
+        can_server_act_on_viewer: true,
+    };
+    let address_block = RemoteServerConfig {
+        server_reference: "laptop.local:7654".to_string(),
+        can_server_act_on_viewer: true,
+    };
+    let remote_servers = vec![desk_block.clone(), address_block.clone()];
+    let named_server = SavedServer {
+        server_name: Some("desk".to_string()),
+        server_address: "laptop.local:7654".to_string(),
+        connection_token: ConnectionToken::generate(),
+        certificate_fingerprint: None,
+        added_at: SystemTime::UNIX_EPOCH,
+        last_used_at: None,
+    };
+    assert_eq!(
+        find_remote_server_config(&remote_servers, &named_server),
+        Some(&desk_block)
+    );
+
+    let unnamed_server = SavedServer {
+        server_name: None,
+        ..named_server.clone()
+    };
+    assert_eq!(
+        find_remote_server_config(&remote_servers, &unnamed_server),
+        Some(&address_block)
+    );
+
+    let other_server = SavedServer {
+        server_name: Some("lab".to_string()),
+        ..named_server
+    };
+    assert_eq!(
+        find_remote_server_config(&remote_servers, &other_server),
+        None
+    );
+}
+
+#[test]
+fn a_remote_join_carries_the_viewer_consent_it_is_given_in_its_attach() {
+    for viewer_consent in [
+        ViewerConsent {
+            can_open_on_viewer: true,
+            should_show_system_notifications: true,
+        },
+        ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: false,
+        },
+    ] {
+        let (client_connection, serving_connection) = connect_test_socket_pair();
+        let (client_frame_reader, client_frame_writer) = client_connection.split();
+        let (mut serving_frame_reader, mut serving_frame_writer) = serving_connection.split();
+        serving_frame_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+        let client_id = ClientId::new();
+        let session_id = SessionId::new();
+        let (join_result_sender, join_result_receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let join_result = join_remote_session(
+                remote_client::RemoteLink {
+                    frame_reader: client_frame_reader,
+                    frame_writer: client_frame_writer,
+                },
+                "host:7654",
+                ConnectionToken::generate(),
+                &SessionSelector::SessionId(session_id),
+                None,
+                None,
+                TEXT_ONLY_ATTACH_SETTINGS,
+                None,
+                None,
+                None,
+                false,
+                viewer_consent,
+                MIN_LINK_TIMEOUT_MS,
+            );
+            let _ = join_result_sender.send(join_result.map(|joined_session| {
+                (
+                    joined_session.attach_answer.client_id,
+                    joined_session.attach_answer.session_id,
+                )
+            }));
+        });
+
+        let _remote_attach: RemoteClientFrame = serving_frame_reader
+            .recv()
+            .expect("the serving machine's Attach arrives");
+        serving_frame_writer
+            .send(&RemoteServerFrame::Bridged {
+                transfer_ticket: None,
+            })
+            .expect("the Bridged frame is written");
+        serving_frame_writer
+            .send(&IpcResponse {
+                request_id: Some(1),
+                answer_result: build_accepted_hello_result(),
+            })
+            .expect("the Hello answer is written");
+        let session_prepare: IpcRequest = serving_frame_reader
+            .recv()
+            .expect("the session's Prepare arrives");
+        serving_frame_writer
+            .send(&IpcResponse {
+                request_id: Some(2),
+                answer_result: IpcResult::Prepared,
+            })
+            .expect("the Prepare answer is written");
+        loop {
+            let session_request: IpcRequest = serving_frame_reader
+                .recv()
+                .expect("the session's Commit arrives");
+            if session_request.request_kind == IpcRequestKind::Commit {
+                break;
+            }
+        }
+        serving_frame_writer
+            .send(&IpcResponse {
+                request_id: Some(3),
+                answer_result: build_attached_result(client_id, session_id, None, None),
+            })
+            .expect("the Commit answer is written");
+        loop {
+            let session_request: IpcRequest = serving_frame_reader
+                .recv()
+                .expect("the answer receipt arrives");
+            if session_request.request_kind != IpcRequestKind::Ping {
+                break;
+            }
+        }
+        let joined_ids = join_result_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the join ends")
+            .expect("the session joins");
+        assert_eq!(joined_ids, (client_id, session_id));
+
+        let IpcRequestKind::Prepare(prepared_kind) = session_prepare.request_kind else {
+            panic!("expected a Prepare");
+        };
+        let IpcRequestKind::Attach {
+            viewer_consent: sent_viewer_consent,
+            ..
+        } = *prepared_kind
+        else {
+            panic!("expected an Attach");
+        };
+        assert_eq!(sent_viewer_consent, viewer_consent);
+    }
+}
+
+#[test]
 fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_mode_pings_every_third_of_the_link_timeout_until_answered_then_says_it_read_the_answer(
 ) {
     let (client_connection, serving_connection) = connect_test_socket_pair();
@@ -1744,6 +1911,10 @@ fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_m
             Some(placement_preview_target),
             Some(painted_input_view),
             true,
+            ViewerConsent {
+                can_open_on_viewer: false,
+                should_show_system_notifications: false,
+            },
             MIN_LINK_TIMEOUT_MS,
         );
         let _ = join_result_sender.send(join_result.map(|joined_session| {
@@ -1918,6 +2089,10 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             None,
             None,
             false,
+            ViewerConsent {
+                can_open_on_viewer: false,
+                should_show_system_notifications: false,
+            },
             MIN_LINK_TIMEOUT_MS,
         );
         let _ = join_result_sender.send(join_result.map(|joined_session| {
@@ -1953,6 +2128,10 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             None,
             None,
             false,
+            ViewerConsent {
+                can_open_on_viewer: false,
+                should_show_system_notifications: false
+            },
         )
     );
 
@@ -2036,6 +2215,7 @@ fn coming_back_after_a_restart_presents_the_resume_token_and_keeps_the_one_it_mi
         None,
         None,
         false,
+        false,
     )
     .expect("the stand-in session handed the client record back");
     assert_eq!(joined_session.attach_answer.client_id, client_id);
@@ -2068,7 +2248,8 @@ fn coming_back_after_a_restart_presents_the_resume_token_and_keeps_the_one_it_mi
             max_frames_per_second: DEFAULT_MAX_FRAMES_PER_SECOND,
             placement_preview_target: None,
             painted_input_view: None,
-            is_viewer_local_input_mode_on: false,
+            is_viewer_local_input_mode_on: false,            viewer_consent: ViewerConsent { can_open_on_viewer: false, should_show_system_notifications: false },
+
         }),
         "the restart path claims the client record with its token and reports this terminal's capability"
     );
@@ -2100,6 +2281,10 @@ fn attach_asks_for_the_frame_rate_its_settings_name() {
             None,
             None,
             false,
+            ViewerConsent {
+                can_open_on_viewer: false,
+                should_show_system_notifications: false,
+            },
         );
         let IpcRequestKind::Attach {
             max_frames_per_second: sent_max_frames_per_second,
@@ -2126,6 +2311,10 @@ fn attach_advertises_the_selected_native_protocol() {
         None,
         None,
         false,
+        ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: false,
+        },
     );
     let sixel_attach_request = build_attach_prepare_request(
         None,
@@ -2143,6 +2332,10 @@ fn attach_advertises_the_selected_native_protocol() {
         None,
         None,
         false,
+        ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: false,
+        },
     );
 
     let IpcRequestKind::Attach {
@@ -2201,6 +2394,7 @@ fn a_restarted_session_that_refuses_the_join_ends_with_that_refusal() {
         None,
         None,
         false,
+        false,
     );
     assert_eq!(
         rejoin_result.map(|joined_session| joined_session.attach_answer.client_id),
@@ -2244,6 +2438,7 @@ fn a_restarted_session_that_closes_before_answering_the_join_ends_as_restarting(
         None,
         None,
         false,
+        false,
     );
     stand_in_session_thread
         .join()
@@ -2277,6 +2472,7 @@ fn a_restarted_session_whose_new_socket_takes_no_connection_ends_as_restarting()
         None,
         None,
         None,
+        false,
         false,
     );
 
@@ -2322,6 +2518,7 @@ fn a_restarted_session_that_never_answers_the_join_ends_as_restarting_at_the_dea
         None,
         None,
         None,
+        false,
         false,
     );
     let rejoin_returned_at = Instant::now();
@@ -2394,6 +2591,7 @@ fn a_restarted_session_that_mints_a_new_client_is_joined_as_that_client() {
         None,
         None,
         None,
+        false,
         false,
     )
     .expect("the restarted session is joined as the client it minted");
@@ -2715,6 +2913,7 @@ fn another_local_users_restarting_session_is_not_waited_for() {
         None,
         None,
         false,
+        false,
     );
 
     assert_eq!(
@@ -2803,6 +3002,8 @@ fn a_dial_refused_for_the_old_token_joins_once_the_session_advertises_its_own() 
         None,
         None,
         30_000,
+        &[],
+        false,
     )
     .expect("the second dial presents the session's own token");
 
@@ -2841,6 +3042,7 @@ fn a_restarted_session_that_refuses_this_protocol_version_is_a_restart_into_an_i
         None,
         None,
         false,
+        false,
     );
     assert_eq!(
         rejoin_result.map(|joined_session| joined_session.attach_answer.client_id),
@@ -2875,6 +3077,7 @@ fn a_restart_into_an_incompatible_build_with_no_resume_token_carries_no_claim() 
         None,
         None,
         None,
+        false,
         false,
     );
     assert_eq!(
@@ -2992,6 +3195,8 @@ fn a_restart_into_an_incompatible_build_returns_only_after_the_router_restarts()
         None,
         None,
         false,
+        &[],
+        false,
         30_000,
     );
     let reconnect_returned_at = Instant::now();
@@ -3033,6 +3238,8 @@ fn a_restart_into_an_incompatible_build_with_no_router_running_returns_at_once()
         None,
         None,
         None,
+        false,
+        &[],
         false,
         30_000,
     );
@@ -3189,6 +3396,8 @@ fn a_first_dial_with_a_claim_names_the_client_and_presents_its_token() {
         None,
         None,
         30_000,
+        &[],
+        false,
     )
     .expect("the session accepts the attach");
 
@@ -3456,6 +3665,10 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
         sent_placement_preview_target: None,
         sent_is_viewer_local_input_mode_on: false,
+        sent_viewer_consent: ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: false,
+        },
         sent_is_terminal_focused: None,
         session_name: SessionId::new().to_string(),
         is_linked: true,
@@ -3485,6 +3698,10 @@ fn build_test_control_socket() -> TestControlSocket {
             next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
             sent_placement_preview_target: None,
             sent_is_viewer_local_input_mode_on: false,
+            sent_viewer_consent: ViewerConsent {
+                can_open_on_viewer: false,
+                should_show_system_notifications: false,
+            },
             sent_is_terminal_focused: None,
             session_name: SessionId::new().to_string(),
             is_linked: true,
@@ -3519,6 +3736,10 @@ fn a_new_connection_starts_from_what_its_attach_named() {
         },
         None,
         false,
+        ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: false,
+        },
     );
     uplink.send_placement_preview_target(None);
     uplink.send_viewer_local_input_mode(false);
@@ -3530,6 +3751,105 @@ fn a_new_connection_starts_from_what_its_attach_named() {
             request_id: FIRST_POST_ATTACH_REQUEST_ID,
             request_kind: IpcRequestKind::SetViewerLocalInputMode {
                 is_viewer_local_input_mode_on: true,
+            },
+        }]
+    );
+}
+
+/// The viewer consent reports all-false, all-true, all-true, then
+/// actions-off with notifications on, on a link that last said all-false:
+/// two requests go up, for all-true and then for actions-off.
+#[test]
+fn the_viewer_consent_goes_up_only_when_it_changes() {
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+
+    for viewer_consent in [
+        ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: false,
+        },
+        ViewerConsent {
+            can_open_on_viewer: true,
+            should_show_system_notifications: true,
+        },
+        ViewerConsent {
+            can_open_on_viewer: true,
+            should_show_system_notifications: true,
+        },
+        ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: true,
+        },
+    ] {
+        uplink.send_viewer_consent(viewer_consent);
+    }
+
+    assert_eq!(
+        request_receiver.try_iter().collect::<Vec<IpcRequest>>(),
+        vec![
+            IpcRequest {
+                request_id: FIRST_POST_ATTACH_REQUEST_ID,
+                request_kind: IpcRequestKind::SetViewerConsent {
+                    viewer_consent: ViewerConsent {
+                        can_open_on_viewer: true,
+                        should_show_system_notifications: true,
+                    },
+                },
+            },
+            IpcRequest {
+                request_id: FIRST_POST_ATTACH_REQUEST_ID + 1,
+                request_kind: IpcRequestKind::SetViewerConsent {
+                    viewer_consent: ViewerConsent {
+                        can_open_on_viewer: false,
+                        should_show_system_notifications: true,
+                    },
+                },
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
+    let (initial_request_sender, _initial_request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(initial_request_sender);
+    let (request_sender, request_receiver) = mpsc::channel();
+    uplink.start_connection(
+        UplinkWriter {
+            request_sender,
+            writer_end_receiver: mpsc::channel().1,
+        },
+        None,
+        false,
+        ViewerConsent {
+            can_open_on_viewer: true,
+            should_show_system_notifications: true,
+        },
+    );
+
+    uplink.send_viewer_consent(ViewerConsent {
+        can_open_on_viewer: true,
+        should_show_system_notifications: true,
+    });
+    assert_eq!(
+        request_receiver.try_iter().collect::<Vec<IpcRequest>>(),
+        Vec::<IpcRequest>::new()
+    );
+
+    uplink.send_viewer_consent(ViewerConsent {
+        can_open_on_viewer: false,
+        should_show_system_notifications: true,
+    });
+    assert_eq!(
+        request_receiver.try_iter().collect::<Vec<IpcRequest>>(),
+        vec![IpcRequest {
+            request_id: FIRST_POST_ATTACH_REQUEST_ID,
+            request_kind: IpcRequestKind::SetViewerConsent {
+                viewer_consent: ViewerConsent {
+                    can_open_on_viewer: false,
+                    should_show_system_notifications: true,
+                },
             },
         }]
     );
@@ -3588,6 +3908,10 @@ fn a_new_connection_reports_the_terminal_focus_again() {
         },
         None,
         false,
+        ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: false,
+        },
     );
     uplink.send_terminal_focus(true);
 
@@ -10401,6 +10725,10 @@ fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
         writer,
         connection_token: ConnectionToken::from_secret(NEW_CONNECTION_TOKEN),
         transfer_ticket: None,
+        attach_viewer_consent: ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: false,
+        },
         attach_answer: SessionAttachAnswer {
             held_panes: Vec::new(),
             client_id,
@@ -12449,6 +12777,10 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
         sent_placement_preview_target: None,
         sent_is_viewer_local_input_mode_on: false,
+        sent_viewer_consent: ViewerConsent {
+            can_open_on_viewer: false,
+            should_show_system_notifications: false,
+        },
         sent_is_terminal_focused: None,
         session_name: SessionId::new().to_string(),
         is_linked: true,
@@ -14498,6 +14830,10 @@ fn an_attach_request_carries_the_link_timeout_it_is_given() {
             None,
             None,
             false,
+            ViewerConsent {
+                can_open_on_viewer: false,
+                should_show_system_notifications: false,
+            },
         );
         let IpcRequestKind::Attach {
             link_timeout_ms: sent_link_timeout_ms,

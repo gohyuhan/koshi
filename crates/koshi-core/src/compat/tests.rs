@@ -182,7 +182,7 @@ fn the_table_pins_every_surface_by_name_and_numbers() {
     assert_eq!(
         surface_versions,
         [
-            ("session protocol", 6, 6, Some(6)),
+            ("session protocol", 7, 7, Some(6)),
             ("control plane", 3, 3, Some(3)),
             ("supervisor link", 2, 3, Some(3)),
             ("token store format", 1, 2, Some(2)),

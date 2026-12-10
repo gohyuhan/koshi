@@ -1755,7 +1755,7 @@ fn format_pane_state_parse_error(pane_state_json: &serde_json::Value) -> String 
 /// of one JSON object, as the map of pane states.
 fn build_raw_resume_body(pane_states_text: &str) -> Box<serde_json::value::RawValue> {
     serde_json::value::RawValue::from_string(format!(
-        r#"{{"session_by_id":{{}},"carried_pane_state_by_pane_id":{pane_states_text},"carried_quit":null,"saved_view_store":{{"connection_token_hash_by_client_id":{{}},"presented_token_hash_by_client_id":{{}},"saved_view_records":[]}},"left_running_child_process_ids":[],"download_offers":[]}}"#
+        r#"{{"session_by_id":{{}},"carried_pane_state_by_pane_id":{pane_states_text},"carried_quit":null,"saved_view_store":{{"connection_token_hash_by_client_id":{{}},"presented_token_hash_by_client_id":{{}},"saved_view_records":[]}},"left_running_child_process_ids":[],"download_offers":[],"last_typist_client_id_by_pane_id":{{}}}}"#
     ))
     .expect("the body is json")
 }
@@ -2042,6 +2042,7 @@ fn build_resume_body_with_quit(carried_quit: Option<CarriedQuit>) -> ResumeBody 
         saved_view_store: SavedViewStore::default(),
         left_running_child_process_ids: Vec::new(),
         download_offers: Vec::new(),
+        last_typist_client_id_by_pane_id: HashMap::new(),
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),
     }
@@ -2092,6 +2093,56 @@ fn build_resumed_server_with_config_and_exit_statuses(
         exit_status_by_pane_id,
     );
     (server, inbox_sender)
+}
+
+#[test]
+fn a_carried_last_typist_reads_back_and_entries_for_no_held_pane_or_client_are_dropped() {
+    let mut populated_server = build_populated_server();
+    let session_id = populated_server.session_id;
+    let pane_ids = list_session_pane_ids(&populated_server.server, session_id);
+    let pane_id = pane_ids[0];
+    let client_id = populated_server.first_client_id;
+    populated_server
+        .server
+        .record_pane_typist(client_id, pane_id);
+    let carried_pty_panes = build_carried_pty_panes(&populated_server.server, session_id);
+    let (resume_header, mut resume_body) = populated_server
+        .server
+        .carry_out(&carried_pty_panes)
+        .expect("the populated server carries out");
+    resume_body
+        .last_typist_client_id_by_pane_id
+        .insert(PaneId::new(), client_id);
+    resume_body
+        .last_typist_client_id_by_pane_id
+        .insert(pane_ids[1], ClientId::new());
+
+    let (resumed_server, _inbox_sender) = build_resumed_server(&resume_header, resume_body);
+
+    assert_eq!(
+        resumed_server.last_typist_client_id_by_pane_id,
+        HashMap::from([(pane_id, client_id)])
+    );
+}
+
+#[test]
+fn a_format_six_body_reads_back_with_an_empty_last_typist_map() {
+    let current_body = build_resume_body_with_quit(None);
+    let mut body_json = serde_json::to_value(&current_body).expect("the body encodes");
+    body_json
+        .as_object_mut()
+        .expect("the body object")
+        .remove("last_typist_client_id_by_pane_id");
+    let raw_body =
+        serde_json::value::RawValue::from_string(body_json.to_string()).expect("raw body JSON");
+
+    let migrated_body = read_resume_body(6, &raw_body).expect("the format 6 body reads");
+
+    assert_eq!(
+        migrated_body.last_typist_client_id_by_pane_id,
+        HashMap::new()
+    );
+    assert_eq!(migrated_body.session_by_id.len(), 0);
 }
 
 #[test]
@@ -4007,6 +4058,7 @@ fn ten_panes_with_full_history_encode_as_a_stream_of_small_pieces() {
         saved_view_store: SavedViewStore::default(),
         left_running_child_process_ids: Vec::new(),
         download_offers: Vec::new(),
+        last_typist_client_id_by_pane_id: HashMap::new(),
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),
     };
