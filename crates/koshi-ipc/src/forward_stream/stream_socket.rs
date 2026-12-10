@@ -7,6 +7,14 @@ use std::net::{Shutdown, TcpStream};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
+#[cfg(windows)]
+use std::os::windows::io::{AsHandle, AsRawHandle};
+#[cfg(windows)]
+use std::sync::Arc;
+
+#[cfg(windows)]
+use crate::transport::{build_write_direction_closed_error, PipeDirectionWatch, PipeHandle};
+
 /// One stream's socket: a TCP stream, a Unix stream, or a Windows named
 /// pipe stream, as the operating system gives.
 #[derive(Debug)]
@@ -18,7 +26,75 @@ pub enum StreamSocket {
     Unix(UnixStream),
     /// A named pipe stream. Windows only.
     #[cfg(windows)]
-    NamedPipe(interprocess::local_socket::Stream),
+    NamedPipe(NamedPipeSocket),
+}
+
+/// A named pipe stream and the watch every read and write on it runs
+/// through, built on this stream's own handle. Windows only.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct NamedPipeSocket {
+    /// The pipe stream.
+    stream: interprocess::local_socket::Stream,
+    /// The watch of the direction this socket serves.
+    pipe_watch: Arc<PipeDirectionWatch>,
+}
+
+#[cfg(windows)]
+impl NamedPipeSocket {
+    /// Wrap `stream` with a watch built on its own handle.
+    fn from_pipe_stream(stream: interprocess::local_socket::Stream) -> NamedPipeSocket {
+        let pipe_watch = Arc::new(PipeDirectionWatch::from_pipe_handle(get_pipe_handle(
+            &stream,
+        )));
+        NamedPipeSocket { stream, pipe_watch }
+    }
+}
+
+/// The handle that ends one stream's socket workers: closing it ends a
+/// read blocked on the socket and a write blocked on the socket.
+#[derive(Debug)]
+pub(crate) enum StreamSocketCloser {
+    /// A duplicated TCP or Unix socket. `close` shuts it down in both
+    /// directions.
+    Socket(StreamSocket),
+    /// The read and write watches of a named pipe, each built on its own
+    /// worker socket's handle. `close` closes both directions. Windows
+    /// only.
+    #[cfg(windows)]
+    NamedPipe {
+        /// The read watch, built on the reader socket's handle.
+        read_pipe_watch: Arc<PipeDirectionWatch>,
+        /// The write watch, built on the writer socket's handle.
+        write_pipe_watch: Arc<PipeDirectionWatch>,
+    },
+}
+
+impl StreamSocketCloser {
+    /// End every socket step that runs on the reader and writer sockets.
+    pub(crate) fn close(&self) {
+        match self {
+            StreamSocketCloser::Socket(socket) => match socket {
+                StreamSocket::Tcp(stream) => {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+                #[cfg(unix)]
+                StreamSocket::Unix(stream) => {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+                #[cfg(windows)]
+                StreamSocket::NamedPipe(_) => {}
+            },
+            #[cfg(windows)]
+            StreamSocketCloser::NamedPipe {
+                read_pipe_watch,
+                write_pipe_watch,
+            } => {
+                read_pipe_watch.close_direction();
+                write_pipe_watch.close_direction();
+            }
+        }
+    }
 }
 
 impl StreamSocket {
@@ -39,22 +115,55 @@ impl StreamSocket {
     #[cfg(windows)]
     #[must_use]
     pub fn from_named_pipe_stream(stream: interprocess::local_socket::Stream) -> StreamSocket {
-        StreamSocket::NamedPipe(stream)
+        StreamSocket::NamedPipe(NamedPipeSocket::from_pipe_stream(stream))
     }
 
-    /// Duplicate the socket, for a second engine thread.
+    /// Split the socket for its reader and writer workers: a reader
+    /// socket, a writer socket, and the closer that ends both workers.
     ///
     /// # Errors
     /// The duplication failure the operating system reports.
-    pub fn try_clone(&self) -> io::Result<StreamSocket> {
+    pub(crate) fn split_for_workers(
+        self,
+    ) -> io::Result<(StreamSocket, StreamSocket, StreamSocketCloser)> {
         match self {
-            StreamSocket::Tcp(stream) => stream.try_clone().map(StreamSocket::Tcp),
+            StreamSocket::Tcp(stream) => {
+                let reader_stream = stream.try_clone()?;
+                let writer_stream = stream.try_clone()?;
+                let closer_stream = stream.try_clone()?;
+                Ok((
+                    StreamSocket::Tcp(reader_stream),
+                    StreamSocket::Tcp(writer_stream),
+                    StreamSocketCloser::Socket(StreamSocket::Tcp(closer_stream)),
+                ))
+            }
             #[cfg(unix)]
-            StreamSocket::Unix(stream) => stream.try_clone().map(StreamSocket::Unix),
+            StreamSocket::Unix(stream) => {
+                let reader_stream = stream.try_clone()?;
+                let writer_stream = stream.try_clone()?;
+                let closer_stream = stream.try_clone()?;
+                Ok((
+                    StreamSocket::Unix(reader_stream),
+                    StreamSocket::Unix(writer_stream),
+                    StreamSocketCloser::Socket(StreamSocket::Unix(closer_stream)),
+                ))
+            }
             #[cfg(windows)]
-            StreamSocket::NamedPipe(stream) => {
+            StreamSocket::NamedPipe(pipe_socket) => {
                 use interprocess::TryClone;
-                stream.try_clone().map(StreamSocket::NamedPipe)
+                let reader_socket =
+                    NamedPipeSocket::from_pipe_stream(pipe_socket.stream.try_clone()?);
+                let writer_socket =
+                    NamedPipeSocket::from_pipe_stream(pipe_socket.stream.try_clone()?);
+                let socket_closer = StreamSocketCloser::NamedPipe {
+                    read_pipe_watch: Arc::clone(&reader_socket.pipe_watch),
+                    write_pipe_watch: Arc::clone(&writer_socket.pipe_watch),
+                };
+                Ok((
+                    StreamSocket::NamedPipe(reader_socket),
+                    StreamSocket::NamedPipe(writer_socket),
+                    socket_closer,
+                ))
             }
         }
     }
@@ -75,20 +184,13 @@ impl StreamSocket {
             StreamSocket::NamedPipe(_) => Ok(()),
         }
     }
+}
 
-    /// Shut down the socket in both directions.
-    ///
-    /// # Errors
-    /// The shutdown failure the operating system reports.
-    pub fn shutdown_both(&self) -> io::Result<()> {
-        match self {
-            StreamSocket::Tcp(stream) => stream.shutdown(Shutdown::Both),
-            #[cfg(unix)]
-            StreamSocket::Unix(stream) => stream.shutdown(Shutdown::Both),
-            #[cfg(windows)]
-            StreamSocket::NamedPipe(_) => Ok(()),
-        }
-    }
+/// The handle of the named pipe `stream` holds. Windows only.
+#[cfg(windows)]
+fn get_pipe_handle(stream: &interprocess::local_socket::Stream) -> PipeHandle {
+    let interprocess::local_socket::Stream::NamedPipe(pipe_stream) = stream;
+    PipeHandle(pipe_stream.inner().as_handle().as_raw_handle())
 }
 
 impl Read for StreamSocket {
@@ -98,7 +200,9 @@ impl Read for StreamSocket {
             #[cfg(unix)]
             StreamSocket::Unix(stream) => stream.read(buffer),
             #[cfg(windows)]
-            StreamSocket::NamedPipe(stream) => stream.read(buffer),
+            StreamSocket::NamedPipe(NamedPipeSocket { stream, pipe_watch }) => {
+                pipe_watch.run_pipe_step(|| stream.read(buffer), || Ok(0))
+            }
         }
     }
 }
@@ -110,7 +214,8 @@ impl Write for StreamSocket {
             #[cfg(unix)]
             StreamSocket::Unix(stream) => stream.write(buffer),
             #[cfg(windows)]
-            StreamSocket::NamedPipe(stream) => stream.write(buffer),
+            StreamSocket::NamedPipe(NamedPipeSocket { stream, pipe_watch }) => pipe_watch
+                .run_pipe_step(|| stream.write(buffer), build_write_direction_closed_error),
         }
     }
 
@@ -120,7 +225,7 @@ impl Write for StreamSocket {
             #[cfg(unix)]
             StreamSocket::Unix(stream) => stream.flush(),
             #[cfg(windows)]
-            StreamSocket::NamedPipe(stream) => stream.flush(),
+            StreamSocket::NamedPipe(pipe_socket) => pipe_socket.stream.flush(),
         }
     }
 }

@@ -10702,7 +10702,7 @@ fn a_return_with_a_token_no_entry_holds_is_a_first_dial() {
             grant_token_hash: "another-grant-hash".to_string(),
             current_resume_token_hash: hash_connection_token(&unmatched_token),
             previous_resume_token_hash: None,
-            engine: create_router_forward_engine(),
+            engine: ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end)),
             went_away_at: Instant::now(),
         });
 
@@ -10712,7 +10712,7 @@ fn a_return_with_a_token_no_entry_holds_is_a_first_dial() {
             ForwardCredential::GrantSecret(granted_token),
             Some(ForwardReturn {
                 forward_resume_token: unmatched_token,
-                written_byte_counts: Vec::new(),
+                stream_resume_counts: Vec::new(),
             }),
             build_forward_admission_stream(),
         )
@@ -10729,7 +10729,8 @@ fn a_return_with_an_away_token_takes_that_engine_back() {
     let grant_token_hash = hash_connection_token(&granted_token);
     let resume_token = ConnectionToken::generate();
     let resume_token_hash = hash_connection_token(&resume_token);
-    let away_engine = create_router_forward_engine();
+    let away_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
     let mut remote_state = build_no_remote_state();
     remote_state
         .forward_registry
@@ -10747,7 +10748,7 @@ fn a_return_with_an_away_token_takes_that_engine_back() {
             ForwardCredential::GrantSecret(granted_token),
             Some(ForwardReturn {
                 forward_resume_token: resume_token,
-                written_byte_counts: Vec::new(),
+                stream_resume_counts: Vec::new(),
             }),
             build_forward_admission_stream(),
         )
@@ -10822,8 +10823,10 @@ fn a_ticket_of_an_ended_attach_is_refused_and_a_forward_survives_its_attach() {
 #[test]
 fn a_revoke_ends_a_live_and_an_away_forward_connection() {
     let revoked_token_hash = "h".repeat(64);
-    let live_engine = create_router_forward_engine();
-    let away_engine = create_router_forward_engine();
+    let live_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
+    let away_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
     let mut remote_state = build_no_remote_state();
     remote_state
         .admitted_remote_connections
@@ -10865,7 +10868,8 @@ fn a_revoke_ends_a_live_and_an_away_forward_connection() {
 
 #[test]
 fn a_goodbye_ended_forward_connection_closes_its_engine() {
-    let forward_engine = create_router_forward_engine();
+    let forward_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
     let mut remote_state = build_no_remote_state();
     remote_state
         .admitted_remote_connections
@@ -10892,4 +10896,179 @@ fn a_goodbye_ended_forward_connection_closes_its_engine() {
 
     assert!(forward_engine.is_closed());
     assert!(remote_state.admitted_remote_connections.is_empty());
+}
+
+/// Admit one forward connection with a whole-machine grant secret and an
+/// optional presented resume token.
+fn admit_forward_with_return(
+    remote_state: &mut RemoteState,
+    token_store_path: &Path,
+    granted_token: &ConnectionToken,
+    presented_resume_token: Option<ConnectionToken>,
+) -> ForwardAdmission {
+    remote_state
+        .admit_forward_connection(
+            Some(token_store_path),
+            ForwardCredential::GrantSecret(granted_token.clone()),
+            presented_resume_token.map(|forward_resume_token| ForwardReturn {
+                forward_resume_token,
+                stream_resume_counts: Vec::new(),
+            }),
+            build_forward_admission_stream(),
+        )
+        .expect("the whole-machine secret admits the forward connection")
+}
+
+#[test]
+fn a_resume_token_presented_twice_with_lost_answers_still_takes_the_engine_back() {
+    let runtime_directory = build_test_runtime_directory();
+    let token_store_path = resolve_token_store_path(runtime_directory.path());
+    let granted_token = grant_token_for_test(&token_store_path, "ada", TokenScope::HostWide);
+    let mut remote_state = build_no_remote_state();
+
+    let first_admission =
+        admit_forward_with_return(&mut remote_state, &token_store_path, &granted_token, None);
+    let first_resume_token = first_admission.forward_resume_token.clone();
+    let engine = first_admission.forward_engine.clone();
+    remote_state.handle_forward_connection_ended(
+        first_admission.remote_connection_id,
+        first_admission.forward_engine.clone(),
+        first_admission.current_resume_token_hash.clone(),
+        true,
+    );
+
+    let second_admission = admit_forward_with_return(
+        &mut remote_state,
+        &token_store_path,
+        &granted_token,
+        Some(first_resume_token.clone()),
+    );
+    assert!(second_admission.has_matching_resume_entry);
+    assert!(second_admission.forward_engine.is_same_engine_as(&engine));
+    remote_state.handle_forward_connection_ended(
+        second_admission.remote_connection_id,
+        second_admission.forward_engine.clone(),
+        second_admission.current_resume_token_hash.clone(),
+        true,
+    );
+
+    let third_admission = admit_forward_with_return(
+        &mut remote_state,
+        &token_store_path,
+        &granted_token,
+        Some(first_resume_token.clone()),
+    );
+    assert!(third_admission.has_matching_resume_entry);
+    assert!(third_admission.forward_engine.is_same_engine_as(&engine));
+    remote_state.handle_forward_connection_ended(
+        third_admission.remote_connection_id,
+        third_admission.forward_engine.clone(),
+        third_admission.current_resume_token_hash.clone(),
+        true,
+    );
+
+    let fourth_admission = admit_forward_with_return(
+        &mut remote_state,
+        &token_store_path,
+        &granted_token,
+        Some(first_resume_token),
+    );
+    assert!(fourth_admission.has_matching_resume_entry);
+    assert!(fourth_admission.forward_engine.is_same_engine_as(&engine));
+}
+
+#[test]
+fn an_idle_window_that_passes_with_a_live_forward_connection_keeps_the_loop_running() {
+    let runtime_directory = build_test_runtime_directory();
+    let mut remote_state = build_no_remote_state();
+    remote_state
+        .admitted_remote_connections
+        .push(AdmittedRemoteConnection {
+            token_hash: "h".repeat(64),
+            tcp_stream: build_forward_admission_stream(),
+            remote_connection_id: 41,
+            granted_identity: "ada".to_string(),
+            has_whole_machine_grant: true,
+            grant_expires_at: None,
+            connection_role: RemoteConnectionRole::Forward {
+                forward_engine: ForwardStreamEngine::new(
+                    ForwardStreamRole::Router,
+                    Some(connect_forward_end),
+                ),
+                current_resume_token_hash: "current-live".to_string(),
+                previous_resume_token_hash: None,
+            },
+        });
+    assert!(remote_state.has_live_forward_connection());
+    assert!(!build_no_remote_state().has_live_forward_connection());
+
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    let held_runtime_directory = runtime_directory.path().to_path_buf();
+    let loop_events_sender = router_events_sender.clone();
+    let loop_thread = std::thread::spawn(move || {
+        let mut router_sessions = RouterSessions::from_session_registry(SessionRegistry::new());
+        run_dispatch_loop(
+            &held_runtime_directory,
+            None,
+            &build_test_executable_watch(),
+            None,
+            &loop_events_sender,
+            &router_events_receiver,
+            &Arc::new(RouterRequestGate::default()),
+            TEST_IDLE_EXIT_DURATION,
+            TEST_LIVENESS_CHECK_INTERVAL_DURATION,
+            &mut router_sessions,
+            &mut remote_state,
+        )
+    });
+
+    std::thread::sleep(TEST_IDLE_EXIT_DURATION * 10);
+    assert!(!loop_thread.is_finished());
+
+    let _ = router_events_sender.send(RouterEvent::Admission(AdmissionAsk::RemoveConnection {
+        remote_connection_id: 41,
+    }));
+    assert_eq!(join_dispatch_loop_thread(loop_thread), RouterExit::Idle);
+}
+
+#[test]
+fn a_closed_matched_away_engine_admits_with_a_fresh_engine_as_a_first_dial() {
+    let runtime_directory = build_test_runtime_directory();
+    let token_store_path = resolve_token_store_path(runtime_directory.path());
+    let granted_token = grant_token_for_test(&token_store_path, "ada", TokenScope::HostWide);
+    let grant_token_hash = hash_connection_token(&granted_token);
+    let resume_token = ConnectionToken::generate();
+    let closed_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
+    closed_engine.close_all();
+    let mut remote_state = build_no_remote_state();
+    remote_state
+        .forward_registry
+        .insert_away_connection(AwayForwardConnection {
+            grant_token_hash,
+            current_resume_token_hash: hash_connection_token(&resume_token),
+            previous_resume_token_hash: None,
+            engine: closed_engine.clone(),
+            went_away_at: Instant::now(),
+        });
+
+    let forward_admission = admit_forward_with_return(
+        &mut remote_state,
+        &token_store_path,
+        &granted_token,
+        Some(resume_token),
+    );
+
+    assert!(!forward_admission.has_matching_resume_entry);
+    assert!(!forward_admission
+        .forward_engine
+        .is_same_engine_as(&closed_engine));
+    let registered_connection = &remote_state.admitted_remote_connections[0];
+    assert!(matches!(
+        &registered_connection.connection_role,
+        RemoteConnectionRole::Forward {
+            previous_resume_token_hash: None,
+            ..
+        }
+    ));
 }

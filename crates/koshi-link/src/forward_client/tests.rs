@@ -1,5 +1,5 @@
-//! Tests for the viewer forward client: stream places, the identifier
-//! allocator, and the close handshake.
+//! Tests for the viewer forward client: stream places, the return dial,
+//! and the close at drop.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -76,33 +76,14 @@ fn build_link_halves(stream: &TcpStream) -> (FrameReader, koshi_ipc::transport::
 
 /// A forward connection built by hand around `engine`, with no dial.
 fn build_test_forward_connection(engine: ForwardStreamEngine) -> ForwardConnection {
-    build_test_forward_connection_with_allocator(
-        engine,
-        Arc::new(Mutex::new(StreamIdAllocator::new())),
-    )
-}
-
-fn build_test_forward_connection_with_allocator(
-    engine: ForwardStreamEngine,
-    stream_id_allocator: Arc<Mutex<StreamIdAllocator>>,
-) -> ForwardConnection {
     ForwardConnection {
         engine,
         server_address: "127.0.0.1:1".to_string(),
         expected_certificate_fingerprint: "00".repeat(32),
-        stream_id_allocator,
         forward_resume_token: Mutex::new(ConnectionToken::from_secret("resumeToken")),
         link_generation: Mutex::new(0),
+        return_lock: Mutex::new(()),
     }
-}
-
-#[test]
-fn the_allocator_hands_out_odd_identifiers_and_stops_at_the_top() {
-    let mut stream_id_allocator = StreamIdAllocator {
-        next_stream_id: u64::from(u32::MAX),
-    };
-    assert_eq!(stream_id_allocator.allocate(), Some(u32::MAX));
-    assert_eq!(stream_id_allocator.allocate(), None);
 }
 
 #[test]
@@ -111,22 +92,17 @@ fn reserving_past_the_cap_blocks_until_a_place_is_dropped() {
         build_test_forward_connection(ForwardStreamEngine::new(ForwardStreamRole::Viewer, None));
     let mut stream_places = Vec::new();
     for _place_index in 0..MAX_STREAM_COUNT_PER_CONNECTION {
-        stream_places.push(forward_connection.reserve_stream_place());
+        let stream_place = forward_connection.reserve_stream_place();
+        assert!(stream_place.is_place_live);
+        stream_places.push(stream_place);
     }
     assert_eq!(stream_places.len(), MAX_STREAM_COUNT_PER_CONNECTION);
-    assert_eq!(stream_places[0].get_stream_id(), 1);
-    assert_eq!(
-        stream_places[MAX_STREAM_COUNT_PER_CONNECTION - 1].get_stream_id(),
-        (MAX_STREAM_COUNT_PER_CONNECTION * 2 - 1) as u32
-    );
 
     let (place_sender, place_receiver) = mpsc::channel();
-    let reserving_connection = build_test_forward_connection_with_allocator(
-        forward_connection.engine.clone(),
-        Arc::clone(&forward_connection.stream_id_allocator),
-    );
+    let reserving_connection = build_test_forward_connection(forward_connection.engine.clone());
     std::thread::spawn(move || {
-        let _ = place_sender.send(reserving_connection.reserve_stream_place().get_stream_id());
+        let stream_place = reserving_connection.reserve_stream_place();
+        let _ = place_sender.send(stream_place.is_place_live);
     });
     assert!(
         place_receiver
@@ -136,13 +112,9 @@ fn reserving_past_the_cap_blocks_until_a_place_is_dropped() {
     );
 
     drop(stream_places.remove(0));
-    let freed_stream_id = place_receiver
+    assert!(place_receiver
         .recv_timeout(Duration::from_secs(10))
-        .expect("the freed place admits a reservation");
-    assert_eq!(
-        freed_stream_id,
-        (MAX_STREAM_COUNT_PER_CONNECTION * 2 + 1) as u32
-    );
+        .expect("the freed place admits a reservation"));
     drop(stream_places);
 }
 
@@ -152,7 +124,7 @@ fn a_place_reserved_against_a_closed_connection_opens_nothing() {
         build_test_forward_connection(ForwardStreamEngine::new(ForwardStreamRole::Viewer, None));
     forward_connection.engine.close_all();
     let stream_place = forward_connection.reserve_stream_place();
-    assert_eq!(stream_place.get_stream_id(), 0);
+    assert!(!stream_place.is_place_live);
     let (socket, _peer_socket) = build_tcp_pair();
     assert_eq!(
         forward_connection.open_stream(
@@ -172,7 +144,11 @@ fn a_return_while_the_link_stands_is_refused_without_a_dial() {
     let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, None);
     let (viewer_link_stream, _peer_link_stream) = build_tcp_pair();
     let (frame_reader, frame_writer) = build_link_halves(&viewer_link_stream);
-    assert_eq!(engine.attach_link(frame_reader, frame_writer), Some(1));
+    let claimed_link_generation = engine.claim_link_generation().expect("claim");
+    assert_eq!(
+        engine.attach_link(claimed_link_generation, frame_reader, frame_writer),
+        Some(1)
+    );
     let forward_connection = build_test_forward_connection(engine);
 
     let return_error = forward_connection
@@ -189,11 +165,15 @@ fn closing_a_connection_sends_the_goodbye_frame() {
     let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, None);
     let (viewer_link_stream, peer_link_stream) = build_tcp_pair();
     let (frame_reader, frame_writer) = build_link_halves(&viewer_link_stream);
-    assert_eq!(engine.attach_link(frame_reader, frame_writer), Some(1));
+    let claimed_link_generation = engine.claim_link_generation().expect("claim");
+    assert_eq!(
+        engine.attach_link(claimed_link_generation, frame_reader, frame_writer),
+        Some(1)
+    );
     let forward_connection = build_test_forward_connection(engine.clone());
     let (mut peer_reader, _peer_writer) = build_link_halves(&peer_link_stream);
 
-    forward_connection.close();
+    drop(forward_connection);
 
     let goodbye_frame: ForwardControlFrame = match peer_reader
         .recv_message_or_binary()

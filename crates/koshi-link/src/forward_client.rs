@@ -8,7 +8,7 @@
 //! admitted answer carried.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use koshi_ipc::forward_stream::{
     ForwardConnectEnd, ForwardControlFrame, ForwardStreamEngine, ForwardStreamRole,
@@ -84,6 +84,9 @@ pub enum OpenStreamError {
     /// The link dropped while the open was pending. The engine closed the
     /// stream's socket; open the stream again after a return.
     LinkDropped,
+    /// The stream's socket could not split for its workers. No open frame
+    /// went out.
+    SocketFailed,
     /// The connection closed before the open resolved.
     Closed,
 }
@@ -98,6 +101,9 @@ impl fmt::Display for OpenStreamError {
                 )
             }
             OpenStreamError::LinkDropped => write!(formatter, "the forward link dropped"),
+            OpenStreamError::SocketFailed => {
+                write!(formatter, "the stream socket could not be split")
+            }
             OpenStreamError::Closed => write!(formatter, "the forward connection is closed"),
         }
     }
@@ -116,51 +122,20 @@ pub enum ForwardReturnOutcome {
     StreamsEnded,
 }
 
-/// Hands out stream identifiers: odd numbers, increasing, never reused on
-/// one connection.
-struct StreamIdAllocator {
-    /// The next identifier to hand out.
-    next_stream_id: u64,
-}
-
-impl StreamIdAllocator {
-    fn new() -> StreamIdAllocator {
-        StreamIdAllocator { next_stream_id: 1 }
-    }
-
-    /// The next identifier, or `None` past the largest odd `u32`.
-    fn allocate(&mut self) -> Option<u32> {
-        let stream_id = self.next_stream_id;
-        if stream_id > u64::from(u32::MAX) {
-            return None;
-        }
-        self.next_stream_id += 2;
-        Some(stream_id as u32)
-    }
-}
-
-/// One reserved place among the streams of a connection. The caller holds
-/// it until its next local connection is accepted, then hands it to
-/// [`ForwardConnection::open_stream`](crate::forward_client::ForwardConnection::open_stream). Dropping it gives the place back.
+/// One reserved place among the streams of a connection. A place holds
+/// capacity only: it holds no stream identifier. The caller holds it until
+/// its next local connection is accepted, then hands it to
+/// [`ForwardConnection::open_stream`](crate::forward_client::ForwardConnection::open_stream).
+/// Dropping it gives the place back.
 pub struct StreamPlace {
     engine: ForwardStreamEngine,
-    stream_id: u32,
     is_place_live: bool,
-}
-
-impl StreamPlace {
-    /// The stream identifier this place holds. `0` on a place reserved
-    /// against a closed connection: no stream carries it.
-    #[must_use]
-    pub fn get_stream_id(&self) -> u32 {
-        self.stream_id
-    }
 }
 
 impl Drop for StreamPlace {
     fn drop(&mut self) {
         if self.is_place_live {
-            self.engine.remove_reserved_stream(self.stream_id);
+            self.engine.release_reserved_place();
         }
     }
 }
@@ -171,9 +146,9 @@ pub struct ForwardConnection {
     engine: ForwardStreamEngine,
     server_address: String,
     expected_certificate_fingerprint: String,
-    stream_id_allocator: Arc<Mutex<StreamIdAllocator>>,
     forward_resume_token: Mutex<ConnectionToken>,
     link_generation: Mutex<u64>,
+    return_lock: Mutex<()>,
 }
 
 /// Dial a forward connection to `server_address`.
@@ -214,7 +189,13 @@ pub fn dial_forward_connection(
             ..
         } => {
             let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, None);
-            let Some(link_generation) = engine.attach_link(frame_reader, frame_writer) else {
+            let Some(claimed_link_generation) = engine.claim_link_generation() else {
+                engine.close_all();
+                return Err(ForwardDialError::ConnectionClosed);
+            };
+            let Some(link_generation) =
+                engine.attach_link(claimed_link_generation, frame_reader, frame_writer)
+            else {
                 engine.close_all();
                 return Err(ForwardDialError::ConnectionClosed);
             };
@@ -222,9 +203,9 @@ pub fn dial_forward_connection(
                 engine,
                 server_address: server_address.to_string(),
                 expected_certificate_fingerprint: expected_certificate_fingerprint.to_string(),
-                stream_id_allocator: Arc::new(Mutex::new(StreamIdAllocator::new())),
                 forward_resume_token: Mutex::new(forward_resume_token),
                 link_generation: Mutex::new(link_generation),
+                return_lock: Mutex::new(()),
             })
         }
         RemoteServerFrame::Refused { message, .. } => Err(ForwardDialError::Refused { message }),
@@ -235,88 +216,67 @@ pub fn dial_forward_connection(
 impl ForwardConnection {
     /// Reserve one stream place. Blocks until the connection holds fewer
     /// than [`MAX_STREAM_COUNT_PER_CONNECTION`](koshi_ipc::forward_stream::MAX_STREAM_COUNT_PER_CONNECTION)
-    /// streams, so a caller accepts its next local connection only when a
-    /// place stands for it.
+    /// streams and reserved places, so a caller accepts its next local
+    /// connection only when a place stands for it. A place holds no stream
+    /// identifier: the identifier comes when the place opens its stream.
     ///
-    /// A place reserved against a closed connection carries identifier `0`.
-    /// Handing it to [`Self::open_stream`] fails with
-    /// [`OpenStreamError::Closed`].
+    /// A place reserved against a closed connection is not live. Handing
+    /// it to [`Self::open_stream`] fails with [`OpenStreamError::Closed`].
     #[must_use]
     pub fn reserve_stream_place(&self) -> StreamPlace {
-        loop {
-            if !self.engine.wait_for_stream_space() {
-                return StreamPlace {
-                    engine: self.engine.clone(),
-                    stream_id: 0,
-                    is_place_live: false,
-                };
-            }
-            let stream_id = {
-                let mut stream_id_allocator = self
-                    .stream_id_allocator
-                    .lock()
-                    .unwrap_or_else(|poison_error| poison_error.into_inner());
-                stream_id_allocator.allocate()
-            };
-            let Some(stream_id) = stream_id else {
-                self.engine.close_all();
-                return StreamPlace {
-                    engine: self.engine.clone(),
-                    stream_id: 0,
-                    is_place_live: false,
-                };
-            };
-            match self.engine.reserve_stream(stream_id) {
-                Ok(()) => {
-                    return StreamPlace {
-                        engine: self.engine.clone(),
-                        stream_id,
-                        is_place_live: true,
-                    };
-                }
-                Err(koshi_ipc::forward_stream::ReserveStreamError::Full) => continue,
-                Err(koshi_ipc::forward_stream::ReserveStreamError::DuplicateStreamId) => {
-                    continue;
-                }
-                Err(koshi_ipc::forward_stream::ReserveStreamError::Closed) => {
-                    return StreamPlace {
-                        engine: self.engine.clone(),
-                        stream_id: 0,
-                        is_place_live: false,
-                    };
-                }
-            }
+        StreamPlace {
+            engine: self.engine.clone(),
+            is_place_live: self.engine.reserve_stream_place(),
         }
     }
 
     /// Open the stream at `stream_place` to `connect_end` on the session
-    /// machine, relaying `socket` on this machine.
+    /// machine, relaying `socket` on this machine. The stream identifier
+    /// is chosen under the engine lock when the open frame queues, so
+    /// identifiers go on the wire in increasing order.
     ///
     /// # Errors
     /// [`OpenStreamError::Refused`] when the router cannot connect the end,
     /// [`OpenStreamError::LinkDropped`] when the link drops while the open
-    /// is pending (the engine closes `socket`), and
-    /// [`OpenStreamError::Closed`] on a closed connection.
+    /// is pending (the engine closes `socket`),
+    /// [`OpenStreamError::SocketFailed`] when `socket` does not split for
+    /// its workers, and [`OpenStreamError::Closed`] on a closed
+    /// connection.
     ///
     /// Returns the stream identifier on success.
     pub fn open_stream(
         &self,
-        stream_place: StreamPlace,
+        mut stream_place: StreamPlace,
         connect_end: ForwardConnectEnd,
         socket: StreamSocket,
     ) -> Result<u32, OpenStreamError> {
         if !stream_place.is_place_live {
             return Err(OpenStreamError::Closed);
         }
-        let stream_id = stream_place.get_stream_id();
-        self.engine
-            .open_stream_entry(stream_id, socket, connect_end);
+        let stream_id = match self.engine.open_stream_entry(socket, connect_end) {
+            Ok(stream_id) => {
+                stream_place.is_place_live = false;
+                stream_id
+            }
+            Err(OpenStreamOutcome::SocketFailed) => {
+                return Err(OpenStreamError::SocketFailed);
+            }
+            Err(OpenStreamOutcome::LinkDropped) => {
+                return Err(OpenStreamError::LinkDropped);
+            }
+            Err(OpenStreamOutcome::Closed)
+            | Err(OpenStreamOutcome::Opened)
+            | Err(OpenStreamOutcome::Refused(_)) => {
+                return Err(OpenStreamError::Closed);
+            }
+        };
         match self.engine.wait_for_open_outcome(stream_id) {
             OpenStreamOutcome::Opened => Ok(stream_id),
             OpenStreamOutcome::Refused(stream_refusal) => {
                 Err(OpenStreamError::Refused(stream_refusal))
             }
             OpenStreamOutcome::LinkDropped => Err(OpenStreamError::LinkDropped),
+            OpenStreamOutcome::SocketFailed => Err(OpenStreamError::SocketFailed),
             OpenStreamOutcome::Closed => Err(OpenStreamError::Closed),
         }
     }
@@ -330,9 +290,11 @@ impl ForwardConnection {
         self.engine.wait_for_link_drop(link_generation);
     }
 
-    /// Dial again after the link dropped, presenting the resume token the
-    /// last admitted answer carried and the written count of each stream
-    /// this side still holds.
+    /// Dial again after the link dropped: claim the next link generation,
+    /// then present the resume token the last admitted answer carried and
+    /// the resume counts of each stream this side still holds. One return
+    /// runs at a time: a caller waits for the return ahead of it, then
+    /// finds the link live and answers `LinkNotDropped`.
     ///
     /// # Errors
     /// [`ForwardDialError::LinkNotDropped`] while the link stands,
@@ -346,13 +308,25 @@ impl ForwardConnection {
         &self,
         forward_credential: ForwardCredential,
     ) -> Result<ForwardReturnOutcome, ForwardDialError> {
+        let _return_guard = self
+            .return_lock
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
         if self.engine.is_closed() {
             return Err(ForwardDialError::ConnectionClosed);
         }
         if self.engine.is_link_live() {
             return Err(ForwardDialError::LinkNotDropped);
         }
-        let written_byte_counts = self.engine.list_written_byte_counts();
+        let Some(claimed_link_generation) = self.engine.claim_link_generation() else {
+            return Err(ForwardDialError::ConnectionClosed);
+        };
+        let Ok(stream_resume_counts) = self
+            .engine
+            .take_stream_resume_counts(claimed_link_generation)
+        else {
+            return Err(ForwardDialError::ConnectionClosed);
+        };
         let forward_resume_token = self
             .forward_resume_token
             .lock()
@@ -364,7 +338,7 @@ impl ForwardConnection {
             forward_credential,
             forward_return: Some(ForwardReturn {
                 forward_resume_token,
-                written_byte_counts,
+                stream_resume_counts,
             }),
         };
         let (frame_reader, frame_writer, opening_answer) = open_remote_connection(
@@ -383,26 +357,28 @@ impl ForwardConnection {
                 resumed_streams,
                 ..
             } => match resumed_streams {
-                Some(router_written_byte_counts) => {
+                Some(router_stream_resume_counts) => {
                     if self
                         .engine
-                        .prepare_resume(&router_written_byte_counts)
+                        .prepare_resume(claimed_link_generation, &router_stream_resume_counts)
                         .is_err()
                     {
                         self.engine.close_all();
                         return Err(ForwardDialError::ConnectionClosed);
                     }
-                    let mut link_generation = self
-                        .link_generation
-                        .lock()
-                        .unwrap_or_else(|poison_error| poison_error.into_inner());
-                    let Some(attached_link_generation) =
-                        self.engine.attach_link(frame_reader, frame_writer)
-                    else {
+                    let Some(attached_link_generation) = self.engine.attach_link(
+                        claimed_link_generation,
+                        frame_reader,
+                        frame_writer,
+                    ) else {
+                        self.engine.close_all();
                         return Err(ForwardDialError::ConnectionClosed);
                     };
-                    *link_generation = attached_link_generation;
-                    drop(link_generation);
+                    *self
+                        .link_generation
+                        .lock()
+                        .unwrap_or_else(|poison_error| poison_error.into_inner()) =
+                        attached_link_generation;
                     *self
                         .forward_resume_token
                         .lock()
@@ -426,10 +402,12 @@ impl ForwardConnection {
             _ => Err(ForwardDialError::UnexpectedFrame),
         }
     }
+}
 
+impl Drop for ForwardConnection {
     /// End the connection on purpose: the goodbye frame goes out, then
     /// every stream closes.
-    pub fn close(self) {
+    fn drop(&mut self) {
         self.engine
             .enqueue_control_frame(ForwardControlFrame::Goodbye);
         self.engine.wait_until_control_queue_empty();

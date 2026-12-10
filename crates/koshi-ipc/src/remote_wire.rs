@@ -28,8 +28,8 @@
 //! return dial, a forward return. The server answers
 //! [`ForwardAdmitted`](crate::remote_wire::RemoteServerFrame::ForwardAdmitted)
 //! with the settled remote protocol version, a new forward resume token, and
-//! on a return the router took back, the written byte count of each stream
-//! it still holds. The bytes after that answer are the stream frames of
+//! on a return the router took back, the resume counts of each stream it
+//! still holds. The bytes after that answer are the stream frames of
 //! `crate::forward_stream`. One refusal sentence answers a credential the
 //! server does not admit, as it answers a Hello.
 //!
@@ -91,22 +91,18 @@ pub const MIN_REMOTE_PROTOCOL_VERSION: u32 = koshi_core::compat::REMOTE_PROTOCOL
 /// [`RemoteClientFrame::OpenTransfer`] opened.
 pub const MAX_LIVE_TRANSFER_CONNECTION_COUNT: u32 = 4;
 
-/// The largest frame the server accepts before a Hello is admitted: 4 KiB.
-///
-/// A Hello carries four version numbers and one secret. One carrying a
-/// generated secret fits inside the cap at every value the versions can hold.
-pub const REMOTE_HELLO_MAX_BYTE_COUNT: u32 = 4096;
-
 /// The largest first frame the server accepts before a connection is
-/// admitted, forward hellos included: 32 KiB.
+/// admitted: 32 KiB.
 ///
-/// A `ForwardHello` that returns carries up to 256 written byte counts. One
-/// count at the largest values is 66 bytes:
-/// `{"stream_id":4294967295,"written_byte_count":18446744073709551615}`.
-/// 256 counts with their separators are 17151 bytes. The credential, the
+/// The cap covers the first frame of every remote connection.
+///
+/// A `ForwardHello` that returns carries up to 256 resume counts. One count
+/// at the largest values is 109 bytes:
+/// `{"stream_id":4294967295,"written_byte_count":18446744073709551615,"received_byte_count":18446744073709551615}`.
+/// 256 counts with their separators are 28159 bytes. The credential, the
 /// resume token, and the frame keys add under 1000 bytes. A test pins the
 /// exact encoded size of the largest such hello.
-pub const FORWARD_HELLO_MAX_BYTE_COUNT: u32 = 32 * 1024;
+pub const REMOTE_HELLO_MAX_BYTE_COUNT: u32 = 32 * 1024;
 
 /// How long the server counts one address's connection attempts over: 60 s.
 pub const RATE_WINDOW_DURATION: Duration = Duration::from_secs(60);
@@ -220,8 +216,8 @@ pub enum RemoteClientFrame {
     },
     /// Opens a forward connection: names the remote protocol versions the
     /// client speaks, presents what admits the connection, and, on a return
-    /// after a dropped link, presents the last resume token with the written
-    /// byte count of each stream the client still holds. Sent in place of a
+    /// after a dropped link, presents the last resume token with the resume
+    /// count of each stream the client still holds. Sent in place of a
     /// [`Hello`](Self::Hello), before any other frame. The server answers
     /// [`ForwardAdmitted`](RemoteServerFrame::ForwardAdmitted), and the
     /// connection then carries stream frames only.
@@ -278,24 +274,27 @@ pub enum ForwardCredential {
 }
 
 /// What a returning client presents: the token the last `ForwardAdmitted`
-/// carried, and, for each stream the client still holds, how many bytes the
-/// client wrote to its own socket.
+/// carried, and, for each stream the client still holds, its resume counts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardReturn {
     /// The token the last `ForwardAdmitted` carried.
     pub forward_resume_token: ConnectionToken,
     /// For each stream the client still holds: how many bytes the client
-    /// wrote to its own socket.
-    pub written_byte_counts: Vec<StreamWrittenByteCount>,
+    /// wrote to its own socket, and how many bytes the client received off
+    /// the link.
+    pub stream_resume_counts: Vec<StreamResumeCount>,
 }
 
-/// How many bytes one side wrote to its own socket for one stream.
+/// The resume counts of one stream, from one side of a forward connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamWrittenByteCount {
-    /// The stream the count belongs to.
+pub struct StreamResumeCount {
+    /// The stream the counts belong to.
     pub stream_id: u32,
     /// How many bytes this side wrote to its own socket for the stream.
     pub written_byte_count: u64,
+    /// How many bytes this side received off the link for the stream: the
+    /// written count plus the bytes still queued for the socket.
+    pub received_byte_count: u64,
 }
 
 /// One message from the machine serving a remote client back to it.
@@ -361,12 +360,13 @@ pub enum RemoteServerFrame {
         /// A new token for the next return. The router keeps only its hash.
         forward_resume_token: ConnectionToken,
         /// Present when the router took the connection back: for each stream
-        /// it still holds, how many bytes it wrote to its own socket.
+        /// it still holds, how many bytes it wrote to its own socket, and
+        /// how many bytes it received off the link.
         /// Absent on a first dial, and when the router holds nothing for the
         /// presented token: every stream the client held has ended. Left off
         /// the wire when `None`; absent, it reads as `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        resumed_streams: Option<Vec<StreamWrittenByteCount>>,
+        resumed_streams: Option<Vec<StreamResumeCount>>,
     },
     /// Sent once to a transfer connection that arrived while its grant already
     /// held [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] transfer connections,

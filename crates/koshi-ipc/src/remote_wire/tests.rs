@@ -372,13 +372,14 @@ fn every_client_frame_travels_as_these_exact_bytes() {
                 ),
                 forward_return: Some(ForwardReturn {
                     forward_resume_token: ConnectionToken::from_secret("r3TurnToken"),
-                    written_byte_counts: vec![StreamWrittenByteCount {
+                    stream_resume_counts: vec![StreamResumeCount {
                         stream_id: 7,
                         written_byte_count: 12345,
+                        received_byte_count: 23456,
                     }],
                 }),
             },
-            r#"{"ForwardHello":{"minimum_remote_version":4,"maximum_remote_version":4,"forward_credential":{"TransferTicket":"k7QxSecret"},"forward_return":{"forward_resume_token":"r3TurnToken","written_byte_counts":[{"stream_id":7,"written_byte_count":12345}]}}}"#,
+            r#"{"ForwardHello":{"minimum_remote_version":4,"maximum_remote_version":4,"forward_credential":{"TransferTicket":"k7QxSecret"},"forward_return":{"forward_resume_token":"r3TurnToken","stream_resume_counts":[{"stream_id":7,"written_byte_count":12345,"received_byte_count":23456}]}}}"#,
         ),
     ] {
         assert_eq!(
@@ -462,12 +463,13 @@ fn every_server_frame_travels_as_these_exact_bytes() {
             RemoteServerFrame::ForwardAdmitted {
                 remote_protocol_version: 4,
                 forward_resume_token: ConnectionToken::from_secret("n3wResumeToken"),
-                resumed_streams: Some(vec![StreamWrittenByteCount {
+                resumed_streams: Some(vec![StreamResumeCount {
                     stream_id: 9,
                     written_byte_count: 67890,
+                    received_byte_count: 78901,
                 }]),
             },
-            r#"{"ForwardAdmitted":{"remote_protocol_version":4,"forward_resume_token":"n3wResumeToken","resumed_streams":[{"stream_id":9,"written_byte_count":67890}]}}"#,
+            r#"{"ForwardAdmitted":{"remote_protocol_version":4,"forward_resume_token":"n3wResumeToken","resumed_streams":[{"stream_id":9,"written_byte_count":67890,"received_byte_count":78901}]}}"#,
         ),
     ] {
         assert_eq!(
@@ -727,7 +729,7 @@ fn the_largest_hello_a_generated_secret_makes_fits_the_pre_admission_cap() {
 }
 
 #[test]
-fn a_forward_hello_with_256_stream_counts_fits_the_forward_cap() {
+fn a_forward_hello_with_256_stream_counts_fits_the_hello_cap() {
     let largest_forward_hello_frame = RemoteClientFrame::ForwardHello {
         minimum_remote_version: u32::MAX,
         maximum_remote_version: u32::MAX,
@@ -736,10 +738,11 @@ fn a_forward_hello_with_256_stream_counts_fits_the_forward_cap() {
         )),
         forward_return: Some(ForwardReturn {
             forward_resume_token: ConnectionToken::from_secret("7f".repeat(32)),
-            written_byte_counts: (0..256)
-                .map(|stream_index| StreamWrittenByteCount {
+            stream_resume_counts: (0..256)
+                .map(|stream_index| StreamResumeCount {
                     stream_id: u32::MAX - stream_index,
                     written_byte_count: u64::MAX - u64::from(stream_index),
+                    received_byte_count: u64::MAX - u64::from(stream_index),
                 })
                 .collect(),
         }),
@@ -748,13 +751,9 @@ fn a_forward_hello_with_256_stream_counts_fits_the_forward_cap() {
     let largest_forward_hello_payload_byte_count =
         build_framed_remote_client_frame(&largest_forward_hello_frame).len() as u32 - 4;
 
-    assert_eq!(largest_forward_hello_payload_byte_count, 17479);
+    assert_eq!(largest_forward_hello_payload_byte_count, 28488);
     assert!(
-        largest_forward_hello_payload_byte_count > REMOTE_HELLO_MAX_BYTE_COUNT,
-        "the largest forward hello of {largest_forward_hello_payload_byte_count} bytes passes the {REMOTE_HELLO_MAX_BYTE_COUNT}-byte hello cap"
-    );
-    assert!(
-        largest_forward_hello_payload_byte_count < FORWARD_HELLO_MAX_BYTE_COUNT,
-        "the largest forward hello of {largest_forward_hello_payload_byte_count} bytes fits the {FORWARD_HELLO_MAX_BYTE_COUNT}-byte cap"
+        largest_forward_hello_payload_byte_count < REMOTE_HELLO_MAX_BYTE_COUNT,
+        "the largest forward hello of {largest_forward_hello_payload_byte_count} bytes fits the {REMOTE_HELLO_MAX_BYTE_COUNT}-byte cap"
     );
 }

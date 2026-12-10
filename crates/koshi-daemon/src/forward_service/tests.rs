@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::*;
-use koshi_ipc::forward_stream::ForwardStreamEngine;
+use koshi_ipc::forward_stream::{ForwardStreamEngine, ForwardStreamRole};
 
 /// One away entry with the given hashes and engine.
 fn build_away_entry(

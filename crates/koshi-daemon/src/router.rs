@@ -130,7 +130,7 @@ use koshi_ipc::endpoint::{
     EndpointFile, ServerProgramFile,
 };
 use koshi_ipc::error::{IpcError, RemoteFile};
-use koshi_ipc::forward_stream::ForwardStreamEngine;
+use koshi_ipc::forward_stream::{ForwardStreamEngine, ForwardStreamRole};
 use koshi_ipc::plane::{self, RequestDisposition};
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, RemoteCaller};
 use koshi_ipc::remote_migration::migrate_remote_listener_files;
@@ -167,7 +167,7 @@ use koshi_runtime::executable_watch::ExecutableWatch;
 use koshi_runtime::server::is_binary_runnable;
 
 use crate::forward_service::{
-    create_router_forward_engine, AwayForwardConnection, ForwardConnectionRegistry,
+    connect_forward_end, AwayForwardConnection, ForwardConnectionRegistry,
 };
 #[cfg(unix)]
 use crate::process;
@@ -1119,8 +1119,11 @@ impl RemoteState {
     /// ticket admits only from a live attach whose grant is whole-machine.
     /// A return token that matches an away or a live entry of the same grant
     /// takes that entry's engine back; anything else is a first dial with a
-    /// fresh engine. Every admission mints a new resume token and rotates
-    /// the current hash to the previous one.
+    /// fresh engine. Every admission mints a new resume token. The
+    /// previous hash of the new registration is the hash the client
+    /// presented. Every admission claims the next link generation of its
+    /// engine. A matched engine that is closed matches nothing: the
+    /// admission takes a fresh engine as a first dial.
     ///
     /// [`ForwardRefusal::NotAdmitted`] when the credential reaches nothing
     /// the router admits, and when the router holds
@@ -1201,16 +1204,15 @@ impl RemoteState {
         let mut previous_resume_token_hash: Option<String> = None;
         let mut has_matching_resume_entry = false;
         if let Some(presented_resume_token_hash) = &presented_resume_token_hash {
-            if let Some(away_entry) = self
+            if let Some(returned_away_connection) = self
                 .forward_registry
                 .take_away_for_return(&grant_token_hash, presented_resume_token_hash)
             {
-                previous_resume_token_hash = Some(away_entry.current_resume_token_hash);
-                forward_engine = Some(away_entry.engine);
+                previous_resume_token_hash = Some(presented_resume_token_hash.clone());
+                forward_engine = Some(returned_away_connection.engine);
                 has_matching_resume_entry = true;
             } else {
                 let mut matched_live_index: Option<usize> = None;
-                let mut matched_live_current_hash: Option<String> = None;
                 for (connection_index, remote_connection) in
                     self.admitted_remote_connections.iter().enumerate()
                 {
@@ -1234,7 +1236,6 @@ impl RemoteState {
                             });
                         if is_current_matching || is_previous_matching {
                             matched_live_index = Some(connection_index);
-                            matched_live_current_hash = Some(current_resume_token_hash.clone());
                         }
                     }
                 }
@@ -1249,12 +1250,35 @@ impl RemoteState {
                         forward_engine = Some(live_engine.clone());
                     }
                     koshi_ipc::tls::shut_down_tcp_stream(&taken_connection.tcp_stream);
-                    previous_resume_token_hash = matched_live_current_hash;
+                    previous_resume_token_hash = Some(presented_resume_token_hash.clone());
                     has_matching_resume_entry = true;
                 }
             }
         }
-        let forward_engine = forward_engine.unwrap_or_else(create_router_forward_engine);
+        let claim_fresh_engine = || {
+            let fresh_engine =
+                ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
+            fresh_engine
+                .claim_link_generation()
+                .map(|claimed_link_generation| (fresh_engine, claimed_link_generation))
+        };
+        let (forward_engine, claimed_link_generation) = match forward_engine {
+            Some(matched_engine) => match matched_engine.claim_link_generation() {
+                Some(claimed_link_generation) => (matched_engine, claimed_link_generation),
+                None => {
+                    has_matching_resume_entry = false;
+                    previous_resume_token_hash = None;
+                    match claim_fresh_engine() {
+                        Some(fresh_claim) => fresh_claim,
+                        None => return Err(ForwardRefusal::NotAdmitted),
+                    }
+                }
+            },
+            None => match claim_fresh_engine() {
+                Some(fresh_claim) => fresh_claim,
+                None => return Err(ForwardRefusal::NotAdmitted),
+            },
+        };
         let forward_resume_token = ConnectionToken::generate();
         let current_resume_token_hash = hash_connection_token(&forward_resume_token);
         let remote_connection_id = self.next_remote_connection_id;
@@ -1278,6 +1302,7 @@ impl RemoteState {
             current_resume_token_hash,
             forward_resume_token,
             forward_engine,
+            claimed_link_generation,
             has_matching_resume_entry,
         })
     }
@@ -1285,7 +1310,7 @@ impl RemoteState {
     /// Hold or end the engine of the forward connection numbered
     /// `remote_connection_id`, which the listener reported ended.
     ///
-    /// A dropped link (`keep_away`) holds the engine away under its grant
+    /// A dropped link (`should_keep_away`) holds the engine away under its grant
     /// and token hashes. Any other end closes it. A registration that is
     /// gone (a revoke landed first, or a return took the engine over)
     /// changes nothing when another entry holds the same engine; otherwise
@@ -1295,7 +1320,7 @@ impl RemoteState {
         remote_connection_id: u64,
         forward_engine: ForwardStreamEngine,
         current_resume_token_hash: String,
-        keep_away: bool,
+        should_keep_away: bool,
     ) {
         let Some(connection_index) =
             self.admitted_remote_connections
@@ -1317,7 +1342,7 @@ impl RemoteState {
                 ..
             } if *registered_resume_token_hash == current_resume_token_hash
         );
-        if keep_away && is_current_forward {
+        if should_keep_away && is_current_forward {
             let previous_resume_token_hash = match &removed_connection.connection_role {
                 RemoteConnectionRole::Forward {
                     previous_resume_token_hash,
@@ -1336,6 +1361,18 @@ impl RemoteState {
         } else if !self.forward_engine_in_use(&forward_engine) {
             forward_engine.close_all();
         }
+    }
+
+    /// Whether a live forward connection stands registered.
+    fn has_live_forward_connection(&self) -> bool {
+        self.admitted_remote_connections
+            .iter()
+            .any(|remote_connection| {
+                matches!(
+                    remote_connection.connection_role,
+                    RemoteConnectionRole::Forward { .. }
+                )
+            })
     }
 
     /// Whether a live forward role or an away entry holds `forward_engine`.
@@ -2212,6 +2249,7 @@ fn run_dispatch_loop(
         let received_event = if router_sessions.session_registry.is_empty()
             && !has_waiting_request
             && next_away_wake_at.is_none()
+            && !remote_state.has_live_forward_connection()
         {
             match router_events_receiver.recv_timeout(idle_timeout) {
                 Err(RecvTimeoutError::Timeout) => {
@@ -2611,13 +2649,13 @@ fn serve_remote_admission(
             remote_connection_id,
             forward_engine,
             current_resume_token_hash,
-            keep_away,
+            should_keep_away,
         } => {
             remote_state.handle_forward_connection_ended(
                 remote_connection_id,
                 forward_engine,
                 current_resume_token_hash,
-                keep_away,
+                should_keep_away,
             );
         }
         AdmissionAsk::RemoveConnection {

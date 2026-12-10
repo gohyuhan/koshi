@@ -22,7 +22,7 @@ pub mod stream_socket;
 
 pub use engine::{
     ForwardLinkEndReason, ForwardStreamEngine, ForwardStreamRole, OpenStreamOutcome,
-    PrepareResumeError, ReserveStreamError,
+    PrepareResumeError,
 };
 pub use frame::{
     build_forward_data_frame_head, classify_connect_error, decode_forward_data_frame,

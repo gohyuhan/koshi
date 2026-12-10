@@ -3,8 +3,9 @@
 //!
 //! A forward connection that drops goes away: this registry holds its
 //! stream engine, keyed by the hash of its resume token, under its grant.
-//! A return takes the entry back. An entry ends at the away limit, when a
-//! ninth away connection of its grant arrives, or when its grant ends.
+//! A return takes the away connection back. An away connection ends at
+//! the away limit, when a ninth away connection of its grant arrives, or
+//! when its grant ends.
 //!
 //! The connect helper names one end per operating system and validates the
 //! wire name list before it connects.
@@ -13,12 +14,10 @@ use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use koshi_ipc::forward_stream::{
-    classify_connect_error, ForwardConnectEnd, ForwardStreamEngine, ForwardStreamRole,
-    StreamRefusal, StreamSocket,
+    classify_connect_error, ForwardConnectEnd, ForwardStreamEngine, StreamRefusal, StreamSocket,
 };
 use koshi_ipc::remote_tokens::is_token_hash_matching;
 use koshi_ipc::transport::CONNECT_WAIT_DURATION;
@@ -79,9 +78,9 @@ impl ForwardConnectionRegistry {
         }
     }
 
-    /// Take back the away entry of `grant_token_hash` whose current or
+    /// Take back the away connection of `grant_token_hash` whose current or
     /// previous resume token hash matches `presented_resume_token_hash`.
-    /// Every entry of the grant is compared through its last byte, whatever
+    /// Every away connection of the grant is compared through its last byte, whatever
     /// matched before it.
     pub(crate) fn take_away_for_return(
         &mut self,
@@ -89,60 +88,66 @@ impl ForwardConnectionRegistry {
         presented_resume_token_hash: &str,
     ) -> Option<AwayForwardConnection> {
         let mut matched_index: Option<usize> = None;
-        for (entry_index, entry) in self.away_connections.iter().enumerate() {
-            if entry.grant_token_hash != grant_token_hash {
+        for (away_connection_index, away_connection) in self.away_connections.iter().enumerate() {
+            if away_connection.grant_token_hash != grant_token_hash {
                 continue;
             }
             let is_current_matching = is_token_hash_matching(
-                &entry.current_resume_token_hash,
+                &away_connection.current_resume_token_hash,
                 presented_resume_token_hash,
             );
-            let is_previous_matching: bool = entry
+            let is_previous_matching: bool = away_connection
                 .previous_resume_token_hash
                 .as_deref()
                 .is_some_and(|previous_resume_token_hash| {
                     is_token_hash_matching(previous_resume_token_hash, presented_resume_token_hash)
                 });
             if is_current_matching || is_previous_matching {
-                matched_index = Some(entry_index);
+                matched_index = Some(away_connection_index);
             }
         }
         matched_index.map(|matched_index| self.away_connections.remove(matched_index))
     }
 
-    /// Hold one more away connection. At the per-grant cap, the entry away
+    /// Hold one more away connection. At the per-grant cap, the away connection away
     /// longest ends first: its engine closes.
     pub(crate) fn insert_away_connection(&mut self, away_connection: AwayForwardConnection) {
         let grant_token_hash = away_connection.grant_token_hash.clone();
-        let mut grant_entry_count = self
+        let mut grant_away_connection_count = self
             .away_connections
             .iter()
-            .filter(|entry| entry.grant_token_hash == grant_token_hash)
+            .filter(|away_connection| away_connection.grant_token_hash == grant_token_hash)
             .count();
-        while grant_entry_count >= MAX_AWAY_FORWARD_CONNECTION_COUNT_PER_GRANT {
-            let Some(oldest_index) = self
-                .away_connections
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.grant_token_hash == grant_token_hash)
-                .min_by_key(|(_, entry)| entry.went_away_at)
-                .map(|(entry_index, _)| entry_index)
-            else {
+        while grant_away_connection_count >= MAX_AWAY_FORWARD_CONNECTION_COUNT_PER_GRANT {
+            let mut oldest_index: Option<usize> = None;
+            let indexed_away_connections = self.away_connections.iter().enumerate();
+            for (away_connection_index, away_connection) in indexed_away_connections {
+                if away_connection.grant_token_hash != grant_token_hash {
+                    continue;
+                }
+                let is_oldest = oldest_index.is_none_or(|oldest_index| {
+                    away_connection.went_away_at < self.away_connections[oldest_index].went_away_at
+                });
+                if is_oldest {
+                    oldest_index = Some(away_connection_index);
+                }
+            }
+            let Some(oldest_index) = oldest_index else {
                 break;
             };
-            let ended_entry = self.away_connections.remove(oldest_index);
-            ended_entry.engine.close_all();
-            grant_entry_count -= 1;
+            let ended_away_connection = self.away_connections.remove(oldest_index);
+            ended_away_connection.engine.close_all();
+            grant_away_connection_count -= 1;
         }
         self.away_connections.push(away_connection);
     }
 
-    /// End every away entry at or past the away limit at `now`.
+    /// End every away connection at or past the away limit at `now`.
     pub(crate) fn expire_away_connections(&mut self, now: Instant) {
         let away_limit_duration = self.away_limit_duration;
-        self.away_connections.retain(|entry| {
-            if now.saturating_duration_since(entry.went_away_at) >= away_limit_duration {
-                entry.engine.close_all();
+        self.away_connections.retain(|away_connection| {
+            if now.saturating_duration_since(away_connection.went_away_at) >= away_limit_duration {
+                away_connection.engine.close_all();
                 false
             } else {
                 true
@@ -150,12 +155,12 @@ impl ForwardConnectionRegistry {
         });
     }
 
-    /// End every away entry of the grants whose token hashes are in
+    /// End every away connection of the grants whose token hashes are in
     /// `token_hashes`.
     pub(crate) fn end_away_connections_for_token_hashes(&mut self, token_hashes: &[String]) {
-        self.away_connections.retain(|entry| {
-            if token_hashes.contains(&entry.grant_token_hash) {
-                entry.engine.close_all();
+        self.away_connections.retain(|away_connection| {
+            if token_hashes.contains(&away_connection.grant_token_hash) {
+                away_connection.engine.close_all();
                 false
             } else {
                 true
@@ -163,8 +168,8 @@ impl ForwardConnectionRegistry {
         });
     }
 
-    /// The earliest instant at which an away entry comes due, or `None`
-    /// when no entry is away.
+    /// The earliest instant at which an away connection comes due, or `None`
+    /// when no connection is away.
     #[must_use]
     pub(crate) fn next_away_deadline(&self) -> Option<Instant> {
         self.away_connections
@@ -173,49 +178,13 @@ impl ForwardConnectionRegistry {
             .min()
     }
 
-    /// Whether an away entry holds `engine`.
+    /// Whether an away connection holds `engine`.
     #[must_use]
     pub(crate) fn away_engine_in_use(&self, engine: &ForwardStreamEngine) -> bool {
         self.away_connections
             .iter()
             .any(|entry| entry.engine.is_same_engine_as(engine))
     }
-}
-
-/// A router-side engine whose open handler connects each stream on its own
-/// thread and answers opened or refused.
-#[must_use]
-pub(crate) fn create_router_forward_engine() -> ForwardStreamEngine {
-    let engine_slot: Arc<Mutex<Option<ForwardStreamEngine>>> = Arc::new(Mutex::new(None));
-    let handler_engine_slot = Arc::clone(&engine_slot);
-    let open_stream_handler = Arc::new(move |stream_id: u32, connect_end: ForwardConnectEnd| {
-        let thread_engine_slot = Arc::clone(&handler_engine_slot);
-        let spawn_result = std::thread::Builder::new()
-            .name("koshi-forward-connect".to_string())
-            .spawn(move || {
-                let engine = thread_engine_slot
-                    .lock()
-                    .expect("the engine slot")
-                    .clone()
-                    .expect("the router engine stands");
-                match connect_forward_end(&connect_end) {
-                    Ok(socket) => {
-                        engine.set_stream_socket(stream_id, socket);
-                    }
-                    Err(stream_refusal) => {
-                        engine.refuse_stream(stream_id, stream_refusal);
-                    }
-                }
-            });
-        if spawn_result.is_err() {
-            if let Some(engine) = handler_engine_slot.lock().expect("the engine slot").clone() {
-                engine.refuse_stream(stream_id, StreamRefusal::ConnectFailed);
-            }
-        }
-    });
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, Some(open_stream_handler));
-    *engine_slot.lock().expect("the engine slot") = Some(engine.clone());
-    engine
 }
 
 /// Connect one stream's end on this machine.

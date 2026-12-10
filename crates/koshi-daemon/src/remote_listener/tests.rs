@@ -1790,10 +1790,10 @@ mod admission_answers {
     #[test]
     fn a_return_taking_over_a_live_forward_connection_leaves_the_new_link_serving_streams() {
         use koshi_ipc::forward_stream::{
-            ForwardConnectEnd, ForwardControlFrame, ForwardStreamEngine,
+            ForwardConnectEnd, ForwardControlFrame, ForwardStreamEngine, ForwardStreamRole,
         };
         use koshi_ipc::remote_tokens::hash_connection_token;
-        use koshi_ipc::remote_wire::{ForwardReturn, StreamWrittenByteCount};
+        use koshi_ipc::remote_wire::{ForwardReturn, StreamResumeCount};
 
         let echo_listener = TcpListener::bind("127.0.0.1:0").expect("bind the echo listener");
         let echo_port = echo_listener
@@ -1826,8 +1826,13 @@ mod admission_answers {
                     } => {
                         let admission = match forward_return {
                             None => {
-                                let forward_engine =
-                                    crate::forward_service::create_router_forward_engine();
+                                let forward_engine = ForwardStreamEngine::new(
+                                    ForwardStreamRole::Router,
+                                    Some(crate::forward_service::connect_forward_end),
+                                );
+                                let claimed_link_generation = forward_engine
+                                    .claim_link_generation()
+                                    .expect("the fresh engine claims a generation");
                                 let forward_resume_token = ConnectionToken::generate();
                                 let current_resume_token_hash =
                                     hash_connection_token(&forward_resume_token);
@@ -1841,6 +1846,7 @@ mod admission_answers {
                                     current_resume_token_hash,
                                     forward_resume_token,
                                     forward_engine,
+                                    claimed_link_generation,
                                     has_matching_resume_entry: false,
                                 })
                             }
@@ -1866,11 +1872,15 @@ mod admission_answers {
                                         current_resume_token_hash.clone(),
                                         remote_connection_stream,
                                     ));
+                                    let claimed_link_generation = forward_engine
+                                        .claim_link_generation()
+                                        .expect("the taken engine claims a generation");
                                     Some(ForwardAdmission {
                                         remote_connection_id: next_connection_id,
                                         current_resume_token_hash,
                                         forward_resume_token,
                                         forward_engine,
+                                        claimed_link_generation,
                                         has_matching_resume_entry: true,
                                     })
                                 } else {
@@ -1972,9 +1982,10 @@ mod admission_answers {
             ),
             forward_return: Some(ForwardReturn {
                 forward_resume_token: first_resume_token,
-                written_byte_counts: vec![StreamWrittenByteCount {
+                stream_resume_counts: vec![StreamResumeCount {
                     stream_id: 1,
                     written_byte_count: 0,
+                    received_byte_count: 0,
                 }],
             }),
         };

@@ -85,13 +85,12 @@ use koshi_ipc::protocol::{
 };
 use koshi_ipc::remote_state::CertificateFile;
 use koshi_ipc::remote_tokens::TokenScope;
-#[cfg(test)]
-use koshi_ipc::remote_wire::REMOTE_HELLO_MAX_BYTE_COUNT;
 use koshi_ipc::remote_wire::{
     format_version_refusal, ForwardCredential, ForwardReturn, RemoteClientFrame, RemoteServerFrame,
-    RemoteSessionRow, FORWARD_HELLO_MAX_BYTE_COUNT, MAX_ADMISSION_COUNT,
-    MAX_LIVE_TRANSFER_CONNECTION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION,
-    RATE_WINDOW_DURATION, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED, SESSION_NOT_ANSWERING_MESSAGE,
+    RemoteSessionRow, MAX_ADMISSION_COUNT, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
+    MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION,
+    REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+    SESSION_NOT_ANSWERING_MESSAGE,
 };
 use koshi_ipc::router::{SessionSelector, ROUTER_RESTARTING_MESSAGE};
 use koshi_ipc::tls::{self, TlsReader, TlsWriter};
@@ -200,7 +199,7 @@ pub(crate) enum AdmissionAsk {
         response_sender: Sender<Result<ForwardAdmission, ForwardRefusal>>,
     },
     /// A forward connection ended. The listener hands its engine to the
-    /// router, which holds it away when `keep_away` holds.
+    /// router, which holds it away when `should_keep_away` holds.
     ForwardConnectionEnded {
         /// The number that connection is registered under.
         remote_connection_id: u64,
@@ -211,7 +210,7 @@ pub(crate) enum AdmissionAsk {
         current_resume_token_hash: String,
         /// Whether the link dropped (the engine stays for a return) or the
         /// connection ended on purpose.
-        keep_away: bool,
+        should_keep_away: bool,
     },
     /// Remove one admitted connection that has ended from the router's list.
     RemoveConnection {
@@ -278,6 +277,9 @@ pub(crate) struct ForwardAdmission {
     /// The stream engine to serve, taken from the away table or from a live
     /// connection on a return, fresh on a first dial.
     pub(crate) forward_engine: ForwardStreamEngine,
+    /// The link generation this admission claimed on `forward_engine`.
+    /// Only this generation prepares a resume and attaches.
+    pub(crate) claimed_link_generation: u64,
     /// Whether the presented resume token matched an away or a live entry
     /// of the same grant.
     pub(crate) has_matching_resume_entry: bool,
@@ -798,7 +800,7 @@ fn serve_remote_connection(
         (minimum_remote_version, maximum_remote_version),
         session_protocol_versions,
         connection_token,
-    ) = match read_client_frame(&mut reader, FORWARD_HELLO_MAX_BYTE_COUNT) {
+    ) = match read_client_frame(&mut reader, REMOTE_HELLO_MAX_BYTE_COUNT) {
         RemoteClientFrameRead::Frame(RemoteClientFrame::Hello {
             minimum_remote_version,
             maximum_remote_version,
@@ -1134,9 +1136,9 @@ fn serve_forward_hello(
         forward_return,
         admission_deadline,
     } = forward_hello_opening;
-    let peer_written_byte_counts = forward_return
+    let peer_stream_resume_counts = forward_return
         .as_ref()
-        .map(|forward_return| forward_return.written_byte_counts.clone())
+        .map(|forward_return| forward_return.stream_resume_counts.clone())
         .unwrap_or_default();
     let Some(agreed_remote_protocol_version) = compute_agreed_protocol_version(
         minimum_remote_version,
@@ -1196,15 +1198,16 @@ fn serve_forward_hello(
         current_resume_token_hash,
         forward_resume_token,
         forward_engine,
+        claimed_link_generation,
         has_matching_resume_entry,
         ..
     } = forward_admission;
     let resumed_streams = if has_matching_resume_entry {
-        match forward_engine.prepare_resume(&peer_written_byte_counts) {
-            Ok(own_written_byte_counts) if !own_written_byte_counts.is_empty() => {
-                Some(own_written_byte_counts)
-            }
-            Ok(_) => None,
+        let resume_outcome = forward_engine
+            .prepare_resume(claimed_link_generation, &peer_stream_resume_counts)
+            .and_then(|()| forward_engine.take_stream_resume_counts(claimed_link_generation));
+        match resume_outcome {
+            Ok(own_stream_resume_counts) => Some(own_stream_resume_counts),
             Err(_) => {
                 report_forward_connection_ended(
                     dispatcher_events_sender,
@@ -1242,19 +1245,24 @@ fn serve_forward_hello(
     }
     let (frame_reader, frame_writer) =
         koshi_ipc::transport::build_frame_halves(Box::new(reader), Box::new(writer));
-    let Some(link_generation) = forward_engine.attach_link(frame_reader, frame_writer) else {
+    let Some(link_generation) =
+        forward_engine.attach_link(claimed_link_generation, frame_reader, frame_writer)
+    else {
+        let should_keep_away = forward_engine
+            .is_claimed_link_generation_current(claimed_link_generation)
+            && !forward_engine.is_closed();
         report_forward_connection_ended(
             dispatcher_events_sender,
             remote_connection_id,
             forward_engine.clone(),
             current_resume_token_hash,
-            true,
+            should_keep_away,
         );
         report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
         return;
     };
     forward_engine.wait_for_link_drop(link_generation);
-    let keep_away = matches!(
+    let should_keep_away = matches!(
         forward_engine.get_link_end_reason(),
         Some(ForwardLinkEndReason::Dropped)
     );
@@ -1263,7 +1271,7 @@ fn serve_forward_hello(
         remote_connection_id,
         forward_engine,
         current_resume_token_hash,
-        keep_away,
+        should_keep_away,
     );
     report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
 }
@@ -1274,14 +1282,14 @@ fn report_forward_connection_ended(
     remote_connection_id: u64,
     forward_engine: ForwardStreamEngine,
     current_resume_token_hash: String,
-    keep_away: bool,
+    should_keep_away: bool,
 ) {
     let _ = dispatcher_events_sender.send(RouterEvent::Admission(
         AdmissionAsk::ForwardConnectionEnded {
             remote_connection_id,
             forward_engine,
             current_resume_token_hash,
-            keep_away,
+            should_keep_away,
         },
     ));
 }
@@ -1946,7 +1954,7 @@ fn send_refusal(writer: &mut (impl Write + Deadlined)) {
 /// Read one frame: a 4-byte big-endian length, then that many bytes of JSON.
 ///
 /// The length is checked against `maximum_frame_byte_count` before the payload
-/// buffer is allocated. Callers pass [`FORWARD_HELLO_MAX_BYTE_COUNT`] before
+/// buffer is allocated. Callers pass [`REMOTE_HELLO_MAX_BYTE_COUNT`] before
 /// admission and [`MAX_FRAME_BYTE_COUNT`] after it. A length over
 /// `maximum_frame_byte_count` is [`RemoteClientFrameRead::Closed`] and reads no
 /// payload. A payload that is not a [`RemoteClientFrame`] and reads as a

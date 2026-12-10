@@ -1348,7 +1348,7 @@ thread_local! {
 /// and held by a [`PipeDirectionWatch`] and by the pipe step running on a thread.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PipeHandle(HANDLE);
+pub(crate) struct PipeHandle(pub(crate) HANDLE);
 
 // SAFETY: a pipe handle names a kernel object; any thread of the process may
 // hold it. Only the thread that runs a step on the pipe passes it to
@@ -1708,7 +1708,7 @@ fn run_pipe_step_canceller(shared_step_watch: &(Mutex<PipeStepWatch>, Condvar)) 
 /// `Ok(0)`, and the reading thread sees the end of the stream.
 #[cfg(windows)]
 #[derive(Debug)]
-struct PipeDirectionWatch {
+pub(crate) struct PipeDirectionWatch {
     /// The pipe the steps run on.
     pipe_handle: PipeHandle,
     /// Whether the direction is closed and which step runs, under one lock.
@@ -1730,7 +1730,7 @@ struct PipeDirectionState {
 impl PipeDirectionWatch {
     /// A watch over one direction of `pipe_handle`, open and with no step
     /// running.
-    fn from_pipe_handle(pipe_handle: PipeHandle) -> PipeDirectionWatch {
+    pub(crate) fn from_pipe_handle(pipe_handle: PipeHandle) -> PipeDirectionWatch {
         PipeDirectionWatch {
             pipe_handle,
             direction_state: Mutex::new(PipeDirectionState::default()),
@@ -1745,7 +1745,7 @@ impl PipeDirectionWatch {
     /// # Errors
     /// The failure of recording the step ([`start_pipe_step`]), the closed
     /// outcome, or the step's own failure.
-    fn run_pipe_step(
+    pub(crate) fn run_pipe_step(
         &self,
         run_step: impl FnOnce() -> io::Result<usize>,
         build_closed_outcome: impl Fn() -> io::Result<usize>,
@@ -1772,7 +1772,7 @@ impl PipeDirectionWatch {
     /// Close the direction, and return at once. A step that runs is cancelled
     /// on its own thread ([`queue_pipe_step_cancel`]), and ends with the
     /// closed outcome. A step in the other direction keeps running.
-    fn close_direction(&self) {
+    pub(crate) fn close_direction(&self) {
         let mut direction_state = self.lock_direction_state();
         direction_state.is_direction_closed = true;
         if let Some(running_step) = direction_state.running_step {
@@ -1793,7 +1793,7 @@ impl PipeDirectionWatch {
 /// [`ConnectionCloser`] closed: `BrokenPipe` with the text `the write
 /// direction is closed`.
 #[cfg(windows)]
-fn build_write_direction_closed_error() -> io::Result<usize> {
+pub(crate) fn build_write_direction_closed_error() -> io::Result<usize> {
     Err(io::Error::new(
         io::ErrorKind::BrokenPipe,
         "the write direction is closed",

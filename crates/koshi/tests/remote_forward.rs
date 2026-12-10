@@ -13,7 +13,7 @@ mod common;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use koshi_core::ids::SessionId;
@@ -27,7 +27,7 @@ use koshi_ipc::router::{RouterRequestKind, RouterResult, SessionSelector};
 use koshi_ipc::tls::connect_tls_stream;
 use koshi_ipc::transport::{build_frame_halves, Connection};
 use koshi_link::forward_client::{
-    dial_forward_connection, ForwardConnection, ForwardReturnOutcome,
+    dial_forward_connection, ForwardConnection, ForwardDialError, ForwardReturnOutcome,
 };
 use koshi_link::remote_client::{attach_remote_session, RemoteLink};
 
@@ -326,8 +326,6 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
     let _hello_answer: IpcResponse = attach_frame_reader
         .recv()
         .expect("the session answers its hello");
-    attach_frame_reader.set_deadline(Some(Instant::now() + Duration::from_millis(300)));
-
     let forward_connection: ForwardConnection = dial_forward_connection(
         &proxy.proxy_address.to_string(),
         &test_session.certificate_fingerprint,
@@ -405,12 +403,233 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
         .zip(sent_bytes.iter())
         .position(|(received_byte, sent_byte)| received_byte != sent_byte);
     assert_eq!(first_difference, None, "every echoed byte matches");
-    forward_connection.close();
+    drop(forward_connection);
 
-    // No frame arrived on the attach connection during the transfer.
-    let attach_read = attach_frame_reader.recv::<IpcResponse>();
-    assert!(
-        attach_read.is_err(),
-        "the attach connection stayed silent, got {attach_read:?}"
+    // No frame arrived on the attach connection during the transfer: a
+    // fresh 300 ms window on the attach reader runs out.
+    attach_frame_reader.set_deadline(Some(Instant::now() + Duration::from_millis(300)));
+    // Unix waits with `poll`; Windows reads under `SO_RCVTIMEO`, which ends
+    // with `WSAETIMEDOUT` (10060).
+    #[cfg(unix)]
+    let expected_timeout_detail = "the socket was not ready before the deadline".to_string();
+    #[cfg(windows)]
+    let expected_timeout_detail = std::io::Error::from_raw_os_error(10060).to_string();
+    match attach_frame_reader.recv::<IpcResponse>() {
+        Err(koshi_ipc::error::IpcError::Transport { error_detail }) => {
+            assert_eq!(error_detail, expected_timeout_detail);
+        }
+        other_read => panic!("want the window to run out of time, got {other_read:?}"),
+    }
+}
+
+/// How many remote connections the test router holds admitted now.
+fn remote_connection_count(router_connection: &mut Connection) -> usize {
+    match send_router_request(router_connection, RouterRequestKind::RemoteStatus) {
+        RouterResult::RemoteStatus {
+            remote_connection_count,
+            ..
+        } => remote_connection_count,
+        other_result => panic!("want a remote status answer, got {other_result:?}"),
+    }
+}
+
+#[test]
+fn a_forward_place_with_no_stream_survives_a_return_and_opens_after_it() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let proxy = start_link_proxy(test_session.listener_address);
+
+    let forward_connection = dial_forward_connection(
+        &proxy.proxy_address.to_string(),
+        &test_session.certificate_fingerprint,
+        ForwardCredential::GrantSecret(granted_token.clone()),
+    )
+    .expect("the forward connection dials");
+    let stream_place = forward_connection.reserve_stream_place();
+
+    proxy.cut();
+    forward_connection.wait_for_link_drop();
+    assert_eq!(
+        forward_connection
+            .return_after_drop(ForwardCredential::GrantSecret(granted_token))
+            .expect("the return dials"),
+        ForwardReturnOutcome::Resumed
     );
+
+    let (engine_end_stream, mut viewer_program_stream) = build_tcp_pair();
+    viewer_program_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    let stream_id = forward_connection
+        .open_stream(
+            stream_place,
+            koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: echo_port,
+            },
+            koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
+        )
+        .expect("the place opens its stream after the return");
+    assert_eq!(stream_id, 1);
+    viewer_program_stream
+        .write_all(b"after the return")
+        .expect("write to the echo server");
+    let mut echoed_bytes = [0u8; 16];
+    viewer_program_stream
+        .read_exact(&mut echoed_bytes)
+        .expect("read the echo");
+    assert_eq!(&echoed_bytes, b"after the return");
+    drop(forward_connection);
+}
+
+#[test]
+fn dropping_a_forward_connection_ends_its_registration_on_the_router() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+
+    let forward_connection = dial_forward_connection(
+        &test_session.listener_address.to_string(),
+        &test_session.certificate_fingerprint,
+        ForwardCredential::GrantSecret(granted_token.clone()),
+    )
+    .expect("the forward connection dials");
+    let (engine_end_stream, mut viewer_program_stream) = build_tcp_pair();
+    viewer_program_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    let stream_id = forward_connection
+        .open_stream(
+            forward_connection.reserve_stream_place(),
+            koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: echo_port,
+            },
+            koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
+        )
+        .expect("the stream opens to the echo server");
+    assert_eq!(stream_id, 1);
+    viewer_program_stream
+        .write_all(b"before the drop")
+        .expect("write to the echo server");
+    let mut echoed_bytes = [0u8; 15];
+    viewer_program_stream
+        .read_exact(&mut echoed_bytes)
+        .expect("read the echo");
+    assert_eq!(&echoed_bytes, b"before the drop");
+    assert_eq!(
+        remote_connection_count(&mut test_session.router_connection),
+        1
+    );
+
+    drop(forward_connection);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if remote_connection_count(&mut test_session.router_connection) == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the router still holds the dropped forward connection"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let redialled_connection = dial_forward_connection(
+        &test_session.listener_address.to_string(),
+        &test_session.certificate_fingerprint,
+        ForwardCredential::GrantSecret(granted_token),
+    )
+    .expect("a fresh dial after the drop admits");
+    drop(redialled_connection);
+}
+
+#[test]
+fn two_concurrent_returns_resume_once_and_the_other_finds_the_link_live() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let proxy = start_link_proxy(test_session.listener_address);
+
+    let forward_connection = Arc::new(
+        dial_forward_connection(
+            &proxy.proxy_address.to_string(),
+            &test_session.certificate_fingerprint,
+            ForwardCredential::GrantSecret(granted_token.clone()),
+        )
+        .expect("the forward connection dials"),
+    );
+    let (engine_end_stream, mut viewer_program_stream) = build_tcp_pair();
+    viewer_program_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    let stream_id = forward_connection
+        .open_stream(
+            forward_connection.reserve_stream_place(),
+            koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: echo_port,
+            },
+            koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
+        )
+        .expect("the stream opens to the echo server");
+    assert_eq!(stream_id, 1);
+    viewer_program_stream
+        .write_all(b"before the cut")
+        .expect("write before the cut");
+    let mut echoed_before = [0u8; 14];
+    viewer_program_stream
+        .read_exact(&mut echoed_before)
+        .expect("read before the cut");
+    assert_eq!(&echoed_before, b"before the cut");
+
+    proxy.cut();
+    forward_connection.wait_for_link_drop();
+
+    let return_barrier = Arc::new(Barrier::new(2));
+    let (return_sender, return_receiver) = mpsc::channel();
+    let mut return_threads = Vec::new();
+    for _return_index in 0..2 {
+        let connection_for_thread = Arc::clone(&forward_connection);
+        let barrier_for_thread = Arc::clone(&return_barrier);
+        let sender_for_thread = return_sender.clone();
+        let credential = ForwardCredential::GrantSecret(granted_token.clone());
+        return_threads.push(std::thread::spawn(move || {
+            barrier_for_thread.wait();
+            let _ = sender_for_thread.send(connection_for_thread.return_after_drop(credential));
+        }));
+    }
+    drop(return_sender);
+    let mut return_outcomes = Vec::new();
+    for _return_index in 0..2 {
+        return_outcomes.push(
+            return_receiver
+                .recv_timeout(Duration::from_secs(30))
+                .expect("both returns answer"),
+        );
+    }
+    for return_thread in return_threads {
+        return_thread.join().expect("the return thread finishes");
+    }
+    let resumed_count = return_outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, Ok(ForwardReturnOutcome::Resumed)))
+        .count();
+    assert_eq!(resumed_count, 1);
+    let link_not_dropped_count = return_outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, Err(ForwardDialError::LinkNotDropped)))
+        .count();
+    assert_eq!(link_not_dropped_count, 1);
+
+    viewer_program_stream
+        .write_all(b"after the returns")
+        .expect("write after the returns");
+    let mut echoed_after = [0u8; 17];
+    viewer_program_stream
+        .read_exact(&mut echoed_after)
+        .expect("read after the returns");
+    assert_eq!(&echoed_after, b"after the returns");
 }
