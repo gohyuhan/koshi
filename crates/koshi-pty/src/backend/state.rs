@@ -33,6 +33,13 @@ pub const MAX_QUEUED_PANE_INPUT_BYTE_COUNT: usize = 64 * 1024 * 1024;
 /// deliver each pane's child output and exit to the [`PtySink`] they were
 /// built with.
 pub trait PtyBackend: Send + Sync {
+    /// The live panes and their records: each pane's id, its child's
+    /// process id and its size.
+    ///
+    /// The default calls nothing and gives no records.
+    fn list_live_pane_records(&self) -> Vec<CarriedPtyPane> {
+        Vec::new()
+    }
     /// Spawn a child in a new PTY of the given size for `pane_id`. The child's
     /// output and exit status go to the backend's [`PtySink`]. The caller owns
     /// the pane identity; the backend keys its records by `pane_id`, and

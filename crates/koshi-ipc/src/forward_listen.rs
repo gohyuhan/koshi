@@ -1,0 +1,854 @@
+//! Bind one forward listen end on this machine: a TCP port on one or
+//! more addresses, a Unix socket at mode `0600` under `0700` parents,
+//! or a named pipe that admits this account alone. One bind function
+//! serves the viewer listener and the router listener.
+
+use std::io;
+use std::net::{TcpListener, ToSocketAddrs};
+
+#[cfg(windows)]
+use crate::transport::NamedPipeListener;
+
+#[cfg(unix)]
+use crate::forward_stream::connect::validate_unix_socket_path;
+use crate::forward_stream::{
+    ForwardConnectEnd, ForwardListenEnd, ForwardRegisterRefusal, ForwardStreamEngine, StreamSocket,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// A bound Unix listener and the socket file it created. Dropping
+/// the guard removes the file, but only while the path still names
+/// the socket created at bind: the device and inode taken then must
+/// still match.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct UnixListenGuard {
+    /// The bound listener.
+    pub listener: std::os::unix::net::UnixListener,
+    /// The socket path the listener created.
+    pub socket_path: std::path::PathBuf,
+    /// The device of the socket file at bind.
+    pub device: u64,
+    /// The inode of the socket file at bind.
+    pub inode: u64,
+}
+
+#[cfg(unix)]
+impl Drop for UnixListenGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(metadata) = self.socket_path.symlink_metadata() {
+            if metadata.dev() == self.device && metadata.ino() == self.inode {
+                let _ = std::fs::remove_file(&self.socket_path);
+            }
+        }
+    }
+}
+
+/// A bound named pipe listener. The pipe listener type itself stays
+/// inside this crate: nothing outside `koshi-ipc` names it, so the
+/// public enums carry this wrapper instead.
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct ForwardPipeListener {
+    /// The pipe listener this wrapper owns.
+    inner: std::sync::Arc<NamedPipeListener>,
+}
+
+#[cfg(windows)]
+impl ForwardPipeListener {
+    /// Accept one caller connection.
+    pub(crate) fn accept(&self) -> io::Result<interprocess::local_socket::Stream> {
+        self.inner.accept()
+    }
+
+    /// Cancel the pending connect an accept thread waits on, if one
+    /// stands, ending its wait for certain.
+    pub(crate) fn cancel_pending_connect(&self) {
+        self.inner.cancel_pending_connect();
+    }
+}
+
+/// A bound listen end, before its accept threads take it.
+#[derive(Debug)]
+pub enum BoundForwardListener {
+    /// TCP listeners, one per bound address, in bind order.
+    Tcp(Vec<TcpListener>),
+    /// A Unix listener. Unix only.
+    #[cfg(unix)]
+    Unix(UnixListenGuard),
+    /// A named pipe listener. Windows only.
+    #[cfg(windows)]
+    NamedPipe(ForwardPipeListener),
+}
+
+/// One socket an accept thread owns.
+pub enum AcceptSource {
+    /// A TCP listener.
+    Tcp(TcpListener),
+    /// A Unix listener. Unix only.
+    #[cfg(unix)]
+    Unix(UnixListenGuard),
+    /// A named pipe listener. Windows only. Its accept blocks until a
+    /// caller opens the pipe.
+    #[cfg(windows)]
+    NamedPipe(ForwardPipeListener),
+}
+
+impl std::fmt::Debug for AcceptSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AcceptSource::Tcp(listener) => formatter.debug_tuple("Tcp").field(listener).finish(),
+            #[cfg(unix)]
+            AcceptSource::Unix(listener) => formatter.debug_tuple("Unix").field(listener).finish(),
+            #[cfg(windows)]
+            AcceptSource::NamedPipe(listener) => {
+                formatter.debug_tuple("NamedPipe").field(listener).finish()
+            }
+        }
+    }
+}
+
+/// One connection an accept source accepted.
+#[derive(Debug)]
+pub enum AcceptedForwardSocket {
+    /// A TCP stream.
+    Tcp(std::net::TcpStream),
+    /// A Unix stream. Unix only.
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+    /// A named pipe stream. Windows only.
+    #[cfg(windows)]
+    NamedPipe(interprocess::local_socket::Stream),
+}
+
+impl From<AcceptedForwardSocket> for StreamSocket {
+    fn from(accepted_socket: AcceptedForwardSocket) -> StreamSocket {
+        match accepted_socket {
+            AcceptedForwardSocket::Tcp(stream) => StreamSocket::from_tcp_stream(stream),
+            #[cfg(unix)]
+            AcceptedForwardSocket::Unix(stream) => StreamSocket::from_unix_stream(stream),
+            #[cfg(windows)]
+            AcceptedForwardSocket::NamedPipe(stream) => {
+                StreamSocket::from_named_pipe_stream(stream)
+            }
+        }
+    }
+}
+
+impl AcceptSource {
+    /// Accept one connection. A TCP or Unix source in non-blocking
+    /// mode answers `WouldBlock` when no connection waits; a pipe
+    /// source blocks until a caller opens it.
+    pub fn accept_one(&self) -> io::Result<AcceptedForwardSocket> {
+        match self {
+            AcceptSource::Tcp(listener) => {
+                let (stream, _) = listener.accept()?;
+                Ok(AcceptedForwardSocket::Tcp(stream))
+            }
+            #[cfg(unix)]
+            AcceptSource::Unix(guard) => {
+                let (stream, _) = guard.listener.accept()?;
+                Ok(AcceptedForwardSocket::Unix(stream))
+            }
+            #[cfg(windows)]
+            AcceptSource::NamedPipe(listener) => {
+                Ok(AcceptedForwardSocket::NamedPipe(listener.accept()?))
+            }
+        }
+    }
+
+    /// Set non-blocking mode on a TCP or Unix source. A pipe source
+    /// has no non-blocking accept; the call does nothing there.
+    pub fn set_non_blocking(&self, is_non_blocking: bool) -> io::Result<()> {
+        match self {
+            AcceptSource::Tcp(listener) => listener.set_nonblocking(is_non_blocking),
+            #[cfg(unix)]
+            AcceptSource::Unix(guard) => guard.listener.set_nonblocking(is_non_blocking),
+            #[cfg(windows)]
+            AcceptSource::NamedPipe(_) => Ok(()),
+        }
+    }
+}
+
+/// A wake callback a stop runs: connect a dummy connection to a
+/// blocked accept, or signal a condition a waiter blocks on.
+pub(crate) type StopWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// Socket for a listener stop flag shared with its accept threads.
+#[derive(Debug, Clone)]
+pub struct ForwardListenerStop {
+    state: std::sync::Arc<ForwardListenerStopState>,
+}
+
+struct ForwardListenerStopState {
+    is_stopped: std::sync::Mutex<bool>,
+    stop_condvar: std::sync::Condvar,
+    wakers: std::sync::Mutex<Vec<(usize, StopWaker)>>,
+    next_waker_id: std::sync::Mutex<usize>,
+}
+
+impl ForwardListenerStop {
+    /// A stop flag no thread has asked to stop.
+    #[must_use]
+    pub fn new() -> ForwardListenerStop {
+        ForwardListenerStop {
+            state: std::sync::Arc::new(ForwardListenerStopState {
+                is_stopped: std::sync::Mutex::new(false),
+                stop_condvar: std::sync::Condvar::new(),
+                wakers: std::sync::Mutex::new(Vec::new()),
+                next_waker_id: std::sync::Mutex::new(1),
+            }),
+        }
+    }
+
+    /// Ask every accept thread holding this flag to stop. Registered
+    /// wakers run after the flag stands, outside every lock: a waker
+    /// that wakes a blocked accept by connecting to its own listener
+    /// runs here.
+    pub fn request_stop(&self) {
+        {
+            let mut is_stopped = self
+                .state
+                .is_stopped
+                .lock()
+                .unwrap_or_else(|poison_error| poison_error.into_inner());
+            *is_stopped = true;
+        }
+        self.state.stop_condvar.notify_all();
+        let wakers: Vec<std::sync::Arc<dyn Fn() + Send + Sync>> = self
+            .state
+            .wakers
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .iter()
+            .map(|(_, waker)| std::sync::Arc::clone(waker))
+            .collect();
+        for waker in wakers {
+            waker();
+        }
+    }
+
+    /// Register `waker` to run when a stop is asked for, and hand back
+    /// its id for [`remove_waker`](Self::remove_waker).
+    pub fn register_waker(&self, waker: std::sync::Arc<dyn Fn() + Send + Sync>) -> usize {
+        let mut next_waker_id = self
+            .state
+            .next_waker_id
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        let waker_id = *next_waker_id;
+        *next_waker_id += 1;
+        drop(next_waker_id);
+        self.state
+            .wakers
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .push((waker_id, waker));
+        waker_id
+    }
+
+    /// Remove the waker `waker_id`, which then never runs.
+    pub fn remove_waker(&self, waker_id: usize) {
+        self.state
+            .wakers
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .retain(|(registered_id, _)| *registered_id != waker_id);
+    }
+
+    /// Whether a stop was asked for.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        *self
+            .state
+            .is_stopped
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+    }
+}
+
+impl std::fmt::Debug for ForwardListenerStopState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ForwardListenerStopState")
+            .field("is_stopped", &self.is_stopped)
+            .field(
+                "waker_count",
+                &self.wakers.lock().map(|wakers| wakers.len()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ForwardAcceptSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ForwardAcceptSnapshot")
+            .field("connect_end", &self.connect_end)
+            .field("forward_id", &self.forward_id)
+            .field("is_explicit_bind", &self.is_explicit_bind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for ForwardListenerStop {
+    fn default() -> ForwardListenerStop {
+        ForwardListenerStop::new()
+    }
+}
+
+/// Bind `listen_end` on this machine.
+///
+/// With no bind address a TCP end binds `127.0.0.1` and `::1`. With
+/// `\"*\"` it binds `0.0.0.0` and `::`. With another address it binds
+/// each address the name resolves to. Port 0 binds the first address
+/// to a free port and the rest to that port, reallocating when the
+/// allocated port is taken on a later family; a family the system
+/// does not have is skipped. A Unix socket is created at mode `0600`
+/// and its missing parent folders at `0700`; an existing path refuses,
+/// and the file the listener created is removed when it ends. A named pipe admits
+/// this account alone.
+///
+/// # Errors
+/// [`ForwardRegisterRefusal`] naming the refusal the caller shows the
+/// person.
+pub fn bind_forward_listen_end(
+    listen_end: &ForwardListenEnd,
+) -> Result<BoundForwardListener, ForwardRegisterRefusal> {
+    match listen_end {
+        ForwardListenEnd::Tcp { bind_address, port } => {
+            bind_tcp_listen_end(bind_address.as_deref(), *port)
+        }
+        ForwardListenEnd::UnixSocket { socket_path_names } => {
+            bind_unix_listen_end(socket_path_names)
+        }
+        ForwardListenEnd::NamedPipe { pipe_name } => bind_named_pipe_listen_end(pipe_name),
+    }
+}
+
+/// The listen end with its bound port filled in.
+#[must_use]
+pub fn fill_bound_listen_port(
+    listen_end: &ForwardListenEnd,
+    bound_listener: &BoundForwardListener,
+) -> ForwardListenEnd {
+    match (listen_end, bound_listener) {
+        (
+            ForwardListenEnd::Tcp {
+                bind_address,
+                port: _,
+            },
+            BoundForwardListener::Tcp(listeners),
+        ) => {
+            let bound_port = listeners
+                .first()
+                .and_then(|listener| listener.local_addr().ok())
+                .map(|socket_address| socket_address.port())
+                .unwrap_or(0);
+            ForwardListenEnd::Tcp {
+                bind_address: bind_address.clone(),
+                port: bound_port,
+            }
+        }
+        _ => listen_end.clone(),
+    }
+}
+
+impl BoundForwardListener {
+    /// Take the bound sockets as accept sources: one per TCP address,
+    /// one for the other kinds.
+    #[must_use]
+    pub fn into_accept_sources(self) -> Vec<AcceptSource> {
+        match self {
+            BoundForwardListener::Tcp(listeners) => {
+                listeners.into_iter().map(AcceptSource::Tcp).collect()
+            }
+            #[cfg(unix)]
+            BoundForwardListener::Unix(listener) => vec![AcceptSource::Unix(listener)],
+            #[cfg(windows)]
+            BoundForwardListener::NamedPipe(listener) => {
+                vec![AcceptSource::NamedPipe(listener)]
+            }
+        }
+    }
+
+    /// The port a bound TCP listener set listens on.
+    #[must_use]
+    pub fn bound_tcp_port(&self) -> Option<u16> {
+        match self {
+            BoundForwardListener::Tcp(listeners) => listeners
+                .first()
+                .and_then(|listener| listener.local_addr().ok())
+                .map(|socket_address| socket_address.port()),
+            _ => None,
+        }
+    }
+}
+
+/// The addresses a TCP listen end binds, before any port is taken.
+fn resolve_tcp_bind_addresses(
+    bind_address: Option<&str>,
+    port: u16,
+) -> Result<Vec<std::net::SocketAddr>, ForwardRegisterRefusal> {
+    match bind_address {
+        None => Ok(vec![
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
+        ]),
+        Some("*") => Ok(vec![
+            std::net::SocketAddr::from(([0, 0, 0, 0], port)),
+            std::net::SocketAddr::from(([0; 8], port)),
+        ]),
+        Some(address_text) => {
+            if address_text.starts_with('[') && address_text.ends_with(']') {
+                let inner_address_text = &address_text[1..address_text.len() - 1];
+                return resolve_tcp_bind_addresses(Some(inner_address_text), port);
+            }
+            let mut socket_addresses: Vec<std::net::SocketAddr> = Vec::new();
+            let resolved_addresses = (address_text, port)
+                .to_socket_addrs()
+                .map_err(|_| ForwardRegisterRefusal::InvalidListenEnd)?;
+            for socket_address in resolved_addresses {
+                if !socket_addresses.contains(&socket_address) {
+                    socket_addresses.push(socket_address);
+                }
+            }
+            if socket_addresses.is_empty() {
+                return Err(ForwardRegisterRefusal::InvalidListenEnd);
+            }
+            Ok(socket_addresses)
+        }
+    }
+}
+
+/// Refuse a TCP bind failure with the refusal its error kind names.
+fn refuse_tcp_bind_error(bind_error: &io::Error, requested_port: u16) -> ForwardRegisterRefusal {
+    match bind_error.kind() {
+        io::ErrorKind::AddrInUse => ForwardRegisterRefusal::ListenPortTaken {
+            port: requested_port,
+        },
+        io::ErrorKind::PermissionDenied => ForwardRegisterRefusal::ListenPermissionDenied {
+            port: requested_port,
+        },
+        _ => ForwardRegisterRefusal::InvalidListenEnd,
+    }
+}
+
+/// How many times a port-0 bind allocates a fresh port before it
+/// refuses. Every attempt binds the first address to port 0 again,
+/// so the kernel hands out a new ephemeral port: the port freed by
+/// the failed attempt may be handed back, but the attempt is a new
+/// allocation, never a retry of the same bind against the same
+/// collided number. The bound keeps a taken second family from
+/// looping forever.
+const MAX_TCP_PORT_ALLOCATION_ATTEMPT_COUNT: usize = 4;
+
+/// Whether a bind error names an address family this system does not
+/// have: the address is not available, or the family/protocol is not
+/// supported. Those are the errors a machine without IPv6 gives for
+/// `::1`.
+fn is_address_family_unavailable(bind_error: &io::Error) -> bool {
+    if bind_error.kind() == io::ErrorKind::AddrNotAvailable {
+        return true;
+    }
+    match bind_error.raw_os_error() {
+        #[cfg(target_os = "linux")]
+        Some(99 | 97 | 93) => true,
+        #[cfg(target_os = "macos")]
+        Some(49 | 47 | 46) => true,
+        #[cfg(windows)]
+        Some(10049 | 10047 | 10041) => true,
+        _ => false,
+    }
+}
+
+/// Bind a TCP listen end. With port 0 the first address allocated a
+/// free port and the rest take that port; when the allocated port is
+/// taken on a later family, every listener of the attempt closes and
+/// allocation starts again, at most
+/// [`MAX_TCP_PORT_ALLOCATION_ATTEMPT_COUNT`] times. A family the
+/// system does not have is skipped; the bind refuses only when no
+/// family binds.
+fn bind_tcp_listen_end(
+    bind_address: Option<&str>,
+    requested_port: u16,
+) -> Result<BoundForwardListener, ForwardRegisterRefusal> {
+    let socket_addresses = resolve_tcp_bind_addresses(bind_address, requested_port)?;
+    let mut last_allocated_port: u16 = 0;
+    for _attempt_index in 0..MAX_TCP_PORT_ALLOCATION_ATTEMPT_COUNT {
+        let mut listeners: Vec<TcpListener> = Vec::with_capacity(socket_addresses.len());
+        let mut bound_port = requested_port;
+        let mut allocation_collided = false;
+        let mut bind_refusal: Option<ForwardRegisterRefusal> = None;
+        for socket_address in &socket_addresses {
+            let target_address = std::net::SocketAddr::new(socket_address.ip(), bound_port);
+            match TcpListener::bind(target_address) {
+                Ok(listener) => {
+                    if bound_port == 0 {
+                        bound_port = listener
+                            .local_addr()
+                            .map(|bound_address| bound_address.port())
+                            .unwrap_or(0);
+                        last_allocated_port = bound_port;
+                    }
+                    listeners.push(listener);
+                }
+                Err(bind_error) if is_address_family_unavailable(&bind_error) => {
+                    continue;
+                }
+                Err(bind_error) => {
+                    if requested_port == 0 && bind_error.kind() == io::ErrorKind::AddrInUse {
+                        allocation_collided = true;
+                    } else {
+                        let refusal_port = if bound_port != 0 {
+                            bound_port
+                        } else {
+                            requested_port
+                        };
+                        bind_refusal = Some(refuse_tcp_bind_error(&bind_error, refusal_port));
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(bind_refusal) = bind_refusal {
+            return Err(bind_refusal);
+        }
+        if allocation_collided {
+            continue;
+        }
+        if listeners.is_empty() {
+            return Err(ForwardRegisterRefusal::InvalidListenEnd);
+        }
+        return Ok(BoundForwardListener::Tcp(listeners));
+    }
+    if last_allocated_port != 0 {
+        Err(ForwardRegisterRefusal::ListenPortTaken {
+            port: last_allocated_port,
+        })
+    } else {
+        Err(ForwardRegisterRefusal::InvalidListenEnd)
+    }
+}
+
+/// Bind a Unix listen end: parents at `0700`, the socket at `0600`.
+#[cfg(unix)]
+fn bind_unix_listen_end(
+    socket_path_names: &[String],
+) -> Result<BoundForwardListener, ForwardRegisterRefusal> {
+    let socket_path = validate_unix_socket_path(socket_path_names)
+        .map_err(|_| ForwardRegisterRefusal::InvalidListenEnd)?;
+    if socket_path.symlink_metadata().is_ok() {
+        return Err(ForwardRegisterRefusal::ListenPathTaken {
+            socket_path_names: socket_path_names.to_vec(),
+        });
+    }
+    if let Some(parent_path) = socket_path.parent() {
+        create_parent_directories_0700(parent_path)
+            .map_err(|_| ForwardRegisterRefusal::InvalidListenEnd)?;
+    }
+    let listener = std::os::unix::net::UnixListener::bind(&socket_path).map_err(|bind_error| {
+        if bind_error.kind() == io::ErrorKind::AddrInUse {
+            ForwardRegisterRefusal::ListenPathTaken {
+                socket_path_names: socket_path_names.to_vec(),
+            }
+        } else {
+            ForwardRegisterRefusal::InvalidListenEnd
+        }
+    })?;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).is_err() {
+        drop(listener);
+        let _ = std::fs::remove_file(&socket_path);
+        return Err(ForwardRegisterRefusal::InvalidListenEnd);
+    }
+    let socket_metadata = socket_path
+        .symlink_metadata()
+        .map_err(|_| ForwardRegisterRefusal::InvalidListenEnd)?;
+    Ok(BoundForwardListener::Unix(UnixListenGuard {
+        listener,
+        socket_path,
+        device: socket_metadata.dev(),
+        inode: socket_metadata.ino(),
+    }))
+}
+
+/// Create each missing parent folder of `parent_path` at mode `0700`.
+/// Existing folders keep their mode.
+#[cfg(unix)]
+fn create_parent_directories_0700(parent_path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut current_path = std::path::PathBuf::from("/");
+    for component in parent_path.components() {
+        if let std::path::Component::Normal(component_name) = component {
+            current_path.push(component_name);
+            if current_path.symlink_metadata().is_err() {
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&current_path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bind a Unix listen end where Unix sockets do not exist.
+#[cfg(not(unix))]
+fn bind_unix_listen_end(
+    _socket_path_names: &[String],
+) -> Result<BoundForwardListener, ForwardRegisterRefusal> {
+    Err(ForwardRegisterRefusal::EndKindNotSupported)
+}
+
+/// Bind a named pipe listen end that admits this account alone.
+#[cfg(windows)]
+fn bind_named_pipe_listen_end(
+    pipe_name: &str,
+) -> Result<BoundForwardListener, ForwardRegisterRefusal> {
+    if pipe_name.is_empty() || pipe_name.contains('\\') || pipe_name.contains('\0') {
+        return Err(ForwardRegisterRefusal::InvalidListenEnd);
+    }
+    let listener = crate::transport::bind_forward_pipe_listener(pipe_name).map_err(|_| {
+        ForwardRegisterRefusal::PipeTaken {
+            pipe_name: pipe_name.to_string(),
+        }
+    })?;
+    Ok(BoundForwardListener::NamedPipe(ForwardPipeListener {
+        inner: std::sync::Arc::new(listener),
+    }))
+}
+
+/// Bind a named pipe listen end where named pipes do not exist.
+#[cfg(not(windows))]
+fn bind_named_pipe_listen_end(
+    _pipe_name: &str,
+) -> Result<BoundForwardListener, ForwardRegisterRefusal> {
+    Err(ForwardRegisterRefusal::EndKindNotSupported)
+}
+
+/// The address a stop waker connects to in order to wake one blocked
+/// accept. The connection it makes is dropped unopened by the waking
+/// accept thread, which sees the stop flag first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListenWakeAddress {
+    /// A TCP listener address.
+    Tcp(std::net::SocketAddr),
+    /// A Unix socket path. Unix only.
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
+}
+
+impl AcceptSource {
+    /// The address a stop waker connects to wake this source's accept.
+    #[must_use]
+    pub fn wake_address(&self) -> Option<ListenWakeAddress> {
+        match self {
+            AcceptSource::Tcp(listener) => listener.local_addr().ok().map(ListenWakeAddress::Tcp),
+            #[cfg(unix)]
+            AcceptSource::Unix(guard) => Some(ListenWakeAddress::Unix(guard.socket_path.clone())),
+            #[cfg(windows)]
+            AcceptSource::NamedPipe(_) => None,
+        }
+    }
+}
+
+/// Connect one dummy connection to `wake_address`, waking the accept
+/// blocked on it. A bound wildcard address connects to the loopback
+/// address of the same family: Windows refuses a connect to an
+/// all-zero address with `WSAEADDRNOTAVAIL`. A failed connect changes
+/// nothing here: TCP and Unix accepts wake on the connection itself,
+/// and the named-pipe stop never uses this path (it cancels the
+/// pending accept instead). The waking accept thread checks the stop
+/// flag before it opens anything for the dummy connection.
+pub fn wake_listen_address(wake_address: &ListenWakeAddress) {
+    match wake_address {
+        ListenWakeAddress::Tcp(socket_address) => {
+            let target_address = match socket_address.ip() {
+                std::net::IpAddr::V4(ipv4_address) if ipv4_address.is_unspecified() => {
+                    std::net::SocketAddr::new(
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        socket_address.port(),
+                    )
+                }
+                std::net::IpAddr::V6(ipv6_address) if ipv6_address.is_unspecified() => {
+                    std::net::SocketAddr::new(
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                        socket_address.port(),
+                    )
+                }
+                _ => *socket_address,
+            };
+            let _ = std::net::TcpStream::connect(target_address);
+        }
+        #[cfg(unix)]
+        ListenWakeAddress::Unix(socket_path) => {
+            let _ = std::os::unix::net::UnixStream::connect(socket_path);
+        }
+    }
+}
+
+/// Whether a listen end names an explicit bind address.
+#[must_use]
+pub fn is_explicit_bind(listen_end: &ForwardListenEnd) -> bool {
+    matches!(
+        listen_end,
+        ForwardListenEnd::Tcp {
+            bind_address: Some(_),
+            ..
+        }
+    )
+}
+
+/// Whether the peer of one accepted socket runs as the current user.
+/// A named pipe admits this account alone by its descriptor, at
+/// creation.
+#[must_use]
+pub fn is_accepted_peer_owned_by_current_user(accepted_socket: &AcceptedForwardSocket) -> bool {
+    match accepted_socket {
+        AcceptedForwardSocket::Tcp(stream) => {
+            koshi_host::socket_table::is_tcp_peer_owned_by_current_user(stream)
+        }
+        #[cfg(unix)]
+        AcceptedForwardSocket::Unix(stream) => {
+            koshi_host::socket_table::is_unix_peer_owned_by_current_user(stream)
+        }
+        #[cfg(windows)]
+        AcceptedForwardSocket::NamedPipe(_) => true,
+    }
+}
+
+/// What one accept cycle opens a stream on.
+#[derive(Clone)]
+pub struct ForwardAcceptSnapshot {
+    /// The engine the stream opens on.
+    pub engine: ForwardStreamEngine,
+    /// The end a connection through the forward connects to.
+    pub connect_end: ForwardConnectEnd,
+    /// The forward record the stream belongs to.
+    pub forward_id: u64,
+    /// Whether the person named an explicit bind address.
+    pub is_explicit_bind: bool,
+}
+
+/// What an accept snapshot asks the loop to do next.
+pub enum ForwardAcceptSnapshotOutcome {
+    /// Open the next stream on this snapshot.
+    Open(ForwardAcceptSnapshot),
+    /// No engine stands right now; wait for one through the wait
+    /// function, then snapshot again.
+    WaitForEngine,
+    /// The listener ended; the loop returns.
+    Ended,
+}
+
+/// Run one forward accept loop until its listener stops: block in
+/// `accept_source`, wake it with a dummy connection when `stop` is
+/// asked for, and open one stream per accepted connection on the
+/// snapshot's current engine. The snapshot is re-read every cycle, so
+/// a take-over that swaps the engine swaps the loop under it; the loop
+/// ends only on `stop` requesting `Ended` or setting the stop flag.
+///
+/// `wait_for_engine` blocks while no engine stands (the viewer holder
+/// between dials) and returns when one may stand or the stop was asked.
+pub fn run_forward_accept_loop<F>(
+    snapshot: F,
+    wait_for_engine: std::sync::Arc<dyn Fn(&ForwardListenerStop) + Send + Sync>,
+    accept_source: AcceptSource,
+    stop: ForwardListenerStop,
+) where
+    F: Fn() -> ForwardAcceptSnapshotOutcome + Send + Sync + 'static,
+{
+    let _ = accept_source.set_non_blocking(false);
+    match &accept_source {
+        #[cfg(windows)]
+        AcceptSource::NamedPipe(listener) => {
+            let pipe_listener_for_waker = listener.clone();
+            stop.register_waker(std::sync::Arc::new(move || {
+                pipe_listener_for_waker.cancel_pending_connect();
+            }));
+        }
+        _ => {
+            if let Some(wake_address) = accept_source.wake_address() {
+                stop.register_waker(std::sync::Arc::new(move || {
+                    wake_listen_address(&wake_address);
+                }));
+            }
+        }
+    }
+    loop {
+        let forward_snapshot = match snapshot() {
+            ForwardAcceptSnapshotOutcome::Ended => return,
+            ForwardAcceptSnapshotOutcome::WaitForEngine => {
+                wait_for_engine(&stop);
+                continue;
+            }
+            ForwardAcceptSnapshotOutcome::Open(forward_snapshot) => forward_snapshot,
+        };
+        if stop.is_stopped() {
+            return;
+        }
+        if !forward_snapshot.engine.reserve_stream_place() {
+            continue;
+        }
+        // The engine may have swapped while the reserve blocked: hand
+        // the place back and take the current snapshot instead.
+        let current_snapshot = match snapshot() {
+            ForwardAcceptSnapshotOutcome::Open(current_snapshot) => current_snapshot,
+            ForwardAcceptSnapshotOutcome::WaitForEngine => {
+                forward_snapshot.engine.release_reserved_place();
+                wait_for_engine(&stop);
+                continue;
+            }
+            ForwardAcceptSnapshotOutcome::Ended => {
+                forward_snapshot.engine.release_reserved_place();
+                return;
+            }
+        };
+        if !current_snapshot
+            .engine
+            .is_same_engine_as(&forward_snapshot.engine)
+        {
+            forward_snapshot.engine.release_reserved_place();
+            continue;
+        }
+        let accepted_socket = match accept_source.accept_one() {
+            Ok(accepted_socket) => accepted_socket,
+            Err(_) => {
+                forward_snapshot.engine.release_reserved_place();
+                if stop.is_stopped() {
+                    return;
+                }
+                continue;
+            }
+        };
+        if stop.is_stopped() {
+            forward_snapshot.engine.release_reserved_place();
+            return;
+        }
+        if !current_snapshot.is_explicit_bind
+            && !is_accepted_peer_owned_by_current_user(&accepted_socket)
+        {
+            forward_snapshot.engine.release_reserved_place();
+            continue;
+        }
+        if !current_snapshot.engine.wait_until_link_live() {
+            forward_snapshot.engine.release_reserved_place();
+            continue;
+        }
+        match current_snapshot.engine.open_stream_entry(
+            StreamSocket::from(accepted_socket),
+            current_snapshot.connect_end.clone(),
+            current_snapshot.forward_id,
+        ) {
+            Ok(stream_id) => {
+                let _ = current_snapshot.engine.wait_for_open_outcome(stream_id);
+            }
+            Err(_) => {
+                current_snapshot.engine.release_reserved_place();
+            }
+        }
+    }
+}

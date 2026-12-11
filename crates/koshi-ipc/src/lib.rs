@@ -30,6 +30,7 @@ pub mod error;
 /// The events an attached client receives after the attach reply.
 pub mod event;
 /// The stream frames of a forward connection, and the shape of one stream.
+pub mod forward_listen;
 pub mod forward_stream;
 /// One painted frame: the structure of the picture a client draws.
 pub mod frame;

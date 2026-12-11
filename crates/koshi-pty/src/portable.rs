@@ -2335,6 +2335,9 @@ impl PortablePtyBackend {
 }
 
 impl PtyBackend for PortablePtyBackend {
+    fn list_live_pane_records(&self) -> Vec<CarriedPtyPane> {
+        self.list_carried_panes()
+    }
     /// Open a fresh PTY, launch `spawn_spec` as a child inside it, and wire up its I/O.
     ///
     /// The child runs detached on three background threads owned by the

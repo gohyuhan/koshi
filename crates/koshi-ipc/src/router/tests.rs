@@ -48,7 +48,7 @@ fn serialize_test_wire_message<T: Serialize>(message: &T) -> String {
 #[test]
 fn the_control_plane_wire_shape_belongs_to_this_protocol_version() {
     // Every request kind, every answer, and the session server's ready line,
-    // pinned byte for byte, as of control-plane protocol version 3.
+    // pinned byte for byte, as of control-plane protocol version 4.
     assert_eq!(
         serialize_test_wire_message(&RouterRequest {
             request_id: 1,
@@ -192,7 +192,7 @@ fn the_control_plane_wire_shape_belongs_to_this_protocol_version() {
                 process_image_id: Some(build_fixed_test_process_image_id()),
             },
         }),
-        r#"{"request_id":1,"answer_result":{"Hello":{"protocol_version":3,"build_version":"0.9.9","process_image_id":"00000000-0000-0000-0000-000000000001"}}}"#
+        r#"{"request_id":1,"answer_result":{"Hello":{"protocol_version":4,"build_version":"0.9.9","process_image_id":"00000000-0000-0000-0000-000000000001"}}}"#
     );
     assert_eq!(
         serialize_test_wire_message(&RouterResponse {
@@ -391,10 +391,10 @@ fn a_remote_status_answer_of_koshi_0_5_0_reads_with_no_config_file_path() {
 }
 
 #[test]
-fn this_build_speaks_control_plane_version_three_only() {
-    // Version 3 is this build's own: a session the router does not have is
-    // refused with NotFound.
-    assert_eq!(ROUTER_PROTOCOL_VERSION, 3);
+fn this_build_speaks_control_plane_versions_three_to_four() {
+    // Versions 3 to 4 are this build's own: a session the router does not
+    // have is refused with NotFound.
+    assert_eq!(ROUTER_PROTOCOL_VERSION, 4);
     assert_eq!(MIN_ROUTER_PROTOCOL_VERSION, 3);
 }
 
@@ -491,6 +491,8 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         RouterRequestKind::ListTokens { scope: None },
         RouterRequestKind::RemoteStatus,
         RouterRequestKind::EnableRemote,
+        RouterRequestKind::ListForwards,
+        RouterRequestKind::CloseForward { forward_id: None },
     ];
     let results = [
         (
@@ -536,6 +538,18 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
                 certificate_fingerprint: "ab".repeat(32),
             },
             "RemoteEnabled",
+        ),
+        (
+            RouterResult::ForwardsListed {
+                forward_rows: Vec::new(),
+            },
+            "ForwardsListed",
+        ),
+        (
+            RouterResult::ForwardsClosed {
+                closed_forward_ids: Vec::new(),
+            },
+            "ForwardsClosed",
         ),
         (
             RouterResult::Error(IpcErrorPayload {
@@ -766,7 +780,7 @@ fn a_create_session_naming_no_other_users_answer_leaves_it_to_the_session() {
 #[test]
 fn a_hello_answer_without_a_build_version_is_refused() {
     let decode_error = serde_json::from_str::<RouterResponse>(
-        r#"{"request_id":1,"answer_result":{"Hello":{"protocol_version":3}}}"#,
+        r#"{"request_id":1,"answer_result":{"Hello":{"protocol_version":4}}}"#,
     )
     .expect_err("every router names its build");
 
@@ -841,7 +855,7 @@ fn a_hello_built_here_names_this_builds_range() {
         RouterRequestKind::build_hello_request(build_test_connection_token()),
         RouterRequestKind::Hello {
             minimum_protocol_version: 3,
-            maximum_protocol_version: 3,
+            maximum_protocol_version: 4,
             connection_token: build_test_connection_token(),
         }
     );

@@ -324,6 +324,47 @@ pub enum RuntimeEvent {
         /// `None` when the client ran the action.
         refusal: Option<ClientActionRefusal>,
     },
+    /// A `koshi forward` command asks the receiving terminal of one
+    /// pane to start a forward
+    /// ([`IpcRequestKind::StartForward`](koshi_ipc::protocol::IpcRequestKind::StartForward)).
+    /// The dispatcher answers into the request's `response_sender`
+    /// (`Server::start_forward_on_receiving_client`).
+    IpcForwardStart {
+        /// The pane the forward is started for.
+        pane_id: PaneId,
+        /// The terminal to ask, when the caller names one.
+        receiving_client_id: Option<ClientId>,
+        /// Which machine listens.
+        direction: koshi_ipc::forward_stream::ForwardDirection,
+        /// The listen end to start.
+        listen_end: koshi_ipc::forward_stream::ForwardListenEnd,
+        /// The end a connection through the forward connects to.
+        connect_end: koshi_ipc::forward_stream::ForwardConnectEnd,
+        /// Where the dispatcher sends the answer.
+        response_sender: Sender<IpcResult>,
+    },
+    /// An attached client's answer to the forward start numbered
+    /// `forward_start_request_id`
+    /// ([`IpcRequestKind::ForwardStartAnswer`](koshi_ipc::protocol::IpcRequestKind::ForwardStartAnswer)).
+    ForwardStartAnswer {
+        /// The client whose connection carried the answer.
+        client_id: ClientId,
+        /// The number the start carried.
+        forward_start_request_id: u64,
+        /// What the terminal settled on.
+        outcome: koshi_ipc::protocol::ForwardStartOutcome,
+    },
+    /// A `koshi forward open <pane>` asks which TCP ports the processes
+    /// under one pane listen on
+    /// ([`IpcRequestKind::ListPaneListeningPorts`](koshi_ipc::protocol::IpcRequestKind::ListPaneListeningPorts)).
+    /// The dispatcher answers into `response_sender`
+    /// (`Server::list_pane_listening_ports`).
+    IpcListPaneListeningPorts {
+        /// The pane to ask about.
+        pane_id: PaneId,
+        /// Where the dispatcher sends the answer.
+        response_sender: Sender<IpcResult>,
+    },
     /// An attach request delivered over the IPC socket: the caller asks to
     /// join the running session as a viewing client. Carries the reply sender
     /// the connection thread waits on; the dispatcher registers the client and
@@ -596,6 +637,7 @@ impl RuntimeEvent {
             | RuntimeEvent::HostDragAndDrop { client_id, .. }
             | RuntimeEvent::ClientPaste { client_id, .. }
             | RuntimeEvent::ClientActionAnswer { client_id, .. }
+            | RuntimeEvent::ForwardStartAnswer { client_id, .. }
             | RuntimeEvent::ClientDeclineDownload { client_id, .. }
             | RuntimeEvent::SetPanePlacementPreview { client_id, .. }
             | RuntimeEvent::SetViewerLocalInputMode { client_id, .. }
@@ -613,6 +655,8 @@ impl RuntimeEvent {
             | RuntimeEvent::Quit
             | RuntimeEvent::AppConfigFileRead { .. }
             | RuntimeEvent::IpcClientAction { .. }
+            | RuntimeEvent::IpcForwardStart { .. }
+            | RuntimeEvent::IpcListPaneListeningPorts { .. }
             | RuntimeEvent::IpcOfferDownload { .. }
             | RuntimeEvent::IpcWithdrawDownloadOffer { .. }
             | RuntimeEvent::IpcOpenDownload { .. }

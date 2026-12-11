@@ -14,7 +14,9 @@
 //! client to another session. The rest live in submodules by what they act on:
 //! `pane`, `tab`, `client`, `visual`, with target resolution in `resolve`.
 //! `client_action` asks one attached client to run a viewer-local action that
-//! `koshi actions run` named, and answers the caller.
+//! `koshi actions run` named, and answers the caller. `forward_start` asks
+//! the receiving terminal of a pane to start one forward, and answers the
+//! caller.
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU16;
@@ -1456,6 +1458,7 @@ fn is_local_host(host: Option<&str>) -> bool {
 mod client;
 pub(crate) mod client_action;
 pub mod download_offer;
+pub(crate) mod forward_start;
 mod pane;
 mod resolve;
 mod tab;

@@ -323,6 +323,20 @@ pub enum SessionEvent {
         /// The id of the offer.
         download_id: TransferId,
     },
+    /// Start one forward in this client, then send one
+    /// [`ForwardStartAnswer`](crate::protocol::IpcRequestKind::ForwardStartAnswer)
+    /// carrying `forward_start_request_id`. Sent to that client alone,
+    /// for a [`StartForward`](crate::protocol::IpcRequestKind::StartForward).
+    ForwardStartRequested {
+        /// The number the answer carries.
+        forward_start_request_id: u64,
+        /// Which machine listens.
+        direction: crate::forward_stream::ForwardDirection,
+        /// The listen end to start.
+        listen_end: crate::forward_stream::ForwardListenEnd,
+        /// The end a connection through the forward connects to.
+        connect_end: crate::forward_stream::ForwardConnectEnd,
+    },
 }
 
 /// One pane download offered to a client that has not ended, as
@@ -362,6 +376,7 @@ impl SessionEvent {
             SessionEvent::ClientActionRequested { .. } => "ClientActionRequested",
             SessionEvent::DownloadOffered { .. } => "DownloadOffered",
             SessionEvent::DownloadOfferWithdrawn { .. } => "DownloadOfferWithdrawn",
+            SessionEvent::ForwardStartRequested { .. } => "ForwardStartRequested",
         }
     }
 }
@@ -391,6 +406,7 @@ impl WireVariants for SessionEvent {
         "ClientActionRequested",
         "DownloadOffered",
         "DownloadOfferWithdrawn",
+        "ForwardStartRequested",
     ];
 }
 

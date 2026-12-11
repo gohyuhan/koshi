@@ -133,6 +133,7 @@ fn a_place_reserved_against_a_closed_connection_opens_nothing() {
                 port: 5173,
             },
             StreamSocket::from_tcp_stream(socket),
+            1,
         ),
         Err(OpenStreamError::Closed)
     );

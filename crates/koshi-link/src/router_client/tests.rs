@@ -1044,14 +1044,14 @@ fn a_router_settling_outside_the_control_plane_range_stops_the_exchange() {
     let router_thread = spawn_fake_router_for_hello(
         runtime_directory.path(),
         RouterResult::Hello {
-            protocol_version: 4,
+            protocol_version: 5,
             build_version: "9.9.9".to_string(),
             process_image_id: Some(ProcessImageId::get_own()),
         },
     );
 
     let router_version_error = find_running_router_version(runtime_directory.path(), None)
-        .expect_err("4 is outside the 3 to 3");
+        .expect_err("5 is outside the 3 to 4");
 
     let CliError::IpcUnavailable {
         detail: error_detail,
@@ -1061,7 +1061,7 @@ fn a_router_settling_outside_the_control_plane_range_stops_the_exchange() {
     };
     assert_eq!(
         error_detail,
-        "the router settled on control-plane protocol version 4, which is outside the 3 to 3 \
+        "the router settled on control-plane protocol version 5, which is outside the 3 to 4 \
          this koshi asked for"
     );
     router_thread.join().expect("the stand-in router exits");

@@ -446,6 +446,18 @@ pub enum Delivery {
         /// The 32 bytes of the offer's id.
         download_id_bytes: [u8; 32],
     },
+    /// Start one forward in the subscriber's client and answer under
+    /// `forward_start_request_id`.
+    ForwardStartRequested {
+        /// The number the client's answer carries.
+        forward_start_request_id: u64,
+        /// Which machine listens.
+        direction: koshi_core::forward::ForwardDirection,
+        /// The listen end to start.
+        listen_end: koshi_core::forward::ForwardListenEnd,
+        /// The end a connection through the forward connects to.
+        connect_end: koshi_core::forward::ForwardConnectEnd,
+    },
 }
 
 /// One pane download offered to a subscriber's client.

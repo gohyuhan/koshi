@@ -1092,6 +1092,7 @@ impl Server {
     ) -> Option<SessionId> {
         self.release_client_mouse_buttons(client_id);
         self.answer_departed_client_actions(client_id);
+        self.note_forward_start_client_departed(client_id, SystemTime::now());
         if departure == Some(PresenceChange::Left) {
             self.end_departed_client_offers(client_id);
         } else {

@@ -11,8 +11,9 @@ use std::fmt;
 use std::sync::Mutex;
 
 use koshi_ipc::forward_stream::{
-    ForwardConnectEnd, ForwardControlFrame, ForwardStreamEngine, ForwardStreamRole,
-    OpenStreamOutcome, StreamRefusal, StreamSocket,
+    ForwardConnectEnd, ForwardControlAnswer, ForwardControlAskRequest, ForwardControlFrame,
+    ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRegisterRefusal,
+    ForwardStreamEngine, ForwardStreamRole, OpenStreamOutcome, StreamRefusal, StreamSocket,
 };
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_wire::{
@@ -24,6 +25,67 @@ use crate::remote_client::DIAL_TIMEOUT_DURATION;
 
 #[cfg(test)]
 mod tests;
+
+pub mod carrier;
+pub mod listener;
+
+/// One forward as the router registered it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredForward {
+    /// The record's id.
+    pub forward_id: u64,
+    /// The listen end with its bound port filled in.
+    pub bound_listen_end: ForwardListenEnd,
+}
+
+/// Why registering one forward failed.
+#[derive(Debug)]
+pub enum ForwardRegisterError {
+    /// The router refused the registration.
+    Refused(ForwardRegisterRefusal),
+    /// The link dropped before the answer landed.
+    LinkDropped,
+    /// The connection is closed.
+    Closed,
+}
+
+impl fmt::Display for ForwardRegisterError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ForwardRegisterError::Refused(refusal) => {
+                write!(formatter, "the router refused the forward: {refusal:?}")
+            }
+            ForwardRegisterError::LinkDropped => write!(formatter, "the forward link dropped"),
+            ForwardRegisterError::Closed => {
+                write!(formatter, "the forward connection is closed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ForwardRegisterError {}
+
+/// Why a list or close ask failed.
+#[derive(Debug)]
+pub enum ForwardControlError {
+    /// The link dropped before the answer landed.
+    LinkDropped,
+    /// The connection is closed.
+    Closed,
+}
+
+impl fmt::Display for ForwardControlError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ForwardControlError::LinkDropped => write!(formatter, "the forward link dropped"),
+            ForwardControlError::Closed => {
+                write!(formatter, "the forward connection is closed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ForwardControlError {}
 
 /// Why a forward dial or return failed.
 #[derive(Debug)]
@@ -160,11 +222,15 @@ impl StreamPlace {
         mut self,
         connect_end: ForwardConnectEnd,
         socket: StreamSocket,
+        forward_id: u64,
     ) -> Result<u32, OpenStreamError> {
         if !self.is_place_live {
             return Err(OpenStreamError::Closed);
         }
-        let stream_id = match self.engine.open_stream_entry(socket, connect_end) {
+        let stream_id = match self
+            .engine
+            .open_stream_entry(socket, connect_end, forward_id)
+        {
             Ok(stream_id) => {
                 self.is_place_live = false;
                 stream_id
@@ -241,7 +307,10 @@ pub fn dial_forward_connection(
             forward_resume_token,
             ..
         } => {
-            let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, None);
+            let engine = ForwardStreamEngine::new(
+                ForwardStreamRole::Viewer,
+                Some(koshi_ipc::forward_stream::connect_forward_end),
+            );
             let Some(claimed_link_generation) = engine.claim_link_generation() else {
                 engine.close_all();
                 return Err(ForwardDialError::ConnectionClosed);
@@ -290,6 +359,15 @@ impl ForwardConnection {
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner());
         self.engine.wait_for_link_drop(link_generation);
+    }
+
+    /// The generation of the link the last dial or return attached.
+    #[must_use]
+    pub fn get_link_generation(&self) -> u64 {
+        *self
+            .link_generation
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
     }
 
     /// Dial again after the link dropped: claim the next link generation,
@@ -404,6 +482,109 @@ impl ForwardConnection {
             _ => Err(ForwardDialError::UnexpectedFrame),
         }
     }
+    /// Register one forward record with the router.
+    ///
+    /// # Errors
+    /// [`ForwardRegisterError::Refused`] when the router refuses,
+    /// [`ForwardRegisterError::LinkDropped`] when the link drops before
+    /// the answer lands, and [`ForwardRegisterError::Closed`] on a
+    /// closed connection.
+    pub fn register_forward(
+        &self,
+        direction: ForwardDirection,
+        listen_end: &ForwardListenEnd,
+        connect_end: &ForwardConnectEnd,
+    ) -> Result<RegisteredForward, ForwardRegisterError> {
+        if self.engine.is_closed() {
+            return Err(ForwardRegisterError::Closed);
+        }
+        self.engine.enable_forward_id_tracking();
+        let registration_id =
+            self.engine
+                .register_forward_entry(direction, listen_end.clone(), connect_end.clone());
+        let Some(registration_id) = registration_id else {
+            return Err(ForwardRegisterError::LinkDropped);
+        };
+        match self.engine.wait_for_control_answer(registration_id) {
+            Some(ForwardControlAnswer::Registered {
+                forward_id,
+                bound_listen_end,
+            }) => {
+                self.engine.declare_live_forward_id(forward_id);
+                Ok(RegisteredForward {
+                    forward_id,
+                    bound_listen_end,
+                })
+            }
+            Some(ForwardControlAnswer::RegisterRefused(refusal)) => {
+                Err(ForwardRegisterError::Refused(refusal))
+            }
+            _ => Err(ForwardRegisterError::LinkDropped),
+        }
+    }
+
+    /// List the forward records this connection's grant may see.
+    ///
+    /// # Errors
+    /// [`ForwardControlError::LinkDropped`] or
+    /// [`ForwardControlError::Closed`].
+    pub fn list_forwards(&self) -> Result<Vec<ForwardRecordRow>, ForwardControlError> {
+        if self.engine.is_closed() {
+            return Err(ForwardControlError::Closed);
+        }
+        let Some(request_id) = self
+            .engine
+            .ask_forward_control_entry(ForwardControlAskRequest::List)
+        else {
+            return Err(ForwardControlError::LinkDropped);
+        };
+        match self.engine.wait_for_control_answer(request_id) {
+            Some(ForwardControlAnswer::Listed(forward_rows)) => Ok(forward_rows),
+            _ => Err(ForwardControlError::LinkDropped),
+        }
+    }
+
+    /// End one forward, or every forward this connection's grant may
+    /// end with `None`. Returns the ids that ended.
+    ///
+    /// # Errors
+    /// [`ForwardControlError::LinkDropped`] or
+    /// [`ForwardControlError::Closed`].
+    pub fn close_forward(&self, forward_id: Option<u64>) -> Result<Vec<u64>, ForwardControlError> {
+        if self.engine.is_closed() {
+            return Err(ForwardControlError::Closed);
+        }
+        let Some(request_id) = self
+            .engine
+            .ask_forward_control_entry(ForwardControlAskRequest::Close(forward_id))
+        else {
+            return Err(ForwardControlError::LinkDropped);
+        };
+        match self.engine.wait_for_control_answer(request_id) {
+            Some(ForwardControlAnswer::Closed(closed_forward_ids)) => {
+                for closed_forward_id in &closed_forward_ids {
+                    self.engine.retire_live_forward_id(*closed_forward_id);
+                }
+                Ok(closed_forward_ids)
+            }
+            _ => Err(ForwardControlError::LinkDropped),
+        }
+    }
+
+    /// Install the handler that runs when the router ends one of this
+    /// connection's forward records. Called once per connection.
+    pub fn set_forward_record_ended_handler(
+        &self,
+        handler: std::sync::Arc<dyn Fn(u64) + Send + Sync>,
+    ) {
+        self.engine.set_forward_record_ended_handler(handler);
+    }
+
+    /// The stream engine of this connection.
+    #[must_use]
+    pub fn get_engine(&self) -> &ForwardStreamEngine {
+        &self.engine
+    }
 }
 
 impl Drop for ForwardConnection {
@@ -414,5 +595,61 @@ impl Drop for ForwardConnection {
             .enqueue_control_frame(ForwardControlFrame::Goodbye);
         self.engine.wait_until_control_queue_empty();
         self.engine.close_all();
+    }
+}
+
+/// The sentence that names one registration refusal, for the machine
+/// `listen_machine_label` listens on. `connect_port` is the port the
+/// forward connects to, for the listen-on-another-port suggestion.
+#[must_use]
+pub fn format_forward_register_refusal(
+    refusal: &ForwardRegisterRefusal,
+    direction: ForwardDirection,
+    connect_port: u16,
+    listen_machine_label: &str,
+) -> String {
+    match refusal {
+        ForwardRegisterRefusal::ListenPortTaken { port } => {
+            let suggested_listen_port = (*port).saturating_add(1);
+            match direction {
+                ForwardDirection::ViewerListen => format!(
+                    "localhost:{port} is in use on this machine; koshi forward -L \
+                     {suggested_listen_port}:{connect_port} listens on another port"
+                ),
+                ForwardDirection::RouterListen => format!(
+                    "{listen_machine_label}:{port} is in use on {listen_machine_label}; \
+                     koshi forward -R {suggested_listen_port}:{connect_port} listens on another port"
+                ),
+            }
+        }
+        ForwardRegisterRefusal::ListenPermissionDenied { port } => {
+            format!("this account cannot listen on port {port}")
+        }
+        ForwardRegisterRefusal::ListenPathTaken { socket_path_names } => {
+            let socket_path_text = format!("/{}", socket_path_names.join("/"));
+            match direction {
+                ForwardDirection::ViewerListen => {
+                    format!("{socket_path_text} is in use on this machine")
+                }
+                ForwardDirection::RouterListen => {
+                    format!("{socket_path_text} is in use on {listen_machine_label}")
+                }
+            }
+        }
+        ForwardRegisterRefusal::PipeTaken { pipe_name } => match direction {
+            ForwardDirection::ViewerListen => {
+                format!(r"\\.\pipe\{pipe_name} is in use on this machine")
+            }
+            ForwardDirection::RouterListen => {
+                format!(r"\\.\pipe\{pipe_name} is in use on {listen_machine_label}")
+            }
+        },
+        ForwardRegisterRefusal::BindAddressNotAllowed => {
+            "an explicit bind address needs a whole-machine grant".to_string()
+        }
+        ForwardRegisterRefusal::EndKindNotSupported => {
+            "this machine has no such listen end".to_string()
+        }
+        ForwardRegisterRefusal::InvalidListenEnd => "the listen end is invalid".to_string(),
     }
 }

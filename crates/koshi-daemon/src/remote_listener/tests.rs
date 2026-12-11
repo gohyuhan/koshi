@@ -1581,6 +1581,29 @@ mod admission_answers {
                     } => {
                         let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
                     }
+                    AdmissionAsk::RegisterForward {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(
+                            koshi_ipc::forward_stream::ForwardControlAnswer::RegisterRefused(
+                                koshi_ipc::forward_stream::ForwardRegisterRefusal::EndKindNotSupported,
+                            ),
+                        );
+                    }
+                    AdmissionAsk::ListForwards {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(
+                            koshi_ipc::forward_stream::ForwardControlAnswer::Listed(Vec::new()),
+                        );
+                    }
+                    AdmissionAsk::CloseForward {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(
+                            koshi_ipc::forward_stream::ForwardControlAnswer::Closed(Vec::new()),
+                        );
+                    }
                     AdmissionAsk::ForwardConnectionEnded { .. } => {}
                     AdmissionAsk::RemoveConnection { .. } => {}
                 }
@@ -1848,6 +1871,8 @@ mod admission_answers {
                                     forward_engine,
                                     claimed_link_generation,
                                     has_matching_resume_entry: false,
+                                    grant_token_hash: "grant".to_string(),
+                                    has_whole_machine_grant: true,
                                 })
                             }
                             Some(forward_return) => {
@@ -1882,6 +1907,8 @@ mod admission_answers {
                                         forward_engine,
                                         claimed_link_generation,
                                         has_matching_resume_entry: true,
+                                        grant_token_hash: "grant".to_string(),
+                                        has_whole_machine_grant: true,
                                     })
                                 } else {
                                     None
@@ -1893,6 +1920,29 @@ mod admission_answers {
                             None => Err(ForwardRefusal::NotAdmitted),
                         });
                         next_connection_id += 1;
+                    }
+                    AdmissionAsk::RegisterForward {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(
+                            koshi_ipc::forward_stream::ForwardControlAnswer::RegisterRefused(
+                                koshi_ipc::forward_stream::ForwardRegisterRefusal::EndKindNotSupported,
+                            ),
+                        );
+                    }
+                    AdmissionAsk::ListForwards {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(
+                            koshi_ipc::forward_stream::ForwardControlAnswer::Listed(Vec::new()),
+                        );
+                    }
+                    AdmissionAsk::CloseForward {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(
+                            koshi_ipc::forward_stream::ForwardControlAnswer::Closed(Vec::new()),
+                        );
                     }
                     AdmissionAsk::ForwardConnectionEnded {
                         remote_connection_id,
@@ -1963,6 +2013,7 @@ mod admission_answers {
         first_writer
             .send(&ForwardControlFrame::OpenStream {
                 stream_id: 1,
+                forward_id: 1,
                 connect_end: tcp_connect_end.clone(),
             })
             .expect("the first open goes out");
@@ -2022,6 +2073,7 @@ mod admission_answers {
         second_writer
             .send(&ForwardControlFrame::OpenStream {
                 stream_id: 3,
+                forward_id: 1,
                 connect_end: tcp_connect_end,
             })
             .expect("the second open goes out on the returned link");
@@ -2789,6 +2841,29 @@ mod bridge_round_trip {
                         response_sender, ..
                     } => {
                         let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
+                    }
+                    AdmissionAsk::RegisterForward {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(
+                            koshi_ipc::forward_stream::ForwardControlAnswer::RegisterRefused(
+                                koshi_ipc::forward_stream::ForwardRegisterRefusal::EndKindNotSupported,
+                            ),
+                        );
+                    }
+                    AdmissionAsk::ListForwards {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(
+                            koshi_ipc::forward_stream::ForwardControlAnswer::Listed(Vec::new()),
+                        );
+                    }
+                    AdmissionAsk::CloseForward {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(
+                            koshi_ipc::forward_stream::ForwardControlAnswer::Closed(Vec::new()),
+                        );
                     }
                     AdmissionAsk::ForwardConnectionEnded { .. } => {}
                     AdmissionAsk::RemoveConnection {

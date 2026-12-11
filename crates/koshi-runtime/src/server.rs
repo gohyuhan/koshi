@@ -53,6 +53,7 @@ use crate::{
         bus::{EventBus, HostWrite, WriterHandoff},
         command::client_action::WaitingClientActions,
         command::download_offer::{DownloadOffers, RemoteAttachment},
+        command::forward_start::WaitingForwardStarts,
         delivery_queue::DeliveryReceiver,
         event::{RuntimeEvent, SessionEnding},
         mouse::HeldMouseButton,
@@ -343,6 +344,11 @@ pub struct Server {
     /// ([`request_client_action`](Self::request_client_action)). Nothing in it
     /// is carried across an image swap: the swap answers every one first.
     pub(crate) waiting_client_actions: WaitingClientActions,
+    /// The forward starts that wait for their terminal's answer
+    /// ([`start_forward_on_receiving_client`](Self::start_forward_on_receiving_client)).
+    /// Nothing in it is carried across an image swap: the swap answers
+    /// every one first.
+    pub(crate) waiting_forward_starts: WaitingForwardStarts,
     /// The id [`get_grace_window_id`](Self::get_grace_window_id) returns.
     pub(crate) grace_window_id: u64,
     /// The view each dropped client left behind
@@ -430,6 +436,7 @@ impl Server {
             is_restart_requested: false,
             client_ids_awaiting_reconnect: HashSet::new(),
             waiting_client_actions: WaitingClientActions::default(),
+            waiting_forward_starts: WaitingForwardStarts::default(),
             grace_window_id: NEXT_GRACE_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
             saved_view_store: SavedViewStore::default(),
             device_reply_failure_warning: WarningRateLimiter::new(),
@@ -1533,6 +1540,7 @@ impl Server {
     /// process down knowing nothing is left half-told.
     pub fn announce_quit(&mut self) {
         self.answer_client_actions_at_session_ending(SessionEnding::Quit);
+        self.answer_forward_starts_at_session_ending(SessionEnding::Quit);
         if self
             .event_bus
             .get_ending_notice()
@@ -1607,6 +1615,12 @@ impl Server {
         self.list_sessions()
             .values()
             .find(|session| session.panes.get_pane_record_by_id(pane_id).is_some())
+    }
+
+    /// The live panes as the PTY backend reports them: each pane's child
+    /// process id and size.
+    pub(crate) fn list_live_pane_records(&self) -> Vec<CarriedPtyPane> {
+        self.pty_backend.list_live_pane_records()
     }
 
     /// Mutable twin of [`get_session_for_pane`](Self::get_session_for_pane), for callers

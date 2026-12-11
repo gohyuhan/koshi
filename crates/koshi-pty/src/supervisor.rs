@@ -837,6 +837,9 @@ impl Link {
 }
 
 impl PtyBackend for SupervisorPtyBackend {
+    fn list_live_pane_records(&self) -> Vec<CarriedPtyPane> {
+        self.list_carried_panes()
+    }
     /// Ask the supervisor to open a pane: it makes a terminal of `pty_size` and
     /// launches `spawn_spec` inside it.
     ///

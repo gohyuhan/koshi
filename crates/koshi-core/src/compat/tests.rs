@@ -183,7 +183,7 @@ fn the_table_pins_every_surface_by_name_and_numbers() {
         surface_versions,
         [
             ("session protocol", 7, 7, Some(6)),
-            ("control plane", 3, 3, Some(3)),
+            ("control plane", 3, 4, Some(3)),
             ("supervisor link", 2, 3, Some(3)),
             ("token store format", 1, 2, Some(2)),
             ("remote protocol", 4, 4, Some(3)),

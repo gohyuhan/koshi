@@ -1,0 +1,381 @@
+//! Tests for the forward starts a pane asks its receiving terminal to
+//! carry: the consent and origin blocks, the delivery to the client's
+//! queue, and every answer the session gives for a terminal that did
+//! not answer.
+
+use super::*;
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, SystemTime};
+
+use koshi_core::client::ClientOrigin;
+use koshi_core::geometry::Size;
+use koshi_ipc::protocol::ViewerConsent;
+use koshi_renderer::snapshot::Delivery;
+
+use crate::runtime::command::tests::{
+    build_runtime_with_fake, create_session_with_attached_client, get_only_session_slot,
+};
+
+/// One runtime, one session, one pane, and a remote client attached
+/// with `origin`, plus its consent record when `can_server_act` stands.
+fn build_runtime_with_remote_client(
+    origin: ClientOrigin,
+    can_server_act: bool,
+) -> (
+    Server,
+    ClientId,
+    PaneId,
+    crate::runtime::delivery_queue::DeliveryReceiver,
+) {
+    let (mut runtime, _fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
+    let session_id = SessionId::new();
+    let viewport_size = Size {
+        column_count: 80,
+        row_count: 24,
+    };
+    create_session_with_attached_client(
+        &mut runtime,
+        session_id,
+        viewport_size,
+        SystemTime::UNIX_EPOCH,
+    )
+    .expect("bootstrap the session");
+    let (tab_id, pane_id) = {
+        let session = &runtime.session_by_id[&session_id];
+        let tab_id = *session.tabs.keys().next().expect("the session holds a tab");
+        let pane_id = session
+            .panes
+            .list_pane_records()
+            .next()
+            .expect("the session holds a pane")
+            .get_pane_id();
+        (tab_id, pane_id)
+    };
+    let remote_client_id = ClientId::new();
+    let _ = runtime.handle_client_attach(
+        session_id,
+        remote_client_id,
+        viewport_size,
+        None,
+        tab_id,
+        None,
+        true,
+        SystemTime::UNIX_EPOCH,
+        origin,
+        None,
+        None,
+    );
+    runtime.viewer_consent_by_client_id.insert(
+        remote_client_id,
+        ViewerConsent {
+            can_server_act_on_viewer: can_server_act,
+            should_show_system_notifications: can_server_act,
+        },
+    );
+    runtime
+        .last_typist_client_id_by_pane_id
+        .insert(pane_id, remote_client_id);
+    let (delivery_receiver, _) = runtime.subscribe(remote_client_id, 60, None);
+    runtime.handle_attach_answer_received(remote_client_id);
+    (runtime, remote_client_id, pane_id, delivery_receiver)
+}
+
+/// A loopback listen end on `port`.
+fn loopback_listen_end(port: u16) -> ForwardListenEnd {
+    ForwardListenEnd::Tcp {
+        bind_address: None,
+        port,
+    }
+}
+
+/// A TCP connect end on `port`.
+fn tcp_connect_end(port: u16) -> ForwardConnectEnd {
+    ForwardConnectEnd::Tcp {
+        host: "localhost".to_string(),
+        port,
+    }
+}
+
+/// Ask `runtime` to start one forward for `pane_id`. Returns the
+/// answer's receiver.
+fn request_forward_start(
+    runtime: &mut Server,
+    pane_id: PaneId,
+    receiving_client_id: Option<ClientId>,
+) -> Receiver<IpcResult> {
+    let (response_sender, response_receiver) = mpsc::channel();
+    runtime.start_forward_on_receiving_client(
+        pane_id,
+        receiving_client_id,
+        ForwardDirection::ViewerListen,
+        loopback_listen_end(5173),
+        tcp_connect_end(5173),
+        response_sender,
+    );
+    response_receiver
+}
+
+/// The number of the one forward start on `delivery_receiver`, which
+/// holds the start and nothing after it.
+fn take_forward_start_request_id(
+    delivery_receiver: &crate::runtime::delivery_queue::DeliveryReceiver,
+) -> u64 {
+    let Ok(Delivery::ForwardStartRequested {
+        forward_start_request_id,
+        direction,
+        listen_end,
+        connect_end,
+    }) = delivery_receiver.try_recv()
+    else {
+        panic!("the queue holds a forward start");
+    };
+    assert_eq!(direction, ForwardDirection::ViewerListen);
+    assert_eq!(listen_end, loopback_listen_end(5173));
+    assert_eq!(connect_end, tcp_connect_end(5173));
+    assert!(delivery_receiver.try_recv().is_err(), "nothing follows it");
+    forward_start_request_id
+}
+
+#[test]
+fn a_forward_start_reaches_the_receiving_terminal_and_its_answer_reaches_the_caller() {
+    let (mut runtime, client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        true,
+    );
+    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    assert_eq!(take_forward_start_request_id(&delivery_receiver), 0);
+    assert_eq!(response_receiver.try_recv(), Err(TryRecvError::Empty));
+    runtime.answer_forward_start(
+        client_id,
+        0,
+        ForwardStartOutcome::Started {
+            forward_id: 9,
+            bound_listen_end: loopback_listen_end(5173),
+        },
+    );
+    assert_eq!(
+        response_receiver.try_recv(),
+        Ok(IpcResult::ForwardStarted {
+            forward_id: 9,
+            bound_listen_end: loopback_listen_end(5173),
+            receiving_client_label: runtime.format_client_label(client_id),
+        })
+    );
+    assert!(runtime
+        .waiting_forward_starts
+        .waiting_forward_start_by_request_id
+        .is_empty());
+}
+
+#[test]
+fn a_terminal_without_consent_is_refused_before_any_delivery() {
+    let (mut runtime, client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        false,
+    );
+    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let client_label = runtime.format_client_label(client_id);
+    assert_eq!(
+        response_receiver.try_recv(),
+        Ok(IpcResult::ForwardRefused {
+            message: format!(
+                "{client_label} does not allow this server to act on it; allow-remote-actions"
+            ),
+        })
+    );
+    assert!(delivery_receiver.try_recv().is_err());
+}
+
+#[test]
+fn a_one_session_terminal_is_refused_before_any_delivery() {
+    let (mut runtime, client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: false,
+        },
+        true,
+    );
+    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let client_label = runtime.format_client_label(client_id);
+    assert_eq!(
+        response_receiver.try_recv(),
+        Ok(IpcResult::ForwardRefused {
+            message: format!(
+                "{client_label} holds a one-session token; a forward needs a whole-machine grant"
+            ),
+        })
+    );
+    assert!(delivery_receiver.try_recv().is_err());
+}
+
+#[test]
+fn a_host_account_terminal_answers_already_here() {
+    let (mut runtime, _fake_pty_backend, _sender) = build_runtime_with_fake();
+    let session_id = SessionId::new();
+    let viewport_size = Size {
+        column_count: 80,
+        row_count: 24,
+    };
+    let client_id = create_session_with_attached_client(
+        &mut runtime,
+        session_id,
+        viewport_size,
+        SystemTime::UNIX_EPOCH,
+    )
+    .expect("bootstrap the session");
+    let pane_id = runtime.session_by_id[&session_id]
+        .panes
+        .list_pane_records()
+        .next()
+        .expect("the session holds a pane")
+        .get_pane_id();
+    let _ = get_only_session_slot(&runtime);
+    runtime.subscribe(client_id, 60, None);
+    runtime.handle_attach_answer_received(client_id);
+    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    assert_eq!(
+        response_receiver.try_recv(),
+        Ok(IpcResult::ForwardRefused {
+            message: format!(
+                "pane {pane_id} is already on this machine; its ports need no forward"
+            ),
+        })
+    );
+}
+
+#[test]
+fn a_terminal_refusal_reaches_the_caller_with_its_message() {
+    let (mut runtime, client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        true,
+    );
+    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let forward_start_request_id = take_forward_start_request_id(&delivery_receiver);
+    runtime.answer_forward_start(
+        client_id,
+        forward_start_request_id,
+        ForwardStartOutcome::Refused {
+            message: "localhost:5173 is in use on this machine".to_string(),
+        },
+    );
+    assert_eq!(
+        response_receiver.try_recv(),
+        Ok(IpcResult::ForwardRefused {
+            message: "localhost:5173 is in use on this machine".to_string(),
+        })
+    );
+}
+
+#[test]
+fn a_departed_terminal_answers_the_caller() {
+    let (mut runtime, client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        true,
+    );
+    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let _ = take_forward_start_request_id(&delivery_receiver);
+    runtime.note_forward_start_client_departed(client_id, SystemTime::now());
+    assert_eq!(
+        response_receiver.try_recv(),
+        Ok(IpcResult::ForwardRefused {
+            message: format!(
+                "{} left the session",
+                runtime.format_client_label(client_id)
+            ),
+        })
+    );
+}
+
+#[test]
+fn a_start_whose_saved_view_stopped_standing_answers_left_the_session() {
+    let (mut runtime, client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        true,
+    );
+    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let _ = take_forward_start_request_id(&delivery_receiver);
+    // The terminal departs with a standing saved view: the start waits,
+    // and its answer can still land.
+    let client_label = runtime.format_client_label(client_id);
+    let session_id = runtime
+        .get_session_for_client(client_id)
+        .expect("the session")
+        .session_id;
+    runtime.saved_view_store.mint_resume_token(client_id);
+    runtime.saved_view_store.save_client_view(
+        runtime.session_by_id[&session_id]
+            .clients
+            .get_client_by_id(client_id)
+            .expect("the client"),
+        SystemTime::now(),
+    );
+    runtime.note_forward_start_client_departed(client_id, SystemTime::now());
+    assert_eq!(response_receiver.try_recv(), Err(TryRecvError::Empty));
+    runtime.answer_overdue_forward_starts(SystemTime::now() + Duration::from_secs(25 * 60 * 60));
+    assert_eq!(
+        response_receiver.try_recv(),
+        Ok(IpcResult::ForwardRefused {
+            message: format!("{client_label} left the session"),
+        })
+    );
+}
+
+#[test]
+fn an_answer_from_another_client_is_dropped() {
+    let (mut runtime, client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        true,
+    );
+    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let forward_start_request_id = take_forward_start_request_id(&delivery_receiver);
+    runtime.answer_forward_start(
+        ClientId::new(),
+        forward_start_request_id,
+        ForwardStartOutcome::Started {
+            forward_id: 9,
+            bound_listen_end: loopback_listen_end(5173),
+        },
+    );
+    assert_eq!(response_receiver.try_recv(), Err(TryRecvError::Empty));
+    runtime.answer_forward_start(
+        client_id,
+        forward_start_request_id,
+        ForwardStartOutcome::Started {
+            forward_id: 9,
+            bound_listen_end: loopback_listen_end(5173),
+        },
+    );
+    assert!(matches!(
+        response_receiver.try_recv(),
+        Ok(IpcResult::ForwardStarted { .. })
+    ));
+}
+
+#[test]
+fn a_missing_pane_gives_the_no_such_pane_refusal() {
+    let (runtime, _client_id, _pane_id, _receiver) = build_runtime_with_remote_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        true,
+    );
+    let missing_pane_id = PaneId::new();
+    assert_eq!(
+        runtime.list_pane_listening_ports(missing_pane_id),
+        IpcResult::ForwardRefused {
+            message: format_no_such_pane_message(missing_pane_id),
+        }
+    );
+}

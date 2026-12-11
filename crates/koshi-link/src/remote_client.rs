@@ -2211,6 +2211,41 @@ fn submit_remote_prepared_request(
 }
 
 /// Ask the session `session_id` on the saved server `saved_server_record`
+/// names one prepared request and hand back its raw answer, as the
+/// prepared command exchange does but without the
+/// command-result shape: the forward starts and pane-port lists this
+/// row adds answer with their own result variants.
+pub fn submit_remote_forward_request(
+    saved_server_record: &SavedServer,
+    session_id: SessionId,
+    prepared_request_kind: IpcRequestKind,
+) -> Result<IpcResult, CliError> {
+    let prepare_request = IpcRequest {
+        request_id: 2,
+        request_kind: IpcRequestKind::Prepare(Box::new(prepared_request_kind)),
+    };
+    run_remote_session_exchange(
+        saved_server_record,
+        session_id,
+        &prepare_request,
+        |frame_reader, frame_writer, prepare_result| {
+            let ipc_result = ipc_client::commit_after_prepare_answer(
+                prepare_result,
+                frame_reader,
+                frame_writer,
+                Some(REPLY_TIMEOUT_DURATION),
+            )?;
+            match ipc_result {
+                IpcResult::Error(ipc_error_payload) => {
+                    Err(build_peer_refusal_error(&ipc_error_payload))
+                }
+                answer_result => Ok(answer_result),
+            }
+        },
+    )
+}
+
+/// Ask the session `session_id` on the saved server `saved_server_record`
 /// names to describe itself in full: tabs, panes, and attached clients.
 ///
 /// Sends [`IpcRequestKind::Discovery`] over one remote connection of its own.

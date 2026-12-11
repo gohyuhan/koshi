@@ -17,20 +17,24 @@
 //! resume counts. After a dropped link, it sends again from the peer's
 //! received count.
 
+pub mod connect;
 pub mod engine;
 pub mod frame;
 pub mod stream_socket;
 
+pub use connect::connect_forward_end;
 pub use engine::{
-    ForwardLinkEndReason, ForwardStreamEngine, ForwardStreamRole, OpenStreamOutcome,
-    PrepareResumeError,
+    ForwardControlAnswer, ForwardControlAskRequest, ForwardLinkEndReason, ForwardStreamEngine,
+    ForwardStreamRole, OpenStreamOutcome, PrepareResumeError,
 };
 pub use frame::{
     build_forward_data_frame_head, classify_connect_error, decode_forward_data_frame,
     ForwardConnectEnd, ForwardControlFrame, ForwardDataFrame, ForwardDataFrameDecodeError,
-    StreamRefusal, FORWARD_DATA_FRAME_HEAD_BYTE_COUNT, FORWARD_DATA_FRAME_KIND,
-    FORWARD_KEEPALIVE_INTERVAL_DURATION, FORWARD_LINK_SILENCE_LIMIT_DURATION,
-    MAX_FORWARD_DATA_BYTE_COUNT, MAX_STREAM_COUNT_PER_CONNECTION, STREAM_RECEIVE_WINDOW_BYTE_COUNT,
+    ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRecordState,
+    ForwardRegisterRefusal, StreamRefusal, FORWARD_DATA_FRAME_HEAD_BYTE_COUNT,
+    FORWARD_DATA_FRAME_KIND, FORWARD_KEEPALIVE_INTERVAL_DURATION,
+    FORWARD_LINK_SILENCE_LIMIT_DURATION, MAX_FORWARD_DATA_BYTE_COUNT,
+    MAX_STREAM_COUNT_PER_CONNECTION, STREAM_RECEIVE_WINDOW_BYTE_COUNT,
 };
 pub use stream_socket::StreamSocket;
 

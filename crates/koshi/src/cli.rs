@@ -892,6 +892,28 @@ pub enum CliCommand {
         #[command(subcommand)]
         command: RemoteCommand,
     },
+    /// Forward ports between this machine and a server: `-L` listens here
+    /// and connects from the server, `-R` listens on the server and
+    /// connects from here. In a pane the receiving terminal carries the
+    /// forward and the command returns at once; in a shell it runs until
+    /// Ctrl+C.
+    Forward {
+        /// Local listen specs (`[bind_address:]port[:host:port]`).
+        #[arg(short = 'L', value_name = "SPEC")]
+        local_specs: Vec<String>,
+        /// Remote listen specs, same grammar.
+        #[arg(short = 'R', value_name = "SPEC")]
+        remote_specs: Vec<String>,
+        /// The attached terminal to ask, from a pane.
+        #[arg(long = "client", value_parser = parse_client_id, value_name = "CLIENT_ID")]
+        receiving_client_id: Option<ClientId>,
+        /// The one session of the server to ask, for `open <pane>`.
+        #[arg(long = "session", value_parser = parse_session_reference, value_name = "SESSION")]
+        session_reference: Option<SessionReference>,
+        /// What to do with the forwards.
+        #[command(subcommand)]
+        command: Option<ForwardCommand>,
+    },
     /// Copy files and folders. In a pane: offer files of this machine to a
     /// terminal attached to the pane's session, which saves them to its
     /// download folder. With `--remote`: copy files of that server into this
@@ -1226,6 +1248,29 @@ pub enum RemoteCommand {
     },
 }
 
+/// The `koshi forward` subcommands.
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub enum ForwardCommand {
+    /// List the forwards of the router.
+    List,
+    /// End one forward, or every forward with `--all`.
+    Close {
+        /// End every forward this caller may end.
+        #[arg(long = "all")]
+        should_close_all: bool,
+        /// The forward to end, by the id `ls` printed.
+        #[arg(value_name = "FORWARD_ID")]
+        forward_id: Option<u64>,
+    },
+    /// Forward a named port, the port of a loopback URL, or the one port
+    /// a pane listens on.
+    Open {
+        /// A port number, a loopback URL, or a pane id.
+        #[arg(value_name = "TARGET")]
+        target: String,
+    },
+}
+
 /// The `koshi debug` subcommands: read-only dumps for a bug report.
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub enum DebugCommand {
@@ -1532,6 +1577,7 @@ impl CliCommand {
             | CliCommand::Config { .. }
             | CliCommand::Share { .. }
             | CliCommand::Remote { .. }
+            | CliCommand::Forward { .. }
             | CliCommand::Download { .. }
             | CliCommand::Upload { .. }
             | CliCommand::Debug { .. }
@@ -1946,6 +1992,7 @@ impl CliCommand {
             | CliCommand::Config { .. }
             | CliCommand::Share { .. }
             | CliCommand::Remote { .. }
+            | CliCommand::Forward { .. }
             | CliCommand::Download { .. }
             | CliCommand::Upload { .. }
             | CliCommand::Debug { .. }
@@ -2182,6 +2229,7 @@ impl CliCommand {
             | CliCommand::Config { .. }
             | CliCommand::Share { .. }
             | CliCommand::Remote { .. }
+            | CliCommand::Forward { .. }
             | CliCommand::Download { .. }
             | CliCommand::Upload { .. }
             | CliCommand::Debug { .. }
@@ -2590,7 +2638,7 @@ fn parse_session_id(session_argument: &str) -> Result<SessionId, String> {
 }
 
 /// Parse a `--pane` flag value into a [`PaneId`].
-fn parse_pane_id(pane_argument: &str) -> Result<PaneId, String> {
+pub(crate) fn parse_pane_id(pane_argument: &str) -> Result<PaneId, String> {
     parse_prefixed_uuid(pane_argument, "pane").map(PaneId::from_uuid)
 }
 

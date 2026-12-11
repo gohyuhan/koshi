@@ -1,0 +1,126 @@
+//! The forward shapes both protocol ends name: which machine listens,
+//! the end a forward listens on, the end a stream connects to, and one
+//! forward record as a listing shows it. These types are wire shapes
+//! with no behavior attached.
+
+use serde::{Deserialize, Serialize};
+
+/// One end a stream connects to, on the router's machine. The wire names
+/// the end in no machine's own form: a path is a list of names from a root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardConnectEnd {
+    /// A TCP address on the router's machine: a host name or IP literal,
+    /// and a port.
+    Tcp {
+        /// The host name or IP literal to connect to.
+        host: String,
+        /// The port to connect to.
+        port: u16,
+    },
+    /// A Unix socket on the router's machine, as a list of names from the
+    /// root: `/run/app.sock` is `["run", "app.sock"]`. A name is never
+    /// empty, `.`, or `..`, and never holds `/` or a NUL character.
+    UnixSocket {
+        /// The socket path names, first name nearest the root.
+        socket_path_names: Vec<String>,
+    },
+    /// A named pipe on the router's machine: the part after `\\.\pipe\`.
+    NamedPipe {
+        /// The pipe name after `\\.\pipe\`.
+        pipe_name: String,
+    },
+}
+
+/// Which machine listens for a forward. `-L` listens on the viewer
+/// machine; `-R` listens on the router's machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardDirection {
+    /// The viewer machine listens (`-L`).
+    ViewerListen,
+    /// The router's machine listens (`-R`).
+    RouterListen,
+}
+
+/// The end a forward listens on, in no machine's own form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardListenEnd {
+    /// A TCP port. With no bind address the listener stands on
+    /// loopback on both families and admits the owner's account alone;
+    /// an explicit address admits every connection that reaches it.
+    Tcp {
+        /// The bind address text, or `None` for loopback. `"*"` binds
+        /// every address.
+        bind_address: Option<String>,
+        /// The port, or 0 for a free port the listener reports back.
+        port: u16,
+    },
+    /// A Unix socket as names from the root: `/tmp/app.sock` is
+    /// `["tmp", "app.sock"]`. Unix only.
+    UnixSocket {
+        /// The socket path names, first name nearest the root.
+        socket_path_names: Vec<String>,
+    },
+    /// A named pipe: the part after `\\.\pipe\`. Windows only.
+    NamedPipe {
+        /// The pipe name after `\\.\pipe\`.
+        pipe_name: String,
+    },
+}
+
+/// Whether a record's carrying client is connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardRecordState {
+    /// The carrying client is connected.
+    Active,
+    /// The carrying client reconnects.
+    Away,
+}
+
+/// One forward record as a listing shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardRecordRow {
+    /// The record's id.
+    pub forward_id: u64,
+    /// Which machine listens.
+    pub direction: ForwardDirection,
+    /// The listen end with its bound port filled in.
+    pub bound_listen_end: ForwardListenEnd,
+    /// The end a connection through the forward connects to.
+    pub connect_end: ForwardConnectEnd,
+    /// Whether the carrying client is connected.
+    pub state: ForwardRecordState,
+    /// `true` when the person named an explicit bind address.
+    pub is_open_to_other_machines: bool,
+}
+
+/// Why a registration was refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardRegisterRefusal {
+    /// The listen port is taken on the machine that would listen.
+    ListenPortTaken {
+        /// The port that is taken.
+        port: u16,
+    },
+    /// The listen path is taken.
+    ListenPathTaken {
+        /// The socket path names that are taken.
+        socket_path_names: Vec<String>,
+    },
+    /// A caller without a whole-machine grant named an explicit bind
+    /// address.
+    BindAddressNotAllowed,
+    /// This operating system has no such listen end.
+    EndKindNotSupported,
+    /// The listen end breaks the name rules for its kind.
+    InvalidListenEnd,
+    /// This account may not listen on the port.
+    ListenPermissionDenied {
+        /// The port that was refused.
+        port: u16,
+    },
+    /// The named pipe is taken on this machine.
+    PipeTaken {
+        /// The pipe name that is taken.
+        pipe_name: String,
+    },
+}

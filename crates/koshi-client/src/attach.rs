@@ -243,6 +243,9 @@ use koshi_link::config::{
 };
 use koshi_link::discovery::{self, SessionRow};
 use koshi_link::error::CliError;
+use koshi_link::forward_client::carrier::{AttachedForwardCarrier, CarrierForwardError};
+use koshi_link::forward_client::format_forward_register_refusal;
+use koshi_link::forward_client::listener::StartForwardError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client;
 use koshi_link::progress_line::ProgressLine;
@@ -2425,6 +2428,9 @@ struct Uplink {
     paste_upload: PasteUpload,
     /// The pane downloads offered to this viewer. They live across links.
     pane_download: PaneDownload,
+    /// The forwards this terminal carries for pane-started starts.
+    /// Created on the first start; lives across links.
+    forward_carrier: Option<AttachedForwardCarrier>,
 }
 
 /// One writer thread [`spawn_uplink_writer`] started: the queue it writes from,
@@ -2552,9 +2558,112 @@ impl Uplink {
     ) {
         self.is_linked = true;
         self.link_serial += 1;
-        self.transfer_ticket = transfer_ticket;
+        self.transfer_ticket = transfer_ticket.clone();
+        self.note_forward_link_restored();
         self.note_upload_link_restored(client);
         self.note_download_link_restored(client);
+    }
+
+    /// Restore the forward carrier on a returned attach link, when one
+    /// stands and the server handed this attach a ticket.
+    fn note_forward_link_restored(&mut self) {
+        let Some(transfer_ticket) = self.transfer_ticket.clone() else {
+            return;
+        };
+        if let Some(forward_carrier) = &mut self.forward_carrier {
+            if let Err(carrier_error) = forward_carrier.note_link_restored(
+                koshi_ipc::remote_wire::ForwardCredential::TransferTicket(transfer_ticket),
+            ) {
+                tracing::warn!("{carrier_error}");
+            }
+        }
+    }
+
+    /// Start one forward the session asked this terminal to carry, and
+    /// answer with what settled. The consent this link last sent is
+    /// rechecked against the person's config as it stands.
+    fn take_forward_start(
+        &mut self,
+        home: &Home,
+        direction: koshi_ipc::forward_stream::ForwardDirection,
+        listen_end: &koshi_ipc::forward_stream::ForwardListenEnd,
+        connect_end: &koshi_ipc::forward_stream::ForwardConnectEnd,
+    ) -> koshi_ipc::protocol::ForwardStartOutcome {
+        use koshi_ipc::protocol::ForwardStartOutcome;
+        if !self.sent_viewer_consent.can_server_act_on_viewer {
+            return ForwardStartOutcome::Refused {
+                message: "allow-remote-actions is off for this server".to_string(),
+            };
+        }
+        let Home::Remote { server_address } = home else {
+            return ForwardStartOutcome::Refused {
+                message: "this terminal has no server to forward to".to_string(),
+            };
+        };
+        let Some(transfer_ticket) = self.transfer_ticket.clone() else {
+            return ForwardStartOutcome::Refused {
+                message: "this terminal holds no ticket to carry a forward".to_string(),
+            };
+        };
+        if self.forward_carrier.is_none() {
+            let saved_server =
+                match koshi_link::remote_client::find_saved_server_at_address(server_address) {
+                    Ok(saved_server) => saved_server,
+                    Err(_) => {
+                        return ForwardStartOutcome::Refused {
+                            message: format!(
+                                "this machine has no saved server at {server_address}"
+                            ),
+                        };
+                    }
+                };
+            let Some(certificate_fingerprint) = saved_server.certificate_fingerprint else {
+                return ForwardStartOutcome::Refused {
+                    message: format!(
+                        "the saved server at {server_address} has no certificate fingerprint"
+                    ),
+                };
+            };
+            self.forward_carrier = Some(AttachedForwardCarrier::new(
+                server_address.clone(),
+                certificate_fingerprint,
+            ));
+        }
+        let server_label = koshi_link::remote_client::find_saved_server_at_address(server_address)
+            .ok()
+            .and_then(|saved_server| saved_server.server_name)
+            .unwrap_or_else(|| server_address.clone());
+        let forward_carrier = self.forward_carrier.as_mut().expect("the carrier stands");
+        match forward_carrier.start_forward(
+            koshi_ipc::remote_wire::ForwardCredential::TransferTicket(transfer_ticket),
+            direction,
+            listen_end,
+            connect_end,
+        ) {
+            Ok(registered_forward) => ForwardStartOutcome::Started {
+                forward_id: registered_forward.forward_id,
+                bound_listen_end: registered_forward.bound_listen_end,
+            },
+            Err(CarrierForwardError::Refused(message)) => ForwardStartOutcome::Refused { message },
+            Err(CarrierForwardError::Start(StartForwardError::BindRefused(refusal)))
+            | Err(CarrierForwardError::Start(StartForwardError::RegisterRefused(refusal))) => {
+                let connect_port = match connect_end {
+                    koshi_ipc::forward_stream::ForwardConnectEnd::Tcp { port, .. } => *port,
+                    _ => 0,
+                };
+                ForwardStartOutcome::Refused {
+                    message: format_forward_register_refusal(
+                        &refusal,
+                        direction,
+                        connect_port,
+                        &server_label,
+                    ),
+                }
+            }
+            Err(carrier_error) => ForwardStartOutcome::Refused {
+                message: carrier_error.to_string(),
+            },
+        }
     }
 
     /// Report whether the client's terminal has keyboard focus
@@ -3706,6 +3815,7 @@ fn attach_once(
         remote_link_timeout_ms: client_config.remote_link_timeout_ms,
         paste_upload: PasteUpload::from_destination(upload_destination, incoming_sender.clone()),
         pane_download: PaneDownload::from_remote_session(remote_session, incoming_sender.clone()),
+        forward_carrier: None,
     };
     uplink.send_viewer_consent(compute_viewer_consent_for_home(
         home,
@@ -4214,6 +4324,25 @@ fn run_attachment<B: Backend, W: Write>(
                             uplink.send_request(IpcRequestKind::ClientActionAnswer {
                                 client_action_request_id,
                                 refusal,
+                            });
+                        }
+                        // A pane asked this terminal to carry one
+                        // forward; the answer names the start.
+                        Ok(SessionEvent::ForwardStartRequested {
+                            forward_start_request_id,
+                            direction,
+                            listen_end,
+                            connect_end,
+                        }) => {
+                            let outcome = uplink.take_forward_start(
+                                home,
+                                direction,
+                                &listen_end,
+                                &connect_end,
+                            );
+                            uplink.send_request(IpcRequestKind::ForwardStartAnswer {
+                                forward_start_request_id,
+                                outcome,
                             });
                         }
                         // A pane of the session offers this viewer files.

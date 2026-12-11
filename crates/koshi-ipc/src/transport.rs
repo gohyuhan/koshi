@@ -142,7 +142,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, THREAD_SET_CONTEXT,
 };
 #[cfg(windows)]
-use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIo, CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::error::IpcError;
 use crate::wire::{has_exactly_json_fields, Answer};
@@ -259,15 +259,38 @@ const PIPE_BUFFER_BYTE_COUNT: u32 = 512;
 /// The server end of a Windows named pipe. One instance at a time waits for
 /// the next caller; [`accept`](Self::accept) hands that instance out once a
 /// caller opens it and creates the instance the caller after it opens.
+/// One pending overlapped connect of a pipe listener, registered while
+/// its accept thread waits in `GetOverlappedResult` so another thread
+/// can cancel it. The overlapped structure lives on the accept
+/// thread's stack; the registration clears under the same lock before
+/// that stack frame ends, and the canceller holds the lock across the
+/// cancel call, so the pointer is valid for every use.
 #[cfg(windows)]
 #[derive(Debug)]
-struct NamedPipeListener {
+struct PendingPipeConnect {
+    /// A duplicate of the listening instance handle the connect pends on.
+    instance_handle: OwnedHandle,
+    /// The accept thread's overlapped structure for the pending connect.
+    overlapped: *mut OVERLAPPED,
+}
+
+// SAFETY: the registration lock discipline above keeps the overlapped
+// pointer valid from registration until the accept thread clears it
+// after the overlapped operation completes.
+#[cfg(windows)]
+unsafe impl Send for PendingPipeConnect {}
+
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) struct NamedPipeListener {
     /// `\\.\pipe\<socket_address>`, as Windows takes a path.
     pipe_path: U16CString,
     /// The security descriptor every instance is created with.
     access: SecurityDescriptor,
     /// The instance the next caller opens.
     listening_instance: Mutex<OwnedHandle>,
+    /// The pending connect a stop cancels, while an accept waits.
+    pending_connect: Mutex<Option<PendingPipeConnect>>,
 }
 
 #[cfg(windows)]
@@ -279,14 +302,43 @@ impl NamedPipeListener {
     /// [`io::ErrorKind::InvalidInput`] when `socket_address` holds a NUL
     /// character. Otherwise the failure of creating the instance, which
     /// includes another process already having an instance of the pipe.
-    fn bind(socket_address: &str, access: SecurityDescriptor) -> io::Result<NamedPipeListener> {
+    pub(crate) fn bind(
+        socket_address: &str,
+        access: SecurityDescriptor,
+    ) -> io::Result<NamedPipeListener> {
         let pipe_path = format_pipe_path(socket_address)?;
         let listening_instance = create_pipe_instance(&pipe_path, &access, true)?;
         Ok(NamedPipeListener {
             pipe_path,
             access,
             listening_instance: Mutex::new(listening_instance),
+            pending_connect: Mutex::new(None),
         })
+    }
+
+    /// Cancel the pending connect an accept thread waits on, if one
+    /// stands. The wait then ends with `ERROR_OPERATION_ABORTED` and
+    /// the accept fails, so a stop ends the blocked accept for
+    /// certain: there is no connect attempt whose failure could leave
+    /// it waiting. With no pending connect this changes nothing.
+    pub(crate) fn cancel_pending_connect(&self) {
+        let pending_connect = self
+            .pending_connect
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        if let Some(pending_connect) = pending_connect.as_ref() {
+            // SAFETY: the accept thread registered this overlapped
+            // structure and clears the registration under this same
+            // lock only after its wait on it ends, so the structure
+            // outlives this call. `CancelIoEx` marks the operation
+            // for cancellation in this process, from any thread.
+            unsafe {
+                CancelIoEx(
+                    pending_connect.instance_handle.as_raw_handle(),
+                    pending_connect.overlapped,
+                );
+            }
+        }
     }
 
     /// Block until a caller opens the listening instance. Then wrap a second
@@ -302,12 +354,12 @@ impl NamedPipeListener {
     /// [`wrap_pipe_handle`], or of creating the next instance. On each one
     /// the opened instance stays the listening one, and the next call hands it
     /// out without a wait.
-    fn accept(&self) -> io::Result<socket::Stream> {
+    pub(crate) fn accept(&self) -> io::Result<socket::Stream> {
         let mut listening_instance = self
             .listening_instance
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner());
-        wait_for_pipe_caller(&listening_instance)?;
+        wait_for_pipe_caller(&listening_instance, &self.pending_connect)?;
         let socket_stream = wrap_pipe_handle(listening_instance.try_clone()?)?;
         let next_instance = match create_pipe_instance(&self.pipe_path, &self.access, false) {
             Ok(next_instance) => next_instance,
@@ -468,7 +520,10 @@ fn create_pipe_instance(
 /// The failure of creating the wait's event, of `ConnectNamedPipe`, or of the
 /// wait.
 #[cfg(windows)]
-fn wait_for_pipe_caller(pipe_instance: &OwnedHandle) -> io::Result<()> {
+fn wait_for_pipe_caller(
+    pipe_instance: &OwnedHandle,
+    pending_connect: &Mutex<Option<PendingPipeConnect>>,
+) -> io::Result<()> {
     // SAFETY: `CreateEventW` accepts NULL security attributes and a NULL name.
     let connect_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if connect_event.is_null() {
@@ -495,6 +550,17 @@ fn wait_for_pipe_caller(pipe_instance: &OwnedHandle) -> io::Result<()> {
         Some(ERROR_IO_PENDING) => {}
         _ => return Err(connect_error),
     }
+    // Register the pending connect so a stop can cancel it. The
+    // registration clears below, after the wait ends, while this
+    // stack frame and its overlapped structure still live.
+    if let Ok(duplicate_instance_handle) = pipe_instance.try_clone() {
+        *pending_connect
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner()) = Some(PendingPipeConnect {
+            instance_handle: duplicate_instance_handle,
+            overlapped: std::ptr::addr_of_mut!(connect_overlapped),
+        });
+    }
     let mut transferred_byte_count: u32 = 0;
     // SAFETY: `connect_overlapped` belongs to the pending connect, and
     // `transferred_byte_count` is a writable `u32`.
@@ -506,6 +572,17 @@ fn wait_for_pipe_caller(pipe_instance: &OwnedHandle) -> io::Result<()> {
             1,
         )
     } != 0;
+    {
+        let mut registered_pending_connect = pending_connect
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        if registered_pending_connect
+            .as_ref()
+            .is_some_and(|pending| pending.overlapped == std::ptr::addr_of_mut!(connect_overlapped))
+        {
+            *registered_pending_connect = None;
+        }
+    }
     if !is_connected {
         return Err(io::Error::last_os_error());
     }
@@ -2945,6 +3022,19 @@ unsafe fn get_owner_sid_from_token_buffer(token_buffer: &[u64]) -> PSID {
 ///
 /// [sddl]:
 /// https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format
+/// Bind one named pipe listener that admits the current user's
+/// account alone, for a forward listen end.
+///
+/// # Errors
+/// The failure of reading this process's user, or of creating the
+/// pipe instance, such as another process already holding the pipe.
+#[cfg(windows)]
+pub(crate) fn bind_forward_pipe_listener(pipe_name: &str) -> io::Result<NamedPipeListener> {
+    let access =
+        build_pipe_access().map_err(|ipc_error| io::Error::other(ipc_error.to_string()))?;
+    NamedPipeListener::bind(pipe_name, access)
+}
+
 #[cfg(windows)]
 fn build_pipe_access() -> Result<SecurityDescriptor, IpcError> {
     // SAFETY: `GetCurrentProcess` takes no arguments and gives a pseudo

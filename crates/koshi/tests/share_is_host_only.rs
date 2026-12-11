@@ -88,7 +88,7 @@ fn a_remote_flag_after_a_share_verb_is_refused_before_anything_is_asked() {
         assert_eq!(
             stderr.trim_end(),
             "koshi: invalid arguments: --remote works with `attach`, `list-sessions`, \
-             `download`, `upload`, and the action verbs, such as `koshi attach --remote \
+             `download`, `upload`, `forward`, and the action verbs, such as `koshi attach --remote \
              <server>`",
             "the refusal names what to type instead"
         );

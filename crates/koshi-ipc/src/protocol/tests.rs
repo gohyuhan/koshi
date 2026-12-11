@@ -377,6 +377,28 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
             client_action_request_id: 7,
             refusal: None,
         },
+        IpcRequestKind::StartForward {
+            pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+            receiving_client_id: None,
+            direction: crate::forward_stream::ForwardDirection::ViewerListen,
+            listen_end: crate::forward_stream::ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 5173,
+            },
+            connect_end: crate::forward_stream::ForwardConnectEnd::Tcp {
+                host: "localhost".to_string(),
+                port: 5173,
+            },
+        },
+        IpcRequestKind::ForwardStartAnswer {
+            forward_start_request_id: 7,
+            outcome: ForwardStartOutcome::Refused {
+                message: "no".to_string(),
+            },
+        },
+        IpcRequestKind::ListPaneListeningPorts {
+            pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+        },
         IpcRequestKind::Prepare(Box::new(IpcRequestKind::Restart)),
         IpcRequestKind::OpenUpload {
             upload_id: crate::transfer::TransferId::from_bytes([7; 32]),
@@ -583,6 +605,18 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
             },
         },
         IpcResult::RemoteGrantsEnded,
+        IpcResult::ForwardStarted {
+            forward_id: 3,
+            bound_listen_end: crate::forward_stream::ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 5173,
+            },
+            receiving_client_label: "alice (laptop)".to_string(),
+        },
+        IpcResult::ForwardRefused {
+            message: "no".to_string(),
+        },
+        IpcResult::PaneListeningPorts { ports: vec![5173] },
     ]
 }
 

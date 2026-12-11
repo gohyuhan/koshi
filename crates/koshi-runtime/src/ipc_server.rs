@@ -1202,6 +1202,8 @@ fn serve_connection(
             ),
             uncommitted_request_kind @ (IpcRequestKind::SubmitCommand { .. }
             | IpcRequestKind::RunClientAction { .. }
+            | IpcRequestKind::StartForward { .. }
+            | IpcRequestKind::ListPaneListeningPorts { .. }
             | IpcRequestKind::Attach { .. }
             | IpcRequestKind::ClipboardCopy { .. }
             | IpcRequestKind::OfferDownload { .. }
@@ -1278,6 +1280,8 @@ fn serve_connection(
                 }
                 preparable_request_kind @ (IpcRequestKind::SubmitCommand { .. }
                 | IpcRequestKind::RunClientAction { .. }
+                | IpcRequestKind::StartForward { .. }
+                | IpcRequestKind::ListPaneListeningPorts { .. }
                 | IpcRequestKind::Attach { .. }
                 | IpcRequestKind::OfferDownload { .. }
                 | IpcRequestKind::Restart) => {
@@ -1358,6 +1362,54 @@ fn serve_connection(
                 );
                 // No dispatcher left, or a refusal while the session restarts:
                 // the connection ends.
+                let Some(answer_result) = dispatch_response else {
+                    return;
+                };
+                IpcResponse {
+                    request_id,
+                    answer_result,
+                }
+            }
+            IpcRequestKind::StartForward {
+                pane_id,
+                receiving_client_id,
+                direction,
+                listen_end,
+                connect_end,
+            } => {
+                let dispatch_response = request_dispatcher_response(
+                    &served_connection.intake,
+                    inbox_sender,
+                    &mut connection,
+                    request_id,
+                    |response_sender| RuntimeEvent::IpcForwardStart {
+                        pane_id,
+                        receiving_client_id,
+                        direction,
+                        listen_end,
+                        connect_end,
+                        response_sender,
+                    },
+                );
+                let Some(answer_result) = dispatch_response else {
+                    return;
+                };
+                IpcResponse {
+                    request_id,
+                    answer_result,
+                }
+            }
+            IpcRequestKind::ListPaneListeningPorts { pane_id } => {
+                let dispatch_response = request_dispatcher_response(
+                    &served_connection.intake,
+                    inbox_sender,
+                    &mut connection,
+                    request_id,
+                    |response_sender| RuntimeEvent::IpcListPaneListeningPorts {
+                        pane_id,
+                        response_sender,
+                    },
+                );
                 let Some(answer_result) = dispatch_response else {
                     return;
                 };
@@ -1545,6 +1597,7 @@ fn serve_connection(
             | IpcRequestKind::AttachAnswerReceived
             | IpcRequestKind::PaintedUpdate { .. }
             | IpcRequestKind::ClientActionAnswer { .. }
+            | IpcRequestKind::ForwardStartAnswer { .. }
             | IpcRequestKind::DeclineDownload { .. } => return,
             IpcRequestKind::OfferDownload {
                 download_id,
@@ -2519,6 +2572,14 @@ fn stream_events(
                 client_action_request_id,
                 refusal,
             },
+            IpcRequestKind::ForwardStartAnswer {
+                forward_start_request_id,
+                outcome,
+            } => RuntimeEvent::ForwardStartAnswer {
+                client_id,
+                forward_start_request_id,
+                outcome,
+            },
             IpcRequestKind::DeclineDownload {
                 download_id,
                 receive_failure,
@@ -2557,6 +2618,8 @@ fn stream_events(
             | IpcRequestKind::ClipboardCopyPart { .. }
             | IpcRequestKind::ClipboardCopy { .. }
             | IpcRequestKind::RunClientAction { .. }
+            | IpcRequestKind::StartForward { .. }
+            | IpcRequestKind::ListPaneListeningPorts { .. }
             | IpcRequestKind::OpenUpload { .. }
             | IpcRequestKind::OfferDownload { .. }
             | IpcRequestKind::OpenDownload { .. }
