@@ -1,26 +1,24 @@
-//! The router side of a forward connection: the away registry and the end
-//! a stream connects to.
+//! The router side of a forward connection: the away registry and the
+//! forward records.
 //!
 //! A forward connection that drops goes away: this registry holds its
 //! stream engine, keyed by the hash of its resume token, under its grant.
 //! A return takes the away connection back. An away connection ends at
 //! the away limit, when a ninth away connection of its grant arrives, or
 //! when its grant ends.
-//!
-//! The connect helper names one end per operating system and validates the
-//! wire name list before it connects.
 
-use std::io;
-use std::net::ToSocketAddrs;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use koshi_ipc::forward_listen::{
+    bind_forward_listen_end, fill_bound_listen_port, BoundForwardListener, ForwardListenerSignal,
+};
 use koshi_ipc::forward_stream::{
-    classify_connect_error, ForwardConnectEnd, ForwardStreamEngine, StreamRefusal, StreamSocket,
+    ForwardConnectEnd, ForwardControlAnswer, ForwardControlAskRequest, ForwardControlFrame,
+    ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRecordState,
+    ForwardRegisterRefusal, ForwardStreamEngine,
 };
 use koshi_ipc::remote_tokens::is_token_hash_matching;
-use koshi_ipc::transport::{connect_tcp_stream, CONNECT_WAIT_DURATION};
 
 /// How many away forward connections one grant holds at once: 8. A ninth
 /// going away ends the one away longest.
@@ -187,103 +185,449 @@ impl ForwardConnectionRegistry {
     }
 }
 
-/// Connect one stream's end on this machine.
-///
-/// A TCP name that resolves to no address reads as
-/// [`StreamRefusal::HostNotFound`]. The connect limit,
-/// [`CONNECT_WAIT_DURATION`], bounds each connect attempt after resolution.
-///
-/// Example — a Unix socket end with names `["run", "app.sock"]` connects to
-/// `/run/app.sock`.
-pub(crate) fn connect_forward_end(
-    connect_end: &ForwardConnectEnd,
-) -> Result<StreamSocket, StreamRefusal> {
-    match connect_end {
-        ForwardConnectEnd::Tcp { host, port } => connect_tcp_end(host, *port),
-        ForwardConnectEnd::UnixSocket { socket_path_names } => {
-            connect_unix_socket_end(socket_path_names)
-        }
-        ForwardConnectEnd::NamedPipe { pipe_name } => connect_named_pipe_end(pipe_name),
-    }
-}
-
-fn connect_tcp_end(host: &str, port: u16) -> Result<StreamSocket, StreamRefusal> {
-    if host.is_empty() || host.contains('\0') {
-        return Err(StreamRefusal::InvalidEndName);
-    }
-    let mut socket_addresses = match (host, port).to_socket_addrs() {
-        Ok(socket_addresses) => socket_addresses,
-        Err(_) => return Err(StreamRefusal::HostNotFound),
-    };
-    let Some(first_socket_address) = socket_addresses.next() else {
-        return Err(StreamRefusal::HostNotFound);
-    };
-    let mut last_connect_error: Option<io::Error> = None;
-    for socket_address in std::iter::once(first_socket_address).chain(socket_addresses) {
-        match connect_tcp_stream(&socket_address, CONNECT_WAIT_DURATION) {
-            Ok(stream) => return Ok(StreamSocket::from_tcp_stream(stream)),
-            Err(connect_error) => last_connect_error = Some(connect_error),
-        }
-    }
-    Err(match last_connect_error {
-        Some(connect_error) => classify_connect_error(&connect_error),
-        None => StreamRefusal::ConnectFailed,
-    })
-}
-
-#[cfg(unix)]
-fn connect_unix_socket_end(socket_path_names: &[String]) -> Result<StreamSocket, StreamRefusal> {
-    let socket_path = validate_unix_socket_path(socket_path_names)?;
-    std::os::unix::net::UnixStream::connect(&socket_path)
-        .map(StreamSocket::from_unix_stream)
-        .map_err(|connect_error| classify_connect_error(&connect_error))
-}
-
-#[cfg(not(unix))]
-fn connect_unix_socket_end(_socket_path_names: &[String]) -> Result<StreamSocket, StreamRefusal> {
-    Err(StreamRefusal::EndKindNotSupported)
-}
-
-/// The socket path a name list names: the root joined with each name.
-///
-/// # Errors
-/// [`StreamRefusal::InvalidEndName`] for an empty list, or a name that is
-/// empty, `.`, `..`, or holds `/` or a NUL character.
-///
-/// Example — `["run", "app.sock"]` gives `/run/app.sock`.
-#[cfg(unix)]
-fn validate_unix_socket_path(socket_path_names: &[String]) -> Result<PathBuf, StreamRefusal> {
-    if socket_path_names.is_empty() {
-        return Err(StreamRefusal::InvalidEndName);
-    }
-    let mut socket_path = PathBuf::from("/");
-    for socket_path_name in socket_path_names {
-        if socket_path_name.is_empty()
-            || socket_path_name == "."
-            || socket_path_name == ".."
-            || socket_path_name.contains('/')
-            || socket_path_name.contains('\0')
-        {
-            return Err(StreamRefusal::InvalidEndName);
-        }
-        socket_path.push(socket_path_name);
-    }
-    Ok(socket_path)
-}
-
-#[cfg(windows)]
-fn connect_named_pipe_end(pipe_name: &str) -> Result<StreamSocket, StreamRefusal> {
-    if pipe_name.is_empty() || pipe_name.contains('\\') || pipe_name.contains('\0') {
-        return Err(StreamRefusal::InvalidEndName);
-    }
-    koshi_ipc::transport::connect_forward_pipe_stream(pipe_name, CONNECT_WAIT_DURATION)
-        .map_err(|connect_error| classify_connect_error(&connect_error))
-}
-
-#[cfg(not(windows))]
-fn connect_named_pipe_end(_pipe_name: &str) -> Result<StreamSocket, StreamRefusal> {
-    Err(StreamRefusal::EndKindNotSupported)
-}
+pub(crate) use koshi_ipc::forward_stream::connect_forward_end;
 
 #[cfg(test)]
 mod tests;
+
+/// Which records a caller may see and end.
+pub(crate) enum ForwardRecordVisibility {
+    /// Every record: the local control plane caller.
+    All,
+    /// One grant's records: a forward connection caller.
+    Grant(String),
+}
+
+impl ForwardRecordVisibility {
+    /// Whether `record` stands in this visibility.
+    fn includes(&self, record: &ForwardRecord) -> bool {
+        match self {
+            ForwardRecordVisibility::All => true,
+            ForwardRecordVisibility::Grant(grant_token_hash) => {
+                record.grant_token_hash == *grant_token_hash
+            }
+        }
+    }
+}
+
+/// The state an accept thread reads per connection of one router
+/// listener. A take-over replaces the engine under this lock and raises
+/// the signal's change count; the listener socket and its threads stand.
+pub(crate) struct RouterListenerShared {
+    /// The record the listener belongs to.
+    forward_id: u64,
+    /// The engine streams open on.
+    engine: ForwardStreamEngine,
+    /// Stops the accept threads, and tells them the engine changed.
+    signal: ForwardListenerSignal,
+}
+
+/// One forward record of the router.
+pub(crate) struct ForwardRecord {
+    /// The record's id.
+    pub(crate) forward_id: u64,
+    /// Which machine listens.
+    pub(crate) direction: ForwardDirection,
+    /// The listen end with its bound port filled in.
+    pub(crate) bound_listen_end: ForwardListenEnd,
+    /// The end a connection through the forward connects to.
+    pub(crate) connect_end: ForwardConnectEnd,
+    /// The hash of the grant the carrying client was admitted under.
+    pub(crate) grant_token_hash: String,
+    /// The carrying connection's engine.
+    pub(crate) carrier_engine: ForwardStreamEngine,
+    /// When the record went away, or `None` while active.
+    pub(crate) away_since: Option<Instant>,
+    /// The listener state of a `RouterListen` record.
+    pub(crate) router_listener: Option<Arc<Mutex<RouterListenerShared>>>,
+}
+
+/// The forward records of this router.
+pub(crate) struct ForwardRecordRegistry {
+    records: Vec<ForwardRecord>,
+    next_forward_id: u64,
+    away_limit_duration: Duration,
+}
+
+impl Default for ForwardRecordRegistry {
+    fn default() -> ForwardRecordRegistry {
+        ForwardRecordRegistry::new()
+    }
+}
+
+impl ForwardRecordRegistry {
+    /// An empty registry with the production away limit.
+    #[must_use]
+    pub(crate) fn new() -> ForwardRecordRegistry {
+        ForwardRecordRegistry {
+            records: Vec::new(),
+            next_forward_id: 1,
+            away_limit_duration: FORWARD_AWAY_LIMIT_DURATION,
+        }
+    }
+
+    /// An empty registry with the given away limit. Tests pass a short one.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_with_away_limit_duration(
+        away_limit_duration: Duration,
+    ) -> ForwardRecordRegistry {
+        ForwardRecordRegistry {
+            records: Vec::new(),
+            next_forward_id: 1,
+            away_limit_duration,
+        }
+    }
+
+    /// Register one forward, or take a standing record over. The
+    /// take-over rules are the direction and listen-end match of the
+    /// plan: the same engine first, then the newest away record of the
+    /// same grant.
+    pub(crate) fn register_forward(
+        &mut self,
+        grant_token_hash: &str,
+        carrier_engine: &ForwardStreamEngine,
+        has_whole_machine_grant: bool,
+        ask: ForwardControlAskRequest,
+    ) -> ForwardControlAnswer {
+        let ForwardControlAskRequest::Register {
+            direction,
+            listen_end,
+            connect_end,
+        } = ask
+        else {
+            return ForwardControlAnswer::RegisterRefused(ForwardRegisterRefusal::InvalidListenEnd);
+        };
+        if koshi_ipc::forward_listen::is_explicit_bind(&listen_end) && !has_whole_machine_grant {
+            return ForwardControlAnswer::RegisterRefused(
+                ForwardRegisterRefusal::BindAddressNotAllowed,
+            );
+        }
+        if let Some(record_index) = self.records.iter().position(|record| {
+            record.direction == direction
+                && record.carrier_engine.is_same_engine_as(carrier_engine)
+                && is_same_listen_end(&record.bound_listen_end, &listen_end)
+        }) {
+            let record = &mut self.records[record_index];
+            record.connect_end = connect_end;
+            record.away_since = None;
+            let forward_id = record.forward_id;
+            let bound_listen_end = record.bound_listen_end.clone();
+            carrier_engine.reset_streams_of_forward(forward_id);
+            return ForwardControlAnswer::Registered {
+                forward_id,
+                bound_listen_end,
+            };
+        }
+        let away_record_index = self
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                record.direction == direction
+                    && record.grant_token_hash == grant_token_hash
+                    && record.away_since.is_some()
+                    && is_same_listen_end(&record.bound_listen_end, &listen_end)
+            })
+            .max_by_key(|(_, record)| record.away_since)
+            .map(|(record_index, _)| record_index);
+        if let Some(record_index) = away_record_index {
+            let record = &mut self.records[record_index];
+            let previous_engine = record.carrier_engine.clone();
+            record.carrier_engine = carrier_engine.clone();
+            record.connect_end = connect_end;
+            record.away_since = None;
+            if let Some(shared_listener) = &record.router_listener {
+                let signal = {
+                    let mut shared = lock_router_listener(shared_listener);
+                    shared.engine = carrier_engine.clone();
+                    shared.signal.clone()
+                };
+                signal.notify_change();
+            }
+            let forward_id = record.forward_id;
+            let bound_listen_end = record.bound_listen_end.clone();
+            previous_engine.close_all();
+            return ForwardControlAnswer::Registered {
+                forward_id,
+                bound_listen_end,
+            };
+        }
+        let forward_id = self.next_forward_id;
+        self.next_forward_id += 1;
+        let (bound_listen_end, router_listener) = match direction {
+            ForwardDirection::RouterListen => {
+                let bound_listener = match bind_forward_listen_end(&listen_end) {
+                    Ok(bound_listener) => bound_listener,
+                    Err(refusal) => {
+                        return ForwardControlAnswer::RegisterRefused(refusal);
+                    }
+                };
+                let filled_listen_end = fill_bound_listen_port(&listen_end, &bound_listener);
+                let shared_listener = Arc::new(Mutex::new(RouterListenerShared {
+                    forward_id,
+                    engine: carrier_engine.clone(),
+                    signal: ForwardListenerSignal::new(),
+                }));
+                spawn_router_accept_threads(&shared_listener, bound_listener);
+                (filled_listen_end, Some(shared_listener))
+            }
+            ForwardDirection::ViewerListen => (listen_end, None),
+        };
+        self.records.push(ForwardRecord {
+            forward_id,
+            direction,
+            bound_listen_end: bound_listen_end.clone(),
+            connect_end,
+            grant_token_hash: grant_token_hash.to_string(),
+            carrier_engine: carrier_engine.clone(),
+            away_since: None,
+            router_listener,
+        });
+        ForwardControlAnswer::Registered {
+            forward_id,
+            bound_listen_end,
+        }
+    }
+
+    /// The rows a caller with `visibility` may see. A row's
+    /// `is_carried_by_this_connection` is `true` when `asking_engine`,
+    /// the engine of the forward connection that asked, carries the
+    /// record; `None` for a control plane caller.
+    #[must_use]
+    pub(crate) fn list_forward_rows(
+        &self,
+        visibility: &ForwardRecordVisibility,
+        asking_engine: Option<&ForwardStreamEngine>,
+    ) -> Vec<ForwardRecordRow> {
+        self.records
+            .iter()
+            .filter(|record| visibility.includes(record))
+            .map(|record| ForwardRecordRow {
+                forward_id: record.forward_id,
+                direction: record.direction,
+                bound_listen_end: record.bound_listen_end.clone(),
+                connect_end: record.connect_end.clone(),
+                state: if record.away_since.is_some() {
+                    ForwardRecordState::Away
+                } else {
+                    ForwardRecordState::Active
+                },
+                is_open_to_other_machines:
+                    koshi_ipc::forward_listen::is_reachable_from_other_machines(
+                        &record.bound_listen_end,
+                    ),
+                is_carried_by_this_connection: asking_engine.is_some_and(|asking_engine| {
+                    record.carrier_engine.is_same_engine_as(asking_engine)
+                }),
+            })
+            .collect()
+    }
+
+    /// End the forwards `visibility` names: one by id, or every visible
+    /// forward with `None`. Returns the ids that ended.
+    pub(crate) fn close_forwards(
+        &mut self,
+        visibility: &ForwardRecordVisibility,
+        forward_id: Option<u64>,
+    ) -> Vec<u64> {
+        let record_indices: Vec<usize> = self
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                visibility.includes(record)
+                    && forward_id.is_none_or(|forward_id| record.forward_id == forward_id)
+            })
+            .map(|(record_index, _)| record_index)
+            .collect();
+        let mut closed_forward_ids = Vec::with_capacity(record_indices.len());
+        for record_index in record_indices.into_iter().rev() {
+            closed_forward_ids.push(self.end_record_at(record_index, true));
+        }
+        closed_forward_ids.reverse();
+        closed_forward_ids
+    }
+
+    /// Mark every record of `engine` away at `at`.
+    pub(crate) fn mark_engine_away(&mut self, engine: &ForwardStreamEngine, at: Instant) {
+        for record in &mut self.records {
+            if record.carrier_engine.is_same_engine_as(engine) {
+                record.away_since = Some(at);
+            }
+        }
+    }
+
+    /// Mark every record of `engine` active.
+    pub(crate) fn mark_engine_active(&mut self, engine: &ForwardStreamEngine) {
+        for record in &mut self.records {
+            if record.carrier_engine.is_same_engine_as(engine) {
+                record.away_since = None;
+            }
+        }
+    }
+
+    /// End every record away at or past the away limit at `now`.
+    /// Returns the ids that ended.
+    pub(crate) fn expire_away_records(&mut self, now: Instant) -> Vec<u64> {
+        let away_limit_duration = self.away_limit_duration;
+        let record_indices: Vec<usize> = self
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                record.away_since.is_some_and(|away_since| {
+                    now.saturating_duration_since(away_since) >= away_limit_duration
+                })
+            })
+            .map(|(record_index, _)| record_index)
+            .collect();
+        let mut ended_forward_ids = Vec::with_capacity(record_indices.len());
+        for record_index in record_indices.into_iter().rev() {
+            ended_forward_ids.push(self.end_record_at(record_index, true));
+        }
+        ended_forward_ids.reverse();
+        ended_forward_ids
+    }
+
+    /// End every record `engine` carries, without a notice to its
+    /// carrier: the connection is ending.
+    pub(crate) fn end_records_of_engine(&mut self, engine: &ForwardStreamEngine) {
+        let record_indices: Vec<usize> = self
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.carrier_engine.is_same_engine_as(engine))
+            .map(|(record_index, _)| record_index)
+            .collect();
+        for record_index in record_indices.into_iter().rev() {
+            self.end_record_at(record_index, false);
+        }
+    }
+
+    /// End every record of the grants whose token hashes are in
+    /// `grant_token_hashes`, without a notice to their carriers.
+    pub(crate) fn end_records_of_grants(&mut self, grant_token_hashes: &[String]) {
+        let record_indices: Vec<usize> = self
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| grant_token_hashes.contains(&record.grant_token_hash))
+            .map(|(record_index, _)| record_index)
+            .collect();
+        for record_index in record_indices.into_iter().rev() {
+            self.end_record_at(record_index, false);
+        }
+    }
+
+    /// The earliest instant at which an away record comes due.
+    #[must_use]
+    pub(crate) fn next_record_deadline(&self) -> Option<Instant> {
+        self.records
+            .iter()
+            .filter_map(|record| record.away_since)
+            .map(|away_since| away_since + self.away_limit_duration)
+            .min()
+    }
+
+    /// End the record at `record_index` and return its id. With
+    /// `notify_carrier` the carrier engine gets the record-ended frame.
+    fn end_record_at(&mut self, record_index: usize, notify_carrier: bool) -> u64 {
+        let record = self.records.remove(record_index);
+        if let Some(shared_listener) = &record.router_listener {
+            let signal = lock_router_listener(shared_listener).signal.clone();
+            signal.request_stop();
+        }
+        record.carrier_engine.end_held_forward(record.forward_id);
+        if notify_carrier {
+            record
+                .carrier_engine
+                .enqueue_control_frame(ForwardControlFrame::ForwardRecordEnded {
+                    forward_id: record.forward_id,
+                });
+        }
+        record.forward_id
+    }
+}
+
+/// Lock one router listener state, recovering a poisoned lock.
+fn lock_router_listener(
+    shared_listener: &Arc<Mutex<RouterListenerShared>>,
+) -> std::sync::MutexGuard<'_, RouterListenerShared> {
+    shared_listener
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner())
+}
+
+/// Whether two listen ends name the same place. A port-0 end names no
+/// place yet and matches nothing.
+fn is_same_listen_end(
+    first_listen_end: &ForwardListenEnd,
+    second_listen_end: &ForwardListenEnd,
+) -> bool {
+    match (first_listen_end, second_listen_end) {
+        (
+            ForwardListenEnd::Tcp {
+                bind_address: first_bind_address,
+                port: first_port,
+            },
+            ForwardListenEnd::Tcp {
+                bind_address: second_bind_address,
+                port: second_port,
+            },
+        ) => {
+            first_port == second_port
+                && *first_port != 0
+                && first_bind_address == second_bind_address
+        }
+        (
+            ForwardListenEnd::UnixSocket {
+                socket_path_names: first_names,
+            },
+            ForwardListenEnd::UnixSocket {
+                socket_path_names: second_names,
+            },
+        ) => first_names == second_names,
+        (
+            ForwardListenEnd::NamedPipe {
+                pipe_name: first_name,
+            },
+            ForwardListenEnd::NamedPipe {
+                pipe_name: second_name,
+            },
+        ) => first_name == second_name,
+        _ => false,
+    }
+}
+
+/// Spawn one accept thread per bound socket of a router listener. The
+/// threads are detached: a stop reaches them through the shared signal,
+/// and joining could wait on a connection in progress.
+fn spawn_router_accept_threads(
+    shared_listener: &Arc<Mutex<RouterListenerShared>>,
+    bound_listener: BoundForwardListener,
+) {
+    for accept_source in bound_listener.into_accept_sources() {
+        let shared_listener_for_snapshot = Arc::clone(shared_listener);
+        let snapshot = move || {
+            let shared = lock_router_listener(&shared_listener_for_snapshot);
+            if shared.signal.is_stopped() {
+                koshi_ipc::forward_listen::ForwardAcceptSnapshotOutcome::Ended
+            } else {
+                koshi_ipc::forward_listen::ForwardAcceptSnapshotOutcome::Open(
+                    koshi_ipc::forward_listen::ForwardAcceptSnapshot {
+                        engine: shared.engine.clone(),
+                        forward_id: Some(shared.forward_id),
+                    },
+                )
+            }
+        };
+        let signal = lock_router_listener(shared_listener).signal.clone();
+        let thread_builder_result = std::thread::Builder::new()
+            .name("koshi-forward-accept".to_string())
+            .spawn(move || {
+                koshi_ipc::forward_listen::run_forward_accept_loop(snapshot, accept_source, signal);
+            });
+        let _ = thread_builder_result;
+    }
+}

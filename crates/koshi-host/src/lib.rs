@@ -17,5 +17,6 @@ pub mod execute_permission;
 pub mod host_addresses;
 pub mod process_tree;
 pub mod program_path;
+pub mod socket_table;
 #[cfg(windows)]
 pub mod standard_handles;

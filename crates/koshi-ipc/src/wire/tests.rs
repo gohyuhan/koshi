@@ -817,6 +817,18 @@ fn sample_events() -> Vec<SessionEvent> {
         SessionEvent::DownloadOfferWithdrawn {
             download_id: crate::transfer::TransferId::from_bytes([1; 32]),
         },
+        SessionEvent::ForwardStartRequested {
+            forward_start_request_id: 7,
+            direction: crate::forward_stream::ForwardDirection::ViewerListen,
+            listen_end: crate::forward_stream::ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 5173,
+            },
+            connect_end: crate::forward_stream::ForwardConnectEnd::Tcp {
+                host: "localhost".to_string(),
+                port: 5173,
+            },
+        },
     ]
 }
 
@@ -849,6 +861,8 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
         RouterRequestKind::ListTokens { scope: None },
         RouterRequestKind::RemoteStatus,
         RouterRequestKind::EnableRemote,
+        RouterRequestKind::ListForwards,
+        RouterRequestKind::CloseForward { forward_id: None },
     ]
 }
 
@@ -886,6 +900,12 @@ fn sample_router_results() -> Vec<RouterResult> {
         RouterResult::RemoteEnabled {
             remote_listen_address: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
             certificate_fingerprint: String::new(),
+        },
+        RouterResult::ForwardsListed {
+            forward_rows: Vec::new(),
+        },
+        RouterResult::ForwardsClosed {
+            closed_forward_ids: Vec::new(),
         },
         RouterResult::Error(crate::protocol::IpcErrorPayload {
             code: crate::protocol::IpcErrorCode::BadToken,

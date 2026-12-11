@@ -1136,6 +1136,7 @@ fn the_command_tree_lists_exactly_the_declared_subcommands() {
         "download",
         "focus-pane",
         "focus-tab",
+        "forward",
         "input",
         "inspect",
         "keys",

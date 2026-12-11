@@ -84,6 +84,7 @@ use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 #[cfg(windows)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
@@ -112,8 +113,8 @@ use serde::Serialize;
 use widestring::{U16CStr, U16CString};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
-    DuplicateHandle, LocalFree, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
+    DuplicateHandle, LocalFree, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
@@ -142,7 +143,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, THREAD_SET_CONTEXT,
 };
 #[cfg(windows)]
-use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIo, CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::error::IpcError;
 use crate::wire::{has_exactly_json_fields, Answer};
@@ -256,18 +257,55 @@ impl Listener {
 #[cfg(windows)]
 const PIPE_BUFFER_BYTE_COUNT: u32 = 512;
 
+/// One pending overlapped connect of a pipe listener, registered while
+/// its accept thread waits in `GetOverlappedResult` so another thread
+/// can cancel it. The listening instance handle and the overlapped
+/// structure live in the accept thread's `wait_for_pipe_caller` call;
+/// the registration clears under the same lock before that call ends,
+/// and the canceller holds the lock across the cancel call, so both
+/// pointers are valid for every use.
+#[cfg(windows)]
+#[derive(Debug)]
+struct PendingPipeConnect {
+    /// The listening instance handle the connect pends on.
+    instance_handle: std::os::windows::io::RawHandle,
+    /// The accept thread's overlapped structure for the pending connect.
+    overlapped: *mut OVERLAPPED,
+}
+
+// SAFETY: the registration lock discipline above keeps both pointers
+// valid from registration until the accept thread clears it after the
+// overlapped operation completes.
+#[cfg(windows)]
+unsafe impl Send for PendingPipeConnect {}
+
+/// Whether a pipe listener stopped accepting, and the connect its accept
+/// thread waits on. One lock holds both: a stop that lands before an
+/// accept registers its connect is seen by that registration.
+#[cfg(windows)]
+#[derive(Debug, Default)]
+struct PipeAcceptState {
+    /// [`NamedPipeListener::stop_accepting`] ran: every accept after it
+    /// fails, and a connect registered after it is cancelled at once.
+    is_stopped: bool,
+    /// The connect an accept thread waits on, while one waits.
+    pending_connect: Option<PendingPipeConnect>,
+}
+
 /// The server end of a Windows named pipe. One instance at a time waits for
 /// the next caller; [`accept`](Self::accept) hands that instance out once a
 /// caller opens it and creates the instance the caller after it opens.
 #[cfg(windows)]
 #[derive(Debug)]
-struct NamedPipeListener {
+pub(crate) struct NamedPipeListener {
     /// `\\.\pipe\<socket_address>`, as Windows takes a path.
     pipe_path: U16CString,
     /// The security descriptor every instance is created with.
     access: SecurityDescriptor,
     /// The instance the next caller opens.
     listening_instance: Mutex<OwnedHandle>,
+    /// The stop flag and the pending connect a stop cancels.
+    accept_state: Mutex<PipeAcceptState>,
 }
 
 #[cfg(windows)]
@@ -279,14 +317,41 @@ impl NamedPipeListener {
     /// [`io::ErrorKind::InvalidInput`] when `socket_address` holds a NUL
     /// character. Otherwise the failure of creating the instance, which
     /// includes another process already having an instance of the pipe.
-    fn bind(socket_address: &str, access: SecurityDescriptor) -> io::Result<NamedPipeListener> {
+    pub(crate) fn bind(
+        socket_address: &str,
+        access: SecurityDescriptor,
+    ) -> io::Result<NamedPipeListener> {
         let pipe_path = format_pipe_path(socket_address)?;
         let listening_instance = create_pipe_instance(&pipe_path, &access, true)?;
         Ok(NamedPipeListener {
             pipe_path,
             access,
             listening_instance: Mutex::new(listening_instance),
+            accept_state: Mutex::new(PipeAcceptState::default()),
         })
+    }
+
+    /// Stop accepting: every accept from now on fails with
+    /// `ERROR_OPERATION_ABORTED`. The pending connect an accept thread
+    /// waits on is cancelled, and a connect an accept registers after
+    /// this call is cancelled at once, so a blocked or starting accept
+    /// ends for certain.
+    pub(crate) fn stop_accepting(&self) {
+        let mut accept_state = self
+            .accept_state
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        accept_state.is_stopped = true;
+        if let Some(pending_connect) = accept_state.pending_connect.as_ref() {
+            // SAFETY: the accept thread registered this overlapped
+            // structure and clears the registration under this same
+            // lock only after its wait on it ends, so the structure
+            // outlives this call. `CancelIoEx` marks the operation
+            // for cancellation in this process, from any thread.
+            unsafe {
+                CancelIoEx(pending_connect.instance_handle, pending_connect.overlapped);
+            }
+        }
     }
 
     /// Block until a caller opens the listening instance. Then wrap a second
@@ -302,12 +367,12 @@ impl NamedPipeListener {
     /// [`wrap_pipe_handle`], or of creating the next instance. On each one
     /// the opened instance stays the listening one, and the next call hands it
     /// out without a wait.
-    fn accept(&self) -> io::Result<socket::Stream> {
+    pub(crate) fn accept(&self) -> io::Result<socket::Stream> {
         let mut listening_instance = self
             .listening_instance
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner());
-        wait_for_pipe_caller(&listening_instance)?;
+        wait_for_pipe_caller(&listening_instance, &self.accept_state)?;
         let socket_stream = wrap_pipe_handle(listening_instance.try_clone()?)?;
         let next_instance = match create_pipe_instance(&self.pipe_path, &self.access, false) {
             Ok(next_instance) => next_instance,
@@ -464,11 +529,24 @@ fn create_pipe_instance(
 /// this call counts at once, also when it has closed its end since: Windows
 /// reports `ERROR_PIPE_CONNECTED` for the one, `ERROR_NO_DATA` for the other.
 ///
+/// A wait that starts after [`NamedPipeListener::stop_accepting`], or a
+/// connect that stop cancels, fails with `ERROR_OPERATION_ABORTED`.
+///
 /// # Errors
 /// The failure of creating the wait's event, of `ConnectNamedPipe`, or of the
 /// wait.
 #[cfg(windows)]
-fn wait_for_pipe_caller(pipe_instance: &OwnedHandle) -> io::Result<()> {
+fn wait_for_pipe_caller(
+    pipe_instance: &OwnedHandle,
+    accept_state: &Mutex<PipeAcceptState>,
+) -> io::Result<()> {
+    if accept_state
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner())
+        .is_stopped
+    {
+        return Err(io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED as i32));
+    }
     // SAFETY: `CreateEventW` accepts NULL security attributes and a NULL name.
     let connect_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if connect_event.is_null() {
@@ -495,6 +573,30 @@ fn wait_for_pipe_caller(pipe_instance: &OwnedHandle) -> io::Result<()> {
         Some(ERROR_IO_PENDING) => {}
         _ => return Err(connect_error),
     }
+    // Register the pending connect so a stop can cancel it, or cancel it
+    // here when a stop already landed. The registration clears below,
+    // after the wait ends, while this call's instance handle and
+    // overlapped structure still live.
+    {
+        let mut locked_accept_state = accept_state
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        if locked_accept_state.is_stopped {
+            // SAFETY: `pipe_instance` is open and `connect_overlapped`
+            // belongs to its pending connect, which the wait below ends.
+            unsafe {
+                CancelIoEx(
+                    pipe_instance.as_raw_handle(),
+                    std::ptr::addr_of_mut!(connect_overlapped),
+                );
+            }
+        } else {
+            locked_accept_state.pending_connect = Some(PendingPipeConnect {
+                instance_handle: pipe_instance.as_raw_handle(),
+                overlapped: std::ptr::addr_of_mut!(connect_overlapped),
+            });
+        }
+    }
     let mut transferred_byte_count: u32 = 0;
     // SAFETY: `connect_overlapped` belongs to the pending connect, and
     // `transferred_byte_count` is a writable `u32`.
@@ -506,6 +608,18 @@ fn wait_for_pipe_caller(pipe_instance: &OwnedHandle) -> io::Result<()> {
             1,
         )
     } != 0;
+    {
+        let mut locked_accept_state = accept_state
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        if locked_accept_state
+            .pending_connect
+            .as_ref()
+            .is_some_and(|pending| pending.overlapped == std::ptr::addr_of_mut!(connect_overlapped))
+        {
+            locked_accept_state.pending_connect = None;
+        }
+    }
     if !is_connected {
         return Err(io::Error::last_os_error());
     }
@@ -538,6 +652,161 @@ pub fn connect_tcp_stream(
     let stream = TcpStream::connect_timeout(socket_address, connect_timeout_duration)?;
     stream.peer_addr()?;
     Ok(stream)
+}
+
+/// How long a dial waits on one address before it also dials the next one:
+/// 250 ms, the connection attempt delay RFC 8305 section 5 recommends.
+pub const CONNECTION_ATTEMPT_DELAY_DURATION: Duration = Duration::from_millis(250);
+
+/// Connect to the first of `resolved_server_addresses` that accepts before
+/// `deadline`, and hand back that socket with the address it reached.
+///
+/// The addresses are dialled in the order RFC 8305 section 4 gives: the family
+/// of the first address first, then the two families taking turns. Each dial
+/// runs on its own thread. The next dial starts when the one before it fails,
+/// or [`CONNECTION_ATTEMPT_DELAY_DURATION`] after it started, whichever comes
+/// first, and every dial already started keeps running. The first socket that
+/// connects is handed back with `TCP_NODELAY` set: each write goes out at
+/// once, without waiting for the peer to acknowledge the write before it
+/// (Nagle's algorithm). A socket that connects after it is closed.
+///
+/// Example: `laptop.example:7654` gives `[2001:db8::20]:7654` and
+/// `192.0.2.20:7654`, and nothing answers on IPv6. The IPv4 dial starts
+/// 250 ms in and connects, while the IPv6 dial still waits.
+///
+/// `server_address` names the target in the errors.
+/// `resolved_server_addresses` holds at least one address.
+///
+/// # Errors
+/// [`IpcError::ConnectTimedOut`] when no time is left before the first dial,
+/// or when no dial connected by `deadline`. When every dial failed before
+/// `deadline`, the failure of the dial to the first address:
+/// [`IpcError::ConnectRefused`] for a refused connection,
+/// [`IpcError::ConnectTimedOut`] for a connect the operating system timed out,
+/// and [`IpcError::Transport`] naming any other failure. A socket that
+/// connected and refuses `TCP_NODELAY` is [`IpcError::Transport`] naming
+/// that refusal.
+pub fn connect_first_reachable_address(
+    server_address: &str,
+    resolved_server_addresses: Vec<SocketAddr>,
+    deadline: Instant,
+) -> Result<(TcpStream, SocketAddr), IpcError> {
+    let dial_addresses = order_addresses_by_family(resolved_server_addresses);
+    let (dial_result_sender, dial_result_receiver) = mpsc::channel();
+    let mut next_dial_index = 0;
+    let mut running_dial_count = 0;
+    let mut next_dial_at = Instant::now();
+    let mut first_address_failure: Option<io::Error> = None;
+    loop {
+        let current_time = Instant::now();
+        let remaining_duration = deadline.saturating_duration_since(current_time);
+        if remaining_duration.is_zero() {
+            return Err(IpcError::ConnectTimedOut {
+                server_address: server_address.to_string(),
+            });
+        }
+        if next_dial_index < dial_addresses.len() && current_time >= next_dial_at {
+            let dial_address = dial_addresses[next_dial_index];
+            let dial_index = next_dial_index;
+            let thread_dial_result_sender = dial_result_sender.clone();
+            let dial_thread = std::thread::Builder::new()
+                .name("koshi-dial".to_string())
+                .spawn(move || {
+                    let dial_result = connect_tcp_stream(&dial_address, remaining_duration);
+                    let _ = thread_dial_result_sender.send((dial_index, dial_address, dial_result));
+                });
+            if let Err(thread_start_error) = dial_thread {
+                let _ =
+                    dial_result_sender.send((dial_index, dial_address, Err(thread_start_error)));
+            }
+            running_dial_count += 1;
+            next_dial_index += 1;
+            next_dial_at = current_time + CONNECTION_ATTEMPT_DELAY_DURATION;
+            continue;
+        }
+        if running_dial_count == 0 {
+            let first_address_error =
+                first_address_failure.expect("the dial to the first address failed");
+            return Err(convert_dial_error(server_address, &first_address_error));
+        }
+        let wait_until = if next_dial_index < dial_addresses.len() {
+            next_dial_at.min(deadline)
+        } else {
+            deadline
+        };
+        match dial_result_receiver.recv_timeout(wait_until.saturating_duration_since(current_time))
+        {
+            Ok((_, dial_address, Ok(socket))) => {
+                socket.set_nodelay(true).map_err(|nodelay_error| {
+                    IpcError::Transport {
+                        error_detail: format!(
+                            "the connection to {server_address} refused TCP_NODELAY: {nodelay_error}"
+                        ),
+                    }
+                })?;
+                return Ok((socket, dial_address));
+            }
+            Ok((dial_index, _, Err(dial_error))) => {
+                running_dial_count -= 1;
+                next_dial_at = Instant::now();
+                if dial_index == 0 {
+                    first_address_failure = Some(dial_error);
+                }
+            }
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+        }
+    }
+}
+
+/// The error a failed dial to `server_address` gives, from `dial_error`:
+/// [`IpcError::ConnectRefused`] for a refused connection,
+/// [`IpcError::ConnectTimedOut`] for a connect the operating system timed out,
+/// and [`IpcError::Transport`] naming any other failure.
+fn convert_dial_error(server_address: &str, dial_error: &io::Error) -> IpcError {
+    match dial_error.kind() {
+        io::ErrorKind::ConnectionRefused => IpcError::ConnectRefused {
+            server_address: server_address.to_string(),
+        },
+        io::ErrorKind::TimedOut => IpcError::ConnectTimedOut {
+            server_address: server_address.to_string(),
+        },
+        _ => IpcError::Transport {
+            error_detail: format!("{server_address} could not be reached: {dial_error}"),
+        },
+    }
+}
+
+/// `resolved_server_addresses` in the order a dial tries them, as RFC 8305
+/// section 4 orders them: the family of the first address first, then the two
+/// families taking turns, each family in the order the lookup gave.
+///
+/// Example: `[2001:db8::1, 2001:db8::2, 192.0.2.1, 192.0.2.2]` (each with
+/// its port) gives `[2001:db8::1, 192.0.2.1, 2001:db8::2, 192.0.2.2]`.
+pub(crate) fn order_addresses_by_family(
+    resolved_server_addresses: Vec<SocketAddr>,
+) -> Vec<SocketAddr> {
+    let Some(first_address) = resolved_server_addresses.first() else {
+        return Vec::new();
+    };
+    let is_first_family_ipv6 = first_address.is_ipv6();
+    let (first_family_addresses, other_family_addresses): (Vec<SocketAddr>, Vec<SocketAddr>) =
+        resolved_server_addresses
+            .into_iter()
+            .partition(|resolved_server_address| {
+                resolved_server_address.is_ipv6() == is_first_family_ipv6
+            });
+    let mut first_family_iterator = first_family_addresses.into_iter();
+    let mut other_family_iterator = other_family_addresses.into_iter();
+    let mut ordered_addresses = Vec::new();
+    loop {
+        let first_family_address = first_family_iterator.next();
+        let other_family_address = other_family_iterator.next();
+        if first_family_address.is_none() && other_family_address.is_none() {
+            return ordered_addresses;
+        }
+        ordered_addresses.extend(first_family_address);
+        ordered_addresses.extend(other_family_address);
+    }
 }
 
 /// Connect a caller end to the named pipe `\\.\pipe\<pipe_name>`, waiting
@@ -2945,6 +3214,19 @@ unsafe fn get_owner_sid_from_token_buffer(token_buffer: &[u64]) -> PSID {
 ///
 /// [sddl]:
 /// https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format
+/// Bind one named pipe listener that admits the current user's
+/// account alone, for a forward listen end.
+///
+/// # Errors
+/// The failure of reading this process's user, or of creating the
+/// pipe instance, such as another process already holding the pipe.
+#[cfg(windows)]
+pub(crate) fn bind_forward_pipe_listener(pipe_name: &str) -> io::Result<NamedPipeListener> {
+    let access =
+        build_pipe_access().map_err(|ipc_error| io::Error::other(ipc_error.to_string()))?;
+    NamedPipeListener::bind(pipe_name, access)
+}
+
 #[cfg(windows)]
 fn build_pipe_access() -> Result<SecurityDescriptor, IpcError> {
     // SAFETY: `GetCurrentProcess` takes no arguments and gives a pseudo

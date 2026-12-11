@@ -17,6 +17,7 @@
 
 use std::io;
 use std::net::TcpListener;
+use std::sync::mpsc;
 
 use koshi_core::ids::SessionId;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
@@ -29,7 +30,10 @@ use crate::remote_wire::{
     open_remote_connection, RemoteClientFrame, RemoteServerFrame, RemoteSessionRow,
     MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
-use crate::transport::{build_frame_halves, Deadlined};
+use crate::transport::{
+    build_frame_halves, connect_first_reachable_address, order_addresses_by_family, Deadlined,
+    CONNECTION_ATTEMPT_DELAY_DURATION,
+};
 
 /// How long a loopback handshake and the frames after it have to finish: 10
 /// seconds.

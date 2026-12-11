@@ -3677,6 +3677,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         remote_link_timeout_ms: 30_000,
         paste_upload: build_test_paste_upload(),
         pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
+        forward_carrier: None,
     }
 }
 
@@ -3710,6 +3711,7 @@ fn build_test_control_socket() -> TestControlSocket {
             remote_link_timeout_ms: 30_000,
             paste_upload: build_test_paste_upload(),
             pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
+            forward_carrier: None,
         },
     }
 }
@@ -12789,6 +12791,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         remote_link_timeout_ms: 30_000,
         paste_upload: build_test_paste_upload(),
         pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
+        forward_carrier: None,
     };
     let quit_started_at = Instant::now();
 

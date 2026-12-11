@@ -8,6 +8,7 @@ license.workspace = true
 base64.workspace = true
 fs4.workspace = true
 koshi-config.workspace = true
+koshi-host.workspace = true
 koshi-core.workspace = true
 koshi-input.workspace = true
 koshi-ipc.workspace = true

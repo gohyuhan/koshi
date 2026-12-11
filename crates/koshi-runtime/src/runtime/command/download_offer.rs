@@ -710,7 +710,7 @@ impl Server {
 
     /// The label of the client `client_id` as a session of this server holds
     /// it, or its id when no session holds it.
-    fn format_client_label(&self, client_id: ClientId) -> String {
+    pub(crate) fn format_client_label(&self, client_id: ClientId) -> String {
         self.get_session_for_client(client_id)
             .and_then(|session| session.clients.get_client_by_id(client_id))
             .map_or_else(

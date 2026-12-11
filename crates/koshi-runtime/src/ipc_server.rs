@@ -72,6 +72,7 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
+use koshi_core::client::ClientOrigin;
 use koshi_core::command::{CommandEnvelope, CommandSource};
 use koshi_core::constant::{
     compute_heartbeat_interval, HIGHEST_MAX_FRAMES_PER_SECOND, LOWEST_MAX_FRAMES_PER_SECOND,
@@ -141,6 +142,17 @@ const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// connection from another machine or from another user of this machine.
 const CLIPBOARD_COPY_ORIGIN_REFUSAL: &str =
     "a pane clipboard copy must come from this machine and this user";
+
+/// The sentence that refuses a forward start on a connection from another
+/// machine or from another user of this machine.
+const FORWARD_START_ORIGIN_REFUSAL: &str =
+    "a forward start must come from a pane program of this machine and this user";
+
+/// The sentence that refuses a pane port list on a connection from another
+/// user of this machine, or from another machine without a whole-machine
+/// grant.
+const PANE_PORT_LIST_ORIGIN_REFUSAL: &str =
+    "listing the ports of a pane needs this user on this machine or a whole-machine grant";
 
 /// The sentence that refuses, with [`IpcErrorCode::Restarting`], a request
 /// read while the session replaces its process image.
@@ -1202,6 +1214,8 @@ fn serve_connection(
             ),
             uncommitted_request_kind @ (IpcRequestKind::SubmitCommand { .. }
             | IpcRequestKind::RunClientAction { .. }
+            | IpcRequestKind::StartForward { .. }
+            | IpcRequestKind::ListPaneListeningPorts { .. }
             | IpcRequestKind::Attach { .. }
             | IpcRequestKind::ClipboardCopy { .. }
             | IpcRequestKind::OfferDownload { .. }
@@ -1276,8 +1290,37 @@ fn serve_connection(
                         },
                     }
                 }
+                IpcRequestKind::StartForward { .. }
+                    if handshake.get_client_origin()
+                        != (ClientOrigin::Local { is_same_user: true }) =>
+                {
+                    IpcResponse {
+                        request_id,
+                        answer_result: IpcResult::ForwardRefused {
+                            message: FORWARD_START_ORIGIN_REFUSAL.to_owned(),
+                        },
+                    }
+                }
+                IpcRequestKind::ListPaneListeningPorts { .. }
+                    if !matches!(
+                        handshake.get_client_origin(),
+                        ClientOrigin::Local { is_same_user: true }
+                            | ClientOrigin::Remote {
+                                has_whole_machine_grant: true
+                            }
+                    ) =>
+                {
+                    IpcResponse {
+                        request_id,
+                        answer_result: IpcResult::ForwardRefused {
+                            message: PANE_PORT_LIST_ORIGIN_REFUSAL.to_owned(),
+                        },
+                    }
+                }
                 preparable_request_kind @ (IpcRequestKind::SubmitCommand { .. }
                 | IpcRequestKind::RunClientAction { .. }
+                | IpcRequestKind::StartForward { .. }
+                | IpcRequestKind::ListPaneListeningPorts { .. }
                 | IpcRequestKind::Attach { .. }
                 | IpcRequestKind::OfferDownload { .. }
                 | IpcRequestKind::Restart) => {
@@ -1358,6 +1401,52 @@ fn serve_connection(
                 );
                 // No dispatcher left, or a refusal while the session restarts:
                 // the connection ends.
+                let Some(answer_result) = dispatch_response else {
+                    return;
+                };
+                IpcResponse {
+                    request_id,
+                    answer_result,
+                }
+            }
+            IpcRequestKind::StartForward {
+                pane_id,
+                direction,
+                listen_end,
+                connect_end,
+            } => {
+                let dispatch_response = request_dispatcher_response(
+                    &served_connection.intake,
+                    inbox_sender,
+                    &mut connection,
+                    request_id,
+                    |response_sender| RuntimeEvent::IpcForwardStart {
+                        pane_id,
+                        direction,
+                        listen_end,
+                        connect_end,
+                        response_sender,
+                    },
+                );
+                let Some(answer_result) = dispatch_response else {
+                    return;
+                };
+                IpcResponse {
+                    request_id,
+                    answer_result,
+                }
+            }
+            IpcRequestKind::ListPaneListeningPorts { pane_id } => {
+                let dispatch_response = request_dispatcher_response(
+                    &served_connection.intake,
+                    inbox_sender,
+                    &mut connection,
+                    request_id,
+                    |response_sender| RuntimeEvent::IpcListPaneListeningPorts {
+                        pane_id,
+                        response_sender,
+                    },
+                );
                 let Some(answer_result) = dispatch_response else {
                     return;
                 };
@@ -1545,6 +1634,7 @@ fn serve_connection(
             | IpcRequestKind::AttachAnswerReceived
             | IpcRequestKind::PaintedUpdate { .. }
             | IpcRequestKind::ClientActionAnswer { .. }
+            | IpcRequestKind::ForwardStartAnswer { .. }
             | IpcRequestKind::DeclineDownload { .. } => return,
             IpcRequestKind::OfferDownload {
                 download_id,
@@ -2519,6 +2609,14 @@ fn stream_events(
                 client_action_request_id,
                 refusal,
             },
+            IpcRequestKind::ForwardStartAnswer {
+                forward_start_request_id,
+                outcome,
+            } => RuntimeEvent::ForwardStartAnswer {
+                client_id,
+                forward_start_request_id,
+                outcome,
+            },
             IpcRequestKind::DeclineDownload {
                 download_id,
                 receive_failure,
@@ -2557,6 +2655,8 @@ fn stream_events(
             | IpcRequestKind::ClipboardCopyPart { .. }
             | IpcRequestKind::ClipboardCopy { .. }
             | IpcRequestKind::RunClientAction { .. }
+            | IpcRequestKind::StartForward { .. }
+            | IpcRequestKind::ListPaneListeningPorts { .. }
             | IpcRequestKind::OpenUpload { .. }
             | IpcRequestKind::OfferDownload { .. }
             | IpcRequestKind::OpenDownload { .. }

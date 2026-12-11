@@ -3,7 +3,9 @@
 use std::time::{Duration, Instant};
 
 use super::*;
-use koshi_ipc::forward_stream::{ForwardStreamEngine, ForwardStreamRole};
+use koshi_ipc::forward_stream::{
+    ForwardConnectEnd, ForwardStreamEngine, ForwardStreamRole, StreamRefusal,
+};
 
 /// One away entry with the given hashes and engine.
 fn build_away_entry(
@@ -16,7 +18,7 @@ fn build_away_entry(
         grant_token_hash: grant_token_hash.to_string(),
         current_resume_token_hash: current_resume_token_hash.to_string(),
         previous_resume_token_hash: previous_resume_token_hash.map(str::to_string),
-        engine: ForwardStreamEngine::new(ForwardStreamRole::Router, None),
+        engine: ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end),
         went_away_at,
     }
 }
@@ -219,4 +221,381 @@ fn a_unix_socket_end_at_a_missing_path_is_not_found() {
         }),
         StreamRefusal::NotFound
     );
+}
+
+use koshi_ipc::forward_stream::{
+    ForwardControlAnswer, ForwardControlAskRequest, ForwardDirection, ForwardListenEnd,
+    ForwardRecordState,
+};
+
+/// One register ask for a viewer listener on `port` to `connect_port`.
+fn build_register_ask(
+    direction: ForwardDirection,
+    listen_end: ForwardListenEnd,
+    connect_port: u16,
+) -> ForwardControlAskRequest {
+    ForwardControlAskRequest::Register {
+        direction,
+        listen_end,
+        connect_end: ForwardConnectEnd::Tcp {
+            host: "localhost".to_string(),
+            port: connect_port,
+        },
+    }
+}
+
+/// A loopback TCP listen end on `port`.
+fn loopback_listen_end(port: u16) -> ForwardListenEnd {
+    ForwardListenEnd::Tcp {
+        bind_address: None,
+        port,
+    }
+}
+
+#[test]
+fn a_registered_forward_lists_in_its_grant_only() {
+    let mut registry = ForwardRecordRegistry::new();
+    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let answer = registry.register_forward(
+        "grant-a",
+        &engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(5173),
+            5173,
+        ),
+    );
+    assert_eq!(
+        answer,
+        ForwardControlAnswer::Registered {
+            forward_id: 1,
+            bound_listen_end: loopback_listen_end(5173),
+        }
+    );
+    let grant_a_rows =
+        registry.list_forward_rows(&ForwardRecordVisibility::Grant("grant-a".to_string()), None);
+    assert_eq!(grant_a_rows.len(), 1);
+    assert_eq!(grant_a_rows[0].forward_id, 1);
+    assert_eq!(grant_a_rows[0].state, ForwardRecordState::Active);
+    assert!(!grant_a_rows[0].is_open_to_other_machines);
+    assert!(registry
+        .list_forward_rows(&ForwardRecordVisibility::Grant("grant-b".to_string()), None)
+        .is_empty());
+    assert_eq!(
+        registry
+            .list_forward_rows(&ForwardRecordVisibility::All, None)
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn registering_the_same_listen_end_takes_the_own_record_over() {
+    let mut registry = ForwardRecordRegistry::new();
+    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    registry.register_forward(
+        "grant-a",
+        &engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(5173),
+            5173,
+        ),
+    );
+    let answer = registry.register_forward(
+        "grant-a",
+        &engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(5173),
+            3000,
+        ),
+    );
+    assert_eq!(
+        answer,
+        ForwardControlAnswer::Registered {
+            forward_id: 1,
+            bound_listen_end: loopback_listen_end(5173),
+        }
+    );
+    let rows = registry.list_forward_rows(&ForwardRecordVisibility::All, None);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].connect_end,
+        ForwardConnectEnd::Tcp {
+            host: "localhost".to_string(),
+            port: 3000,
+        }
+    );
+}
+
+#[test]
+fn an_away_record_is_taken_over_by_the_same_grant_newest_first() {
+    let mut registry = ForwardRecordRegistry::new();
+    let first_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let second_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    registry.register_forward(
+        "grant-a",
+        &first_engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(3000),
+            3000,
+        ),
+    );
+    // A second live viewer record with the same listen-end text stands
+    // beside it: a different machine holds that place.
+    registry.register_forward(
+        "grant-a",
+        &second_engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(3000),
+            3000,
+        ),
+    );
+    let went_away_at = Instant::now();
+    registry.mark_engine_away(&first_engine, went_away_at);
+    registry.mark_engine_away(&second_engine, went_away_at + Duration::from_secs(60));
+    let third_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let answer = registry.register_forward(
+        "grant-a",
+        &third_engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(3000),
+            3000,
+        ),
+    );
+    assert_eq!(
+        answer,
+        ForwardControlAnswer::Registered {
+            forward_id: 2,
+            bound_listen_end: loopback_listen_end(3000),
+        }
+    );
+    let rows = registry.list_forward_rows(&ForwardRecordVisibility::All, None);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].state, ForwardRecordState::Away);
+    assert_eq!(rows[1].state, ForwardRecordState::Active);
+}
+
+#[test]
+fn another_grants_registration_never_takes_a_record_over() {
+    let mut registry = ForwardRecordRegistry::new();
+    let first_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let first_answer = registry.register_forward(
+        "grant-a",
+        &first_engine,
+        true,
+        build_register_ask(ForwardDirection::RouterListen, loopback_listen_end(0), 3000),
+    );
+    let ForwardControlAnswer::Registered {
+        bound_listen_end, ..
+    } = first_answer
+    else {
+        panic!("the first registration stands");
+    };
+    registry.mark_engine_away(&first_engine, Instant::now());
+    let second_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let second_answer = registry.register_forward(
+        "grant-b",
+        &second_engine,
+        true,
+        build_register_ask(ForwardDirection::RouterListen, bound_listen_end, 3000),
+    );
+    assert!(
+        matches!(
+            second_answer,
+            ForwardControlAnswer::RegisterRefused(
+                koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPortTaken { .. }
+            )
+        ),
+        "expected a taken-port refusal, got {second_answer:?}"
+    );
+    let rows_b =
+        registry.list_forward_rows(&ForwardRecordVisibility::Grant("grant-b".to_string()), None);
+    assert!(rows_b.is_empty());
+}
+
+#[test]
+fn an_explicit_bind_without_a_whole_machine_grant_is_refused() {
+    let mut registry = ForwardRecordRegistry::new();
+    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let answer = registry.register_forward(
+        "grant-a",
+        &engine,
+        false,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            ForwardListenEnd::Tcp {
+                bind_address: Some("*".to_string()),
+                port: 3000,
+            },
+            3000,
+        ),
+    );
+    assert_eq!(
+        answer,
+        ForwardControlAnswer::RegisterRefused(
+            koshi_ipc::forward_stream::ForwardRegisterRefusal::BindAddressNotAllowed
+        )
+    );
+}
+
+#[test]
+fn an_away_record_ends_at_the_away_limit() {
+    let mut registry = ForwardRecordRegistry::new_with_away_limit_duration(Duration::from_secs(10));
+    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    registry.register_forward(
+        "grant-a",
+        &engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(5173),
+            5173,
+        ),
+    );
+    let went_away_at = Instant::now();
+    registry.mark_engine_away(&engine, went_away_at);
+    assert!(registry
+        .expire_away_records(went_away_at + Duration::from_secs(9))
+        .is_empty());
+    assert_eq!(
+        registry
+            .list_forward_rows(&ForwardRecordVisibility::All, None)
+            .len(),
+        1
+    );
+    assert_eq!(
+        registry.expire_away_records(went_away_at + Duration::from_secs(10)),
+        vec![1]
+    );
+    assert!(registry
+        .list_forward_rows(&ForwardRecordVisibility::All, None)
+        .is_empty());
+}
+
+#[test]
+fn closing_forwards_ends_only_visible_records() {
+    let mut registry = ForwardRecordRegistry::new();
+    let first_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let second_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    registry.register_forward(
+        "grant-a",
+        &first_engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(5173),
+            5173,
+        ),
+    );
+    registry.register_forward(
+        "grant-b",
+        &second_engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(3000),
+            3000,
+        ),
+    );
+    assert!(registry
+        .close_forwards(
+            &ForwardRecordVisibility::Grant("grant-a".to_string()),
+            Some(2)
+        )
+        .is_empty());
+    assert_eq!(
+        registry.close_forwards(
+            &ForwardRecordVisibility::Grant("grant-a".to_string()),
+            Some(1)
+        ),
+        vec![1]
+    );
+    assert_eq!(
+        registry.close_forwards(&ForwardRecordVisibility::Grant("grant-b".to_string()), None),
+        vec![2]
+    );
+    assert!(registry
+        .list_forward_rows(&ForwardRecordVisibility::All, None)
+        .is_empty());
+}
+
+#[test]
+fn ending_an_engines_records_removes_only_its_records() {
+    let mut registry = ForwardRecordRegistry::new();
+    let first_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let second_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    registry.register_forward(
+        "grant-a",
+        &first_engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(5173),
+            5173,
+        ),
+    );
+    registry.register_forward(
+        "grant-a",
+        &second_engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(3000),
+            3000,
+        ),
+    );
+    registry.end_records_of_engine(&first_engine);
+    let rows = registry.list_forward_rows(&ForwardRecordVisibility::All, None);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].forward_id, 2);
+}
+
+#[test]
+fn a_listed_row_is_marked_carried_only_for_the_engine_that_carries_it() {
+    let mut registry = ForwardRecordRegistry::new();
+    let first_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let second_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    registry.register_forward(
+        "grant-a",
+        &first_engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(5173),
+            5173,
+        ),
+    );
+    registry.register_forward(
+        "grant-a",
+        &second_engine,
+        true,
+        build_register_ask(
+            ForwardDirection::ViewerListen,
+            loopback_listen_end(3000),
+            3000,
+        ),
+    );
+    let carried_flags: Vec<(u64, bool)> = registry
+        .list_forward_rows(&ForwardRecordVisibility::All, Some(&first_engine))
+        .iter()
+        .map(|row| (row.forward_id, row.is_carried_by_this_connection))
+        .collect();
+    assert_eq!(carried_flags, vec![(1, true), (2, false)]);
+    let control_plane_flags: Vec<(u64, bool)> = registry
+        .list_forward_rows(&ForwardRecordVisibility::All, None)
+        .iter()
+        .map(|row| (row.forward_id, row.is_carried_by_this_connection))
+        .collect();
+    assert_eq!(control_plane_flags, vec![(1, false), (2, false)]);
 }

@@ -12,6 +12,7 @@ use koshi::cli::{
 use koshi::config_command;
 use koshi::doctor;
 use koshi::file_transfer;
+use koshi::forward_cmd;
 use koshi::keymap::{self, KeymapView};
 use koshi::output;
 use koshi::remote_cmd;
@@ -143,8 +144,8 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     let is_action_verb = cli.command.as_ref().is_some_and(CliCommand::is_action_verb);
 
     // `--remote` runs with `attach`, with `list-sessions`, with `download`,
-    // with `upload`, and with an action verb. Every other verb, `--headless`,
-    // and a bare `koshi --remote <server>` are refused.
+    // with `upload`, with `forward`, and with an action verb. Every other
+    // verb, `--headless`, and a bare `koshi --remote <server>` are refused.
     if cli.remote_server_reference.is_some()
         && !is_action_verb
         && !matches!(
@@ -153,11 +154,12 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
                 | Some(CliCommand::ListSessions { .. })
                 | Some(CliCommand::Download { .. })
                 | Some(CliCommand::Upload { .. })
+                | Some(CliCommand::Forward { .. })
         )
     {
         return Err(CliError::InvalidArgs {
             detail: "--remote works with `attach`, `list-sessions`, `download`, `upload`, \
-                     and the action verbs, such as `koshi attach --remote <server>`"
+                     `forward`, and the action verbs, such as `koshi attach --remote <server>`"
                 .to_string(),
         });
     }
@@ -237,6 +239,22 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         // Every remote verb reads or writes the saved-server store on this
         // machine. It opens no connection and asks no running koshi.
         return remote_cmd::run_remote_command(command);
+    }
+
+    if let Some(CliCommand::Forward {
+        local_specs,
+        remote_specs,
+        session_reference,
+        command,
+    }) = &cli.command
+    {
+        return forward_cmd::run_forward_command(
+            local_specs,
+            remote_specs,
+            cli.remote_server_reference.as_deref(),
+            session_reference.as_ref(),
+            command.as_ref(),
+        );
     }
 
     if let Some(CliCommand::Download {

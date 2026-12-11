@@ -241,6 +241,33 @@ impl Server {
                 client_action_request_id,
                 refusal,
             } => self.answer_client_action(client_id, client_action_request_id, refusal),
+            RuntimeEvent::IpcForwardStart {
+                pane_id,
+                direction,
+                listen_end,
+                connect_end,
+                response_sender,
+            } => {
+                self.start_forward_on_receiving_client(
+                    pane_id,
+                    direction,
+                    listen_end,
+                    connect_end,
+                    response_sender,
+                );
+            }
+            RuntimeEvent::ForwardStartAnswer {
+                client_id,
+                forward_start_request_id,
+                outcome,
+            } => self.answer_forward_start(client_id, forward_start_request_id, outcome),
+            RuntimeEvent::IpcListPaneListeningPorts {
+                pane_id,
+                response_sender,
+            } => {
+                let answer = self.list_pane_listening_ports(pane_id);
+                let _ = response_sender.send(answer);
+            }
             RuntimeEvent::IpcOfferDownload {
                 download_offer_request,
             } => self.offer_download(*download_offer_request),

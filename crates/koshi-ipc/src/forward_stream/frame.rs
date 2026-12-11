@@ -39,24 +39,31 @@ pub const FORWARD_LINK_SILENCE_LIMIT_DURATION: Duration = Duration::from_secs(20
 /// One JSON control frame of a forward connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForwardControlFrame {
-    /// Opens one stream to the named end. Viewer to router only.
+    /// Opens one stream of a forward record. Sent by the side that
+    /// listens for the record and accepted the connection: the viewer
+    /// opens odd identifiers, the router opens even ones. The receiving
+    /// side connects the end the record holds; a record it does not hold
+    /// as the connecting side is refused with
+    /// [`StreamRefusal::UnknownForward`].
     OpenStream {
-        /// The stream identifier the viewer opened. Odd, increasing, never
-        /// reused on one connection.
+        /// The stream identifier the opening side chose. Never reused
+        /// on one connection.
         stream_id: u32,
-        /// The end on the router's machine the stream connects to.
-        connect_end: ForwardConnectEnd,
+        /// The forward record the stream belongs to.
+        forward_id: u64,
     },
-    /// The router connected the stream's end. Router to viewer only.
+    /// The side that connects the end connected it. Sent by the side
+    /// that received the open.
     StreamOpened {
-        /// The stream the router opened.
+        /// The stream whose end connected.
         stream_id: u32,
     },
-    /// The router could not connect the stream's end. Router to viewer only.
+    /// The side that connects the end could not connect it. Sent by
+    /// the side that received the open.
     StreamRefused {
-        /// The stream the router refused.
+        /// The stream whose end did not connect.
         stream_id: u32,
-        /// Why the router refused the stream.
+        /// Why the connecting side refused the stream.
         stream_refusal: StreamRefusal,
     },
     /// The sender wrote that many bytes of the stream, in total, to its own
@@ -85,35 +92,76 @@ pub enum ForwardControlFrame {
     /// The viewer ends the connection on purpose. The router ends every
     /// stream and forgets the resume token. Viewer to router only.
     Goodbye,
+    /// Ask the router to register one forward record. Viewer to router
+    /// only.
+    RegisterForward {
+        /// The number the answer carries.
+        registration_id: u64,
+        /// Which machine listens.
+        direction: ForwardDirection,
+        /// The listen end the record holds.
+        listen_end: ForwardListenEnd,
+        /// The end a connection through the forward connects to.
+        connect_end: ForwardConnectEnd,
+    },
+    /// The router registered the forward. Router to viewer only.
+    ForwardRegistered {
+        /// The number the ask carried.
+        registration_id: u64,
+        /// The record's id.
+        forward_id: u64,
+        /// The listen end with its bound port filled in.
+        bound_listen_end: ForwardListenEnd,
+    },
+    /// The router refused the registration. Router to viewer only.
+    ForwardRegisterRefused {
+        /// The number the ask carried.
+        registration_id: u64,
+        /// Why the router refused.
+        refusal: ForwardRegisterRefusal,
+    },
+    /// Ask the router for the forward records the caller may see.
+    /// Viewer to router only.
+    ListForwards {
+        /// The number the answer carries.
+        request_id: u64,
+    },
+    /// The records the caller may see. Router to viewer only.
+    ForwardList {
+        /// The number the ask carried.
+        request_id: u64,
+        /// One row per record.
+        forward_rows: Vec<ForwardRecordRow>,
+    },
+    /// Ask the router to end one forward, or every forward the caller
+    /// may end when `forward_id` is `None`. Viewer to router only.
+    CloseForward {
+        /// The number the answer carries.
+        request_id: u64,
+        /// The forward to end, or `None` for every visible forward.
+        forward_id: Option<u64>,
+    },
+    /// The forwards that ended. Router to viewer only.
+    ForwardClosed {
+        /// The number the ask carried.
+        request_id: u64,
+        /// The ids that ended.
+        closed_forward_ids: Vec<u64>,
+    },
+    /// One forward record ended while its carrying connection stands.
+    /// Router to viewer only.
+    ForwardRecordEnded {
+        /// The record that ended.
+        forward_id: u64,
+    },
 }
 
-/// One end a stream connects to, on the router's machine. The wire names
-/// the end in no machine's own form: a path is a list of names from a root.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ForwardConnectEnd {
-    /// A TCP address on the router's machine: a host name or IP literal,
-    /// and a port.
-    Tcp {
-        /// The host name or IP literal to connect to.
-        host: String,
-        /// The port to connect to.
-        port: u16,
-    },
-    /// A Unix socket on the router's machine, as a list of names from the
-    /// root: `/run/app.sock` is `["run", "app.sock"]`. A name is never
-    /// empty, `.`, or `..`, and never holds `/` or a NUL character.
-    UnixSocket {
-        /// The socket path names, first name nearest the root.
-        socket_path_names: Vec<String>,
-    },
-    /// A named pipe on the router's machine: the part after `\\.\pipe\`.
-    NamedPipe {
-        /// The pipe name after `\\.\pipe\`.
-        pipe_name: String,
-    },
-}
+pub use koshi_core::forward::{
+    ForwardConnectEnd, ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRecordState,
+    ForwardRegisterRefusal,
+};
 
-/// Why the router refused to connect one stream's end.
+/// Why the side that connects an end refused one stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamRefusal {
     /// The end refused the connection.
@@ -126,17 +174,23 @@ pub enum StreamRefusal {
     TimedOut,
     /// The host name resolved to no address.
     HostNotFound,
-    /// The router's operating system has no such kind of end: a named pipe
-    /// on Unix, or a Unix socket on Windows.
+    /// The connecting side's operating system has no such kind of end: a
+    /// named pipe on Unix, or a Unix socket on Windows.
     EndKindNotSupported,
     /// A Unix socket name list that breaks the name rule, or a pipe name
     /// that is empty or holds a backslash or a NUL character.
     InvalidEndName,
+    /// The stream names a forward record the connection does not hold
+    /// with this side as the connecting side.
+    UnknownForward,
+    /// The connection already holds
+    /// [`MAX_STREAM_COUNT_PER_CONNECTION`] streams.
+    StreamLimitReached,
     /// Any other connect error.
     ConnectFailed,
 }
 
-/// Map one connect error to the refusal the router answers with.
+/// Map one connect error to the refusal the connecting side answers with.
 ///
 /// A host name that resolves to no address never reaches this function: the
 /// connect helper answers that case itself. On Windows, raw error codes

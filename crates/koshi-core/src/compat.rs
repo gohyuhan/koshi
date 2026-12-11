@@ -84,7 +84,13 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// The control plane: what a caller and the router speak over the router's
 /// socket.
 ///
-/// `v0.4.0` speaks 2. `v0.5.0`, `v0.6.0` and `v0.7.0` speak 3. The floor is 3.
+/// `v0.4.0` speaks 2. `v0.5.0`, `v0.6.0` and `v0.7.0` speak 3. This build
+/// speaks 4. The floor is 3.
+///
+/// Version 4 adds the `ListForwards` and `CloseForward` requests and
+/// their `ForwardsListed` and `ForwardsClosed` answers. A router
+/// speaking 3 answers them with the `UnsupportedKind` refusal, which
+/// the caller restates with both builds named.
 ///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A
@@ -101,7 +107,7 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 pub const CONTROL_PROTOCOL: Surface = Surface {
     surface_name: "control plane",
     minimum_version: 3,
-    maximum_version: 3,
+    maximum_version: 4,
     released_version: Some(3),
 };
 
@@ -154,6 +160,11 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// - The frames a forward connection carries after its `ForwardAdmitted`:
 ///   stream open, opened, and refusal frames, window grants, end-of-input
 ///   and reset frames, data frames, and the viewer's `Goodbye`.
+/// - The forward record frames a forward connection carries after its
+///   `ForwardAdmitted`: register, list and close asks and their answers,
+///   and the record-ended notice. A stream open carries the id of the
+///   forward record it belongs to, and each side opens streams: the
+///   viewer odd identifiers, the router even ones.
 ///
 /// The following frames are in 3 and not in 2:
 ///

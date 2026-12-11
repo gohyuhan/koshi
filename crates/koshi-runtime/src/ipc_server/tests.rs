@@ -9721,3 +9721,118 @@ fn an_upload_over_the_session_connection_finishes_and_names_its_final_path() {
     drop(frame_writer);
     stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
 }
+
+/// Open a connection whose Hello carries `remote_caller`, send
+/// `prepared_kind` inside a `Prepare` as request 2, and hand back the
+/// answer.
+fn exchange_prepare_as_caller(
+    directory_tag: &str,
+    remote_caller: Option<RemoteCaller>,
+    prepared_kind: IpcRequestKind,
+) -> IpcResponse {
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread, _request_reports) =
+        start_clipboard_test_server(directory_tag, 8, false);
+    let endpoint_file = load_test_endpoint_file(&runtime_directory, session_id);
+    let mut connection = connect_to_session_socket(&runtime_directory, session_id);
+    let hello_response = exchange_request(
+        &mut connection,
+        1,
+        IpcRequestKind::Hello {
+            minimum_protocol_version: MIN_PROTOCOL_VERSION,
+            maximum_protocol_version: PROTOCOL_VERSION,
+            connection_token: endpoint_file.connection_token,
+            remote_caller,
+        },
+    );
+    assert_eq!(hello_response.answer_result, build_accepted_hello_result());
+    let prepare_response = exchange_request(
+        &mut connection,
+        2,
+        IpcRequestKind::Prepare(Box::new(prepared_kind)),
+    );
+    drop(connection);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+    prepare_response
+}
+
+/// A `StartForward` for a fresh pane id.
+fn build_start_forward_request() -> IpcRequestKind {
+    IpcRequestKind::StartForward {
+        pane_id: PaneId::new(),
+        direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+        listen_end: koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+            bind_address: None,
+            port: 5173,
+        },
+        connect_end: koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+            host: "localhost".to_string(),
+            port: 5173,
+        },
+    }
+}
+
+/// A remote caller whose grant reaches the whole machine.
+fn build_whole_machine_remote_caller() -> RemoteCaller {
+    RemoteCaller {
+        has_whole_machine_grant: true,
+        ..build_test_remote_caller("bob")
+    }
+}
+
+#[test]
+fn a_forward_start_from_another_machine_is_refused_before_it_is_prepared() {
+    assert_eq!(
+        exchange_prepare_as_caller(
+            "forward-start-remote",
+            Some(build_whole_machine_remote_caller()),
+            build_start_forward_request(),
+        ),
+        IpcResponse {
+            request_id: Some(2),
+            answer_result: IpcResult::ForwardRefused {
+                message: FORWARD_START_ORIGIN_REFUSAL.to_string(),
+            },
+        }
+    );
+}
+
+#[test]
+fn a_forward_start_from_this_machine_and_user_is_prepared() {
+    assert_eq!(
+        exchange_prepare_as_caller("forward-start-local", None, build_start_forward_request()),
+        build_prepared_response(2)
+    );
+}
+
+#[test]
+fn a_pane_port_list_from_a_one_session_grant_is_refused_before_it_is_prepared() {
+    assert_eq!(
+        exchange_prepare_as_caller(
+            "port-list-one-session",
+            Some(build_test_remote_caller("bob")),
+            IpcRequestKind::ListPaneListeningPorts {
+                pane_id: PaneId::new(),
+            },
+        ),
+        IpcResponse {
+            request_id: Some(2),
+            answer_result: IpcResult::ForwardRefused {
+                message: PANE_PORT_LIST_ORIGIN_REFUSAL.to_string(),
+            },
+        }
+    );
+}
+
+#[test]
+fn a_pane_port_list_from_a_whole_machine_grant_is_prepared() {
+    assert_eq!(
+        exchange_prepare_as_caller(
+            "port-list-whole-machine",
+            Some(build_whole_machine_remote_caller()),
+            IpcRequestKind::ListPaneListeningPorts {
+                pane_id: PaneId::new(),
+            },
+        ),
+        build_prepared_response(2)
+    );
+}

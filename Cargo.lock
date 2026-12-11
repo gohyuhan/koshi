@@ -1398,6 +1398,7 @@ dependencies = [
  "koshi-client",
  "koshi-config",
  "koshi-core",
+ "koshi-host",
  "koshi-image",
  "koshi-input",
  "koshi-ipc",

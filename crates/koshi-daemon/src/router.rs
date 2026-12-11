@@ -167,7 +167,8 @@ use koshi_runtime::executable_watch::ExecutableWatch;
 use koshi_runtime::server::is_binary_runnable;
 
 use crate::forward_service::{
-    connect_forward_end, AwayForwardConnection, ForwardConnectionRegistry,
+    connect_forward_end, AwayForwardConnection, ForwardConnectionRegistry, ForwardRecordRegistry,
+    ForwardRecordVisibility,
 };
 #[cfg(unix)]
 use crate::process;
@@ -838,6 +839,8 @@ struct RemoteState {
     token_use_writer: Option<TokenUseWriter>,
     /// The forward connections that are away, by grant and resume token.
     forward_registry: ForwardConnectionRegistry,
+    /// The forward records this router holds.
+    forward_records: ForwardRecordRegistry,
 }
 
 impl RemoteState {
@@ -853,6 +856,7 @@ impl RemoteState {
     fn close_connections_for_token_hashes(&mut self, token_hashes: &[String]) {
         self.forward_registry
             .end_away_connections_for_token_hashes(token_hashes);
+        self.forward_records.end_records_of_grants(token_hashes);
         self.admitted_remote_connections
             .retain(|remote_connection| {
                 if !token_hashes.contains(&remote_connection.token_hash) {
@@ -1257,7 +1261,7 @@ impl RemoteState {
         }
         let claim_fresh_engine = || {
             let fresh_engine =
-                ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
+                ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
             fresh_engine
                 .claim_link_generation()
                 .map(|claimed_link_generation| (fresh_engine, claimed_link_generation))
@@ -1297,13 +1301,16 @@ impl RemoteState {
                     previous_resume_token_hash,
                 },
             });
+        self.forward_records.mark_engine_active(&forward_engine);
         Ok(ForwardAdmission {
             remote_connection_id,
             current_resume_token_hash,
             forward_resume_token,
-            forward_engine,
+            forward_engine: forward_engine.clone(),
             claimed_link_generation,
             has_matching_resume_entry,
+            grant_token_hash: grant_token_hash.clone(),
+            has_whole_machine_grant: true,
         })
     }
 
@@ -1330,6 +1337,7 @@ impl RemoteState {
                 })
         else {
             if !self.forward_engine_in_use(&forward_engine) {
+                self.forward_records.end_records_of_engine(&forward_engine);
                 forward_engine.close_all();
             }
             return;
@@ -1355,10 +1363,13 @@ impl RemoteState {
                     grant_token_hash: removed_connection.token_hash.clone(),
                     current_resume_token_hash,
                     previous_resume_token_hash,
-                    engine: forward_engine,
+                    engine: forward_engine.clone(),
                     went_away_at: Instant::now(),
                 });
+            self.forward_records
+                .mark_engine_away(&forward_engine, Instant::now());
         } else if !self.forward_engine_in_use(&forward_engine) {
+            self.forward_records.end_records_of_engine(&forward_engine);
             forward_engine.close_all();
         }
     }
@@ -1654,6 +1665,7 @@ pub fn run_router(
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: token_store_path.clone().and_then(TokenUseWriter::start),
         forward_registry: ForwardConnectionRegistry::new(),
+        forward_records: ForwardRecordRegistry::new(),
     };
     open_remote_listener(&mut remote_state, &executable_watch, &router_events_sender);
 
@@ -2203,6 +2215,9 @@ fn run_dispatch_loop(
         remote_state
             .forward_registry
             .expire_away_connections(Instant::now());
+        remote_state
+            .forward_records
+            .expire_away_records(Instant::now());
         let turn_started_at = Instant::now();
         advance_waiting_requests(
             runtime_directory,
@@ -2238,10 +2253,12 @@ fn run_dispatch_loop(
         #[cfg(not(unix))]
         let has_unwaited_child = false;
         let next_away_wake_at = remote_state.forward_registry.next_away_deadline();
+        let next_record_wake_at = remote_state.forward_records.next_record_deadline();
         let next_wake_at = [
             (has_unwatched_session || has_unwaited_child).then_some(next_liveness_check_at),
             find_next_waiting_request_wake_at(router_sessions, turn_started_at),
             next_away_wake_at,
+            next_record_wake_at,
         ]
         .into_iter()
         .flatten()
@@ -2249,6 +2266,7 @@ fn run_dispatch_loop(
         let received_event = if router_sessions.session_registry.is_empty()
             && !has_waiting_request
             && next_away_wake_at.is_none()
+            && next_record_wake_at.is_none()
             && !remote_state.has_live_forward_connection()
         {
             match router_events_receiver.recv_timeout(idle_timeout) {
@@ -2529,6 +2547,22 @@ fn serve_router_request(
         RouterRequestKind::EnableRemote => {
             enable_remote_access(remote_state, executable_watch, router_events_sender)
         }
+        RouterRequestKind::ListForwards => RouterResult::ForwardsListed {
+            forward_rows: remote_state
+                .forward_records
+                .list_forward_rows(&ForwardRecordVisibility::All, None),
+        },
+        RouterRequestKind::CloseForward { forward_id } => {
+            let closed_forward_ids = remote_state
+                .forward_records
+                .close_forwards(&ForwardRecordVisibility::All, forward_id);
+            match forward_id {
+                Some(forward_id) if closed_forward_ids.is_empty() => {
+                    build_refused_result(format!("no forward with id {forward_id}"))
+                }
+                _ => RouterResult::ForwardsClosed { closed_forward_ids },
+            }
+        }
     };
     let _ = response_sender.send(router_result);
 }
@@ -2643,6 +2677,45 @@ fn serve_remote_admission(
                 forward_credential,
                 forward_return,
                 remote_connection_stream,
+            ));
+        }
+        AdmissionAsk::RegisterForward {
+            grant_token_hash,
+            carrier_engine,
+            has_whole_machine_grant,
+            ask,
+            response_sender,
+        } => {
+            let _ = response_sender.send(remote_state.forward_records.register_forward(
+                &grant_token_hash,
+                &carrier_engine,
+                has_whole_machine_grant,
+                ask,
+            ));
+        }
+        AdmissionAsk::ListForwards {
+            grant_token_hash,
+            asking_engine,
+            response_sender,
+        } => {
+            let _ = response_sender.send(koshi_ipc::forward_stream::ForwardControlAnswer::Listed(
+                remote_state.forward_records.list_forward_rows(
+                    &ForwardRecordVisibility::Grant(grant_token_hash),
+                    Some(&asking_engine),
+                ),
+            ));
+        }
+        AdmissionAsk::CloseForward {
+            grant_token_hash,
+            forward_id,
+            response_sender,
+        } => {
+            let closed_forward_ids = remote_state.forward_records.close_forwards(
+                &ForwardRecordVisibility::Grant(grant_token_hash),
+                forward_id,
+            );
+            let _ = response_sender.send(koshi_ipc::forward_stream::ForwardControlAnswer::Closed(
+                closed_forward_ids,
             ));
         }
         AdmissionAsk::ForwardConnectionEnded {

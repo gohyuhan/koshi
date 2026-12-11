@@ -2,13 +2,14 @@
 //! connection. It owns the stream table under one mutex. No thread holds
 //! the lock across a socket or link call.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use super::frame::{
     build_forward_data_frame_head, decode_forward_data_frame, ForwardConnectEnd,
-    ForwardControlFrame, ForwardDataFrame, StreamRefusal, FORWARD_KEEPALIVE_INTERVAL_DURATION,
+    ForwardControlFrame, ForwardDataFrame, ForwardDirection, ForwardListenEnd,
+    ForwardRegisterRefusal, StreamRefusal, FORWARD_KEEPALIVE_INTERVAL_DURATION,
     FORWARD_LINK_SILENCE_LIMIT_DURATION, MAX_FORWARD_DATA_BYTE_COUNT,
     MAX_STREAM_COUNT_PER_CONNECTION, STREAM_RECEIVE_WINDOW_BYTE_COUNT,
 };
@@ -16,30 +17,110 @@ use super::stream_socket::{StreamSocket, StreamSocketCloser};
 use crate::remote_wire::StreamResumeCount;
 use crate::transport::{FrameReader, FrameWriter, ReceivedFrame, WorkProgress};
 
-/// Which side of a forward connection the engine serves.
+/// Which side of a forward connection the engine serves. Each side opens
+/// the streams of the forward records it listens for, and connects the
+/// streams the other side opens for the records it does not listen for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardStreamRole {
-    /// The viewer side: this engine opens streams.
+    /// The viewer side: this engine opens odd stream identifiers.
     Viewer,
-    /// The router side: this engine connects the ends a viewer names.
+    /// The router side: this engine opens even stream identifiers.
     Router,
 }
 
-/// How a pending stream open ended, for the caller waiting on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenStreamOutcome {
-    /// The router connected the stream's end.
-    Opened,
-    /// The router refused the stream's end.
-    Refused(StreamRefusal),
-    /// The link dropped while the open was pending. The engine closed the
-    /// stream's socket and forgot the stream.
-    LinkDropped,
-    /// The stream's socket could not split for its workers. No open frame
-    /// went out.
-    SocketFailed,
-    /// The connection closed while the open was pending.
-    Closed,
+/// One accepted socket split for its stream's reader and writer threads,
+/// before any stream identifier is taken for it.
+pub struct SplitStreamSocket {
+    reader_socket: StreamSocket,
+    writer_socket: StreamSocket,
+    socket_closer: StreamSocketCloser,
+}
+
+impl std::fmt::Debug for SplitStreamSocket {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SplitStreamSocket")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Split `socket` for its stream's reader and writer threads.
+///
+/// # Errors
+/// The failure of copying the socket's handle.
+pub fn split_stream_socket(socket: StreamSocket) -> io::Result<SplitStreamSocket> {
+    let (reader_socket, writer_socket, socket_closer) = socket.split_for_workers()?;
+    Ok(SplitStreamSocket {
+        reader_socket,
+        writer_socket,
+        socket_closer,
+    })
+}
+
+/// Why [`ForwardStreamEngine::open_stream`] opened no stream.
+#[derive(Debug)]
+pub enum StreamOpenRefusal {
+    /// No link stands, or this engine does not hold the forward as one it
+    /// listens for. The socket comes back, with the engine's change count
+    /// at the refusal for [`ForwardStreamEngine::wait_for_change`].
+    NotReady {
+        /// The socket, still open.
+        split_socket: SplitStreamSocket,
+        /// The engine's change count at the refusal.
+        change_count: u64,
+    },
+    /// The engine is closed, or its stream identifiers ran out and it
+    /// closed. The socket comes back, still open.
+    EngineClosed {
+        /// The socket, still open.
+        split_socket: SplitStreamSocket,
+    },
+    /// The connection holds [`MAX_STREAM_COUNT_PER_CONNECTION`] streams.
+    /// The socket is closed.
+    StreamLimitReached,
+}
+
+/// What this side does with the streams of one forward record it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeldForward {
+    /// This side listens: it opens the record's streams.
+    Listens,
+    /// The peer listens: this side connects each stream the peer opens
+    /// for the record to `connect_end`.
+    Connects {
+        /// The end each of the record's streams connects to.
+        connect_end: ForwardConnectEnd,
+    },
+}
+
+impl HeldForward {
+    /// What a side of `role` does with a record of `direction` whose
+    /// streams connect to `connect_end`: the viewer listens for a
+    /// `ViewerListen` record and the router for a `RouterListen` one.
+    fn from_role_and_direction(
+        role: ForwardStreamRole,
+        direction: ForwardDirection,
+        connect_end: ForwardConnectEnd,
+    ) -> HeldForward {
+        match (role, direction) {
+            (ForwardStreamRole::Viewer, ForwardDirection::ViewerListen)
+            | (ForwardStreamRole::Router, ForwardDirection::RouterListen) => HeldForward::Listens,
+            (ForwardStreamRole::Viewer, ForwardDirection::RouterListen)
+            | (ForwardStreamRole::Router, ForwardDirection::ViewerListen) => {
+                HeldForward::Connects { connect_end }
+            }
+        }
+    }
+}
+
+/// One register ask this side sent that the peer has not answered: what
+/// the record is once it registers.
+#[derive(Debug)]
+struct PendingRegistration {
+    /// Which machine listens.
+    direction: ForwardDirection,
+    /// The end a connection through the forward connects to.
+    connect_end: ForwardConnectEnd,
 }
 
 /// Why a held link ended.
@@ -77,17 +158,17 @@ pub enum PrepareResumeError {
     Closed,
 }
 
-/// Connects the end of one stream on the router's machine: the plain
-/// function the engine's connect workers run.
+/// Connects the end of one stream on this machine: the plain function the
+/// engine's connect workers run.
 pub(super) type ConnectStreamEndFunction =
     fn(&ForwardConnectEnd) -> Result<StreamSocket, StreamRefusal>;
 
 /// Where one stream stands in its open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StreamOpenState {
-    /// The viewer opened the stream; the answer is pending. Viewer engine.
+    /// This side opened the stream; the peer's answer is pending.
     PendingOpen,
-    /// The router reads the open; the connect is pending. Router engine.
+    /// The peer opened the stream; this side's connect is pending.
     Connecting,
     /// Both ends are connected.
     Open,
@@ -131,7 +212,9 @@ pub(super) struct IncomingDirection {
 /// One stream in the table.
 pub(super) struct StreamEntry {
     stream_id: u32,
-    open_state: StreamOpenState,
+    /// The forward record this stream belongs to.
+    pub(super) forward_id: u64,
+    pub(super) open_state: StreamOpenState,
     socket_closer: Option<StreamSocketCloser>,
     connect_end: Option<ForwardConnectEnd>,
     pub(super) outgoing: OutgoingDirection,
@@ -150,6 +233,7 @@ impl StreamEntry {
     pub(super) fn new(stream_id: u32, open_state: StreamOpenState) -> StreamEntry {
         StreamEntry {
             stream_id,
+            forward_id: 0,
             open_state,
             socket_closer: None,
             connect_end: None,
@@ -177,19 +261,92 @@ enum LinkState {
 pub(super) struct StreamTable {
     pub(super) stream_by_id: BTreeMap<u32, StreamEntry>,
     pub(super) pending_control_frames: VecDeque<ForwardControlFrame>,
-    open_outcomes: HashMap<u32, OpenStreamOutcome>,
     link_state: LinkState,
     link_generation: u64,
     link_end_reason: Option<ForwardLinkEndReason>,
-    pub(super) highest_open_stream_id: u32,
+    pub(super) highest_viewer_open_stream_id: u32,
+    pub(super) highest_router_open_stream_id: u32,
     last_data_stream_id: u32,
     is_closed: bool,
     role: ForwardStreamRole,
-    pub(super) reserved_place_count: usize,
     next_viewer_stream_id: u64,
+    next_router_stream_id: u64,
     pub(super) connect_queue: VecDeque<u32>,
     pub(super) running_connect_worker_count: usize,
-    connect_stream_end: Option<ConnectStreamEndFunction>,
+    connect_stream_end: ConnectStreamEndFunction,
+    /// Answers register, list and close asks from the peer.
+    forward_control_handler: Option<ForwardControlHandler>,
+    /// Runs when the router ends one forward record.
+    forward_record_ended_handler: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    /// Answers of register, list and close asks this side sent.
+    control_ask_outcomes: HashMap<u64, ForwardControlAnswer>,
+    next_control_request_id: u64,
+    /// Whether the link writer holds a popped control frame it has not
+    /// finished sending yet.
+    is_writing_control_frame: bool,
+    /// The forward records this side holds, by id. A record is held once
+    /// its register answer applies: on the viewer when the answer
+    /// arrives, on the router when the answer queues. A stream the peer
+    /// opens for a record this side does not hold as
+    /// [`HeldForward::Connects`] is refused.
+    held_forward_by_id: HashMap<u64, HeldForward>,
+    /// The register asks this side sent, by registration id, until their
+    /// answers arrive or the link ends.
+    pending_registration_by_id: HashMap<u64, PendingRegistration>,
+    /// Rises on every change that can let a refused open through: a link
+    /// state change, a held record change, a close, and
+    /// [`ForwardStreamEngine::wake_waiters`].
+    change_count: u64,
+    /// The register asks from the peer whose handler runs now.
+    pub(super) running_registration_count: usize,
+    /// The ids [`ForwardStreamEngine::end_held_forward`] ended while a
+    /// register handler ran. A register answer that names one of them is
+    /// refused with
+    /// [`ForwardRegisterRefusal::RecordEndedDuringRegistration`]. Empty
+    /// whenever no register handler runs.
+    pub(super) ended_forward_ids_during_registration: HashSet<u64>,
+}
+
+/// The handler that answers register, list and close asks from the peer.
+/// It receives the engine the ask arrived on.
+pub(super) type ForwardControlHandler = Arc<
+    dyn Fn(&ForwardStreamEngine, ForwardControlAskRequest) -> ForwardControlAnswer + Send + Sync,
+>;
+
+/// What a register, list or close ask from the peer asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardControlAskRequest {
+    /// Register one forward record.
+    Register {
+        /// Which machine listens.
+        direction: super::frame::ForwardDirection,
+        /// The listen end the record holds.
+        listen_end: super::frame::ForwardListenEnd,
+        /// The end a connection through the forward connects to.
+        connect_end: ForwardConnectEnd,
+    },
+    /// List the records the caller may see.
+    List,
+    /// End one forward, or every visible forward with `None`.
+    Close(Option<u64>),
+}
+
+/// The answer to a register, list or close ask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardControlAnswer {
+    /// The forward registered.
+    Registered {
+        /// The record's id.
+        forward_id: u64,
+        /// The listen end with its bound port filled in.
+        bound_listen_end: super::frame::ForwardListenEnd,
+    },
+    /// The registration was refused.
+    RegisterRefused(super::frame::ForwardRegisterRefusal),
+    /// The records the caller may see.
+    Listed(Vec<super::frame::ForwardRecordRow>),
+    /// The forwards that ended.
+    Closed(Vec<u64>),
 }
 
 /// The shared state: the table under one mutex, one condvar for the link
@@ -289,9 +446,9 @@ fn forget_completed_stream_locked(table: &mut StreamTable, stream_id: u32) -> bo
     false
 }
 
-/// End the current link generation: clear the pending control frames,
-/// fail pending opens on the viewer side, and wake the link threads. A
-/// generation that is not current changes nothing.
+/// End the current link generation: clear the pending control frames
+/// and the register asks waiting for answers, and raise the change
+/// count. A generation that is not current changes nothing.
 fn end_link_locked(
     table: &mut StreamTable,
     generation: u64,
@@ -303,6 +460,8 @@ fn end_link_locked(
     table.link_state = LinkState::Down;
     table.link_end_reason = Some(end_reason);
     table.pending_control_frames.clear();
+    table.pending_registration_by_id.clear();
+    table.change_count += 1;
     true
 }
 
@@ -310,16 +469,17 @@ fn end_link(shared_table: &SharedStreamTable, generation: u64, end_reason: Forwa
     {
         let mut table = lock_stream_table(shared_table);
         let was_current_generation = end_link_locked(&mut table, generation, end_reason);
-        if was_current_generation && matches!(table.role, ForwardStreamRole::Viewer) {
-            fail_pending_opens_locked(&mut table, OpenStreamOutcome::LinkDropped);
+        if was_current_generation {
+            fail_pending_opens_locked(&mut table);
         }
     }
     shared_table.notify_link_writer();
     shared_table.notify_engine_waiters();
 }
 
-/// Resolve one pending open after a link end, on the viewer side.
-fn fail_pending_opens_locked(table: &mut StreamTable, outcome: OpenStreamOutcome) {
+/// Forget every stream whose open the peer has not answered: its socket
+/// closes.
+fn fail_pending_opens_locked(table: &mut StreamTable) {
     let pending_stream_ids: Vec<u32> = table
         .stream_by_id
         .values()
@@ -327,36 +487,44 @@ fn fail_pending_opens_locked(table: &mut StreamTable, outcome: OpenStreamOutcome
         .map(|stream| stream.stream_id)
         .collect();
     for pending_stream_id in pending_stream_ids {
-        table.open_outcomes.insert(pending_stream_id, outcome);
         forget_stream_locked(table, pending_stream_id);
     }
 }
 
 impl ForwardStreamEngine {
-    /// An engine with no link. `connect_stream_end`, on the router side,
-    /// connects the end of each stream the viewer opens, from a connect
-    /// worker thread; the viewer side passes `None`. The function pointer
-    /// holds no engine.
+    /// An engine with no link. `connect_stream_end` connects the end of
+    /// each stream the peer opens, from a connect worker thread. The
+    /// function pointer holds no engine.
     #[must_use]
     pub fn new(
         role: ForwardStreamRole,
-        connect_stream_end: Option<ConnectStreamEndFunction>,
+        connect_stream_end: ConnectStreamEndFunction,
     ) -> ForwardStreamEngine {
         ForwardStreamEngine {
             shared_table: Arc::new(SharedStreamTableState {
                 table: Mutex::new(StreamTable {
                     stream_by_id: BTreeMap::new(),
                     pending_control_frames: VecDeque::new(),
-                    open_outcomes: HashMap::new(),
                     link_state: LinkState::NoLink,
                     link_generation: 0,
                     link_end_reason: None,
-                    highest_open_stream_id: 0,
+                    highest_viewer_open_stream_id: 0,
+                    highest_router_open_stream_id: 0,
                     last_data_stream_id: 0,
                     is_closed: false,
                     role,
-                    reserved_place_count: 0,
                     next_viewer_stream_id: 1,
+                    next_router_stream_id: 2,
+                    forward_control_handler: None,
+                    forward_record_ended_handler: None,
+                    control_ask_outcomes: HashMap::new(),
+                    next_control_request_id: 1,
+                    is_writing_control_frame: false,
+                    held_forward_by_id: HashMap::new(),
+                    pending_registration_by_id: HashMap::new(),
+                    change_count: 0,
+                    running_registration_count: 0,
+                    ended_forward_ids_during_registration: HashSet::new(),
                     connect_queue: VecDeque::new(),
                     running_connect_worker_count: 0,
                     connect_stream_end,
@@ -374,9 +542,9 @@ impl ForwardStreamEngine {
     }
 
     /// Claim the next link generation for one admission. The claim ends
-    /// the generation that stands: the pending control frames clear,
-    /// pending opens on the viewer side fail as `LinkDropped`, and the
-    /// link writer and engine waiters wake. Only the claimed generation
+    /// the generation that stands: the pending control frames and
+    /// register asks clear, the streams whose opens the peer has not
+    /// answered end, and the link writer and engine waiters wake. Only the claimed generation
     /// prepares a resume and attaches.
     ///
     /// Returns the claimed generation, or `None` when the engine is
@@ -391,9 +559,9 @@ impl ForwardStreamEngine {
             let claimed_generation = table.link_generation;
             table.link_state = LinkState::Resuming;
             table.pending_control_frames.clear();
-            if matches!(table.role, ForwardStreamRole::Viewer) {
-                fail_pending_opens_locked(&mut table, OpenStreamOutcome::LinkDropped);
-            }
+            table.pending_registration_by_id.clear();
+            table.change_count += 1;
+            fail_pending_opens_locked(&mut table);
             claimed_generation
         };
         self.shared_table.notify_link_writer();
@@ -436,6 +604,7 @@ impl ForwardStreamEngine {
             }
             table.link_state = LinkState::Live(claimed_generation);
             table.link_end_reason = None;
+            table.change_count += 1;
             for stream in table.stream_by_id.values_mut() {
                 stream.outgoing.has_announced_end_on_current_link = false;
                 stream.has_announced_reset_on_current_link = false;
@@ -476,110 +645,87 @@ impl ForwardStreamEngine {
         self.shared_table.notify_link_writer();
     }
 
-    /// How many streams the table holds. Places held in reserve hold no
-    /// stream and count nothing.
-    #[must_use]
-    pub fn count_streams(&self) -> usize {
-        lock_stream_table(&self.shared_table).stream_by_id.len()
-    }
-
-    /// Reserve one stream place. A place holds capacity only: it holds no
-    /// stream identifier. Blocks until the streams in the table plus the
-    /// reserved places stand below
-    /// [`MAX_STREAM_COUNT_PER_CONNECTION`], or the connection closes.
-    /// Returns whether a place stands reserved.
-    #[must_use]
-    pub fn reserve_stream_place(&self) -> bool {
-        let mut table = lock_stream_table(&self.shared_table);
-        loop {
-            if table.is_closed {
-                return false;
-            }
-            if table.stream_by_id.len() + table.reserved_place_count
-                < MAX_STREAM_COUNT_PER_CONNECTION
-            {
-                table.reserved_place_count += 1;
-                return true;
-            }
-            table = self
-                .shared_table
-                .engine_condvar
-                .wait(table)
-                .unwrap_or_else(|poison_error| poison_error.into_inner());
-        }
-    }
-
-    /// Give back one reserved place. Engine waiters wake: a place stands
-    /// free.
-    pub fn release_reserved_place(&self) {
-        {
-            let mut table = lock_stream_table(&self.shared_table);
-            table.reserved_place_count = table.reserved_place_count.saturating_sub(1);
-        }
-        self.shared_table.notify_engine_waiters();
-    }
-
-    /// Take one reserved place for a stream on `socket` to
-    /// `connect_end`. The socket splits for its workers first, before
-    /// any identifier is taken. Then, under one lock: the stream
-    /// identifier comes from the next viewer identifier, the reserved
-    /// place count drops, the stream stands pending-open with its socket
-    /// closer, and the open frame queues. Identifiers therefore go on
-    /// the wire in increasing order, however socket splits race.
+    /// Open one stream of the forward `forward_id` on `split_socket`.
+    /// Under one lock: the stream identifier comes from this side's next
+    /// identifier, the stream stands pending-open with its socket closer,
+    /// and the open frame queues. Identifiers therefore go on the wire in
+    /// increasing order. The socket's threads start after the lock.
     ///
-    /// Returns the stream identifier. A failed split returns
-    /// [`OpenStreamOutcome::SocketFailed`] with no identifier taken and
-    /// the reserved place still held by the caller.
+    /// Returns the stream identifier.
     ///
     /// # Errors
-    /// [`OpenStreamOutcome::SocketFailed`] when the socket does not
-    /// split, [`OpenStreamOutcome::LinkDropped`] when no link stands,
-    /// and [`OpenStreamOutcome::Closed`] when the connection is closed
-    /// or the viewer identifiers ran out (the engine closes then).
-    pub fn open_stream_entry(
+    /// [`StreamOpenRefusal::NotReady`] while no link stands or this
+    /// engine does not hold `forward_id` as a forward it listens for,
+    /// [`StreamOpenRefusal::EngineClosed`] on a closed engine or when
+    /// this side's identifiers ran out (the engine closes then), and
+    /// [`StreamOpenRefusal::StreamLimitReached`] when the connection
+    /// holds [`MAX_STREAM_COUNT_PER_CONNECTION`] streams.
+    pub fn open_stream(
         &self,
-        socket: StreamSocket,
-        connect_end: ForwardConnectEnd,
-    ) -> Result<u32, OpenStreamOutcome> {
-        let (reader_socket, writer_socket, socket_closer) =
-            resolve_viewer_socket_split(socket.split_for_workers())?;
-        let stream_id = {
+        split_socket: SplitStreamSocket,
+        forward_id: u64,
+    ) -> Result<u32, StreamOpenRefusal> {
+        let (stream_id, reader_socket, writer_socket) = {
             let mut table = lock_stream_table(&self.shared_table);
             if table.is_closed {
-                return Err(OpenStreamOutcome::Closed);
+                return Err(StreamOpenRefusal::EngineClosed { split_socket });
             }
-            let next_stream_id = table.next_viewer_stream_id;
+            let next_stream_id = match table.role {
+                ForwardStreamRole::Viewer => table.next_viewer_stream_id,
+                ForwardStreamRole::Router => table.next_router_stream_id,
+            };
             if next_stream_id > u64::from(u32::MAX) {
                 drop(table);
                 self.close_all();
-                return Err(OpenStreamOutcome::Closed);
+                return Err(StreamOpenRefusal::EngineClosed { split_socket });
             }
-            if !matches!(table.link_state, LinkState::Live(_)) {
-                return Err(OpenStreamOutcome::LinkDropped);
+            let is_ready = matches!(table.link_state, LinkState::Live(_))
+                && table.held_forward_by_id.get(&forward_id) == Some(&HeldForward::Listens);
+            if !is_ready {
+                return Err(StreamOpenRefusal::NotReady {
+                    split_socket,
+                    change_count: table.change_count,
+                });
             }
+            if table.stream_by_id.len() >= MAX_STREAM_COUNT_PER_CONNECTION {
+                return Err(StreamOpenRefusal::StreamLimitReached);
+            }
+            let SplitStreamSocket {
+                reader_socket,
+                writer_socket,
+                socket_closer,
+            } = split_socket;
             let stream_id = next_stream_id as u32;
-            table.next_viewer_stream_id += 2;
-            table.highest_open_stream_id = stream_id;
-            table.reserved_place_count = table.reserved_place_count.saturating_sub(1);
+            match table.role {
+                ForwardStreamRole::Viewer => {
+                    table.next_viewer_stream_id += 2;
+                    table.highest_viewer_open_stream_id = stream_id;
+                }
+                ForwardStreamRole::Router => {
+                    table.next_router_stream_id += 2;
+                    table.highest_router_open_stream_id = stream_id;
+                }
+            }
             let mut stream = StreamEntry::new(stream_id, StreamOpenState::PendingOpen);
             stream.socket_closer = Some(socket_closer);
+            stream.forward_id = forward_id;
             table.stream_by_id.insert(stream_id, stream);
             enqueue_control_frame_locked(
                 &mut table,
                 ForwardControlFrame::OpenStream {
                     stream_id,
-                    connect_end,
+                    forward_id,
                 },
             );
-            stream_id
+            (stream_id, reader_socket, writer_socket)
         };
         self.shared_table.notify_link_writer();
         spawn_stream_socket_threads(&self.shared_table, stream_id, reader_socket, writer_socket);
         Ok(stream_id)
     }
 
-    /// Hand a freshly connected socket to a connecting stream (router
-    /// side): the socket splits for its workers, the stream opens, the
+    /// Hand a freshly connected socket to a connecting stream: the
+    /// socket splits for its workers, the stream opens, the
     /// opened frame queues, and its socket threads start. A split failure
     /// refuses the stream with [`StreamRefusal::ConnectFailed`] and queues
     /// no opened frame. Returns whether the stream stood in the table as
@@ -587,7 +733,7 @@ impl ForwardStreamEngine {
     pub fn set_stream_socket(&self, stream_id: u32, socket: StreamSocket) -> bool {
         let split_result = socket.split_for_workers();
         let Some((reader_socket, writer_socket)) =
-            store_router_stream_socket_split(&self.shared_table, stream_id, split_result)
+            store_stream_socket_split(&self.shared_table, stream_id, split_result)
         else {
             return false;
         };
@@ -612,7 +758,7 @@ impl ForwardStreamEngine {
         spawn_stream_socket_threads(&self.shared_table, stream_id, reader_socket, writer_socket)
     }
 
-    /// Refuse a connecting stream (router side): the stream leaves and the
+    /// Refuse a connecting stream: the stream leaves and the
     /// refusal queues.
     pub fn refuse_stream(&self, stream_id: u32, stream_refusal: StreamRefusal) {
         let mut table = lock_stream_table(&self.shared_table);
@@ -635,19 +781,182 @@ impl ForwardStreamEngine {
         self.shared_table.notify_engine_waiters();
     }
 
-    /// Wait for one pending open to resolve.
+    /// The engine's change count: it rises on every link state change,
+    /// held record change, close, and [`Self::wake_waiters`].
     #[must_use]
-    pub fn wait_for_open_outcome(&self, stream_id: u32) -> OpenStreamOutcome {
+    pub fn get_change_count(&self) -> u64 {
+        lock_stream_table(&self.shared_table).change_count
+    }
+
+    /// Raise the change count and wake every [`Self::wait_for_change`]
+    /// caller. The raise happens under the table lock, so a waiter that
+    /// checked its stop condition before this call sees the raise.
+    pub fn wake_waiters(&self) {
+        lock_stream_table(&self.shared_table).change_count += 1;
+        self.shared_table.notify_engine_waiters();
+    }
+
+    /// Block until the change count differs from `seen_change_count`,
+    /// the engine closes, or `should_stop` answers `true`.
+    /// `should_stop` runs under the table lock; a caller that makes it
+    /// answer `true` calls [`Self::wake_waiters`] after.
+    pub fn wait_for_change(&self, seen_change_count: u64, should_stop: &dyn Fn() -> bool) {
+        let mut table = lock_stream_table(&self.shared_table);
+        while table.change_count == seen_change_count && !table.is_closed && !should_stop() {
+            table = self
+                .shared_table
+                .engine_condvar
+                .wait(table)
+                .unwrap_or_else(|poison_error| poison_error.into_inner());
+        }
+    }
+
+    /// Whether this engine holds the forward record `forward_id`.
+    #[must_use]
+    pub fn is_holding_forward(&self, forward_id: u64) -> bool {
+        lock_stream_table(&self.shared_table)
+            .held_forward_by_id
+            .contains_key(&forward_id)
+    }
+
+    /// Stop holding the forward record `forward_id`: every stream of it
+    /// resets, and a stream the peer opens for it after this call is
+    /// refused. While a register handler runs, the id is noted: the
+    /// register answer that names it is refused, and the record is not
+    /// held again.
+    pub fn end_held_forward(&self, forward_id: u64) {
+        {
+            let mut table = lock_stream_table(&self.shared_table);
+            if table.held_forward_by_id.remove(&forward_id).is_some() {
+                table.change_count += 1;
+            }
+            if table.running_registration_count > 0 {
+                table
+                    .ended_forward_ids_during_registration
+                    .insert(forward_id);
+            }
+        }
+        self.reset_streams_of_forward(forward_id);
+    }
+
+    /// Reset every stream of `forward_id`: each stream leaves the table
+    /// and a reset frame queues for the peer. Streams of other records
+    /// stand.
+    pub fn reset_streams_of_forward(&self, forward_id: u64) {
+        {
+            let mut table = lock_stream_table(&self.shared_table);
+            let stream_ids: Vec<u32> = table
+                .stream_by_id
+                .values()
+                .filter(|stream| stream.forward_id == forward_id)
+                .map(|stream| stream.stream_id)
+                .collect();
+            for stream_id in stream_ids {
+                forget_stream_locked(&mut table, stream_id);
+                enqueue_control_frame_locked(
+                    &mut table,
+                    ForwardControlFrame::ResetStream { stream_id },
+                );
+            }
+        }
+        self.shared_table.notify_link_writer();
+        self.shared_table.notify_engine_waiters();
+    }
+
+    /// Install the handler that answers register, list and close asks
+    /// from the peer. Called once before the first link attaches. The
+    /// handler runs with no stream-table lock held, receives this engine,
+    /// and blocks the link reader until it returns. A `Registered`
+    /// answer makes this engine hold the record, under the same lock that
+    /// queues the answer frame: no stream of the record is opened before
+    /// the peer reads the answer.
+    pub fn set_forward_control_handler(&self, handler: ForwardControlHandler) {
+        let mut table = lock_stream_table(&self.shared_table);
+        table.forward_control_handler = Some(handler);
+    }
+
+    /// Install the handler a `ForwardRecordEnded` frame runs, after this
+    /// engine stops holding the record. Called once before the first link
+    /// attaches.
+    pub fn set_forward_record_ended_handler(&self, handler: Arc<dyn Fn(u64) + Send + Sync>) {
+        let mut table = lock_stream_table(&self.shared_table);
+        table.forward_record_ended_handler = Some(handler);
+    }
+
+    /// Queue one register ask and return its registration id. `None`
+    /// when the engine is closed or no link stands. When the
+    /// `Registered` answer arrives, this engine holds the record before
+    /// the link reader applies the next frame.
+    pub fn register_forward_entry(
+        &self,
+        direction: ForwardDirection,
+        listen_end: ForwardListenEnd,
+        connect_end: ForwardConnectEnd,
+    ) -> Option<u64> {
+        let registration_id = {
+            let mut table = lock_stream_table(&self.shared_table);
+            if table.is_closed || !matches!(table.link_state, LinkState::Live(_)) {
+                return None;
+            }
+            let registration_id = table.next_control_request_id;
+            table.next_control_request_id += 1;
+            table.pending_registration_by_id.insert(
+                registration_id,
+                PendingRegistration {
+                    direction,
+                    connect_end: connect_end.clone(),
+                },
+            );
+            enqueue_control_frame_locked(
+                &mut table,
+                ForwardControlFrame::RegisterForward {
+                    registration_id,
+                    direction,
+                    listen_end,
+                    connect_end,
+                },
+            );
+            registration_id
+        };
+        self.shared_table.notify_link_writer();
+        Some(registration_id)
+    }
+
+    /// Queue one list or close ask and return its request id. `None`
+    /// when the engine is closed or no link stands.
+    pub fn ask_forward_control_entry(&self, ask: ForwardControlAskRequest) -> Option<u64> {
+        let request_id = {
+            let mut table = lock_stream_table(&self.shared_table);
+            if table.is_closed || !matches!(table.link_state, LinkState::Live(_)) {
+                return None;
+            }
+            let request_id = table.next_control_request_id;
+            table.next_control_request_id += 1;
+            let control_frame = match ask {
+                ForwardControlAskRequest::List => ForwardControlFrame::ListForwards { request_id },
+                ForwardControlAskRequest::Close(forward_id) => ForwardControlFrame::CloseForward {
+                    request_id,
+                    forward_id,
+                },
+                ForwardControlAskRequest::Register { .. } => return None,
+            };
+            enqueue_control_frame_locked(&mut table, control_frame);
+            request_id
+        };
+        self.shared_table.notify_link_writer();
+        Some(request_id)
+    }
+
+    /// Wait for the answer to one register, list or close ask. `None`
+    /// when the engine closes or the link ends before the answer lands.
+    pub fn wait_for_control_answer(&self, request_id: u64) -> Option<ForwardControlAnswer> {
         let mut table = lock_stream_table(&self.shared_table);
         loop {
-            if let Some(outcome) = table.open_outcomes.remove(&stream_id) {
-                return outcome;
+            if let Some(answer) = table.control_ask_outcomes.remove(&request_id) {
+                return Some(answer);
             }
-            if table.is_closed {
-                return OpenStreamOutcome::Closed;
-            }
-            if !table.stream_by_id.contains_key(&stream_id) {
-                return OpenStreamOutcome::Closed;
+            if table.is_closed || !matches!(table.link_state, LinkState::Live(_)) {
+                return None;
             }
             table = self
                 .shared_table
@@ -741,18 +1050,7 @@ impl ForwardStreamEngine {
         if table.link_generation != claimed_generation {
             return Err(PrepareResumeError::Superseded);
         }
-        let pending_stream_ids: Vec<u32> = table
-            .stream_by_id
-            .values()
-            .filter(|stream| stream.open_state == StreamOpenState::PendingOpen)
-            .map(|stream| stream.stream_id)
-            .collect();
-        for pending_stream_id in pending_stream_ids {
-            table
-                .open_outcomes
-                .insert(pending_stream_id, OpenStreamOutcome::LinkDropped);
-            forget_stream_locked(&mut table, pending_stream_id);
-        }
+        fail_pending_opens_locked(&mut table);
         let stream_ids: Vec<u32> = table.stream_by_id.keys().copied().collect();
         for stream_id in stream_ids {
             let Some(peer_count) = peer_count_by_stream_id.get(&stream_id).copied() else {
@@ -797,7 +1095,7 @@ impl ForwardStreamEngine {
         loop {
             if table.is_closed
                 || !matches!(table.link_state, LinkState::Live(_))
-                || table.pending_control_frames.is_empty()
+                || (table.pending_control_frames.is_empty() && !table.is_writing_control_frame)
             {
                 return;
             }
@@ -845,8 +1143,8 @@ impl ForwardStreamEngine {
         lock_stream_table(&self.shared_table).is_closed
     }
 
-    /// Close every stream, fail every pending open, and end the link.
-    /// Idempotent.
+    /// Close every stream, forget every held record and handler, and end
+    /// the link. Idempotent.
     pub fn close_all(&self) {
         {
             let mut table = lock_stream_table(&self.shared_table);
@@ -856,17 +1154,11 @@ impl ForwardStreamEngine {
             table.is_closed = true;
             table.link_state = LinkState::Closed;
             table.link_end_reason = Some(ForwardLinkEndReason::Closed);
-            let pending_stream_ids: Vec<u32> = table
-                .stream_by_id
-                .values()
-                .filter(|stream| stream.open_state == StreamOpenState::PendingOpen)
-                .map(|stream| stream.stream_id)
-                .collect();
-            for pending_stream_id in pending_stream_ids {
-                table
-                    .open_outcomes
-                    .insert(pending_stream_id, OpenStreamOutcome::Closed);
-            }
+            table.held_forward_by_id.clear();
+            table.pending_registration_by_id.clear();
+            table.forward_control_handler = None;
+            table.forward_record_ended_handler = None;
+            table.change_count += 1;
             let stream_ids: Vec<u32> = table.stream_by_id.keys().copied().collect();
             for stream_id in stream_ids {
                 forget_stream_locked(&mut table, stream_id);
@@ -877,21 +1169,12 @@ impl ForwardStreamEngine {
     }
 }
 
-/// Resolve the split of a viewer stream socket: the split parts on
-/// success, [`OpenStreamOutcome::SocketFailed`] on failure. No stream
-/// identifier exists yet at this point, so no outcome is keyed by one.
-pub(super) fn resolve_viewer_socket_split(
-    split_result: io::Result<(StreamSocket, StreamSocket, StreamSocketCloser)>,
-) -> Result<(StreamSocket, StreamSocket, StreamSocketCloser), OpenStreamOutcome> {
-    split_result.map_err(|_| OpenStreamOutcome::SocketFailed)
-}
-
-/// Store the closer of one split router stream socket, or resolve the
+/// Store the closer of one split stream socket, or resolve the
 /// split failure. On success the stream's closer stands in the table
 /// and the reader and writer sockets come back for their threads. On
 /// failure the connecting stream is refused with
 /// [`StreamRefusal::ConnectFailed`]: no opened frame goes out.
-pub(super) fn store_router_stream_socket_split(
+pub(super) fn store_stream_socket_split(
     shared_table: &SharedStreamTable,
     stream_id: u32,
     split_result: io::Result<(StreamSocket, StreamSocket, StreamSocketCloser)>,
@@ -991,11 +1274,6 @@ fn run_connect_worker(shared_table: SharedStreamTable) {
                     break (queued_stream_id, connect_end, connect_stream_end);
                 }
             }
-        };
-        let Some(connect_stream_end) = connect_stream_end else {
-            let mut table = lock_stream_table(&shared_table);
-            table.running_connect_worker_count -= 1;
-            return;
         };
         let engine = ForwardStreamEngine {
             shared_table: Arc::clone(&shared_table),
@@ -1323,6 +1601,7 @@ fn run_link_writer(
                     }
                 }
                 if let Some(control_frame) = table.pending_control_frames.pop_front() {
+                    table.is_writing_control_frame = true;
                     let is_control_queue_empty_after_pop = table.pending_control_frames.is_empty();
                     break LinkWriterStep::Control {
                         control_frame,
@@ -1352,9 +1631,18 @@ fn run_link_writer(
                     _ => None,
                 };
                 if frame_writer.send(&control_frame).is_err() {
+                    {
+                        let mut table = lock_stream_table(&shared_table);
+                        table.is_writing_control_frame = false;
+                    }
                     end_link(&shared_table, generation, ForwardLinkEndReason::Dropped);
                     return;
                 }
+                {
+                    let mut table = lock_stream_table(&shared_table);
+                    table.is_writing_control_frame = false;
+                }
+                shared_table.notify_engine_waiters();
                 if reset_stream_id.is_none() && is_control_queue_empty_after_pop {
                     shared_table.notify_engine_waiters();
                 }
@@ -1445,6 +1733,169 @@ enum ControlApplyOutcome {
     GoodbyeReceived,
 }
 
+/// Apply one register, list or close ask from the peer: the installed
+/// handler answers it with no stream-table lock held, then, under one
+/// lock, the engine's held records follow the answer and the answer frame
+/// queues. A `Registered` answer holds the record even when the link
+/// ended meanwhile: the record stands on the router, and the viewer's
+/// reconcile after its return ends it. A router role answers; the viewer
+/// role refuses the frame as a protocol violation. Without a handler the
+/// ask is refused in its own kind.
+fn apply_forward_control_ask(
+    shared_table: &SharedStreamTable,
+    generation: u64,
+    ask: ForwardControlAskRequest,
+    request_id: u64,
+) -> ControlApplyOutcome {
+    let registration = match &ask {
+        ForwardControlAskRequest::Register {
+            direction,
+            connect_end,
+            ..
+        } => Some(PendingRegistration {
+            direction: *direction,
+            connect_end: connect_end.clone(),
+        }),
+        ForwardControlAskRequest::List | ForwardControlAskRequest::Close(_) => None,
+    };
+    let handler = {
+        let mut table = lock_stream_table(shared_table);
+        if !is_link_generation_live_locked(&table, generation) {
+            return ControlApplyOutcome::Applied;
+        }
+        if matches!(table.role, ForwardStreamRole::Viewer) {
+            return ControlApplyOutcome::ProtocolViolation;
+        }
+        if registration.is_some() {
+            table.running_registration_count += 1;
+        }
+        table.forward_control_handler.clone()
+    };
+    let engine = ForwardStreamEngine {
+        shared_table: Arc::clone(shared_table),
+    };
+    let answer = match handler {
+        Some(handler) => handler(&engine, ask),
+        None => match ask {
+            ForwardControlAskRequest::Register { .. } => {
+                ForwardControlAnswer::RegisterRefused(ForwardRegisterRefusal::EndKindNotSupported)
+            }
+            ForwardControlAskRequest::List => ForwardControlAnswer::Listed(Vec::new()),
+            ForwardControlAskRequest::Close(_) => ForwardControlAnswer::Closed(Vec::new()),
+        },
+    };
+    let mut table = lock_stream_table(shared_table);
+    let mut answer = answer;
+    if registration.is_some() {
+        table.running_registration_count -= 1;
+        if let ForwardControlAnswer::Registered { forward_id, .. } = &answer {
+            if table
+                .ended_forward_ids_during_registration
+                .contains(forward_id)
+            {
+                answer = ForwardControlAnswer::RegisterRefused(
+                    ForwardRegisterRefusal::RecordEndedDuringRegistration,
+                );
+            }
+        }
+        if table.running_registration_count == 0 {
+            table.ended_forward_ids_during_registration.clear();
+        }
+    }
+    match (&answer, registration) {
+        (ForwardControlAnswer::Registered { forward_id, .. }, Some(registration)) => {
+            let held_forward = HeldForward::from_role_and_direction(
+                table.role,
+                registration.direction,
+                registration.connect_end,
+            );
+            table.held_forward_by_id.insert(*forward_id, held_forward);
+            table.change_count += 1;
+        }
+        (ForwardControlAnswer::Closed(closed_forward_ids), _) => {
+            for closed_forward_id in closed_forward_ids {
+                table.held_forward_by_id.remove(closed_forward_id);
+            }
+            table.change_count += 1;
+        }
+        _ => {}
+    }
+    let answer_frame = match answer {
+        ForwardControlAnswer::Registered {
+            forward_id,
+            bound_listen_end,
+        } => ForwardControlFrame::ForwardRegistered {
+            registration_id: request_id,
+            forward_id,
+            bound_listen_end,
+        },
+        ForwardControlAnswer::RegisterRefused(refusal) => {
+            ForwardControlFrame::ForwardRegisterRefused {
+                registration_id: request_id,
+                refusal,
+            }
+        }
+        ForwardControlAnswer::Listed(forward_rows) => ForwardControlFrame::ForwardList {
+            request_id,
+            forward_rows,
+        },
+        ForwardControlAnswer::Closed(closed_forward_ids) => ForwardControlFrame::ForwardClosed {
+            request_id,
+            closed_forward_ids,
+        },
+    };
+    if is_link_generation_live_locked(&table, generation) && !table.is_closed {
+        enqueue_control_frame_locked(&mut table, answer_frame);
+    }
+    drop(table);
+    shared_table.notify_link_writer();
+    shared_table.notify_engine_waiters();
+    ControlApplyOutcome::Applied
+}
+
+/// Apply one register, list or close answer from the peer: the engine's
+/// held records follow it, then it lands in the outcomes a
+/// `wait_for_control_answer` caller reads. A `Registered` answer holds
+/// the record its register ask named, and a `Closed` answer stops
+/// holding each record it names.
+fn apply_forward_control_answer(
+    shared_table: &SharedStreamTable,
+    generation: u64,
+    request_id: u64,
+    answer: ForwardControlAnswer,
+) -> ControlApplyOutcome {
+    let mut table = lock_stream_table(shared_table);
+    if !is_link_generation_live_locked(&table, generation) {
+        return ControlApplyOutcome::Applied;
+    }
+    if matches!(table.role, ForwardStreamRole::Router) {
+        return ControlApplyOutcome::ProtocolViolation;
+    }
+    let registration = table.pending_registration_by_id.remove(&request_id);
+    match (&answer, registration) {
+        (ForwardControlAnswer::Registered { forward_id, .. }, Some(registration)) => {
+            let held_forward = HeldForward::from_role_and_direction(
+                table.role,
+                registration.direction,
+                registration.connect_end,
+            );
+            table.held_forward_by_id.insert(*forward_id, held_forward);
+            table.change_count += 1;
+        }
+        (ForwardControlAnswer::Closed(closed_forward_ids), _) => {
+            for closed_forward_id in closed_forward_ids {
+                table.held_forward_by_id.remove(closed_forward_id);
+            }
+            table.change_count += 1;
+        }
+        _ => {}
+    }
+    table.control_ask_outcomes.insert(request_id, answer);
+    drop(table);
+    shared_table.notify_engine_waiters();
+    ControlApplyOutcome::Applied
+}
+
 fn run_link_reader(
     shared_table: SharedStreamTable,
     generation: u64,
@@ -1508,11 +1959,22 @@ fn is_link_generation_live_locked(table: &StreamTable, generation: u64) -> bool 
 }
 
 /// Whether `stream_id` names a stream this connection opened before and
-/// no longer holds: an odd identifier at or below the highest opened
-/// identifier, with no stream in the table under it.
+/// no longer holds, opened by either side: a nonzero identifier at or
+/// below the highest identifier its parity's side opened, with no stream
+/// in the table under it. Odd identifiers are the viewer's, even ones the
+/// router's.
+///
+/// Example — the viewer opened and reset stream `1`, and the router's
+/// data frame for `1` was already on the link: the frame names a closed
+/// stream and is dropped.
 fn is_closed_stream_id_locked(table: &StreamTable, stream_id: u32) -> bool {
-    stream_id % 2 == 1
-        && stream_id <= table.highest_open_stream_id
+    let highest_open_stream_id = if stream_id.is_multiple_of(2) {
+        table.highest_router_open_stream_id
+    } else {
+        table.highest_viewer_open_stream_id
+    };
+    stream_id != 0
+        && stream_id <= highest_open_stream_id
         && !table.stream_by_id.contains_key(&stream_id)
 }
 
@@ -1551,30 +2013,62 @@ fn apply_control_frame(
     match control_frame {
         ForwardControlFrame::OpenStream {
             stream_id,
-            connect_end,
+            forward_id,
         } => {
             let should_spawn_connect_worker = {
                 let mut table = lock_stream_table(shared_table);
-                if !matches!(table.role, ForwardStreamRole::Router) {
-                    return ControlApplyOutcome::ProtocolViolation;
-                }
+                let is_peer_stream_id = match table.role {
+                    ForwardStreamRole::Viewer => stream_id.is_multiple_of(2),
+                    ForwardStreamRole::Router => !stream_id.is_multiple_of(2),
+                };
                 if !is_link_generation_live_locked(&table, generation) {
                     return ControlApplyOutcome::Applied;
                 }
-                if stream_id % 2 == 0
-                    || stream_id <= table.highest_open_stream_id
+                let highest_peer_open_stream_id = match stream_id % 2 {
+                    1 => table.highest_viewer_open_stream_id,
+                    _ => table.highest_router_open_stream_id,
+                };
+                if !is_peer_stream_id
+                    || stream_id <= highest_peer_open_stream_id
                     || table.stream_by_id.contains_key(&stream_id)
-                    || table.stream_by_id.len() >= MAX_STREAM_COUNT_PER_CONNECTION
                 {
                     return ControlApplyOutcome::ProtocolViolation;
                 }
-                table.highest_open_stream_id = stream_id;
+                match stream_id % 2 {
+                    1 => table.highest_viewer_open_stream_id = stream_id,
+                    _ => table.highest_router_open_stream_id = stream_id,
+                }
+                let connect_end_or_refusal =
+                    if table.stream_by_id.len() >= MAX_STREAM_COUNT_PER_CONNECTION {
+                        Err(StreamRefusal::StreamLimitReached)
+                    } else {
+                        match table.held_forward_by_id.get(&forward_id) {
+                            Some(HeldForward::Connects { connect_end }) => Ok(connect_end.clone()),
+                            Some(HeldForward::Listens) | None => Err(StreamRefusal::UnknownForward),
+                        }
+                    };
+                let connect_end = match connect_end_or_refusal {
+                    Ok(connect_end) => connect_end,
+                    Err(stream_refusal) => {
+                        enqueue_control_frame_locked(
+                            &mut table,
+                            ForwardControlFrame::StreamRefused {
+                                stream_id,
+                                stream_refusal,
+                            },
+                        );
+                        drop(table);
+                        shared_table.notify_link_writer();
+                        return ControlApplyOutcome::Applied;
+                    }
+                };
                 let mut stream = StreamEntry::new(stream_id, StreamOpenState::Connecting);
+                stream.forward_id = forward_id;
                 stream.connect_end = Some(connect_end);
                 table.stream_by_id.insert(stream_id, stream);
                 table.connect_queue.push_back(stream_id);
-                let should_spawn_connect_worker = table.connect_stream_end.is_some()
-                    && table.running_connect_worker_count < MAX_STREAM_COUNT_PER_CONNECTION;
+                let should_spawn_connect_worker =
+                    table.running_connect_worker_count < MAX_STREAM_COUNT_PER_CONNECTION;
                 if should_spawn_connect_worker {
                     table.running_connect_worker_count += 1;
                 }
@@ -1613,9 +2107,6 @@ fn apply_control_frame(
                     if let Some(stream) = table.stream_by_id.get_mut(&stream_id) {
                         stream.open_state = StreamOpenState::Open;
                     }
-                    table
-                        .open_outcomes
-                        .insert(stream_id, OpenStreamOutcome::Opened);
                     drop(table);
                     shared_table.notify_engine_waiters();
                     shared_table.notify_link_writer();
@@ -1626,7 +2117,7 @@ fn apply_control_frame(
         }
         ForwardControlFrame::StreamRefused {
             stream_id,
-            stream_refusal,
+            stream_refusal: _,
         } => {
             let mut table = lock_stream_table(shared_table);
             if !is_link_generation_live_locked(&table, generation) {
@@ -1645,9 +2136,6 @@ fn apply_control_frame(
                     }
                 }
                 Some(StreamOpenState::PendingOpen) => {
-                    table
-                        .open_outcomes
-                        .insert(stream_id, OpenStreamOutcome::Refused(stream_refusal));
                     forget_stream_locked(&mut table, stream_id);
                     drop(table);
                     shared_table.notify_engine_waiters();
@@ -1747,15 +2235,6 @@ fn apply_control_frame(
                         ControlApplyOutcome::ProtocolViolation
                     }
                 }
-                Some(StreamOpenState::PendingOpen) => {
-                    table
-                        .open_outcomes
-                        .insert(stream_id, OpenStreamOutcome::LinkDropped);
-                    forget_stream_locked(&mut table, stream_id);
-                    drop(table);
-                    shared_table.notify_engine_waiters();
-                    ControlApplyOutcome::Applied
-                }
                 Some(_) => {
                     forget_stream_locked(&mut table, stream_id);
                     drop(table);
@@ -1763,6 +2242,96 @@ fn apply_control_frame(
                     ControlApplyOutcome::Applied
                 }
             }
+        }
+        ForwardControlFrame::RegisterForward {
+            registration_id,
+            direction,
+            listen_end,
+            connect_end,
+        } => apply_forward_control_ask(
+            shared_table,
+            generation,
+            ForwardControlAskRequest::Register {
+                direction,
+                listen_end,
+                connect_end,
+            },
+            registration_id,
+        ),
+        ForwardControlFrame::ListForwards { request_id } => apply_forward_control_ask(
+            shared_table,
+            generation,
+            ForwardControlAskRequest::List,
+            request_id,
+        ),
+        ForwardControlFrame::CloseForward {
+            request_id,
+            forward_id,
+        } => apply_forward_control_ask(
+            shared_table,
+            generation,
+            ForwardControlAskRequest::Close(forward_id),
+            request_id,
+        ),
+        ForwardControlFrame::ForwardRegistered {
+            registration_id,
+            forward_id,
+            bound_listen_end,
+        } => apply_forward_control_answer(
+            shared_table,
+            generation,
+            registration_id,
+            ForwardControlAnswer::Registered {
+                forward_id,
+                bound_listen_end,
+            },
+        ),
+        ForwardControlFrame::ForwardRegisterRefused {
+            registration_id,
+            refusal,
+        } => apply_forward_control_answer(
+            shared_table,
+            generation,
+            registration_id,
+            ForwardControlAnswer::RegisterRefused(refusal),
+        ),
+        ForwardControlFrame::ForwardList {
+            request_id,
+            forward_rows,
+        } => apply_forward_control_answer(
+            shared_table,
+            generation,
+            request_id,
+            ForwardControlAnswer::Listed(forward_rows),
+        ),
+        ForwardControlFrame::ForwardClosed {
+            request_id,
+            closed_forward_ids,
+        } => apply_forward_control_answer(
+            shared_table,
+            generation,
+            request_id,
+            ForwardControlAnswer::Closed(closed_forward_ids),
+        ),
+        ForwardControlFrame::ForwardRecordEnded { forward_id } => {
+            let record_ended_handler = {
+                let mut table = lock_stream_table(shared_table);
+                if !is_link_generation_live_locked(&table, generation) {
+                    return ControlApplyOutcome::Applied;
+                }
+                if matches!(table.role, ForwardStreamRole::Router) {
+                    return ControlApplyOutcome::ProtocolViolation;
+                }
+                if table.held_forward_by_id.remove(&forward_id).is_some() {
+                    table.change_count += 1;
+                }
+                table.forward_record_ended_handler.clone()
+            };
+            shared_table.notify_engine_waiters();
+            if let Some(record_ended_handler) = record_ended_handler {
+                record_ended_handler(forward_id);
+            }
+            ControlApplyOutcome::Applied
         }
         ForwardControlFrame::Goodbye => {
             let table = lock_stream_table(shared_table);

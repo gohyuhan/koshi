@@ -167,6 +167,13 @@ pub enum RouterRequestKind {
     /// has none, open the listener, and record the operator's answer so the
     /// listener opens on every start after this one.
     EnableRemote,
+    /// List the forward records this router holds.
+    ListForwards,
+    /// End one forward record, or every forward record with `None`.
+    CloseForward {
+        /// The forward to end, or `None` for every forward.
+        forward_id: Option<u64>,
+    },
 }
 
 impl RouterRequestKind {
@@ -197,6 +204,8 @@ impl RouterRequestKind {
             RouterRequestKind::ListTokens { .. } => "ListTokens",
             RouterRequestKind::RemoteStatus => "RemoteStatus",
             RouterRequestKind::EnableRemote => "EnableRemote",
+            RouterRequestKind::ListForwards => "ListForwards",
+            RouterRequestKind::CloseForward { .. } => "CloseForward",
         }
     }
 }
@@ -315,6 +324,17 @@ pub enum RouterResult {
         /// as 64 lowercase hex characters. A dialling client gives it with
         /// `--certificate-fingerprint`.
         certificate_fingerprint: String,
+    },
+    /// Answers [`RouterRequestKind::ListForwards`]: every forward record
+    /// this router holds.
+    ForwardsListed {
+        /// One row per record.
+        forward_rows: Vec<crate::forward_stream::ForwardRecordRow>,
+    },
+    /// Answers [`RouterRequestKind::CloseForward`]: the forwards that ended.
+    ForwardsClosed {
+        /// The ids that ended.
+        closed_forward_ids: Vec<u64>,
     },
     /// The request was refused.
     Error(IpcErrorPayload),
@@ -498,6 +518,8 @@ impl WireVariants for RouterRequestKind {
         "ListTokens",
         "RemoteStatus",
         "EnableRemote",
+        "ListForwards",
+        "CloseForward",
     ];
 }
 
@@ -520,6 +542,8 @@ impl WireVariants for RouterResult {
         "Tokens",
         "RemoteStatus",
         "RemoteEnabled",
+        "ForwardsListed",
+        "ForwardsClosed",
         "Error",
     ];
 }
@@ -536,6 +560,8 @@ impl WireName for RouterResult {
             RouterResult::Tokens(_) => "Tokens",
             RouterResult::RemoteStatus { .. } => "RemoteStatus",
             RouterResult::RemoteEnabled { .. } => "RemoteEnabled",
+            RouterResult::ForwardsListed { .. } => "ForwardsListed",
+            RouterResult::ForwardsClosed { .. } => "ForwardsClosed",
             RouterResult::Error(_) => "Error",
         }
     }

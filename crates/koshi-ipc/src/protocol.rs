@@ -833,6 +833,49 @@ pub enum IpcRequestKind {
         #[serde(deserialize_with = "Option::deserialize")]
         refusal: Option<ClientActionRefusal>,
     },
+    /// Ask the receiving terminal of `pane_id`, the attached terminal
+    /// that last typed in the pane, to start one forward on its machine.
+    /// The session puts the start on that terminal's queue and answers
+    /// [`IpcResult::ForwardStarted`] or [`IpcResult::ForwardRefused`]
+    /// once the terminal answers, its link drops, it leaves, or the
+    /// session ends. A caller on another machine or from another user
+    /// of this machine is refused.
+    ///
+    /// On a connection that carries an attached client's event stream,
+    /// it ends the reading loop.
+    StartForward {
+        /// The pane the forward is started for.
+        pane_id: PaneId,
+        /// Which machine listens.
+        direction: crate::forward_stream::ForwardDirection,
+        /// The listen end to start.
+        listen_end: crate::forward_stream::ForwardListenEnd,
+        /// The end a connection through the forward connects to.
+        connect_end: crate::forward_stream::ForwardConnectEnd,
+    },
+    /// The receiving terminal's answer to a `StartForward`: it started
+    /// the forward, or `outcome` says why it did not. Nothing answers
+    /// it. The session drops an answer to a request that does not wait,
+    /// and an answer from a client the request was not sent to.
+    ///
+    /// On a connection with no attached client, it closes the
+    /// connection.
+    ForwardStartAnswer {
+        /// The number the start carried.
+        forward_start_request_id: u64,
+        /// What the terminal settled on.
+        outcome: ForwardStartOutcome,
+    },
+    /// Ask which TCP ports the processes under `pane_id` listen on.
+    /// The session answers [`IpcResult::PaneListeningPorts`], or
+    /// [`IpcResult::ForwardRefused`] with
+    /// [`format_no_such_pane_message`] when it holds no such pane. A
+    /// caller from another user of this machine, or from another machine
+    /// without a whole-machine grant, is refused.
+    ListPaneListeningPorts {
+        /// The pane to ask about.
+        pane_id: PaneId,
+    },
     /// Hand the session a request to hold until the caller sends
     /// [`Commit`](Self::Commit). The session runs the held request only on
     /// that `Commit`. A caller that gives up before it sends the `Commit` knows
@@ -1170,6 +1213,9 @@ impl IpcRequestKind {
             IpcRequestKind::ClipboardCopy { .. } => "ClipboardCopy",
             IpcRequestKind::RunClientAction { .. } => "RunClientAction",
             IpcRequestKind::ClientActionAnswer { .. } => "ClientActionAnswer",
+            IpcRequestKind::StartForward { .. } => "StartForward",
+            IpcRequestKind::ForwardStartAnswer { .. } => "ForwardStartAnswer",
+            IpcRequestKind::ListPaneListeningPorts { .. } => "ListPaneListeningPorts",
             IpcRequestKind::Prepare(_) => "Prepare",
             IpcRequestKind::OpenUpload { .. } => "OpenUpload",
             IpcRequestKind::OfferDownload { .. } => "OfferDownload",
@@ -1401,6 +1447,54 @@ pub enum IpcResult {
     },
     /// Answers [`IpcRequestKind::EndRemoteGrants`]: the session applied it.
     RemoteGrantsEnded,
+    /// Answers [`IpcRequestKind::StartForward`]: the receiving terminal
+    /// started the forward.
+    ForwardStarted {
+        /// The record's id at the router.
+        forward_id: u64,
+        /// The listen end with its bound port filled in.
+        bound_listen_end: crate::forward_stream::ForwardListenEnd,
+        /// The label of the receiving terminal: `alice (laptop)`.
+        receiving_client_label: String,
+    },
+    /// Answers [`IpcRequestKind::StartForward`] and
+    /// [`IpcRequestKind::ListPaneListeningPorts`]: the request was
+    /// refused, with the reason as a sentence.
+    ForwardRefused {
+        /// Why it was refused.
+        message: String,
+    },
+    /// Answers [`IpcRequestKind::ListPaneListeningPorts`]: the ports
+    /// the pane's processes listen on, in port order.
+    PaneListeningPorts {
+        /// The listening ports.
+        ports: Vec<u16>,
+    },
+}
+
+/// What a receiving terminal settled on for one `StartForward`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardStartOutcome {
+    /// The terminal started the forward.
+    Started {
+        /// The record's id at the router.
+        forward_id: u64,
+        /// The listen end with its bound port filled in.
+        bound_listen_end: crate::forward_stream::ForwardListenEnd,
+    },
+    /// The terminal did not start the forward.
+    Refused {
+        /// Why it did not.
+        message: String,
+    },
+}
+
+/// The refusal a `ListPaneListeningPorts` carries when the session
+/// holds no such pane. A caller that asks several sessions reads this
+/// exact sentence as "keep looking".
+#[must_use]
+pub fn format_no_such_pane_message(pane_id: PaneId) -> String {
+    format!("no pane {pane_id} in this session")
 }
 
 /// Why a request was refused.
@@ -1513,6 +1607,9 @@ impl WireVariants for IpcRequestKind {
         "ClipboardCopy",
         "RunClientAction",
         "ClientActionAnswer",
+        "StartForward",
+        "ForwardStartAnswer",
+        "ListPaneListeningPorts",
         "Prepare",
         "OpenUpload",
         "OfferDownload",
@@ -1554,6 +1651,9 @@ impl WireVariants for IpcResult {
         "DownloadListed",
         "DownloadRefused",
         "RemoteGrantsEnded",
+        "ForwardStarted",
+        "ForwardRefused",
+        "PaneListeningPorts",
     ];
 }
 
@@ -1580,6 +1680,9 @@ impl WireName for IpcResult {
             IpcResult::DownloadListed { .. } => "DownloadListed",
             IpcResult::DownloadRefused { .. } => "DownloadRefused",
             IpcResult::RemoteGrantsEnded => "RemoteGrantsEnded",
+            IpcResult::ForwardStarted { .. } => "ForwardStarted",
+            IpcResult::ForwardRefused { .. } => "ForwardRefused",
+            IpcResult::PaneListeningPorts { .. } => "PaneListeningPorts",
         }
     }
 }

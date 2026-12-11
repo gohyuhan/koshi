@@ -872,6 +872,43 @@ impl EventBus {
         }
     }
 
+    /// Put one forward start numbered `forward_start_request_id` on a
+    /// live subscriber's queue.
+    ///
+    /// Returns `true` when queued. A full queue marks the subscriber
+    /// desynced, and a missing, paused or disconnected subscriber
+    /// returns `false`. A start that returns `false` never reaches the
+    /// client.
+    pub(crate) fn try_send_forward_start_request(
+        &mut self,
+        subscriber_id: SubscriberId,
+        forward_start_request_id: u64,
+        direction: koshi_ipc::forward_stream::ForwardDirection,
+        listen_end: koshi_ipc::forward_stream::ForwardListenEnd,
+        connect_end: koshi_ipc::forward_stream::ForwardConnectEnd,
+    ) -> bool {
+        match self.try_send_delivery(
+            subscriber_id,
+            Delivery::ForwardStartRequested {
+                forward_start_request_id,
+                direction,
+                listen_end,
+                connect_end,
+            },
+        ) {
+            QueueDeliveryStatus::Sent => true,
+            QueueDeliveryStatus::Dropped => {
+                tracing::warn!(
+                    subscriber_id = %subscriber_id,
+                    forward_start_request_id,
+                    "forward start request dropped; subscriber desynced, awaiting snapshot"
+                );
+                false
+            }
+            QueueDeliveryStatus::Skipped => false,
+        }
+    }
+
     /// Put [`Delivery::DownloadOffered`] for the offer `download_id` holding
     /// `offer_summary` on a live subscriber's queue.
     ///
@@ -1196,7 +1233,9 @@ fn hold_command_rejection(
 /// carrying the same command id, fired action, reason and hint. A
 /// [`Delivery::ClientActionRequested`] becomes
 /// [`SessionEvent::ClientActionRequested`] carrying the same number and
-/// action. A [`Delivery::DownloadOffered`] becomes
+/// action. A [`Delivery::ForwardStartRequested`] becomes
+/// [`SessionEvent::ForwardStartRequested`] carrying the same number,
+/// direction and ends. A [`Delivery::DownloadOffered`] becomes
 /// [`SessionEvent::DownloadOffered`] and a
 /// [`Delivery::DownloadOfferWithdrawn`] becomes
 /// [`SessionEvent::DownloadOfferWithdrawn`], each carrying the id that its 32
@@ -1323,6 +1362,17 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
                 download_id: TransferId::from_bytes(*download_id_bytes),
             })
         }
+        Delivery::ForwardStartRequested {
+            forward_start_request_id,
+            direction,
+            listen_end,
+            connect_end,
+        } => Some(SessionEvent::ForwardStartRequested {
+            forward_start_request_id: *forward_start_request_id,
+            direction: *direction,
+            listen_end: listen_end.clone(),
+            connect_end: connect_end.clone(),
+        }),
     }
 }
 

@@ -79,7 +79,10 @@ use serde::Deserialize;
 use koshi_core::constant::MIN_LINK_TIMEOUT_MS;
 use koshi_core::ids::SessionId;
 use koshi_ipc::endpoint::{is_replacing_its_image, EndpointFile};
-use koshi_ipc::forward_stream::{ForwardLinkEndReason, ForwardStreamEngine};
+use koshi_ipc::forward_stream::{
+    ForwardControlAnswer, ForwardControlAskRequest, ForwardLinkEndReason, ForwardRegisterRefusal,
+    ForwardStreamEngine,
+};
 use koshi_ipc::protocol::{
     compute_agreed_protocol_version, ConnectionToken, IpcRequest, IpcRequestKind, RemoteCaller,
 };
@@ -212,6 +215,37 @@ pub(crate) enum AdmissionAsk {
         /// connection ended on purpose.
         should_keep_away: bool,
     },
+    /// Register one forward record, or take a standing record over.
+    RegisterForward {
+        /// The hash of the asking connection's grant.
+        grant_token_hash: String,
+        /// The asking connection's engine.
+        carrier_engine: ForwardStreamEngine,
+        /// Whether the asking grant reaches the whole machine.
+        has_whole_machine_grant: bool,
+        /// The register ask.
+        ask: ForwardControlAskRequest,
+        /// Where the answer goes.
+        response_sender: Sender<ForwardControlAnswer>,
+    },
+    /// List the forwards the asking grant may see.
+    ListForwards {
+        /// The hash of the asking connection's grant.
+        grant_token_hash: String,
+        /// The asking connection's engine: the rows it carries are marked.
+        asking_engine: ForwardStreamEngine,
+        /// Where the answer goes.
+        response_sender: Sender<ForwardControlAnswer>,
+    },
+    /// End one forward, or every forward the asking grant may end.
+    CloseForward {
+        /// The hash of the asking connection's grant.
+        grant_token_hash: String,
+        /// The forward to end, or `None` for every visible forward.
+        forward_id: Option<u64>,
+        /// Where the answer goes.
+        response_sender: Sender<ForwardControlAnswer>,
+    },
     /// Remove one admitted connection that has ended from the router's list.
     RemoveConnection {
         /// The number that connection was registered under.
@@ -283,6 +317,11 @@ pub(crate) struct ForwardAdmission {
     /// Whether the presented resume token matched an away or a live entry
     /// of the same grant.
     pub(crate) has_matching_resume_entry: bool,
+    /// The hash of the grant the connection was admitted under.
+    pub(crate) grant_token_hash: String,
+    /// Whether the admitted grant reaches the whole machine. Admission
+    /// requires it, so this stands `true` on every admission.
+    pub(crate) has_whole_machine_grant: bool,
 }
 
 /// Why the dispatcher refused a forward credential.
@@ -1105,6 +1144,49 @@ struct ForwardHelloOpening {
     admission_deadline: Instant,
 }
 
+/// Install the handler that answers register, list and close asks of
+/// one forward connection by asking the dispatcher, which owns the
+/// forward records. The handler runs on the connection's link reader
+/// thread and blocks it until the dispatcher answers. It holds no engine:
+/// the engine hands itself to each call.
+fn install_forward_control_handler(
+    dispatcher_events_sender: &Sender<RouterEvent>,
+    forward_engine: &ForwardStreamEngine,
+    grant_token_hash: String,
+    has_whole_machine_grant: bool,
+) {
+    let handler_dispatcher_sender = dispatcher_events_sender.clone();
+    forward_engine.set_forward_control_handler(std::sync::Arc::new(move |asking_engine, ask| {
+        let answer =
+            ask_router_dispatcher(&handler_dispatcher_sender, |response_sender| match &ask {
+                ForwardControlAskRequest::Register { .. } => AdmissionAsk::RegisterForward {
+                    grant_token_hash: grant_token_hash.clone(),
+                    carrier_engine: asking_engine.clone(),
+                    has_whole_machine_grant,
+                    ask: ask.clone(),
+                    response_sender,
+                },
+                ForwardControlAskRequest::List => AdmissionAsk::ListForwards {
+                    grant_token_hash: grant_token_hash.clone(),
+                    asking_engine: asking_engine.clone(),
+                    response_sender,
+                },
+                ForwardControlAskRequest::Close(forward_id) => AdmissionAsk::CloseForward {
+                    grant_token_hash: grant_token_hash.clone(),
+                    forward_id: *forward_id,
+                    response_sender,
+                },
+            });
+        answer.unwrap_or_else(|| match ask {
+            ForwardControlAskRequest::Register { .. } => {
+                ForwardControlAnswer::RegisterRefused(ForwardRegisterRefusal::EndKindNotSupported)
+            }
+            ForwardControlAskRequest::List => ForwardControlAnswer::Listed(Vec::new()),
+            ForwardControlAskRequest::Close(_) => ForwardControlAnswer::Closed(Vec::new()),
+        })
+    }));
+}
+
 /// Serve a connection that opened with a [`RemoteClientFrame::ForwardHello`]:
 /// check its remote protocol range, admit its credential, prepare a return
 /// when one matched, answer `ForwardAdmitted`, and serve the stream engine
@@ -1200,8 +1282,15 @@ fn serve_forward_hello(
         forward_engine,
         claimed_link_generation,
         has_matching_resume_entry,
-        ..
+        grant_token_hash,
+        has_whole_machine_grant,
     } = forward_admission;
+    install_forward_control_handler(
+        dispatcher_events_sender,
+        &forward_engine,
+        grant_token_hash,
+        has_whole_machine_grant,
+    );
     let resumed_streams = if has_matching_resume_entry {
         let resume_outcome = forward_engine
             .prepare_resume(claimed_link_generation, &peer_stream_resume_counts)

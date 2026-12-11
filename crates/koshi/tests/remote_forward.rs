@@ -12,10 +12,13 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
+use koshi_core::forward::{
+    ForwardConnectEnd, ForwardDirection, ForwardListenEnd, ForwardRecordState,
+};
 use koshi_core::ids::SessionId;
 use koshi_ipc::protocol::{ConnectionToken, IpcResponse, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use koshi_ipc::remote_tokens::TokenScope;
@@ -26,14 +29,17 @@ use koshi_ipc::remote_wire::{
 use koshi_ipc::router::{RouterRequestKind, RouterResult, SessionSelector};
 use koshi_ipc::tls::connect_tls_stream;
 use koshi_ipc::transport::{build_frame_halves, Connection};
+use koshi_link::forward_client::carrier::AttachedForwardCarrier;
+use koshi_link::forward_client::listener::StartForwardError;
 use koshi_link::forward_client::{
     dial_forward_connection, ForwardConnection, ForwardDialError, ForwardReturnOutcome,
 };
 use koshi_link::remote_client::{attach_remote_session, RemoteLink};
 
 use common::{
-    build_short_test_directory, create_session, resolve_runtime_directory_under_home,
-    send_router_request, start_router_with_remote_access, RunningRouter, RunningSessions,
+    build_koshi_command_under_home, build_short_test_directory, create_session,
+    resolve_runtime_directory_under_home, send_router_request, start_router_with_remote_access,
+    write_saved_server_store, RunningRouter, RunningSessions,
 };
 
 /// How long a dial in this test may take.
@@ -119,39 +125,47 @@ fn start_echo_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the echo server");
     let echo_port = listener.local_addr().expect("the echo address").port();
     std::thread::spawn(move || {
-        let Ok((mut echo_stream, _)) = listener.accept() else {
-            return;
-        };
-        let mut read_buffer = [0u8; 32768];
-        loop {
-            match echo_stream.read(&mut read_buffer) {
-                Ok(0) => {
-                    let _ = echo_stream.shutdown(Shutdown::Write);
-                    return;
-                }
-                Ok(read_byte_count) => {
-                    if echo_stream
-                        .write_all(&read_buffer[..read_byte_count])
-                        .is_err()
-                    {
-                        return;
+        for accepted_stream in listener.incoming() {
+            let Ok(mut echo_stream) = accepted_stream else {
+                continue;
+            };
+            let _ = echo_stream.set_read_timeout(Some(TEST_DIAL_TIMEOUT_DURATION));
+            std::thread::spawn(move || {
+                let mut read_buffer = [0u8; 32768];
+                loop {
+                    match echo_stream.read(&mut read_buffer) {
+                        Ok(0) => {
+                            let _ = echo_stream.shutdown(Shutdown::Write);
+                            return;
+                        }
+                        Ok(read_byte_count) => {
+                            if echo_stream
+                                .write_all(&read_buffer[..read_byte_count])
+                                .is_err()
+                            {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => return,
                     }
-                    std::thread::sleep(Duration::from_millis(1));
                 }
-                Err(_) => return,
-            }
+            });
         }
     });
     echo_port
 }
 
 /// A byte proxy between the viewer dial and the router listener. Closing
-/// its sockets cuts the link exactly as a network cut presents it.
+/// its sockets cuts the link exactly as a network cut presents it. While
+/// it is blocked, it closes every connection it accepts.
 struct LinkProxy {
     /// The address the viewer dials.
     proxy_address: SocketAddr,
     /// Both ends of every proxied connection, for cutting.
     proxied_streams: Arc<Mutex<Vec<TcpStream>>>,
+    /// Whether the proxy closes the connections it accepts.
+    is_blocked: Arc<AtomicBool>,
 }
 
 fn start_link_proxy(router_address: SocketAddr) -> LinkProxy {
@@ -159,11 +173,17 @@ fn start_link_proxy(router_address: SocketAddr) -> LinkProxy {
     let proxy_address = listener.local_addr().expect("the proxy address");
     let proxied_streams: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
     let registered_streams = Arc::clone(&proxied_streams);
+    let is_blocked = Arc::new(AtomicBool::new(false));
+    let is_blocked_for_thread = Arc::clone(&is_blocked);
     std::thread::spawn(move || {
         for accepted_stream in listener.incoming() {
             let Ok(viewer_stream) = accepted_stream else {
                 continue;
             };
+            if is_blocked_for_thread.load(Ordering::SeqCst) {
+                drop(viewer_stream);
+                continue;
+            }
             let Ok(router_stream) = TcpStream::connect(router_address) else {
                 continue;
             };
@@ -185,6 +205,7 @@ fn start_link_proxy(router_address: SocketAddr) -> LinkProxy {
     LinkProxy {
         proxy_address,
         proxied_streams,
+        is_blocked,
     }
 }
 
@@ -223,6 +244,12 @@ fn copy_until_end(source_stream: &mut TcpStream, target_stream: &mut TcpStream) 
 }
 
 impl LinkProxy {
+    /// Close every connection the proxy accepts from now on, or proxy
+    /// them again.
+    fn set_blocked(&self, is_blocked: bool) {
+        self.is_blocked.store(is_blocked, Ordering::SeqCst);
+    }
+
     /// Cut every proxied connection at once.
     fn cut(&self) {
         for proxied_stream in self
@@ -234,6 +261,50 @@ impl LinkProxy {
             let _ = proxied_stream.shutdown(Shutdown::Both);
         }
     }
+}
+
+/// Block until the link that `forward_connection`'s last dial or return
+/// attached drops.
+fn wait_for_forward_link_drop(forward_connection: &ForwardConnection) {
+    forward_connection
+        .get_engine()
+        .wait_for_link_drop(forward_connection.get_link_generation());
+}
+
+/// Register a viewer-listen forward on `forward_connection` whose connect
+/// end is the echo server on `echo_port`. Returns the record id.
+fn register_echo_forward(forward_connection: &ForwardConnection, echo_port: u16) -> u64 {
+    forward_connection
+        .register_forward(
+            ForwardDirection::ViewerListen,
+            &ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 5173,
+            },
+            &ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: echo_port,
+            },
+        )
+        .expect("the echo forward registers")
+        .forward_id
+}
+
+/// Open one stream of the forward `forward_id` on `engine_end_stream`.
+/// Returns the stream identifier.
+fn open_forward_stream(
+    forward_connection: &ForwardConnection,
+    forward_id: u64,
+    engine_end_stream: TcpStream,
+) -> u32 {
+    let split_socket = koshi_ipc::forward_stream::split_stream_socket(
+        koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
+    )
+    .expect("the socket splits");
+    forward_connection
+        .get_engine()
+        .open_stream(split_socket, forward_id)
+        .expect("the stream opens")
 }
 
 /// Read a program end to end of input. The count lands in
@@ -334,16 +405,8 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
     .expect("the forward connection dials");
 
     let (engine_end_stream, viewer_program_stream) = build_tcp_pair();
-    let stream_place = forward_connection.reserve_stream_place();
-    let stream_id = stream_place
-        .open_stream(
-            koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: echo_port,
-            },
-            koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
-        )
-        .expect("the stream opens to the echo server");
+    let echo_forward_id = register_echo_forward(&forward_connection, echo_port);
+    let stream_id = open_forward_stream(&forward_connection, echo_forward_id, engine_end_stream);
     assert_eq!(stream_id, 1);
 
     let sent_bytes: Vec<u8> = (0..TRANSFER_BYTE_COUNT)
@@ -377,7 +440,7 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
         std::thread::sleep(Duration::from_millis(5));
     }
     proxy.cut();
-    forward_connection.wait_for_link_drop();
+    wait_for_forward_link_drop(&forward_connection);
     assert_eq!(
         forward_connection
             .return_after_drop(ForwardCredential::GrantSecret(granted_token.clone()))
@@ -433,7 +496,7 @@ fn remote_connection_count(router_connection: &mut Connection) -> usize {
 }
 
 #[test]
-fn a_forward_place_with_no_stream_survives_a_return_and_opens_after_it() {
+fn a_registered_forward_survives_a_return_and_opens_a_stream_after_it() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
@@ -445,10 +508,10 @@ fn a_forward_place_with_no_stream_survives_a_return_and_opens_after_it() {
         ForwardCredential::GrantSecret(granted_token.clone()),
     )
     .expect("the forward connection dials");
-    let stream_place = forward_connection.reserve_stream_place();
+    let echo_forward_id = register_echo_forward(&forward_connection, echo_port);
 
     proxy.cut();
-    forward_connection.wait_for_link_drop();
+    wait_for_forward_link_drop(&forward_connection);
     assert_eq!(
         forward_connection
             .return_after_drop(ForwardCredential::GrantSecret(granted_token))
@@ -460,15 +523,7 @@ fn a_forward_place_with_no_stream_survives_a_return_and_opens_after_it() {
     viewer_program_stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set the read timeout");
-    let stream_id = stream_place
-        .open_stream(
-            koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: echo_port,
-            },
-            koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
-        )
-        .expect("the place opens its stream after the return");
+    let stream_id = open_forward_stream(&forward_connection, echo_forward_id, engine_end_stream);
     assert_eq!(stream_id, 1);
     viewer_program_stream
         .write_all(b"after the return")
@@ -497,16 +552,8 @@ fn dropping_a_forward_connection_ends_its_registration_on_the_router() {
     viewer_program_stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set the read timeout");
-    let stream_id = forward_connection
-        .reserve_stream_place()
-        .open_stream(
-            koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: echo_port,
-            },
-            koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
-        )
-        .expect("the stream opens to the echo server");
+    let echo_forward_id = register_echo_forward(&forward_connection, echo_port);
+    let stream_id = open_forward_stream(&forward_connection, echo_forward_id, engine_end_stream);
     assert_eq!(stream_id, 1);
     viewer_program_stream
         .write_all(b"before the drop")
@@ -563,16 +610,8 @@ fn two_concurrent_returns_resume_once_and_the_other_finds_the_link_live() {
     viewer_program_stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set the read timeout");
-    let stream_id = forward_connection
-        .reserve_stream_place()
-        .open_stream(
-            koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: echo_port,
-            },
-            koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
-        )
-        .expect("the stream opens to the echo server");
+    let echo_forward_id = register_echo_forward(&forward_connection, echo_port);
+    let stream_id = open_forward_stream(&forward_connection, echo_forward_id, engine_end_stream);
     assert_eq!(stream_id, 1);
     viewer_program_stream
         .write_all(b"before the cut")
@@ -584,7 +623,7 @@ fn two_concurrent_returns_resume_once_and_the_other_finds_the_link_live() {
     assert_eq!(&echoed_before, b"before the cut");
 
     proxy.cut();
-    forward_connection.wait_for_link_drop();
+    wait_for_forward_link_drop(&forward_connection);
 
     let return_barrier = Arc::new(Barrier::new(2));
     let (return_sender, return_receiver) = mpsc::channel();
@@ -630,4 +669,943 @@ fn two_concurrent_returns_resume_once_and_the_other_finds_the_link_live() {
         .read_exact(&mut echoed_after)
         .expect("read after the returns");
     assert_eq!(&echoed_after, b"after the returns");
+}
+
+/// A carrier aimed at the test router with a grant secret credential.
+fn build_test_carrier(
+    test_session: &ForwardTestSession,
+    granted_token: &ConnectionToken,
+    dial_address: String,
+) -> AttachedForwardCarrier {
+    let _ = (test_session, granted_token);
+    AttachedForwardCarrier::new(dial_address, test_session.certificate_fingerprint.clone())
+}
+
+/// A grant secret credential for `granted_token`.
+fn grant_credential(granted_token: &ConnectionToken) -> ForwardCredential {
+    ForwardCredential::GrantSecret(granted_token.clone())
+}
+
+/// A loopback TCP listen end on `port`.
+fn loopback_listen_end(port: u16) -> ForwardListenEnd {
+    ForwardListenEnd::Tcp {
+        bind_address: None,
+        port,
+    }
+}
+
+/// A TCP connect end on `port`.
+fn tcp_connect_end(port: u16) -> ForwardConnectEnd {
+    ForwardConnectEnd::Tcp {
+        host: "127.0.0.1".to_string(),
+        port,
+    }
+}
+
+#[test]
+fn a_viewer_listener_carries_a_connection_to_the_session_machine() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let carrier = build_test_carrier(
+        &test_session,
+        &granted_token,
+        test_session.listener_address.to_string(),
+    );
+    let registered_forward = carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    let ForwardListenEnd::Tcp {
+        bind_address: None,
+        port: bound_port,
+    } = registered_forward.bound_listen_end
+    else {
+        panic!("a loopback listen end fills its port");
+    };
+    assert_ne!(bound_port, 0);
+    let mut client_stream =
+        TcpStream::connect(("127.0.0.1", bound_port)).expect("connect to the viewer listener");
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    client_stream
+        .write_all(b"through the listener")
+        .expect("write");
+    let mut echoed_bytes = [0u8; 20];
+    client_stream.read_exact(&mut echoed_bytes).expect("read");
+    assert_eq!(&echoed_bytes, b"through the listener");
+}
+
+#[test]
+fn a_router_listener_carries_a_connection_from_the_session_machine() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let carrier = build_test_carrier(
+        &test_session,
+        &granted_token,
+        test_session.listener_address.to_string(),
+    );
+    let registered_forward = carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::RouterListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the router listener starts");
+    let ForwardListenEnd::Tcp {
+        bind_address: None,
+        port: bound_port,
+    } = registered_forward.bound_listen_end
+    else {
+        panic!("a loopback listen end fills its port");
+    };
+    assert_ne!(bound_port, 0, "port 0 allocates a real port");
+    let mut client_stream =
+        TcpStream::connect(("127.0.0.1", bound_port)).expect("connect to the router listener");
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    client_stream
+        .write_all(b"through the router")
+        .expect("write");
+    let mut echoed_bytes = [0u8; 18];
+    client_stream.read_exact(&mut echoed_bytes).expect("read");
+    assert_eq!(&echoed_bytes, b"through the router");
+    let forward_rows = carrier
+        .list_forwards(grant_credential(&granted_token))
+        .expect("list the forwards");
+    assert_eq!(forward_rows.len(), 1);
+    assert_eq!(
+        forward_rows[0].bound_listen_end,
+        registered_forward.bound_listen_end
+    );
+    assert_eq!(forward_rows[0].state, ForwardRecordState::Active);
+}
+
+#[test]
+fn a_taken_viewer_port_refuses_with_that_port() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let taken_listener = TcpListener::bind("127.0.0.1:0").expect("bind the taken port");
+    let taken_port = taken_listener.local_addr().expect("the taken port").port();
+    let carrier = build_test_carrier(
+        &test_session,
+        &granted_token,
+        test_session.listener_address.to_string(),
+    );
+    let start_result = carrier.start_forward(
+        grant_credential(&granted_token),
+        ForwardDirection::ViewerListen,
+        &ForwardListenEnd::Tcp {
+            bind_address: Some("127.0.0.1".to_string()),
+            port: taken_port,
+        },
+        &tcp_connect_end(5173),
+    );
+    assert!(
+        matches!(
+            start_result,
+            Err(koshi_link::forward_client::carrier::CarrierForwardError::Start(
+                StartForwardError::BindRefused(
+                    koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPortTaken { port }
+                )
+            )) if port == taken_port
+        ),
+        "expected a taken-port bind refusal for {taken_port}, got {start_result:?}"
+    );
+}
+
+#[test]
+fn a_connection_through_a_viewer_listener_survives_a_cut_and_a_return() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let proxy = start_link_proxy(test_session.listener_address);
+    let carrier = build_test_carrier(
+        &test_session,
+        &granted_token,
+        proxy.proxy_address.to_string(),
+    );
+    let registered_forward = carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    let ForwardListenEnd::Tcp {
+        port: bound_port, ..
+    } = registered_forward.bound_listen_end
+    else {
+        panic!("a loopback listen end fills its port");
+    };
+    let mut client_stream =
+        TcpStream::connect(("127.0.0.1", bound_port)).expect("connect to the viewer listener");
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    client_stream.write_all(b"before the cut").expect("write");
+    let mut echoed_before = [0u8; 14];
+    client_stream.read_exact(&mut echoed_before).expect("read");
+    assert_eq!(&echoed_before, b"before the cut");
+
+    proxy.cut();
+    carrier
+        .note_link_restored(grant_credential(&granted_token))
+        .expect("the carrier returns after the cut");
+
+    client_stream
+        .write_all(b"after the cut")
+        .expect("write after");
+    let mut echoed_after = [0u8; 13];
+    client_stream
+        .read_exact(&mut echoed_after)
+        .expect("read after");
+    assert_eq!(&echoed_after, b"after the cut");
+}
+
+#[test]
+fn after_the_carrier_is_cut_the_next_connection_takes_its_remote_forward_over() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let proxy = start_link_proxy(test_session.listener_address);
+    let first_connection = dial_forward_connection(
+        &proxy.proxy_address.to_string(),
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    )
+    .expect("the first forward connection dials");
+    let registered_forward = first_connection
+        .register_forward(
+            ForwardDirection::RouterListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the first remote forward registers");
+    let bound_listen_end = registered_forward.bound_listen_end.clone();
+
+    proxy.cut();
+
+    let second_connection = dial_forward_connection(
+        &test_session.listener_address.to_string(),
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    )
+    .expect("the second forward connection dials");
+    // Poll the listing until the first record reads away, then register
+    // the same listen end and take it over.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let forward_rows = second_connection
+            .list_forwards()
+            .expect("list the forwards");
+        let is_away = forward_rows
+            .iter()
+            .any(|row| row.state == ForwardRecordState::Away);
+        if is_away {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the record never went away");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let taken_over_forward = second_connection
+        .register_forward(
+            ForwardDirection::RouterListen,
+            &bound_listen_end,
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the away record is taken over at once");
+    assert_eq!(taken_over_forward.forward_id, registered_forward.forward_id);
+    assert_eq!(taken_over_forward.bound_listen_end, bound_listen_end);
+    drop(first_connection);
+}
+
+#[test]
+fn dropping_the_carrier_ends_its_records_on_the_router() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let carrier = build_test_carrier(
+        &test_session,
+        &granted_token,
+        test_session.listener_address.to_string(),
+    );
+    carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    let listing_connection = dial_forward_connection(
+        &test_session.listener_address.to_string(),
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    )
+    .expect("the listing connection dials");
+    assert_eq!(listing_connection.list_forwards().expect("list").len(), 1);
+    drop(carrier);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if listing_connection.list_forwards().expect("list").is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the record never ended");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn ctrl_c_on_koshi_forward_removes_its_records_from_the_list() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::SystemTime;
+
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let viewer_home_directory = build_short_test_directory();
+    let saved_server = koshi_ipc::remote_servers::SavedServer {
+        server_name: Some("desk".to_string()),
+        server_address: test_session.listener_address.to_string(),
+        connection_token: granted_token.clone(),
+        certificate_fingerprint: Some(test_session.certificate_fingerprint.clone()),
+        added_at: SystemTime::UNIX_EPOCH,
+        last_used_at: None,
+    };
+    write_saved_server_store(viewer_home_directory.path(), vec![saved_server]);
+    let spec_text = format!("0:127.0.0.1:{echo_port}");
+    let mut child_command = build_koshi_command_under_home(viewer_home_directory.path());
+    child_command
+        .args(["forward", "-L", &spec_text, "--remote", "desk"])
+        .stdout(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        child_command
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+    }
+    let mut child = child_command
+        .spawn()
+        .expect("the koshi forward child starts");
+    let child_stdout = child.stdout.take().expect("the child stdout");
+    let child_stderr = child.stderr.take().expect("the child stderr");
+    let (stderr_sender, stderr_receiver) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut stderr_reader = BufReader::new(child_stderr);
+        let mut stderr_text = String::new();
+        let _ = stderr_reader.read_to_string(&mut stderr_text);
+        let _ = stderr_sender.send(stderr_text);
+    });
+    let (line_sender, line_receiver) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut stdout_reader = BufReader::new(child_stdout);
+        let mut first_line = String::new();
+        let _ = stdout_reader.read_line(&mut first_line);
+        let _ = line_sender.send(first_line);
+    });
+    let started_line = line_receiver
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the started line arrives");
+    let bound_port: u16 = started_line
+        .strip_prefix("localhost:")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|port_text| port_text.parse().ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "the started line names its port, got: {started_line:?}, stderr: {:?}",
+                stderr_receiver.try_recv().unwrap_or_else(|_| {
+                    child.wait().expect("the child ends");
+                    stderr_receiver.recv().expect("the child stderr arrives")
+                })
+            )
+        });
+    let mut client_stream =
+        TcpStream::connect(("127.0.0.1", bound_port)).expect("connect to the child listener");
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    client_stream
+        .write_all(b"through the child")
+        .expect("write");
+    let mut echoed_bytes = [0u8; 17];
+    client_stream.read_exact(&mut echoed_bytes).expect("read");
+    assert_eq!(&echoed_bytes, b"through the child");
+
+    #[cfg(unix)]
+    {
+        let child_id = child.id() as i32;
+        let kill_output = std::process::Command::new("kill")
+            .args(["-INT", &child_id.to_string()])
+            .output()
+            .expect("the kill command runs");
+        assert!(kill_output.status.success(), "SIGINT sent to the child");
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: `GenerateConsoleCtrlEvent` reads only its two integer
+        // arguments. A child in its own process group receives
+        // CTRL_BREAK_EVENT, not CTRL_C_EVENT: a CTRL+C signal cannot
+        // be limited to a specific process group, so the event sent
+        // to the group is the break event, which the handler in
+        // `koshi forward` treats as Ctrl+C.
+        let is_sent = unsafe {
+            windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent(
+                windows_sys::Win32::System::Console::CTRL_BREAK_EVENT,
+                child.id(),
+            )
+        };
+        assert_ne!(is_sent, 0, "Ctrl+Break reaches the child's process group");
+    }
+    let child_status = child.wait().expect("the child ends");
+    assert_eq!(child_status.code(), Some(0));
+
+    let listing_connection = dial_forward_connection(
+        &test_session.listener_address.to_string(),
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    )
+    .expect("the listing connection dials");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last_seen_rows;
+    loop {
+        last_seen_rows = listing_connection.list_forwards().expect("list");
+        if last_seen_rows.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the record never ended, rows: {last_seen_rows:?}, remote connections: {}, stderr: {:?}",
+            remote_connection_count(&mut test_session.router_connection),
+            stderr_receiver.try_recv().unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// The last 2000 bytes the attach client wrote to its terminal, as
+/// lossy text, for a failure message to name its cause.
+fn format_terminal_output_tail(output_bytes: &Arc<Mutex<Vec<u8>>>) -> String {
+    let locked_output_bytes = output_bytes.lock().expect("the terminal output lock");
+    let tail_start = locked_output_bytes.len().saturating_sub(2000);
+    String::from_utf8_lossy(&locked_output_bytes[tail_start..]).into_owned()
+}
+
+/// One attach client started on a pseudo terminal: its writer, the
+/// bytes it wrote to the terminal, and the end that stops it.
+struct SpawnedAttachClient {
+    /// Typed into the client's terminal.
+    writer: Box<dyn std::io::Write + Send>,
+    /// Every byte drained from the terminal's master side.
+    output_bytes: Arc<Mutex<Vec<u8>>>,
+    /// Stops the client process.
+    terminate: Box<dyn FnOnce() + Send>,
+}
+
+/// Start `koshi attach --remote desk <session_id_text>` on a pseudo
+/// terminal under `home_directory`, on Unix through `openpty`.
+#[cfg(unix)]
+fn spawn_attach_client_on_pty(
+    home_directory: &std::path::Path,
+    session_id_text: &str,
+) -> SpawnedAttachClient {
+    use std::io::Read;
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    use common::build_koshi_command_under_home;
+
+    let mut leader_descriptor: libc::c_int = -1;
+    let mut follower_descriptor: libc::c_int = -1;
+    let mut terminal_window_size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `openpty` writes the two descriptors it opens into the two
+    // integers. A null name and a null `termios` are allowed, and the
+    // window size outlives the call.
+    let open_result = unsafe {
+        libc::openpty(
+            &mut leader_descriptor,
+            &mut follower_descriptor,
+            std::ptr::null_mut(),
+            std::ptr::null_mut::<libc::termios>(),
+            &raw mut terminal_window_size,
+        )
+    };
+    assert_eq!(
+        open_result,
+        0,
+        "openpty failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `openpty` opened both descriptors for this process, and each
+    // one is owned here once.
+    let (leader_terminal, follower_terminal) = unsafe {
+        (
+            OwnedFd::from_raw_fd(leader_descriptor),
+            OwnedFd::from_raw_fd(follower_descriptor),
+        )
+    };
+    let clone_follower = || {
+        follower_terminal
+            .try_clone()
+            .expect("the follower descriptor is duplicated")
+    };
+    let mut attach_child = build_koshi_command_under_home(home_directory)
+        .args(["attach", "--remote", "desk", session_id_text])
+        .stdin(Stdio::from(clone_follower()))
+        .stdout(Stdio::from(clone_follower()))
+        .stderr(Stdio::from(clone_follower()))
+        .process_group(0)
+        .spawn()
+        .expect("the attach client starts");
+    let leader_writer = std::fs::File::from(leader_terminal.try_clone().expect("clone the leader"));
+    let output_bytes = Arc::new(Mutex::new(Vec::new()));
+    let reader_output_bytes = Arc::clone(&output_bytes);
+    std::thread::spawn(move || {
+        let mut leader_reader = std::fs::File::from(leader_terminal);
+        let mut read_bytes = [0u8; 4096];
+        while let Ok(read_byte_count) = leader_reader.read(&mut read_bytes) {
+            if read_byte_count == 0 {
+                return;
+            }
+            reader_output_bytes
+                .lock()
+                .expect("the terminal output lock")
+                .extend_from_slice(&read_bytes[..read_byte_count]);
+        }
+    });
+    let attach_child_id = attach_child.id() as i32;
+    SpawnedAttachClient {
+        writer: Box::new(leader_writer),
+        output_bytes,
+        terminate: Box::new(move || {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &attach_child_id.to_string()])
+                .output();
+            let _ = attach_child.wait();
+        }),
+    }
+}
+
+/// Start `koshi attach --remote desk <session_id_text>` on a pseudo
+/// console under `home_directory`, on Windows through the portable
+/// PTY backend's ConPTY pane launch.
+#[cfg(windows)]
+fn spawn_attach_client_on_pty(
+    home_directory: &std::path::Path,
+    session_id_text: &str,
+) -> SpawnedAttachClient {
+    use std::collections::BTreeMap;
+
+    use koshi_core::ids::PaneId;
+    use koshi_core::process::{ExitStatus, KillPolicy, PtySize, ShellKind, SpawnSpec};
+    use koshi_pty::backend::state::{PtyBackend, PtySink};
+    use koshi_pty::portable::PortablePtyBackend;
+
+    /// Collects one pane's output bytes for the test.
+    struct CollectingSink(Arc<Mutex<Vec<u8>>>);
+
+    impl PtySink for CollectingSink {
+        fn accept_output_bytes(&self, _pane_id: PaneId, output_bytes: Vec<u8>) -> bool {
+            self.0
+                .lock()
+                .expect("the terminal output lock")
+                .extend_from_slice(&output_bytes);
+            true
+        }
+
+        fn accept_exit_status(&self, _pane_id: PaneId, _exit_status: ExitStatus) {}
+    }
+
+    /// Writes typed bytes into the pane through the backend.
+    struct BackendWriter {
+        backend: Arc<PortablePtyBackend>,
+        pane_id: PaneId,
+    }
+
+    impl std::io::Write for BackendWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.backend
+                .write_pane_input(self.pane_id, buffer)
+                .map_err(|pane_error| std::io::Error::other(pane_error.to_string()))?;
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let output_bytes = Arc::new(Mutex::new(Vec::new()));
+    let backend = Arc::new(PortablePtyBackend::with_pty_sink(Arc::new(CollectingSink(
+        Arc::clone(&output_bytes),
+    ))));
+    let pane_id = PaneId::new();
+    let (child_environment_variables, removed_variable_names) =
+        common::build_koshi_child_environment(home_directory);
+    let mut environment_variables: BTreeMap<String, String> = BTreeMap::new();
+    for (variable_name, variable_value) in &child_environment_variables {
+        environment_variables.insert(
+            variable_name.to_string_lossy().into_owned(),
+            variable_value.to_string_lossy().into_owned(),
+        );
+    }
+    // A SpawnSpec sets variables but cannot remove any, and the child
+    // inherits this process's environment under the overlay. Take the
+    // removed names out of this process's environment for the spawn
+    // call alone, then put them back: the child gets none of them
+    // either way.
+    let saved_removed_variables: Vec<(&'static str, Option<std::ffi::OsString>)> =
+        removed_variable_names
+            .iter()
+            .map(|variable_name| (*variable_name, std::env::var_os(variable_name)))
+            .collect();
+    for variable_name in &removed_variable_names {
+        std::env::remove_var(variable_name);
+    }
+    let spawn_spec = SpawnSpec {
+        shell_kind: ShellKind::Other("koshi".to_string()),
+        program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_koshi")),
+        arguments: vec![
+            "attach".to_string(),
+            "--remote".to_string(),
+            "desk".to_string(),
+            session_id_text.to_string(),
+        ],
+        working_directory: Some(home_directory.to_path_buf()),
+        environment_variables,
+    };
+    let spawn_result = backend.spawn_pane(
+        pane_id,
+        spawn_spec,
+        PtySize {
+            column_count: 80,
+            row_count: 24,
+        },
+    );
+    for (variable_name, saved_value) in saved_removed_variables {
+        if let Some(saved_value) = saved_value {
+            std::env::set_var(variable_name, saved_value);
+        }
+    }
+    spawn_result.expect("the attach client starts");
+    let backend_for_terminate = Arc::clone(&backend);
+    SpawnedAttachClient {
+        writer: Box::new(BackendWriter {
+            backend: Arc::clone(&backend),
+            pane_id,
+        }),
+        output_bytes,
+        terminate: Box::new(move || {
+            let _ = backend_for_terminate.kill_pane(pane_id, KillPolicy::Tree);
+        }),
+    }
+}
+
+#[test]
+fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_terminal() {
+    use std::io::Write;
+    use std::time::SystemTime;
+
+    use common::{write_saved_server_store, write_test_config};
+
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let viewer_home_directory = build_short_test_directory();
+    let saved_server = koshi_ipc::remote_servers::SavedServer {
+        server_name: Some("desk".to_string()),
+        server_address: test_session.listener_address.to_string(),
+        connection_token: granted_token.clone(),
+        certificate_fingerprint: Some(test_session.certificate_fingerprint.clone()),
+        added_at: SystemTime::UNIX_EPOCH,
+        last_used_at: None,
+    };
+    write_saved_server_store(viewer_home_directory.path(), vec![saved_server]);
+    write_test_config(
+        viewer_home_directory.path(),
+        "version 1\nremote-server \"desk\" {\n    allow-remote-actions #true\n}\n",
+    );
+    let listen_port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind a free port")
+        .local_addr()
+        .expect("the free port")
+        .port();
+
+    // Start the real `koshi attach --remote desk` client on a pseudo
+    // terminal, the way a person attaches from the laptop.
+    let mut attach_client = spawn_attach_client_on_pty(
+        viewer_home_directory.path(),
+        &test_session.session_id.to_string(),
+    );
+    let terminal_output_bytes = Arc::clone(&attach_client.output_bytes);
+    // Readiness on every shell: type an echo of an invented marker
+    // until the marker stands in the terminal output. The marker in
+    // the output proves the input path (attach client to pane shell)
+    // works on this shell, whatever its prompt looks like; a typing
+    // that lands before the attach joined is lost, so it repeats.
+    let ready_marker: &[u8] = b"KOSHI-PANE-READY-MARKER";
+    let ready_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        attach_client
+            .writer
+            .write_all(b"echo KOSHI-PANE-READY-MARKER\r")
+            .unwrap_or_else(|write_error| {
+                panic!(
+                    "type the readiness marker: {write_error}; terminal tail: {}",
+                    format_terminal_output_tail(&terminal_output_bytes)
+                )
+            });
+        let marker_attempt_deadline = Instant::now() + Duration::from_secs(2);
+        let mut is_marker_shown = false;
+        while Instant::now() < marker_attempt_deadline {
+            {
+                let output_bytes = terminal_output_bytes
+                    .lock()
+                    .expect("the terminal output lock");
+                is_marker_shown = output_bytes
+                    .windows(ready_marker.len())
+                    .any(|window| window == ready_marker);
+            }
+            if is_marker_shown {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if is_marker_shown {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "the pane shell never echoed the readiness marker; terminal tail: {}",
+            format_terminal_output_tail(&terminal_output_bytes)
+        );
+    }
+
+    // Type the forward command into the pane, as the person in the
+    // receiving terminal would, until the pane echoes it. A typing
+    // that lands before the attach joined is lost; a second typing of
+    // a command that already ran only refuses its taken port, and the
+    // first forward stands.
+    let typed_command = format!(
+        "\"{}\" forward -L {listen_port}:{echo_port}\r",
+        env!("CARGO_BIN_EXE_koshi")
+    );
+    let typed_echo_bytes: &[u8] = b"forward";
+    for _typing_attempt in 0..3 {
+        attach_client
+            .writer
+            .write_all(typed_command.as_bytes())
+            .unwrap_or_else(|write_error| {
+                panic!(
+                    "type the forward command: {write_error}; terminal tail: {}",
+                    format_terminal_output_tail(&terminal_output_bytes)
+                )
+            });
+        let echo_deadline = Instant::now() + Duration::from_secs(5);
+        let mut is_command_echoed = false;
+        while Instant::now() < echo_deadline {
+            {
+                let output_bytes = terminal_output_bytes
+                    .lock()
+                    .expect("the terminal output lock");
+                is_command_echoed = output_bytes
+                    .windows(typed_echo_bytes.len())
+                    .any(|window| window == typed_echo_bytes);
+            }
+            if is_command_echoed {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if is_command_echoed {
+            break;
+        }
+    }
+
+    // The viewer port answers once the receiving terminal carries the
+    // forward: connect and echo through it, retrying until it stands.
+    let echo_deadline = Instant::now() + Duration::from_secs(20);
+    let mut echoed_bytes = [0u8; 21];
+    loop {
+        let connect_result = TcpStream::connect(("127.0.0.1", listen_port));
+        if let Ok(mut client_stream) = connect_result {
+            client_stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("set the read timeout");
+            if client_stream.write_all(b"from the pane forward").is_ok()
+                && client_stream.read_exact(&mut echoed_bytes).is_ok()
+            {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < echo_deadline,
+            "the pane-started forward never carried a connection; terminal tail: {}",
+            format_terminal_output_tail(&terminal_output_bytes)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(&echoed_bytes, b"from the pane forward");
+
+    (attach_client.terminate)();
+}
+
+/// Poll the router until it holds exactly `expected_count` admitted remote
+/// connections.
+fn wait_for_remote_connection_count(router_connection: &mut Connection, expected_count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while remote_connection_count(router_connection) != expected_count {
+        assert!(
+            Instant::now() < deadline,
+            "the router never held {expected_count} remote connections"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn a_carrier_whose_router_engine_ended_dials_fresh_and_registers_its_forward_again() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let carrier_proxy = start_link_proxy(test_session.listener_address);
+    let carrier = build_test_carrier(
+        &test_session,
+        &granted_token,
+        carrier_proxy.proxy_address.to_string(),
+    );
+    let registered_forward = carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    let ForwardListenEnd::Tcp {
+        port: bound_port, ..
+    } = registered_forward.bound_listen_end
+    else {
+        panic!("a loopback listen end fills its port");
+    };
+    wait_for_remote_connection_count(&mut test_session.router_connection, 1);
+
+    carrier_proxy.set_blocked(true);
+    carrier_proxy.cut();
+    wait_for_remote_connection_count(&mut test_session.router_connection, 0);
+
+    let crowding_proxy = start_link_proxy(test_session.listener_address);
+    let mut crowding_connections = Vec::new();
+    for _crowding_index in 0..8 {
+        crowding_connections.push(
+            dial_forward_connection(
+                &crowding_proxy.proxy_address.to_string(),
+                &test_session.certificate_fingerprint,
+                grant_credential(&granted_token),
+            )
+            .expect("a crowding connection dials"),
+        );
+    }
+    wait_for_remote_connection_count(&mut test_session.router_connection, 8);
+    crowding_proxy.cut();
+    wait_for_remote_connection_count(&mut test_session.router_connection, 0);
+
+    carrier_proxy.set_blocked(false);
+    carrier
+        .note_link_restored(grant_credential(&granted_token))
+        .expect("the carrier restores with a fresh dial");
+    let forward_rows = carrier
+        .list_forwards(grant_credential(&granted_token))
+        .expect("list the forwards");
+    let row_summaries: Vec<(u64, ForwardRecordState, bool)> = forward_rows
+        .iter()
+        .map(|row| (row.forward_id, row.state, row.is_carried_by_this_connection))
+        .collect();
+    assert_eq!(
+        row_summaries,
+        vec![(
+            registered_forward.forward_id,
+            ForwardRecordState::Active,
+            true
+        )]
+    );
+
+    let mut client_stream =
+        TcpStream::connect(("127.0.0.1", bound_port)).expect("connect to the viewer listener");
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    client_stream
+        .write_all(b"after the fresh dial")
+        .expect("write");
+    let mut echoed_bytes = [0u8; 20];
+    client_stream.read_exact(&mut echoed_bytes).expect("read");
+    assert_eq!(&echoed_bytes, b"after the fresh dial");
+    drop(crowding_connections);
+}
+
+#[test]
+fn a_record_the_router_ends_stops_the_carriers_local_listener() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let carrier = build_test_carrier(
+        &test_session,
+        &granted_token,
+        test_session.listener_address.to_string(),
+    );
+    let registered_forward = carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    let ForwardListenEnd::Tcp {
+        port: bound_port, ..
+    } = registered_forward.bound_listen_end
+    else {
+        panic!("a loopback listen end fills its port");
+    };
+    let closing_connection = dial_forward_connection(
+        &test_session.listener_address.to_string(),
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    )
+    .expect("the closing connection dials");
+    assert_eq!(
+        closing_connection
+            .close_forward(Some(registered_forward.forward_id))
+            .expect("close the forward"),
+        vec![registered_forward.forward_id]
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while TcpStream::connect(("127.0.0.1", bound_port)).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the viewer listener still accepts after its record ended"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(carrier
+        .list_forwards(grant_credential(&granted_token))
+        .expect("list the forwards")
+        .is_empty());
 }

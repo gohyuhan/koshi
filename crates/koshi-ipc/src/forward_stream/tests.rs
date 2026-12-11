@@ -17,6 +17,11 @@ use super::*;
 use crate::remote_wire::StreamResumeCount;
 use crate::transport::{build_frame_halves, Deadlined, FrameReader, FrameWriter, ReceivedFrame};
 
+/// How many streams `engine`'s table holds.
+pub(crate) fn count_streams(engine: &ForwardStreamEngine) -> usize {
+    lock_stream_table(&engine.shared_table).stream_by_id.len()
+}
+
 /// Encode `frame_payload` through the head builder and read it back.
 fn round_trip_data_frame(stream_id: u32, data_bytes: &[u8]) -> ForwardDataFrame {
     let mut frame_payload = build_forward_data_frame_head(stream_id).to_vec();
@@ -29,10 +34,7 @@ fn every_control_frame_variant_round_trips_through_json() {
     for frame in [
         ForwardControlFrame::OpenStream {
             stream_id: 7,
-            connect_end: ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: 5173,
-            },
+            forward_id: 3,
         },
         ForwardControlFrame::StreamOpened { stream_id: 7 },
         ForwardControlFrame::StreamRefused {
@@ -49,6 +51,56 @@ fn every_control_frame_variant_round_trips_through_json() {
         },
         ForwardControlFrame::ResetStream { stream_id: 7 },
         ForwardControlFrame::Goodbye,
+        ForwardControlFrame::RegisterForward {
+            registration_id: 3,
+            direction: ForwardDirection::ViewerListen,
+            listen_end: ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 5173,
+            },
+            connect_end: ForwardConnectEnd::Tcp {
+                host: "localhost".to_string(),
+                port: 5173,
+            },
+        },
+        ForwardControlFrame::ForwardRegistered {
+            registration_id: 3,
+            forward_id: 9,
+            bound_listen_end: ForwardListenEnd::Tcp {
+                bind_address: Some("*".to_string()),
+                port: 41234,
+            },
+        },
+        ForwardControlFrame::ForwardRegisterRefused {
+            registration_id: 4,
+            refusal: ForwardRegisterRefusal::ListenPortTaken { port: 3000 },
+        },
+        ForwardControlFrame::ListForwards { request_id: 5 },
+        ForwardControlFrame::ForwardList {
+            request_id: 5,
+            forward_rows: vec![ForwardRecordRow {
+                forward_id: 9,
+                direction: ForwardDirection::RouterListen,
+                bound_listen_end: ForwardListenEnd::UnixSocket {
+                    socket_path_names: vec!["tmp".to_string(), "app.sock".to_string()],
+                },
+                connect_end: ForwardConnectEnd::NamedPipe {
+                    pipe_name: "koshi-app".to_string(),
+                },
+                state: ForwardRecordState::Away,
+                is_open_to_other_machines: false,
+                is_carried_by_this_connection: true,
+            }],
+        },
+        ForwardControlFrame::CloseForward {
+            request_id: 6,
+            forward_id: None,
+        },
+        ForwardControlFrame::ForwardClosed {
+            request_id: 6,
+            closed_forward_ids: vec![9, 10],
+        },
+        ForwardControlFrame::ForwardRecordEnded { forward_id: 9 },
     ] {
         let frame_json = serde_json::to_string(&frame).expect("the control frame encodes");
         assert_eq!(
@@ -228,7 +280,7 @@ impl Deadlined for TcpHalf {
 }
 
 /// A connected TCP pair on the loopback interface.
-fn build_tcp_pair() -> (TcpStream, TcpStream) {
+pub(crate) fn build_tcp_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the loopback listener");
     let listener_address = listener.local_addr().expect("the listener address");
     let client_stream = TcpStream::connect(listener_address).expect("connect the pair");
@@ -237,7 +289,7 @@ fn build_tcp_pair() -> (TcpStream, TcpStream) {
 }
 
 /// Framed halves over one end of a TCP pair.
-fn build_link_halves(stream: &TcpStream) -> (FrameReader, FrameWriter) {
+pub(crate) fn build_link_halves(stream: &TcpStream) -> (FrameReader, FrameWriter) {
     let reader_stream = stream.try_clone().expect("clone the link reader end");
     let writer_stream = stream.try_clone().expect("clone the link writer end");
     build_frame_halves(
@@ -278,7 +330,7 @@ fn standing_test_program_ends() -> &'static Mutex<Vec<TcpStream>> {
 
 /// Connect a test end whose program end stands for the rest of the test
 /// process: the stream stays in the table.
-fn connect_test_end_keeping_stream(
+pub(crate) fn connect_test_end_keeping_stream(
     _connect_end: &ForwardConnectEnd,
 ) -> Result<StreamSocket, StreamRefusal> {
     let (engine_end_stream, program_end_stream) = build_tcp_pair();
@@ -318,7 +370,7 @@ fn connect_test_end_at_gate(
 
 /// Claim and attach one engine on one link end, handing back the link
 /// generation.
-fn claim_and_attach_link(engine: &ForwardStreamEngine, stream: &TcpStream) -> u64 {
+pub(crate) fn claim_and_attach_link(engine: &ForwardStreamEngine, stream: &TcpStream) -> u64 {
     let claimed_link_generation = engine
         .claim_link_generation()
         .expect("the engine claims a link generation");
@@ -383,7 +435,7 @@ fn build_router_harness(
         "127.0.0.1".to_string()
     };
     RouterHarness {
-        engine: ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_test_tcp_end)),
+        engine: ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end),
         accepted_program_ends,
         listener_port,
         connect_host,
@@ -411,10 +463,11 @@ fn build_engine_pair_with(
     connect_delay_duration: Duration,
 ) -> EnginePair {
     let router_harness = build_router_harness(stream_refusal, connect_delay_duration);
-    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, None);
+    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
     let (viewer_link_stream, router_link_stream) = build_tcp_pair();
     let viewer_link_generation = claim_and_attach_link(&viewer_engine, &viewer_link_stream);
     let router_link_generation = claim_and_attach_link(&router_harness.engine, &router_link_stream);
+    register_test_forward(&viewer_engine, &router_harness, 1);
     EnginePair {
         viewer_engine,
         router_harness,
@@ -565,23 +618,79 @@ fn open_viewer_stream(engine_pair: &EnginePair, stream_id: u32) -> TcpStream {
     program_end_stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("set the read timeout");
-    assert!(engine_pair.viewer_engine.reserve_stream_place());
-    let opened_stream_id = engine_pair
-        .viewer_engine
-        .open_stream_entry(
-            StreamSocket::from_tcp_stream(engine_end_stream),
+    let opened_stream_id = open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1);
+    assert_eq!(opened_stream_id, stream_id);
+    wait_for_stream_open(&engine_pair.viewer_engine, stream_id);
+    program_end_stream
+}
+
+/// Register the viewer-listen forward `forward_id` from `viewer_engine`
+/// on the harness router: the router answers `Registered`, and both
+/// engines hold the forward. Its connect end is the harness listener.
+fn register_test_forward(
+    viewer_engine: &ForwardStreamEngine,
+    router_harness: &RouterHarness,
+    forward_id: u64,
+) {
+    router_harness
+        .engine
+        .set_forward_control_handler(Arc::new(move |_engine, ask| match ask {
+            ForwardControlAskRequest::Register { listen_end, .. } => {
+                ForwardControlAnswer::Registered {
+                    forward_id,
+                    bound_listen_end: listen_end,
+                }
+            }
+            ForwardControlAskRequest::List => ForwardControlAnswer::Listed(Vec::new()),
+            ForwardControlAskRequest::Close(_) => ForwardControlAnswer::Closed(Vec::new()),
+        }));
+    let test_listen_end = ForwardListenEnd::Tcp {
+        bind_address: None,
+        port: 0,
+    };
+    let registration_id = viewer_engine
+        .register_forward_entry(
+            ForwardDirection::ViewerListen,
+            test_listen_end.clone(),
             ForwardConnectEnd::Tcp {
-                host: engine_pair.router_harness.connect_host.clone(),
-                port: engine_pair.router_harness.listener_port,
+                host: router_harness.connect_host.clone(),
+                port: router_harness.listener_port,
             },
         )
-        .expect("the stream identifier");
-    assert_eq!(opened_stream_id, stream_id);
+        .expect("the registration id");
     assert_eq!(
-        engine_pair.viewer_engine.wait_for_open_outcome(stream_id),
-        OpenStreamOutcome::Opened
+        viewer_engine.wait_for_control_answer(registration_id),
+        Some(ForwardControlAnswer::Registered {
+            forward_id,
+            bound_listen_end: test_listen_end,
+        })
     );
-    program_end_stream
+    assert!(viewer_engine.is_holding_forward(forward_id));
+    assert!(router_harness.engine.is_holding_forward(forward_id));
+}
+
+/// Split `engine_end_stream` and open one stream of `forward_id` on it.
+/// Returns the stream identifier.
+fn open_test_stream(
+    engine: &ForwardStreamEngine,
+    engine_end_stream: TcpStream,
+    forward_id: u64,
+) -> u32 {
+    let split_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_end_stream))
+        .expect("the socket splits");
+    engine
+        .open_stream(split_socket, forward_id)
+        .expect("the engine opens the stream")
+}
+
+/// Wait until `stream_id` stands open on `engine`.
+fn wait_for_stream_open(engine: &ForwardStreamEngine, stream_id: u32) {
+    wait_until(|| {
+        lock_stream_table(&engine.shared_table)
+            .stream_by_id
+            .get(&stream_id)
+            .is_some_and(|stream| stream.open_state == StreamOpenState::Open)
+    });
 }
 
 /// `(granted, read, kept)` counts of one stream's outgoing direction.
@@ -599,7 +708,7 @@ fn outgoing_counts(engine: &ForwardStreamEngine, stream_id: u32) -> (u64, u64, u
 }
 
 /// Poll `condition` until it holds or the test wait runs out.
-fn wait_until(mut condition: impl FnMut() -> bool) {
+pub(crate) fn wait_until(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + ENGINE_TEST_WAIT_DURATION;
     while !condition() {
         assert!(Instant::now() < deadline, "the waited state never arrived");
@@ -658,7 +767,7 @@ fn an_active_stream_moves_sixteen_mebibytes_while_the_other_streams_stay_idle() 
         let _idle_router_program = engine_pair.router_program_end(idle_stream_id);
     }
     let mut viewer_program = open_viewer_stream(&engine_pair, 511);
-    assert_eq!(engine_pair.viewer_engine.count_streams(), 256);
+    assert_eq!(count_streams(&engine_pair.viewer_engine), 256);
     let mut router_program = engine_pair.router_program_end(511);
     let sent_bytes: Vec<u8> = (0..16 * 1024 * 1024)
         .map(|byte_index| (byte_index % 251) as u8)
@@ -798,31 +907,30 @@ fn streams_are_forgotten_after_both_directions_end() {
     router_program.shutdown(Shutdown::Write).expect("end");
     let mut end_buffer = [0u8; 1];
     assert_eq!(viewer_program.read(&mut end_buffer).expect("read"), 0);
-    wait_until(|| engine_pair.viewer_engine.count_streams() == 0);
-    wait_until(|| engine_pair.router_harness.engine.count_streams() == 0);
+    wait_until(|| count_streams(&engine_pair.viewer_engine) == 0);
+    wait_until(|| count_streams(&engine_pair.router_harness.engine) == 0);
 }
 
 #[test]
-fn a_refused_stream_end_gives_the_refusal_to_the_opener() {
+fn a_refused_stream_leaves_the_table_and_closes_the_opener_socket() {
     let engine_pair =
         build_engine_pair_with(Some(StreamRefusal::ConnectionRefused), Duration::ZERO);
-    let (engine_end_stream, _program_end_stream) = build_tcp_pair();
-    assert!(engine_pair.viewer_engine.reserve_stream_place());
+    let (engine_end_stream, mut program_end_stream) = build_tcp_pair();
+    program_end_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
     assert_eq!(
-        engine_pair.viewer_engine.open_stream_entry(
-            StreamSocket::from_tcp_stream(engine_end_stream),
-            ForwardConnectEnd::Tcp {
-                host: "refused".to_string(),
-                port: 9,
-            },
-        ),
-        Ok(1)
+        open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1),
+        1
     );
+    wait_until(|| count_streams(&engine_pair.viewer_engine) == 0);
+    let mut end_buffer = [0u8; 1];
     assert_eq!(
-        engine_pair.viewer_engine.wait_for_open_outcome(1),
-        OpenStreamOutcome::Refused(StreamRefusal::ConnectionRefused)
+        program_end_stream.read(&mut end_buffer).expect("read"),
+        0,
+        "the opener socket reads end of input"
     );
-    wait_until(|| engine_pair.viewer_engine.count_streams() == 0);
+    assert!(engine_pair.viewer_engine.is_link_live());
 }
 
 #[test]
@@ -1050,10 +1158,45 @@ struct RawPeerPair {
 }
 
 fn build_raw_peer_pair() -> RawPeerPair {
-    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, None);
+    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
     let (viewer_link_stream, peer_link_stream) = build_tcp_pair();
     let viewer_link_generation = claim_and_attach_link(&viewer_engine, &viewer_link_stream);
-    let (peer_reader, peer_writer) = build_link_halves(&peer_link_stream);
+    let (mut peer_reader, mut peer_writer) = build_link_halves(&peer_link_stream);
+    let test_listen_end = ForwardListenEnd::Tcp {
+        bind_address: None,
+        port: 0,
+    };
+    let registration_id = viewer_engine
+        .register_forward_entry(
+            ForwardDirection::ViewerListen,
+            test_listen_end.clone(),
+            ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 5173,
+            },
+        )
+        .expect("the registration id");
+    match peer_reader
+        .recv_message_or_binary::<ForwardControlFrame>()
+        .expect("read the register ask")
+    {
+        ReceivedFrame::Message(ForwardControlFrame::RegisterForward { .. }) => {}
+        other => panic!("want the register ask, got {other:?}"),
+    }
+    peer_writer
+        .send(&ForwardControlFrame::ForwardRegistered {
+            registration_id,
+            forward_id: 1,
+            bound_listen_end: test_listen_end.clone(),
+        })
+        .expect("answer the register ask");
+    assert_eq!(
+        viewer_engine.wait_for_control_answer(registration_id),
+        Some(ForwardControlAnswer::Registered {
+            forward_id: 1,
+            bound_listen_end: test_listen_end,
+        })
+    );
     RawPeerPair {
         viewer_engine,
         viewer_link_generation,
@@ -1066,16 +1209,9 @@ fn build_raw_peer_pair() -> RawPeerPair {
 fn data_waits_for_the_open_answer_and_then_flows() {
     let mut raw_peer_pair = build_raw_peer_pair();
     let (engine_end_stream, mut program_end_stream) = build_tcp_pair();
-    assert!(raw_peer_pair.viewer_engine.reserve_stream_place());
     assert_eq!(
-        raw_peer_pair.viewer_engine.open_stream_entry(
-            StreamSocket::from_tcp_stream(engine_end_stream),
-            ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: 5173,
-            },
-        ),
-        Ok(1)
+        open_test_stream(&raw_peer_pair.viewer_engine, engine_end_stream, 1),
+        1
     );
     let open_frame: ForwardControlFrame = match raw_peer_pair
         .peer_reader
@@ -1089,10 +1225,7 @@ fn data_waits_for_the_open_answer_and_then_flows() {
         open_frame,
         ForwardControlFrame::OpenStream {
             stream_id: 1,
-            connect_end: ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: 5173,
-            },
+            forward_id: 1,
         }
     );
     let early_bytes = vec![0x77u8; 100 * 1024];
@@ -1114,10 +1247,7 @@ fn data_waits_for_the_open_answer_and_then_flows() {
         .peer_writer
         .send(&ForwardControlFrame::StreamOpened { stream_id: 1 })
         .expect("answer the open");
-    assert_eq!(
-        raw_peer_pair.viewer_engine.wait_for_open_outcome(1),
-        OpenStreamOutcome::Opened
-    );
+    wait_for_stream_open(&raw_peer_pair.viewer_engine, 1);
     let mut received_bytes = Vec::new();
     while received_bytes.len() < early_bytes.len() {
         match raw_peer_pair
@@ -1140,16 +1270,9 @@ fn data_waits_for_the_open_answer_and_then_flows() {
 fn data_past_the_window_ends_the_connection() {
     let mut raw_peer_pair = build_raw_peer_pair();
     let (engine_end_stream, _program_end_stream) = build_tcp_pair();
-    assert!(raw_peer_pair.viewer_engine.reserve_stream_place());
     assert_eq!(
-        raw_peer_pair.viewer_engine.open_stream_entry(
-            StreamSocket::from_tcp_stream(engine_end_stream),
-            ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: 5173,
-            },
-        ),
-        Ok(1)
+        open_test_stream(&raw_peer_pair.viewer_engine, engine_end_stream, 1),
+        1
     );
     match raw_peer_pair
         .peer_reader
@@ -1163,10 +1286,7 @@ fn data_past_the_window_ends_the_connection() {
         .peer_writer
         .send(&ForwardControlFrame::StreamOpened { stream_id: 1 })
         .expect("answer the open");
-    assert_eq!(
-        raw_peer_pair.viewer_engine.wait_for_open_outcome(1),
-        OpenStreamOutcome::Opened
-    );
+    wait_for_stream_open(&raw_peer_pair.viewer_engine, 1);
     std::thread::spawn(move || {
         let data_chunk = vec![0x42u8; MAX_FORWARD_DATA_BYTE_COUNT];
         let frame_head = build_forward_data_frame_head(1);
@@ -1197,31 +1317,15 @@ fn data_past_the_window_ends_the_connection() {
 fn a_pending_open_lost_to_a_cut_fails_and_the_return_ends_the_router_side() {
     let engine_pair = build_engine_pair_with(None, Duration::from_secs(2));
     let (engine_end_stream, _program_end_stream) = build_tcp_pair();
-    assert!(engine_pair.viewer_engine.reserve_stream_place());
     assert_eq!(
-        engine_pair.viewer_engine.open_stream_entry(
-            StreamSocket::from_tcp_stream(engine_end_stream),
-            ForwardConnectEnd::Tcp {
-                host: "delayed".to_string(),
-                port: engine_pair.router_harness.listener_port,
-            },
-        ),
-        Ok(1)
+        open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1),
+        1
     );
-    let (outcome_sender, outcome_receiver) = mpsc::channel();
-    let waiting_engine = engine_pair.viewer_engine.clone();
-    std::thread::spawn(move || {
-        let _ = outcome_sender.send(waiting_engine.wait_for_open_outcome(1));
-    });
     engine_pair.cut_link();
-    assert_eq!(
-        outcome_receiver
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the open resolves"),
-        OpenStreamOutcome::LinkDropped
-    );
+    engine_pair.wait_for_viewer_link_drop();
+    assert_eq!(count_streams(&engine_pair.viewer_engine), 0);
     engine_pair.resume_after_cut();
-    wait_until(|| engine_pair.router_harness.engine.count_streams() == 0);
+    wait_until(|| count_streams(&engine_pair.router_harness.engine) == 0);
 }
 
 #[test]
@@ -1237,7 +1341,7 @@ fn a_goodbye_ends_the_link_on_the_router_with_the_goodbye_reason() {
         Some(ForwardLinkEndReason::Goodbye)
     );
     engine_pair.router_harness.engine.close_all();
-    assert_eq!(engine_pair.router_harness.engine.count_streams(), 0);
+    assert_eq!(count_streams(&engine_pair.router_harness.engine), 0);
 }
 
 #[test]
@@ -1273,23 +1377,56 @@ fn a_wait_on_a_dropped_link_returns_while_a_newer_link_stands() {
 /// A router engine on a link whose viewer end the test drives by hand, with
 /// the generation of that link.
 fn build_router_engine_with_raw_peer() -> (ForwardStreamEngine, FrameWriter, u64) {
-    let router_engine = ForwardStreamEngine::new(
-        ForwardStreamRole::Router,
-        Some(connect_test_end_keeping_stream),
-    );
-    let (viewer_link_stream, router_link_stream) = build_tcp_pair();
-    let (_peer_reader, peer_writer) = build_link_halves(&viewer_link_stream);
-    let router_link_generation = claim_and_attach_link(&router_engine, &router_link_stream);
+    let (router_engine, _peer_reader, peer_writer, router_link_generation) =
+        build_router_engine_with_raw_peer_and_reader(connect_test_end_keeping_stream);
     (router_engine, peer_writer, router_link_generation)
+}
+
+/// A router engine on a link whose viewer end the test drives by hand,
+/// holding the viewer-listen forward 1 as the raw peer registered it.
+/// Returns the peer's reader and writer and the router's link generation.
+fn build_router_engine_with_raw_peer_and_reader(
+    connect_stream_end: fn(&ForwardConnectEnd) -> Result<StreamSocket, StreamRefusal>,
+) -> (ForwardStreamEngine, FrameReader, FrameWriter, u64) {
+    let router_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_stream_end);
+    router_engine.set_forward_control_handler(Arc::new(|_engine, ask| match ask {
+        ForwardControlAskRequest::Register { listen_end, .. } => ForwardControlAnswer::Registered {
+            forward_id: 1,
+            bound_listen_end: listen_end,
+        },
+        ForwardControlAskRequest::List => ForwardControlAnswer::Listed(Vec::new()),
+        ForwardControlAskRequest::Close(_) => ForwardControlAnswer::Closed(Vec::new()),
+    }));
+    let (viewer_link_stream, router_link_stream) = build_tcp_pair();
+    let (peer_reader, mut peer_writer) = build_link_halves(&viewer_link_stream);
+    let router_link_generation = claim_and_attach_link(&router_engine, &router_link_stream);
+    peer_writer
+        .send(&ForwardControlFrame::RegisterForward {
+            registration_id: 1,
+            direction: ForwardDirection::ViewerListen,
+            listen_end: ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 0,
+            },
+            connect_end: ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 5173,
+            },
+        })
+        .expect("send the register ask");
+    wait_until(|| router_engine.is_holding_forward(1));
+    (
+        router_engine,
+        peer_reader,
+        peer_writer,
+        router_link_generation,
+    )
 }
 
 fn open_stream_frame(stream_id: u32) -> ForwardControlFrame {
     ForwardControlFrame::OpenStream {
         stream_id,
-        connect_end: ForwardConnectEnd::Tcp {
-            host: "127.0.0.1".to_string(),
-            port: 5173,
-        },
+        forward_id: 1,
     }
 }
 
@@ -1325,18 +1462,42 @@ fn a_repeated_open_stream_id_ends_the_link_on_the_router() {
 }
 
 #[test]
-fn the_257th_open_stream_ends_the_link_on_the_router() {
-    let (router_engine, mut peer_writer, router_link_generation) =
-        build_router_engine_with_raw_peer();
-    for stream_number in 0..257u32 {
-        let stream_id = stream_number * 2 + 1;
-        let _ = peer_writer.send(&open_stream_frame(stream_id));
+fn the_257th_open_stream_is_refused_at_the_limit_and_the_link_stands() {
+    let (router_engine, mut peer_reader, mut peer_writer, _router_link_generation) =
+        build_router_engine_with_raw_peer_and_reader(connect_test_end_keeping_stream);
+    for stream_number in 0..MAX_STREAM_COUNT_PER_CONNECTION as u32 {
+        peer_writer
+            .send(&open_stream_frame(stream_number * 2 + 1))
+            .expect("send the open");
     }
-    router_engine.wait_for_link_drop(router_link_generation);
+    wait_until(|| count_streams(&router_engine) == MAX_STREAM_COUNT_PER_CONNECTION);
+    let limit_stream_id = MAX_STREAM_COUNT_PER_CONNECTION as u32 * 2 + 1;
+    peer_writer
+        .send(&open_stream_frame(limit_stream_id))
+        .expect("send the open past the limit");
+    peer_reader.set_deadline(Some(Instant::now() + ENGINE_TEST_WAIT_DURATION));
+    loop {
+        match peer_reader
+            .recv_message_or_binary::<ForwardControlFrame>()
+            .expect("read the router frames")
+        {
+            ReceivedFrame::Message(ForwardControlFrame::StreamRefused {
+                stream_id,
+                stream_refusal,
+            }) => {
+                assert_eq!(stream_id, limit_stream_id);
+                assert_eq!(stream_refusal, StreamRefusal::StreamLimitReached);
+                break;
+            }
+            ReceivedFrame::Message(_) | ReceivedFrame::Binary(_) => {}
+        }
+    }
+    assert!(router_engine.is_link_live());
     assert_eq!(
-        router_engine.get_link_end_reason(),
-        Some(ForwardLinkEndReason::ProtocolViolation)
+        count_streams(&router_engine),
+        MAX_STREAM_COUNT_PER_CONNECTION
     );
+    router_engine.close_all();
 }
 
 /// `(written, queued)` counts of one stream's incoming direction.
@@ -1350,78 +1511,6 @@ fn incoming_counts(engine: &ForwardStreamEngine, stream_id: u32) -> (u64, usize)
         stream.incoming.written_byte_count,
         stream.incoming.queued_bytes.len(),
     )
-}
-
-#[test]
-fn two_reserved_places_opened_in_reverse_order_both_open_and_carry_bytes() {
-    let engine_pair = build_engine_pair();
-    assert!(engine_pair.viewer_engine.reserve_stream_place());
-    assert!(engine_pair.viewer_engine.reserve_stream_place());
-    let (first_opened_engine_end, mut first_opened_program) = build_tcp_pair();
-    let (second_opened_engine_end, mut second_opened_program) = build_tcp_pair();
-    first_opened_program
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("set the read timeout");
-    second_opened_program
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("set the read timeout");
-    assert_eq!(
-        engine_pair.viewer_engine.open_stream_entry(
-            StreamSocket::from_tcp_stream(second_opened_engine_end),
-            ForwardConnectEnd::Tcp {
-                host: engine_pair.router_harness.connect_host.clone(),
-                port: engine_pair.router_harness.listener_port,
-            },
-        ),
-        Ok(1)
-    );
-    assert_eq!(
-        engine_pair.viewer_engine.wait_for_open_outcome(1),
-        OpenStreamOutcome::Opened
-    );
-    assert_eq!(
-        engine_pair.viewer_engine.open_stream_entry(
-            StreamSocket::from_tcp_stream(first_opened_engine_end),
-            ForwardConnectEnd::Tcp {
-                host: engine_pair.router_harness.connect_host.clone(),
-                port: engine_pair.router_harness.listener_port,
-            },
-        ),
-        Ok(3)
-    );
-    assert_eq!(
-        engine_pair.viewer_engine.wait_for_open_outcome(3),
-        OpenStreamOutcome::Opened
-    );
-
-    second_opened_program
-        .write_all(b"opened first")
-        .expect("write first opened");
-    let mut first_router_program = engine_pair.router_program_end(1);
-    let mut first_received = [0u8; 12];
-    first_router_program
-        .read_exact(&mut first_received)
-        .expect("read");
-    assert_eq!(&first_received, b"opened first");
-
-    first_opened_program
-        .write_all(b"opened second!")
-        .expect("write second opened");
-    let mut second_router_program = engine_pair.router_program_end(3);
-    let mut second_received = [0u8; 14];
-    second_router_program
-        .read_exact(&mut second_received)
-        .expect("read");
-    assert_eq!(&second_received, b"opened second!");
-
-    second_router_program
-        .write_all(b"back to first")
-        .expect("write back");
-    let mut back_received = [0u8; 13];
-    first_opened_program
-        .read_exact(&mut back_received)
-        .expect("read back");
-    assert_eq!(&back_received, b"back to first");
 }
 
 #[test]
@@ -1469,16 +1558,9 @@ fn a_data_frame_crossing_a_router_reset_is_dropped_and_stream_3_carries_bytes() 
 fn a_data_frame_for_never_opened_stream_5_ends_the_link_as_a_protocol_violation() {
     let mut raw_peer_pair = build_raw_peer_pair();
     let (engine_end_stream, _program_end_stream) = build_tcp_pair();
-    assert!(raw_peer_pair.viewer_engine.reserve_stream_place());
     assert_eq!(
-        raw_peer_pair.viewer_engine.open_stream_entry(
-            StreamSocket::from_tcp_stream(engine_end_stream),
-            ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: 5173,
-            },
-        ),
-        Ok(1)
+        open_test_stream(&raw_peer_pair.viewer_engine, engine_end_stream, 1),
+        1
     );
     match raw_peer_pair
         .peer_reader
@@ -1492,10 +1574,7 @@ fn a_data_frame_for_never_opened_stream_5_ends_the_link_as_a_protocol_violation(
         .peer_writer
         .send(&ForwardControlFrame::StreamOpened { stream_id: 1 })
         .expect("answer the open");
-    assert_eq!(
-        raw_peer_pair.viewer_engine.wait_for_open_outcome(1),
-        OpenStreamOutcome::Opened
-    );
+    wait_for_stream_open(&raw_peer_pair.viewer_engine, 1);
     raw_peer_pair
         .peer_writer
         .send_binary_with_head(&build_forward_data_frame_head(5), b"never opened")
@@ -1622,7 +1701,7 @@ fn bytes_queued_at_a_cut_are_written_once_after_the_resume() {
 #[test]
 fn a_second_admission_attach_stays_live_when_the_first_admission_attaches_after_it() {
     let router_harness = build_router_harness(None, Duration::ZERO);
-    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, None);
+    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
     let (viewer_link_stream, router_link_stream) = build_tcp_pair();
     let _viewer_link_generation = claim_and_attach_link(&viewer_engine, &viewer_link_stream);
     let first_claimed_generation = router_harness
@@ -1651,23 +1730,11 @@ fn a_second_admission_attach_stays_live_when_the_first_admission_attaches_after_
         None
     );
     assert!(router_harness.engine.is_link_live());
+    register_test_forward(&viewer_engine, &router_harness, 1);
 
     let (engine_end_stream, mut viewer_program) = build_tcp_pair();
-    assert!(viewer_engine.reserve_stream_place());
-    assert_eq!(
-        viewer_engine.open_stream_entry(
-            StreamSocket::from_tcp_stream(engine_end_stream),
-            ForwardConnectEnd::Tcp {
-                host: router_harness.connect_host.clone(),
-                port: router_harness.listener_port,
-            },
-        ),
-        Ok(1)
-    );
-    assert_eq!(
-        viewer_engine.wait_for_open_outcome(1),
-        OpenStreamOutcome::Opened
-    );
+    assert_eq!(open_test_stream(&viewer_engine, engine_end_stream, 1), 1);
+    wait_for_stream_open(&viewer_engine, 1);
     viewer_program.write_all(b"second link").expect("write");
     let deadline = Instant::now() + ENGINE_TEST_WAIT_DURATION;
     let mut router_received = [0u8; 11];
@@ -1692,28 +1759,33 @@ fn a_second_admission_attach_stays_live_when_the_first_admission_attaches_after_
 }
 
 #[test]
-fn a_reserved_place_with_no_stream_survives_a_cut_and_opens_after_the_return() {
+fn an_open_while_the_link_is_down_hands_the_socket_back_and_opens_after_the_return() {
     let engine_pair = build_engine_pair();
-    assert!(engine_pair.viewer_engine.reserve_stream_place());
     engine_pair.cut_link();
-    engine_pair.resume_after_cut();
-    assert_eq!(engine_pair.viewer_engine.count_streams(), 0);
+    engine_pair.wait_for_viewer_link_drop();
 
     let (engine_end_stream, mut viewer_program) = build_tcp_pair();
+    let split_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_end_stream))
+        .expect("the socket splits");
+    let Err(StreamOpenRefusal::NotReady {
+        split_socket,
+        change_count,
+    }) = engine_pair.viewer_engine.open_stream(split_socket, 1)
+    else {
+        panic!("an open while the link is down hands the socket back");
+    };
+    assert_eq!(change_count, engine_pair.viewer_engine.get_change_count());
+    assert_eq!(count_streams(&engine_pair.viewer_engine), 0);
+    engine_pair.resume_after_cut();
+    assert_ne!(engine_pair.viewer_engine.get_change_count(), change_count);
     assert_eq!(
-        engine_pair.viewer_engine.open_stream_entry(
-            StreamSocket::from_tcp_stream(engine_end_stream),
-            ForwardConnectEnd::Tcp {
-                host: engine_pair.router_harness.connect_host.clone(),
-                port: engine_pair.router_harness.listener_port,
-            },
-        ),
-        Ok(1)
+        engine_pair
+            .viewer_engine
+            .open_stream(split_socket, 1)
+            .expect("the open after the return"),
+        1
     );
-    assert_eq!(
-        engine_pair.viewer_engine.wait_for_open_outcome(1),
-        OpenStreamOutcome::Opened
-    );
+    wait_for_stream_open(&engine_pair.viewer_engine, 1);
     viewer_program.write_all(b"place opens").expect("write");
     let mut router_program = engine_pair.router_program_end(1);
     let mut received = [0u8; 11];
@@ -1723,7 +1795,7 @@ fn a_reserved_place_with_no_stream_survives_a_cut_and_opens_after_the_return() {
 
 #[test]
 fn a_failed_socket_split_refuses_a_connecting_router_stream_without_an_opened_frame() {
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_test_tcp_end));
+    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end);
     {
         let mut table = lock_stream_table(&engine.shared_table);
         table.stream_by_id.insert(
@@ -1731,7 +1803,7 @@ fn a_failed_socket_split_refuses_a_connecting_router_stream_without_an_opened_fr
             engine::StreamEntry::new(1, engine::StreamOpenState::Connecting),
         );
     }
-    assert!(engine::store_router_stream_socket_split(
+    assert!(engine::store_stream_socket_split(
         &engine.shared_table,
         1,
         Err(io::Error::other("the split failed")),
@@ -1747,21 +1819,6 @@ fn a_failed_socket_split_refuses_a_connecting_router_stream_without_an_opened_fr
         }
     );
     assert_eq!(table.stream_by_id.len(), 0);
-}
-
-#[test]
-fn a_failed_viewer_socket_split_takes_no_identifier_and_keeps_the_place() {
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, None);
-    assert!(engine.reserve_stream_place());
-    match engine::resolve_viewer_socket_split(Err(io::Error::other("the split failed"))) {
-        Err(outcome) => assert_eq!(outcome, OpenStreamOutcome::SocketFailed),
-        Ok(_) => panic!("a failed split resolves as SocketFailed"),
-    }
-    let table = lock_stream_table(&engine.shared_table);
-    assert!(table.pending_control_frames.is_empty());
-    assert_eq!(table.reserved_place_count, 1);
-    assert_eq!(table.stream_by_id.len(), 0);
-    assert_eq!(table.highest_open_stream_id, 0);
 }
 
 #[test]
@@ -1787,11 +1844,8 @@ fn closing_a_split_socket_closer_ends_a_reader_blocked_on_the_socket() {
 
 #[test]
 fn a_stream_opened_while_every_connect_worker_is_busy_waits_in_the_connect_queue() {
-    let router_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_test_end_at_gate));
-    let (viewer_link_stream, router_link_stream) = build_tcp_pair();
-    let (_peer_reader, mut peer_writer) = build_link_halves(&viewer_link_stream);
-    let _router_link_generation = claim_and_attach_link(&router_engine, &router_link_stream);
+    let (router_engine, _peer_reader, mut peer_writer, _router_link_generation) =
+        build_router_engine_with_raw_peer_and_reader(connect_test_end_at_gate);
     let mut stream_id = 1;
     for started_connect_count in 1..=MAX_STREAM_COUNT_PER_CONNECTION {
         peer_writer
@@ -1832,7 +1886,7 @@ fn a_stream_opened_while_every_connect_worker_is_busy_waits_in_the_connect_queue
 
 #[test]
 fn dropping_the_last_handle_of_a_closed_router_engine_frees_the_shared_table() {
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_test_tcp_end));
+    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end);
     let shared_table_weak = Arc::downgrade(&engine.shared_table);
     engine.close_all();
     drop(engine);
@@ -1849,28 +1903,14 @@ fn sixty_four_concurrent_opens_all_open_and_the_link_stays_live() {
         let barrier_for_thread = Arc::clone(&start_barrier);
         let sender_for_thread = opened_sender.clone();
         let viewer_engine = engine_pair.viewer_engine.clone();
-        let connect_host = engine_pair.router_harness.connect_host.clone();
-        let listener_port = engine_pair.router_harness.listener_port;
         worker_threads.push(std::thread::spawn(move || {
             let (engine_end_stream, program_end_stream) = build_tcp_pair();
             program_end_stream
                 .set_read_timeout(Some(Duration::from_secs(30)))
                 .expect("set the read timeout");
-            assert!(viewer_engine.reserve_stream_place());
             barrier_for_thread.wait();
-            let stream_id = viewer_engine
-                .open_stream_entry(
-                    StreamSocket::from_tcp_stream(engine_end_stream),
-                    ForwardConnectEnd::Tcp {
-                        host: connect_host,
-                        port: listener_port,
-                    },
-                )
-                .expect("the concurrent open queues");
-            assert_eq!(
-                viewer_engine.wait_for_open_outcome(stream_id),
-                OpenStreamOutcome::Opened
-            );
+            let stream_id = open_test_stream(&viewer_engine, engine_end_stream, 1);
+            wait_for_stream_open(&viewer_engine, stream_id);
             let _ = sender_for_thread.send((thread_index, stream_id, program_end_stream));
         }));
     }
@@ -1946,11 +1986,11 @@ fn sixty_four_concurrent_opens_all_open_and_the_link_stays_live() {
 
 #[test]
 fn taking_resume_counts_drops_the_queued_grants_they_pass_and_a_later_grant_stays() {
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, None);
+    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end);
     let claimed_generation = engine.claim_link_generation().expect("the engine is open");
     {
         let mut table = lock_stream_table(&engine.shared_table);
-        table.highest_open_stream_id = 1;
+        table.highest_viewer_open_stream_id = 1;
         let mut stream = StreamEntry::new(1, StreamOpenState::Open);
         stream.incoming.written_byte_count = 70_000;
         stream.incoming.last_granted_byte_count = 4_096;
@@ -2055,4 +2095,516 @@ fn closing_a_split_named_pipe_ends_a_read_and_a_write_blocked_on_it() {
         Ok(io::ErrorKind::BrokenPipe)
     );
     drop(server_connection);
+}
+
+/// Start an echo server on a loopback port: it echoes every chunk back
+/// until end of input and hands back its port.
+fn start_echo_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the echo listener");
+    let echo_port = listener.local_addr().expect("the echo address").port();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut buffer = [0u8; 8192];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => return,
+                Ok(read_byte_count) => {
+                    if stream.write_all(&buffer[..read_byte_count]).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    echo_port
+}
+
+#[test]
+fn a_router_opened_stream_connects_on_the_viewer_and_carries_bytes() {
+    let echo_port = start_echo_server();
+    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
+    let router_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+    router_engine.set_forward_control_handler(Arc::new(|_engine, ask| match ask {
+        ForwardControlAskRequest::Register { listen_end, .. } => ForwardControlAnswer::Registered {
+            forward_id: 7,
+            bound_listen_end: listen_end,
+        },
+        ForwardControlAskRequest::List => ForwardControlAnswer::Listed(Vec::new()),
+        ForwardControlAskRequest::Close(_) => ForwardControlAnswer::Closed(Vec::new()),
+    }));
+    let (viewer_link_stream, router_link_stream) = build_tcp_pair();
+    claim_and_attach_link(&viewer_engine, &viewer_link_stream);
+    claim_and_attach_link(&router_engine, &router_link_stream);
+    let registration_id = viewer_engine
+        .register_forward_entry(
+            ForwardDirection::RouterListen,
+            ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 0,
+            },
+            ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: echo_port,
+            },
+        )
+        .expect("the registration id");
+    assert_eq!(
+        viewer_engine.wait_for_control_answer(registration_id),
+        Some(ForwardControlAnswer::Registered {
+            forward_id: 7,
+            bound_listen_end: ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 0,
+            },
+        })
+    );
+    let (viewer_socket_end, _viewer_program_end) = build_tcp_pair();
+    let viewer_split_socket = split_stream_socket(StreamSocket::from_tcp_stream(viewer_socket_end))
+        .expect("the socket splits");
+    let Err(StreamOpenRefusal::NotReady { .. }) = viewer_engine.open_stream(viewer_split_socket, 7)
+    else {
+        panic!("the viewer opens no stream of a forward it connects for");
+    };
+
+    let (router_socket_end, mut program_end_stream) = build_tcp_pair();
+    program_end_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    let stream_id = open_test_stream(&router_engine, router_socket_end, 7);
+    assert_eq!(stream_id, 2);
+    wait_for_stream_open(&router_engine, stream_id);
+    program_end_stream.write_all(b"ping").expect("write");
+    let mut received_bytes = [0u8; 4];
+    program_end_stream
+        .read_exact(&mut received_bytes)
+        .expect("read the echo");
+    assert_eq!(&received_bytes, b"ping");
+}
+
+#[test]
+fn a_viewer_open_with_an_even_id_ends_the_link_on_the_router() {
+    let (router_engine, mut peer_writer, router_link_generation) =
+        build_router_engine_with_raw_peer();
+    peer_writer
+        .send(&ForwardControlFrame::OpenStream {
+            stream_id: 2,
+            forward_id: 1,
+        })
+        .expect("send the open");
+    router_engine.wait_for_link_drop(router_link_generation);
+    assert!(!router_engine.is_link_live());
+}
+
+#[test]
+fn a_stream_naming_an_unknown_forward_is_refused_and_the_link_stands() {
+    let router_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end);
+    let (peer_link_stream, router_link_stream) = build_tcp_pair();
+    let (mut peer_reader, mut peer_writer) = build_link_halves(&peer_link_stream);
+    let router_link_generation = claim_and_attach_link(&router_engine, &router_link_stream);
+    peer_writer
+        .send(&ForwardControlFrame::OpenStream {
+            stream_id: 1,
+            forward_id: 99,
+        })
+        .expect("send the open");
+    peer_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+    let answer_frame = peer_reader
+        .recv_message_or_binary::<ForwardControlFrame>()
+        .expect("read the refusal");
+    assert_eq!(
+        answer_frame,
+        ReceivedFrame::Message(ForwardControlFrame::StreamRefused {
+            stream_id: 1,
+            stream_refusal: StreamRefusal::UnknownForward,
+        })
+    );
+    assert!(router_engine.is_link_live());
+    router_engine.close_all();
+    let _ = router_link_generation;
+}
+
+#[test]
+fn a_registration_ask_is_answered_by_the_installed_handler() {
+    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
+    let router_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end);
+    router_engine.set_forward_control_handler(Arc::new(|_engine, ask| match ask {
+        ForwardControlAskRequest::Register { .. } => ForwardControlAnswer::Registered {
+            forward_id: 9,
+            bound_listen_end: ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 3000,
+            },
+        },
+        ForwardControlAskRequest::List => ForwardControlAnswer::Listed(Vec::new()),
+        ForwardControlAskRequest::Close(_) => ForwardControlAnswer::Closed(Vec::new()),
+    }));
+    let (viewer_link_stream, router_link_stream) = build_tcp_pair();
+    claim_and_attach_link(&viewer_engine, &viewer_link_stream);
+    claim_and_attach_link(&router_engine, &router_link_stream);
+    let registration_id = viewer_engine
+        .register_forward_entry(
+            ForwardDirection::RouterListen,
+            ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 0,
+            },
+            ForwardConnectEnd::Tcp {
+                host: "localhost".to_string(),
+                port: 3000,
+            },
+        )
+        .expect("the registration id");
+    assert_eq!(
+        viewer_engine.wait_for_control_answer(registration_id),
+        Some(ForwardControlAnswer::Registered {
+            forward_id: 9,
+            bound_listen_end: ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 3000,
+            },
+        })
+    );
+    assert!(router_engine.is_holding_forward(9));
+    assert!(viewer_engine.is_holding_forward(9));
+}
+
+#[test]
+fn a_forward_record_ended_frame_runs_the_installed_handler() {
+    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
+    let router_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end);
+    let ended_forward_ids: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let ended_forward_ids_for_handler = Arc::clone(&ended_forward_ids);
+    viewer_engine.set_forward_record_ended_handler(Arc::new(move |forward_id| {
+        ended_forward_ids_for_handler
+            .lock()
+            .expect("the ended ids")
+            .push(forward_id);
+    }));
+    let (viewer_link_stream, router_link_stream) = build_tcp_pair();
+    claim_and_attach_link(&viewer_engine, &viewer_link_stream);
+    claim_and_attach_link(&router_engine, &router_link_stream);
+    router_engine.enqueue_control_frame(ForwardControlFrame::ForwardRecordEnded { forward_id: 42 });
+    wait_until(|| *ended_forward_ids.lock().expect("the ended ids") == vec![42]);
+}
+
+#[test]
+fn reset_streams_of_forward_ends_only_its_streams() {
+    let engine_pair = build_engine_pair();
+    register_test_forward(&engine_pair.viewer_engine, &engine_pair.router_harness, 2);
+    let open_forward_stream = |forward_id: u64| {
+        let (engine_end_stream, _program_end_stream) = build_tcp_pair();
+        open_test_stream(&engine_pair.viewer_engine, engine_end_stream, forward_id)
+    };
+    let first_stream_id = open_forward_stream(1);
+    let second_stream_id = open_forward_stream(2);
+    wait_for_stream_open(&engine_pair.viewer_engine, first_stream_id);
+    wait_for_stream_open(&engine_pair.viewer_engine, second_stream_id);
+    assert_eq!(count_streams(&engine_pair.viewer_engine), 2);
+    engine_pair.viewer_engine.reset_streams_of_forward(1);
+    assert_eq!(count_streams(&engine_pair.viewer_engine), 1);
+    let table = lock_stream_table(&engine_pair.viewer_engine.shared_table);
+    assert!(table.stream_by_id.contains_key(&second_stream_id));
+    assert!(!table.stream_by_id.contains_key(&first_stream_id));
+}
+
+#[test]
+fn wait_for_change_returns_after_the_link_attaches() {
+    let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
+    let seen_change_count = engine.get_change_count();
+    let (waiter_done_sender, waiter_done_receiver) = mpsc::channel::<()>();
+    let waiter_engine = engine.clone();
+    let waiter_thread = std::thread::spawn(move || {
+        waiter_engine.wait_for_change(seen_change_count, &|| false);
+        let _ = waiter_done_sender.send(());
+    });
+    let (link_stream, _peer_stream) = build_tcp_pair();
+    claim_and_attach_link(&engine, &link_stream);
+    assert_eq!(
+        waiter_done_receiver.recv_timeout(Duration::from_secs(10)),
+        Ok(())
+    );
+    waiter_thread.join().expect("the waiter ends");
+    assert_ne!(engine.get_change_count(), seen_change_count);
+}
+
+/// Read control frames from `peer_reader` until `is_wanted` accepts one,
+/// skipping data frames and every other control frame.
+fn read_control_frame_until(
+    peer_reader: &mut FrameReader,
+    is_wanted: impl Fn(&ForwardControlFrame) -> bool,
+) -> ForwardControlFrame {
+    peer_reader.set_deadline(Some(Instant::now() + ENGINE_TEST_WAIT_DURATION));
+    loop {
+        match peer_reader
+            .recv_message_or_binary::<ForwardControlFrame>()
+            .expect("read the next frame")
+        {
+            ReceivedFrame::Message(control_frame) if is_wanted(&control_frame) => {
+                return control_frame;
+            }
+            ReceivedFrame::Message(_) | ReceivedFrame::Binary(_) => {}
+        }
+    }
+}
+
+#[test]
+fn an_open_for_a_forward_the_router_listens_for_is_refused_as_unknown() {
+    let router_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+    router_engine.set_forward_control_handler(Arc::new(|_engine, ask| match ask {
+        ForwardControlAskRequest::Register { listen_end, .. } => ForwardControlAnswer::Registered {
+            forward_id: 5,
+            bound_listen_end: listen_end,
+        },
+        ForwardControlAskRequest::List => ForwardControlAnswer::Listed(Vec::new()),
+        ForwardControlAskRequest::Close(_) => ForwardControlAnswer::Closed(Vec::new()),
+    }));
+    let (peer_link_stream, router_link_stream) = build_tcp_pair();
+    let (mut peer_reader, mut peer_writer) = build_link_halves(&peer_link_stream);
+    claim_and_attach_link(&router_engine, &router_link_stream);
+    peer_writer
+        .send(&ForwardControlFrame::RegisterForward {
+            registration_id: 1,
+            direction: ForwardDirection::RouterListen,
+            listen_end: ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 0,
+            },
+            connect_end: ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 5173,
+            },
+        })
+        .expect("send the register ask");
+    wait_until(|| router_engine.is_holding_forward(5));
+    peer_writer
+        .send(&ForwardControlFrame::OpenStream {
+            stream_id: 1,
+            forward_id: 5,
+        })
+        .expect("send the open");
+    assert_eq!(
+        read_control_frame_until(&mut peer_reader, |control_frame| matches!(
+            control_frame,
+            ForwardControlFrame::StreamRefused { .. }
+        )),
+        ForwardControlFrame::StreamRefused {
+            stream_id: 1,
+            stream_refusal: StreamRefusal::UnknownForward,
+        }
+    );
+    assert!(router_engine.is_link_live());
+    assert_eq!(count_streams(&router_engine), 0);
+    router_engine.close_all();
+}
+
+#[test]
+fn a_late_data_frame_for_a_closed_router_opened_stream_is_dropped_and_the_link_stands() {
+    let connect_listener = TcpListener::bind("127.0.0.1:0").expect("bind the connect listener");
+    let connect_port = connect_listener
+        .local_addr()
+        .expect("the connect listener address")
+        .port();
+    let mut raw_peer_pair = build_raw_peer_pair();
+    let test_listen_end = ForwardListenEnd::Tcp {
+        bind_address: None,
+        port: 0,
+    };
+    let registration_id = raw_peer_pair
+        .viewer_engine
+        .register_forward_entry(
+            ForwardDirection::RouterListen,
+            test_listen_end.clone(),
+            ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: connect_port,
+            },
+        )
+        .expect("the registration id");
+    read_control_frame_until(&mut raw_peer_pair.peer_reader, |control_frame| {
+        matches!(control_frame, ForwardControlFrame::RegisterForward { .. })
+    });
+    raw_peer_pair
+        .peer_writer
+        .send(&ForwardControlFrame::ForwardRegistered {
+            registration_id,
+            forward_id: 2,
+            bound_listen_end: test_listen_end.clone(),
+        })
+        .expect("answer the register ask");
+    assert_eq!(
+        raw_peer_pair
+            .viewer_engine
+            .wait_for_control_answer(registration_id),
+        Some(ForwardControlAnswer::Registered {
+            forward_id: 2,
+            bound_listen_end: test_listen_end,
+        })
+    );
+    for router_stream_id in [2u32, 4] {
+        raw_peer_pair
+            .peer_writer
+            .send(&ForwardControlFrame::OpenStream {
+                stream_id: router_stream_id,
+                forward_id: 2,
+            })
+            .expect("send the router open");
+        assert_eq!(
+            read_control_frame_until(&mut raw_peer_pair.peer_reader, |control_frame| matches!(
+                control_frame,
+                ForwardControlFrame::StreamOpened { .. }
+            )),
+            ForwardControlFrame::StreamOpened {
+                stream_id: router_stream_id
+            }
+        );
+        if router_stream_id == 2 {
+            raw_peer_pair
+                .peer_writer
+                .send(&ForwardControlFrame::ResetStream { stream_id: 2 })
+                .expect("send the reset");
+            wait_until(|| count_streams(&raw_peer_pair.viewer_engine) == 0);
+            raw_peer_pair
+                .peer_writer
+                .send_binary_with_head(&build_forward_data_frame_head(2), b"late bytes")
+                .expect("send the late data frame");
+        }
+    }
+    assert!(raw_peer_pair.viewer_engine.is_link_live());
+    assert_eq!(count_streams(&raw_peer_pair.viewer_engine), 1);
+}
+
+#[test]
+fn a_record_ended_while_its_registration_runs_is_refused_and_never_held() {
+    let router_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+    router_engine.set_forward_control_handler(Arc::new(|engine, ask| match ask {
+        ForwardControlAskRequest::Register { listen_end, .. } => {
+            engine.end_held_forward(5);
+            engine.enqueue_control_frame(ForwardControlFrame::ForwardRecordEnded { forward_id: 5 });
+            ForwardControlAnswer::Registered {
+                forward_id: 5,
+                bound_listen_end: listen_end,
+            }
+        }
+        ForwardControlAskRequest::List => ForwardControlAnswer::Listed(Vec::new()),
+        ForwardControlAskRequest::Close(_) => ForwardControlAnswer::Closed(Vec::new()),
+    }));
+    let (peer_link_stream, router_link_stream) = build_tcp_pair();
+    let (mut peer_reader, mut peer_writer) = build_link_halves(&peer_link_stream);
+    claim_and_attach_link(&router_engine, &router_link_stream);
+    peer_writer
+        .send(&ForwardControlFrame::RegisterForward {
+            registration_id: 1,
+            direction: ForwardDirection::ViewerListen,
+            listen_end: ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 0,
+            },
+            connect_end: ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 5173,
+            },
+        })
+        .expect("send the register ask");
+    assert_eq!(
+        read_control_frame_until(&mut peer_reader, |_| true),
+        ForwardControlFrame::ForwardRecordEnded { forward_id: 5 }
+    );
+    assert_eq!(
+        read_control_frame_until(&mut peer_reader, |_| true),
+        ForwardControlFrame::ForwardRegisterRefused {
+            registration_id: 1,
+            refusal: ForwardRegisterRefusal::RecordEndedDuringRegistration,
+        }
+    );
+    assert!(!router_engine.is_holding_forward(5));
+    let table = lock_stream_table(&router_engine.shared_table);
+    assert_eq!(table.running_registration_count, 0);
+    assert!(table.ended_forward_ids_during_registration.is_empty());
+}
+
+#[test]
+fn ending_an_unheld_record_with_no_registration_running_notes_nothing() {
+    let router_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+    router_engine.end_held_forward(5);
+    assert!(lock_stream_table(&router_engine.shared_table)
+        .ended_forward_ids_during_registration
+        .is_empty());
+}
+
+#[test]
+fn a_held_record_ended_while_its_own_takeover_registers_is_refused_and_not_held_again() {
+    let router_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+    let register_count = Arc::new(AtomicUsize::new(0));
+    let register_count_for_handler = Arc::clone(&register_count);
+    router_engine.set_forward_control_handler(Arc::new(move |engine, ask| match ask {
+        ForwardControlAskRequest::Register { listen_end, .. } => {
+            if register_count_for_handler.fetch_add(1, Ordering::SeqCst) == 1 {
+                engine.end_held_forward(5);
+                engine.enqueue_control_frame(ForwardControlFrame::ForwardRecordEnded {
+                    forward_id: 5,
+                });
+            }
+            ForwardControlAnswer::Registered {
+                forward_id: 5,
+                bound_listen_end: listen_end,
+            }
+        }
+        ForwardControlAskRequest::List => ForwardControlAnswer::Listed(Vec::new()),
+        ForwardControlAskRequest::Close(_) => ForwardControlAnswer::Closed(Vec::new()),
+    }));
+    let (peer_link_stream, router_link_stream) = build_tcp_pair();
+    let (mut peer_reader, mut peer_writer) = build_link_halves(&peer_link_stream);
+    claim_and_attach_link(&router_engine, &router_link_stream);
+    let register_frame = |registration_id: u64| ForwardControlFrame::RegisterForward {
+        registration_id,
+        direction: ForwardDirection::RouterListen,
+        listen_end: ForwardListenEnd::Tcp {
+            bind_address: None,
+            port: 3000,
+        },
+        connect_end: ForwardConnectEnd::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 4000,
+        },
+    };
+    peer_writer
+        .send(&register_frame(1))
+        .expect("send the first register ask");
+    assert_eq!(
+        read_control_frame_until(&mut peer_reader, |_| true),
+        ForwardControlFrame::ForwardRegistered {
+            registration_id: 1,
+            forward_id: 5,
+            bound_listen_end: ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 3000,
+            },
+        }
+    );
+    assert!(router_engine.is_holding_forward(5));
+    peer_writer
+        .send(&register_frame(2))
+        .expect("send the takeover register ask");
+    assert_eq!(
+        read_control_frame_until(&mut peer_reader, |_| true),
+        ForwardControlFrame::ForwardRecordEnded { forward_id: 5 }
+    );
+    assert_eq!(
+        read_control_frame_until(&mut peer_reader, |_| true),
+        ForwardControlFrame::ForwardRegisterRefused {
+            registration_id: 2,
+            refusal: ForwardRegisterRefusal::RecordEndedDuringRegistration,
+        }
+    );
+    assert!(!router_engine.is_holding_forward(5));
+    assert!(lock_stream_table(&router_engine.shared_table)
+        .ended_forward_ids_during_registration
+        .is_empty());
 }

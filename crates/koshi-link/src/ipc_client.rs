@@ -513,6 +513,74 @@ pub fn submit_in_session_client_action(
     )
 }
 
+/// Ask the session `in_session_context`'s pane belongs to to start one
+/// forward on its receiving terminal, and hand back the session's
+/// answer (`ForwardStarted`, `ForwardRefused`, or a refusal error).
+/// The start rides a `Prepare` and a `Commit`, as
+/// [`submit_in_session_client_action`] does.
+pub fn submit_in_session_forward_start(
+    in_session_context: &InSessionContext,
+    pane_id: PaneId,
+    direction: koshi_ipc::forward_stream::ForwardDirection,
+    listen_end: koshi_ipc::forward_stream::ForwardListenEnd,
+    connect_end: koshi_ipc::forward_stream::ForwardConnectEnd,
+) -> Result<IpcResult, CliError> {
+    run_session_exchange_across_restart(
+        &resolve_runtime_directory()?,
+        None,
+        in_session_context.session_id,
+        None,
+        None,
+        |endpoint_file| {
+            let start_forward_request_kind = IpcRequestKind::StartForward {
+                pane_id,
+                direction,
+                listen_end: listen_end.clone(),
+                connect_end: connect_end.clone(),
+            };
+            let prepared_exchange = exchange_prepared_session_request(
+                endpoint_file,
+                in_session_context.session_id,
+                start_forward_request_kind,
+                None,
+            )?;
+            match prepared_exchange.request_result? {
+                IpcResult::Error(refusal) => Err(build_peer_refusal_error(&refusal)),
+                answer_result => Ok(answer_result),
+            }
+        },
+    )
+}
+
+/// Ask the session `in_session_context`'s pane belongs to which TCP
+/// ports the processes under `pane_id` listen on, and hand back the
+/// session's answer.
+pub fn list_in_session_pane_listening_ports(
+    in_session_context: &InSessionContext,
+    pane_id: PaneId,
+) -> Result<IpcResult, CliError> {
+    run_session_exchange_across_restart(
+        &resolve_runtime_directory()?,
+        None,
+        in_session_context.session_id,
+        None,
+        None,
+        |endpoint_file| {
+            let list_ports_request_kind = IpcRequestKind::ListPaneListeningPorts { pane_id };
+            let prepared_exchange = exchange_prepared_session_request(
+                endpoint_file,
+                in_session_context.session_id,
+                list_ports_request_kind,
+                None,
+            )?;
+            match prepared_exchange.request_result? {
+                IpcResult::Error(refusal) => Err(build_peer_refusal_error(&refusal)),
+                answer_result => Ok(answer_result),
+            }
+        },
+    )
+}
+
 /// Ask the running session `session_id` to have the client `client_id` run
 /// `action_reference`, a viewer-local action, as an external invocation of
 /// `koshi actions run`, and hand back the answer as

@@ -51,6 +51,7 @@ pub mod discovery;
 pub mod display_width;
 pub mod download_offer;
 pub mod event;
+pub mod forward;
 pub mod geometry;
 pub mod ids;
 pub mod key;
