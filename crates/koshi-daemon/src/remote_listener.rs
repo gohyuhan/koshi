@@ -232,6 +232,8 @@ pub(crate) enum AdmissionAsk {
     ListForwards {
         /// The hash of the asking connection's grant.
         grant_token_hash: String,
+        /// The asking connection's engine: the rows it carries are marked.
+        asking_engine: ForwardStreamEngine,
         /// Where the answer goes.
         response_sender: Sender<ForwardControlAnswer>,
     },
@@ -1145,7 +1147,8 @@ struct ForwardHelloOpening {
 /// Install the handler that answers register, list and close asks of
 /// one forward connection by asking the dispatcher, which owns the
 /// forward records. The handler runs on the connection's link reader
-/// thread and blocks it until the dispatcher answers.
+/// thread and blocks it until the dispatcher answers. It holds no engine:
+/// the engine hands itself to each call.
 fn install_forward_control_handler(
     dispatcher_events_sender: &Sender<RouterEvent>,
     forward_engine: &ForwardStreamEngine,
@@ -1153,19 +1156,19 @@ fn install_forward_control_handler(
     has_whole_machine_grant: bool,
 ) {
     let handler_dispatcher_sender = dispatcher_events_sender.clone();
-    let handler_engine = forward_engine.clone();
-    forward_engine.set_forward_control_handler(std::sync::Arc::new(move |ask| {
+    forward_engine.set_forward_control_handler(std::sync::Arc::new(move |asking_engine, ask| {
         let answer =
             ask_router_dispatcher(&handler_dispatcher_sender, |response_sender| match &ask {
                 ForwardControlAskRequest::Register { .. } => AdmissionAsk::RegisterForward {
                     grant_token_hash: grant_token_hash.clone(),
-                    carrier_engine: handler_engine.clone(),
+                    carrier_engine: asking_engine.clone(),
                     has_whole_machine_grant,
                     ask: ask.clone(),
                     response_sender,
                 },
                 ForwardControlAskRequest::List => AdmissionAsk::ListForwards {
                     grant_token_hash: grant_token_hash.clone(),
+                    asking_engine: asking_engine.clone(),
                     response_sender,
                 },
                 ForwardControlAskRequest::Close(forward_id) => AdmissionAsk::CloseForward {

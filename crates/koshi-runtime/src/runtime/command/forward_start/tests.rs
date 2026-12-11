@@ -1,12 +1,12 @@
 //! Tests for the forward starts a pane asks its receiving terminal to
-//! carry: the consent and origin blocks, the delivery to the client's
-//! queue, and every answer the session gives for a terminal that did
-//! not answer.
+//! carry: the last-typist choice, the consent and origin blocks, the
+//! delivery to the client's queue, and every answer the session gives
+//! for a terminal that did not answer.
 
 use super::*;
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use koshi_core::client::ClientOrigin;
 use koshi_core::geometry::Size;
@@ -99,15 +99,10 @@ fn tcp_connect_end(port: u16) -> ForwardConnectEnd {
 
 /// Ask `runtime` to start one forward for `pane_id`. Returns the
 /// answer's receiver.
-fn request_forward_start(
-    runtime: &mut Server,
-    pane_id: PaneId,
-    receiving_client_id: Option<ClientId>,
-) -> Receiver<IpcResult> {
+fn request_forward_start(runtime: &mut Server, pane_id: PaneId) -> Receiver<IpcResult> {
     let (response_sender, response_receiver) = mpsc::channel();
     runtime.start_forward_on_receiving_client(
         pane_id,
-        receiving_client_id,
         ForwardDirection::ViewerListen,
         loopback_listen_end(5173),
         tcp_connect_end(5173),
@@ -145,7 +140,7 @@ fn a_forward_start_reaches_the_receiving_terminal_and_its_answer_reaches_the_cal
         },
         true,
     );
-    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let response_receiver = request_forward_start(&mut runtime, pane_id);
     assert_eq!(take_forward_start_request_id(&delivery_receiver), 0);
     assert_eq!(response_receiver.try_recv(), Err(TryRecvError::Empty));
     runtime.answer_forward_start(
@@ -178,7 +173,7 @@ fn a_terminal_without_consent_is_refused_before_any_delivery() {
         },
         false,
     );
-    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let response_receiver = request_forward_start(&mut runtime, pane_id);
     let client_label = runtime.format_client_label(client_id);
     assert_eq!(
         response_receiver.try_recv(),
@@ -199,7 +194,7 @@ fn a_one_session_terminal_is_refused_before_any_delivery() {
         },
         true,
     );
-    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let response_receiver = request_forward_start(&mut runtime, pane_id);
     let client_label = runtime.format_client_label(client_id);
     assert_eq!(
         response_receiver.try_recv(),
@@ -236,7 +231,10 @@ fn a_host_account_terminal_answers_already_here() {
     let _ = get_only_session_slot(&runtime);
     runtime.subscribe(client_id, 60, None);
     runtime.handle_attach_answer_received(client_id);
-    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    runtime
+        .last_typist_client_id_by_pane_id
+        .insert(pane_id, client_id);
+    let response_receiver = request_forward_start(&mut runtime, pane_id);
     assert_eq!(
         response_receiver.try_recv(),
         Ok(IpcResult::ForwardRefused {
@@ -255,7 +253,7 @@ fn a_terminal_refusal_reaches_the_caller_with_its_message() {
         },
         true,
     );
-    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let response_receiver = request_forward_start(&mut runtime, pane_id);
     let forward_start_request_id = take_forward_start_request_id(&delivery_receiver);
     runtime.answer_forward_start(
         client_id,
@@ -280,54 +278,94 @@ fn a_departed_terminal_answers_the_caller() {
         },
         true,
     );
-    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let response_receiver = request_forward_start(&mut runtime, pane_id);
     let _ = take_forward_start_request_id(&delivery_receiver);
-    runtime.note_forward_start_client_departed(client_id, SystemTime::now());
+    let client_label = runtime.format_client_label(client_id);
+    runtime.note_forward_start_client_departed(client_id);
     assert_eq!(
         response_receiver.try_recv(),
         Ok(IpcResult::ForwardRefused {
             message: format!(
-                "{} left the session",
-                runtime.format_client_label(client_id)
+                "{client_label} left before it answered; the forward stands if that terminal \
+                 read the request, and koshi forward list shows it"
             ),
         })
     );
+    assert!(runtime
+        .waiting_forward_starts
+        .waiting_forward_start_by_request_id
+        .is_empty());
 }
 
 #[test]
-fn a_start_whose_saved_view_stopped_standing_answers_left_the_session() {
+fn a_session_restart_answers_every_waiting_start() {
     let (mut runtime, client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
         ClientOrigin::Remote {
             has_whole_machine_grant: true,
         },
         true,
     );
-    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let response_receiver = request_forward_start(&mut runtime, pane_id);
     let _ = take_forward_start_request_id(&delivery_receiver);
-    // The terminal departs with a standing saved view: the start waits,
-    // and its answer can still land.
     let client_label = runtime.format_client_label(client_id);
-    let session_id = runtime
-        .get_session_for_client(client_id)
-        .expect("the session")
-        .session_id;
-    runtime.saved_view_store.mint_resume_token(client_id);
-    runtime.saved_view_store.save_client_view(
-        runtime.session_by_id[&session_id]
-            .clients
-            .get_client_by_id(client_id)
-            .expect("the client"),
-        SystemTime::now(),
-    );
-    runtime.note_forward_start_client_departed(client_id, SystemTime::now());
-    assert_eq!(response_receiver.try_recv(), Err(TryRecvError::Empty));
-    runtime.answer_overdue_forward_starts(SystemTime::now() + Duration::from_secs(25 * 60 * 60));
+    runtime.answer_forward_starts_at_session_ending(SessionEnding::Restarting);
     assert_eq!(
         response_receiver.try_recv(),
         Ok(IpcResult::ForwardRefused {
-            message: format!("{client_label} left the session"),
+            message: format!(
+                "the session began to restart before {client_label} answered; the forward \
+                 stands if that terminal read the request, and koshi forward list shows it"
+            ),
         })
     );
+    assert!(runtime
+        .waiting_forward_starts
+        .waiting_forward_start_by_request_id
+        .is_empty());
+}
+
+#[test]
+fn a_pane_no_terminal_typed_in_refuses_before_any_delivery() {
+    let (mut runtime, _client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        true,
+    );
+    runtime.last_typist_client_id_by_pane_id.remove(&pane_id);
+    let response_receiver = request_forward_start(&mut runtime, pane_id);
+    assert_eq!(
+        response_receiver.try_recv(),
+        Ok(IpcResult::ForwardRefused {
+            message: format!(
+                "no attached terminal typed in pane {pane_id}; a forward goes to the terminal \
+                 that typed there"
+            ),
+        })
+    );
+    assert!(delivery_receiver.try_recv().is_err());
+}
+
+#[test]
+fn a_last_typist_that_is_not_attached_refuses_before_any_delivery() {
+    let (mut runtime, _client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        true,
+    );
+    let detached_client_id = ClientId::new();
+    runtime
+        .last_typist_client_id_by_pane_id
+        .insert(pane_id, detached_client_id);
+    let response_receiver = request_forward_start(&mut runtime, pane_id);
+    assert_eq!(
+        response_receiver.try_recv(),
+        Ok(IpcResult::ForwardRefused {
+            message: format!("client {detached_client_id} is not attached to this session"),
+        })
+    );
+    assert!(delivery_receiver.try_recv().is_err());
 }
 
 #[test]
@@ -338,7 +376,7 @@ fn an_answer_from_another_client_is_dropped() {
         },
         true,
     );
-    let response_receiver = request_forward_start(&mut runtime, pane_id, None);
+    let response_receiver = request_forward_start(&mut runtime, pane_id);
     let forward_start_request_id = take_forward_start_request_id(&delivery_receiver);
     runtime.answer_forward_start(
         ClientId::new(),
@@ -357,10 +395,14 @@ fn an_answer_from_another_client_is_dropped() {
             bound_listen_end: loopback_listen_end(5173),
         },
     );
-    assert!(matches!(
+    assert_eq!(
         response_receiver.try_recv(),
-        Ok(IpcResult::ForwardStarted { .. })
-    ));
+        Ok(IpcResult::ForwardStarted {
+            forward_id: 9,
+            bound_listen_end: loopback_listen_end(5173),
+            receiving_client_label: runtime.format_client_label(client_id),
+        })
+    );
 }
 
 #[test]

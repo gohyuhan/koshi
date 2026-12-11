@@ -72,6 +72,7 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
+use koshi_core::client::ClientOrigin;
 use koshi_core::command::{CommandEnvelope, CommandSource};
 use koshi_core::constant::{
     compute_heartbeat_interval, HIGHEST_MAX_FRAMES_PER_SECOND, LOWEST_MAX_FRAMES_PER_SECOND,
@@ -141,6 +142,17 @@ const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// connection from another machine or from another user of this machine.
 const CLIPBOARD_COPY_ORIGIN_REFUSAL: &str =
     "a pane clipboard copy must come from this machine and this user";
+
+/// The sentence that refuses a forward start on a connection from another
+/// machine or from another user of this machine.
+const FORWARD_START_ORIGIN_REFUSAL: &str =
+    "a forward start must come from a pane program of this machine and this user";
+
+/// The sentence that refuses a pane port list on a connection from another
+/// user of this machine, or from another machine without a whole-machine
+/// grant.
+const PANE_PORT_LIST_ORIGIN_REFUSAL: &str =
+    "listing the ports of a pane needs this user on this machine or a whole-machine grant";
 
 /// The sentence that refuses, with [`IpcErrorCode::Restarting`], a request
 /// read while the session replaces its process image.
@@ -1278,6 +1290,33 @@ fn serve_connection(
                         },
                     }
                 }
+                IpcRequestKind::StartForward { .. }
+                    if handshake.get_client_origin()
+                        != (ClientOrigin::Local { is_same_user: true }) =>
+                {
+                    IpcResponse {
+                        request_id,
+                        answer_result: IpcResult::ForwardRefused {
+                            message: FORWARD_START_ORIGIN_REFUSAL.to_owned(),
+                        },
+                    }
+                }
+                IpcRequestKind::ListPaneListeningPorts { .. }
+                    if !matches!(
+                        handshake.get_client_origin(),
+                        ClientOrigin::Local { is_same_user: true }
+                            | ClientOrigin::Remote {
+                                has_whole_machine_grant: true
+                            }
+                    ) =>
+                {
+                    IpcResponse {
+                        request_id,
+                        answer_result: IpcResult::ForwardRefused {
+                            message: PANE_PORT_LIST_ORIGIN_REFUSAL.to_owned(),
+                        },
+                    }
+                }
                 preparable_request_kind @ (IpcRequestKind::SubmitCommand { .. }
                 | IpcRequestKind::RunClientAction { .. }
                 | IpcRequestKind::StartForward { .. }
@@ -1372,7 +1411,6 @@ fn serve_connection(
             }
             IpcRequestKind::StartForward {
                 pane_id,
-                receiving_client_id,
                 direction,
                 listen_end,
                 connect_end,
@@ -1384,7 +1422,6 @@ fn serve_connection(
                     request_id,
                     |response_sender| RuntimeEvent::IpcForwardStart {
                         pane_id,
-                        receiving_client_id,
                         direction,
                         listen_end,
                         connect_end,

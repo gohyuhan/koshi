@@ -86,19 +86,11 @@ impl Server {
                         .duration_since(wait_start_wall_time)
                         .unwrap_or(Duration::ZERO)
                 });
-            let forward_start_return_wakeup =
-                self.find_earliest_forward_start_deadline()
-                    .map(|return_deadline| {
-                        return_deadline
-                            .duration_since(wait_start_wall_time)
-                            .unwrap_or(Duration::ZERO)
-                    });
             let next_wakeup = [
                 self.compute_next_render_wakeup(wait_start_time),
                 client_action_answer_wakeup,
                 download_offer_rebind_wakeup,
                 download_offer_return_wakeup,
-                forward_start_return_wakeup,
             ]
             .into_iter()
             .flatten()
@@ -129,7 +121,6 @@ impl Server {
         }
         let pass_end_time = Instant::now();
         self.answer_overdue_client_actions(pass_end_time);
-        self.answer_overdue_forward_starts(SystemTime::now());
         self.withdraw_unbound_download_offers(pass_end_time);
         self.end_unreturned_client_offers(SystemTime::now());
         self.push_due_frames(pass_end_time);
@@ -252,7 +243,6 @@ impl Server {
             } => self.answer_client_action(client_id, client_action_request_id, refusal),
             RuntimeEvent::IpcForwardStart {
                 pane_id,
-                receiving_client_id,
                 direction,
                 listen_end,
                 connect_end,
@@ -260,7 +250,6 @@ impl Server {
             } => {
                 self.start_forward_on_receiving_client(
                     pane_id,
-                    receiving_client_id,
                     direction,
                     listen_end,
                     connect_end,

@@ -5,26 +5,27 @@
 
 use serde::{Deserialize, Serialize};
 
-/// One end a stream connects to, on the router's machine. The wire names
-/// the end in no machine's own form: a path is a list of names from a root.
+/// One end a stream connects to, on the machine that connects: the
+/// router's machine for a `ViewerListen` forward, the viewer machine for a
+/// `RouterListen` one. The wire names the end in no machine's own form: a
+/// path is a list of names from a root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForwardConnectEnd {
-    /// A TCP address on the router's machine: a host name or IP literal,
-    /// and a port.
+    /// A TCP address: a host name or IP literal, and a port.
     Tcp {
         /// The host name or IP literal to connect to.
         host: String,
         /// The port to connect to.
         port: u16,
     },
-    /// A Unix socket on the router's machine, as a list of names from the
-    /// root: `/run/app.sock` is `["run", "app.sock"]`. A name is never
+    /// A Unix socket, as a list of names from the root: `/run/app.sock`
+    /// is `["run", "app.sock"]`. A name is never
     /// empty, `.`, or `..`, and never holds `/` or a NUL character.
     UnixSocket {
         /// The socket path names, first name nearest the root.
         socket_path_names: Vec<String>,
     },
-    /// A named pipe on the router's machine: the part after `\\.\pipe\`.
+    /// A named pipe: the part after `\\.\pipe\`.
     NamedPipe {
         /// The pipe name after `\\.\pipe\`.
         pipe_name: String,
@@ -89,8 +90,12 @@ pub struct ForwardRecordRow {
     pub connect_end: ForwardConnectEnd,
     /// Whether the carrying client is connected.
     pub state: ForwardRecordState,
-    /// `true` when the person named an explicit bind address.
+    /// `true` when the listen end names a bind address other than
+    /// `localhost` or a loopback address.
     pub is_open_to_other_machines: bool,
+    /// `true` when the forward connection that asked for this listing
+    /// carries the record. `false` in a listing from the control plane.
+    pub is_carried_by_this_connection: bool,
 }
 
 /// Why a registration was refused.

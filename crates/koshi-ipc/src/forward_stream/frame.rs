@@ -39,30 +39,31 @@ pub const FORWARD_LINK_SILENCE_LIMIT_DURATION: Duration = Duration::from_secs(20
 /// One JSON control frame of a forward connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForwardControlFrame {
-    /// Opens one stream to the named end. Sent by the side that
-    /// accepted the connection: the viewer opens odd identifiers, the
-    /// router opens even ones.
+    /// Opens one stream of a forward record. Sent by the side that
+    /// listens for the record and accepted the connection: the viewer
+    /// opens odd identifiers, the router opens even ones. The receiving
+    /// side connects the end the record holds; a record it does not hold
+    /// as the connecting side is refused with
+    /// [`StreamRefusal::UnknownForward`].
     OpenStream {
         /// The stream identifier the opening side chose. Never reused
         /// on one connection.
         stream_id: u32,
         /// The forward record the stream belongs to.
         forward_id: u64,
-        /// The end on the other machine the stream connects to.
-        connect_end: ForwardConnectEnd,
     },
     /// The side that connects the end connected it. Sent by the side
     /// that received the open.
     StreamOpened {
-        /// The stream the router opened.
+        /// The stream whose end connected.
         stream_id: u32,
     },
     /// The side that connects the end could not connect it. Sent by
     /// the side that received the open.
     StreamRefused {
-        /// The stream the router refused.
+        /// The stream whose end did not connect.
         stream_id: u32,
-        /// Why the router refused the stream.
+        /// Why the connecting side refused the stream.
         stream_refusal: StreamRefusal,
     },
     /// The sender wrote that many bytes of the stream, in total, to its own
@@ -173,19 +174,23 @@ pub enum StreamRefusal {
     TimedOut,
     /// The host name resolved to no address.
     HostNotFound,
-    /// The router's operating system has no such kind of end: a named pipe
-    /// on Unix, or a Unix socket on Windows.
+    /// The connecting side's operating system has no such kind of end: a
+    /// named pipe on Unix, or a Unix socket on Windows.
     EndKindNotSupported,
     /// A Unix socket name list that breaks the name rule, or a pipe name
     /// that is empty or holds a backslash or a NUL character.
     InvalidEndName,
-    /// The stream names a forward record the connection does not hold.
+    /// The stream names a forward record the connection does not hold
+    /// with this side as the connecting side.
     UnknownForward,
+    /// The connection already holds
+    /// [`MAX_STREAM_COUNT_PER_CONNECTION`] streams.
+    StreamLimitReached,
     /// Any other connect error.
     ConnectFailed,
 }
 
-/// Map one connect error to the refusal the router answers with.
+/// Map one connect error to the refusal the connecting side answers with.
 ///
 /// A host name that resolves to no address never reaches this function: the
 /// connect helper answers that case itself. On Windows, raw error codes

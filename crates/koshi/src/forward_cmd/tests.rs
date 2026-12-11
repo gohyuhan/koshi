@@ -182,7 +182,6 @@ fn loopback_urls_name_their_port() {
         Some(443)
     );
     assert_eq!(find_loopback_url_port("http://localhost/"), Some(80));
-    assert_eq!(find_loopback_url_port("http://127.5.0.9:8080/"), Some(8080));
 }
 
 #[test]
@@ -191,6 +190,8 @@ fn non_loopback_urls_name_no_port() {
     assert_eq!(find_loopback_url_port("ftp://localhost:21/"), None);
     assert_eq!(find_loopback_url_port("http://128.0.0.1:5173/"), None);
     assert_eq!(find_loopback_url_port("localhost:5173"), None);
+    assert_eq!(find_loopback_url_port("http://127.5.0.9:8080/"), None);
+    assert_eq!(find_loopback_url_port("http://localhost:0/"), None);
 }
 
 #[test]
@@ -206,6 +207,7 @@ fn started_lines_name_the_listen_place_first() {
                 host: "localhost".to_string(),
                 port: 5173,
             },
+            None,
             "desk",
         ),
         "localhost:5173 → desk"
@@ -221,10 +223,146 @@ fn started_lines_name_the_listen_place_first() {
                 host: "localhost".to_string(),
                 port: 3000,
             },
+            None,
             "desk",
         ),
         "desk:41234 → localhost:3000"
     );
+}
+
+#[test]
+fn pane_started_lines_name_the_viewer_terminal_and_this_machine() {
+    assert_eq!(
+        format_started_line(
+            ForwardDirection::ViewerListen,
+            &ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 5173,
+            },
+            &ForwardConnectEnd::Tcp {
+                host: "localhost".to_string(),
+                port: 5173,
+            },
+            Some("alice"),
+            "this machine",
+        ),
+        "alice:5173 → this machine"
+    );
+    assert_eq!(
+        format_started_line(
+            ForwardDirection::RouterListen,
+            &ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 41234,
+            },
+            &ForwardConnectEnd::Tcp {
+                host: "localhost".to_string(),
+                port: 3000,
+            },
+            Some("alice"),
+            "this machine",
+        ),
+        "this machine:41234 → alice:localhost:3000"
+    );
+}
+
+#[test]
+fn an_ipv6_connect_host_prints_in_brackets() {
+    assert_eq!(
+        format_started_line(
+            ForwardDirection::RouterListen,
+            &ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 41234,
+            },
+            &ForwardConnectEnd::Tcp {
+                host: "::1".to_string(),
+                port: 3000,
+            },
+            None,
+            "desk",
+        ),
+        "desk:41234 → [::1]:3000"
+    );
+}
+
+#[test]
+fn a_bind_and_port_pair_listens_on_the_bind_and_connects_localhost() {
+    assert_eq!(
+        parse_ok("0.0.0.0:5173", ForwardDirection::RouterListen),
+        ForwardSpec {
+            direction: ForwardDirection::RouterListen,
+            listen_end: ForwardListenEnd::Tcp {
+                bind_address: Some("0.0.0.0".to_string()),
+                port: 5173,
+            },
+            connect_end: ForwardConnectEnd::Tcp {
+                host: "localhost".to_string(),
+                port: 5173,
+            },
+        }
+    );
+}
+
+#[test]
+fn a_zero_connect_port_or_a_zero_same_number_port_is_invalid() {
+    for spec_text in ["0", "5173:0", "*:0", "5173:db:0", "*:5173:db:0"] {
+        assert!(
+            parse_forward_spec(spec_text, ForwardDirection::ViewerListen).is_err(),
+            "{spec_text} must not parse"
+        );
+    }
+}
+
+#[test]
+fn a_zero_listen_port_with_a_connect_port_parses() {
+    assert_eq!(
+        parse_ok("0:3000", ForwardDirection::RouterListen).listen_end,
+        ForwardListenEnd::Tcp {
+            bind_address: None,
+            port: 0,
+        }
+    );
+    assert_eq!(
+        parse_ok("*:0:localhost:3000", ForwardDirection::RouterListen).listen_end,
+        ForwardListenEnd::Tcp {
+            bind_address: Some("*".to_string()),
+            port: 0,
+        }
+    );
+}
+
+#[test]
+fn a_bracketed_ipv6_connect_host_parses_without_its_brackets() {
+    assert_eq!(
+        parse_ok("5173:[::1]:5432", ForwardDirection::ViewerListen).connect_end,
+        ForwardConnectEnd::Tcp {
+            host: "::1".to_string(),
+            port: 5432,
+        }
+    );
+    assert_eq!(
+        parse_ok("*:5173:[fe80::1]:5432", ForwardDirection::ViewerListen).connect_end,
+        ForwardConnectEnd::Tcp {
+            host: "fe80::1".to_string(),
+            port: 5432,
+        }
+    );
+}
+
+#[test]
+fn a_connect_host_that_is_not_a_host_is_invalid() {
+    for spec_text in [
+        "5173:[db]:5432",
+        "5173:[]:5432",
+        "5173::5432",
+        "*:5173::5432",
+    ] {
+        assert!(
+            parse_forward_spec(spec_text, ForwardDirection::ViewerListen).is_err(),
+            "{spec_text} must not parse"
+        );
+    }
 }
 
 #[test]
@@ -242,6 +380,7 @@ fn listing_rows_name_state_and_the_open_mark() {
         },
         state: ForwardRecordState::Away,
         is_open_to_other_machines: true,
+        is_carried_by_this_connection: false,
     };
     assert_eq!(
         format_forward_row(&open_row, "desk"),

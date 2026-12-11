@@ -10,12 +10,10 @@
 //!   record id, the bound listen end, and the terminal's label;
 //! - the terminal refused it, or no terminal may receive it:
 //!   `ForwardRefused` with the reason as a sentence;
-//! - the terminal left the session and its saved view stopped
-//!   standing, the session started to end first, or the session
-//!   restarted before the terminal answered: a refusal that names the
-//!   cause. While the terminal's link is dropped and its saved view
-//!   stands, the start waits for its answer, as a pane download waits
-//!   for its terminal to rebind.
+//! - the terminal's link dropped or the terminal left the session, the
+//!   session started to end, or the session restarted before the
+//!   terminal answered: a refusal that names the cause and says the
+//!   forward stands if the terminal read the request.
 //! - the request arrived after the session told its clients it
 //!   restarts: the [`IpcErrorCode::Restarting`] refusal, and the
 //!   forward did not start.
@@ -27,7 +25,6 @@ use super::*;
 
 use std::collections::{btree_map, HashSet};
 use std::sync::mpsc::Sender;
-use std::time::SystemTime;
 
 use koshi_core::client::ClientOrigin;
 use koshi_ipc::forward_stream::{ForwardConnectEnd, ForwardDirection, ForwardListenEnd};
@@ -37,12 +34,10 @@ use koshi_ipc::protocol::{
 };
 
 use crate::ipc_server::SESSION_RESTARTING_MESSAGE;
-use crate::runtime::command::download_offer::PickRefusal;
 use crate::runtime::event::SessionEnding;
 
 /// The forward starts that wait for their terminal's answer, keyed by
-/// the number each start carried. Numbers rise with every start, so
-/// the first entry has the earliest answer deadline.
+/// the number each start carried.
 #[derive(Debug, Default)]
 pub(crate) struct WaitingForwardStarts {
     /// The number the next start carries.
@@ -59,10 +54,6 @@ struct WaitingForwardStart {
     /// The label of the receiving terminal, as the started answer
     /// names it.
     receiving_client_label: String,
-    /// When the terminal's saved view stops standing, set when the
-    /// terminal departed with a standing view. `None` while the
-    /// terminal is attached: the start waits for its answer.
-    return_deadline: Option<SystemTime>,
     /// Where the caller's answer goes.
     response_sender: Sender<IpcResult>,
 }
@@ -89,11 +80,13 @@ enum ForwardBlock {
 
 impl Server {
     /// Ask the receiving terminal of `pane_id` to start one forward.
-    /// The answer for the caller goes into `response_sender`.
+    /// The receiving terminal is the last typist of the pane
+    /// (`last_typist_client_id_by_pane_id`); a pane no attached
+    /// terminal typed in refuses. The answer for the caller goes into
+    /// `response_sender`.
     pub(crate) fn start_forward_on_receiving_client(
         &mut self,
         pane_id: PaneId,
-        receiving_client_id: Option<ClientId>,
         direction: ForwardDirection,
         listen_end: ForwardListenEnd,
         connect_end: ForwardConnectEnd,
@@ -119,17 +112,30 @@ impl Server {
             refuse(format_no_such_pane_message(pane_id));
             return;
         }
-        let (receiving_client_id, receiving_client_origin) = match self.pick_receiving_client(
-            pane_id,
-            receiving_client_id,
-            |client_id, client_origin| self.find_forward_block(client_id, client_origin),
-        ) {
-            Ok(pick) => pick,
-            Err(pick_refusal) => {
-                refuse(self.format_forward_pick_refusal(pick_refusal));
-                return;
-            }
+        let Some(receiving_client_id) =
+            self.last_typist_client_id_by_pane_id.get(&pane_id).copied()
+        else {
+            refuse(format!(
+                "no attached terminal typed in pane {pane_id}; a forward goes to the terminal that typed there"
+            ));
+            return;
         };
+        let Some(receiving_client_origin) = self
+            .get_session_for_pane(pane_id)
+            .and_then(|session| session.clients.get_client_by_id(receiving_client_id))
+            .map(|receiving_client| receiving_client.get_origin())
+        else {
+            refuse(format!(
+                "client {receiving_client_id} is not attached to this session"
+            ));
+            return;
+        };
+        if let Some(forward_block) =
+            self.find_forward_block(receiving_client_id, receiving_client_origin)
+        {
+            refuse(self.format_forward_block(receiving_client_id, forward_block));
+            return;
+        }
         if receiving_client_origin == (ClientOrigin::Local { is_same_user: true }) {
             refuse(format!(
                 "pane {pane_id} is already on this machine; its ports need no forward"
@@ -163,39 +169,9 @@ impl Server {
                 WaitingForwardStart {
                     client_id: receiving_client_id,
                     receiving_client_label: self.format_client_label(receiving_client_id),
-                    return_deadline: None,
                     response_sender,
                 },
             );
-    }
-
-    /// The refusal sentence for a receiving-terminal pick that found
-    /// no terminal.
-    fn format_forward_pick_refusal(&self, pick_refusal: PickRefusal<ForwardBlock>) -> String {
-        match pick_refusal {
-            PickRefusal::NamedClientNotAttached { client_id } => {
-                format!("client {client_id} is not attached to this session")
-            }
-            PickRefusal::NamedClientBlocked {
-                client_id,
-                block_reason,
-            }
-            | PickRefusal::LastTypistBlocked {
-                client_id,
-                block_reason,
-            } => self.format_forward_block(client_id, block_reason),
-            PickRefusal::SeveralClientsCanReceive { client_ids } => {
-                let client_labels: Vec<String> = client_ids
-                    .iter()
-                    .map(|client_id| self.format_client_label(*client_id))
-                    .collect();
-                format!(
-                    "several terminals can receive this forward: {}; name one with --client <id>",
-                    client_labels.join(", ")
-                )
-            }
-            PickRefusal::NoClientCanReceive => "no terminal can receive this forward".to_string(),
-        }
     }
 
     /// The refusal sentence for one blocked terminal.
@@ -293,78 +269,29 @@ impl Server {
         waiting_forward_start.send_answer(answer);
     }
 
-    /// Note that `client_id` departed. A start whose terminal's saved
-    /// view stands keeps waiting until that view stops standing; one
-    /// with no standing view is answered at once, as a pane download
-    /// whose terminal left for good is withdrawn.
-    pub(crate) fn note_forward_start_client_departed(
-        &mut self,
-        client_id: ClientId,
-        observed_time: SystemTime,
-    ) {
-        match self
-            .saved_view_store
-            .find_view_expiry_by_client_id(client_id, observed_time)
-        {
-            Some(return_deadline) => {
-                for waiting_forward_start in self
-                    .waiting_forward_starts
-                    .waiting_forward_start_by_request_id
-                    .values_mut()
-                {
-                    if waiting_forward_start.client_id == client_id {
-                        waiting_forward_start.return_deadline = Some(return_deadline);
-                    }
-                }
-            }
-            None => {
-                let departed_forward_starts: Vec<WaitingForwardStart> = self
-                    .waiting_forward_starts
-                    .waiting_forward_start_by_request_id
-                    .extract_if(.., |_, waiting_forward_start| {
-                        waiting_forward_start.client_id == client_id
-                    })
-                    .map(|(_, waiting_forward_start)| waiting_forward_start)
-                    .collect();
-                for waiting_forward_start in departed_forward_starts {
-                    let client_label = waiting_forward_start.receiving_client_label.clone();
-                    waiting_forward_start.send_answer(IpcResult::ForwardRefused {
-                        message: format!("{client_label} left the session"),
-                    });
-                }
-            }
-        }
-    }
-
-    /// Answer every start whose terminal's saved view stopped standing
-    /// at or before `current_time`.
-    pub(crate) fn answer_overdue_forward_starts(&mut self, current_time: SystemTime) {
-        let overdue_forward_starts: Vec<WaitingForwardStart> = self
+    /// Note that `client_id` departed: its link dropped or it left the
+    /// session. Every start sent to it is answered at once with a
+    /// refusal that names the terminal: a start request the terminal
+    /// read before its link dropped is not sent again, and its answer
+    /// does not reach this session.
+    pub(crate) fn note_forward_start_client_departed(&mut self, client_id: ClientId) {
+        let departed_forward_starts: Vec<WaitingForwardStart> = self
             .waiting_forward_starts
             .waiting_forward_start_by_request_id
             .extract_if(.., |_, waiting_forward_start| {
-                waiting_forward_start
-                    .return_deadline
-                    .is_some_and(|return_deadline| return_deadline <= current_time)
+                waiting_forward_start.client_id == client_id
             })
             .map(|(_, waiting_forward_start)| waiting_forward_start)
             .collect();
-        for waiting_forward_start in overdue_forward_starts {
+        for waiting_forward_start in departed_forward_starts {
             let client_label = waiting_forward_start.receiving_client_label.clone();
             waiting_forward_start.send_answer(IpcResult::ForwardRefused {
-                message: format!("{client_label} left the session"),
+                message: format!(
+                    "{client_label} left before it answered; the forward stands if that \
+                     terminal read the request, and koshi forward list shows it"
+                ),
             });
         }
-    }
-
-    /// The earliest instant a waiting start's terminal stops standing
-    /// to return, or `None` when no start waits on a departed terminal.
-    pub(crate) fn find_earliest_forward_start_deadline(&self) -> Option<SystemTime> {
-        self.waiting_forward_starts
-            .waiting_forward_start_by_request_id
-            .values()
-            .filter_map(|waiting_forward_start| waiting_forward_start.return_deadline)
-            .min()
     }
 
     /// Answer every waiting start, for a session that ends with
@@ -380,11 +307,12 @@ impl Server {
                 .waiting_forward_start_by_request_id,
         );
         for (_, waiting_forward_start) in waiting_forward_starts {
-            let client_id = waiting_forward_start.client_id;
+            let client_label = waiting_forward_start.receiving_client_label.clone();
             waiting_forward_start.send_answer(IpcResult::ForwardRefused {
                 message: format!(
-                    "the session began to {ending_text} before client {client_id} answered; \
-                     the forward starts if that client read the request"
+                    "the session began to {ending_text} before {client_label} answered; the \
+                     forward stands if that terminal read the request, and koshi forward list \
+                     shows it"
                 ),
             });
         }

@@ -2,14 +2,15 @@
 //! connection they currently open streams on, and the accept threads
 //! that turn each accepted connection into one stream.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use koshi_ipc::forward_listen::{
-    bind_forward_listen_end, fill_bound_listen_port, BoundForwardListener, ForwardListenerStop,
+    bind_forward_listen_end, fill_bound_listen_port, BoundForwardListener, ForwardAcceptSnapshot,
+    ForwardAcceptSnapshotOutcome, ForwardListenerSignal,
 };
 use koshi_ipc::forward_stream::{
     ForwardConnectEnd, ForwardDirection, ForwardListenEnd, ForwardRegisterRefusal,
+    ForwardStreamEngine,
 };
 
 use super::{ForwardConnection, ForwardRegisterError, RegisteredForward};
@@ -18,16 +19,7 @@ use super::{ForwardConnection, ForwardRegisterError, RegisteredForward};
 /// return after a drop keeps the same connection; a fresh dial after
 /// `StreamsEnded` replaces it, and the accept threads follow.
 pub struct ForwardConnectionHolder {
-    state: Arc<Mutex<ForwardConnectionHolderState>>,
-    changed_condvar: Arc<std::sync::Condvar>,
-}
-
-/// The holder's lock-held state: the connection and a generation that
-/// rises on every change and every stop wake, so no wake is lost
-/// between a predicate check and its wait.
-struct ForwardConnectionHolderState {
-    current_connection: Option<Arc<ForwardConnection>>,
-    generation: u64,
+    current_connection: Mutex<Option<Arc<ForwardConnection>>>,
 }
 
 impl ForwardConnectionHolder {
@@ -35,89 +27,29 @@ impl ForwardConnectionHolder {
     #[must_use]
     pub fn new() -> ForwardConnectionHolder {
         ForwardConnectionHolder {
-            state: Arc::new(Mutex::new(ForwardConnectionHolderState {
-                current_connection: None,
-                generation: 0,
-            })),
-            changed_condvar: Arc::new(std::sync::Condvar::new()),
+            current_connection: Mutex::new(None),
         }
     }
 
     /// The connection streams currently open on.
     #[must_use]
     pub fn current_connection(&self) -> Option<Arc<ForwardConnection>> {
-        self.state
+        self.lock_current_connection().clone()
+    }
+
+    /// The engine of the connection streams currently open on. The
+    /// engine clone holds no reference to the connection.
+    #[must_use]
+    pub fn current_engine(&self) -> Option<ForwardStreamEngine> {
+        self.lock_current_connection()
+            .as_ref()
+            .map(|connection| connection.get_engine().clone())
+    }
+
+    fn lock_current_connection(&self) -> std::sync::MutexGuard<'_, Option<Arc<ForwardConnection>>> {
+        self.current_connection
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner())
-            .current_connection
-            .clone()
-    }
-
-    /// Point the holder at `connection`.
-    pub fn set_current_connection(&self, connection: Arc<ForwardConnection>) {
-        {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison_error| poison_error.into_inner());
-            state.current_connection = Some(connection);
-            state.generation += 1;
-        }
-        self.changed_condvar.notify_all();
-    }
-
-    /// Point the holder at no connection.
-    pub fn clear_current_connection(&self) {
-        {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison_error| poison_error.into_inner());
-            state.current_connection = None;
-            state.generation += 1;
-        }
-        self.changed_condvar.notify_all();
-    }
-
-    /// Block until a connection stands or `stop` is asked for. The
-    /// stop flag wakes this wait through a registered waker that
-    /// rises the holder generation under the holder lock.
-    pub fn wait_for_connection_or_stop(&self, stop: &ForwardListenerStop) {
-        let waker_state = Arc::clone(&self.state);
-        let waker_condvar = Arc::clone(&self.changed_condvar);
-        let waker_id = stop.register_waker(Arc::new(move || {
-            let mut state = waker_state
-                .lock()
-                .unwrap_or_else(|poison_error| poison_error.into_inner());
-            state.generation += 1;
-            drop(state);
-            waker_condvar.notify_all();
-        }));
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner());
-        loop {
-            if state_guard.current_connection.is_some() || stop.is_stopped() {
-                break;
-            }
-            state_guard = self
-                .changed_condvar
-                .wait(state_guard)
-                .unwrap_or_else(|poison_error| poison_error.into_inner());
-        }
-        drop(state_guard);
-        stop.remove_waker(waker_id);
-    }
-
-    /// The engine of the connection streams currently open on. An
-    /// accept thread holds this clone across its waits, never the
-    /// connection itself: the connection's own drop must run when its
-    /// last owner lets go.
-    #[must_use]
-    pub fn current_engine(&self) -> Option<koshi_ipc::forward_stream::ForwardStreamEngine> {
-        self.current_connection()
-            .map(|connection| connection.get_engine().clone())
     }
 }
 
@@ -138,6 +70,8 @@ pub enum StartForwardError {
     LinkDropped,
     /// No connection stands to carry the forward.
     Closed,
+    /// The router ended the record before this side held it.
+    EndedAtStart,
 }
 
 impl std::fmt::Display for StartForwardError {
@@ -151,6 +85,9 @@ impl std::fmt::Display for StartForwardError {
             }
             StartForwardError::LinkDropped => write!(formatter, "the forward link dropped"),
             StartForwardError::Closed => write!(formatter, "no forward connection stands"),
+            StartForwardError::EndedAtStart => {
+                write!(formatter, "the router ended the forward as it started")
+            }
         }
     }
 }
@@ -167,33 +104,67 @@ impl From<ForwardRegisterError> for StartForwardError {
     }
 }
 
-/// The shared state of one started listener. Accept threads read it per
-/// connection; a re-registration updates the forward id in place.
+/// The record and the spec of one started forward.
 struct ListenerState {
-    /// The record's id, replaced by a re-registration.
-    forward_id: u64,
+    /// The record's id on the holder's current connection, or `None`
+    /// while the forward is not registered on it.
+    forward_id: Option<u64>,
     /// Which machine listens.
     direction: ForwardDirection,
-    /// The listen end as asked, with its bound port filled in.
+    /// The listen end with its bound port filled in.
     bound_listen_end: ForwardListenEnd,
     /// The end a connection through the forward connects to.
     connect_end: ForwardConnectEnd,
-    /// Whether the person named an explicit bind address.
-    is_explicit_bind: bool,
-    /// Asks the accept threads to stop.
-    stop: ForwardListenerStop,
 }
 
-/// One started viewer listener, as the carrier holds it.
-struct ActiveForwardListener {
-    /// The state its accept threads share.
-    state: Arc<Mutex<ListenerState>>,
+/// One started forward, as the carrier holds it: its record and spec,
+/// and the signal its accept threads share. A `RouterListen` forward has
+/// no accept threads: the router listens.
+pub struct ActiveForwardListener {
+    state: Mutex<ListenerState>,
+    signal: ForwardListenerSignal,
 }
 
-/// The viewer listeners one carrying client holds, keyed by forward id.
+impl ActiveForwardListener {
+    /// The direction, the bound listen end and the connect end a
+    /// registration presents.
+    #[must_use]
+    pub fn read_spec(&self) -> (ForwardDirection, ForwardListenEnd, ForwardConnectEnd) {
+        let state = self.lock_state();
+        (
+            state.direction,
+            state.bound_listen_end.clone(),
+            state.connect_end.clone(),
+        )
+    }
+
+    /// Record `registered`, the answer of a registration on the holder's
+    /// current connection, and wake the accept threads.
+    pub fn set_registered(&self, registered: &RegisteredForward) {
+        {
+            let mut state = self.lock_state();
+            state.forward_id = Some(registered.forward_id);
+            state.bound_listen_end = registered.bound_listen_end.clone();
+        }
+        self.signal.notify_change();
+    }
+
+    fn get_forward_id(&self) -> Option<u64> {
+        self.lock_state().forward_id
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ListenerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+    }
+}
+
+/// The forwards one carrying client holds, and the holder of the
+/// connection their streams open on.
 pub struct ActiveForwardListeners {
     holder: Arc<ForwardConnectionHolder>,
-    listeners_by_forward_id: HashMap<u64, ActiveForwardListener>,
+    listeners: Vec<Arc<ActiveForwardListener>>,
 }
 
 impl ActiveForwardListeners {
@@ -202,203 +173,185 @@ impl ActiveForwardListeners {
     pub fn new(holder: Arc<ForwardConnectionHolder>) -> ActiveForwardListeners {
         ActiveForwardListeners {
             holder,
-            listeners_by_forward_id: HashMap::new(),
+            listeners: Vec::new(),
         }
     }
 
-    /// Start one forward: bind the listen end locally when the viewer
-    /// listens, register it with the router, and start its accept
-    /// threads. Returns the record as the router registered it.
-    ///
-    /// # Errors
-    /// [`StartForwardError::BindRefused`] when the local bind refuses,
-    /// [`StartForwardError::RegisterRefused`] when the router refuses,
-    /// and the link errors of [`ForwardConnection::register_forward`].
-    pub fn start_forward(
+    /// Point the holder at `connection`, a fresh dial: every forward
+    /// counts as unregistered on it, and every accept thread wakes.
+    pub fn set_fresh_connection(&mut self, connection: Arc<ForwardConnection>) {
+        for listener in &self.listeners {
+            listener.lock_state().forward_id = None;
+        }
+        *self.holder.lock_current_connection() = Some(connection);
+        for listener in &self.listeners {
+            listener.signal.notify_change();
+        }
+    }
+
+    /// Point the holder at no connection, and wake every accept thread.
+    pub fn clear_connection(&mut self) {
+        *self.holder.lock_current_connection() = None;
+        for listener in &self.listeners {
+            listener.signal.notify_change();
+        }
+    }
+
+    /// Hold one started forward: `registered` is its record on the
+    /// holder's current connection. `bound_listener` is the viewer
+    /// listener of a `ViewerListen` forward: one accept thread starts per
+    /// bound socket.
+    pub fn insert_started_forward(
         &mut self,
+        registered: &RegisteredForward,
         direction: ForwardDirection,
-        listen_end: &ForwardListenEnd,
-        connect_end: &ForwardConnectEnd,
-    ) -> Result<RegisteredForward, StartForwardError> {
-        let Some(connection) = self.holder.current_connection() else {
-            return Err(StartForwardError::Closed);
-        };
-        let (bound_listen_end, bound_listener) = match direction {
-            ForwardDirection::ViewerListen => {
-                let bound_listener =
-                    bind_forward_listen_end(listen_end).map_err(StartForwardError::BindRefused)?;
-                let filled_listen_end = fill_bound_listen_port(listen_end, &bound_listener);
-                (filled_listen_end, Some(bound_listener))
-            }
-            ForwardDirection::RouterListen => (listen_end.clone(), None),
-        };
-        let registered = connection.register_forward(direction, &bound_listen_end, connect_end)?;
-        let state = Arc::new(Mutex::new(ListenerState {
-            forward_id: registered.forward_id,
-            direction,
-            bound_listen_end: bound_listen_end.clone(),
-            connect_end: connect_end.clone(),
-            is_explicit_bind: koshi_ipc::forward_listen::is_explicit_bind(&bound_listen_end),
-            stop: ForwardListenerStop::new(),
-        }));
+        connect_end: ForwardConnectEnd,
+        bound_listener: Option<BoundForwardListener>,
+    ) {
+        let listener = Arc::new(ActiveForwardListener {
+            state: Mutex::new(ListenerState {
+                forward_id: Some(registered.forward_id),
+                direction,
+                bound_listen_end: registered.bound_listen_end.clone(),
+                connect_end,
+            }),
+            signal: ForwardListenerSignal::new(),
+        });
         if let Some(bound_listener) = bound_listener {
-            spawn_viewer_accept_threads(
-                Arc::clone(&self.holder),
-                Arc::clone(&state),
-                bound_listener,
-            );
+            spawn_viewer_accept_threads(&self.holder, &listener, bound_listener);
         }
-        self.listeners_by_forward_id
-            .insert(registered.forward_id, ActiveForwardListener { state });
-        Ok(registered)
+        self.listeners.push(listener);
     }
 
-    /// Re-register the forward `previous_forward_id` on the holder's
-    /// current connection after the router forgot it. The listener
-    /// stays bound and its threads follow the holder. Returns the
-    /// record as re-registered.
-    ///
-    /// # Errors
-    /// The register errors of [`ForwardConnection::register_forward`]
-    /// and [`StartForwardError::Closed`] when the forward is not held
-    /// or no connection stands.
-    pub fn reregister_forward(
-        &mut self,
-        previous_forward_id: u64,
-    ) -> Result<RegisteredForward, StartForwardError> {
-        let Some(previous_listener) = self.listeners_by_forward_id.remove(&previous_forward_id)
-        else {
-            return Err(StartForwardError::Closed);
-        };
-        let (direction, bound_listen_end, connect_end) = {
-            let state = lock_listener_state(&previous_listener.state);
-            (
-                state.direction,
-                state.bound_listen_end.clone(),
-                state.connect_end.clone(),
-            )
-        };
-        let Some(connection) = self.holder.current_connection() else {
-            self.listeners_by_forward_id
-                .insert(previous_forward_id, previous_listener);
-            return Err(StartForwardError::Closed);
-        };
-        match connection.register_forward(direction, &bound_listen_end, &connect_end) {
-            Ok(registered) => {
-                {
-                    let mut state = lock_listener_state(&previous_listener.state);
-                    state.forward_id = registered.forward_id;
-                    state.bound_listen_end = registered.bound_listen_end.clone();
-                }
-                self.listeners_by_forward_id
-                    .insert(registered.forward_id, previous_listener);
-                Ok(registered)
-            }
-            Err(register_error) => {
-                self.listeners_by_forward_id
-                    .insert(previous_forward_id, previous_listener);
-                Err(StartForwardError::from(register_error))
-            }
-        }
+    /// The forwards not registered on the holder's current connection.
+    #[must_use]
+    pub fn list_unregistered_listeners(&self) -> Vec<Arc<ActiveForwardListener>> {
+        self.listeners
+            .iter()
+            .filter(|listener| listener.get_forward_id().is_none())
+            .cloned()
+            .collect()
     }
 
-    /// Close one listener locally: its accept threads stop and its
-    /// spec leaves the set, so a later re-registration never revives
-    /// it.
+    /// The record ids of the forwards registered on the holder's current
+    /// connection.
+    #[must_use]
+    pub fn list_registered_forward_ids(&self) -> Vec<u64> {
+        self.listeners
+            .iter()
+            .filter_map(|listener| listener.get_forward_id())
+            .collect()
+    }
+
+    /// Stop holding `listener`: its accept threads stop.
+    pub fn remove_listener(&mut self, listener: &Arc<ActiveForwardListener>) {
+        listener.signal.request_stop();
+        self.listeners
+            .retain(|held_listener| !Arc::ptr_eq(held_listener, listener));
+    }
+
+    /// Stop holding the forward whose record is `forward_id`: its
+    /// accept threads stop. A forward with no such record changes nothing.
     pub fn close_forward_local(&mut self, forward_id: u64) {
-        if let Some(listener) = self.listeners_by_forward_id.remove(&forward_id) {
-            lock_listener_state(&listener.state).stop.request_stop();
+        let closed_listeners: Vec<Arc<ActiveForwardListener>> = self
+            .listeners
+            .iter()
+            .filter(|listener| listener.get_forward_id() == Some(forward_id))
+            .cloned()
+            .collect();
+        for closed_listener in &closed_listeners {
+            self.remove_listener(closed_listener);
         }
     }
 
-    /// Close every held listener whose forward id the router no
-    /// longer lists. Returns the ids closed.
+    /// Stop holding the forward `forward_id` when `engine` no longer
+    /// holds its record. Returns whether it closed.
+    pub fn close_forward_local_if_unheld(
+        &mut self,
+        forward_id: u64,
+        engine: &ForwardStreamEngine,
+    ) -> bool {
+        if engine.is_holding_forward(forward_id) {
+            return false;
+        }
+        self.close_forward_local(forward_id);
+        true
+    }
+
+    /// Close every held forward whose record id is not in
+    /// `standing_forward_ids`, the ids the router lists.
     pub fn reconcile_with_router_rows(
         &mut self,
         standing_forward_ids: &std::collections::HashSet<u64>,
-    ) -> Vec<u64> {
+    ) {
         let stale_forward_ids: Vec<u64> = self
-            .listeners_by_forward_id
-            .keys()
+            .list_registered_forward_ids()
+            .into_iter()
             .filter(|forward_id| !standing_forward_ids.contains(forward_id))
-            .copied()
             .collect();
-        for stale_forward_id in &stale_forward_ids {
-            self.close_forward_local(*stale_forward_id);
+        for stale_forward_id in stale_forward_ids {
+            self.close_forward_local(stale_forward_id);
         }
-        stale_forward_ids
     }
 
-    /// The forward ids and specs a re-registration replays, in no
-    /// order.
-    #[must_use]
-    pub fn list_forward_ids(&self) -> Vec<u64> {
-        self.listeners_by_forward_id.keys().copied().collect()
-    }
-
-    /// Whether no listener stands.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.listeners_by_forward_id.is_empty()
-    }
-
-    /// Close every held listener.
+    /// Stop holding every forward.
     pub fn close_all_listeners(&mut self) {
-        let forward_ids = self.list_forward_ids();
-        for forward_id in forward_ids {
-            self.close_forward_local(forward_id);
+        for listener in std::mem::take(&mut self.listeners) {
+            listener.signal.request_stop();
         }
     }
 }
 
-/// Lock one listener state, recovering a poisoned lock.
-fn lock_listener_state(
-    state: &Arc<Mutex<ListenerState>>,
-) -> std::sync::MutexGuard<'_, ListenerState> {
-    state
-        .lock()
-        .unwrap_or_else(|poison_error| poison_error.into_inner())
+/// Bind `listen_end` on this machine when `direction` is
+/// `ViewerListen`. Returns the listen end with its bound port filled in,
+/// and the bound listener; a `RouterListen` end returns unchanged with no
+/// listener.
+///
+/// # Errors
+/// [`StartForwardError::BindRefused`] when the local bind refuses.
+pub fn bind_viewer_listen_end(
+    direction: ForwardDirection,
+    listen_end: &ForwardListenEnd,
+) -> Result<(ForwardListenEnd, Option<BoundForwardListener>), StartForwardError> {
+    match direction {
+        ForwardDirection::ViewerListen => {
+            let bound_listener =
+                bind_forward_listen_end(listen_end).map_err(StartForwardError::BindRefused)?;
+            let filled_listen_end = fill_bound_listen_port(listen_end, &bound_listener);
+            Ok((filled_listen_end, Some(bound_listener)))
+        }
+        ForwardDirection::RouterListen => Ok((listen_end.clone(), None)),
+    }
 }
 
-/// Spawn one accept thread per bound socket of a viewer listener.
+/// Spawn one accept thread per bound socket of a viewer listener. Each
+/// accepted connection opens its stream on the holder's current engine,
+/// under the record the listener holds on it.
 fn spawn_viewer_accept_threads(
-    holder: Arc<ForwardConnectionHolder>,
-    state: Arc<Mutex<ListenerState>>,
+    holder: &Arc<ForwardConnectionHolder>,
+    listener: &Arc<ActiveForwardListener>,
     bound_listener: BoundForwardListener,
 ) {
     for accept_source in bound_listener.into_accept_sources() {
-        let holder_for_snapshot = Arc::clone(&holder);
-        let state_for_snapshot = Arc::clone(&state);
+        let holder_for_snapshot = Arc::clone(holder);
+        let listener_for_snapshot = Arc::clone(listener);
         let snapshot = move || {
-            let locked_state = lock_listener_state(&state_for_snapshot);
-            if locked_state.stop.is_stopped() {
-                return koshi_ipc::forward_listen::ForwardAcceptSnapshotOutcome::Ended;
+            if listener_for_snapshot.signal.is_stopped() {
+                return ForwardAcceptSnapshotOutcome::Ended;
             }
             match holder_for_snapshot.current_engine() {
-                None => koshi_ipc::forward_listen::ForwardAcceptSnapshotOutcome::WaitForEngine,
-                Some(engine) => koshi_ipc::forward_listen::ForwardAcceptSnapshotOutcome::Open(
-                    koshi_ipc::forward_listen::ForwardAcceptSnapshot {
-                        engine,
-                        connect_end: locked_state.connect_end.clone(),
-                        forward_id: locked_state.forward_id,
-                        is_explicit_bind: locked_state.is_explicit_bind,
-                    },
-                ),
+                None => ForwardAcceptSnapshotOutcome::NoEngine,
+                Some(engine) => ForwardAcceptSnapshotOutcome::Open(ForwardAcceptSnapshot {
+                    engine,
+                    forward_id: listener_for_snapshot.get_forward_id(),
+                }),
             }
         };
-        let holder_for_wait = Arc::clone(&holder);
-        let wait_for_engine: Arc<dyn Fn(&ForwardListenerStop) + Send + Sync> =
-            Arc::new(move |stop| holder_for_wait.wait_for_connection_or_stop(stop));
-        let stop = lock_listener_state(&state).stop.clone();
+        let signal = listener.signal.clone();
         let thread_builder_result = std::thread::Builder::new()
             .name("koshi-forward-viewer-accept".to_string())
             .spawn(move || {
-                koshi_ipc::forward_listen::run_forward_accept_loop(
-                    snapshot,
-                    wait_for_engine,
-                    accept_source,
-                    stop,
-                );
+                koshi_ipc::forward_listen::run_forward_accept_loop(snapshot, accept_source, signal);
             });
         let _ = thread_builder_result;
     }

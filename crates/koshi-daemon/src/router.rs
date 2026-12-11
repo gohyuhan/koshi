@@ -1261,7 +1261,7 @@ impl RemoteState {
         }
         let claim_fresh_engine = || {
             let fresh_engine =
-                ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
+                ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
             fresh_engine
                 .claim_link_generation()
                 .map(|claimed_link_generation| (fresh_engine, claimed_link_generation))
@@ -2550,7 +2550,7 @@ fn serve_router_request(
         RouterRequestKind::ListForwards => RouterResult::ForwardsListed {
             forward_rows: remote_state
                 .forward_records
-                .list_forward_rows(&ForwardRecordVisibility::All),
+                .list_forward_rows(&ForwardRecordVisibility::All, None),
         },
         RouterRequestKind::CloseForward { forward_id } => {
             let closed_forward_ids = remote_state
@@ -2695,12 +2695,14 @@ fn serve_remote_admission(
         }
         AdmissionAsk::ListForwards {
             grant_token_hash,
+            asking_engine,
             response_sender,
         } => {
             let _ = response_sender.send(koshi_ipc::forward_stream::ForwardControlAnswer::Listed(
-                remote_state
-                    .forward_records
-                    .list_forward_rows(&ForwardRecordVisibility::Grant(grant_token_hash)),
+                remote_state.forward_records.list_forward_rows(
+                    &ForwardRecordVisibility::Grant(grant_token_hash),
+                    Some(&asking_engine),
+                ),
             ));
         }
         AdmissionAsk::CloseForward {

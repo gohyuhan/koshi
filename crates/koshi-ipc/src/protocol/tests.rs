@@ -379,7 +379,6 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         },
         IpcRequestKind::StartForward {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
-            receiving_client_id: None,
             direction: crate::forward_stream::ForwardDirection::ViewerListen,
             listen_end: crate::forward_stream::ForwardListenEnd::Tcp {
                 bind_address: None,

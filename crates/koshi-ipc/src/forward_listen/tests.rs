@@ -1,11 +1,21 @@
 //! Tests of the forward listen binds: dual-family port allocation,
 //! taken ports, and Unix socket modes.
 
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use super::*;
 
-use crate::forward_stream::{ForwardListenEnd, ForwardRegisterRefusal};
+use crate::forward_stream::tests::{
+    build_tcp_pair, claim_and_attach_link, connect_test_end_keeping_stream, wait_until,
+};
+use crate::forward_stream::{
+    ForwardConnectEnd, ForwardControlAnswer, ForwardControlAskRequest, ForwardDirection,
+    ForwardListenEnd, ForwardRegisterRefusal, ForwardStreamEngine, ForwardStreamRole,
+};
 
 #[test]
 fn a_loopback_port_zero_binds_both_families_to_one_port() {
@@ -17,13 +27,16 @@ fn a_loopback_port_zero_binds_both_families_to_one_port() {
     let BoundForwardListener::Tcp(listeners) = &bound_listener else {
         panic!("a tcp listen end binds tcp listeners");
     };
-    assert_eq!(listeners.len(), 2);
+    let expected_family_count = if is_ipv6_loopback_available() { 2 } else { 1 };
+    assert_eq!(listeners.len(), expected_family_count);
     let bound_ports: Vec<u16> = listeners
         .iter()
         .map(|listener| listener.local_addr().expect("the bound address").port())
         .collect();
     assert_ne!(bound_ports[0], 0);
-    assert_eq!(bound_ports[0], bound_ports[1]);
+    assert!(bound_ports
+        .iter()
+        .all(|bound_port| *bound_port == bound_ports[0]));
     assert_eq!(
         fill_bound_listen_port(&listen_end, &bound_listener),
         ForwardListenEnd::Tcp {
@@ -170,62 +183,240 @@ fn a_bind_error_naming_an_unavailable_family_skips_that_family() {
     assert!(!is_address_family_unavailable(&in_use_error));
 }
 
-#[test]
-fn an_idle_accept_loop_blocks_instead_of_polling() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+/// A viewer engine and a router engine on one live link, both holding
+/// the viewer-listen forward 1. The router keeps every stream the viewer
+/// opens. The link streams come back so the link stands.
+fn build_engines_holding_forward_one() -> (
+    ForwardStreamEngine,
+    ForwardStreamEngine,
+    TcpStream,
+    TcpStream,
+) {
+    let viewer_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_end_keeping_stream);
+    let router_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+    router_engine.set_forward_control_handler(Arc::new(|_engine, ask| match ask {
+        ForwardControlAskRequest::Register { listen_end, .. } => ForwardControlAnswer::Registered {
+            forward_id: 1,
+            bound_listen_end: listen_end,
+        },
+        ForwardControlAskRequest::List => ForwardControlAnswer::Listed(Vec::new()),
+        ForwardControlAskRequest::Close(_) => ForwardControlAnswer::Closed(Vec::new()),
+    }));
+    let (viewer_link_stream, router_link_stream) = build_tcp_pair();
+    claim_and_attach_link(&viewer_engine, &viewer_link_stream);
+    claim_and_attach_link(&router_engine, &router_link_stream);
+    let test_listen_end = ForwardListenEnd::Tcp {
+        bind_address: None,
+        port: 0,
+    };
+    let registration_id = viewer_engine
+        .register_forward_entry(
+            ForwardDirection::ViewerListen,
+            test_listen_end.clone(),
+            ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 5173,
+            },
+        )
+        .expect("the registration id");
+    assert_eq!(
+        viewer_engine.wait_for_control_answer(registration_id),
+        Some(ForwardControlAnswer::Registered {
+            forward_id: 1,
+            bound_listen_end: test_listen_end,
+        })
+    );
+    (
+        viewer_engine,
+        router_engine,
+        viewer_link_stream,
+        router_link_stream,
+    )
+}
 
+/// Bind one loopback listener on port 0 and hand back its only accept
+/// source and its address.
+fn bind_loopback_accept_source() -> (AcceptSource, std::net::SocketAddr) {
     let listen_end = ForwardListenEnd::Tcp {
         bind_address: Some("127.0.0.1".to_string()),
         port: 0,
     };
     let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the test listener");
-    let accept_sources = bound_listener.into_accept_sources();
+    let bound_port = bound_listener.bound_tcp_port().expect("the bound port");
+    let mut accept_sources = bound_listener.into_accept_sources();
     assert_eq!(accept_sources.len(), 1);
-    let snapshot_count = Arc::new(AtomicUsize::new(0));
-    let snapshot_count_for_loop = Arc::clone(&snapshot_count);
-    let snapshot_engine = crate::forward_stream::ForwardStreamEngine::new(
-        crate::forward_stream::ForwardStreamRole::Viewer,
-        None,
-    );
-    let snapshot = move || {
-        snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
-        crate::forward_listen::ForwardAcceptSnapshotOutcome::Open(
-            crate::forward_listen::ForwardAcceptSnapshot {
-                engine: snapshot_engine.clone(),
-                connect_end: crate::forward_stream::ForwardConnectEnd::Tcp {
-                    host: "localhost".to_string(),
-                    port: 5173,
-                },
-                forward_id: 1,
-                is_explicit_bind: true,
-            },
-        )
-    };
-    let stop = ForwardListenerStop::new();
-    let stop_for_thread = stop.clone();
-    let (done_sender, done_receiver) = std::sync::mpsc::channel();
+    (
+        accept_sources.remove(0),
+        std::net::SocketAddr::from(([127, 0, 0, 1], bound_port)),
+    )
+}
+
+/// Run one accept loop on its own thread. The receiver gets `()` when
+/// the loop returns.
+fn spawn_accept_loop(
+    snapshot: impl Fn() -> ForwardAcceptSnapshotOutcome + Send + 'static,
+    accept_source: AcceptSource,
+    signal: &ForwardListenerSignal,
+) -> mpsc::Receiver<()> {
+    let signal_for_loop = signal.clone();
+    let (done_sender, done_receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        run_forward_accept_loop(
-            snapshot,
-            std::sync::Arc::new(|_stop| {}),
-            accept_sources.into_iter().next().expect("one source"),
-            stop_for_thread,
-        );
+        run_forward_accept_loop(snapshot, accept_source, signal_for_loop);
         let _ = done_sender.send(());
     });
-    // The loop snapshots, reserves, re-snapshots, then blocks in
-    // accept: two snapshot calls and no more while idle.
-    std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(
-        snapshot_count.load(Ordering::SeqCst),
-        2,
-        "an idle loop must not snapshot again"
-    );
-    stop.request_stop();
     done_receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the loop ends on stop");
+}
+
+#[test]
+fn an_accept_loop_reads_one_snapshot_per_connection_and_ends_on_stop() {
+    let (viewer_engine, router_engine, _viewer_link_stream, _router_link_stream) =
+        build_engines_holding_forward_one();
+    let (accept_source, listen_address) = bind_loopback_accept_source();
+    let snapshot_count = Arc::new(AtomicUsize::new(0));
+    let snapshot_count_for_loop = Arc::clone(&snapshot_count);
+    let snapshot_engine = viewer_engine.clone();
+    let signal = ForwardListenerSignal::new();
+    let done_receiver = spawn_accept_loop(
+        move || {
+            snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+            ForwardAcceptSnapshotOutcome::Open(ForwardAcceptSnapshot {
+                engine: snapshot_engine.clone(),
+                forward_id: Some(1),
+            })
+        },
+        accept_source,
+        &signal,
+    );
+    assert_eq!(viewer_engine.count_streams(), 0);
+    let _first_client = TcpStream::connect(listen_address).expect("connect the first client");
+    wait_until(|| viewer_engine.count_streams() == 1 && router_engine.count_streams() == 1);
+    let _second_client = TcpStream::connect(listen_address).expect("connect the second client");
+    wait_until(|| viewer_engine.count_streams() == 2 && router_engine.count_streams() == 2);
+    signal.request_stop();
+    assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
+    assert_eq!(snapshot_count.load(Ordering::SeqCst), 2);
+}
+
+/// Accept one client on a loop whose `snapshot` never lets it open,
+/// stop the signal while the loop waits, and check that the loop ends
+/// and the client's connection closes.
+fn assert_stop_ends_a_waiting_loop(
+    snapshot: impl Fn() -> ForwardAcceptSnapshotOutcome + Send + 'static,
+    snapshot_count: &AtomicUsize,
+) {
+    let (accept_source, listen_address) = bind_loopback_accept_source();
+    let signal = ForwardListenerSignal::new();
+    let done_receiver = spawn_accept_loop(snapshot, accept_source, &signal);
+    let mut client = TcpStream::connect(listen_address).expect("connect the client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    wait_until(|| snapshot_count.load(Ordering::SeqCst) >= 1);
+    signal.request_stop();
+    assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
+    let mut end_buffer = [0u8; 1];
+    assert_eq!(client.read(&mut end_buffer).expect("read"), 0);
+}
+
+#[test]
+fn a_stop_ends_a_loop_waiting_for_an_engine() {
+    let snapshot_count = Arc::new(AtomicUsize::new(0));
+    let snapshot_count_for_loop = Arc::clone(&snapshot_count);
+    assert_stop_ends_a_waiting_loop(
+        move || {
+            snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+            ForwardAcceptSnapshotOutcome::NoEngine
+        },
+        &snapshot_count,
+    );
+}
+
+#[test]
+fn a_stop_ends_a_loop_waiting_for_its_record_to_register() {
+    let (viewer_engine, _router_engine, _viewer_link_stream, _router_link_stream) =
+        build_engines_holding_forward_one();
+    let snapshot_count = Arc::new(AtomicUsize::new(0));
+    let snapshot_count_for_loop = Arc::clone(&snapshot_count);
+    assert_stop_ends_a_waiting_loop(
+        move || {
+            snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+            ForwardAcceptSnapshotOutcome::Open(ForwardAcceptSnapshot {
+                engine: viewer_engine.clone(),
+                forward_id: None,
+            })
+        },
+        &snapshot_count,
+    );
+}
+
+#[test]
+fn a_stop_ends_a_loop_waiting_for_a_link() {
+    let unlinked_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_end_keeping_stream);
+    let snapshot_count = Arc::new(AtomicUsize::new(0));
+    let snapshot_count_for_loop = Arc::clone(&snapshot_count);
+    let snapshot_engine = unlinked_engine.clone();
+    assert_stop_ends_a_waiting_loop(
+        move || {
+            snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+            ForwardAcceptSnapshotOutcome::Open(ForwardAcceptSnapshot {
+                engine: snapshot_engine.clone(),
+                forward_id: Some(1),
+            })
+        },
+        &snapshot_count,
+    );
+    assert_eq!(unlinked_engine.count_streams(), 0);
+}
+
+#[test]
+fn a_waiting_connection_opens_once_the_listener_gains_an_engine_and_a_record() {
+    let (viewer_engine, router_engine, _viewer_link_stream, _router_link_stream) =
+        build_engines_holding_forward_one();
+    let listener_target: Arc<Mutex<(Option<ForwardStreamEngine>, Option<u64>)>> =
+        Arc::new(Mutex::new((None, None)));
+    let target_for_loop = Arc::clone(&listener_target);
+    let snapshot_count = Arc::new(AtomicUsize::new(0));
+    let snapshot_count_for_loop = Arc::clone(&snapshot_count);
+    let (accept_source, listen_address) = bind_loopback_accept_source();
+    let signal = ForwardListenerSignal::new();
+    let done_receiver = spawn_accept_loop(
+        move || {
+            snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+            let target = target_for_loop.lock().expect("the listener target");
+            match &target.0 {
+                None => ForwardAcceptSnapshotOutcome::NoEngine,
+                Some(engine) => ForwardAcceptSnapshotOutcome::Open(ForwardAcceptSnapshot {
+                    engine: engine.clone(),
+                    forward_id: target.1,
+                }),
+            }
+        },
+        accept_source,
+        &signal,
+    );
+    let _client = TcpStream::connect(listen_address).expect("connect the client");
+    wait_until(|| snapshot_count.load(Ordering::SeqCst) == 1);
+
+    listener_target.lock().expect("the listener target").0 = Some(viewer_engine.clone());
+    signal.notify_change();
+    wait_until(|| snapshot_count.load(Ordering::SeqCst) == 2);
+    assert_eq!(viewer_engine.count_streams(), 0);
+
+    listener_target.lock().expect("the listener target").1 = Some(1);
+    signal.notify_change();
+    wait_until(|| viewer_engine.count_streams() == 1 && router_engine.count_streams() == 1);
+    assert_eq!(snapshot_count.load(Ordering::SeqCst), 3);
+
+    signal.request_stop();
+    assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
+}
+
+/// Whether this machine can bind an IPv6 loopback socket.
+fn is_ipv6_loopback_available() -> bool {
+    TcpListener::bind("[::1]:0").is_ok()
 }
 
 #[test]
@@ -237,50 +428,24 @@ fn a_wildcard_listeners_threads_end_on_stop_and_the_port_binds_again() {
     let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the wildcard");
     let bound_port = bound_listener.bound_tcp_port().expect("the bound port");
     let accept_sources = bound_listener.into_accept_sources();
+    let expected_family_count = if is_ipv6_loopback_available() { 2 } else { 1 };
     assert_eq!(
         accept_sources.len(),
-        2,
-        "a wildcard binds one socket per family"
+        expected_family_count,
+        "a wildcard binds one socket per available family"
     );
-    let snapshot_engine = crate::forward_stream::ForwardStreamEngine::new(
-        crate::forward_stream::ForwardStreamRole::Viewer,
-        None,
-    );
-    let stop = ForwardListenerStop::new();
+    let signal = ForwardListenerSignal::new();
     let mut done_receivers = Vec::new();
     for accept_source in accept_sources {
-        let snapshot_engine_for_loop = snapshot_engine.clone();
-        let snapshot = move || {
-            crate::forward_listen::ForwardAcceptSnapshotOutcome::Open(
-                crate::forward_listen::ForwardAcceptSnapshot {
-                    engine: snapshot_engine_for_loop.clone(),
-                    connect_end: crate::forward_stream::ForwardConnectEnd::Tcp {
-                        host: "localhost".to_string(),
-                        port: 5173,
-                    },
-                    forward_id: 1,
-                    is_explicit_bind: true,
-                },
-            )
-        };
-        let stop_for_thread = stop.clone();
-        let (done_sender, done_receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            run_forward_accept_loop(
-                snapshot,
-                std::sync::Arc::new(|_stop| {}),
-                accept_source,
-                stop_for_thread,
-            );
-            let _ = done_sender.send(());
-        });
-        done_receivers.push(done_receiver);
+        done_receivers.push(spawn_accept_loop(
+            || ForwardAcceptSnapshotOutcome::NoEngine,
+            accept_source,
+            &signal,
+        ));
     }
-    stop.request_stop();
+    signal.request_stop();
     for done_receiver in done_receivers {
-        done_receiver
-            .recv_timeout(Duration::from_secs(5))
-            .expect("each wildcard accept thread ends on stop");
+        assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
     }
     let rebound_listener = TcpListener::bind(("0.0.0.0", bound_port))
         .expect("the wildcard port binds again after the stop");
@@ -294,45 +459,17 @@ fn a_named_pipe_listeners_thread_ends_on_stop_and_the_pipe_binds_again() {
         pipe_name: "koshi-forward-stop-test".to_string(),
     };
     let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the pipe listener");
-    let accept_sources = bound_listener.into_accept_sources();
+    let mut accept_sources = bound_listener.into_accept_sources();
     assert_eq!(accept_sources.len(), 1);
-    let snapshot_engine = crate::forward_stream::ForwardStreamEngine::new(
-        crate::forward_stream::ForwardStreamRole::Viewer,
-        None,
+    let signal = ForwardListenerSignal::new();
+    let done_receiver = spawn_accept_loop(
+        || ForwardAcceptSnapshotOutcome::NoEngine,
+        accept_sources.remove(0),
+        &signal,
     );
-    let stop = ForwardListenerStop::new();
-    let snapshot_engine_for_loop = snapshot_engine.clone();
-    let snapshot = move || {
-        crate::forward_listen::ForwardAcceptSnapshotOutcome::Open(
-            crate::forward_listen::ForwardAcceptSnapshot {
-                engine: snapshot_engine_for_loop.clone(),
-                connect_end: crate::forward_stream::ForwardConnectEnd::Tcp {
-                    host: "localhost".to_string(),
-                    port: 5173,
-                },
-                forward_id: 1,
-                is_explicit_bind: true,
-            },
-        )
-    };
-    let stop_for_thread = stop.clone();
-    let (done_sender, done_receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        run_forward_accept_loop(
-            snapshot,
-            std::sync::Arc::new(|_stop| {}),
-            accept_sources.into_iter().next().expect("one source"),
-            stop_for_thread,
-        );
-        let _ = done_sender.send(());
-    });
-    stop.request_stop();
-    done_receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the pipe accept thread ends on stop");
-    drop(stop);
-    // The stop's waker held the listener; with it gone the pipe name is
-    // free and binds again.
+    signal.request_stop();
+    assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
+    drop(signal);
     let rebound_listener = bind_forward_listen_end(&listen_end).expect("rebind the same pipe");
     drop(rebound_listener);
 }

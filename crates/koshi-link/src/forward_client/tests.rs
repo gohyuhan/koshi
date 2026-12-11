@@ -1,15 +1,13 @@
-//! Tests for the viewer forward client: stream places, the return dial,
-//! and the close at drop.
+//! Tests for the viewer forward client: the return dial and the close at
+//! drop.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::*;
 use koshi_ipc::forward_stream::{
-    ForwardConnectEnd, ForwardControlFrame, ForwardStreamEngine, ForwardStreamRole, StreamSocket,
-    MAX_STREAM_COUNT_PER_CONNECTION,
+    connect_forward_end, ForwardControlFrame, ForwardStreamEngine, ForwardStreamRole,
 };
 use koshi_ipc::transport::{build_frame_halves, Deadlined, FrameReader, ReceivedFrame};
 
@@ -87,61 +85,8 @@ fn build_test_forward_connection(engine: ForwardStreamEngine) -> ForwardConnecti
 }
 
 #[test]
-fn reserving_past_the_cap_blocks_until_a_place_is_dropped() {
-    let forward_connection =
-        build_test_forward_connection(ForwardStreamEngine::new(ForwardStreamRole::Viewer, None));
-    let mut stream_places = Vec::new();
-    for _place_index in 0..MAX_STREAM_COUNT_PER_CONNECTION {
-        let stream_place = forward_connection.reserve_stream_place();
-        assert!(stream_place.is_place_live);
-        stream_places.push(stream_place);
-    }
-    assert_eq!(stream_places.len(), MAX_STREAM_COUNT_PER_CONNECTION);
-
-    let (place_sender, place_receiver) = mpsc::channel();
-    let reserving_connection = build_test_forward_connection(forward_connection.engine.clone());
-    std::thread::spawn(move || {
-        let stream_place = reserving_connection.reserve_stream_place();
-        let _ = place_sender.send(stream_place.is_place_live);
-    });
-    assert!(
-        place_receiver
-            .recv_timeout(Duration::from_millis(200))
-            .is_err(),
-        "the 257th place waits"
-    );
-
-    drop(stream_places.remove(0));
-    assert!(place_receiver
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the freed place admits a reservation"));
-    drop(stream_places);
-}
-
-#[test]
-fn a_place_reserved_against_a_closed_connection_opens_nothing() {
-    let forward_connection =
-        build_test_forward_connection(ForwardStreamEngine::new(ForwardStreamRole::Viewer, None));
-    forward_connection.engine.close_all();
-    let stream_place = forward_connection.reserve_stream_place();
-    assert!(!stream_place.is_place_live);
-    let (socket, _peer_socket) = build_tcp_pair();
-    assert_eq!(
-        stream_place.open_stream(
-            ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: 5173,
-            },
-            StreamSocket::from_tcp_stream(socket),
-            1,
-        ),
-        Err(OpenStreamError::Closed)
-    );
-}
-
-#[test]
 fn a_return_while_the_link_stands_is_refused_without_a_dial() {
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, None);
+    let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_forward_end);
     let (viewer_link_stream, _peer_link_stream) = build_tcp_pair();
     let (frame_reader, frame_writer) = build_link_halves(&viewer_link_stream);
     let claimed_link_generation = engine.claim_link_generation().expect("claim");
@@ -162,7 +107,7 @@ fn a_return_while_the_link_stands_is_refused_without_a_dial() {
 
 #[test]
 fn closing_a_connection_sends_the_goodbye_frame() {
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, None);
+    let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_forward_end);
     let (viewer_link_stream, peer_link_stream) = build_tcp_pair();
     let (frame_reader, frame_writer) = build_link_halves(&viewer_link_stream);
     let claimed_link_generation = engine.claim_link_generation().expect("claim");

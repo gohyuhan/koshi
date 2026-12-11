@@ -12,7 +12,7 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
@@ -157,12 +157,15 @@ fn start_echo_server() -> u16 {
 }
 
 /// A byte proxy between the viewer dial and the router listener. Closing
-/// its sockets cuts the link exactly as a network cut presents it.
+/// its sockets cuts the link exactly as a network cut presents it. While
+/// it is blocked, it closes every connection it accepts.
 struct LinkProxy {
     /// The address the viewer dials.
     proxy_address: SocketAddr,
     /// Both ends of every proxied connection, for cutting.
     proxied_streams: Arc<Mutex<Vec<TcpStream>>>,
+    /// Whether the proxy closes the connections it accepts.
+    is_blocked: Arc<AtomicBool>,
 }
 
 fn start_link_proxy(router_address: SocketAddr) -> LinkProxy {
@@ -170,11 +173,17 @@ fn start_link_proxy(router_address: SocketAddr) -> LinkProxy {
     let proxy_address = listener.local_addr().expect("the proxy address");
     let proxied_streams: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
     let registered_streams = Arc::clone(&proxied_streams);
+    let is_blocked = Arc::new(AtomicBool::new(false));
+    let is_blocked_for_thread = Arc::clone(&is_blocked);
     std::thread::spawn(move || {
         for accepted_stream in listener.incoming() {
             let Ok(viewer_stream) = accepted_stream else {
                 continue;
             };
+            if is_blocked_for_thread.load(Ordering::SeqCst) {
+                drop(viewer_stream);
+                continue;
+            }
             let Ok(router_stream) = TcpStream::connect(router_address) else {
                 continue;
             };
@@ -196,6 +205,7 @@ fn start_link_proxy(router_address: SocketAddr) -> LinkProxy {
     LinkProxy {
         proxy_address,
         proxied_streams,
+        is_blocked,
     }
 }
 
@@ -234,6 +244,12 @@ fn copy_until_end(source_stream: &mut TcpStream, target_stream: &mut TcpStream) 
 }
 
 impl LinkProxy {
+    /// Close every connection the proxy accepts from now on, or proxy
+    /// them again.
+    fn set_blocked(&self, is_blocked: bool) {
+        self.is_blocked.store(is_blocked, Ordering::SeqCst);
+    }
+
     /// Cut every proxied connection at once.
     fn cut(&self) {
         for proxied_stream in self
@@ -245,6 +261,50 @@ impl LinkProxy {
             let _ = proxied_stream.shutdown(Shutdown::Both);
         }
     }
+}
+
+/// Block until the link that `forward_connection`'s last dial or return
+/// attached drops.
+fn wait_for_forward_link_drop(forward_connection: &ForwardConnection) {
+    forward_connection
+        .get_engine()
+        .wait_for_link_drop(forward_connection.get_link_generation());
+}
+
+/// Register a viewer-listen forward on `forward_connection` whose connect
+/// end is the echo server on `echo_port`. Returns the record id.
+fn register_echo_forward(forward_connection: &ForwardConnection, echo_port: u16) -> u64 {
+    forward_connection
+        .register_forward(
+            ForwardDirection::ViewerListen,
+            &ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 5173,
+            },
+            &ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: echo_port,
+            },
+        )
+        .expect("the echo forward registers")
+        .forward_id
+}
+
+/// Open one stream of the forward `forward_id` on `engine_end_stream`.
+/// Returns the stream identifier.
+fn open_forward_stream(
+    forward_connection: &ForwardConnection,
+    forward_id: u64,
+    engine_end_stream: TcpStream,
+) -> u32 {
+    let split_socket = koshi_ipc::forward_stream::split_stream_socket(
+        koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
+    )
+    .expect("the socket splits");
+    forward_connection
+        .get_engine()
+        .open_stream(split_socket, forward_id)
+        .expect("the stream opens")
 }
 
 /// Read a program end to end of input. The count lands in
@@ -345,17 +405,8 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
     .expect("the forward connection dials");
 
     let (engine_end_stream, viewer_program_stream) = build_tcp_pair();
-    let stream_place = forward_connection.reserve_stream_place();
-    let stream_id = stream_place
-        .open_stream(
-            koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: echo_port,
-            },
-            koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
-            1,
-        )
-        .expect("the stream opens to the echo server");
+    let echo_forward_id = register_echo_forward(&forward_connection, echo_port);
+    let stream_id = open_forward_stream(&forward_connection, echo_forward_id, engine_end_stream);
     assert_eq!(stream_id, 1);
 
     let sent_bytes: Vec<u8> = (0..TRANSFER_BYTE_COUNT)
@@ -389,7 +440,7 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
         std::thread::sleep(Duration::from_millis(5));
     }
     proxy.cut();
-    forward_connection.wait_for_link_drop();
+    wait_for_forward_link_drop(&forward_connection);
     assert_eq!(
         forward_connection
             .return_after_drop(ForwardCredential::GrantSecret(granted_token.clone()))
@@ -445,7 +496,7 @@ fn remote_connection_count(router_connection: &mut Connection) -> usize {
 }
 
 #[test]
-fn a_forward_place_with_no_stream_survives_a_return_and_opens_after_it() {
+fn a_registered_forward_survives_a_return_and_opens_a_stream_after_it() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
@@ -457,10 +508,10 @@ fn a_forward_place_with_no_stream_survives_a_return_and_opens_after_it() {
         ForwardCredential::GrantSecret(granted_token.clone()),
     )
     .expect("the forward connection dials");
-    let stream_place = forward_connection.reserve_stream_place();
+    let echo_forward_id = register_echo_forward(&forward_connection, echo_port);
 
     proxy.cut();
-    forward_connection.wait_for_link_drop();
+    wait_for_forward_link_drop(&forward_connection);
     assert_eq!(
         forward_connection
             .return_after_drop(ForwardCredential::GrantSecret(granted_token))
@@ -472,16 +523,7 @@ fn a_forward_place_with_no_stream_survives_a_return_and_opens_after_it() {
     viewer_program_stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set the read timeout");
-    let stream_id = stream_place
-        .open_stream(
-            koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: echo_port,
-            },
-            koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
-            1,
-        )
-        .expect("the place opens its stream after the return");
+    let stream_id = open_forward_stream(&forward_connection, echo_forward_id, engine_end_stream);
     assert_eq!(stream_id, 1);
     viewer_program_stream
         .write_all(b"after the return")
@@ -510,17 +552,8 @@ fn dropping_a_forward_connection_ends_its_registration_on_the_router() {
     viewer_program_stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set the read timeout");
-    let stream_id = forward_connection
-        .reserve_stream_place()
-        .open_stream(
-            koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: echo_port,
-            },
-            koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
-            1,
-        )
-        .expect("the stream opens to the echo server");
+    let echo_forward_id = register_echo_forward(&forward_connection, echo_port);
+    let stream_id = open_forward_stream(&forward_connection, echo_forward_id, engine_end_stream);
     assert_eq!(stream_id, 1);
     viewer_program_stream
         .write_all(b"before the drop")
@@ -577,17 +610,8 @@ fn two_concurrent_returns_resume_once_and_the_other_finds_the_link_live() {
     viewer_program_stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set the read timeout");
-    let stream_id = forward_connection
-        .reserve_stream_place()
-        .open_stream(
-            koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: echo_port,
-            },
-            koshi_ipc::forward_stream::StreamSocket::from_tcp_stream(engine_end_stream),
-            1,
-        )
-        .expect("the stream opens to the echo server");
+    let echo_forward_id = register_echo_forward(&forward_connection, echo_port);
+    let stream_id = open_forward_stream(&forward_connection, echo_forward_id, engine_end_stream);
     assert_eq!(stream_id, 1);
     viewer_program_stream
         .write_all(b"before the cut")
@@ -599,7 +623,7 @@ fn two_concurrent_returns_resume_once_and_the_other_finds_the_link_live() {
     assert_eq!(&echoed_before, b"before the cut");
 
     proxy.cut();
-    forward_connection.wait_for_link_drop();
+    wait_for_forward_link_drop(&forward_connection);
 
     let return_barrier = Arc::new(Barrier::new(2));
     let (return_sender, return_receiver) = mpsc::channel();
@@ -1440,4 +1464,148 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
     assert_eq!(&echoed_bytes, b"from the pane forward");
 
     (attach_client.terminate)();
+}
+
+/// Poll the router until it holds exactly `expected_count` admitted remote
+/// connections.
+fn wait_for_remote_connection_count(router_connection: &mut Connection, expected_count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while remote_connection_count(router_connection) != expected_count {
+        assert!(
+            Instant::now() < deadline,
+            "the router never held {expected_count} remote connections"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn a_carrier_whose_router_engine_ended_dials_fresh_and_registers_its_forward_again() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let carrier_proxy = start_link_proxy(test_session.listener_address);
+    let carrier = build_test_carrier(
+        &test_session,
+        &granted_token,
+        carrier_proxy.proxy_address.to_string(),
+    );
+    let registered_forward = carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    let ForwardListenEnd::Tcp {
+        port: bound_port, ..
+    } = registered_forward.bound_listen_end
+    else {
+        panic!("a loopback listen end fills its port");
+    };
+    wait_for_remote_connection_count(&mut test_session.router_connection, 1);
+
+    carrier_proxy.set_blocked(true);
+    carrier_proxy.cut();
+    wait_for_remote_connection_count(&mut test_session.router_connection, 0);
+
+    let crowding_proxy = start_link_proxy(test_session.listener_address);
+    let mut crowding_connections = Vec::new();
+    for _crowding_index in 0..8 {
+        crowding_connections.push(
+            dial_forward_connection(
+                &crowding_proxy.proxy_address.to_string(),
+                &test_session.certificate_fingerprint,
+                grant_credential(&granted_token),
+            )
+            .expect("a crowding connection dials"),
+        );
+    }
+    wait_for_remote_connection_count(&mut test_session.router_connection, 8);
+    crowding_proxy.cut();
+    wait_for_remote_connection_count(&mut test_session.router_connection, 0);
+
+    carrier_proxy.set_blocked(false);
+    carrier
+        .note_link_restored(grant_credential(&granted_token))
+        .expect("the carrier restores with a fresh dial");
+    let forward_rows = carrier
+        .list_forwards(grant_credential(&granted_token))
+        .expect("list the forwards");
+    let row_summaries: Vec<(u64, ForwardRecordState, bool)> = forward_rows
+        .iter()
+        .map(|row| (row.forward_id, row.state, row.is_carried_by_this_connection))
+        .collect();
+    assert_eq!(
+        row_summaries,
+        vec![(
+            registered_forward.forward_id,
+            ForwardRecordState::Active,
+            true
+        )]
+    );
+
+    let mut client_stream =
+        TcpStream::connect(("127.0.0.1", bound_port)).expect("connect to the viewer listener");
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    client_stream
+        .write_all(b"after the fresh dial")
+        .expect("write");
+    let mut echoed_bytes = [0u8; 20];
+    client_stream.read_exact(&mut echoed_bytes).expect("read");
+    assert_eq!(&echoed_bytes, b"after the fresh dial");
+    drop(crowding_connections);
+}
+
+#[test]
+fn a_record_the_router_ends_stops_the_carriers_local_listener() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let carrier = build_test_carrier(
+        &test_session,
+        &granted_token,
+        test_session.listener_address.to_string(),
+    );
+    let registered_forward = carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    let ForwardListenEnd::Tcp {
+        port: bound_port, ..
+    } = registered_forward.bound_listen_end
+    else {
+        panic!("a loopback listen end fills its port");
+    };
+    let closing_connection = dial_forward_connection(
+        &test_session.listener_address.to_string(),
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    )
+    .expect("the closing connection dials");
+    assert_eq!(
+        closing_connection
+            .close_forward(Some(registered_forward.forward_id))
+            .expect("close the forward"),
+        vec![registered_forward.forward_id]
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while TcpStream::connect(("127.0.0.1", bound_port)).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the viewer listener still accepts after its record ended"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(carrier
+        .list_forwards(grant_credential(&granted_token))
+        .expect("list the forwards")
+        .is_empty());
 }

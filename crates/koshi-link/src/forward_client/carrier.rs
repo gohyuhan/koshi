@@ -7,21 +7,25 @@
 //! credential slot for a usable credential — a fresh ticket from a
 //! restored attach, or, for a grant secret that never changes, the
 //! attach client's own restart poll interval. `note_link_restored`
-//! sets the slot and attempts the same restore synchronously; the
-//! watcher and the synchronous path serialize on one restore lock,
+//! sets the slot and attempts the same restore synchronously. Every
+//! dial, restore, start, list and close runs under one operation lock,
 //! and a credential generation is consumed only by an attempt that
-//! engaged the return.
+//! engaged the return. No call holds the listeners lock across a round
+//! trip to the router.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::HashSet;
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 use koshi_ipc::forward_stream::{ForwardConnectEnd, ForwardDirection, ForwardListenEnd};
 use koshi_ipc::remote_wire::ForwardCredential;
 
-use super::listener::{ActiveForwardListeners, ForwardConnectionHolder, StartForwardError};
+use super::listener::{
+    bind_viewer_listen_end, ActiveForwardListeners, ForwardConnectionHolder, StartForwardError,
+};
 use super::{
-    dial_forward_connection, ForwardConnection, ForwardDialError, ForwardReturnOutcome,
-    RegisteredForward,
+    dial_forward_connection, ForwardConnection, ForwardControlError, ForwardDialError,
+    ForwardRegisterError, ForwardReturnOutcome, RegisteredForward,
 };
 
 use crate::remote_client::REMOTE_RESTART_POLL_INTERVAL_DURATION;
@@ -236,16 +240,14 @@ enum RestoreOutcome {
 /// The shareable carrier state: the watcher thread and every method
 /// hold this, never the carrier value itself.
 struct CarrierInner {
-    /// The holder its listeners open streams through.
+    /// The connection streams open on, shared with the listeners.
     holder: Arc<ForwardConnectionHolder>,
-    /// The listeners it holds.
+    /// The forwards it holds.
     listeners: Arc<Mutex<ActiveForwardListeners>>,
-    /// The connection as dialled, while one stands.
-    connection: Mutex<Option<Arc<ForwardConnection>>>,
     /// The credential restores present.
     slot: Arc<CredentialSlot>,
-    /// Serializes restore attempts from the watcher and callers.
-    restore_lock: Mutex<()>,
+    /// Serializes every dial, restore, start, list and close.
+    operation_lock: Mutex<()>,
     /// Whether the watcher thread started.
     is_watcher_started: Mutex<bool>,
     /// The failure reporter, for a viewer shell command: one line per
@@ -270,10 +272,34 @@ impl CarrierInner {
         }
     }
 
-    /// Dial a fresh forward connection with `credential`, point the
-    /// holder at it, and wire the record-ended notice to the
-    /// listeners it ends. Starts the watcher on the first dial.
-    fn dial_fresh_connection(
+    fn lock_operation(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.operation_lock
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+    }
+
+    fn lock_listeners(&self) -> std::sync::MutexGuard<'_, ActiveForwardListeners> {
+        self.listeners
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+    }
+
+    /// The standing connection, or a fresh dial when none stands. The
+    /// caller holds the operation lock.
+    fn find_or_connect(
+        self: &Arc<Self>,
+        credential: ForwardCredential,
+    ) -> Result<Arc<ForwardConnection>, CarrierForwardError> {
+        match self.holder.current_connection() {
+            Some(connection) => Ok(connection),
+            None => self.connect_fresh(credential),
+        }
+    }
+
+    /// Dial a fresh connection with `credential`, point the listeners
+    /// at it, and register every held forward on it again. The caller
+    /// holds the operation lock.
+    fn connect_fresh(
         self: &Arc<Self>,
         credential: ForwardCredential,
     ) -> Result<Arc<ForwardConnection>, CarrierForwardError> {
@@ -282,22 +308,67 @@ impl CarrierInner {
             &self.expected_certificate_fingerprint,
             credential.clone(),
         )?);
-        let listeners_for_handler = Arc::clone(&self.listeners);
+        let listeners_for_handler: Weak<Mutex<ActiveForwardListeners>> =
+            Arc::downgrade(&self.listeners);
         connection.set_forward_record_ended_handler(Arc::new(move |forward_id| {
-            let mut listeners = listeners_for_handler
-                .lock()
-                .unwrap_or_else(|poison_error| poison_error.into_inner());
-            listeners.close_forward_local(forward_id);
+            if let Some(listeners) = listeners_for_handler.upgrade() {
+                listeners
+                    .lock()
+                    .unwrap_or_else(|poison_error| poison_error.into_inner())
+                    .close_forward_local(forward_id);
+            }
         }));
+        {
+            let mut listeners = self.lock_listeners();
+            if self.slot.is_stopped() {
+                return Err(CarrierForwardError::Start(StartForwardError::Closed));
+            }
+            listeners.set_fresh_connection(Arc::clone(&connection));
+        }
         self.slot.set_credential(credential);
-        self.holder.set_current_connection(Arc::clone(&connection));
-        *self
-            .connection
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner()) =
-            Some(Arc::clone(&connection));
         self.spawn_watcher_once();
+        self.register_unregistered_listeners(&connection);
         Ok(connection)
+    }
+
+    /// Register every forward not registered on `connection`. A forward
+    /// the router refuses stops and is reported; a dropped link leaves
+    /// the rest unregistered for the next restore.
+    fn register_unregistered_listeners(&self, connection: &ForwardConnection) {
+        let unregistered_listeners = self.lock_listeners().list_unregistered_listeners();
+        for listener in unregistered_listeners {
+            let (direction, bound_listen_end, connect_end) = listener.read_spec();
+            match connection.register_forward(direction, &bound_listen_end, &connect_end) {
+                Ok(registered) => {
+                    let mut listeners = self.lock_listeners();
+                    listener.set_registered(&registered);
+                    if listeners.close_forward_local_if_unheld(
+                        registered.forward_id,
+                        connection.get_engine(),
+                    ) {
+                        drop(listeners);
+                        self.report(format!(
+                            "koshi forward: forward {} ended as it registered again",
+                            registered.forward_id
+                        ));
+                    }
+                }
+                Err(ForwardRegisterError::Refused(refusal)) => {
+                    self.lock_listeners().remove_listener(&listener);
+                    self.report(format!(
+                        "koshi forward: a forward stopped: {}",
+                        StartForwardError::RegisterRefused(refusal)
+                    ));
+                }
+                Err(ForwardRegisterError::LinkDropped | ForwardRegisterError::Closed) => return,
+            }
+        }
+    }
+
+    /// Point the listeners at no connection. The caller holds the
+    /// operation lock.
+    fn clear_connection(&self) {
+        self.lock_listeners().clear_connection();
     }
 
     /// Start the drop watcher thread, once.
@@ -318,31 +389,18 @@ impl CarrierInner {
         let _ = thread_builder_result;
     }
 
-    /// The standing connection, cloned out of its lock.
-    fn current_connection(&self) -> Option<Arc<ForwardConnection>> {
-        self.connection
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner())
-            .clone()
-    }
-
     /// Restore with `credential` at `generation`: resume the standing
-    /// connection in place, or dial fresh and re-register every held
-    /// spec when the router holds nothing for the old token. A resumed
-    /// connection is reconciled against the router's list, so a record
-    /// that ended while the carrier was away closes its local listener.
+    /// connection in place, or dial fresh and register every held
+    /// forward again when the router holds nothing for the old token.
     fn restore_with_credential(
         self: &Arc<Self>,
         credential: ForwardCredential,
         generation: u64,
     ) -> Result<RestoreOutcome, CarrierForwardError> {
-        let _restore_guard = self
-            .restore_lock
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner());
-        let Some(connection) = self.current_connection() else {
-            self.dial_fresh_connection(credential)?;
+        let _operation_guard = self.lock_operation();
+        let Some(connection) = self.holder.current_connection() else {
             self.slot.mark_consumed(generation);
+            self.connect_fresh(credential)?;
             return Ok(RestoreOutcome::Restored);
         };
         if connection.get_engine().is_link_live() {
@@ -351,56 +409,58 @@ impl CarrierInner {
         self.slot.mark_consumed(generation);
         match connection.return_after_drop(credential.clone()) {
             Ok(ForwardReturnOutcome::Resumed) => {
-                if let Ok(standing_rows) = connection.list_forwards() {
-                    let standing_forward_ids: std::collections::HashSet<u64> = standing_rows
-                        .into_iter()
-                        .map(|row| row.forward_id)
-                        .collect();
-                    let mut listeners = self
-                        .listeners
-                        .lock()
-                        .unwrap_or_else(|poison_error| poison_error.into_inner());
-                    listeners.reconcile_with_router_rows(&standing_forward_ids);
-                }
+                self.reconcile_after_resume(&connection);
+                self.register_unregistered_listeners(&connection);
                 Ok(RestoreOutcome::Restored)
             }
             Ok(ForwardReturnOutcome::StreamsEnded) => {
-                self.holder.clear_current_connection();
-                *self
-                    .connection
-                    .lock()
-                    .unwrap_or_else(|poison_error| poison_error.into_inner()) = None;
+                self.clear_connection();
                 drop(connection);
-                self.dial_fresh_connection(credential)?;
-                let held_forward_ids = {
-                    let listeners = self
-                        .listeners
-                        .lock()
-                        .unwrap_or_else(|poison_error| poison_error.into_inner());
-                    listeners.list_forward_ids()
-                };
-                let mut first_error: Option<CarrierForwardError> = None;
-                for held_forward_id in held_forward_ids {
-                    let mut listeners = self
-                        .listeners
-                        .lock()
-                        .unwrap_or_else(|poison_error| poison_error.into_inner());
-                    if let Err(start_error) = listeners.reregister_forward(held_forward_id) {
-                        if first_error.is_none() {
-                            first_error = Some(CarrierForwardError::Start(start_error));
-                        }
-                    }
-                }
-                match first_error {
-                    Some(carrier_error) => Err(carrier_error),
-                    None => Ok(RestoreOutcome::Restored),
-                }
+                self.connect_fresh(credential)?;
+                Ok(RestoreOutcome::Restored)
             }
             Err(ForwardDialError::Refused { message }) => {
                 Err(CarrierForwardError::Refused(message))
             }
             Err(ForwardDialError::LinkNotDropped) => Ok(RestoreOutcome::AlreadyLive),
+            Err(ForwardDialError::ConnectionClosed) => {
+                self.clear_connection();
+                Err(CarrierForwardError::Dial(
+                    ForwardDialError::ConnectionClosed,
+                ))
+            }
             Err(dial_error) => Err(CarrierForwardError::Dial(dial_error)),
+        }
+    }
+
+    /// Match the held forwards to the router's list after a resume:
+    /// close each local forward the router no longer lists, and end
+    /// each record this connection carries that no local forward holds.
+    /// A list or close that fails leaves the rest for the next resume.
+    fn reconcile_after_resume(&self, connection: &ForwardConnection) {
+        let Ok(router_rows) = connection.list_forwards() else {
+            return;
+        };
+        let standing_forward_ids: HashSet<u64> =
+            router_rows.iter().map(|row| row.forward_id).collect();
+        let unheld_carried_forward_ids: Vec<u64> = {
+            let mut listeners = self.lock_listeners();
+            listeners.reconcile_with_router_rows(&standing_forward_ids);
+            let held_forward_ids: HashSet<u64> = listeners
+                .list_registered_forward_ids()
+                .into_iter()
+                .collect();
+            router_rows
+                .iter()
+                .filter(|row| row.is_carried_by_this_connection)
+                .map(|row| row.forward_id)
+                .filter(|forward_id| !held_forward_ids.contains(forward_id))
+                .collect()
+        };
+        for unheld_forward_id in unheld_carried_forward_ids {
+            if connection.close_forward(Some(unheld_forward_id)).is_err() {
+                return;
+            }
         }
     }
 }
@@ -420,14 +480,8 @@ fn run_link_watcher(inner: Arc<CarrierInner>) {
                 connection.get_link_generation(),
             )
         });
-        match link_snapshot {
-            Some((engine, link_generation)) => {
-                engine.wait_for_link_drop(link_generation);
-            }
-            None => {
-                // No connection stands: the credential wait below is
-                // the only event that can change that.
-            }
+        if let Some((engine, link_generation)) = link_snapshot {
+            engine.wait_for_link_drop(link_generation);
         }
         if inner.slot.is_stopped() {
             return;
@@ -459,7 +513,17 @@ fn run_link_watcher(inner: Arc<CarrierInner>) {
     }
 }
 
-/// One forward connection and the listeners it carries, for one
+/// Map a list or close failure to the carrier's error.
+fn map_control_error(control_error: ForwardControlError) -> CarrierForwardError {
+    match control_error {
+        ForwardControlError::LinkDropped => CarrierForwardError::LinkDropped,
+        ForwardControlError::Closed => {
+            CarrierForwardError::Dial(ForwardDialError::ConnectionClosed)
+        }
+    }
+}
+
+/// One forward connection and the forwards it carries, for one
 /// terminal or one viewer shell command.
 pub struct AttachedForwardCarrier {
     /// The shareable state its watcher thread also holds.
@@ -467,8 +531,8 @@ pub struct AttachedForwardCarrier {
 }
 
 impl AttachedForwardCarrier {
-    /// A carrier with no connection yet. It dials on the first
-    /// `start_forward` that needs one.
+    /// A carrier with no connection yet. It dials on the first call
+    /// that needs one.
     #[must_use]
     pub fn new(
         server_address: String,
@@ -479,9 +543,8 @@ impl AttachedForwardCarrier {
             inner: Arc::new(CarrierInner {
                 listeners: Arc::new(Mutex::new(ActiveForwardListeners::new(Arc::clone(&holder)))),
                 holder,
-                connection: Mutex::new(None),
                 slot: Arc::new(CredentialSlot::new()),
-                restore_lock: Mutex::new(()),
+                operation_lock: Mutex::new(()),
                 is_watcher_started: Mutex::new(false),
                 report_line: Mutex::new(None),
                 server_address,
@@ -492,7 +555,7 @@ impl AttachedForwardCarrier {
 
     /// Install the reporter a viewer shell command reads its state
     /// lines through: one line when a restore first fails, one when
-    /// the link comes back.
+    /// the link comes back, and one per forward that stops.
     pub fn set_report_line(&self, report_line: CarrierReportLine) {
         *self
             .inner
@@ -501,81 +564,52 @@ impl AttachedForwardCarrier {
             .unwrap_or_else(|poison_error| poison_error.into_inner()) = Some(report_line);
     }
 
-    /// Whether a forward connection stands dialled.
-    #[must_use]
-    pub fn has_connection(&self) -> bool {
-        self.inner.current_connection().is_some()
-    }
-
-    /// Dial the connection when none stands, and hand it back.
-    ///
-    /// # Errors
-    /// [`CarrierForwardError`] naming the refusal or the dial failure.
-    pub fn connect(
-        &self,
-        credential: ForwardCredential,
-    ) -> Result<Arc<ForwardConnection>, CarrierForwardError> {
-        match self.inner.current_connection() {
-            Some(connection) => Ok(connection),
-            None => self.inner.dial_fresh_connection(credential),
-        }
-    }
-
     /// List the forwards this carrier's grant may see, dialling first
     /// when no connection stands.
     ///
     /// # Errors
-    /// [`CarrierForwardError`] naming the refusal or the dial failure.
+    /// [`CarrierForwardError`] naming the refusal, the dial failure, or
+    /// the dropped link.
     pub fn list_forwards(
         &self,
         credential: ForwardCredential,
     ) -> Result<Vec<koshi_ipc::forward_stream::ForwardRecordRow>, CarrierForwardError> {
-        let connection = self.connect(credential)?;
-        connection
-            .list_forwards()
-            .map_err(|control_error| match control_error {
-                super::ForwardControlError::LinkDropped => CarrierForwardError::LinkDropped,
-                super::ForwardControlError::Closed => {
-                    CarrierForwardError::Dial(ForwardDialError::ConnectionClosed)
-                }
-            })
+        let _operation_guard = self.inner.lock_operation();
+        let connection = self.inner.find_or_connect(credential)?;
+        connection.list_forwards().map_err(map_control_error)
     }
 
     /// End one forward, or every visible forward with `None`, on the
     /// carrier's connection. Returns the ids that ended.
     ///
     /// # Errors
-    /// [`CarrierForwardError`] naming the refusal or the dial failure.
+    /// [`CarrierForwardError`] naming the refusal, the dial failure, or
+    /// the dropped link.
     pub fn close_forward(
         &self,
         credential: ForwardCredential,
         forward_id: Option<u64>,
     ) -> Result<Vec<u64>, CarrierForwardError> {
-        let connection = self.connect(credential)?;
-        match connection.close_forward(forward_id) {
-            Ok(closed_forward_ids) => {
-                let mut listeners = self
-                    .inner
-                    .listeners
-                    .lock()
-                    .unwrap_or_else(|poison_error| poison_error.into_inner());
-                for closed_forward_id in &closed_forward_ids {
-                    listeners.close_forward_local(*closed_forward_id);
-                }
-                Ok(closed_forward_ids)
-            }
-            Err(super::ForwardControlError::LinkDropped) => Err(CarrierForwardError::LinkDropped),
-            Err(super::ForwardControlError::Closed) => Err(CarrierForwardError::Dial(
-                ForwardDialError::ConnectionClosed,
-            )),
+        let _operation_guard = self.inner.lock_operation();
+        let connection = self.inner.find_or_connect(credential)?;
+        let closed_forward_ids = connection
+            .close_forward(forward_id)
+            .map_err(map_control_error)?;
+        let mut listeners = self.inner.lock_listeners();
+        for closed_forward_id in &closed_forward_ids {
+            listeners.close_forward_local(*closed_forward_id);
         }
+        Ok(closed_forward_ids)
     }
 
-    /// Start one forward, dialling first when no connection stands.
+    /// Start one forward, dialling first when no connection stands:
+    /// bind the listen end on this machine when the viewer listens,
+    /// register it with the router, then hold it.
     ///
     /// # Errors
     /// [`CarrierForwardError`] naming the refusal, the dial failure,
-    /// or the start failure.
+    /// or the start failure. [`StartForwardError::EndedAtStart`] when
+    /// the router ended the record before the carrier held it.
     pub fn start_forward(
         &self,
         credential: ForwardCredential,
@@ -583,15 +617,26 @@ impl AttachedForwardCarrier {
         listen_end: &ForwardListenEnd,
         connect_end: &ForwardConnectEnd,
     ) -> Result<RegisteredForward, CarrierForwardError> {
-        if self.inner.current_connection().is_none() {
-            self.inner.dial_fresh_connection(credential)?;
+        let _operation_guard = self.inner.lock_operation();
+        let connection = self.inner.find_or_connect(credential)?;
+        let (bound_listen_end, bound_listener) = bind_viewer_listen_end(direction, listen_end)?;
+        let registered = connection
+            .register_forward(direction, &bound_listen_end, connect_end)
+            .map_err(StartForwardError::from)?;
+        let mut listeners = self.inner.lock_listeners();
+        if self.inner.slot.is_stopped() {
+            return Err(CarrierForwardError::Start(StartForwardError::Closed));
         }
-        let mut listeners = self
-            .inner
-            .listeners
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner());
-        Ok(listeners.start_forward(direction, listen_end, connect_end)?)
+        listeners.insert_started_forward(
+            &registered,
+            direction,
+            connect_end.clone(),
+            bound_listener,
+        );
+        if listeners.close_forward_local_if_unheld(registered.forward_id, connection.get_engine()) {
+            return Err(CarrierForwardError::Start(StartForwardError::EndedAtStart));
+        }
+        Ok(registered)
     }
 
     /// Restore the carrier after its attach link returned, presenting
@@ -608,7 +653,7 @@ impl AttachedForwardCarrier {
         credential: ForwardCredential,
     ) -> Result<(), CarrierForwardError> {
         let generation = self.inner.slot.set_credential(credential.clone());
-        if self.inner.current_connection().is_none() {
+        if self.inner.holder.current_connection().is_none() {
             return Ok(());
         }
         match self.inner.restore_with_credential(credential, generation) {
@@ -618,34 +663,12 @@ impl AttachedForwardCarrier {
     }
 
     /// End the carrier on purpose: the watcher stops, the goodbye
-    /// goes out when the connection drops, and every listener stops.
+    /// goes out when the connection drops, and every forward stops.
     pub fn end_all(&self) {
         self.inner.slot.stop();
-        self.inner.holder.clear_current_connection();
-        *self
-            .inner
-            .connection
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner()) = None;
-        let mut listeners = self
-            .inner
-            .listeners
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        let mut listeners = self.inner.lock_listeners();
+        listeners.clear_connection();
         listeners.close_all_listeners();
-    }
-
-    /// The listeners this carrier holds, for a caller that starts or
-    /// ends forwards outside the carrier's own calls.
-    #[must_use]
-    pub fn get_listeners(&self) -> Arc<Mutex<ActiveForwardListeners>> {
-        Arc::clone(&self.inner.listeners)
-    }
-
-    /// The holder its listeners open streams through.
-    #[must_use]
-    pub fn get_holder(&self) -> Arc<ForwardConnectionHolder> {
-        Arc::clone(&self.inner.holder)
     }
 }
 

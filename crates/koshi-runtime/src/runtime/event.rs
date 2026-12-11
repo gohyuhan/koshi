@@ -332,8 +332,6 @@ pub enum RuntimeEvent {
     IpcForwardStart {
         /// The pane the forward is started for.
         pane_id: PaneId,
-        /// The terminal to ask, when the caller names one.
-        receiving_client_id: Option<ClientId>,
         /// Which machine listens.
         direction: koshi_ipc::forward_stream::ForwardDirection,
         /// The listen end to start.

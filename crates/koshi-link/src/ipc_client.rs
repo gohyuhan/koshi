@@ -521,7 +521,6 @@ pub fn submit_in_session_client_action(
 pub fn submit_in_session_forward_start(
     in_session_context: &InSessionContext,
     pane_id: PaneId,
-    receiving_client_id: Option<ClientId>,
     direction: koshi_ipc::forward_stream::ForwardDirection,
     listen_end: koshi_ipc::forward_stream::ForwardListenEnd,
     connect_end: koshi_ipc::forward_stream::ForwardConnectEnd,
@@ -535,7 +534,6 @@ pub fn submit_in_session_forward_start(
         |endpoint_file| {
             let start_forward_request_kind = IpcRequestKind::StartForward {
                 pane_id,
-                receiving_client_id,
                 direction,
                 listen_end: listen_end.clone(),
                 connect_end: connect_end.clone(),

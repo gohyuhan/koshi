@@ -68,16 +68,16 @@ pub fn is_unix_peer_owned_by_current_user(peer_socket: &std::os::unix::net::Unix
 /// contributes nothing.
 #[must_use]
 pub fn list_listening_tcp_ports_of_processes(process_ids: &HashSet<u32>) -> Vec<ListeningTcpPort> {
-    let mut port_by_lowest_process_id: BTreeMap<u16, u32> = BTreeMap::new();
+    let mut lowest_process_id_by_port: BTreeMap<u16, u32> = BTreeMap::new();
     for listening_port in list_listening_tcp_ports(process_ids) {
-        let entry = port_by_lowest_process_id
+        let lowest_process_id = lowest_process_id_by_port
             .entry(listening_port.port)
             .or_insert(listening_port.process_id);
-        if listening_port.process_id < *entry {
-            *entry = listening_port.process_id;
+        if listening_port.process_id < *lowest_process_id {
+            *lowest_process_id = listening_port.process_id;
         }
     }
-    port_by_lowest_process_id
+    lowest_process_id_by_port
         .into_iter()
         .map(|(port, process_id)| ListeningTcpPort { port, process_id })
         .collect()

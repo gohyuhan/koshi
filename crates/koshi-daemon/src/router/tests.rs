@@ -10713,7 +10713,7 @@ fn a_return_with_a_token_no_entry_holds_is_a_first_dial() {
             grant_token_hash: "another-grant-hash".to_string(),
             current_resume_token_hash: hash_connection_token(&unmatched_token),
             previous_resume_token_hash: None,
-            engine: ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end)),
+            engine: ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end),
             went_away_at: Instant::now(),
         });
 
@@ -10740,8 +10740,7 @@ fn a_return_with_an_away_token_takes_that_engine_back() {
     let grant_token_hash = hash_connection_token(&granted_token);
     let resume_token = ConnectionToken::generate();
     let resume_token_hash = hash_connection_token(&resume_token);
-    let away_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
+    let away_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
     let mut remote_state = build_no_remote_state();
     remote_state
         .forward_registry
@@ -10834,10 +10833,8 @@ fn a_ticket_of_an_ended_attach_is_refused_and_a_forward_survives_its_attach() {
 #[test]
 fn a_revoke_ends_a_live_and_an_away_forward_connection() {
     let revoked_token_hash = "h".repeat(64);
-    let live_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
-    let away_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
+    let live_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let away_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
     let mut remote_state = build_no_remote_state();
     remote_state
         .admitted_remote_connections
@@ -10879,8 +10876,7 @@ fn a_revoke_ends_a_live_and_an_away_forward_connection() {
 
 #[test]
 fn a_goodbye_ended_forward_connection_closes_its_engine() {
-    let forward_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
+    let forward_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
     let mut remote_state = build_no_remote_state();
     remote_state
         .admitted_remote_connections
@@ -11004,7 +11000,7 @@ fn an_idle_window_that_passes_with_a_live_forward_connection_keeps_the_loop_runn
             connection_role: RemoteConnectionRole::Forward {
                 forward_engine: ForwardStreamEngine::new(
                     ForwardStreamRole::Router,
-                    Some(connect_forward_end),
+                    connect_forward_end,
                 ),
                 current_resume_token_hash: "current-live".to_string(),
                 previous_resume_token_hash: None,
@@ -11049,8 +11045,7 @@ fn a_closed_matched_away_engine_admits_with_a_fresh_engine_as_a_first_dial() {
     let granted_token = grant_token_for_test(&token_store_path, "ada", TokenScope::HostWide);
     let grant_token_hash = hash_connection_token(&granted_token);
     let resume_token = ConnectionToken::generate();
-    let closed_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, Some(connect_forward_end));
+    let closed_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
     closed_engine.close_all();
     let mut remote_state = build_no_remote_state();
     remote_state

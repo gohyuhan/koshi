@@ -12,7 +12,8 @@ use crate::transport::NamedPipeListener;
 #[cfg(unix)]
 use crate::forward_stream::connect::validate_unix_socket_path;
 use crate::forward_stream::{
-    ForwardConnectEnd, ForwardListenEnd, ForwardRegisterRefusal, ForwardStreamEngine, StreamSocket,
+    split_stream_socket, ForwardListenEnd, ForwardRegisterRefusal, ForwardStreamEngine,
+    SplitStreamSocket, StreamOpenRefusal, StreamSocket,
 };
 
 #[cfg(test)]
@@ -64,10 +65,9 @@ impl ForwardPipeListener {
         self.inner.accept()
     }
 
-    /// Cancel the pending connect an accept thread waits on, if one
-    /// stands, ending its wait for certain.
-    pub(crate) fn cancel_pending_connect(&self) {
-        self.inner.cancel_pending_connect();
+    /// Stop accepting: a waiting accept and every accept after the stop fail.
+    pub(crate) fn stop_accepting(&self) {
+        self.inner.stop_accepting();
     }
 }
 
@@ -173,113 +173,173 @@ impl AcceptSource {
     }
 }
 
-/// A wake callback a stop runs: connect a dummy connection to a
-/// blocked accept, or signal a condition a waiter blocks on.
-pub(crate) type StopWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
+/// A wake callback a listener signal runs.
+pub(crate) type ListenerWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
 
-/// Socket for a listener stop flag shared with its accept threads.
+/// When a registered waker runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenerWakerKind {
+    /// On [`ForwardListenerSignal::request_stop`] only: the dummy
+    /// connection or the pipe stop that ends a blocked accept.
+    StopOnly,
+    /// On a stop and on [`ForwardListenerSignal::notify_change`]: the
+    /// wake of an engine wait.
+    StopAndChange,
+}
+
+/// The signal a listener's owner shares with the listener's accept
+/// threads: a stop flag, a change count the owner raises when the
+/// engine or the record the listener opens streams for changes, and the
+/// wakers a stop or a change runs.
 #[derive(Debug, Clone)]
-pub struct ForwardListenerStop {
-    state: std::sync::Arc<ForwardListenerStopState>,
+pub struct ForwardListenerSignal {
+    state: std::sync::Arc<ForwardListenerSignalState>,
 }
 
-struct ForwardListenerStopState {
-    is_stopped: std::sync::Mutex<bool>,
-    stop_condvar: std::sync::Condvar,
-    wakers: std::sync::Mutex<Vec<(usize, StopWaker)>>,
-    next_waker_id: std::sync::Mutex<usize>,
+/// The stop flag and the change count, under one lock.
+#[derive(Debug, Default)]
+struct ListenerSignalFlags {
+    is_stopped: bool,
+    change_count: u64,
 }
 
-impl ForwardListenerStop {
-    /// A stop flag no thread has asked to stop.
+/// The registered wakers and the id the next one takes.
+#[derive(Default)]
+struct ListenerWakers {
+    waker_entries: Vec<(usize, ListenerWakerKind, ListenerWaker)>,
+    next_waker_id: usize,
+}
+
+struct ForwardListenerSignalState {
+    flags: std::sync::Mutex<ListenerSignalFlags>,
+    flags_condvar: std::sync::Condvar,
+    wakers: std::sync::Mutex<ListenerWakers>,
+}
+
+impl ForwardListenerSignal {
+    /// A signal no thread has stopped or changed.
     #[must_use]
-    pub fn new() -> ForwardListenerStop {
-        ForwardListenerStop {
-            state: std::sync::Arc::new(ForwardListenerStopState {
-                is_stopped: std::sync::Mutex::new(false),
-                stop_condvar: std::sync::Condvar::new(),
-                wakers: std::sync::Mutex::new(Vec::new()),
-                next_waker_id: std::sync::Mutex::new(1),
+    pub fn new() -> ForwardListenerSignal {
+        ForwardListenerSignal {
+            state: std::sync::Arc::new(ForwardListenerSignalState {
+                flags: std::sync::Mutex::new(ListenerSignalFlags::default()),
+                flags_condvar: std::sync::Condvar::new(),
+                wakers: std::sync::Mutex::new(ListenerWakers::default()),
             }),
         }
     }
 
-    /// Ask every accept thread holding this flag to stop. Registered
-    /// wakers run after the flag stands, outside every lock: a waker
-    /// that wakes a blocked accept by connecting to its own listener
-    /// runs here.
+    /// Ask every accept thread holding this signal to stop. Every
+    /// registered waker runs after the flag stands, outside every lock.
     pub fn request_stop(&self) {
-        {
-            let mut is_stopped = self
-                .state
-                .is_stopped
-                .lock()
-                .unwrap_or_else(|poison_error| poison_error.into_inner());
-            *is_stopped = true;
-        }
-        self.state.stop_condvar.notify_all();
-        let wakers: Vec<std::sync::Arc<dyn Fn() + Send + Sync>> = self
-            .state
-            .wakers
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner())
-            .iter()
-            .map(|(_, waker)| std::sync::Arc::clone(waker))
-            .collect();
-        for waker in wakers {
-            waker();
-        }
+        self.lock_flags().is_stopped = true;
+        self.state.flags_condvar.notify_all();
+        self.run_wakers(&[
+            ListenerWakerKind::StopOnly,
+            ListenerWakerKind::StopAndChange,
+        ]);
     }
 
-    /// Register `waker` to run when a stop is asked for, and hand back
-    /// its id for [`remove_waker`](Self::remove_waker).
-    pub fn register_waker(&self, waker: std::sync::Arc<dyn Fn() + Send + Sync>) -> usize {
-        let mut next_waker_id = self
-            .state
-            .next_waker_id
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner());
-        let waker_id = *next_waker_id;
-        *next_waker_id += 1;
-        drop(next_waker_id);
-        self.state
-            .wakers
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner())
-            .push((waker_id, waker));
-        waker_id
-    }
-
-    /// Remove the waker `waker_id`, which then never runs.
-    pub fn remove_waker(&self, waker_id: usize) {
-        self.state
-            .wakers
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner())
-            .retain(|(registered_id, _)| *registered_id != waker_id);
+    /// Raise the change count: the listener's engine or record changed.
+    /// Every waiter of [`Self::wait_for_change`] wakes, and every waker
+    /// registered with [`Self::register_change_waker`] runs, outside
+    /// every lock.
+    pub fn notify_change(&self) {
+        self.lock_flags().change_count += 1;
+        self.state.flags_condvar.notify_all();
+        self.run_wakers(&[ListenerWakerKind::StopAndChange]);
     }
 
     /// Whether a stop was asked for.
     #[must_use]
     pub fn is_stopped(&self) -> bool {
-        *self
-            .state
-            .is_stopped
+        self.lock_flags().is_stopped
+    }
+
+    /// The change count [`Self::notify_change`] raises.
+    #[must_use]
+    pub fn get_change_count(&self) -> u64 {
+        self.lock_flags().change_count
+    }
+
+    /// Block until the change count differs from `seen_change_count` or
+    /// a stop is asked for.
+    pub fn wait_for_change(&self, seen_change_count: u64) {
+        let mut flags = self.lock_flags();
+        while flags.change_count == seen_change_count && !flags.is_stopped {
+            flags = self
+                .state
+                .flags_condvar
+                .wait(flags)
+                .unwrap_or_else(|poison_error| poison_error.into_inner());
+        }
+    }
+
+    /// Register `waker` to run when a stop is asked for, and hand back
+    /// its id for [`Self::remove_waker`].
+    pub fn register_stop_waker(&self, waker: ListenerWaker) -> usize {
+        self.register_waker(ListenerWakerKind::StopOnly, waker)
+    }
+
+    /// Register `waker` to run on a stop and on every change, and hand
+    /// back its id for [`Self::remove_waker`].
+    pub fn register_change_waker(&self, waker: ListenerWaker) -> usize {
+        self.register_waker(ListenerWakerKind::StopAndChange, waker)
+    }
+
+    /// Remove the waker `waker_id`, which then never runs.
+    pub fn remove_waker(&self, waker_id: usize) {
+        self.lock_wakers()
+            .waker_entries
+            .retain(|(registered_waker_id, _, _)| *registered_waker_id != waker_id);
+    }
+
+    fn register_waker(&self, waker_kind: ListenerWakerKind, waker: ListenerWaker) -> usize {
+        let mut wakers = self.lock_wakers();
+        let waker_id = wakers.next_waker_id;
+        wakers.next_waker_id += 1;
+        wakers.waker_entries.push((waker_id, waker_kind, waker));
+        waker_id
+    }
+
+    fn run_wakers(&self, waker_kinds: &[ListenerWakerKind]) {
+        let wakers_to_run: Vec<ListenerWaker> = self
+            .lock_wakers()
+            .waker_entries
+            .iter()
+            .filter(|(_, waker_kind, _)| waker_kinds.contains(waker_kind))
+            .map(|(_, _, waker)| std::sync::Arc::clone(waker))
+            .collect();
+        for waker in wakers_to_run {
+            waker();
+        }
+    }
+
+    fn lock_flags(&self) -> std::sync::MutexGuard<'_, ListenerSignalFlags> {
+        self.state
+            .flags
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+    }
+
+    fn lock_wakers(&self) -> std::sync::MutexGuard<'_, ListenerWakers> {
+        self.state
+            .wakers
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner())
     }
 }
 
-impl std::fmt::Debug for ForwardListenerStopState {
+impl std::fmt::Debug for ForwardListenerSignalState {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("ForwardListenerStopState")
-            .field("is_stopped", &self.is_stopped)
+            .debug_struct("ForwardListenerSignalState")
+            .field("flags", &self.flags)
             .field(
                 "waker_count",
-                &self.wakers.lock().map(|wakers| wakers.len()),
+                &self.wakers.lock().map(|wakers| wakers.waker_entries.len()),
             )
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -287,16 +347,14 @@ impl std::fmt::Debug for ForwardAcceptSnapshot {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ForwardAcceptSnapshot")
-            .field("connect_end", &self.connect_end)
             .field("forward_id", &self.forward_id)
-            .field("is_explicit_bind", &self.is_explicit_bind)
             .finish_non_exhaustive()
     }
 }
 
-impl Default for ForwardListenerStop {
-    fn default() -> ForwardListenerStop {
-        ForwardListenerStop::new()
+impl Default for ForwardListenerSignal {
+    fn default() -> ForwardListenerSignal {
+        ForwardListenerSignal::new()
     }
 }
 
@@ -868,17 +926,51 @@ impl AcceptSource {
             AcceptSource::NamedPipe(_) => None,
         }
     }
+
+    /// Whether a connection this source accepts must come from this
+    /// machine's current user: a TCP source bound to a loopback address,
+    /// or one whose address cannot be read, and a Unix source. A TCP
+    /// source bound to another address admits every connection that
+    /// reaches it. A named pipe admits this account alone by its
+    /// descriptor, at creation.
+    #[must_use]
+    pub fn needs_peer_owner_check(&self) -> bool {
+        match self {
+            AcceptSource::Tcp(listener) => listener
+                .local_addr()
+                .map_or(true, |socket_address| socket_address.ip().is_loopback()),
+            #[cfg(unix)]
+            AcceptSource::Unix(_) => true,
+            #[cfg(windows)]
+            AcceptSource::NamedPipe(_) => false,
+        }
+    }
 }
 
-/// Connect one dummy connection to `wake_address`, waking the accept
-/// blocked on it. A bound wildcard address connects to the loopback
-/// address of the same family: Windows refuses a connect to an
-/// all-zero address with `WSAEADDRNOTAVAIL`. A failed connect changes
-/// nothing here: TCP and Unix accepts wake on the connection itself,
-/// and the named-pipe stop never uses this path (it cancels the
-/// pending accept instead). The waking accept thread checks the stop
-/// flag before it opens anything for the dummy connection.
+/// Wake the accept blocked on `wake_address` with one dummy connection,
+/// made on a thread of its own: the caller never waits on a full listen
+/// backlog. A bound wildcard address connects to the loopback address of
+/// the same family: Windows refuses a connect to an all-zero address with
+/// `WSAEADDRNOTAVAIL`. The TCP connect gives up after
+/// [`CONNECT_WAIT_DURATION`](crate::transport::CONNECT_WAIT_DURATION). A
+/// failed connect changes nothing: a listen backlog that admits no
+/// connection belongs to an accept thread that is not blocked in its
+/// accept, and that thread reads the stop in its own wait. The waking
+/// accept thread checks the stop flag before it opens anything for the
+/// dummy connection. When the thread does not start, the connect runs on
+/// the caller's thread.
 pub fn wake_listen_address(wake_address: &ListenWakeAddress) {
+    let thread_wake_address = wake_address.clone();
+    let spawn_result = std::thread::Builder::new()
+        .name("koshi-forward-wake".to_string())
+        .spawn(move || connect_wake_address(&thread_wake_address));
+    if spawn_result.is_err() {
+        connect_wake_address(wake_address);
+    }
+}
+
+/// Connect one dummy connection to `wake_address` and drop it.
+fn connect_wake_address(wake_address: &ListenWakeAddress) {
     match wake_address {
         ListenWakeAddress::Tcp(socket_address) => {
             let target_address = match socket_address.ip() {
@@ -896,7 +988,10 @@ pub fn wake_listen_address(wake_address: &ListenWakeAddress) {
                 }
                 _ => *socket_address,
             };
-            let _ = std::net::TcpStream::connect(target_address);
+            let _ = std::net::TcpStream::connect_timeout(
+                &target_address,
+                crate::transport::CONNECT_WAIT_DURATION,
+            );
         }
         #[cfg(unix)]
         ListenWakeAddress::Unix(socket_path) => {
@@ -917,6 +1012,32 @@ pub fn is_explicit_bind(listen_end: &ForwardListenEnd) -> bool {
     )
 }
 
+/// Whether a listen end names a bind address that other machines reach:
+/// any bind address other than `localhost` and a loopback IP literal,
+/// bracketed or not.
+///
+/// Example — `*` and `192.168.1.20` give `true`; `127.0.0.1`,
+/// `[::1]` and no bind address give `false`.
+#[must_use]
+pub fn is_reachable_from_other_machines(listen_end: &ForwardListenEnd) -> bool {
+    let ForwardListenEnd::Tcp {
+        bind_address: Some(bind_address_text),
+        ..
+    } = listen_end
+    else {
+        return false;
+    };
+    let unbracketed_address_text = bind_address_text
+        .strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+        .unwrap_or(bind_address_text);
+    let is_loopback_address = unbracketed_address_text.eq_ignore_ascii_case("localhost")
+        || unbracketed_address_text
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip_address| ip_address.is_loopback());
+    !is_loopback_address
+}
+
 /// Whether the peer of one accepted socket runs as the current user.
 /// A named pipe admits this account alone by its descriptor, at
 /// creation.
@@ -935,135 +1056,158 @@ pub fn is_accepted_peer_owned_by_current_user(accepted_socket: &AcceptedForwardS
     }
 }
 
-/// What one accept cycle opens a stream on.
+/// What one accepted connection opens its stream on.
 #[derive(Clone)]
 pub struct ForwardAcceptSnapshot {
     /// The engine the stream opens on.
     pub engine: ForwardStreamEngine,
-    /// The end a connection through the forward connects to.
-    pub connect_end: ForwardConnectEnd,
-    /// The forward record the stream belongs to.
-    pub forward_id: u64,
-    /// Whether the person named an explicit bind address.
-    pub is_explicit_bind: bool,
+    /// The forward record the stream belongs to, or `None` while the
+    /// record is not registered on the engine's connection.
+    pub forward_id: Option<u64>,
 }
 
-/// What an accept snapshot asks the loop to do next.
+/// What an accept snapshot tells the loop.
 pub enum ForwardAcceptSnapshotOutcome {
-    /// Open the next stream on this snapshot.
+    /// Open the stream on this snapshot.
     Open(ForwardAcceptSnapshot),
-    /// No engine stands right now; wait for one through the wait
-    /// function, then snapshot again.
-    WaitForEngine,
+    /// No engine stands: wait for the listener's next change.
+    NoEngine,
     /// The listener ended; the loop returns.
     Ended,
 }
 
-/// Run one forward accept loop until its listener stops: block in
-/// `accept_source`, wake it with a dummy connection when `stop` is
-/// asked for, and open one stream per accepted connection on the
-/// snapshot's current engine. The snapshot is re-read every cycle, so
-/// a take-over that swaps the engine swaps the loop under it; the loop
-/// ends only on `stop` requesting `Ended` or setting the stop flag.
+/// Run one forward accept loop until `signal` stops: block in
+/// `accept_source`, then open one stream per accepted connection. A stop
+/// wakes the blocked accept with a dummy connection, or stops a pipe's
+/// accept. A connection the peer owner check refuses is dropped
+/// ([`AcceptSource::needs_peer_owner_check`]).
 ///
-/// `wait_for_engine` blocks while no engine stands (the viewer holder
-/// between dials) and returns when one may stand or the stop was asked.
+/// For each accepted connection, `snapshot` is read after the accept, and
+/// again after every wait: the stream opens on the engine and the record
+/// the listener holds at that moment. While no engine stands, while the
+/// engine is closed, while no link stands, or while the engine does not
+/// hold the record, the loop keeps the connection and waits for the
+/// engine's or the listener's next change. A connection the engine
+/// refuses at its stream limit is dropped. The loop opens one connection
+/// at a time and never waits for the peer's answer to an open.
 pub fn run_forward_accept_loop<F>(
     snapshot: F,
-    wait_for_engine: std::sync::Arc<dyn Fn(&ForwardListenerStop) + Send + Sync>,
     accept_source: AcceptSource,
-    stop: ForwardListenerStop,
+    signal: ForwardListenerSignal,
 ) where
-    F: Fn() -> ForwardAcceptSnapshotOutcome + Send + Sync + 'static,
+    F: Fn() -> ForwardAcceptSnapshotOutcome,
 {
     let _ = accept_source.set_non_blocking(false);
-    match &accept_source {
+    let accept_waker_id = match &accept_source {
         #[cfg(windows)]
         AcceptSource::NamedPipe(listener) => {
             let pipe_listener_for_waker = listener.clone();
-            stop.register_waker(std::sync::Arc::new(move || {
-                pipe_listener_for_waker.cancel_pending_connect();
-            }));
+            Some(signal.register_stop_waker(std::sync::Arc::new(move || {
+                pipe_listener_for_waker.stop_accepting();
+            })))
         }
-        _ => {
-            if let Some(wake_address) = accept_source.wake_address() {
-                stop.register_waker(std::sync::Arc::new(move || {
-                    wake_listen_address(&wake_address);
-                }));
-            }
+        _ => accept_source.wake_address().map(|wake_address| {
+            signal.register_stop_waker(std::sync::Arc::new(move || {
+                wake_listen_address(&wake_address);
+            }))
+        }),
+    };
+    let needs_peer_owner_check = accept_source.needs_peer_owner_check();
+    while !signal.is_stopped() {
+        let Ok(accepted_socket) = accept_source.accept_one() else {
+            continue;
+        };
+        if signal.is_stopped() {
+            break;
         }
+        if needs_peer_owner_check && !is_accepted_peer_owned_by_current_user(&accepted_socket) {
+            continue;
+        }
+        let Ok(split_socket) = split_stream_socket(StreamSocket::from(accepted_socket)) else {
+            continue;
+        };
+        open_accepted_stream(&snapshot, &signal, split_socket);
     }
+    if let Some(accept_waker_id) = accept_waker_id {
+        signal.remove_waker(accept_waker_id);
+    }
+}
+
+/// Open one stream for an accepted connection, waiting while it cannot
+/// open yet. Returns once the stream opened, the engine refused it at its
+/// stream limit, the listener ended, or the signal stopped.
+fn open_accepted_stream<F>(
+    snapshot: &F,
+    signal: &ForwardListenerSignal,
+    mut split_socket: SplitStreamSocket,
+) where
+    F: Fn() -> ForwardAcceptSnapshotOutcome,
+{
     loop {
+        let seen_signal_change_count = signal.get_change_count();
+        if signal.is_stopped() {
+            return;
+        }
         let forward_snapshot = match snapshot() {
             ForwardAcceptSnapshotOutcome::Ended => return,
-            ForwardAcceptSnapshotOutcome::WaitForEngine => {
-                wait_for_engine(&stop);
+            ForwardAcceptSnapshotOutcome::NoEngine => {
+                signal.wait_for_change(seen_signal_change_count);
                 continue;
             }
             ForwardAcceptSnapshotOutcome::Open(forward_snapshot) => forward_snapshot,
         };
-        if stop.is_stopped() {
-            return;
-        }
-        if !forward_snapshot.engine.reserve_stream_place() {
+        let Some(forward_id) = forward_snapshot.forward_id else {
+            wait_for_engine_or_listener_change(
+                &forward_snapshot.engine,
+                forward_snapshot.engine.get_change_count(),
+                signal,
+                seen_signal_change_count,
+            );
             continue;
-        }
-        // The engine may have swapped while the reserve blocked: hand
-        // the place back and take the current snapshot instead.
-        let current_snapshot = match snapshot() {
-            ForwardAcceptSnapshotOutcome::Open(current_snapshot) => current_snapshot,
-            ForwardAcceptSnapshotOutcome::WaitForEngine => {
-                forward_snapshot.engine.release_reserved_place();
-                wait_for_engine(&stop);
-                continue;
-            }
-            ForwardAcceptSnapshotOutcome::Ended => {
-                forward_snapshot.engine.release_reserved_place();
-                return;
-            }
         };
-        if !current_snapshot
+        match forward_snapshot
             .engine
-            .is_same_engine_as(&forward_snapshot.engine)
+            .open_stream(split_socket, forward_id)
         {
-            forward_snapshot.engine.release_reserved_place();
-            continue;
-        }
-        let accepted_socket = match accept_source.accept_one() {
-            Ok(accepted_socket) => accepted_socket,
-            Err(_) => {
-                forward_snapshot.engine.release_reserved_place();
-                if stop.is_stopped() {
-                    return;
-                }
-                continue;
+            Ok(_) | Err(StreamOpenRefusal::StreamLimitReached) => return,
+            Err(StreamOpenRefusal::NotReady {
+                split_socket: returned_split_socket,
+                change_count,
+            }) => {
+                split_socket = returned_split_socket;
+                wait_for_engine_or_listener_change(
+                    &forward_snapshot.engine,
+                    change_count,
+                    signal,
+                    seen_signal_change_count,
+                );
             }
-        };
-        if stop.is_stopped() {
-            forward_snapshot.engine.release_reserved_place();
-            return;
-        }
-        if !current_snapshot.is_explicit_bind
-            && !is_accepted_peer_owned_by_current_user(&accepted_socket)
-        {
-            forward_snapshot.engine.release_reserved_place();
-            continue;
-        }
-        if !current_snapshot.engine.wait_until_link_live() {
-            forward_snapshot.engine.release_reserved_place();
-            continue;
-        }
-        match current_snapshot.engine.open_stream_entry(
-            StreamSocket::from(accepted_socket),
-            current_snapshot.connect_end.clone(),
-            current_snapshot.forward_id,
-        ) {
-            Ok(stream_id) => {
-                let _ = current_snapshot.engine.wait_for_open_outcome(stream_id);
-            }
-            Err(_) => {
-                current_snapshot.engine.release_reserved_place();
+            Err(StreamOpenRefusal::EngineClosed {
+                split_socket: returned_split_socket,
+            }) => {
+                split_socket = returned_split_socket;
+                signal.wait_for_change(seen_signal_change_count);
             }
         }
     }
+}
+
+/// Block until `engine`'s change count differs from
+/// `seen_engine_change_count`, the engine closes, or `signal` stops or its
+/// change count differs from `seen_signal_change_count`. A change waker on
+/// `signal` wakes the engine wait for the time of the call.
+fn wait_for_engine_or_listener_change(
+    engine: &ForwardStreamEngine,
+    seen_engine_change_count: u64,
+    signal: &ForwardListenerSignal,
+    seen_signal_change_count: u64,
+) {
+    let engine_for_waker = engine.clone();
+    let waker_id = signal.register_change_waker(std::sync::Arc::new(move || {
+        engine_for_waker.wake_waiters();
+    }));
+    engine.wait_for_change(seen_engine_change_count, &|| {
+        signal.is_stopped() || signal.get_change_count() != seen_signal_change_count
+    });
+    signal.remove_waker(waker_id);
 }

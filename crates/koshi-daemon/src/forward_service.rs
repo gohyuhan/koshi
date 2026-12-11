@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use koshi_ipc::forward_listen::{
-    bind_forward_listen_end, fill_bound_listen_port, BoundForwardListener, ForwardListenerStop,
+    bind_forward_listen_end, fill_bound_listen_port, BoundForwardListener, ForwardListenerSignal,
 };
 use koshi_ipc::forward_stream::{
     ForwardConnectEnd, ForwardControlAnswer, ForwardControlAskRequest, ForwardControlFrame,
@@ -211,19 +211,15 @@ impl ForwardRecordVisibility {
 }
 
 /// The state an accept thread reads per connection of one router
-/// listener. A take-over replaces the engine and the connect end under
-/// this lock; the listener socket and its threads stand.
+/// listener. A take-over replaces the engine under this lock and raises
+/// the signal's change count; the listener socket and its threads stand.
 pub(crate) struct RouterListenerShared {
     /// The record the listener belongs to.
     forward_id: u64,
     /// The engine streams open on.
     engine: ForwardStreamEngine,
-    /// The end a connection through the forward connects to.
-    connect_end: ForwardConnectEnd,
-    /// Whether the person named an explicit bind address.
-    is_explicit_bind: bool,
-    /// Asks the accept threads to stop.
-    stop: ForwardListenerStop,
+    /// Stops the accept threads, and tells them the engine changed.
+    signal: ForwardListenerSignal,
 }
 
 /// One forward record of the router.
@@ -307,7 +303,6 @@ impl ForwardRecordRegistry {
                 ForwardRegisterRefusal::BindAddressNotAllowed,
             );
         }
-        carrier_engine.enable_forward_id_tracking();
         if let Some(record_index) = self.records.iter().position(|record| {
             record.direction == direction
                 && record.carrier_engine.is_same_engine_as(carrier_engine)
@@ -316,14 +311,8 @@ impl ForwardRecordRegistry {
             let record = &mut self.records[record_index];
             record.connect_end = connect_end;
             record.away_since = None;
-            if let Some(shared_listener) = &record.router_listener {
-                let mut shared = lock_router_listener(shared_listener);
-                shared.engine = carrier_engine.clone();
-                shared.connect_end = record.connect_end.clone();
-            }
             let forward_id = record.forward_id;
             let bound_listen_end = record.bound_listen_end.clone();
-            carrier_engine.declare_live_forward_id(forward_id);
             carrier_engine.reset_streams_of_forward(forward_id);
             return ForwardControlAnswer::Registered {
                 forward_id,
@@ -346,17 +335,19 @@ impl ForwardRecordRegistry {
             let record = &mut self.records[record_index];
             let previous_engine = record.carrier_engine.clone();
             record.carrier_engine = carrier_engine.clone();
-            record.connect_end = connect_end.clone();
+            record.connect_end = connect_end;
             record.away_since = None;
             if let Some(shared_listener) = &record.router_listener {
-                let mut shared = lock_router_listener(shared_listener);
-                shared.engine = carrier_engine.clone();
-                shared.connect_end = connect_end;
+                let signal = {
+                    let mut shared = lock_router_listener(shared_listener);
+                    shared.engine = carrier_engine.clone();
+                    shared.signal.clone()
+                };
+                signal.notify_change();
             }
             let forward_id = record.forward_id;
             let bound_listen_end = record.bound_listen_end.clone();
             previous_engine.close_all();
-            carrier_engine.declare_live_forward_id(forward_id);
             return ForwardControlAnswer::Registered {
                 forward_id,
                 bound_listen_end,
@@ -376,16 +367,13 @@ impl ForwardRecordRegistry {
                 let shared_listener = Arc::new(Mutex::new(RouterListenerShared {
                     forward_id,
                     engine: carrier_engine.clone(),
-                    connect_end: connect_end.clone(),
-                    is_explicit_bind: koshi_ipc::forward_listen::is_explicit_bind(&listen_end),
-                    stop: ForwardListenerStop::new(),
+                    signal: ForwardListenerSignal::new(),
                 }));
                 spawn_router_accept_threads(&shared_listener, bound_listener);
                 (filled_listen_end, Some(shared_listener))
             }
             ForwardDirection::ViewerListen => (listen_end, None),
         };
-        carrier_engine.declare_live_forward_id(forward_id);
         self.records.push(ForwardRecord {
             forward_id,
             direction,
@@ -402,11 +390,15 @@ impl ForwardRecordRegistry {
         }
     }
 
-    /// The rows a caller with `visibility` may see.
+    /// The rows a caller with `visibility` may see. A row's
+    /// `is_carried_by_this_connection` is `true` when `asking_engine`,
+    /// the engine of the forward connection that asked, carries the
+    /// record; `None` for a control plane caller.
     #[must_use]
     pub(crate) fn list_forward_rows(
         &self,
         visibility: &ForwardRecordVisibility,
+        asking_engine: Option<&ForwardStreamEngine>,
     ) -> Vec<ForwardRecordRow> {
         self.records
             .iter()
@@ -421,9 +413,13 @@ impl ForwardRecordRegistry {
                 } else {
                     ForwardRecordState::Active
                 },
-                is_open_to_other_machines: koshi_ipc::forward_listen::is_explicit_bind(
-                    &record.bound_listen_end,
-                ),
+                is_open_to_other_machines:
+                    koshi_ipc::forward_listen::is_reachable_from_other_machines(
+                        &record.bound_listen_end,
+                    ),
+                is_carried_by_this_connection: asking_engine.is_some_and(|asking_engine| {
+                    record.carrier_engine.is_same_engine_as(asking_engine)
+                }),
             })
             .collect()
     }
@@ -539,14 +535,10 @@ impl ForwardRecordRegistry {
     fn end_record_at(&mut self, record_index: usize, notify_carrier: bool) -> u64 {
         let record = self.records.remove(record_index);
         if let Some(shared_listener) = &record.router_listener {
-            lock_router_listener(shared_listener).stop.request_stop();
+            let signal = lock_router_listener(shared_listener).signal.clone();
+            signal.request_stop();
         }
-        record
-            .carrier_engine
-            .retire_live_forward_id(record.forward_id);
-        record
-            .carrier_engine
-            .reset_streams_of_forward(record.forward_id);
+        record.carrier_engine.end_held_forward(record.forward_id);
         if notify_carrier {
             record
                 .carrier_engine
@@ -609,8 +601,8 @@ fn is_same_listen_end(
 }
 
 /// Spawn one accept thread per bound socket of a router listener. The
-/// threads are detached: a stop reaches them through the shared stop
-/// flag, and joining could wait on a connection in progress.
+/// threads are detached: a stop reaches them through the shared signal,
+/// and joining could wait on a connection in progress.
 fn spawn_router_accept_threads(
     shared_listener: &Arc<Mutex<RouterListenerShared>>,
     bound_listener: BoundForwardListener,
@@ -619,30 +611,22 @@ fn spawn_router_accept_threads(
         let shared_listener_for_snapshot = Arc::clone(shared_listener);
         let snapshot = move || {
             let shared = lock_router_listener(&shared_listener_for_snapshot);
-            if shared.stop.is_stopped() {
+            if shared.signal.is_stopped() {
                 koshi_ipc::forward_listen::ForwardAcceptSnapshotOutcome::Ended
             } else {
                 koshi_ipc::forward_listen::ForwardAcceptSnapshotOutcome::Open(
                     koshi_ipc::forward_listen::ForwardAcceptSnapshot {
                         engine: shared.engine.clone(),
-                        connect_end: shared.connect_end.clone(),
-                        forward_id: shared.forward_id,
-                        is_explicit_bind: shared.is_explicit_bind,
+                        forward_id: Some(shared.forward_id),
                     },
                 )
             }
         };
-        let wait_for_engine: Arc<dyn Fn(&ForwardListenerStop) + Send + Sync> = Arc::new(|_stop| {});
-        let stop = lock_router_listener(shared_listener).stop.clone();
+        let signal = lock_router_listener(shared_listener).signal.clone();
         let thread_builder_result = std::thread::Builder::new()
             .name("koshi-forward-accept".to_string())
             .spawn(move || {
-                koshi_ipc::forward_listen::run_forward_accept_loop(
-                    snapshot,
-                    wait_for_engine,
-                    accept_source,
-                    stop,
-                );
+                koshi_ipc::forward_listen::run_forward_accept_loop(snapshot, accept_source, signal);
             });
         let _ = thread_builder_result;
     }

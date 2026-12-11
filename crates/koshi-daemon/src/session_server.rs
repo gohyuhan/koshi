@@ -2114,13 +2114,14 @@ fn swap_session_image(
     // Nothing a client sends reaches the session from here: each request that
     // needs the session is refused with `Restarting`, and did not run. The
     // pass below is the last one, and it applies what was handed over before.
-    // Each viewer action request whose client sent no answer is then answered
-    // by the session. The wait after it lets each serving thread write the
-    // answer that pass gave, and the refusal of each `Commit` a `Prepared`
-    // request waits for.
+    // Each viewer action request and each forward start whose client sent no
+    // answer is then answered by the session. The wait after it lets each
+    // serving thread write the answer that pass gave, and the refusal of each
+    // `Commit` a `Prepared` request waits for.
     ipc_server.start_refusing_requests();
     apply_held_runtime_events(&mut session_server, DetachPolicy::Skip);
     session_server.answer_client_actions_at_session_ending(SessionEnding::Restarting);
+    session_server.answer_forward_starts_at_session_ending(SessionEnding::Restarting);
     let unanswered_request_count =
         ipc_server.wait_until_requests_answered(Instant::now() + UNANSWERED_REQUESTS_WAIT_DURATION);
     if unanswered_request_count > 0 {

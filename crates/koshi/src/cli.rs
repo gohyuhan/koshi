@@ -894,9 +894,9 @@ pub enum CliCommand {
     },
     /// Forward ports between this machine and a server: `-L` listens here
     /// and connects from the server, `-R` listens on the server and
-    /// connects from here. In a pane the receiving terminal carries the
-    /// forward and the command returns at once; in a shell it runs until
-    /// Ctrl+C.
+    /// connects from here. In a pane the attached terminal that last typed
+    /// in the pane carries the forward and the command returns at once; in a
+    /// shell it runs until Ctrl+C.
     Forward {
         /// Local listen specs (`[bind_address:]port[:host:port]`).
         #[arg(short = 'L', value_name = "SPEC")]
@@ -904,9 +904,6 @@ pub enum CliCommand {
         /// Remote listen specs, same grammar.
         #[arg(short = 'R', value_name = "SPEC")]
         remote_specs: Vec<String>,
-        /// The attached terminal to ask, from a pane.
-        #[arg(long = "client", value_parser = parse_client_id, value_name = "CLIENT_ID")]
-        receiving_client_id: Option<ClientId>,
         /// The one session of the server to ask, for `open <pane>`.
         #[arg(long = "session", value_parser = parse_session_reference, value_name = "SESSION")]
         session_reference: Option<SessionReference>,
@@ -1258,7 +1255,7 @@ pub enum ForwardCommand {
         /// End every forward this caller may end.
         #[arg(long = "all")]
         should_close_all: bool,
-        /// The forward to end, by the id `ls` printed.
+        /// The forward to end, by the id `list` printed.
         #[arg(value_name = "FORWARD_ID")]
         forward_id: Option<u64>,
     },

@@ -1,11 +1,12 @@
-//! The viewer side of a forward connection: dial it, open streams on it,
-//! and return on it after a dropped link.
+//! The viewer side of a forward connection: dial it, register, list and
+//! close forward records on it, and return on it after a dropped link.
 //!
 //! [`dial_forward_connection`](crate::forward_client::dial_forward_connection) opens the TLS connection with a
 //! `ForwardHello` and attaches the stream engine. [`ForwardConnection`](crate::forward_client::ForwardConnection)
-//! reserves stream places, opens streams to ends on the session machine,
-//! waits for the link to drop, and returns with the resume token the last
-//! admitted answer carried.
+//! registers, lists and closes forward records, waits for the link to
+//! drop, and returns with the resume token the last admitted answer
+//! carried. Streams open through the engine
+//! ([`ForwardStreamEngine::open_stream`](koshi_ipc::forward_stream::ForwardStreamEngine::open_stream)).
 
 use std::fmt;
 use std::sync::Mutex;
@@ -13,7 +14,7 @@ use std::sync::Mutex;
 use koshi_ipc::forward_stream::{
     ForwardConnectEnd, ForwardControlAnswer, ForwardControlAskRequest, ForwardControlFrame,
     ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRegisterRefusal,
-    ForwardStreamEngine, ForwardStreamRole, OpenStreamOutcome, StreamRefusal, StreamSocket,
+    ForwardStreamEngine, ForwardStreamRole,
 };
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_wire::{
@@ -138,41 +139,6 @@ impl std::error::Error for ForwardDialError {
     }
 }
 
-/// Why opening one stream failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenStreamError {
-    /// The router refused the stream's end.
-    Refused(StreamRefusal),
-    /// The link dropped while the open was pending. The engine closed the
-    /// stream's socket; open the stream again after a return.
-    LinkDropped,
-    /// The stream's socket could not split for its workers. No open frame
-    /// went out.
-    SocketFailed,
-    /// The connection closed before the open resolved.
-    Closed,
-}
-
-impl fmt::Display for OpenStreamError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            OpenStreamError::Refused(stream_refusal) => {
-                write!(
-                    formatter,
-                    "the router refused the stream: {stream_refusal:?}"
-                )
-            }
-            OpenStreamError::LinkDropped => write!(formatter, "the forward link dropped"),
-            OpenStreamError::SocketFailed => {
-                write!(formatter, "the stream socket could not be split")
-            }
-            OpenStreamError::Closed => write!(formatter, "the forward connection is closed"),
-        }
-    }
-}
-
-impl std::error::Error for OpenStreamError {}
-
 /// How `return_after_drop` ended: the streams resumed on the new link, or
 /// the router held nothing for the presented token and every stream ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,81 +148,6 @@ pub enum ForwardReturnOutcome {
     /// The router held nothing for the presented token. Every stream ended
     /// and the connection is closed; dial again for a fresh connection.
     StreamsEnded,
-}
-
-/// One reserved place among the streams of a connection. A place holds
-/// capacity only: it holds no stream identifier. The caller holds it until
-/// its next local connection is accepted, then hands it to
-/// [`StreamPlace::open_stream`].
-/// Dropping it gives the place back.
-pub struct StreamPlace {
-    engine: ForwardStreamEngine,
-    is_place_live: bool,
-}
-
-impl Drop for StreamPlace {
-    fn drop(&mut self) {
-        if self.is_place_live {
-            self.engine.release_reserved_place();
-        }
-    }
-}
-
-impl StreamPlace {
-    /// Open the stream at this place, on the connection that reserved it, to
-    /// `connect_end` on the session machine, relaying `socket` on this
-    /// machine. The stream identifier is chosen under the engine lock when
-    /// the open frame queues, so identifiers go on the wire in increasing
-    /// order.
-    ///
-    /// # Errors
-    /// [`OpenStreamError::Refused`] when the router cannot connect the end,
-    /// [`OpenStreamError::LinkDropped`] when the link drops while the open
-    /// is pending (the engine closes `socket`),
-    /// [`OpenStreamError::SocketFailed`] when `socket` does not split for
-    /// its workers, and [`OpenStreamError::Closed`] on a closed
-    /// connection.
-    ///
-    /// Returns the stream identifier on success.
-    pub fn open_stream(
-        mut self,
-        connect_end: ForwardConnectEnd,
-        socket: StreamSocket,
-        forward_id: u64,
-    ) -> Result<u32, OpenStreamError> {
-        if !self.is_place_live {
-            return Err(OpenStreamError::Closed);
-        }
-        let stream_id = match self
-            .engine
-            .open_stream_entry(socket, connect_end, forward_id)
-        {
-            Ok(stream_id) => {
-                self.is_place_live = false;
-                stream_id
-            }
-            Err(OpenStreamOutcome::SocketFailed) => {
-                return Err(OpenStreamError::SocketFailed);
-            }
-            Err(OpenStreamOutcome::LinkDropped) => {
-                return Err(OpenStreamError::LinkDropped);
-            }
-            Err(OpenStreamOutcome::Closed)
-            | Err(OpenStreamOutcome::Opened)
-            | Err(OpenStreamOutcome::Refused(_)) => {
-                return Err(OpenStreamError::Closed);
-            }
-        };
-        match self.engine.wait_for_open_outcome(stream_id) {
-            OpenStreamOutcome::Opened => Ok(stream_id),
-            OpenStreamOutcome::Refused(stream_refusal) => {
-                Err(OpenStreamError::Refused(stream_refusal))
-            }
-            OpenStreamOutcome::LinkDropped => Err(OpenStreamError::LinkDropped),
-            OpenStreamOutcome::SocketFailed => Err(OpenStreamError::SocketFailed),
-            OpenStreamOutcome::Closed => Err(OpenStreamError::Closed),
-        }
-    }
 }
 
 /// One forward connection from the viewer side: streams to ends on the
@@ -309,7 +200,7 @@ pub fn dial_forward_connection(
         } => {
             let engine = ForwardStreamEngine::new(
                 ForwardStreamRole::Viewer,
-                Some(koshi_ipc::forward_stream::connect_forward_end),
+                koshi_ipc::forward_stream::connect_forward_end,
             );
             let Some(claimed_link_generation) = engine.claim_link_generation() else {
                 engine.close_all();
@@ -336,31 +227,6 @@ pub fn dial_forward_connection(
 }
 
 impl ForwardConnection {
-    /// Reserve one stream place. Blocks until the connection holds fewer
-    /// than [`MAX_STREAM_COUNT_PER_CONNECTION`](koshi_ipc::forward_stream::MAX_STREAM_COUNT_PER_CONNECTION)
-    /// streams and reserved places, so a caller accepts its next local
-    /// connection only when a place stands for it. A place holds no stream
-    /// identifier: the identifier comes when the place opens its stream.
-    ///
-    /// A place reserved against a closed connection is not live. Handing
-    /// it to [`StreamPlace::open_stream`] fails with [`OpenStreamError::Closed`].
-    #[must_use]
-    pub fn reserve_stream_place(&self) -> StreamPlace {
-        StreamPlace {
-            engine: self.engine.clone(),
-            is_place_live: self.engine.reserve_stream_place(),
-        }
-    }
-
-    /// Block until the link that the last dial or return attached drops.
-    pub fn wait_for_link_drop(&self) {
-        let link_generation = *self
-            .link_generation
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner());
-        self.engine.wait_for_link_drop(link_generation);
-    }
-
     /// The generation of the link the last dial or return attached.
     #[must_use]
     pub fn get_link_generation(&self) -> u64 {
@@ -482,6 +348,7 @@ impl ForwardConnection {
             _ => Err(ForwardDialError::UnexpectedFrame),
         }
     }
+
     /// Register one forward record with the router.
     ///
     /// # Errors
@@ -498,7 +365,6 @@ impl ForwardConnection {
         if self.engine.is_closed() {
             return Err(ForwardRegisterError::Closed);
         }
-        self.engine.enable_forward_id_tracking();
         let registration_id =
             self.engine
                 .register_forward_entry(direction, listen_end.clone(), connect_end.clone());
@@ -509,13 +375,10 @@ impl ForwardConnection {
             Some(ForwardControlAnswer::Registered {
                 forward_id,
                 bound_listen_end,
-            }) => {
-                self.engine.declare_live_forward_id(forward_id);
-                Ok(RegisteredForward {
-                    forward_id,
-                    bound_listen_end,
-                })
-            }
+            }) => Ok(RegisteredForward {
+                forward_id,
+                bound_listen_end,
+            }),
             Some(ForwardControlAnswer::RegisterRefused(refusal)) => {
                 Err(ForwardRegisterError::Refused(refusal))
             }
@@ -561,12 +424,7 @@ impl ForwardConnection {
             return Err(ForwardControlError::LinkDropped);
         };
         match self.engine.wait_for_control_answer(request_id) {
-            Some(ForwardControlAnswer::Closed(closed_forward_ids)) => {
-                for closed_forward_id in &closed_forward_ids {
-                    self.engine.retire_live_forward_id(*closed_forward_id);
-                }
-                Ok(closed_forward_ids)
-            }
+            Some(ForwardControlAnswer::Closed(closed_forward_ids)) => Ok(closed_forward_ids),
             _ => Err(ForwardControlError::LinkDropped),
         }
     }

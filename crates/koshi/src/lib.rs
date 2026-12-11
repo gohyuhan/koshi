@@ -55,8 +55,8 @@ pub mod session_end;
 /// this machine and a session's machine.
 pub mod file_transfer;
 
-/// The `koshi forward` commands: specs, `ls`, `close` and `open`, in a
-/// pane through its receiving terminal or in a shell through this
+/// The `koshi forward` commands: specs, `list`, `close` and `open`, in a
+/// pane through the terminal that last typed there or in a shell through this
 /// process.
 pub mod forward_cmd;
 

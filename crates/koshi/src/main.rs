@@ -244,7 +244,6 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     if let Some(CliCommand::Forward {
         local_specs,
         remote_specs,
-        receiving_client_id,
         session_reference,
         command,
     }) = &cli.command
@@ -253,7 +252,6 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             local_specs,
             remote_specs,
             cli.remote_server_reference.as_deref(),
-            *receiving_client_id,
             session_reference.as_ref(),
             command.as_ref(),
         );

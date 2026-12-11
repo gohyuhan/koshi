@@ -833,20 +833,19 @@ pub enum IpcRequestKind {
         #[serde(deserialize_with = "Option::deserialize")]
         refusal: Option<ClientActionRefusal>,
     },
-    /// Ask the receiving terminal of `pane_id` to start one forward on
-    /// its machine. The session picks the terminal, puts the start on
-    /// its queue, and answers [`IpcResult::ForwardStarted`] or
-    /// [`IpcResult::ForwardRefused`] once the terminal answers or the
-    /// wait times out.
+    /// Ask the receiving terminal of `pane_id`, the attached terminal
+    /// that last typed in the pane, to start one forward on its machine.
+    /// The session puts the start on that terminal's queue and answers
+    /// [`IpcResult::ForwardStarted`] or [`IpcResult::ForwardRefused`]
+    /// once the terminal answers, its link drops, it leaves, or the
+    /// session ends. A caller on another machine or from another user
+    /// of this machine is refused.
     ///
     /// On a connection that carries an attached client's event stream,
     /// it ends the reading loop.
     StartForward {
         /// The pane the forward is started for.
         pane_id: PaneId,
-        /// The terminal to ask, when the caller names one; otherwise
-        /// the pane's receiving terminal.
-        receiving_client_id: Option<ClientId>,
         /// Which machine listens.
         direction: crate::forward_stream::ForwardDirection,
         /// The listen end to start.
@@ -870,7 +869,9 @@ pub enum IpcRequestKind {
     /// Ask which TCP ports the processes under `pane_id` listen on.
     /// The session answers [`IpcResult::PaneListeningPorts`], or
     /// [`IpcResult::ForwardRefused`] with
-    /// [`format_no_such_pane_message`] when it holds no such pane.
+    /// [`format_no_such_pane_message`] when it holds no such pane. A
+    /// caller from another user of this machine, or from another machine
+    /// without a whole-machine grant, is refused.
     ListPaneListeningPorts {
         /// The pane to ask about.
         pane_id: PaneId,

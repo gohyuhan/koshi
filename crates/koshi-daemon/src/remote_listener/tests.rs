@@ -1851,7 +1851,7 @@ mod admission_answers {
                             None => {
                                 let forward_engine = ForwardStreamEngine::new(
                                     ForwardStreamRole::Router,
-                                    Some(crate::forward_service::connect_forward_end),
+                                    crate::forward_service::connect_forward_end,
                                 );
                                 let claimed_link_generation = forward_engine
                                     .claim_link_generation()
@@ -1922,12 +1922,22 @@ mod admission_answers {
                         next_connection_id += 1;
                     }
                     AdmissionAsk::RegisterForward {
-                        response_sender, ..
+                        ask,
+                        response_sender,
+                        ..
                     } => {
+                        let koshi_ipc::forward_stream::ForwardControlAskRequest::Register {
+                            listen_end,
+                            ..
+                        } = ask
+                        else {
+                            panic!("a register forward ask carries a register request");
+                        };
                         let _ = response_sender.send(
-                            koshi_ipc::forward_stream::ForwardControlAnswer::RegisterRefused(
-                                koshi_ipc::forward_stream::ForwardRegisterRefusal::EndKindNotSupported,
-                            ),
+                            koshi_ipc::forward_stream::ForwardControlAnswer::Registered {
+                                forward_id: 1,
+                                bound_listen_end: listen_end,
+                            },
                         );
                     }
                     AdmissionAsk::ListForwards {
@@ -2010,14 +2020,35 @@ mod admission_answers {
             } => forward_resume_token,
             other_answer => panic!("want ForwardAdmitted, got {other_answer:?}"),
         };
+        let registered_listen_end = koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+            bind_address: None,
+            port: 0,
+        };
+        first_writer
+            .send(&ForwardControlFrame::RegisterForward {
+                registration_id: 1,
+                direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+                listen_end: registered_listen_end.clone(),
+                connect_end: tcp_connect_end,
+            })
+            .expect("the register ask goes out");
+        first_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
+        assert_eq!(
+            first_reader
+                .recv::<ForwardControlFrame>()
+                .expect("the forward registers"),
+            ForwardControlFrame::ForwardRegistered {
+                registration_id: 1,
+                forward_id: 1,
+                bound_listen_end: registered_listen_end,
+            }
+        );
         first_writer
             .send(&ForwardControlFrame::OpenStream {
                 stream_id: 1,
                 forward_id: 1,
-                connect_end: tcp_connect_end.clone(),
             })
             .expect("the first open goes out");
-        first_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));
         assert_eq!(
             first_reader
                 .recv::<ForwardControlFrame>()
@@ -2074,7 +2105,6 @@ mod admission_answers {
             .send(&ForwardControlFrame::OpenStream {
                 stream_id: 3,
                 forward_id: 1,
-                connect_end: tcp_connect_end,
             })
             .expect("the second open goes out on the returned link");
         second_reader.set_deadline(Some(Instant::now() + Duration::from_secs(10)));

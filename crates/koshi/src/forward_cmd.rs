@@ -1,7 +1,8 @@
-//! The `koshi forward` commands. In a pane, the receiving terminal of
-//! the pane carries each forward and the command returns at once. In a
-//! shell, this process carries the forwards, prints each started line,
-//! and runs until Ctrl+C, dialling again after a dropped link. `ls` and
+//! The `koshi forward` commands. In a pane, the attached terminal that
+//! last typed in the pane carries each forward and the command returns
+//! at once. In a shell, this process carries the forwards, prints each
+//! started line, and runs until Ctrl+C, dialling again after a dropped
+//! link. `list` and
 //! `close` ask the router: from a pane over the local control plane,
 //! from a shell over a short forward connection under the saved
 //! server's grant secret.
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use koshi_core::forward::{
     ForwardConnectEnd, ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRecordState,
 };
-use koshi_core::ids::{ClientId, PaneId};
+use koshi_core::ids::{OwnedSessionId, PaneId};
 use koshi_ipc::protocol::{format_no_such_pane_message, IpcRequestKind, IpcResult};
 use koshi_ipc::remote_wire::ForwardCredential;
 use koshi_ipc::router::{RouterRequestKind, RouterResult};
@@ -62,17 +63,18 @@ pub fn parse_forward_spec(
     spec_text: &str,
     direction: ForwardDirection,
 ) -> Result<ForwardSpec, CliError> {
-    let invalid_spec = || CliError::InvalidArgs {
+    let invalid = || CliError::InvalidArgs {
         detail: format!(
             "forward spec `{spec_text}` is not a port, a bind:port pair, a \
              port:host:port triple, a bind:port:host:port quadruple, or a socket path pair"
         ),
     };
     let parts = split_spec_parts(spec_text);
-    let invalid = || invalid_spec();
     match parts.as_slice() {
         [only_part] => {
-            let port = parse_spec_port(only_part).ok_or_else(invalid)?;
+            let port = parse_spec_port(only_part)
+                .filter(|port| *port != 0)
+                .ok_or_else(invalid)?;
             Ok(ForwardSpec {
                 direction,
                 listen_end: ForwardListenEnd::Tcp {
@@ -89,6 +91,9 @@ pub fn parse_forward_spec(
             if let (Some(listen_port), Some(connect_port)) =
                 (parse_spec_port(listen_part), parse_spec_port(connect_part))
             {
+                if connect_port == 0 {
+                    return Err(invalid());
+                }
                 return Ok(ForwardSpec {
                     direction,
                     listen_end: ForwardListenEnd::Tcp {
@@ -101,6 +106,22 @@ pub fn parse_forward_spec(
                     },
                 });
             }
+            if is_valid_bind_address(listen_part) {
+                let port = parse_spec_port(connect_part)
+                    .filter(|port| *port != 0)
+                    .ok_or_else(invalid)?;
+                return Ok(ForwardSpec {
+                    direction,
+                    listen_end: ForwardListenEnd::Tcp {
+                        bind_address: Some(listen_part.clone()),
+                        port,
+                    },
+                    connect_end: ForwardConnectEnd::Tcp {
+                        host: "localhost".to_string(),
+                        port,
+                    },
+                });
+            }
             let listen_end = parse_listen_path_part(listen_part).ok_or_else(invalid)?;
             let connect_end = parse_connect_part(connect_part).ok_or_else(invalid)?;
             Ok(ForwardSpec {
@@ -110,7 +131,9 @@ pub fn parse_forward_spec(
             })
         }
         [listen_part, connect_host, connect_port_text] => {
-            let connect_port = parse_spec_port(connect_port_text).ok_or_else(invalid)?;
+            let connect_port = parse_spec_port(connect_port_text)
+                .filter(|port| *port != 0)
+                .ok_or_else(invalid)?;
             let listen_end = if let Some(listen_port) = parse_spec_port(listen_part) {
                 ForwardListenEnd::Tcp {
                     bind_address: None,
@@ -130,14 +153,16 @@ pub fn parse_forward_spec(
                 direction,
                 listen_end,
                 connect_end: ForwardConnectEnd::Tcp {
-                    host: connect_host.clone(),
+                    host: parse_connect_host(connect_host).ok_or_else(invalid)?,
                     port: connect_port,
                 },
             })
         }
         [bind_address, listen_port_text, connect_host, connect_port_text] => {
             let listen_port = parse_spec_port(listen_port_text).ok_or_else(invalid)?;
-            let connect_port = parse_spec_port(connect_port_text).ok_or_else(invalid)?;
+            let connect_port = parse_spec_port(connect_port_text)
+                .filter(|port| *port != 0)
+                .ok_or_else(invalid)?;
             if !is_valid_bind_address(bind_address) {
                 return Err(invalid());
             }
@@ -148,13 +173,34 @@ pub fn parse_forward_spec(
                     port: listen_port,
                 },
                 connect_end: ForwardConnectEnd::Tcp {
-                    host: connect_host.clone(),
+                    host: parse_connect_host(connect_host).ok_or_else(invalid)?,
                     port: connect_port,
                 },
             })
         }
         _ => Err(invalid()),
     }
+}
+
+/// The host one spec part names: the text inside the brackets of a
+/// bracketed IPv6 literal, else the part as written. `None` for an empty
+/// host or one that holds a colon outside brackets.
+///
+/// Example — `[::1]` gives `::1`, `db` gives `db`.
+fn parse_connect_host(host_text: &str) -> Option<String> {
+    let host = match host_text.strip_prefix('[') {
+        Some(bracketed) => {
+            let inside_brackets = bracketed.strip_suffix(']')?;
+            inside_brackets.parse::<std::net::Ipv6Addr>().ok()?;
+            inside_brackets
+        }
+        None if host_text.contains(':') => return None,
+        None => host_text,
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_string())
 }
 
 /// Split one spec on colons outside square brackets.
@@ -245,7 +291,7 @@ fn parse_connect_part(part_text: &str) -> Option<ForwardConnectEnd> {
     if let Some(socket_path_names) = parse_unix_socket_path_names(part_text) {
         return Some(ForwardConnectEnd::UnixSocket { socket_path_names });
     }
-    let port = parse_spec_port(part_text)?;
+    let port = parse_spec_port(part_text).filter(|port| *port != 0)?;
     Some(ForwardConnectEnd::Tcp {
         host: "localhost".to_string(),
         port,
@@ -276,8 +322,11 @@ fn parse_unix_socket_path_names(path_text: &str) -> Option<Vec<String>> {
 
 /// The port a loopback URL names: its explicit port, else 80 for
 /// `http` and 443 for `https`. `None` when the scheme is not http or
-/// https or the host is not loopback (`localhost`, `127.0.0.0/8`, or
-/// `[::1]`).
+/// https, the port is `0`, or the host is not `localhost`, `127.0.0.1`
+/// or `[::1]`: the hosts the default forward listener binds.
+///
+/// Example — `http://127.0.0.1:8080/callback` gives `8080`, and
+/// `http://127.5.0.9:8080/` gives `None`.
 #[must_use]
 pub fn find_loopback_url_port(url_text: &str) -> Option<u16> {
     let (scheme_text, authority_and_rest) = url_text.split_once("://")?;
@@ -307,11 +356,14 @@ pub fn find_loopback_url_port(url_text: &str) -> Option<u16> {
     } else {
         (host_and_port.to_string(), default_port)
     };
-    let is_loopback_host = host_text.eq_ignore_ascii_case("localhost")
+    let is_default_listener_host = host_text.eq_ignore_ascii_case("localhost")
         || host_text
             .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip_address| ip_address.is_loopback());
-    if is_loopback_host {
+            .is_ok_and(|ip_address| {
+                ip_address == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    || ip_address == std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            });
+    if is_default_listener_host && explicit_port != 0 {
         Some(explicit_port)
     } else {
         None
@@ -367,19 +419,18 @@ pub fn run_forward_command(
     local_specs: &[String],
     remote_specs: &[String],
     server_reference: Option<&str>,
-    receiving_client_id: Option<ClientId>,
     session_reference: Option<&SessionReference>,
     command: Option<&ForwardCommand>,
 ) -> Result<(), CliError> {
     if command.is_some() && (!local_specs.is_empty() || !remote_specs.is_empty()) {
         return Err(CliError::InvalidArgs {
-            detail: "koshi forward takes -L/-R specs or a verb (ls, close, open), not both"
+            detail: "koshi forward takes -L/-R specs or a verb (list, close, open), not both"
                 .to_string(),
         });
     }
     if command.is_none() && local_specs.is_empty() && remote_specs.is_empty() {
         return Err(CliError::InvalidArgs {
-            detail: "koshi forward needs -L/-R specs, or an ls, close or open verb".to_string(),
+            detail: "koshi forward needs -L/-R specs, or a list, close or open verb".to_string(),
         });
     }
     if let Some(ForwardCommand::Close {
@@ -407,13 +458,9 @@ pub fn run_forward_command(
             command,
         ),
         None => match InSessionContext::from_env()? {
-            Some(in_session_context) => run_pane_forward_command(
-                &in_session_context,
-                local_specs,
-                remote_specs,
-                receiving_client_id,
-                command,
-            ),
+            Some(in_session_context) => {
+                run_pane_forward_command(&in_session_context, local_specs, remote_specs, command)
+            }
             None => Err(CliError::InvalidArgs {
                 detail: "koshi forward needs --remote <server> outside a pane".to_string(),
             }),
@@ -432,35 +479,59 @@ fn print_started_line(
     direction: ForwardDirection,
     bound_listen_end: &ForwardListenEnd,
     connect_end: &ForwardConnectEnd,
-    server_label: &str,
+    viewer_label: Option<&str>,
+    router_label: &str,
 ) {
     println!(
         "{}",
-        format_started_line(direction, bound_listen_end, connect_end, server_label)
+        format_started_line(
+            direction,
+            bound_listen_end,
+            connect_end,
+            viewer_label,
+            router_label
+        )
     );
 }
 
-/// The line a started forward prints.
+/// The line a started forward prints. `router_label` names the session
+/// machine. `viewer_label` names the viewer machine, and `None` leaves
+/// the viewer side unnamed: the command runs there.
+///
+/// Example — `-R 0:3000` started from a pane, with viewer label `alice`
+/// and router label `this machine`, prints
+/// `this machine:41234 → alice:localhost:3000`.
 fn format_started_line(
     direction: ForwardDirection,
     bound_listen_end: &ForwardListenEnd,
     connect_end: &ForwardConnectEnd,
-    server_label: &str,
+    viewer_label: Option<&str>,
+    router_label: &str,
 ) -> String {
     match direction {
-        ForwardDirection::ViewerListen => format!(
-            "{} → {server_label}",
-            format_listen_end_text(bound_listen_end)
-        ),
-        ForwardDirection::RouterListen => format!(
-            "{} → {}",
-            format_router_listen_text(bound_listen_end, server_label),
-            format_connect_end_text(connect_end)
-        ),
+        ForwardDirection::ViewerListen => {
+            let listen_text = match viewer_label {
+                Some(viewer_label) => format_labelled_listen_text(bound_listen_end, viewer_label),
+                None => format_listen_end_text(bound_listen_end),
+            };
+            format!("{listen_text} → {router_label}")
+        }
+        ForwardDirection::RouterListen => {
+            let connect_text = match viewer_label {
+                Some(viewer_label) => {
+                    format!("{viewer_label}:{}", format_connect_end_text(connect_end))
+                }
+                None => format_connect_end_text(connect_end),
+            };
+            format!(
+                "{} → {connect_text}",
+                format_labelled_listen_text(bound_listen_end, router_label)
+            )
+        }
     }
 }
 
-/// One `ls` row: id, state, listen end, connect end, and the open mark.
+/// One `list` row: id, state, listen end, connect end, and the open mark.
 fn format_forward_row(forward_row: &ForwardRecordRow, server_label: &str) -> String {
     let state_text = match forward_row.state {
         ForwardRecordState::Active => "active",
@@ -475,7 +546,7 @@ fn format_forward_row(forward_row: &ForwardRecordRow, server_label: &str) -> Str
                 format_listen_end_text(&forward_row.bound_listen_end)
             }
             ForwardDirection::RouterListen => {
-                format_router_listen_text(&forward_row.bound_listen_end, server_label)
+                format_labelled_listen_text(&forward_row.bound_listen_end, server_label)
             }
         },
         format_connect_end_text(&forward_row.connect_end)
@@ -487,7 +558,7 @@ fn format_forward_row(forward_row: &ForwardRecordRow, server_label: &str) -> Str
 }
 
 /// The text of a router-side listen end with its server label.
-fn format_router_listen_text(listen_end: &ForwardListenEnd, server_label: &str) -> String {
+fn format_labelled_listen_text(listen_end: &ForwardListenEnd, server_label: &str) -> String {
     match listen_end {
         ForwardListenEnd::Tcp { bind_address, port } => match bind_address {
             None => format!("{server_label}:{port}"),
@@ -519,6 +590,7 @@ fn format_listen_end_text(listen_end: &ForwardListenEnd) -> String {
 /// The text of one connect end.
 fn format_connect_end_text(connect_end: &ForwardConnectEnd) -> String {
     match connect_end {
+        ForwardConnectEnd::Tcp { host, port } if host.contains(':') => format!("[{host}]:{port}"),
         ForwardConnectEnd::Tcp { host, port } => format!("{host}:{port}"),
         ForwardConnectEnd::UnixSocket { socket_path_names } => {
             format!("/{}", socket_path_names.join("/"))
@@ -535,13 +607,12 @@ fn spec_connect_port(connect_end: &ForwardConnectEnd) -> u16 {
     }
 }
 
-/// Run the pane door: the session picks the receiving terminal for
-/// starts, and the local router answers listings and closes.
+/// Run the pane door: the session asks the pane's last typist to start
+/// each spec, and the local router answers listings and closes.
 fn run_pane_forward_command(
     in_session_context: &InSessionContext,
     local_specs: &[String],
     remote_specs: &[String],
-    receiving_client_id: Option<ClientId>,
     command: Option<&ForwardCommand>,
 ) -> Result<(), CliError> {
     match command {
@@ -576,9 +647,7 @@ fn run_pane_forward_command(
                 unexpected_result => Err(unexpected_router_result(unexpected_result)),
             }
         }
-        Some(ForwardCommand::Open { target }) => {
-            run_pane_forward_open(in_session_context, target, receiving_client_id)
-        }
+        Some(ForwardCommand::Open { target }) => run_pane_forward_open(in_session_context, target),
         None => {
             let mut specs: Vec<ForwardSpec> = Vec::new();
             for spec_text in local_specs {
@@ -594,7 +663,7 @@ fn run_pane_forward_command(
                 )?);
             }
             for forward_spec in &specs {
-                start_forward_in_pane(in_session_context, forward_spec, receiving_client_id)?;
+                start_forward_in_pane(in_session_context, forward_spec)?;
             }
             Ok(())
         }
@@ -634,12 +703,10 @@ fn unexpected_router_result(router_result: RouterResult) -> CliError {
 fn start_forward_in_pane(
     in_session_context: &InSessionContext,
     forward_spec: &ForwardSpec,
-    receiving_client_id: Option<ClientId>,
 ) -> Result<(), CliError> {
     let answer_result = ipc_client::submit_in_session_forward_start(
         in_session_context,
         in_session_context.pane_id,
-        receiving_client_id,
         forward_spec.direction,
         forward_spec.listen_end.clone(),
         forward_spec.connect_end.clone(),
@@ -654,7 +721,8 @@ fn start_forward_in_pane(
                 forward_spec.direction,
                 &bound_listen_end,
                 &forward_spec.connect_end,
-                &receiving_client_label,
+                Some(&receiving_client_label),
+                "this machine",
             );
             Ok(())
         }
@@ -672,25 +740,20 @@ fn start_forward_in_pane(
 fn run_pane_forward_open(
     in_session_context: &InSessionContext,
     target_text: &str,
-    receiving_client_id: Option<ClientId>,
 ) -> Result<(), CliError> {
     match parse_open_target(target_text)? {
-        OpenTarget::Port(port) => start_forward_in_pane(
-            in_session_context,
-            &same_number_spec(port),
-            receiving_client_id,
-        ),
+        OpenTarget::Port(port) => {
+            start_forward_in_pane(in_session_context, &same_number_spec(port))
+        }
         OpenTarget::Pane(pane_id) => {
             let ports = list_pane_ports_in_pane(in_session_context, pane_id)?;
             match ports.as_slice() {
                 [] => Err(forward_refusal_error(format!(
                     "pane {pane_id} listens on no port"
                 ))),
-                [only_port] => start_forward_in_pane(
-                    in_session_context,
-                    &same_number_spec(*only_port),
-                    receiving_client_id,
-                ),
+                [only_port] => {
+                    start_forward_in_pane(in_session_context, &same_number_spec(*only_port))
+                }
                 several_ports => Err(forward_refusal_error(format!(
                     "pane {pane_id} listens on {}; koshi forward open <port> forwards one",
                     several_ports
@@ -870,6 +933,7 @@ fn start_forward_in_viewer_shell(
         forward_spec.direction,
         &registered_forward.bound_listen_end,
         &forward_spec.connect_end,
+        None,
         server_label,
     );
     Ok(registered_forward)
@@ -969,16 +1033,26 @@ fn list_pane_ports_in_viewer_shell(
     let session_rows = remote_client::list_remote_sessions(&mut remote_link)?;
     drop(remote_link);
     let candidate_rows: Vec<koshi_ipc::remote_wire::RemoteSessionRow> = match session_reference {
-        Some(SessionReference::SessionId(named_session_id)) => session_rows
+        None => session_rows,
+        Some(
+            SessionReference::SessionId(named_session_id)
+            | SessionReference::OwnedSessionId(OwnedSessionId {
+                session_id: named_session_id,
+                ..
+            }),
+        ) => session_rows
             .into_iter()
             .filter(|session_row| session_row.session_id == *named_session_id)
             .collect(),
-        _ => session_rows,
+        Some(SessionReference::SessionName(session_name)) => session_rows
+            .into_iter()
+            .filter(|session_row| session_row.session_name == *session_name)
+            .collect(),
     };
     if candidate_rows.is_empty() {
-        if let Some(SessionReference::SessionId(named_session_id)) = session_reference {
+        if let Some(session_reference) = session_reference {
             return Err(forward_refusal_error(format!(
-                "no session {named_session_id} on {server_label}"
+                "no session {session_reference} on {server_label}"
             )));
         }
         return Err(forward_refusal_error(format!(

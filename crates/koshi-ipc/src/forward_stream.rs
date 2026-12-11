@@ -24,8 +24,9 @@ pub mod stream_socket;
 
 pub use connect::connect_forward_end;
 pub use engine::{
-    ForwardControlAnswer, ForwardControlAskRequest, ForwardLinkEndReason, ForwardStreamEngine,
-    ForwardStreamRole, OpenStreamOutcome, PrepareResumeError,
+    split_stream_socket, ForwardControlAnswer, ForwardControlAskRequest, ForwardLinkEndReason,
+    ForwardStreamEngine, ForwardStreamRole, PrepareResumeError, SplitStreamSocket,
+    StreamOpenRefusal,
 };
 pub use frame::{
     build_forward_data_frame_head, classify_connect_error, decode_forward_data_frame,
@@ -42,4 +43,4 @@ pub use stream_socket::StreamSocket;
 use engine::lock_stream_table;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
