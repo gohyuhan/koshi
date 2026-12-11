@@ -17,7 +17,9 @@ use crate::forward_stream::{
 };
 
 #[cfg(unix)]
-use crate::forward_stream::stream_socket::validate_unix_carried_descriptor;
+use crate::forward_stream::stream_socket::{
+    set_descriptor_close_on_exec, validate_unix_carried_descriptor,
+};
 #[cfg(unix)]
 use crate::forward_stream::CarriedSocketKind;
 
@@ -409,7 +411,9 @@ impl ForwardListenerSignal {
         self.lock_flags().is_paused
     }
 
-    /// Block until no accept thread holding this signal runs.
+    /// Block until every accept thread noted with
+    /// [`note_accept_thread_started`](Self::note_accept_thread_started) was
+    /// noted with [`note_accept_thread_left`](Self::note_accept_thread_left).
     pub fn wait_until_accept_threads_left(&self) {
         let mut flags = self.lock_flags();
         while flags.live_accept_thread_count > 0 {
@@ -421,15 +425,18 @@ impl ForwardListenerSignal {
         }
     }
 
-    /// Note one accept thread of this signal starting.
-    pub(crate) fn note_accept_thread_started(&self) {
+    /// Note one accept thread of this signal as live. The owner notes it
+    /// before the thread starts.
+    pub fn note_accept_thread_started(&self) {
         self.lock_flags().live_accept_thread_count += 1;
     }
 
-    /// Note one accept thread of this signal leaving. Wakes every
+    /// Note one accept thread of this signal as gone. The owner notes it
+    /// after the thread handed back its source and pending connections, or
+    /// when the thread did not start. Wakes every
     /// [`wait_until_accept_threads_left`](Self::wait_until_accept_threads_left)
     /// caller.
-    pub(crate) fn note_accept_thread_left(&self) {
+    pub fn note_accept_thread_left(&self) {
         self.lock_flags().live_accept_thread_count -= 1;
         self.state.flags_condvar.notify_all();
     }
@@ -646,10 +653,15 @@ impl BoundForwardListener {
     /// validation is closed. TCP sockets group into the TCP variant;
     /// every other kind stands alone.
     ///
+    /// Each adopted Unix descriptor takes close-on-exec back. A Windows TCP
+    /// listener is created non-inheritable. When the rebuild fails, every
+    /// carried socket closes.
+    ///
     /// # Errors
     /// [`io::ErrorKind::InvalidInput`] when the sockets name more than one
     /// listener kind, name no socket, or a Unix descriptor fails
-    /// validation. Otherwise the OS failure of wrapping a socket.
+    /// validation. Otherwise the OS failure of wrapping a socket or of
+    /// setting close-on-exec.
     pub fn from_carried_sockets(
         carried_sockets: Vec<CarriedSocket>,
     ) -> io::Result<BoundForwardListener> {
@@ -659,6 +671,23 @@ impl BoundForwardListener {
                 "a listener carries no socket",
             ));
         }
+        let mut carried_socket_iter = carried_sockets.into_iter();
+        let rebuild_result = BoundForwardListener::adopt_carried_sockets(&mut carried_socket_iter);
+        if rebuild_result.is_err() {
+            for unadopted_socket in carried_socket_iter {
+                crate::forward_stream::close_carried_socket(&unadopted_socket);
+            }
+        }
+        rebuild_result
+    }
+
+    /// Adopt each socket `carried_socket_iter` yields into one bound
+    /// listener, stopping at the first failure. The sockets adopted before
+    /// a failure close; the sockets the iterator still holds stay with the
+    /// caller.
+    fn adopt_carried_sockets(
+        carried_socket_iter: &mut std::vec::IntoIter<CarriedSocket>,
+    ) -> io::Result<BoundForwardListener> {
         #[cfg(unix)]
         use std::os::unix::io::FromRawFd;
         let mut tcp_listeners: Vec<TcpListener> = Vec::new();
@@ -666,7 +695,7 @@ impl BoundForwardListener {
         let mut unix_guard: Option<UnixListenGuard> = None;
         #[cfg(windows)]
         let mut pipe_listener: Option<ForwardPipeListener> = None;
-        for carried_socket in carried_sockets {
+        for carried_socket in carried_socket_iter {
             #[cfg(unix)]
             match &carried_socket {
                 CarriedSocket::UnixStream {
@@ -679,6 +708,7 @@ impl BoundForwardListener {
                     // listening TCP socket, and this takes its ownership.
                     tcp_listeners
                         .push(unsafe { std::os::unix::io::FromRawFd::from_raw_fd(descriptor) });
+                    set_descriptor_close_on_exec(descriptor, true)?;
                 }
                 CarriedSocket::UnixStream { .. } => {
                     return Err(io::Error::new(
@@ -710,6 +740,7 @@ impl BoundForwardListener {
                         device: *device,
                         inode: *inode,
                     });
+                    set_descriptor_close_on_exec(descriptor, true)?;
                 }
                 #[cfg(windows)]
                 _ => unreachable!(),
@@ -1419,7 +1450,7 @@ pub enum ForwardAcceptSnapshotOutcome {
 /// accepted whole, or already split for its stream threads.
 #[derive(Debug)]
 pub enum PendingAcceptedSocket {
-    /// Accepted, not yet split and not yet peer-checked.
+    /// Accepted and peer-checked, not yet split.
     Accepted(AcceptedForwardSocket),
     /// Split, peer-checked, waiting for its stream to open.
     Split(SplitStreamSocket),
@@ -1617,7 +1648,6 @@ pub fn run_forward_accept_loop_with_pending<F>(
 where
     F: Fn() -> ForwardAcceptSnapshotOutcome,
 {
-    signal.note_accept_thread_started();
     let accept_waker = accept_source.create_accept_waker();
     let wake_waker_ids: [usize; 2] = [
         signal.register_stop_waker(std::sync::Arc::clone(&accept_waker)),
@@ -1626,7 +1656,7 @@ where
     let needs_peer_owner_check = accept_source.needs_peer_owner_check();
     let mut pending_sockets: std::collections::VecDeque<PendingAcceptedSocket> =
         pending_sockets.into();
-    let result = loop {
+    let loop_return = loop {
         if signal.is_stopped() {
             break (accept_source, Vec::new());
         }
@@ -1637,7 +1667,7 @@ where
             );
         }
         if let Some(pending_socket) = pending_sockets.pop_front() {
-            match offer_pending_socket(&snapshot, &signal, pending_socket, needs_peer_owner_check) {
+            match offer_pending_socket(&snapshot, &signal, pending_socket) {
                 OfferPendingOutcome::Continue => continue,
                 OfferPendingOutcome::Paused(split_socket) => {
                     pending_sockets.push_front(PendingAcceptedSocket::Split(split_socket));
@@ -1664,14 +1694,14 @@ where
         if signal.is_stopped() {
             break (accept_source, Vec::new());
         }
+        if needs_peer_owner_check && !is_accepted_peer_owned_by_current_user(&accepted_socket) {
+            continue;
+        }
         if signal.is_paused() {
             break (
                 accept_source,
                 vec![PendingAcceptedSocket::Accepted(accepted_socket)],
             );
-        }
-        if needs_peer_owner_check && !is_accepted_peer_owned_by_current_user(&accepted_socket) {
-            continue;
         }
         let Ok(split_socket) = split_stream_socket(StreamSocket::from(accepted_socket)) else {
             continue;
@@ -1688,8 +1718,7 @@ where
     for wake_waker_id in wake_waker_ids {
         signal.remove_waker(wake_waker_id);
     }
-    signal.note_accept_thread_left();
-    result
+    loop_return
 }
 
 /// What offering one pending connection ended with.
@@ -1700,13 +1729,12 @@ enum OfferPendingOutcome {
     Paused(SplitStreamSocket),
 }
 
-/// Offer one pending connection as if just accepted: peer check, split,
-/// then open its stream.
+/// Offer one pending connection, which passed the peer owner check when
+/// it was accepted: split it when it is whole, then open its stream.
 fn offer_pending_socket<F>(
     snapshot: &F,
     signal: &ForwardListenerSignal,
     pending_socket: PendingAcceptedSocket,
-    needs_peer_owner_check: bool,
 ) -> OfferPendingOutcome
 where
     F: Fn() -> ForwardAcceptSnapshotOutcome,
@@ -1714,9 +1742,6 @@ where
     let split_socket = match pending_socket {
         PendingAcceptedSocket::Split(split_socket) => split_socket,
         PendingAcceptedSocket::Accepted(accepted_socket) => {
-            if needs_peer_owner_check && !is_accepted_peer_owned_by_current_user(&accepted_socket) {
-                return OfferPendingOutcome::Continue;
-            }
             match split_stream_socket(StreamSocket::from(accepted_socket)) {
                 Ok(split_socket) => split_socket,
                 Err(_) => return OfferPendingOutcome::Continue,

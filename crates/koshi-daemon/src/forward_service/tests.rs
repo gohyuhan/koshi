@@ -668,7 +668,10 @@ fn carry_snapshots_report_exact_record_and_away_fields() {
     assert!(snapshots[0].carrier_engine.is_same_engine_as(&away_engine));
     assert_eq!(forward_records.get_next_forward_id(), 2);
     assert!(forward_records
-        .list_carried_router_listeners(std::process::id())
+        .list_carried_router_listeners(
+            std::process::id(),
+            &std::collections::HashSet::from([1_u64])
+        )
         .is_empty());
 
     let mut forward_registry = ForwardConnectionRegistry::new();

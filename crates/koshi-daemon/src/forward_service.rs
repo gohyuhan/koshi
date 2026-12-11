@@ -122,6 +122,16 @@ impl ForwardConnectionRegistry {
         matched_index.map(|matched_index| self.away_connections.remove(matched_index))
     }
 
+    /// Hold one connection a restart carried, as away, with no per-grant
+    /// cap: every connection that stood live or away before the restart
+    /// stands away after it.
+    pub(crate) fn insert_carried_away_connection(
+        &mut self,
+        away_connection: AwayForwardConnection,
+    ) {
+        self.away_connections.push(away_connection);
+    }
+
     /// Hold one more away connection. At the per-grant cap, the away connection away
     /// longest ends first: its engine closes.
     pub(crate) fn insert_away_connection(&mut self, away_connection: AwayForwardConnection) {
@@ -646,8 +656,7 @@ impl ForwardRecordRegistry {
 
     /// Resume every paused router listener: clear its pause and spawn
     /// accept threads from the sources and pending connections it handed
-    /// back, offering each pending connection first. Unix only.
-    #[cfg(unix)]
+    /// back, offering each pending connection first.
     pub(crate) fn resume_all_router_accepting(&self) {
         for record in &self.records {
             if let Some(shared_listener) = &record.router_listener {
@@ -672,18 +681,23 @@ impl ForwardRecordRegistry {
         }
     }
 
-    /// The carried sockets of every paused router listener, per record:
-    /// its listener sockets and its pending connections, with
-    /// close-on-exec cleared on Unix before any record is built from
-    /// them. A socket whose flag cannot be cleared, or that cannot be
-    /// carried, leaves its listener out whole.
+    /// The carried sockets of the paused router listener of every record
+    /// whose id `kept_record_ids` holds: its listener sockets and its
+    /// pending connections, with close-on-exec cleared on Unix before any
+    /// record is built from them. A socket whose flag cannot be cleared, or
+    /// that cannot be carried, leaves its listener out whole. The listeners
+    /// of every other record keep close-on-exec.
     #[must_use]
     pub(crate) fn list_carried_router_listeners(
         &self,
         target_process_id: u32,
+        kept_record_ids: &std::collections::HashSet<u64>,
     ) -> Vec<CarriedRouterListenerInput> {
         let mut carried_listeners: Vec<CarriedRouterListenerInput> = Vec::new();
         for record in &self.records {
+            if !kept_record_ids.contains(&record.forward_id) {
+                continue;
+            }
             let Some(shared_listener) = &record.router_listener else {
                 continue;
             };
@@ -857,7 +871,9 @@ pub(crate) fn spawn_router_accept_threads(
 /// socket to the first source's thread to offer first. A thread that
 /// leaves on a pause hands its source and its still-pending sockets back
 /// into the shared listener state; a thread that leaves on a stop drops
-/// both.
+/// both. Each thread is noted live on the listener signal before it
+/// starts, and gone after its hand-back. A thread that does not start is
+/// noted gone at once and logged; its source and pending sockets close.
 pub(crate) fn spawn_router_accept_threads_from_sources(
     shared_listener: &Arc<Mutex<RouterListenerShared>>,
     accept_sources: Vec<AcceptSource>,
@@ -883,6 +899,8 @@ pub(crate) fn spawn_router_accept_threads_from_sources(
         let shared_listener_for_return = Arc::clone(shared_listener);
         let first_pending_sockets: Vec<PendingAcceptedSocket> =
             std::mem::take(&mut pending_sockets);
+        signal.note_accept_thread_started();
+        let signal_for_spawn_failure = signal.clone();
         let thread_builder_result = std::thread::Builder::new()
             .name("koshi-forward-accept".to_string())
             .spawn(move || {
@@ -900,7 +918,15 @@ pub(crate) fn spawn_router_accept_threads_from_sources(
                         .paused_pending_sockets
                         .extend(returned_pending_sockets);
                 }
+                signal.note_accept_thread_left();
             });
-        let _ = thread_builder_result;
+        if let Err(spawn_error) = thread_builder_result {
+            tracing::warn!(
+                "an accept thread of forward {} could not start ({spawn_error}); \
+                 that listen socket closes",
+                lock_router_listener(shared_listener).forward_id
+            );
+            signal_for_spawn_failure.note_accept_thread_left();
+        }
     }
 }

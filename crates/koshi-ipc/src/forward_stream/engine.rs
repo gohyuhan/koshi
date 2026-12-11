@@ -329,7 +329,7 @@ pub(super) struct StreamTable {
     /// Whether stream socket I/O stands paused for a carry: every
     /// reader and writer thread has left, or leaves at its next check,
     /// and its socket stands in its entry.
-    is_stream_io_paused: bool,
+    pub(super) is_stream_io_paused: bool,
     /// The socket read or write steps running now, one per thread at
     /// most. A pause waits for this count to reach zero.
     running_socket_step_count: usize,
@@ -541,20 +541,16 @@ pub(super) fn forget_stream_locked(table: &mut StreamTable, stream_id: u32) -> b
     true
 }
 
-/// Forget a stream whose both directions ended and whose kept bytes the
-/// peer granted whole. Returns whether the stream left the table.
+/// Forget a stream whose both directions ended, whose writer shut its
+/// socket's write half down at the peer end, and whose kept bytes the peer
+/// granted whole. Returns whether the stream left the table.
 fn forget_completed_stream_locked(table: &mut StreamTable, stream_id: u32) -> bool {
     let is_completed = table.stream_by_id.get(&stream_id).is_some_and(|stream| {
         stream.open_state == StreamOpenState::Open
             && stream.outgoing.has_seen_end_of_input
             && stream.outgoing.has_announced_end_on_current_link
             && stream.outgoing.granted_byte_count == stream.outgoing.read_byte_count
-            && stream
-                .incoming
-                .peer_end_byte_count
-                .is_some_and(|peer_end_byte_count| {
-                    stream.incoming.written_byte_count == peer_end_byte_count
-                })
+            && stream.incoming.has_delivered_end
     });
     if is_completed {
         return forget_stream_locked(table, stream_id);
@@ -1396,12 +1392,6 @@ pub enum ExportCarriedConnectionError {
 }
 
 impl ForwardStreamEngine {
-    /// Whether stream socket I/O stands paused on this engine.
-    #[must_use]
-    pub fn is_stream_io_paused(&self) -> bool {
-        lock_stream_table(&self.shared_table).is_stream_io_paused
-    }
-
     /// Pause every stream reader and writer of this engine: forget every
     /// stream whose open is pending, set the pause flag, write the wake
     /// byte, wake every stream condvar, and wait until no socket step is
@@ -1685,7 +1675,10 @@ impl ForwardStreamEngine {
     /// in `LinkState::Down` at the carried generation, identifiers and
     /// held forwards restored, each stream's socket wrapped (a Unix
     /// descriptor that fails validation is closed and its stream dropped)
-    /// and its threads spawned. A return then runs the existing
+    /// and its threads spawned. A stream whose kept or queued bytes do not
+    /// decode has its socket closed and is dropped. When the engine's wake
+    /// pair cannot be created, every carried socket is closed and the
+    /// import gives `None`. A return then runs the existing
     /// `claim_link_generation`, `take_stream_resume_counts` and
     /// `prepare_resume` unchanged.
     pub fn import_carried_connection(
@@ -1693,7 +1686,15 @@ impl ForwardStreamEngine {
         connect_stream_end: ConnectStreamEndFunction,
     ) -> Option<ImportedCarriedConnection> {
         use base64::Engine;
-        let engine = ForwardStreamEngine::try_new(carried.role, connect_stream_end).ok()?;
+        let engine = match ForwardStreamEngine::try_new(carried.role, connect_stream_end) {
+            Ok(engine) => engine,
+            Err(_) => {
+                for stream in &carried.streams {
+                    super::stream_socket::close_carried_socket(&stream.socket);
+                }
+                return None;
+            }
+        };
         {
             let mut table = lock_stream_table(&engine.shared_table);
             table.link_state = LinkState::Down;
@@ -1719,6 +1720,7 @@ impl ForwardStreamEngine {
             let queued_bytes =
                 base64::engine::general_purpose::STANDARD.decode(&stream.queued_bytes_base64);
             let (Ok(kept_bytes), Ok(queued_bytes)) = (kept_bytes, queued_bytes) else {
+                super::stream_socket::close_carried_socket(&stream.socket);
                 dropped_streams.push((stream_id, forward_id));
                 continue;
             };
@@ -1732,19 +1734,19 @@ impl ForwardStreamEngine {
             };
             {
                 let mut table = lock_stream_table(&engine.shared_table);
-                let mut entry = StreamEntry::new(stream_id, StreamOpenState::Open);
-                entry.forward_id = forward_id;
-                entry.socket_closer = Some(socket_closer);
-                entry.outgoing.kept_bytes = kept_bytes.into();
-                entry.outgoing.granted_byte_count = stream.granted_byte_count;
-                entry.outgoing.read_byte_count = stream.read_byte_count;
-                entry.outgoing.has_seen_end_of_input = stream.has_seen_end_of_input;
-                entry.incoming.queued_bytes = queued_bytes.into();
-                entry.incoming.written_byte_count = stream.written_byte_count;
-                entry.incoming.last_granted_byte_count = stream.last_granted_byte_count;
-                entry.incoming.peer_end_byte_count = stream.peer_end_byte_count;
-                entry.incoming.has_delivered_end = stream.has_delivered_end;
-                table.stream_by_id.insert(stream_id, entry);
+                let mut stream_entry = StreamEntry::new(stream_id, StreamOpenState::Open);
+                stream_entry.forward_id = forward_id;
+                stream_entry.socket_closer = Some(socket_closer);
+                stream_entry.outgoing.kept_bytes = kept_bytes.into();
+                stream_entry.outgoing.granted_byte_count = stream.granted_byte_count;
+                stream_entry.outgoing.read_byte_count = stream.read_byte_count;
+                stream_entry.outgoing.has_seen_end_of_input = stream.has_seen_end_of_input;
+                stream_entry.incoming.queued_bytes = queued_bytes.into();
+                stream_entry.incoming.written_byte_count = stream.written_byte_count;
+                stream_entry.incoming.last_granted_byte_count = stream.last_granted_byte_count;
+                stream_entry.incoming.peer_end_byte_count = stream.peer_end_byte_count;
+                stream_entry.incoming.has_delivered_end = stream.has_delivered_end;
+                table.stream_by_id.insert(stream_id, stream_entry);
             }
             spawns.push((stream_id, reader_socket, writer_socket));
         }
@@ -2129,7 +2131,7 @@ fn spawn_stream_socket_threads(
     reader_socket: StreamSocket,
     writer_socket: StreamSocket,
 ) -> bool {
-    let did_set_non_blocking_fail = reader_socket.set_non_blocking(true).is_err()
+    let has_non_blocking_failed = reader_socket.set_non_blocking(true).is_err()
         || writer_socket.set_non_blocking(true).is_err();
     {
         let mut table = lock_stream_table(shared_table);
@@ -2145,7 +2147,7 @@ fn spawn_stream_socket_threads(
         .name("koshi-forward-stream-writer".to_string())
         .spawn(move || run_stream_writer(writer_shared_table, stream_id, writer_socket))
         .is_ok();
-    if reader_spawned && writer_spawned && !did_set_non_blocking_fail {
+    if reader_spawned && writer_spawned && !has_non_blocking_failed {
         return true;
     }
     {
@@ -2305,7 +2307,7 @@ fn record_written_bytes(
     written_byte_count: usize,
 ) {
     let mut table = lock_stream_table(shared_table);
-    let mut did_enqueue_grant = false;
+    let mut has_enqueued_grant = false;
     let mut writer_condvar: Option<Arc<Condvar>> = None;
     if let Some(stream) = table.stream_by_id.get_mut(&stream_id) {
         writer_condvar = Some(stream.writer_condvar.clone());
@@ -2317,7 +2319,7 @@ fn record_written_bytes(
                     >= 64 * 1024)
         {
             stream.incoming.last_granted_byte_count = stream.incoming.written_byte_count;
-            did_enqueue_grant = true;
+            has_enqueued_grant = true;
             let grant_frame = ForwardControlFrame::GrantWindow {
                 stream_id,
                 written_byte_count: stream.incoming.written_byte_count,
@@ -2330,7 +2332,7 @@ fn record_written_bytes(
     if let Some(writer_condvar) = writer_condvar {
         writer_condvar.notify_all();
     }
-    if did_enqueue_grant {
+    if has_enqueued_grant {
         shared_table.notify_link_writer();
     }
     if is_completed {

@@ -2108,6 +2108,89 @@ fn closing_a_split_named_pipe_ends_a_read_and_a_write_blocked_on_it() {
     drop(server_connection);
 }
 
+#[cfg(windows)]
+#[test]
+fn a_pausable_pipe_read_reports_the_end_when_the_other_end_closes() {
+    let pipe_name = format!("koshi-forward-end-test-{}", std::process::id());
+    let listener = crate::transport::Listener::bind(&pipe_name).expect("bind the pipe");
+    let accept_thread = std::thread::spawn(move || listener.accept().expect("accept the caller"));
+    let mut pipe_socket =
+        crate::transport::connect_forward_pipe_stream(&pipe_name, Duration::from_secs(5))
+            .expect("connect the pipe");
+    let server_connection = accept_thread.join().expect("the accept finishes");
+    drop(server_connection);
+    let mut read_buffer = [0u8; 16];
+    assert!(matches!(
+        pipe_socket.read_pausable(&mut read_buffer),
+        crate::forward_stream::stream_socket::PausableStepOutcome::Completed(0)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wrapped_carried_stream_takes_close_on_exec_back() {
+    use std::os::fd::IntoRawFd;
+    let (carried_end, _peer_end) = std::os::unix::net::UnixStream::pair().expect("the pair");
+    let descriptor = carried_end.into_raw_fd();
+    set_descriptor_close_on_exec(descriptor, false).expect("clear close-on-exec for the carry");
+    let wrapped_socket = CarriedSocket::UnixStream {
+        descriptor,
+        socket_kind: CarriedSocketKind::Unix,
+    }
+    .wrap_stream_socket()
+    .expect("the carried stream wraps");
+    // SAFETY: `F_GETFD` reads no memory.
+    let descriptor_flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+    assert_eq!(descriptor_flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+    drop(wrapped_socket);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_import_closes_the_socket_of_a_stream_whose_bytes_do_not_decode() {
+    use std::os::fd::IntoRawFd;
+    let (carried_end, mut peer_end) = std::os::unix::net::UnixStream::pair().expect("the pair");
+    peer_end
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set the read timeout");
+    let descriptor = carried_end.into_raw_fd();
+    let carried = CarriedForwardConnection {
+        role: ForwardStreamRole::Router,
+        link_generation: 1,
+        next_viewer_stream_id: 3,
+        next_router_stream_id: 2,
+        highest_viewer_open_stream_id: 1,
+        highest_router_open_stream_id: 0,
+        held_forwards: vec![(1, CarriedHeldForward::Listens)],
+        streams: vec![CarriedForwardStream {
+            stream_id: 1,
+            forward_id: 1,
+            kept_bytes_base64: "not base64!".to_string(),
+            granted_byte_count: 0,
+            read_byte_count: 0,
+            has_seen_end_of_input: false,
+            queued_bytes_base64: String::new(),
+            written_byte_count: 0,
+            last_granted_byte_count: 0,
+            peer_end_byte_count: None,
+            has_delivered_end: false,
+            socket: CarriedSocket::UnixStream {
+                descriptor,
+                socket_kind: CarriedSocketKind::Unix,
+            },
+        }],
+        dropped_stream_ids: Vec::new(),
+    };
+    let imported = ForwardStreamEngine::import_carried_connection(carried, connect_test_tcp_end)
+        .expect("the connection imports");
+    assert_eq!(imported.dropped_streams, vec![(1, 1)]);
+    let mut end_buffer = [0u8; 1];
+    assert_eq!(
+        peer_end.read(&mut end_buffer).expect("read the peer end"),
+        0
+    );
+}
+
 /// Start an echo server on a loopback port: it echoes every chunk back
 /// until end of input and hands back its port.
 fn start_echo_server() -> u16 {
@@ -2737,14 +2820,18 @@ fn pause_with_bytes_flowing_counts_every_byte() {
         });
         engine_pair.viewer_engine.pause_stream_socket_io();
         engine_pair.router_harness.engine.pause_stream_socket_io();
-        assert!(engine_pair.viewer_engine.is_stream_io_paused());
-        assert!(engine_pair.router_harness.engine.is_stream_io_paused());
+        assert!(lock_stream_table(&engine_pair.viewer_engine.shared_table).is_stream_io_paused);
+        assert!(
+            lock_stream_table(&engine_pair.router_harness.engine.shared_table).is_stream_io_paused
+        );
         assert_outgoing_count_invariant(&engine_pair.viewer_engine);
         assert_outgoing_count_invariant(&engine_pair.router_harness.engine);
         engine_pair.viewer_engine.resume_stream_socket_io();
         engine_pair.router_harness.engine.resume_stream_socket_io();
-        assert!(!engine_pair.viewer_engine.is_stream_io_paused());
-        assert!(!engine_pair.router_harness.engine.is_stream_io_paused());
+        assert!(!lock_stream_table(&engine_pair.viewer_engine.shared_table).is_stream_io_paused);
+        assert!(
+            !lock_stream_table(&engine_pair.router_harness.engine.shared_table).is_stream_io_paused
+        );
     }
 
     viewer_writer.join().expect("the viewer writer ends");
@@ -2860,8 +2947,17 @@ fn export_then_import_resumes_with_the_same_sha256() {
     });
 
     wait_until(|| {
-        outgoing_counts(&engine_pair.viewer_engine, 1).1 >= 1024 * 1024
-            && outgoing_counts(&engine_pair.router_harness.engine, 1).1 >= 1024 * 1024
+        [
+            &engine_pair.viewer_engine,
+            &engine_pair.router_harness.engine,
+        ]
+        .iter()
+        .all(|engine| {
+            lock_stream_table(&engine.shared_table)
+                .stream_by_id
+                .get(&1)
+                .is_some_and(|stream| stream.outgoing.read_byte_count >= 1024 * 1024)
+        })
     });
     let old_router_engine = engine_pair.router_harness.engine.clone();
     old_router_engine.pause_stream_socket_io();
@@ -2882,7 +2978,7 @@ fn export_then_import_resumes_with_the_same_sha256() {
         .expect("the carried connection imports");
     assert_eq!(imported.dropped_streams, Vec::<(u32, u64)>::new());
     let new_router_engine = imported.engine;
-    assert!(!new_router_engine.is_stream_io_paused());
+    assert!(!lock_stream_table(&new_router_engine.shared_table).is_stream_io_paused);
 
     viewer_engine.wait_for_link_drop(1);
     let viewer_claimed_generation = viewer_engine
@@ -2933,6 +3029,42 @@ fn export_then_import_resumes_with_the_same_sha256() {
 }
 
 #[test]
+fn the_end_reaches_a_program_that_ended_first_while_another_handle_holds_the_socket() {
+    let engine_pair = build_engine_pair();
+    let (engine_end_stream, mut viewer_program) = build_tcp_pair();
+    viewer_program
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    let engine_end_extra_handle = engine_end_stream.try_clone().expect("clone the engine end");
+    let opened_stream_id = open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1);
+    assert_eq!(opened_stream_id, 1);
+    wait_for_stream_open(&engine_pair.viewer_engine, 1);
+    let mut router_program = engine_pair.router_program_end(1);
+
+    viewer_program
+        .shutdown(Shutdown::Write)
+        .expect("end toward the router");
+    let mut router_received_bytes = Vec::new();
+    router_program
+        .read_to_end(&mut router_received_bytes)
+        .expect("the router program reads the end");
+    assert_eq!(router_received_bytes, Vec::<u8>::new());
+
+    router_program
+        .write_all(b"the last bytes")
+        .expect("write toward the viewer");
+    router_program
+        .shutdown(Shutdown::Write)
+        .expect("end toward the viewer");
+    let mut viewer_received_bytes = Vec::new();
+    viewer_program
+        .read_to_end(&mut viewer_received_bytes)
+        .expect("the viewer program reads the end");
+    assert_eq!(viewer_received_bytes, b"the last bytes".to_vec());
+    drop(engine_end_extra_handle);
+}
+
+#[test]
 fn resume_after_pause_without_export_keeps_streaming() {
     let engine_pair = build_engine_pair();
     let viewer_program = open_viewer_stream(&engine_pair, 1);
@@ -2954,10 +3086,10 @@ fn resume_after_pause_without_export_keeps_streaming() {
     });
     wait_until(|| outgoing_counts(&engine_pair.viewer_engine, 1).1 >= 512 * 1024);
     engine_pair.viewer_engine.pause_stream_socket_io();
-    assert!(engine_pair.viewer_engine.is_stream_io_paused());
+    assert!(lock_stream_table(&engine_pair.viewer_engine.shared_table).is_stream_io_paused);
     assert_outgoing_count_invariant(&engine_pair.viewer_engine);
     engine_pair.viewer_engine.resume_stream_socket_io();
-    assert!(!engine_pair.viewer_engine.is_stream_io_paused());
+    assert!(!lock_stream_table(&engine_pair.viewer_engine.shared_table).is_stream_io_paused);
     writer.join().expect("the writer ends");
     let (digest, byte_count) = reader.join().expect("the reader ends");
     assert_eq!(byte_count, pattern.len());
@@ -2977,12 +3109,12 @@ fn a_pending_open_is_forgotten_at_the_pause() {
             .is_some_and(|stream| stream.open_state == StreamOpenState::PendingOpen)
     });
     engine_pair.viewer_engine.pause_stream_socket_io();
-    assert!(engine_pair.viewer_engine.is_stream_io_paused());
+    assert!(lock_stream_table(&engine_pair.viewer_engine.shared_table).is_stream_io_paused);
     let table = lock_stream_table(&engine_pair.viewer_engine.shared_table);
     assert_eq!(table.stream_by_id.len(), 0);
     drop(table);
     engine_pair.viewer_engine.resume_stream_socket_io();
-    assert!(!engine_pair.viewer_engine.is_stream_io_paused());
+    assert!(!lock_stream_table(&engine_pair.viewer_engine.shared_table).is_stream_io_paused);
 }
 
 #[cfg(unix)]

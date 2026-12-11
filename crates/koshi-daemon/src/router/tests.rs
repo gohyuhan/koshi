@@ -11094,7 +11094,7 @@ fn build_record_test_connection_input() -> resume_record::RouterResumeConnection
         grant_token_hash: "a-grant-hash".to_string(),
         current_resume_token_hash: "aa-current-hash".to_string(),
         previous_resume_token_hash: Some("aa-previous-hash".to_string()),
-        away_elapsed_ms: 3_600_000,
+        away_elapsed_ms: 5_000,
         carried: koshi_ipc::forward_stream::CarriedForwardConnection {
             role: koshi_ipc::forward_stream::ForwardStreamRole::Router,
             link_generation: 5,
@@ -11133,12 +11133,13 @@ fn the_record_round_trips_registries() {
             port: 5432,
         },
         grant_token_hash: "a-grant-hash".to_string(),
-        away_elapsed_ms: 3_600_000,
+        away_elapsed_ms: 5_000,
         connection_index: 0,
     }];
     let file = resume_record::build_router_resume_file(
-        std::process::id(),
-        resume_record::process_start_unix_millis(std::process::id())
+        resume_record::RouterProcessIdentity::find(std::process::id())
+            .expect("this process's start time reads"),
+        resume_record::RouterProcessIdentity::find(std::process::id())
             .expect("this process's start time reads"),
         10,
         records,
@@ -11146,7 +11147,7 @@ fn the_record_round_trips_registries() {
         Vec::new(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
-    let outcome = resume_record::read_router_resume_record(&record_path);
+    let outcome = resume_record::read_router_resume_record(&record_path).outcome;
     assert!(!record_path.exists(), "the record is deleted on read");
     let resume_record::RouterResumeReadOutcome::Parsed(parsed) = outcome else {
         panic!("the written record reads back parsed");
@@ -11169,13 +11170,13 @@ fn the_record_round_trips_registries() {
     );
     assert_eq!(
         now.duration_since(away_connections[0].went_away_at),
-        Duration::from_secs(3600)
+        Duration::from_secs(5)
     );
 
     let record_rows = forward_records.list_records_for_carrying(now);
     assert_eq!(record_rows.len(), 1);
     assert_eq!(record_rows[0].forward_id, 7);
-    assert_eq!(record_rows[0].away_elapsed_ms, 3_600_000);
+    assert_eq!(record_rows[0].away_elapsed_ms, 5_000);
     assert!(record_rows[0]
         .carrier_engine
         .is_same_engine_as(&away_connections[0].engine));
@@ -11202,8 +11203,9 @@ fn a_router_listen_record_that_carries_no_listener_is_dropped() {
         connection_index: 0,
     }];
     let file = resume_record::build_router_resume_file(
-        std::process::id(),
-        resume_record::process_start_unix_millis(std::process::id())
+        resume_record::RouterProcessIdentity::find(std::process::id())
+            .expect("this process's start time reads"),
+        resume_record::RouterProcessIdentity::find(std::process::id())
             .expect("this process's start time reads"),
         10,
         records,
@@ -11212,7 +11214,7 @@ fn a_router_listen_record_that_carries_no_listener_is_dropped() {
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let resume_record::RouterResumeReadOutcome::Parsed(parsed) =
-        resume_record::read_router_resume_record(&record_path)
+        resume_record::read_router_resume_record(&record_path).outcome
     else {
         panic!("the written record reads back parsed");
     };
@@ -11231,7 +11233,7 @@ fn a_router_listen_record_that_carries_no_listener_is_dropped() {
 fn no_record_starts_with_no_forward() {
     let runtime_directory = build_test_runtime_directory();
     let record_path = resolve_router_resume_record_path(runtime_directory.path());
-    let outcome = resume_record::read_router_resume_record(&record_path);
+    let outcome = resume_record::read_router_resume_record(&record_path).outcome;
     assert!(matches!(
         outcome,
         resume_record::RouterResumeReadOutcome::Absent
@@ -11239,17 +11241,33 @@ fn no_record_starts_with_no_forward() {
 }
 
 #[test]
-fn a_router_that_ends_idle_writes_no_record() {
-    let runtime_directory = build_test_runtime_directory();
+fn a_restart_with_nothing_to_carry_builds_a_record_with_an_empty_body() {
     let remote_state = build_no_remote_state();
-    let built = build_router_resume_for_restart(
-        &remote_state,
-        std::process::id(),
-        resume_record::process_start_unix_millis(std::process::id()),
-        std::process::id(),
+    let built = build_router_resume_for_restart(&remote_state, std::process::id());
+    let resume_file = built.resume_file.expect("the carry builds a record");
+    let own_start_millis =
+        resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
+    assert_eq!(resume_file.reader_process_id, std::process::id());
+    assert_eq!(
+        resume_file.reader_process_start_time_unix_millis,
+        own_start_millis
     );
-    assert!(matches!(built.outcome, RouterResumeBuildOutcome::Empty));
-    assert!(!resolve_router_resume_record_path(runtime_directory.path()).exists());
+    assert_eq!(resume_file.writer_process_id, std::process::id());
+    assert_eq!(
+        resume_file.writer_process_start_time_unix_millis,
+        own_start_millis
+    );
+    assert_eq!(resume_file.carried_sockets, Vec::new());
+    assert_eq!(
+        resume_file.body,
+        resume_record::RouterResumeBody {
+            next_forward_id: remote_state.forward_records.get_next_forward_id(),
+            records: Vec::new(),
+            connections: Vec::new(),
+            listeners: Vec::new(),
+        }
+    );
+    assert!(built.kept_engines.is_empty());
 }
 
 #[cfg(unix)]
@@ -11288,8 +11306,12 @@ fn a_record_of_another_process_is_deleted_and_touches_no_descriptor() {
         });
     let other_process_id = std::process::id().wrapping_add(1);
     let file = resume_record::build_router_resume_file(
-        other_process_id,
-        resume_record::process_start_unix_millis(std::process::id())
+        resume_record::RouterProcessIdentity {
+            process_id: other_process_id,
+            start_time_unix_millis: resume_record::process_start_unix_millis(std::process::id())
+                .expect("this process's start time reads"),
+        },
+        resume_record::RouterProcessIdentity::find(std::process::id())
             .expect("this process's start time reads"),
         10,
         Vec::new(),
@@ -11298,7 +11320,7 @@ fn a_record_of_another_process_is_deleted_and_touches_no_descriptor() {
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
 
-    let outcome = resume_record::read_router_resume_record(&record_path);
+    let outcome = resume_record::read_router_resume_record(&record_path).outcome;
     assert!(matches!(
         outcome,
         resume_record::RouterResumeReadOutcome::Rejected
@@ -11322,12 +11344,12 @@ fn a_record_whose_body_cannot_be_read_closes_every_carried_socket() {
     let own_start_millis =
         resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
     let record_text = format!(
-        "{{\"format\":1,\"writer_process_id\":{},\"writer_process_start_time_unix_millis\":{own_start_millis},\"carried_sockets\":[{{\"UnixStream\":{{\"descriptor\":{carried_descriptor},\"socket_kind\":\"Unix\"}}}}],\"body\":{{\"nope\":1}}}}",
+        "{{\"format\":1,\"reader_process_id\":{},\"reader_process_start_time_unix_millis\":{own_start_millis},\"carried_sockets\":[{{\"UnixStream\":{{\"descriptor\":{carried_descriptor},\"socket_kind\":\"Unix\"}}}}],\"body\":{{\"nope\":1}}}}",
         std::process::id()
     );
     std::fs::write(&record_path, record_text).expect("the bad record writes");
 
-    let outcome = resume_record::read_router_resume_record(&record_path);
+    let outcome = resume_record::read_router_resume_record(&record_path).outcome;
     assert!(matches!(
         outcome,
         resume_record::RouterResumeReadOutcome::Rejected
@@ -11341,26 +11363,212 @@ fn a_record_whose_body_cannot_be_read_closes_every_carried_socket() {
 
 #[cfg(unix)]
 #[test]
-fn a_failed_exec_puts_close_on_exec_back_on_every_carried_descriptor() {
+fn a_restart_that_does_not_complete_rolls_the_carry_back_and_accepting_resumes() {
+    let engine = koshi_ipc::forward_stream::ForwardStreamEngine::try_new(
+        koshi_ipc::forward_stream::ForwardStreamRole::Router,
+        koshi_ipc::forward_stream::connect_forward_end,
+    )
+    .expect("the engine creates");
+    let listen_end = koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+        bind_address: Some("127.0.0.1".to_string()),
+        port: 0,
+    };
+    let bound_listener = koshi_ipc::forward_listen::bind_forward_listen_end(&listen_end)
+        .expect("bind the router listener");
+    let filled_listen_end =
+        koshi_ipc::forward_listen::fill_bound_listen_port(&listen_end, &bound_listener);
+    let koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+        port: listener_port,
+        ..
+    } = filled_listen_end
+    else {
+        panic!("a tcp listen end fills its port");
+    };
+    let shared_listener = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::forward_service::RouterListenerShared {
+            forward_id: 1,
+            engine: engine.clone(),
+            signal: koshi_ipc::forward_listen::ForwardListenerSignal::new(),
+            paused_listener_sources: Vec::new(),
+            paused_pending_sockets: Vec::new(),
+        },
+    ));
+    crate::forward_service::spawn_router_accept_threads(&shared_listener, bound_listener);
+    let mut forward_records = ForwardRecordRegistry::new();
+    forward_records.insert_carried_record(crate::forward_service::ForwardRecord {
+        forward_id: 1,
+        direction: koshi_ipc::forward_stream::ForwardDirection::RouterListen,
+        bound_listen_end: filled_listen_end,
+        connect_end: koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 9,
+        },
+        grant_token_hash: "a-grant-hash".to_string(),
+        carrier_engine: engine.clone(),
+        away_since: Some(Instant::now()),
+        router_listener: Some(std::sync::Arc::clone(&shared_listener)),
+    });
+    forward_records.set_next_forward_id(2);
+    let mut forward_registry = ForwardConnectionRegistry::new();
+    forward_registry.insert_away_connection(AwayForwardConnection {
+        grant_token_hash: "a-grant-hash".to_string(),
+        current_resume_token_hash: "aa-current".to_string(),
+        previous_resume_token_hash: None,
+        engine: engine.clone(),
+        went_away_at: Instant::now(),
+    });
+    let mut remote_state = build_no_remote_state();
+    remote_state.forward_records = forward_records;
+    remote_state.forward_registry = forward_registry;
+    let _first_client =
+        std::net::TcpStream::connect(("127.0.0.1", listener_port)).expect("connect first client");
+
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let BuiltRouterResumeForRestart {
+        resume_file,
+        kept_engines,
+    } = build_router_resume_for_restart(&remote_state, std::process::id());
+    let Some(resume_file) = resume_file else {
+        panic!("the carry builds a record");
+    };
+    resume_record::write_router_resume_file(&record_path, &resume_file).expect("record writes");
+    let carried_descriptors: Vec<i32> = resume_file
+        .carried_sockets
+        .iter()
+        .flat_map(|carried_socket| carried_socket.list_unix_descriptors())
+        .collect();
+    assert_ne!(carried_descriptors.len(), 0);
+    for descriptor in &carried_descriptors {
+        // SAFETY: `F_GETFD` reads no memory.
+        let descriptor_flags = unsafe { libc::fcntl(*descriptor, libc::F_GETFD) };
+        assert_eq!(
+            descriptor_flags & libc::FD_CLOEXEC,
+            0,
+            "the carry clears it"
+        );
+    }
+
+    roll_back_router_carry(&resume_file.carried_sockets, &record_path, &kept_engines);
+    remote_state.forward_records.resume_all_router_accepting();
+    for descriptor in &carried_descriptors {
+        // SAFETY: `F_GETFD` reads no memory.
+        let descriptor_flags = unsafe { libc::fcntl(*descriptor, libc::F_GETFD) };
+        assert_eq!(
+            descriptor_flags & libc::FD_CLOEXEC,
+            libc::FD_CLOEXEC,
+            "the roll-back puts close-on-exec back"
+        );
+    }
+    assert!(!record_path.exists(), "the roll-back deletes the record");
+
+    // The resumed accept thread runs again: it takes the client, holds it
+    // while the record's connection is away, and hands it and its source
+    // back at the next pause.
+    let held_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        remote_state.forward_records.pause_all_router_accepting();
+        remote_state
+            .forward_records
+            .wait_until_router_accepting_paused();
+        let (held_connection_count, handed_back_source_count) = {
+            let shared = shared_listener.lock().expect("the shared listener");
+            (
+                shared.paused_pending_sockets.len(),
+                shared.paused_listener_sources.len(),
+            )
+        };
+        if held_connection_count == 1 && handed_back_source_count == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < held_deadline,
+            "the resumed listener holds the client"
+        );
+        remote_state.forward_records.resume_all_router_accepting();
+    }
+    let signal = shared_listener
+        .lock()
+        .expect("the shared listener")
+        .signal
+        .clone();
+    signal.request_stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_that_does_not_parse_closes_no_descriptor() {
+    use std::io::Read as _;
     use std::os::fd::AsRawFd;
-    let (stream, _peer_stream) = std::os::unix::net::UnixStream::pair().expect("the cloexec pair");
-    let descriptor = stream.as_raw_fd();
-    // SAFETY: `F_GETFD` reads no memory.
-    let flags_before = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
-    assert_ne!(flags_before & libc::FD_CLOEXEC, 0, "std sets close-on-exec");
-    koshi_ipc::forward_stream::set_descriptor_close_on_exec(descriptor, false)
-        .expect("clear close-on-exec for the carry");
-    // SAFETY: `F_GETFD` reads no memory.
-    let flags_carried = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
-    assert_eq!(flags_carried & libc::FD_CLOEXEC, 0, "the carry clears it");
-    koshi_ipc::forward_stream::set_descriptor_close_on_exec(descriptor, true)
-        .expect("close-on-exec back after the failed exec");
-    // SAFETY: `F_GETFD` reads no memory.
-    let flags_restored = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
-    assert_ne!(
-        flags_restored & libc::FD_CLOEXEC,
-        0,
-        "a failed exec puts close-on-exec back"
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let (held_end, mut peer_end) = std::os::unix::net::UnixStream::pair().expect("the held pair");
+    peer_end
+        .set_nonblocking(true)
+        .expect("the peer end reads without waiting");
+    let carried_socket = koshi_ipc::forward_stream::CarriedSocket::UnixStream {
+        descriptor: held_end.as_raw_fd(),
+        socket_kind: koshi_ipc::forward_stream::CarriedSocketKind::Unix,
+    };
+    let record_text = serde_json::json!({
+        "format": 1,
+        "reader_process_id": 5000,
+        "reader_process_start_time_unix_millis": 0,
+        "carried_sockets": [carried_socket],
+    })
+    .to_string();
+    std::fs::write(&record_path, record_text).expect("the damaged record writes");
+
+    let outcome = resume_record::read_router_resume_record(&record_path).outcome;
+    assert!(matches!(
+        outcome,
+        resume_record::RouterResumeReadOutcome::Rejected
+    ));
+    assert!(!record_path.exists(), "the damaged record is deleted");
+    let mut peer_buffer = [0u8; 1];
+    assert_eq!(
+        peer_end
+            .read(&mut peer_buffer)
+            .expect_err("the held end stays open")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(held_end);
+}
+
+#[test]
+fn a_restart_keeps_every_carried_connection_of_one_grant() {
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let carried_connection_count =
+        crate::forward_service::MAX_AWAY_FORWARD_CONNECTION_COUNT_PER_GRANT + 1;
+    let file = resume_record::build_router_resume_file(
+        resume_record::RouterProcessIdentity::find(std::process::id())
+            .expect("this process's start time reads"),
+        resume_record::RouterProcessIdentity::find(std::process::id())
+            .expect("this process's start time reads"),
+        1,
+        Vec::new(),
+        (0..carried_connection_count)
+            .map(|_| build_record_test_connection_input())
+            .collect(),
+        Vec::new(),
+    );
+    resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
+    let resume_record::RouterResumeReadOutcome::Parsed(parsed) =
+        resume_record::read_router_resume_record(&record_path).outcome
+    else {
+        panic!("the written record reads back parsed");
+    };
+    let token_store_path = write_active_grant_store(runtime_directory.path(), "a-grant-hash");
+    let (forward_registry, _forward_records) = resume_record::rebuild_registries_from_resume(
+        *parsed,
+        Instant::now(),
+        Some(&token_store_path),
+    );
+    assert_eq!(
+        forward_registry.list_away_connections().len(),
+        carried_connection_count
     );
 }
 
@@ -11395,8 +11603,9 @@ fn write_and_read_simple_record(
 ) -> resume_record::ParsedRouterResume {
     let record_path = resolve_router_resume_record_path(runtime_directory);
     let file = resume_record::build_router_resume_file(
-        std::process::id(),
-        resume_record::process_start_unix_millis(std::process::id())
+        resume_record::RouterProcessIdentity::find(std::process::id())
+            .expect("this process's start time reads"),
+        resume_record::RouterProcessIdentity::find(std::process::id())
             .expect("this process's start time reads"),
         8,
         vec![resume_record::RecordedForwardRecord {
@@ -11418,7 +11627,7 @@ fn write_and_read_simple_record(
         Vec::new(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
-    let outcome = resume_record::read_router_resume_record(&record_path);
+    let outcome = resume_record::read_router_resume_record(&record_path).outcome;
     let resume_record::RouterResumeReadOutcome::Parsed(parsed) = outcome else {
         panic!("the simple record reads back parsed");
     };
@@ -11492,15 +11701,19 @@ fn a_record_whose_start_time_differs_is_deleted_and_touches_no_descriptor() {
             },
         });
     let file = resume_record::build_router_resume_file(
-        std::process::id(),
-        own_start_millis + 1000,
+        resume_record::RouterProcessIdentity {
+            process_id: std::process::id(),
+            start_time_unix_millis: own_start_millis + 1000,
+        },
+        resume_record::RouterProcessIdentity::find(std::process::id())
+            .expect("this process's start time reads"),
         10,
         Vec::new(),
         vec![connection_input],
         Vec::new(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
-    let outcome = resume_record::read_router_resume_record(&record_path);
+    let outcome = resume_record::read_router_resume_record(&record_path).outcome;
     assert!(matches!(
         outcome,
         resume_record::RouterResumeReadOutcome::Rejected
@@ -11525,8 +11738,8 @@ fn a_record_naming_a_regular_file_leaves_it_open() {
         resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
     let record_text = serde_json::json!({
         "format": 1,
-        "writer_process_id": std::process::id(),
-        "writer_process_start_time_unix_millis": own_start_millis,
+        "reader_process_id": std::process::id(),
+        "reader_process_start_time_unix_millis": own_start_millis,
         "carried_sockets": [
             {"UnixStream": {"descriptor": regular_descriptor, "socket_kind": "Unix"}}
         ],
@@ -11565,7 +11778,7 @@ fn a_record_naming_a_regular_file_leaves_it_open() {
     })
     .to_string();
     std::fs::write(&record_path, record_text).expect("the record writes");
-    let outcome = resume_record::read_router_resume_record(&record_path);
+    let outcome = resume_record::read_router_resume_record(&record_path).outcome;
     let resume_record::RouterResumeReadOutcome::Parsed(parsed) = outcome else {
         panic!("the crafted record reads back parsed");
     };
@@ -11597,8 +11810,8 @@ fn a_newer_format_record_closes_every_socket_it_lists() {
         resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
     let record_text = serde_json::json!({
         "format": 2,
-        "writer_process_id": std::process::id(),
-        "writer_process_start_time_unix_millis": own_start_millis,
+        "reader_process_id": std::process::id(),
+        "reader_process_start_time_unix_millis": own_start_millis,
         "future_field": true,
         "carried_sockets": [
             {"UnixStream": {"descriptor": carried_descriptor, "socket_kind": "Unix"}}
@@ -11607,7 +11820,7 @@ fn a_newer_format_record_closes_every_socket_it_lists() {
     })
     .to_string();
     std::fs::write(&record_path, record_text).expect("the newer record writes");
-    let outcome = resume_record::read_router_resume_record(&record_path);
+    let outcome = resume_record::read_router_resume_record(&record_path).outcome;
     assert!(matches!(
         outcome,
         resume_record::RouterResumeReadOutcome::Rejected
@@ -11851,21 +12064,14 @@ fn a_connection_accepted_while_away_and_one_arriving_during_the_pause_survive_a_
 
     let runtime_directory = build_test_runtime_directory();
     let record_path = resolve_router_resume_record_path(runtime_directory.path());
-    let own_start_millis =
-        resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
-    let built_resume = build_router_resume_for_restart(
-        &remote_state,
-        std::process::id(),
-        Some(own_start_millis),
-        std::process::id(),
-    );
-    let RouterResumeBuildOutcome::Written(resume_file) = built_resume.outcome else {
+    let built_resume = build_router_resume_for_restart(&remote_state, std::process::id());
+    let Some(resume_file) = built_resume.resume_file else {
         panic!("the carry builds a record");
     };
     resume_record::write_router_resume_file(&record_path, &resume_file).expect("record writes");
     #[cfg(unix)]
     duplicate_carried_descriptors_in_record_file(&record_path);
-    let outcome = resume_record::read_router_resume_record(&record_path);
+    let outcome = resume_record::read_router_resume_record(&record_path).outcome;
     let resume_record::RouterResumeReadOutcome::Parsed(parsed) = outcome else {
         panic!("the carry record reads back parsed");
     };
@@ -11942,4 +12148,143 @@ fn a_connection_accepted_while_away_and_one_arriving_during_the_pause_survive_a_
     assert_eq!(opened_stream_ids, vec![2, 4]);
     imported_engine.close_all();
     engine.close_all();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_record_another_router_wrote_names_that_router_as_the_previous_router() {
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let file = resume_record::build_router_resume_file(
+        resume_record::RouterProcessIdentity::find(std::process::id())
+            .expect("this process's start time reads"),
+        resume_record::RouterProcessIdentity {
+            process_id: 5000,
+            start_time_unix_millis: 0,
+        },
+        1,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
+    let router_resume_read = resume_record::read_router_resume_record(&record_path);
+    assert_eq!(
+        router_resume_read.previous_router_process,
+        Some(resume_record::RouterProcessIdentity {
+            process_id: 5000,
+            start_time_unix_millis: 0,
+        })
+    );
+    assert!(matches!(
+        router_resume_read.outcome,
+        resume_record::RouterResumeReadOutcome::Parsed(_)
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_record_this_process_wrote_names_no_previous_router() {
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let own_start_millis =
+        resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
+    let file = resume_record::build_router_resume_file(
+        resume_record::RouterProcessIdentity {
+            process_id: std::process::id(),
+            start_time_unix_millis: own_start_millis,
+        },
+        resume_record::RouterProcessIdentity {
+            process_id: std::process::id(),
+            start_time_unix_millis: own_start_millis,
+        },
+        1,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
+    let router_resume_read = resume_record::read_router_resume_record(&record_path);
+    assert_eq!(router_resume_read.previous_router_process, None);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_record_of_a_newer_format_still_names_its_previous_router() {
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let own_start_millis =
+        resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
+    let record_text = serde_json::json!({
+        "format": 2,
+        "reader_process_id": std::process::id(),
+        "reader_process_start_time_unix_millis": own_start_millis,
+        "writer_process_id": 5000,
+        "writer_process_start_time_unix_millis": 0,
+        "carried_sockets": [],
+        "body": {}
+    })
+    .to_string();
+    std::fs::write(&record_path, record_text).expect("the newer record writes");
+    let router_resume_read = resume_record::read_router_resume_record(&record_path);
+    assert!(matches!(
+        router_resume_read.outcome,
+        resume_record::RouterResumeReadOutcome::Rejected
+    ));
+    assert_eq!(
+        router_resume_read.previous_router_process,
+        Some(resume_record::RouterProcessIdentity {
+            process_id: 5000,
+            start_time_unix_millis: 0,
+        })
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_record_of_another_reader_names_no_previous_router() {
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let file = resume_record::build_router_resume_file(
+        resume_record::RouterProcessIdentity {
+            process_id: std::process::id().wrapping_add(1),
+            start_time_unix_millis: 0,
+        },
+        resume_record::RouterProcessIdentity {
+            process_id: 5000,
+            start_time_unix_millis: 0,
+        },
+        1,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
+    let router_resume_read = resume_record::read_router_resume_record(&record_path);
+    assert!(matches!(
+        router_resume_read.outcome,
+        resume_record::RouterResumeReadOutcome::Rejected
+    ));
+    assert_eq!(router_resume_read.previous_router_process, None);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_previous_router_opens_only_while_its_start_time_matches() {
+    let own_start_millis =
+        resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
+    assert!(
+        open_previous_router_process(resume_record::RouterProcessIdentity {
+            process_id: std::process::id(),
+            start_time_unix_millis: own_start_millis,
+        })
+        .is_some()
+    );
+    assert!(
+        open_previous_router_process(resume_record::RouterProcessIdentity {
+            process_id: std::process::id(),
+            start_time_unix_millis: own_start_millis + 1000,
+        })
+        .is_none()
+    );
 }

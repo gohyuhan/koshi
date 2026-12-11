@@ -42,8 +42,7 @@ pub(super) const ROUTER_RESUME_FILE_NAME: &str = "router.resume";
 /// closes what it names in this process — a Unix descriptor, or a Windows
 /// pipe handle duplicated into this process. Windows TCP protocol
 /// information holds no reference to close.
-#[derive(Debug, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug)]
 struct OwnedCarriedSocket {
     /// The carried socket, while this holder still owns it.
     socket: Option<CarriedSocket>,
@@ -71,13 +70,17 @@ impl Drop for OwnedCarriedSocket {
 pub(super) struct RouterResumeFile {
     /// The body format this file is written in.
     pub(super) format: u32,
-    /// The process the carried sockets belong to: this process on Unix
-    /// (the exec keeps the id), the spawned next router on Windows (the
-    /// duplication target).
-    pub(super) writer_process_id: u32,
-    /// When the writing process started, milliseconds since the Unix
+    /// The process that reads the record and owns its carried sockets:
+    /// the writing process itself on Unix (the exec keeps the id), the
+    /// spawned next router on Windows (the duplication target).
+    pub(super) reader_process_id: u32,
+    /// When the reading process started, milliseconds since the Unix
     /// epoch. Together with the process id it names one process: an exec
     /// keeps the start time, and a recycled process id does not.
+    pub(super) reader_process_start_time_unix_millis: u64,
+    /// The router process that wrote the record.
+    pub(super) writer_process_id: u32,
+    /// When the writing router started, milliseconds since the Unix epoch.
     pub(super) writer_process_start_time_unix_millis: u64,
     /// Every carried socket, streams first, then listeners. Body entries
     /// name theirs by index into this list.
@@ -86,14 +89,18 @@ pub(super) struct RouterResumeFile {
     pub(super) body: RouterResumeBody,
 }
 
-/// The envelope as it is read: everything but the body decoded, the body
-/// left as raw JSON text so a bad body costs no socket the envelope lists.
+/// The envelope as it is read: the carried sockets decoded as plain
+/// descriptions that own nothing, the body left as raw JSON text.
 #[derive(Debug, Deserialize)]
 struct RouterResumeEnvelope {
     format: u32,
+    reader_process_id: u32,
+    reader_process_start_time_unix_millis: u64,
+    #[cfg(windows)]
     writer_process_id: u32,
+    #[cfg(windows)]
     writer_process_start_time_unix_millis: u64,
-    carried_sockets: Vec<OwnedCarriedSocket>,
+    carried_sockets: Vec<CarriedSocket>,
     body: Box<RawValue>,
 }
 
@@ -229,6 +236,48 @@ pub(super) struct RouterResumeConnectionInput {
     pub(super) carried: CarriedForwardConnection,
 }
 
+/// What reading `router.resume` gave.
+pub(super) struct RouterResumeRead {
+    /// What the read found.
+    pub(super) outcome: RouterResumeReadOutcome,
+    /// The router process that wrote a record naming this process as its
+    /// reader, when the writer is another process. `None` when no such
+    /// record stood.
+    #[cfg(windows)]
+    pub(super) previous_router_process: Option<RouterProcessIdentity>,
+}
+
+impl RouterResumeRead {
+    /// A read with `outcome` and no previous router.
+    fn from_outcome(outcome: RouterResumeReadOutcome) -> RouterResumeRead {
+        RouterResumeRead {
+            outcome,
+            #[cfg(windows)]
+            previous_router_process: None,
+        }
+    }
+}
+
+/// One process, named by its id and its start time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RouterProcessIdentity {
+    /// The process id.
+    pub(super) process_id: u32,
+    /// When the process started, milliseconds since the Unix epoch.
+    pub(super) start_time_unix_millis: u64,
+}
+
+impl RouterProcessIdentity {
+    /// The process `process_id` names now, with its start time. `None`
+    /// when the process cannot be read.
+    pub(super) fn find(process_id: u32) -> Option<RouterProcessIdentity> {
+        Some(RouterProcessIdentity {
+            process_id,
+            start_time_unix_millis: process_start_unix_millis(process_id)?,
+        })
+    }
+}
+
 /// What reading `router.resume` found.
 pub(super) enum RouterResumeReadOutcome {
     /// No record stands: the router starts with no forward.
@@ -282,8 +331,8 @@ pub(super) fn write_router_resume_file(
 /// then listeners and their pending connections.
 #[must_use]
 pub(super) fn build_router_resume_file(
-    writer_process_id: u32,
-    writer_process_start_time_unix_millis: u64,
+    reader_process: RouterProcessIdentity,
+    writer_process: RouterProcessIdentity,
     next_forward_id: u64,
     records: Vec<RecordedForwardRecord>,
     connections: Vec<RouterResumeConnectionInput>,
@@ -360,8 +409,10 @@ pub(super) fn build_router_resume_file(
     }
     RouterResumeFile {
         format: ROUTER_RESUME_FORMAT.maximum_version,
-        writer_process_id,
-        writer_process_start_time_unix_millis,
+        reader_process_id: reader_process.process_id,
+        reader_process_start_time_unix_millis: reader_process.start_time_unix_millis,
+        writer_process_id: writer_process.process_id,
+        writer_process_start_time_unix_millis: writer_process.start_time_unix_millis,
         carried_sockets,
         body: RouterResumeBody {
             next_forward_id,
@@ -387,30 +438,32 @@ pub(super) fn process_start_unix_millis(process_id: u32) -> Option<u64> {
 
 /// Read, check and delete the record at `record_path`.
 ///
-/// The envelope parses first. A writer (process id, start time) other
-/// than this process's own deletes the file, warns, and closes no
-/// descriptor: the owned wrappers are forgotten, never dropped, on that
-/// path. A format outside this build's range, or a body that does not
-/// decode, deletes the file, closes every socket the envelope lists,
-/// warns, and rejects.
-/// An envelope that does not parse at all rejects too; the descriptors it
-/// would have named stay open in this process until it ends. Their
-/// numbers are in the unparseable text.
+/// The envelope parses first, into socket descriptions that own nothing.
+/// An envelope that does not parse, or a reader (process id, start time)
+/// other than this process's own, deletes the file, warns, rejects, and
+/// closes no descriptor. Only after the reader check do the descriptions
+/// become owned sockets. A format outside this build's range, or a body
+/// that does not decode, then deletes the file, closes every socket the
+/// envelope lists, warns, and rejects.
+///
+/// On Windows, a record that passes the reader check names its writer as
+/// the previous router when the writer is another process, also when the
+/// record is then rejected.
 ///
 /// # Panics
 /// Never. Every failure is the `Rejected` outcome.
-pub(super) fn read_router_resume_record(record_path: &Path) -> RouterResumeReadOutcome {
+pub(super) fn read_router_resume_record(record_path: &Path) -> RouterResumeRead {
     let record_bytes = match std::fs::read(record_path) {
         Ok(record_bytes) => record_bytes,
         Err(read_error) if read_error.kind() == std::io::ErrorKind::NotFound => {
-            return RouterResumeReadOutcome::Absent;
+            return RouterResumeRead::from_outcome(RouterResumeReadOutcome::Absent);
         }
         Err(read_error) => {
             tracing::warn!(
                 "the router resume record could not be read ({read_error}); \
                  the router starts with no forward"
             );
-            return RouterResumeReadOutcome::Rejected;
+            return RouterResumeRead::from_outcome(RouterResumeReadOutcome::Rejected);
         }
     };
     let envelope: RouterResumeEnvelope = match serde_json::from_slice(&record_bytes) {
@@ -421,25 +474,37 @@ pub(super) fn read_router_resume_record(record_path: &Path) -> RouterResumeReadO
                  the router starts with no forward"
             );
             let _ = std::fs::remove_file(record_path);
-            return RouterResumeReadOutcome::Rejected;
+            return RouterResumeRead::from_outcome(RouterResumeReadOutcome::Rejected);
         }
     };
-    let is_writer_this_process = envelope.writer_process_id == std::process::id()
+    let is_reader_this_process = envelope.reader_process_id == std::process::id()
         && process_start_unix_millis(std::process::id())
-            == Some(envelope.writer_process_start_time_unix_millis);
-    if !is_writer_this_process {
+            == Some(envelope.reader_process_start_time_unix_millis);
+    if !is_reader_this_process {
         tracing::warn!(
             "a router resume record of process {} (started at {} ms) stands in this \
              runtime directory; it is deleted and touches no descriptor",
-            envelope.writer_process_id,
-            envelope.writer_process_start_time_unix_millis
+            envelope.reader_process_id,
+            envelope.reader_process_start_time_unix_millis
         );
         let _ = std::fs::remove_file(record_path);
-        std::mem::forget(envelope.carried_sockets);
-        return RouterResumeReadOutcome::Rejected;
+        return RouterResumeRead::from_outcome(RouterResumeReadOutcome::Rejected);
     }
     let _ = std::fs::remove_file(record_path);
-    if envelope.format < ROUTER_RESUME_FORMAT.minimum_version
+    #[cfg(windows)]
+    let previous_router_process =
+        (envelope.writer_process_id != std::process::id()).then_some(RouterProcessIdentity {
+            process_id: envelope.writer_process_id,
+            start_time_unix_millis: envelope.writer_process_start_time_unix_millis,
+        });
+    let owned_carried_sockets: Vec<OwnedCarriedSocket> = envelope
+        .carried_sockets
+        .into_iter()
+        .map(|carried_socket| OwnedCarriedSocket {
+            socket: Some(carried_socket),
+        })
+        .collect();
+    let outcome = if envelope.format < ROUTER_RESUME_FORMAT.minimum_version
         || envelope.format > ROUTER_RESUME_FORMAT.maximum_version
     {
         tracing::warn!(
@@ -447,20 +512,26 @@ pub(super) fn read_router_resume_record(record_path: &Path) -> RouterResumeReadO
              its carried sockets are closed and the router starts with no forward",
             envelope.format
         );
-        return RouterResumeReadOutcome::Rejected;
-    }
-    match serde_json::from_str::<RouterResumeBody>(envelope.body.get()) {
-        Ok(body) => RouterResumeReadOutcome::Parsed(Box::new(ParsedRouterResume {
-            carried_sockets: envelope.carried_sockets.into_iter().map(Some).collect(),
-            body,
-        })),
-        Err(parse_error) => {
-            tracing::warn!(
-                "the router resume record body could not be read ({parse_error}); \
-                 its carried sockets are closed and the router starts with no forward"
-            );
-            RouterResumeReadOutcome::Rejected
+        RouterResumeReadOutcome::Rejected
+    } else {
+        match serde_json::from_str::<RouterResumeBody>(envelope.body.get()) {
+            Ok(body) => RouterResumeReadOutcome::Parsed(Box::new(ParsedRouterResume {
+                carried_sockets: owned_carried_sockets.into_iter().map(Some).collect(),
+                body,
+            })),
+            Err(parse_error) => {
+                tracing::warn!(
+                    "the router resume record body could not be read ({parse_error}); \
+                     its carried sockets are closed and the router starts with no forward"
+                );
+                RouterResumeReadOutcome::Rejected
+            }
         }
+    };
+    RouterResumeRead {
+        outcome,
+        #[cfg(windows)]
+        previous_router_process,
     }
 }
 
@@ -591,7 +662,7 @@ pub(super) fn rebuild_registries_from_resume(
                  could not be imported; the stream is dropped"
             );
         }
-        forward_registry.insert_away_connection(AwayForwardConnection {
+        forward_registry.insert_carried_away_connection(AwayForwardConnection {
             grant_token_hash: recorded_connection.grant_token_hash.clone(),
             current_resume_token_hash: recorded_connection.current_resume_token_hash.clone(),
             previous_resume_token_hash: recorded_connection.previous_resume_token_hash.clone(),

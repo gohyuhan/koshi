@@ -499,6 +499,26 @@ fn a_paused_loop_hands_back_only_peer_connections_and_a_resumed_loop_accepts_aga
     assert_eq!(stopped_pending_sockets.len(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_rebuilt_carried_listener_takes_close_on_exec_back() {
+    let (accept_source, _listen_address) = bind_loopback_accept_source();
+    let carried_socket = accept_source
+        .get_carried_socket(std::process::id())
+        .expect("the listener carries");
+    let descriptor = accept_source
+        .get_unix_descriptor()
+        .expect("a tcp listener has a descriptor");
+    set_descriptor_close_on_exec(descriptor, false).expect("clear close-on-exec for the carry");
+    std::mem::forget(accept_source);
+    let rebuilt_listener = BoundForwardListener::from_carried_sockets(vec![carried_socket])
+        .expect("the listener rebuilds");
+    // SAFETY: `F_GETFD` reads no memory.
+    let descriptor_flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+    assert_eq!(descriptor_flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+    drop(rebuilt_listener);
+}
+
 /// Whether this machine can bind an IPv6 loopback socket.
 fn is_ipv6_loopback_available() -> bool {
     TcpListener::bind("[::1]:0").is_ok()

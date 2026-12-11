@@ -141,7 +141,7 @@ use windows_sys::Win32::System::Pipes::{
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, OpenEventW, OpenProcess, OpenProcessToken,
-    QueueUserAPC, SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE,
+    QueueUserAPC, SetEvent, WaitForMultipleObjects, WaitForSingleObject, EVENT_MODIFY_STATE,
     PROCESS_QUERY_LIMITED_INFORMATION, THREAD_SET_CONTEXT,
 };
 #[cfg(windows)]
@@ -3330,25 +3330,6 @@ unsafe fn get_owner_sid_from_token_buffer(token_buffer: &[u64]) -> PSID {
     unsafe { (*token_buffer.as_ptr().cast::<TOKEN_OWNER>()).Owner }
 }
 
-/// Build the security descriptor of a pipe this process creates, from
-/// Windows' [security descriptor string format][sddl]: this process's user
-/// owns the pipe (`O:`) and has every right on it (`FA`), and no one else has
-/// any access.
-///
-/// Example: for the user `S-1-5-21-1-2-3-1001` the text is
-/// `O:S-1-5-21-1-2-3-1001D:(A;;FA;;;S-1-5-21-1-2-3-1001)`.
-///
-/// # Errors
-/// The failure of reading this process's user, or of parsing the text.
-///
-/// [sddl]:
-/// https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format
-/// Bind one named pipe listener that admits the current user's
-/// account alone, for a forward listen end.
-///
-/// # Errors
-/// The failure of reading this process's user, or of creating the
-/// pipe instance, such as another process already holding the pipe.
 /// Wrap `pipe_handle`, a connected pipe instance handle duplicated into
 /// this process, as a byte-mode local socket stream.
 ///
@@ -3434,29 +3415,15 @@ pub fn signal_named_event(event_name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Wait until the named event `event_name` is signalled or the process
-/// `process_id` exits, with no time limit. Either wake returns.
+/// Open the process `process_id` with the right to wait for its exit. The
+/// open handle keeps `process_id` from naming another process until it
+/// closes.
 ///
 /// # Errors
-/// [`io::ErrorKind::InvalidInput`] when `event_name` holds a NUL character.
-/// Otherwise the failure of opening the event or the process, or of the
-/// wait.
+/// The failure of `OpenProcess`, such as `ERROR_INVALID_PARAMETER` when
+/// no process has the id.
 #[cfg(windows)]
-pub fn wait_for_named_event_or_process_exit(event_name: &str, process_id: u32) -> io::Result<()> {
-    let event_name_wide = U16CString::from_str(event_name).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the event name holds a NUL character",
-        )
-    })?;
-    // SAFETY: `event_name_wide` is NUL-terminated; no inheritance is asked.
-    let event_handle = unsafe { OpenEventW(SYNCHRONIZE, 0, event_name_wide.as_ptr()) };
-    if event_handle.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `OpenEventW` succeeded, so the handle is open and owned by
-    // nothing else; it closes when the guard drops.
-    let event_handle = unsafe { OwnedHandle::from_raw_handle(event_handle) };
+pub fn open_process_for_exit_wait(process_id: u32) -> io::Result<OwnedHandle> {
     // SAFETY: `OpenProcess` takes its arguments by value and reads no
     // memory.
     let process_handle = unsafe { OpenProcess(SYNCHRONIZE, 0, process_id) };
@@ -3465,7 +3432,35 @@ pub fn wait_for_named_event_or_process_exit(event_name: &str, process_id: u32) -
     }
     // SAFETY: `OpenProcess` succeeded, so the handle is open and owned by
     // nothing else; it closes when the guard drops.
-    let process_handle = unsafe { OwnedHandle::from_raw_handle(process_handle) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(process_handle) })
+}
+
+/// Wait until the process `process_handle` names exits, with no time
+/// limit. A process that exited already returns at once.
+///
+/// # Errors
+/// The failure of the wait.
+#[cfg(windows)]
+pub fn wait_for_process_exit(process_handle: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: `process_handle` is open for the call.
+    let wait_outcome = unsafe { WaitForSingleObject(process_handle.as_raw_handle(), u32::MAX) };
+    if wait_outcome == WAIT_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Wait until the event `event_handle` is signalled or the process
+/// `process_id` exits, with no time limit. Either wake returns.
+///
+/// # Errors
+/// The failure of opening the process, or of the wait.
+#[cfg(windows)]
+pub fn wait_for_event_or_process_exit(
+    event_handle: &OwnedHandle,
+    process_id: u32,
+) -> io::Result<()> {
+    let process_handle = open_process_for_exit_wait(process_id)?;
     let wait_handles = [event_handle.as_raw_handle(), process_handle.as_raw_handle()];
     // SAFETY: `wait_handles` holds two open handles that live for the call.
     let wait_outcome = unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, u32::MAX) };
@@ -3475,6 +3470,12 @@ pub fn wait_for_named_event_or_process_exit(event_name: &str, process_id: u32) -
     Ok(())
 }
 
+/// Bind one named pipe listener that admits the current user's
+/// account alone, for a forward listen end.
+///
+/// # Errors
+/// The failure of reading this process's user, or of creating the
+/// pipe instance, such as another process already holding the pipe.
 #[cfg(windows)]
 pub(crate) fn bind_forward_pipe_listener(pipe_name: &str) -> io::Result<NamedPipeListener> {
     let access =
@@ -3482,6 +3483,19 @@ pub(crate) fn bind_forward_pipe_listener(pipe_name: &str) -> io::Result<NamedPip
     NamedPipeListener::bind(pipe_name, access)
 }
 
+/// Build the security descriptor of a pipe this process creates, from
+/// Windows' [security descriptor string format][sddl]: this process's user
+/// owns the pipe (`O:`) and has every right on it (`FA`), and no one else has
+/// any access.
+///
+/// Example: for the user `S-1-5-21-1-2-3-1001` the text is
+/// `O:S-1-5-21-1-2-3-1001D:(A;;FA;;;S-1-5-21-1-2-3-1001)`.
+///
+/// # Errors
+/// The failure of reading this process's user, or of parsing the text.
+///
+/// [sddl]:
+/// https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format
 #[cfg(windows)]
 fn build_pipe_access() -> Result<SecurityDescriptor, IpcError> {
     // SAFETY: `GetCurrentProcess` takes no arguments and gives a pseudo

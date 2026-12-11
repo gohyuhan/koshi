@@ -478,13 +478,15 @@ impl CarriedSocket {
 
     /// Wrap this socket as a connected stream socket, validating a Unix
     /// descriptor before taking it. A descriptor that fails
-    /// validation is closed. On Windows the protocol information is
-    /// consumed once, here.
+    /// validation is closed. A wrapped Unix descriptor takes close-on-exec
+    /// back. On Windows the protocol information is consumed once, here,
+    /// into a socket that child processes do not inherit.
     ///
     /// # Errors
     /// [`io::ErrorKind::InvalidInput`] when this socket names a listener,
     /// or a Unix descriptor fails validation. Otherwise the OS failure of
-    /// wrapping the socket.
+    /// wrapping the socket or of setting close-on-exec; the wrapped
+    /// descriptor then closes.
     pub fn wrap_stream_socket(self) -> io::Result<StreamSocket> {
         #[cfg(unix)]
         {
@@ -503,10 +505,7 @@ impl CarriedSocket {
                 _ => unreachable!(),
             };
             validate_unix_carried_descriptor(descriptor, socket_kind, false)?;
-            // SAFETY: validation proved `descriptor` is an open stream
-            // socket of the carried kind, and this call takes its sole
-            // ownership.
-            Ok(match socket_kind {
+            let stream_socket = match socket_kind {
                 CarriedSocketKind::Tcp => StreamSocket::Tcp(
                     // SAFETY: validation proved `descriptor` is an open
                     // stream socket of this kind, and this takes its sole
@@ -519,7 +518,9 @@ impl CarriedSocket {
                     // ownership.
                     unsafe { std::os::unix::io::FromRawFd::from_raw_fd(descriptor) },
                 ),
-            })
+            };
+            set_descriptor_close_on_exec(descriptor, true)?;
+            Ok(stream_socket)
         }
         #[cfg(windows)]
         {
@@ -929,7 +930,7 @@ pub(crate) fn windows_tcp_socket_from_protocol_info_bytes(
     protocol_info_bytes: &[u8],
 ) -> io::Result<u64> {
     use windows_sys::Win32::Networking::WinSock::{
-        WSASocketW, FROM_PROTOCOL_INFO, INVALID_SOCKET, SOCKET, WSAPROTOCOL_INFOW,
+        WSASocketW, INVALID_SOCKET, SOCKET, WSAPROTOCOL_INFOW, WSA_FLAG_NO_HANDLE_INHERIT,
         WSA_FLAG_OVERLAPPED,
     };
     ensure_winsock_started();
@@ -954,7 +955,7 @@ pub(crate) fn windows_tcp_socket_from_protocol_info_bytes(
             protocol_info.iProtocol,
             &protocol_info,
             0,
-            (FROM_PROTOCOL_INFO as u32) | WSA_FLAG_OVERLAPPED,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
         )
     };
     if socket_handle == INVALID_SOCKET {
@@ -1091,8 +1092,11 @@ impl NamedPipeSocket {
 }
 
 /// Run one overlapped read or write on `pipe_handle` to completion or to a
-/// pause cancel, and report the bytes its overlapped result carries.
-/// Windows only. `buffer_pointer` must stay valid for the call, which the
+/// pause cancel, and report the bytes its overlapped result carries. The
+/// step returns only after the operation itself finished: a wait that a
+/// cancel request wakes while the operation still runs waits again. A
+/// read of a pipe whose other end closed reports the bytes it moved as
+/// `Completed`, `0` at the end of input. Windows only. `buffer_pointer` must stay valid for the call, which the
 /// caller's buffer does.
 #[cfg(windows)]
 fn run_pausable_overlapped_step(
@@ -1102,8 +1106,9 @@ fn run_pausable_overlapped_step(
     buffer_byte_count: usize,
     watch: &PipeDirectionWatch,
 ) -> PausablePipeStepOutcome {
-    use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
-    use windows_sys::Win32::Foundation::WAIT_FAILED;
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, WAIT_FAILED,
+    };
     use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
     use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObjectEx};
     use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
@@ -1142,6 +1147,9 @@ fn run_pausable_overlapped_step(
     };
     if start_result == 0 {
         let start_error = io::Error::last_os_error();
+        if is_read && start_error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+            return PausablePipeStepOutcome::Completed(0);
+        }
         if start_error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
             return PausablePipeStepOutcome::Failed(start_error);
         }
@@ -1159,15 +1167,21 @@ fn run_pausable_overlapped_step(
         // own structure and lives for the call, and the count place is
         // writable. A completed-nowait call reads the result the
         // completion (or its cancel) left in it.
-        let result = unsafe {
+        let is_finished = unsafe {
             GetOverlappedResult(pipe_handle.0, &overlapped, &mut transferred_byte_count, 0)
         };
-        if result != 0 {
+        if is_finished != 0 {
             return PausablePipeStepOutcome::Completed(transferred_byte_count as usize);
         }
-        let result_error = io::Error::last_os_error();
-        if result_error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+        let step_error = io::Error::last_os_error();
+        let step_error_code = step_error.raw_os_error();
+        if step_error_code == Some(ERROR_IO_INCOMPLETE as i32)
+            || step_error_code == Some(ERROR_IO_PENDING as i32)
+        {
             continue;
+        }
+        if is_read && step_error_code == Some(ERROR_BROKEN_PIPE as i32) {
+            return PausablePipeStepOutcome::Completed(transferred_byte_count as usize);
         }
         if watch.is_direction_paused() {
             if transferred_byte_count > 0 {
@@ -1175,6 +1189,6 @@ fn run_pausable_overlapped_step(
             }
             return PausablePipeStepOutcome::PausedWhileWaiting;
         }
-        return PausablePipeStepOutcome::Failed(result_error);
+        return PausablePipeStepOutcome::Failed(step_error);
     }
 }
