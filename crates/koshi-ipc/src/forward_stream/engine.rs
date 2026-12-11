@@ -2,7 +2,7 @@
 //! connection. It owns the stream table under one mutex. No thread holds
 //! the lock across a socket or link call.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -297,6 +297,14 @@ pub(super) struct StreamTable {
     /// state change, a held record change, a close, and
     /// [`ForwardStreamEngine::wake_waiters`].
     change_count: u64,
+    /// The register asks from the peer whose handler runs now.
+    pub(super) running_registration_count: usize,
+    /// The ids [`ForwardStreamEngine::end_held_forward`] ended while a
+    /// register handler ran and this side did not hold them. A register
+    /// answer that names one of them is refused with
+    /// [`ForwardRegisterRefusal::RecordEndedDuringRegistration`]. Empty
+    /// whenever no register handler runs.
+    pub(super) ended_forward_ids_during_registration: HashSet<u64>,
 }
 
 /// The handler that answers register, list and close asks from the peer.
@@ -515,6 +523,8 @@ impl ForwardStreamEngine {
                     held_forward_by_id: HashMap::new(),
                     pending_registration_by_id: HashMap::new(),
                     change_count: 0,
+                    running_registration_count: 0,
+                    ended_forward_ids_during_registration: HashSet::new(),
                     connect_queue: VecDeque::new(),
                     running_connect_worker_count: 0,
                     connect_stream_end,
@@ -816,12 +826,19 @@ impl ForwardStreamEngine {
     }
 
     /// Stop holding the forward record `forward_id`: every stream of it
-    /// resets, and a stream the peer opens for it after this call is refused.
+    /// resets, and a stream the peer opens for it after this call is
+    /// refused. A record this side does not hold yet, while a register
+    /// handler runs, is noted: the register answer that names it is
+    /// refused and the record is never held.
     pub fn end_held_forward(&self, forward_id: u64) {
         {
             let mut table = lock_stream_table(&self.shared_table);
             if table.held_forward_by_id.remove(&forward_id).is_some() {
                 table.change_count += 1;
+            } else if table.running_registration_count > 0 {
+                table
+                    .ended_forward_ids_during_registration
+                    .insert(forward_id);
             }
         }
         self.reset_streams_of_forward(forward_id);
@@ -1747,12 +1764,15 @@ fn apply_forward_control_ask(
         ForwardControlAskRequest::List | ForwardControlAskRequest::Close(_) => None,
     };
     let handler = {
-        let table = lock_stream_table(shared_table);
+        let mut table = lock_stream_table(shared_table);
         if !is_link_generation_live_locked(&table, generation) {
             return ControlApplyOutcome::Applied;
         }
         if matches!(table.role, ForwardStreamRole::Viewer) {
             return ControlApplyOutcome::ProtocolViolation;
+        }
+        if registration.is_some() {
+            table.running_registration_count += 1;
         }
         table.forward_control_handler.clone()
     };
@@ -1770,6 +1790,23 @@ fn apply_forward_control_ask(
         },
     };
     let mut table = lock_stream_table(shared_table);
+    let mut answer = answer;
+    if registration.is_some() {
+        table.running_registration_count -= 1;
+        if let ForwardControlAnswer::Registered { forward_id, .. } = &answer {
+            if table
+                .ended_forward_ids_during_registration
+                .contains(forward_id)
+            {
+                answer = ForwardControlAnswer::RegisterRefused(
+                    ForwardRegisterRefusal::RecordEndedDuringRegistration,
+                );
+            }
+        }
+        if table.running_registration_count == 0 {
+            table.ended_forward_ids_during_registration.clear();
+        }
+    }
     match (&answer, registration) {
         (ForwardControlAnswer::Registered { forward_id, .. }, Some(registration)) => {
             let held_forward = HeldForward::from_role_and_direction(

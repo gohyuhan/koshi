@@ -3,6 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -145,4 +146,49 @@ fn a_dial_to_a_silent_listener_fails_as_a_transport_error() {
         Err(other_error) => panic!("want a transport error, got {other_error:?}"),
         Ok(_) => panic!("the dial succeeds against a silent listener"),
     }
+}
+
+#[test]
+fn starting_a_forward_under_a_held_record_id_replaces_its_spec() {
+    let holder = Arc::new(listener::ForwardConnectionHolder::new());
+    let mut listeners = listener::ActiveForwardListeners::new(Arc::clone(&holder));
+    let router_listen_end = ForwardListenEnd::Tcp {
+        bind_address: None,
+        port: 3000,
+    };
+    for connect_port in [4000, 5000] {
+        listeners.insert_started_forward(
+            &RegisteredForward {
+                forward_id: 7,
+                bound_listen_end: router_listen_end.clone(),
+            },
+            ForwardDirection::RouterListen,
+            ForwardConnectEnd::Tcp {
+                host: "localhost".to_string(),
+                port: connect_port,
+            },
+            None,
+        );
+    }
+    assert_eq!(listeners.list_registered_forward_ids(), vec![7]);
+    listeners.set_fresh_connection(Arc::new(build_test_forward_connection(
+        ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_forward_end),
+    )));
+    let unregistered_specs: Vec<(ForwardDirection, ForwardListenEnd, ForwardConnectEnd)> =
+        listeners
+            .list_unregistered_listeners()
+            .iter()
+            .map(|listener| listener.read_spec())
+            .collect();
+    assert_eq!(
+        unregistered_specs,
+        vec![(
+            ForwardDirection::RouterListen,
+            router_listen_end,
+            ForwardConnectEnd::Tcp {
+                host: "localhost".to_string(),
+                port: 5000,
+            },
+        )]
+    );
 }

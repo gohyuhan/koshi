@@ -2471,3 +2471,63 @@ fn a_late_data_frame_for_a_closed_router_opened_stream_is_dropped_and_the_link_s
     assert!(raw_peer_pair.viewer_engine.is_link_live());
     assert_eq!(raw_peer_pair.viewer_engine.count_streams(), 1);
 }
+
+#[test]
+fn a_record_ended_while_its_registration_runs_is_refused_and_never_held() {
+    let router_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+    router_engine.set_forward_control_handler(Arc::new(|engine, ask| match ask {
+        ForwardControlAskRequest::Register { listen_end, .. } => {
+            engine.end_held_forward(5);
+            engine.enqueue_control_frame(ForwardControlFrame::ForwardRecordEnded { forward_id: 5 });
+            ForwardControlAnswer::Registered {
+                forward_id: 5,
+                bound_listen_end: listen_end,
+            }
+        }
+        ForwardControlAskRequest::List => ForwardControlAnswer::Listed(Vec::new()),
+        ForwardControlAskRequest::Close(_) => ForwardControlAnswer::Closed(Vec::new()),
+    }));
+    let (peer_link_stream, router_link_stream) = build_tcp_pair();
+    let (mut peer_reader, mut peer_writer) = build_link_halves(&peer_link_stream);
+    claim_and_attach_link(&router_engine, &router_link_stream);
+    peer_writer
+        .send(&ForwardControlFrame::RegisterForward {
+            registration_id: 1,
+            direction: ForwardDirection::ViewerListen,
+            listen_end: ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 0,
+            },
+            connect_end: ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 5173,
+            },
+        })
+        .expect("send the register ask");
+    assert_eq!(
+        read_control_frame_until(&mut peer_reader, |_| true),
+        ForwardControlFrame::ForwardRecordEnded { forward_id: 5 }
+    );
+    assert_eq!(
+        read_control_frame_until(&mut peer_reader, |_| true),
+        ForwardControlFrame::ForwardRegisterRefused {
+            registration_id: 1,
+            refusal: ForwardRegisterRefusal::RecordEndedDuringRegistration,
+        }
+    );
+    assert!(!router_engine.is_holding_forward(5));
+    let table = lock_stream_table(&router_engine.shared_table);
+    assert_eq!(table.running_registration_count, 0);
+    assert!(table.ended_forward_ids_during_registration.is_empty());
+}
+
+#[test]
+fn ending_an_unheld_record_with_no_registration_running_notes_nothing() {
+    let router_engine =
+        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+    router_engine.end_held_forward(5);
+    assert!(lock_stream_table(&router_engine.shared_table)
+        .ended_forward_ids_during_registration
+        .is_empty());
+}

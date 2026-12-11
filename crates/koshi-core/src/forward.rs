@@ -128,4 +128,8 @@ pub enum ForwardRegisterRefusal {
         /// The pipe name that is taken.
         pipe_name: String,
     },
+    /// The record ended while its registration was answered: a close
+    /// from another connection ran between the record's creation and
+    /// the answer.
+    RecordEndedDuringRegistration,
 }

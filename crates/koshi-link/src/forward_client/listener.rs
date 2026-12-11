@@ -198,9 +198,9 @@ impl ActiveForwardListeners {
     }
 
     /// Hold one started forward: `registered` is its record on the
-    /// holder's current connection. `bound_listener` is the viewer
-    /// listener of a `ViewerListen` forward: one accept thread starts per
-    /// bound socket.
+    /// holder's current connection. A forward already held under the same
+    /// record id stops first: each record id holds one spec. `bound_listener` is the viewer listener of a
+    /// `ViewerListen` forward: one accept thread starts per bound socket.
     pub fn insert_started_forward(
         &mut self,
         registered: &RegisteredForward,
@@ -208,6 +208,7 @@ impl ActiveForwardListeners {
         connect_end: ForwardConnectEnd,
         bound_listener: Option<BoundForwardListener>,
     ) {
+        self.close_forward_local(registered.forward_id);
         let listener = Arc::new(ActiveForwardListener {
             state: Mutex::new(ListenerState {
                 forward_id: Some(registered.forward_id),

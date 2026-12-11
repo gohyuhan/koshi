@@ -509,5 +509,8 @@ pub fn format_forward_register_refusal(
             "this machine has no such listen end".to_string()
         }
         ForwardRegisterRefusal::InvalidListenEnd => "the listen end is invalid".to_string(),
+        ForwardRegisterRefusal::RecordEndedDuringRegistration => {
+            "the forward was closed while it started".to_string()
+        }
     }
 }
