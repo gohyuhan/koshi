@@ -10,12 +10,25 @@ use std::time::Duration;
 use super::*;
 
 use crate::forward_stream::tests::{
-    build_tcp_pair, claim_and_attach_link, connect_test_end_keeping_stream, wait_until,
+    build_tcp_pair, claim_and_attach_link, connect_test_end_keeping_stream, count_streams,
+    wait_until,
 };
 use crate::forward_stream::{
     ForwardConnectEnd, ForwardControlAnswer, ForwardControlAskRequest, ForwardDirection,
     ForwardListenEnd, ForwardRegisterRefusal, ForwardStreamEngine, ForwardStreamRole,
 };
+
+/// The port the first listener of a bound TCP listener set listens on.
+fn bound_tcp_port(bound_listener: &BoundForwardListener) -> Option<u16> {
+    let BoundForwardListener::Tcp(listeners) = bound_listener else {
+        return None;
+    };
+    let first_listener = listeners.first()?;
+    first_listener
+        .local_addr()
+        .ok()
+        .map(|socket_address| socket_address.port())
+}
 
 #[test]
 fn a_loopback_port_zero_binds_both_families_to_one_port() {
@@ -53,7 +66,7 @@ fn a_taken_tcp_port_refuses_with_the_port() {
         port: 0,
     };
     let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the first listener");
-    let taken_port = bound_listener.bound_tcp_port().expect("the bound port");
+    let taken_port = bound_tcp_port(&bound_listener).expect("the bound port");
     let taken_listen_end = ForwardListenEnd::Tcp {
         bind_address: Some("127.0.0.1".to_string()),
         port: taken_port,
@@ -74,12 +87,16 @@ fn a_star_bind_binds_wildcard_addresses() {
     let BoundForwardListener::Tcp(listeners) = &bound_listener else {
         panic!("a tcp listen end binds tcp listeners");
     };
-    assert_eq!(listeners.len(), 2);
+    let expected_family_count = if is_ipv6_loopback_available() { 2 } else { 1 };
+    assert_eq!(listeners.len(), expected_family_count);
     let bound_ports: Vec<u16> = listeners
         .iter()
         .map(|listener| listener.local_addr().expect("the bound address").port())
         .collect();
-    assert_eq!(bound_ports[0], bound_ports[1]);
+    assert_ne!(bound_ports[0], 0);
+    assert!(bound_ports
+        .iter()
+        .all(|bound_port| *bound_port == bound_ports[0]));
 }
 
 #[cfg(unix)]
@@ -244,7 +261,7 @@ fn bind_loopback_accept_source() -> (AcceptSource, std::net::SocketAddr) {
         port: 0,
     };
     let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the test listener");
-    let bound_port = bound_listener.bound_tcp_port().expect("the bound port");
+    let bound_port = bound_tcp_port(&bound_listener).expect("the bound port");
     let mut accept_sources = bound_listener.into_accept_sources();
     assert_eq!(accept_sources.len(), 1);
     (
@@ -289,11 +306,11 @@ fn an_accept_loop_reads_one_snapshot_per_connection_and_ends_on_stop() {
         accept_source,
         &signal,
     );
-    assert_eq!(viewer_engine.count_streams(), 0);
+    assert_eq!(count_streams(&viewer_engine), 0);
     let _first_client = TcpStream::connect(listen_address).expect("connect the first client");
-    wait_until(|| viewer_engine.count_streams() == 1 && router_engine.count_streams() == 1);
+    wait_until(|| count_streams(&viewer_engine) == 1 && count_streams(&router_engine) == 1);
     let _second_client = TcpStream::connect(listen_address).expect("connect the second client");
-    wait_until(|| viewer_engine.count_streams() == 2 && router_engine.count_streams() == 2);
+    wait_until(|| count_streams(&viewer_engine) == 2 && count_streams(&router_engine) == 2);
     signal.request_stop();
     assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
     assert_eq!(snapshot_count.load(Ordering::SeqCst), 2);
@@ -368,7 +385,7 @@ fn a_stop_ends_a_loop_waiting_for_a_link() {
         },
         &snapshot_count,
     );
-    assert_eq!(unlinked_engine.count_streams(), 0);
+    assert_eq!(count_streams(&unlinked_engine), 0);
 }
 
 #[test]
@@ -403,11 +420,11 @@ fn a_waiting_connection_opens_once_the_listener_gains_an_engine_and_a_record() {
     listener_target.lock().expect("the listener target").0 = Some(viewer_engine.clone());
     signal.notify_change();
     wait_until(|| snapshot_count.load(Ordering::SeqCst) == 2);
-    assert_eq!(viewer_engine.count_streams(), 0);
+    assert_eq!(count_streams(&viewer_engine), 0);
 
     listener_target.lock().expect("the listener target").1 = Some(1);
     signal.notify_change();
-    wait_until(|| viewer_engine.count_streams() == 1 && router_engine.count_streams() == 1);
+    wait_until(|| count_streams(&viewer_engine) == 1 && count_streams(&router_engine) == 1);
     assert_eq!(snapshot_count.load(Ordering::SeqCst), 3);
 
     signal.request_stop();
@@ -426,7 +443,7 @@ fn a_wildcard_listeners_threads_end_on_stop_and_the_port_binds_again() {
         port: 0,
     };
     let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the wildcard");
-    let bound_port = bound_listener.bound_tcp_port().expect("the bound port");
+    let bound_port = bound_tcp_port(&bound_listener).expect("the bound port");
     let accept_sources = bound_listener.into_accept_sources();
     let expected_family_count = if is_ipv6_loopback_available() { 2 } else { 1 };
     assert_eq!(

@@ -432,18 +432,6 @@ impl BoundForwardListener {
             }
         }
     }
-
-    /// The port a bound TCP listener set listens on.
-    #[must_use]
-    pub fn bound_tcp_port(&self) -> Option<u16> {
-        match self {
-            BoundForwardListener::Tcp(listeners) => listeners
-                .first()
-                .and_then(|listener| listener.local_addr().ok())
-                .map(|socket_address| socket_address.port()),
-            _ => None,
-        }
-    }
 }
 
 /// The addresses a TCP listen end binds, before any port is taken.

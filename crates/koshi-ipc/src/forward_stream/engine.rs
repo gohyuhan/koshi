@@ -300,8 +300,8 @@ pub(super) struct StreamTable {
     /// The register asks from the peer whose handler runs now.
     pub(super) running_registration_count: usize,
     /// The ids [`ForwardStreamEngine::end_held_forward`] ended while a
-    /// register handler ran and this side did not hold them. A register
-    /// answer that names one of them is refused with
+    /// register handler ran. A register answer that names one of them is
+    /// refused with
     /// [`ForwardRegisterRefusal::RecordEndedDuringRegistration`]. Empty
     /// whenever no register handler runs.
     pub(super) ended_forward_ids_during_registration: HashSet<u64>,
@@ -645,12 +645,6 @@ impl ForwardStreamEngine {
         self.shared_table.notify_link_writer();
     }
 
-    /// How many streams the table holds.
-    #[must_use]
-    pub fn count_streams(&self) -> usize {
-        lock_stream_table(&self.shared_table).stream_by_id.len()
-    }
-
     /// Open one stream of the forward `forward_id` on `split_socket`.
     /// Under one lock: the stream identifier comes from this side's next
     /// identifier, the stream stands pending-open with its socket closer,
@@ -827,15 +821,16 @@ impl ForwardStreamEngine {
 
     /// Stop holding the forward record `forward_id`: every stream of it
     /// resets, and a stream the peer opens for it after this call is
-    /// refused. A record this side does not hold yet, while a register
-    /// handler runs, is noted: the register answer that names it is
-    /// refused and the record is never held.
+    /// refused. While a register handler runs, the id is noted: the
+    /// register answer that names it is refused, and the record is not
+    /// held again.
     pub fn end_held_forward(&self, forward_id: u64) {
         {
             let mut table = lock_stream_table(&self.shared_table);
             if table.held_forward_by_id.remove(&forward_id).is_some() {
                 table.change_count += 1;
-            } else if table.running_registration_count > 0 {
+            }
+            if table.running_registration_count > 0 {
                 table
                     .ended_forward_ids_during_registration
                     .insert(forward_id);
