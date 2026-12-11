@@ -10713,7 +10713,8 @@ fn a_return_with_a_token_no_entry_holds_is_a_first_dial() {
             grant_token_hash: "another-grant-hash".to_string(),
             current_resume_token_hash: hash_connection_token(&unmatched_token),
             previous_resume_token_hash: None,
-            engine: ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end),
+            engine: ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+                .expect("the engine wake sockets create"),
             went_away_at: Instant::now(),
         });
 
@@ -10740,7 +10741,8 @@ fn a_return_with_an_away_token_takes_that_engine_back() {
     let grant_token_hash = hash_connection_token(&granted_token);
     let resume_token = ConnectionToken::generate();
     let resume_token_hash = hash_connection_token(&resume_token);
-    let away_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let away_engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
     let mut remote_state = build_no_remote_state();
     remote_state
         .forward_registry
@@ -10833,8 +10835,10 @@ fn a_ticket_of_an_ended_attach_is_refused_and_a_forward_survives_its_attach() {
 #[test]
 fn a_revoke_ends_a_live_and_an_away_forward_connection() {
     let revoked_token_hash = "h".repeat(64);
-    let live_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
-    let away_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let live_engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
+    let away_engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
     let mut remote_state = build_no_remote_state();
     remote_state
         .admitted_remote_connections
@@ -10876,7 +10880,9 @@ fn a_revoke_ends_a_live_and_an_away_forward_connection() {
 
 #[test]
 fn a_goodbye_ended_forward_connection_closes_its_engine() {
-    let forward_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let forward_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+            .expect("the engine wake sockets create");
     let mut remote_state = build_no_remote_state();
     remote_state
         .admitted_remote_connections
@@ -10998,10 +11004,11 @@ fn an_idle_window_that_passes_with_a_live_forward_connection_keeps_the_loop_runn
             has_whole_machine_grant: true,
             grant_expires_at: None,
             connection_role: RemoteConnectionRole::Forward {
-                forward_engine: ForwardStreamEngine::new(
+                forward_engine: ForwardStreamEngine::try_new(
                     ForwardStreamRole::Router,
                     connect_forward_end,
-                ),
+                )
+                .expect("the engine wake sockets create"),
                 current_resume_token_hash: "current-live".to_string(),
                 previous_resume_token_hash: None,
             },
@@ -11045,7 +11052,9 @@ fn a_closed_matched_away_engine_admits_with_a_fresh_engine_as_a_first_dial() {
     let granted_token = grant_token_for_test(&token_store_path, "ada", TokenScope::HostWide);
     let grant_token_hash = hash_connection_token(&granted_token);
     let resume_token = ConnectionToken::generate();
-    let closed_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let closed_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+            .expect("the engine wake sockets create");
     closed_engine.close_all();
     let mut remote_state = build_no_remote_state();
     remote_state
@@ -11077,4 +11086,860 @@ fn a_closed_matched_away_engine_admits_with_a_fresh_engine_as_a_first_dial() {
             ..
         }
     ));
+}
+
+/// One recorded connection input with no streams, for the record tests.
+fn build_record_test_connection_input() -> resume_record::RouterResumeConnectionInput {
+    resume_record::RouterResumeConnectionInput {
+        grant_token_hash: "a-grant-hash".to_string(),
+        current_resume_token_hash: "aa-current-hash".to_string(),
+        previous_resume_token_hash: Some("aa-previous-hash".to_string()),
+        away_elapsed_ms: 3_600_000,
+        carried: koshi_ipc::forward_stream::CarriedForwardConnection {
+            role: koshi_ipc::forward_stream::ForwardStreamRole::Router,
+            link_generation: 5,
+            next_viewer_stream_id: 3,
+            next_router_stream_id: 2,
+            highest_viewer_open_stream_id: 1,
+            highest_router_open_stream_id: 0,
+            held_forwards: vec![(
+                7,
+                koshi_ipc::forward_stream::CarriedHeldForward::Connects {
+                    connect_end: koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+                        host: "127.0.0.1".to_string(),
+                        port: 5432,
+                    },
+                },
+            )],
+            streams: Vec::new(),
+            dropped_stream_ids: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn the_record_round_trips_registries() {
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let records = vec![resume_record::RecordedForwardRecord {
+        forward_id: 7,
+        direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+        bound_listen_end: koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+            bind_address: None,
+            port: 0,
+        },
+        connect_end: koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+        },
+        grant_token_hash: "a-grant-hash".to_string(),
+        away_elapsed_ms: 3_600_000,
+        connection_index: 0,
+    }];
+    let file = resume_record::build_router_resume_file(
+        std::process::id(),
+        resume_record::process_start_unix_millis(std::process::id())
+            .expect("this process's start time reads"),
+        10,
+        records,
+        vec![build_record_test_connection_input()],
+        Vec::new(),
+    );
+    resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
+    let outcome = resume_record::read_router_resume_record(&record_path);
+    assert!(!record_path.exists(), "the record is deleted on read");
+    let resume_record::RouterResumeReadOutcome::Parsed(parsed) = outcome else {
+        panic!("the written record reads back parsed");
+    };
+    let token_store_path = write_active_grant_store(runtime_directory.path(), "a-grant-hash");
+    let now = Instant::now();
+    let (forward_registry, forward_records) =
+        resume_record::rebuild_registries_from_resume(*parsed, now, Some(&token_store_path));
+
+    let away_connections = forward_registry.list_away_connections();
+    assert_eq!(away_connections.len(), 1);
+    assert_eq!(away_connections[0].grant_token_hash, "a-grant-hash");
+    assert_eq!(
+        away_connections[0].current_resume_token_hash,
+        "aa-current-hash"
+    );
+    assert_eq!(
+        away_connections[0].previous_resume_token_hash.as_deref(),
+        Some("aa-previous-hash")
+    );
+    assert_eq!(
+        now.duration_since(away_connections[0].went_away_at),
+        Duration::from_secs(3600)
+    );
+
+    let record_rows = forward_records.list_records_for_carrying(now);
+    assert_eq!(record_rows.len(), 1);
+    assert_eq!(record_rows[0].forward_id, 7);
+    assert_eq!(record_rows[0].away_elapsed_ms, 3_600_000);
+    assert!(record_rows[0]
+        .carrier_engine
+        .is_same_engine_as(&away_connections[0].engine));
+    assert_eq!(forward_records.get_next_forward_id(), 10);
+}
+
+#[test]
+fn a_router_listen_record_that_carries_no_listener_is_dropped() {
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let records = vec![resume_record::RecordedForwardRecord {
+        forward_id: 7,
+        direction: koshi_ipc::forward_stream::ForwardDirection::RouterListen,
+        bound_listen_end: koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+            bind_address: None,
+            port: 8080,
+        },
+        connect_end: koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+        },
+        grant_token_hash: "a-grant-hash".to_string(),
+        away_elapsed_ms: 0,
+        connection_index: 0,
+    }];
+    let file = resume_record::build_router_resume_file(
+        std::process::id(),
+        resume_record::process_start_unix_millis(std::process::id())
+            .expect("this process's start time reads"),
+        10,
+        records,
+        vec![build_record_test_connection_input()],
+        Vec::new(),
+    );
+    resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
+    let resume_record::RouterResumeReadOutcome::Parsed(parsed) =
+        resume_record::read_router_resume_record(&record_path)
+    else {
+        panic!("the written record reads back parsed");
+    };
+    let token_store_path = write_active_grant_store(runtime_directory.path(), "a-grant-hash");
+    let now = Instant::now();
+    let (forward_registry, forward_records) =
+        resume_record::rebuild_registries_from_resume(*parsed, now, Some(&token_store_path));
+
+    let away_connections = forward_registry.list_away_connections();
+    assert_eq!(away_connections.len(), 1);
+    assert_eq!(forward_records.list_records_for_carrying(now).len(), 0);
+    assert!(!away_connections[0].engine.is_holding_forward(7));
+}
+
+#[test]
+fn no_record_starts_with_no_forward() {
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let outcome = resume_record::read_router_resume_record(&record_path);
+    assert!(matches!(
+        outcome,
+        resume_record::RouterResumeReadOutcome::Absent
+    ));
+}
+
+#[test]
+fn a_router_that_ends_idle_writes_no_record() {
+    let runtime_directory = build_test_runtime_directory();
+    let remote_state = build_no_remote_state();
+    let built = build_router_resume_for_restart(
+        &remote_state,
+        std::process::id(),
+        resume_record::process_start_unix_millis(std::process::id()),
+        std::process::id(),
+    );
+    assert!(matches!(built.outcome, RouterResumeBuildOutcome::Empty));
+    assert!(!resolve_router_resume_record_path(runtime_directory.path()).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_of_another_process_is_deleted_and_touches_no_descriptor() {
+    use std::os::fd::AsRawFd;
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let (sentinel_stream, _peer_stream) =
+        std::os::unix::net::UnixStream::pair().expect("the sentinel pair");
+    let sentinel_descriptor = sentinel_stream.as_raw_fd();
+    // SAFETY: `F_GETFD` reads no memory.
+    let flags_before = unsafe { libc::fcntl(sentinel_descriptor, libc::F_GETFD) };
+    assert_ne!(flags_before, -1, "the sentinel descriptor stands open");
+
+    let mut connection_input = build_record_test_connection_input();
+    connection_input
+        .carried
+        .streams
+        .push(koshi_ipc::forward_stream::CarriedForwardStream {
+            stream_id: 1,
+            forward_id: 7,
+            kept_bytes_base64: String::new(),
+            granted_byte_count: 0,
+            read_byte_count: 0,
+            has_seen_end_of_input: false,
+            queued_bytes_base64: String::new(),
+            written_byte_count: 0,
+            last_granted_byte_count: 0,
+            peer_end_byte_count: None,
+            has_delivered_end: false,
+            socket: koshi_ipc::forward_stream::CarriedSocket::UnixStream {
+                descriptor: sentinel_descriptor,
+                socket_kind: koshi_ipc::forward_stream::CarriedSocketKind::Unix,
+            },
+        });
+    let other_process_id = std::process::id().wrapping_add(1);
+    let file = resume_record::build_router_resume_file(
+        other_process_id,
+        resume_record::process_start_unix_millis(std::process::id())
+            .expect("this process's start time reads"),
+        10,
+        Vec::new(),
+        vec![connection_input],
+        Vec::new(),
+    );
+    resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
+
+    let outcome = resume_record::read_router_resume_record(&record_path);
+    assert!(matches!(
+        outcome,
+        resume_record::RouterResumeReadOutcome::Rejected
+    ));
+    assert!(!record_path.exists(), "the stale record is deleted");
+    // SAFETY: `F_GETFD` reads no memory.
+    let flags_after = unsafe { libc::fcntl(sentinel_descriptor, libc::F_GETFD) };
+    assert_ne!(flags_after, -1, "the sentinel descriptor was never touched");
+    std::mem::forget(sentinel_stream);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_whose_body_cannot_be_read_closes_every_carried_socket() {
+    use std::os::fd::AsRawFd;
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let (carried_stream, _peer_stream) =
+        std::os::unix::net::UnixStream::pair().expect("the carried pair");
+    let carried_descriptor = carried_stream.as_raw_fd();
+    let own_start_millis =
+        resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
+    let record_text = format!(
+        "{{\"format\":1,\"writer_process_id\":{},\"writer_process_start_time_unix_millis\":{own_start_millis},\"carried_sockets\":[{{\"UnixStream\":{{\"descriptor\":{carried_descriptor},\"socket_kind\":\"Unix\"}}}}],\"body\":{{\"nope\":1}}}}",
+        std::process::id()
+    );
+    std::fs::write(&record_path, record_text).expect("the bad record writes");
+
+    let outcome = resume_record::read_router_resume_record(&record_path);
+    assert!(matches!(
+        outcome,
+        resume_record::RouterResumeReadOutcome::Rejected
+    ));
+    assert!(!record_path.exists(), "the unreadable record is deleted");
+    // SAFETY: `F_GETFD` reports a closed descriptor as -1.
+    let flags_after = unsafe { libc::fcntl(carried_descriptor, libc::F_GETFD) };
+    assert_eq!(flags_after, -1, "the carried descriptor is closed");
+    std::mem::forget(carried_stream);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_exec_puts_close_on_exec_back_on_every_carried_descriptor() {
+    use std::os::fd::AsRawFd;
+    let (stream, _peer_stream) = std::os::unix::net::UnixStream::pair().expect("the cloexec pair");
+    let descriptor = stream.as_raw_fd();
+    // SAFETY: `F_GETFD` reads no memory.
+    let flags_before = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+    assert_ne!(flags_before & libc::FD_CLOEXEC, 0, "std sets close-on-exec");
+    koshi_ipc::forward_stream::set_descriptor_close_on_exec(descriptor, false)
+        .expect("clear close-on-exec for the carry");
+    // SAFETY: `F_GETFD` reads no memory.
+    let flags_carried = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+    assert_eq!(flags_carried & libc::FD_CLOEXEC, 0, "the carry clears it");
+    koshi_ipc::forward_stream::set_descriptor_close_on_exec(descriptor, true)
+        .expect("close-on-exec back after the failed exec");
+    // SAFETY: `F_GETFD` reads no memory.
+    let flags_restored = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+    assert_ne!(
+        flags_restored & libc::FD_CLOEXEC,
+        0,
+        "a failed exec puts close-on-exec back"
+    );
+}
+
+/// Write a token store holding one standing host-wide grant whose token
+/// hash is `grant_token_hash`. Returns the store path.
+fn write_active_grant_store(directory: &std::path::Path, grant_token_hash: &str) -> PathBuf {
+    let token_store = koshi_ipc::remote_tokens::TokenStore {
+        store_format: koshi_ipc::remote_tokens::TOKEN_STORE_FORMAT,
+        token_records: vec![koshi_ipc::remote_tokens::TokenRecord {
+            identity: "viewer".to_string(),
+            token_hash: grant_token_hash.to_string(),
+            scope: koshi_ipc::remote_tokens::TokenScope::HostWide,
+            issued_at: std::time::SystemTime::now(),
+            expires_at: None,
+            last_used_at: None,
+            revoked_at: None,
+        }],
+    };
+    let store_path = directory.join("tokens");
+    std::fs::write(
+        &store_path,
+        serde_json::to_string(&token_store).expect("the store serializes"),
+    )
+    .expect("the store writes");
+    store_path
+}
+
+/// Write one simple record (one connection, one viewer-listen record) and
+/// read it back parsed.
+fn write_and_read_simple_record(
+    runtime_directory: &std::path::Path,
+) -> resume_record::ParsedRouterResume {
+    let record_path = resolve_router_resume_record_path(runtime_directory);
+    let file = resume_record::build_router_resume_file(
+        std::process::id(),
+        resume_record::process_start_unix_millis(std::process::id())
+            .expect("this process's start time reads"),
+        8,
+        vec![resume_record::RecordedForwardRecord {
+            forward_id: 7,
+            direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+            bound_listen_end: koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 0,
+            },
+            connect_end: koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 5432,
+            },
+            grant_token_hash: "a-grant-hash".to_string(),
+            away_elapsed_ms: 0,
+            connection_index: 0,
+        }],
+        vec![build_record_test_connection_input()],
+        Vec::new(),
+    );
+    resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
+    let outcome = resume_record::read_router_resume_record(&record_path);
+    let resume_record::RouterResumeReadOutcome::Parsed(parsed) = outcome else {
+        panic!("the simple record reads back parsed");
+    };
+    *parsed
+}
+
+#[test]
+fn a_carried_connection_without_a_store_path_is_dropped() {
+    let runtime_directory = build_test_runtime_directory();
+    let parsed = write_and_read_simple_record(runtime_directory.path());
+    let (forward_registry, forward_records) =
+        resume_record::rebuild_registries_from_resume(parsed, Instant::now(), None);
+    assert_eq!(forward_registry.list_away_connections().len(), 0);
+    assert_eq!(
+        forward_records
+            .list_records_for_carrying(Instant::now())
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn a_carried_connection_under_an_unreadable_store_is_dropped() {
+    let runtime_directory = build_test_runtime_directory();
+    let parsed = write_and_read_simple_record(runtime_directory.path());
+    let unreadable_store_path = runtime_directory.path().join("tokens");
+    let (forward_registry, forward_records) = resume_record::rebuild_registries_from_resume(
+        parsed,
+        Instant::now(),
+        Some(&unreadable_store_path),
+    );
+    assert_eq!(forward_registry.list_away_connections().len(), 0);
+    assert_eq!(
+        forward_records
+            .list_records_for_carrying(Instant::now())
+            .len(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_whose_start_time_differs_is_deleted_and_touches_no_descriptor() {
+    use std::os::fd::AsRawFd;
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let (sentinel_stream, _peer_stream) =
+        std::os::unix::net::UnixStream::pair().expect("the sentinel pair");
+    let sentinel_descriptor = sentinel_stream.as_raw_fd();
+    let own_start_millis =
+        resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
+    let mut connection_input = build_record_test_connection_input();
+    connection_input
+        .carried
+        .streams
+        .push(koshi_ipc::forward_stream::CarriedForwardStream {
+            stream_id: 1,
+            forward_id: 7,
+            kept_bytes_base64: String::new(),
+            granted_byte_count: 0,
+            read_byte_count: 0,
+            has_seen_end_of_input: false,
+            queued_bytes_base64: String::new(),
+            written_byte_count: 0,
+            last_granted_byte_count: 0,
+            peer_end_byte_count: None,
+            has_delivered_end: false,
+            socket: koshi_ipc::forward_stream::CarriedSocket::UnixStream {
+                descriptor: sentinel_descriptor,
+                socket_kind: koshi_ipc::forward_stream::CarriedSocketKind::Unix,
+            },
+        });
+    let file = resume_record::build_router_resume_file(
+        std::process::id(),
+        own_start_millis + 1000,
+        10,
+        Vec::new(),
+        vec![connection_input],
+        Vec::new(),
+    );
+    resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
+    let outcome = resume_record::read_router_resume_record(&record_path);
+    assert!(matches!(
+        outcome,
+        resume_record::RouterResumeReadOutcome::Rejected
+    ));
+    assert!(!record_path.exists(), "the stale-start record is deleted");
+    // SAFETY: `F_GETFD` reads no memory.
+    let flags_after = unsafe { libc::fcntl(sentinel_descriptor, libc::F_GETFD) };
+    assert_ne!(flags_after, -1, "the sentinel descriptor was never touched");
+    std::mem::forget(sentinel_stream);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_naming_a_regular_file_leaves_it_open() {
+    use std::os::fd::AsRawFd;
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let regular_file = std::fs::File::create(runtime_directory.path().join("regular-file"))
+        .expect("the regular file");
+    let regular_descriptor = regular_file.as_raw_fd();
+    let own_start_millis =
+        resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
+    let record_text = serde_json::json!({
+        "format": 1,
+        "writer_process_id": std::process::id(),
+        "writer_process_start_time_unix_millis": own_start_millis,
+        "carried_sockets": [
+            {"UnixStream": {"descriptor": regular_descriptor, "socket_kind": "Unix"}}
+        ],
+        "body": {
+            "next_forward_id": 8,
+            "records": [],
+            "connections": [{
+                "grant_token_hash": "a-grant-hash",
+                "current_resume_token_hash": "aa-current-hash",
+                "previous_resume_token_hash": null,
+                "away_elapsed_ms": 0,
+                "role": "Router",
+                "link_generation": 1,
+                "next_viewer_stream_id": 3,
+                "next_router_stream_id": 2,
+                "highest_viewer_open_stream_id": 1,
+                "highest_router_open_stream_id": 0,
+                "held_forwards": [],
+                "streams": [{
+                    "stream_id": 1,
+                    "forward_id": 7,
+                    "socket_index": 0,
+                    "kept_bytes_base64": "",
+                    "granted_byte_count": 0,
+                    "read_byte_count": 0,
+                    "has_seen_end_of_input": false,
+                    "queued_bytes_base64": "",
+                    "written_byte_count": 0,
+                    "last_granted_byte_count": 0,
+                    "peer_end_byte_count": null,
+                    "has_delivered_end": false
+                }]
+            }],
+            "listeners": []
+        }
+    })
+    .to_string();
+    std::fs::write(&record_path, record_text).expect("the record writes");
+    let outcome = resume_record::read_router_resume_record(&record_path);
+    let resume_record::RouterResumeReadOutcome::Parsed(parsed) = outcome else {
+        panic!("the crafted record reads back parsed");
+    };
+    let token_store_path = write_active_grant_store(runtime_directory.path(), "a-grant-hash");
+    let (forward_registry, _forward_records) = resume_record::rebuild_registries_from_resume(
+        *parsed,
+        Instant::now(),
+        Some(&token_store_path),
+    );
+    assert_eq!(forward_registry.list_away_connections().len(), 1);
+    // SAFETY: `F_GETFD` reads no memory.
+    let flags_after = unsafe { libc::fcntl(regular_descriptor, libc::F_GETFD) };
+    assert_ne!(
+        flags_after, -1,
+        "a descriptor that fails validation is not closed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_newer_format_record_closes_every_socket_it_lists() {
+    use std::os::fd::AsRawFd;
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let (carried_stream, _peer_stream) =
+        std::os::unix::net::UnixStream::pair().expect("the carried pair");
+    let carried_descriptor = carried_stream.as_raw_fd();
+    let own_start_millis =
+        resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
+    let record_text = serde_json::json!({
+        "format": 2,
+        "writer_process_id": std::process::id(),
+        "writer_process_start_time_unix_millis": own_start_millis,
+        "future_field": true,
+        "carried_sockets": [
+            {"UnixStream": {"descriptor": carried_descriptor, "socket_kind": "Unix"}}
+        ],
+        "body": {}
+    })
+    .to_string();
+    std::fs::write(&record_path, record_text).expect("the newer record writes");
+    let outcome = resume_record::read_router_resume_record(&record_path);
+    assert!(matches!(
+        outcome,
+        resume_record::RouterResumeReadOutcome::Rejected
+    ));
+    assert!(!record_path.exists(), "the newer record is deleted");
+    // SAFETY: `F_GETFD` reports a closed descriptor as -1.
+    let flags_after = unsafe { libc::fcntl(carried_descriptor, libc::F_GETFD) };
+    assert_eq!(flags_after, -1, "every listed socket is closed");
+    std::mem::forget(carried_stream);
+}
+
+/// One TCP link half for the carry test's raw frame peer.
+struct TcpLinkHalf {
+    stream: std::net::TcpStream,
+}
+
+impl std::io::Read for TcpLinkHalf {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buffer)
+    }
+}
+
+impl std::io::Write for TcpLinkHalf {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buffer)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+impl koshi_ipc::transport::Deadlined for TcpLinkHalf {
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        let _ = deadline;
+    }
+    fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
+        let _ = idle_timeout;
+    }
+}
+
+/// Framed halves over clones of `stream`.
+fn build_tcp_link_halves(
+    stream: &std::net::TcpStream,
+) -> (
+    koshi_ipc::transport::FrameReader,
+    koshi_ipc::transport::FrameWriter,
+) {
+    koshi_ipc::transport::build_frame_halves(
+        Box::new(TcpLinkHalf {
+            stream: stream.try_clone().expect("clone the reader half"),
+        }),
+        Box::new(TcpLinkHalf {
+            stream: stream.try_clone().expect("clone the writer half"),
+        }),
+    )
+}
+
+/// Duplicate every carried Unix descriptor in the record at `record_path`
+/// and rewrite its numbers to the duplicates. A one-process carry test
+/// imports numbers the old image still owns; duplicates give the rebuild
+/// numbers of its own to close.
+#[cfg(unix)]
+fn duplicate_carried_descriptors_in_record_file(record_path: &std::path::Path) {
+    let record_text = std::fs::read_to_string(record_path).expect("read the record");
+    let mut record_value: serde_json::Value =
+        serde_json::from_str(&record_text).expect("the record parses");
+    let carried_sockets = record_value
+        .get_mut("carried_sockets")
+        .and_then(|sockets| sockets.as_array_mut())
+        .expect("the carried sockets list");
+    for carried_socket in carried_sockets.iter_mut() {
+        for variant_name in ["UnixStream", "UnixListener"] {
+            if let Some(variant) = carried_socket.get_mut(variant_name) {
+                let descriptor = variant
+                    .get("descriptor")
+                    .and_then(|descriptor| descriptor.as_i64())
+                    .expect("the descriptor number")
+                    as libc::c_int;
+                // SAFETY: `dup` returns a new descriptor for the same open
+                // file, or -1 on failure.
+                let duplicated_descriptor = unsafe { libc::dup(descriptor) };
+                assert!(
+                    duplicated_descriptor >= 0,
+                    "the carried descriptor duplicates"
+                );
+                variant["descriptor"] = serde_json::json!(duplicated_descriptor);
+            }
+        }
+    }
+    std::fs::write(
+        record_path,
+        serde_json::to_string(&record_value).expect("the rewritten record serializes"),
+    )
+    .expect("the rewritten record writes");
+}
+
+#[test]
+fn a_connection_accepted_while_away_and_one_arriving_during_the_pause_survive_a_carry() {
+    use koshi_ipc::forward_stream::{
+        decode_forward_data_frame, ForwardControlFrame, ForwardStreamEngine, ForwardStreamRole,
+    };
+    use koshi_ipc::transport::ReceivedFrame;
+    use std::io::Write as _;
+
+    // The router engine, holding forward 1 as its listener, on a raw link
+    // to a peer speaking register frames.
+    let engine = ForwardStreamEngine::try_new(
+        ForwardStreamRole::Router,
+        koshi_ipc::forward_stream::connect_forward_end,
+    )
+    .expect("the engine creates");
+    engine.set_forward_control_handler(std::sync::Arc::new(|_engine, ask| match ask {
+        koshi_ipc::forward_stream::ForwardControlAskRequest::Register { listen_end, .. } => {
+            koshi_ipc::forward_stream::ForwardControlAnswer::Registered {
+                forward_id: 1,
+                bound_listen_end: listen_end,
+            }
+        }
+        koshi_ipc::forward_stream::ForwardControlAskRequest::List => {
+            koshi_ipc::forward_stream::ForwardControlAnswer::Listed(Vec::new())
+        }
+        koshi_ipc::forward_stream::ForwardControlAskRequest::Close(_) => {
+            koshi_ipc::forward_stream::ForwardControlAnswer::Closed(Vec::new())
+        }
+    }));
+    let build_tcp_pair = || {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the pair listener");
+        let address = listener.local_addr().expect("the pair address");
+        let client_stream = std::net::TcpStream::connect(address).expect("connect the pair");
+        let (accepted_stream, _) = listener.accept().expect("accept the pair");
+        (client_stream, accepted_stream)
+    };
+    let (engine_link_stream, peer_link_stream) = build_tcp_pair();
+    let claimed_generation = engine.claim_link_generation().expect("claim");
+    let (engine_reader, engine_writer) = build_tcp_link_halves(&engine_link_stream);
+    engine
+        .attach_link(claimed_generation, engine_reader, engine_writer)
+        .expect("the engine link attaches");
+    let (mut peer_reader, mut peer_writer) = build_tcp_link_halves(&peer_link_stream);
+    let listen_end = koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+        bind_address: Some("127.0.0.1".to_string()),
+        port: 0,
+    };
+    peer_writer
+        .send(&ForwardControlFrame::RegisterForward {
+            registration_id: 1,
+            direction: koshi_ipc::forward_stream::ForwardDirection::RouterListen,
+            listen_end: listen_end.clone(),
+            connect_end: koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 9,
+            },
+        })
+        .expect("send the register ask");
+    let answer_frame = loop {
+        match peer_reader
+            .recv_message_or_binary::<ForwardControlFrame>()
+            .expect("read the register answer")
+        {
+            ReceivedFrame::Message(frame) => break frame,
+            ReceivedFrame::Binary(_) => continue,
+        }
+    };
+    assert_eq!(
+        answer_frame,
+        ForwardControlFrame::ForwardRegistered {
+            registration_id: 1,
+            forward_id: 1,
+            bound_listen_end: listen_end.clone(),
+        }
+    );
+    assert!(engine.is_holding_forward(1));
+
+    // The router listener record for forward 1, with live accept threads.
+    let bound_listener = koshi_ipc::forward_listen::bind_forward_listen_end(&listen_end)
+        .expect("bind the router listener");
+    let filled_listen_end =
+        koshi_ipc::forward_listen::fill_bound_listen_port(&listen_end, &bound_listener);
+    let koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+        port: listener_port,
+        ..
+    } = filled_listen_end
+    else {
+        panic!("a tcp listen end fills its port");
+    };
+    let shared_listener = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::forward_service::RouterListenerShared {
+            forward_id: 1,
+            engine: engine.clone(),
+            signal: koshi_ipc::forward_listen::ForwardListenerSignal::new(),
+            paused_listener_sources: Vec::new(),
+            paused_pending_sockets: Vec::new(),
+        },
+    ));
+    crate::forward_service::spawn_router_accept_threads(&shared_listener, bound_listener);
+    let mut forward_records = ForwardRecordRegistry::new();
+    forward_records.insert_carried_record(crate::forward_service::ForwardRecord {
+        forward_id: 1,
+        direction: koshi_ipc::forward_stream::ForwardDirection::RouterListen,
+        bound_listen_end: filled_listen_end,
+        connect_end: koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 9,
+        },
+        grant_token_hash: "a-grant-hash".to_string(),
+        carrier_engine: engine.clone(),
+        away_since: None,
+        router_listener: Some(shared_listener),
+    });
+    forward_records.set_next_forward_id(2);
+    let mut forward_registry = ForwardConnectionRegistry::new();
+    forward_registry.insert_away_connection(AwayForwardConnection {
+        grant_token_hash: "a-grant-hash".to_string(),
+        current_resume_token_hash: "aa-current".to_string(),
+        previous_resume_token_hash: None,
+        engine: engine.clone(),
+        went_away_at: Instant::now(),
+    });
+    let mut remote_state = build_no_remote_state();
+    remote_state.forward_records = forward_records;
+    remote_state.forward_registry = forward_registry;
+
+    // One connection accepted while the record is away: its bytes wait in
+    // the accept thread's held socket. Pause accepting, then connect a
+    // second connection, which waits in the kernel accept queue of the
+    // paused listener source.
+    let mut first_client =
+        std::net::TcpStream::connect(("127.0.0.1", listener_port)).expect("connect first client");
+    first_client
+        .write_all(b"pending-through-carry")
+        .expect("write from the first client");
+    remote_state.forward_records.pause_all_router_accepting();
+    remote_state
+        .forward_records
+        .wait_until_router_accepting_paused();
+    let mut second_client =
+        std::net::TcpStream::connect(("127.0.0.1", listener_port)).expect("connect second client");
+    second_client
+        .write_all(b"queued-through-carry")
+        .expect("write from the second client");
+
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let own_start_millis =
+        resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
+    let built_resume = build_router_resume_for_restart(
+        &remote_state,
+        std::process::id(),
+        Some(own_start_millis),
+        std::process::id(),
+    );
+    let RouterResumeBuildOutcome::Written(resume_file) = built_resume.outcome else {
+        panic!("the carry builds a record");
+    };
+    resume_record::write_router_resume_file(&record_path, &resume_file).expect("record writes");
+    #[cfg(unix)]
+    duplicate_carried_descriptors_in_record_file(&record_path);
+    let outcome = resume_record::read_router_resume_record(&record_path);
+    let resume_record::RouterResumeReadOutcome::Parsed(parsed) = outcome else {
+        panic!("the carry record reads back parsed");
+    };
+    let token_store_path = write_active_grant_store(runtime_directory.path(), "a-grant-hash");
+    let (forward_registry, forward_records) = resume_record::rebuild_registries_from_resume(
+        *parsed,
+        Instant::now(),
+        Some(&token_store_path),
+    );
+    assert_eq!(forward_registry.list_away_connections().len(), 1);
+    assert_eq!(
+        forward_records
+            .list_records_for_carrying(Instant::now())
+            .len(),
+        1
+    );
+    let imported_engine = forward_registry.list_away_connections()[0].engine.clone();
+
+    // Return: a fresh link to the imported engine. It offers both pending
+    // connections as streams; each carries its client's bytes.
+    let (imported_link_stream, peer_link_stream) = build_tcp_pair();
+    let claimed_generation = imported_engine
+        .claim_link_generation()
+        .expect("claim the imported engine");
+    let (engine_reader, engine_writer) = build_tcp_link_halves(&imported_link_stream);
+    imported_engine
+        .attach_link(claimed_generation, engine_reader, engine_writer)
+        .expect("the imported link attaches");
+    let (mut peer_reader, mut peer_writer) = build_tcp_link_halves(&peer_link_stream);
+    peer_reader.set_deadline(Some(Instant::now() + Duration::from_secs(15)));
+    peer_writer.set_deadline(Some(Instant::now() + Duration::from_secs(15)));
+    let mut opened_stream_ids: Vec<u32> = Vec::new();
+    let mut received_payloads: Vec<Vec<u8>> = Vec::new();
+    let receive_deadline = Instant::now() + Duration::from_secs(15);
+    while received_payloads.len() < 2 {
+        assert!(
+            Instant::now() < receive_deadline,
+            "both pending connections never arrived: streams {opened_stream_ids:?}, payloads {received_payloads:?}"
+        );
+        match peer_reader
+            .recv_message_or_binary::<ForwardControlFrame>()
+            .expect("read the imported link")
+        {
+            ReceivedFrame::Message(ForwardControlFrame::OpenStream {
+                stream_id,
+                forward_id,
+            }) => {
+                assert_eq!(forward_id, 1);
+                opened_stream_ids.push(stream_id);
+                peer_writer
+                    .send(&ForwardControlFrame::StreamOpened { stream_id })
+                    .expect("answer the open");
+            }
+            ReceivedFrame::Message(_) => {}
+            ReceivedFrame::Binary(frame_payload) => {
+                if frame_payload.is_empty() {
+                    continue;
+                }
+                let data_frame = decode_forward_data_frame(frame_payload).expect("a data frame");
+                received_payloads.push(data_frame.get_data_bytes().to_vec());
+            }
+        }
+    }
+    received_payloads.sort();
+    assert_eq!(
+        received_payloads,
+        vec![
+            b"pending-through-carry".to_vec(),
+            b"queued-through-carry".to_vec(),
+        ]
+    );
+    assert_eq!(opened_stream_ids.len(), 2);
+    opened_stream_ids.sort_unstable();
+    assert_eq!(opened_stream_ids, vec![2, 4]);
+    imported_engine.close_all();
+    engine.close_all();
 }

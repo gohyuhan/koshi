@@ -1849,10 +1849,11 @@ mod admission_answers {
                     } => {
                         let admission = match forward_return {
                             None => {
-                                let forward_engine = ForwardStreamEngine::new(
+                                let forward_engine = ForwardStreamEngine::try_new(
                                     ForwardStreamRole::Router,
                                     crate::forward_service::connect_forward_end,
-                                );
+                                )
+                                .expect("the engine wake sockets create");
                                 let claimed_link_generation = forward_engine
                                     .claim_link_generation()
                                     .expect("the fresh engine claims a generation");

@@ -20,7 +20,7 @@ use crate::forward_stream::{
 
 /// The port the first listener of a bound TCP listener set listens on.
 fn bound_tcp_port(bound_listener: &BoundForwardListener) -> Option<u16> {
-    let BoundForwardListener::Tcp(listeners) = bound_listener else {
+    let BoundForwardListener::Tcp { listeners, .. } = bound_listener else {
         return None;
     };
     let first_listener = listeners.first()?;
@@ -37,7 +37,7 @@ fn a_loopback_port_zero_binds_both_families_to_one_port() {
         port: 0,
     };
     let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the loopback listener");
-    let BoundForwardListener::Tcp(listeners) = &bound_listener else {
+    let BoundForwardListener::Tcp { listeners, .. } = &bound_listener else {
         panic!("a tcp listen end binds tcp listeners");
     };
     let expected_family_count = if is_ipv6_loopback_available() { 2 } else { 1 };
@@ -84,7 +84,7 @@ fn a_star_bind_binds_wildcard_addresses() {
         port: 0,
     };
     let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the wildcard");
-    let BoundForwardListener::Tcp(listeners) = &bound_listener else {
+    let BoundForwardListener::Tcp { listeners, .. } = &bound_listener else {
         panic!("a tcp listen end binds tcp listeners");
     };
     let expected_family_count = if is_ipv6_loopback_available() { 2 } else { 1 };
@@ -210,9 +210,11 @@ fn build_engines_holding_forward_one() -> (
     TcpStream,
 ) {
     let viewer_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_end_keeping_stream);
+        ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_end_keeping_stream)
+            .expect("the engine wake sockets create");
     let router_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_end_keeping_stream)
+            .expect("the engine wake sockets create");
     router_engine.set_forward_control_handler(Arc::new(|_engine, ask| match ask {
         ForwardControlAskRequest::Register { listen_end, .. } => ForwardControlAnswer::Registered {
             forward_id: 1,
@@ -371,7 +373,8 @@ fn a_stop_ends_a_loop_waiting_for_its_record_to_register() {
 #[test]
 fn a_stop_ends_a_loop_waiting_for_a_link() {
     let unlinked_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_end_keeping_stream);
+        ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_end_keeping_stream)
+            .expect("the engine wake sockets create");
     let snapshot_count = Arc::new(AtomicUsize::new(0));
     let snapshot_count_for_loop = Arc::clone(&snapshot_count);
     let snapshot_engine = unlinked_engine.clone();
@@ -429,6 +432,71 @@ fn a_waiting_connection_opens_once_the_listener_gains_an_engine_and_a_record() {
 
     signal.request_stop();
     assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
+}
+
+#[test]
+fn a_paused_loop_hands_back_only_peer_connections_and_a_resumed_loop_accepts_again() {
+    let (accept_source, listen_address) = bind_loopback_accept_source();
+    let signal = ForwardListenerSignal::new();
+    let paused_snapshot_count = Arc::new(AtomicUsize::new(0));
+    let paused_snapshot_count_for_loop = Arc::clone(&paused_snapshot_count);
+    let signal_for_paused_loop = signal.clone();
+    let (paused_return_sender, paused_return_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let returned = run_forward_accept_loop(
+            move || {
+                paused_snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+                ForwardAcceptSnapshotOutcome::NoEngine
+            },
+            accept_source,
+            signal_for_paused_loop,
+        );
+        let _ = paused_return_sender.send(returned);
+    });
+    let _held_client = TcpStream::connect(listen_address).expect("connect the held client");
+    wait_until(|| paused_snapshot_count.load(Ordering::SeqCst) == 1);
+
+    signal.request_pause();
+    let (returned_source, returned_pending_sockets) = paused_return_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the loop returns on the pause");
+    assert_eq!(returned_pending_sockets.len(), 1);
+    assert!(matches!(
+        returned_pending_sockets[0],
+        PendingAcceptedSocket::Split(_)
+    ));
+    assert_eq!(
+        returned_source
+            .accept_one()
+            .expect_err("the backlog holds no connection")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    signal.resume_accepting();
+    let resumed_snapshot_count = Arc::new(AtomicUsize::new(0));
+    let resumed_snapshot_count_for_loop = Arc::clone(&resumed_snapshot_count);
+    let signal_for_resumed_loop = signal.clone();
+    let (resumed_return_sender, resumed_return_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let returned = run_forward_accept_loop(
+            move || {
+                resumed_snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+                ForwardAcceptSnapshotOutcome::NoEngine
+            },
+            returned_source,
+            signal_for_resumed_loop,
+        );
+        let _ = resumed_return_sender.send(returned);
+    });
+    let _resumed_client = TcpStream::connect(listen_address).expect("connect the resumed client");
+    wait_until(|| resumed_snapshot_count.load(Ordering::SeqCst) == 1);
+
+    signal.request_stop();
+    let (_stopped_source, stopped_pending_sockets) = resumed_return_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the loop returns on the stop");
+    assert_eq!(stopped_pending_sockets.len(), 0);
 }
 
 /// Whether this machine can bind an IPv6 loopback socket.

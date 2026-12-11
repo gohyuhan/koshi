@@ -11,11 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use koshi_ipc::forward_listen::{
-    bind_forward_listen_end, fill_bound_listen_port, BoundForwardListener, ForwardListenerSignal,
+    bind_forward_listen_end, fill_bound_listen_port, AcceptSource, BoundForwardListener,
+    ForwardListenerSignal, PendingAcceptedSocket,
 };
 use koshi_ipc::forward_stream::{
-    ForwardConnectEnd, ForwardControlAnswer, ForwardControlAskRequest, ForwardControlFrame,
-    ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRecordState,
+    CarriedSocket, ForwardConnectEnd, ForwardControlAnswer, ForwardControlAskRequest,
+    ForwardControlFrame, ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRecordState,
     ForwardRegisterRefusal, ForwardStreamEngine,
 };
 use koshi_ipc::remote_tokens::is_token_hash_matching;
@@ -30,6 +31,20 @@ pub(crate) const FORWARD_AWAY_LIMIT_DURATION: Duration = Duration::from_secs(24 
 /// One forward connection that is away: its engine, its grant, and the
 /// current and previous resume token hashes.
 pub(crate) struct AwayForwardConnection {
+    /// The hash of the grant the connection was admitted under.
+    pub(crate) grant_token_hash: String,
+    /// The hash of the resume token the last admitted answer carried.
+    pub(crate) current_resume_token_hash: String,
+    /// The hash carried before that one, when it stands.
+    pub(crate) previous_resume_token_hash: Option<String>,
+    /// The stream engine with its sockets and kept bytes.
+    pub(crate) engine: ForwardStreamEngine,
+    /// When the connection went away.
+    pub(crate) went_away_at: Instant,
+}
+
+/// One away connection as a restart carry reads it.
+pub(crate) struct AwayForwardConnectionSnapshot {
     /// The hash of the grant the connection was admitted under.
     pub(crate) grant_token_hash: String,
     /// The hash of the resume token the last admitted answer carried.
@@ -176,6 +191,21 @@ impl ForwardConnectionRegistry {
             .min()
     }
 
+    /// Every away connection's carry snapshot, in registry order.
+    #[must_use]
+    pub(crate) fn list_away_connections(&self) -> Vec<AwayForwardConnectionSnapshot> {
+        self.away_connections
+            .iter()
+            .map(|away_connection| AwayForwardConnectionSnapshot {
+                grant_token_hash: away_connection.grant_token_hash.clone(),
+                current_resume_token_hash: away_connection.current_resume_token_hash.clone(),
+                previous_resume_token_hash: away_connection.previous_resume_token_hash.clone(),
+                engine: away_connection.engine.clone(),
+                went_away_at: away_connection.went_away_at,
+            })
+            .collect()
+    }
+
     /// Whether an away connection holds `engine`.
     #[must_use]
     pub(crate) fn away_engine_in_use(&self, engine: &ForwardStreamEngine) -> bool {
@@ -215,11 +245,18 @@ impl ForwardRecordVisibility {
 /// the signal's change count; the listener socket and its threads stand.
 pub(crate) struct RouterListenerShared {
     /// The record the listener belongs to.
-    forward_id: u64,
+    pub(crate) forward_id: u64,
     /// The engine streams open on.
-    engine: ForwardStreamEngine,
+    pub(crate) engine: ForwardStreamEngine,
     /// Stops the accept threads, and tells them the engine changed.
-    signal: ForwardListenerSignal,
+    pub(crate) signal: ForwardListenerSignal,
+    /// The listener sockets the accept threads handed back at a pause,
+    /// while the pause stands.
+    pub(crate) paused_listener_sources: Vec<AcceptSource>,
+    /// The connections the accept threads handed back unopened at a
+    /// pause, ready to offer first when accepting resumes or after a
+    /// restart carry.
+    pub(crate) paused_pending_sockets: Vec<PendingAcceptedSocket>,
 }
 
 /// One forward record of the router.
@@ -240,6 +277,36 @@ pub(crate) struct ForwardRecord {
     pub(crate) away_since: Option<Instant>,
     /// The listener state of a `RouterListen` record.
     pub(crate) router_listener: Option<Arc<Mutex<RouterListenerShared>>>,
+}
+
+/// One forward record as a restart carry reads it.
+pub(crate) struct CarriedForwardRecordSnapshot {
+    /// The record's id.
+    pub(crate) forward_id: u64,
+    /// Which machine listens.
+    pub(crate) direction: ForwardDirection,
+    /// The listen end with its bound port filled in.
+    pub(crate) bound_listen_end: ForwardListenEnd,
+    /// The end a connection through the forward connects to.
+    pub(crate) connect_end: ForwardConnectEnd,
+    /// The hash of the grant the carrying client was admitted under.
+    pub(crate) grant_token_hash: String,
+    /// The carrying connection's engine.
+    pub(crate) carrier_engine: ForwardStreamEngine,
+    /// How long the record has stood away, milliseconds (0 while active).
+    pub(crate) away_elapsed_ms: u64,
+}
+
+/// One paused router listener as a restart carry reads it: its bound
+/// listener sockets and its pending connections, each already in
+/// carried form.
+pub(crate) struct CarriedRouterListenerInput {
+    /// The record the listener belongs to.
+    pub(crate) forward_id: u64,
+    /// Its bound listener sockets.
+    pub(crate) listener_sockets: Vec<CarriedSocket>,
+    /// Its pending connections, offered first by the next image.
+    pub(crate) pending_sockets: Vec<CarriedSocket>,
 }
 
 /// The forward records of this router.
@@ -368,6 +435,8 @@ impl ForwardRecordRegistry {
                     forward_id,
                     engine: carrier_engine.clone(),
                     signal: ForwardListenerSignal::new(),
+                    paused_listener_sources: Vec::new(),
+                    paused_pending_sockets: Vec::new(),
                 }));
                 spawn_router_accept_threads(&shared_listener, bound_listener);
                 (filled_listen_end, Some(shared_listener))
@@ -530,6 +599,176 @@ impl ForwardRecordRegistry {
             .min()
     }
 
+    /// Every record's carry snapshot at `now`: its fields, its carrier,
+    /// and how long it has stood away in milliseconds (0 while active).
+    #[must_use]
+    pub(crate) fn list_records_for_carrying(
+        &self,
+        now: Instant,
+    ) -> Vec<CarriedForwardRecordSnapshot> {
+        self.records
+            .iter()
+            .map(|record| CarriedForwardRecordSnapshot {
+                forward_id: record.forward_id,
+                direction: record.direction,
+                bound_listen_end: record.bound_listen_end.clone(),
+                connect_end: record.connect_end.clone(),
+                grant_token_hash: record.grant_token_hash.clone(),
+                carrier_engine: record.carrier_engine.clone(),
+                away_elapsed_ms: record
+                    .away_since
+                    .map(|away_since| now.saturating_duration_since(away_since).as_millis() as u64)
+                    .unwrap_or(0),
+            })
+            .collect()
+    }
+
+    /// Pause every router listener's accept threads: each thread leaves
+    /// with its listener source and any connection it holds unopened.
+    pub(crate) fn pause_all_router_accepting(&self) {
+        for record in &self.records {
+            if let Some(shared_listener) = &record.router_listener {
+                let signal = lock_router_listener(shared_listener).signal.clone();
+                signal.request_pause();
+            }
+        }
+    }
+
+    /// Block until every paused router listener's accept threads left.
+    pub(crate) fn wait_until_router_accepting_paused(&self) {
+        for record in &self.records {
+            if let Some(shared_listener) = &record.router_listener {
+                let signal = lock_router_listener(shared_listener).signal.clone();
+                signal.wait_until_accept_threads_left();
+            }
+        }
+    }
+
+    /// Resume every paused router listener: clear its pause and spawn
+    /// accept threads from the sources and pending connections it handed
+    /// back, offering each pending connection first. Unix only.
+    #[cfg(unix)]
+    pub(crate) fn resume_all_router_accepting(&self) {
+        for record in &self.records {
+            if let Some(shared_listener) = &record.router_listener {
+                let (paused_sources, paused_pending_sockets) = {
+                    let mut shared = lock_router_listener(shared_listener);
+                    (
+                        std::mem::take(&mut shared.paused_listener_sources),
+                        std::mem::take(&mut shared.paused_pending_sockets),
+                    )
+                };
+                if paused_sources.is_empty() {
+                    continue;
+                }
+                let signal = lock_router_listener(shared_listener).signal.clone();
+                signal.resume_accepting();
+                spawn_router_accept_threads_from_sources(
+                    shared_listener,
+                    paused_sources,
+                    paused_pending_sockets,
+                );
+            }
+        }
+    }
+
+    /// The carried sockets of every paused router listener, per record:
+    /// its listener sockets and its pending connections, with
+    /// close-on-exec cleared on Unix before any record is built from
+    /// them. A socket whose flag cannot be cleared, or that cannot be
+    /// carried, leaves its listener out whole.
+    #[must_use]
+    pub(crate) fn list_carried_router_listeners(
+        &self,
+        target_process_id: u32,
+    ) -> Vec<CarriedRouterListenerInput> {
+        let mut carried_listeners: Vec<CarriedRouterListenerInput> = Vec::new();
+        for record in &self.records {
+            let Some(shared_listener) = &record.router_listener else {
+                continue;
+            };
+            let shared = lock_router_listener(shared_listener);
+            let mut listener_sockets: Vec<CarriedSocket> = Vec::new();
+            let mut pending_sockets: Vec<CarriedSocket> = Vec::new();
+            let mut carry_failed = false;
+            for source in &shared.paused_listener_sources {
+                #[cfg(unix)]
+                if let Some(descriptor) = source.get_unix_descriptor() {
+                    if koshi_ipc::forward_stream::set_descriptor_close_on_exec(descriptor, false)
+                        .is_err()
+                    {
+                        carry_failed = true;
+                        break;
+                    }
+                }
+                match source.get_carried_socket(target_process_id) {
+                    Ok(carried_socket) => listener_sockets.push(carried_socket),
+                    Err(_) => {
+                        carry_failed = true;
+                        break;
+                    }
+                }
+            }
+            if !carry_failed {
+                for pending_socket in &shared.paused_pending_sockets {
+                    #[cfg(unix)]
+                    if let Some(descriptor) = pending_socket.get_unix_descriptor() {
+                        if koshi_ipc::forward_stream::set_descriptor_close_on_exec(
+                            descriptor, false,
+                        )
+                        .is_err()
+                        {
+                            carry_failed = true;
+                            break;
+                        }
+                    }
+                    match pending_socket.get_carried_socket(target_process_id) {
+                        Ok(carried_socket) => pending_sockets.push(carried_socket),
+                        Err(_) => {
+                            carry_failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if carry_failed {
+                tracing::warn!(
+                    "a router listener socket of forward {} could not be carried; \
+                     the listener and its record are left out",
+                    record.forward_id
+                );
+                continue;
+            }
+            if !listener_sockets.is_empty() {
+                carried_listeners.push(CarriedRouterListenerInput {
+                    forward_id: record.forward_id,
+                    listener_sockets,
+                    pending_sockets,
+                });
+            }
+        }
+        carried_listeners
+    }
+
+    /// Hold one carried record, as a restart import rebuilds it.
+    pub(crate) fn insert_carried_record(&mut self, record: ForwardRecord) {
+        self.records.push(record);
+    }
+
+    /// The id the next registered forward takes.
+    #[must_use]
+    pub(crate) fn get_next_forward_id(&self) -> u64 {
+        self.next_forward_id
+    }
+
+    /// Raise the next forward id to `next_forward_id` when it stands
+    /// higher, as a restart import restores it. Ids are never reused.
+    pub(crate) fn set_next_forward_id(&mut self, next_forward_id: u64) {
+        if next_forward_id > self.next_forward_id {
+            self.next_forward_id = next_forward_id;
+        }
+    }
+
     /// End the record at `record_index` and return its id. With
     /// `notify_carrier` the carrier engine gets the record-ended frame.
     fn end_record_at(&mut self, record_index: usize, notify_carrier: bool) -> u64 {
@@ -603,11 +842,29 @@ fn is_same_listen_end(
 /// Spawn one accept thread per bound socket of a router listener. The
 /// threads are detached: a stop reaches them through the shared signal,
 /// and joining could wait on a connection in progress.
-fn spawn_router_accept_threads(
+pub(crate) fn spawn_router_accept_threads(
     shared_listener: &Arc<Mutex<RouterListenerShared>>,
     bound_listener: BoundForwardListener,
 ) {
-    for accept_source in bound_listener.into_accept_sources() {
+    spawn_router_accept_threads_from_sources(
+        shared_listener,
+        bound_listener.into_accept_sources(),
+        Vec::new(),
+    );
+}
+
+/// Spawn one accept thread per listener source, giving every pending
+/// socket to the first source's thread to offer first. A thread that
+/// leaves on a pause hands its source and its still-pending sockets back
+/// into the shared listener state; a thread that leaves on a stop drops
+/// both.
+pub(crate) fn spawn_router_accept_threads_from_sources(
+    shared_listener: &Arc<Mutex<RouterListenerShared>>,
+    accept_sources: Vec<AcceptSource>,
+    pending_sockets: Vec<PendingAcceptedSocket>,
+) {
+    let mut pending_sockets = pending_sockets;
+    for accept_source in accept_sources {
         let shared_listener_for_snapshot = Arc::clone(shared_listener);
         let snapshot = move || {
             let shared = lock_router_listener(&shared_listener_for_snapshot);
@@ -623,10 +880,26 @@ fn spawn_router_accept_threads(
             }
         };
         let signal = lock_router_listener(shared_listener).signal.clone();
+        let shared_listener_for_return = Arc::clone(shared_listener);
+        let first_pending_sockets: Vec<PendingAcceptedSocket> =
+            std::mem::take(&mut pending_sockets);
         let thread_builder_result = std::thread::Builder::new()
             .name("koshi-forward-accept".to_string())
             .spawn(move || {
-                koshi_ipc::forward_listen::run_forward_accept_loop(snapshot, accept_source, signal);
+                let (returned_source, returned_pending_sockets) =
+                    koshi_ipc::forward_listen::run_forward_accept_loop_with_pending(
+                        snapshot,
+                        accept_source,
+                        signal.clone(),
+                        first_pending_sockets,
+                    );
+                if signal.is_paused() {
+                    let mut shared = lock_router_listener(&shared_listener_for_return);
+                    shared.paused_listener_sources.push(returned_source);
+                    shared
+                        .paused_pending_sockets
+                        .extend(returned_pending_sockets);
+                }
             });
         let _ = thread_builder_result;
     }

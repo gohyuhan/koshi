@@ -393,6 +393,22 @@ pub const PROGRAM_FILE_FORMAT: Surface = Surface {
     released_version: Some(1),
 };
 
+/// The router resume file: the state a router writes in the runtime
+/// directory before it replaces its own process image, and the next image
+/// reads back. It holds every forward record, every open forward stream
+/// with its byte counts and kept bytes, and every router listener socket,
+/// each socket named by a carried descriptor or duplicated handle.
+///
+/// No release before this one carries this file: a router of an older
+/// release holds no forward connection, so its restart into this build
+/// carries nothing and writes no record.
+pub const ROUTER_RESUME_FORMAT: Surface = Surface {
+    surface_name: "router resume file format",
+    minimum_version: 1,
+    maximum_version: 1,
+    released_version: None,
+};
+
 /// Every versioned surface this build carries. A surface absent from this list
 /// is not checked against the cadence rule.
 pub const SURFACES: &[Surface] = &[
@@ -409,6 +425,7 @@ pub const SURFACES: &[Surface] = &[
     CONFIG_SCHEMA,
     ENDPOINT_FILE_FORMAT,
     PROGRAM_FILE_FORMAT,
+    ROUTER_RESUME_FORMAT,
 ];
 
 impl Surface {

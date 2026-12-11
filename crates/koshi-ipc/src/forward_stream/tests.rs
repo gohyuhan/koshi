@@ -435,7 +435,8 @@ fn build_router_harness(
         "127.0.0.1".to_string()
     };
     RouterHarness {
-        engine: ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end),
+        engine: ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_tcp_end)
+            .expect("the engine wake sockets create"),
         accepted_program_ends,
         listener_port,
         connect_host,
@@ -463,7 +464,9 @@ fn build_engine_pair_with(
     connect_delay_duration: Duration,
 ) -> EnginePair {
     let router_harness = build_router_harness(stream_refusal, connect_delay_duration);
-    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
+    let viewer_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_tcp_end)
+            .expect("the engine wake sockets create");
     let (viewer_link_stream, router_link_stream) = build_tcp_pair();
     let viewer_link_generation = claim_and_attach_link(&viewer_engine, &viewer_link_stream);
     let router_link_generation = claim_and_attach_link(&router_harness.engine, &router_link_stream);
@@ -1158,7 +1161,9 @@ struct RawPeerPair {
 }
 
 fn build_raw_peer_pair() -> RawPeerPair {
-    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
+    let viewer_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_tcp_end)
+            .expect("the engine wake sockets create");
     let (viewer_link_stream, peer_link_stream) = build_tcp_pair();
     let viewer_link_generation = claim_and_attach_link(&viewer_engine, &viewer_link_stream);
     let (mut peer_reader, mut peer_writer) = build_link_halves(&peer_link_stream);
@@ -1388,7 +1393,8 @@ fn build_router_engine_with_raw_peer() -> (ForwardStreamEngine, FrameWriter, u64
 fn build_router_engine_with_raw_peer_and_reader(
     connect_stream_end: fn(&ForwardConnectEnd) -> Result<StreamSocket, StreamRefusal>,
 ) -> (ForwardStreamEngine, FrameReader, FrameWriter, u64) {
-    let router_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_stream_end);
+    let router_engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_stream_end)
+        .expect("the engine wake sockets create");
     router_engine.set_forward_control_handler(Arc::new(|_engine, ask| match ask {
         ForwardControlAskRequest::Register { listen_end, .. } => ForwardControlAnswer::Registered {
             forward_id: 1,
@@ -1701,7 +1707,9 @@ fn bytes_queued_at_a_cut_are_written_once_after_the_resume() {
 #[test]
 fn a_second_admission_attach_stays_live_when_the_first_admission_attaches_after_it() {
     let router_harness = build_router_harness(None, Duration::ZERO);
-    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
+    let viewer_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_tcp_end)
+            .expect("the engine wake sockets create");
     let (viewer_link_stream, router_link_stream) = build_tcp_pair();
     let _viewer_link_generation = claim_and_attach_link(&viewer_engine, &viewer_link_stream);
     let first_claimed_generation = router_harness
@@ -1795,7 +1803,8 @@ fn an_open_while_the_link_is_down_hands_the_socket_back_and_opens_after_the_retu
 
 #[test]
 fn a_failed_socket_split_refuses_a_connecting_router_stream_without_an_opened_frame() {
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end);
+    let engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_tcp_end)
+        .expect("the engine wake sockets create");
     {
         let mut table = lock_stream_table(&engine.shared_table);
         table.stream_by_id.insert(
@@ -1886,7 +1895,8 @@ fn a_stream_opened_while_every_connect_worker_is_busy_waits_in_the_connect_queue
 
 #[test]
 fn dropping_the_last_handle_of_a_closed_router_engine_frees_the_shared_table() {
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end);
+    let engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_tcp_end)
+        .expect("the engine wake sockets create");
     let shared_table_weak = Arc::downgrade(&engine.shared_table);
     engine.close_all();
     drop(engine);
@@ -1986,7 +1996,8 @@ fn sixty_four_concurrent_opens_all_open_and_the_link_stays_live() {
 
 #[test]
 fn taking_resume_counts_drops_the_queued_grants_they_pass_and_a_later_grant_stays() {
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end);
+    let engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_tcp_end)
+        .expect("the engine wake sockets create");
     let claimed_generation = engine.claim_link_generation().expect("the engine is open");
     {
         let mut table = lock_stream_table(&engine.shared_table);
@@ -2124,9 +2135,12 @@ fn start_echo_server() -> u16 {
 #[test]
 fn a_router_opened_stream_connects_on_the_viewer_and_carries_bytes() {
     let echo_port = start_echo_server();
-    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
+    let viewer_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_tcp_end)
+            .expect("the engine wake sockets create");
     let router_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_end_keeping_stream)
+            .expect("the engine wake sockets create");
     router_engine.set_forward_control_handler(Arc::new(|_engine, ask| match ask {
         ForwardControlAskRequest::Register { listen_end, .. } => ForwardControlAnswer::Registered {
             forward_id: 7,
@@ -2200,7 +2214,9 @@ fn a_viewer_open_with_an_even_id_ends_the_link_on_the_router() {
 
 #[test]
 fn a_stream_naming_an_unknown_forward_is_refused_and_the_link_stands() {
-    let router_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end);
+    let router_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_tcp_end)
+            .expect("the engine wake sockets create");
     let (peer_link_stream, router_link_stream) = build_tcp_pair();
     let (mut peer_reader, mut peer_writer) = build_link_halves(&peer_link_stream);
     let router_link_generation = claim_and_attach_link(&router_engine, &router_link_stream);
@@ -2228,8 +2244,12 @@ fn a_stream_naming_an_unknown_forward_is_refused_and_the_link_stands() {
 
 #[test]
 fn a_registration_ask_is_answered_by_the_installed_handler() {
-    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
-    let router_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end);
+    let viewer_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_tcp_end)
+            .expect("the engine wake sockets create");
+    let router_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_tcp_end)
+            .expect("the engine wake sockets create");
     router_engine.set_forward_control_handler(Arc::new(|_engine, ask| match ask {
         ForwardControlAskRequest::Register { .. } => ForwardControlAnswer::Registered {
             forward_id: 9,
@@ -2273,8 +2293,12 @@ fn a_registration_ask_is_answered_by_the_installed_handler() {
 
 #[test]
 fn a_forward_record_ended_frame_runs_the_installed_handler() {
-    let viewer_engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
-    let router_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_tcp_end);
+    let viewer_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_tcp_end)
+            .expect("the engine wake sockets create");
+    let router_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_tcp_end)
+            .expect("the engine wake sockets create");
     let ended_forward_ids: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
     let ended_forward_ids_for_handler = Arc::clone(&ended_forward_ids);
     viewer_engine.set_forward_record_ended_handler(Arc::new(move |forward_id| {
@@ -2312,7 +2336,8 @@ fn reset_streams_of_forward_ends_only_its_streams() {
 
 #[test]
 fn wait_for_change_returns_after_the_link_attaches() {
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_tcp_end);
+    let engine = ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_tcp_end)
+        .expect("the engine wake sockets create");
     let seen_change_count = engine.get_change_count();
     let (waiter_done_sender, waiter_done_receiver) = mpsc::channel::<()>();
     let waiter_engine = engine.clone();
@@ -2353,7 +2378,8 @@ fn read_control_frame_until(
 #[test]
 fn an_open_for_a_forward_the_router_listens_for_is_refused_as_unknown() {
     let router_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_end_keeping_stream)
+            .expect("the engine wake sockets create");
     router_engine.set_forward_control_handler(Arc::new(|_engine, ask| match ask {
         ForwardControlAskRequest::Register { listen_end, .. } => ForwardControlAnswer::Registered {
             forward_id: 5,
@@ -2480,7 +2506,8 @@ fn a_late_data_frame_for_a_closed_router_opened_stream_is_dropped_and_the_link_s
 #[test]
 fn a_record_ended_while_its_registration_runs_is_refused_and_never_held() {
     let router_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_end_keeping_stream)
+            .expect("the engine wake sockets create");
     router_engine.set_forward_control_handler(Arc::new(|engine, ask| match ask {
         ForwardControlAskRequest::Register { listen_end, .. } => {
             engine.end_held_forward(5);
@@ -2530,7 +2557,8 @@ fn a_record_ended_while_its_registration_runs_is_refused_and_never_held() {
 #[test]
 fn ending_an_unheld_record_with_no_registration_running_notes_nothing() {
     let router_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_end_keeping_stream)
+            .expect("the engine wake sockets create");
     router_engine.end_held_forward(5);
     assert!(lock_stream_table(&router_engine.shared_table)
         .ended_forward_ids_during_registration
@@ -2540,7 +2568,8 @@ fn ending_an_unheld_record_with_no_registration_running_notes_nothing() {
 #[test]
 fn a_held_record_ended_while_its_own_takeover_registers_is_refused_and_not_held_again() {
     let router_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_end_keeping_stream)
+            .expect("the engine wake sockets create");
     let register_count = Arc::new(AtomicUsize::new(0));
     let register_count_for_handler = Arc::clone(&register_count);
     router_engine.set_forward_control_handler(Arc::new(move |engine, ask| match ask {
@@ -2607,4 +2636,400 @@ fn a_held_record_ended_while_its_own_takeover_registers_is_refused_and_not_held_
     assert!(lock_stream_table(&router_engine.shared_table)
         .ended_forward_ids_during_registration
         .is_empty());
+}
+
+/// Deterministic pattern bytes for the pause and carry tests.
+fn build_pattern_bytes(byte_count: usize, seed: u8) -> Vec<u8> {
+    (0..byte_count)
+        .map(|index| {
+            ((index as u32)
+                .wrapping_mul(31)
+                .wrapping_add(u32::from(seed))
+                % 251) as u8
+        })
+        .collect()
+}
+
+/// Read `stream` to its end, hashing as it goes.
+/// Returns the hex digest and the byte count read.
+fn spawn_hash_reader(mut stream: TcpStream) -> std::thread::JoinHandle<(String, usize)> {
+    std::thread::spawn(move || {
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut total_byte_count: usize = 0;
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read_byte_count) => {
+                    hasher.update(&buffer[..read_byte_count]);
+                    total_byte_count += read_byte_count;
+                }
+                Err(read_error) if read_error.kind() == io::ErrorKind::Interrupted => {}
+                Err(read_error) => panic!("the hash reader stops: {read_error}"),
+            }
+        }
+        (
+            hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            total_byte_count,
+        )
+    })
+}
+
+/// Assert the outgoing invariant of stream 1 on `engine`: every byte read
+/// past the peer's grant stands kept, and no other byte does.
+fn assert_outgoing_count_invariant(engine: &ForwardStreamEngine) {
+    let (granted_byte_count, read_byte_count, kept_byte_count) = outgoing_counts(engine, 1);
+    assert_eq!(
+        read_byte_count - granted_byte_count,
+        kept_byte_count as u64,
+        "read past the grant must equal the kept bytes"
+    );
+}
+
+#[test]
+fn pause_with_bytes_flowing_counts_every_byte() {
+    let engine_pair = build_engine_pair();
+    let viewer_program = open_viewer_stream(&engine_pair, 1);
+    let router_program = engine_pair.router_program_end(1);
+    let pattern_to_router = build_pattern_bytes(8 * 1024 * 1024, 7);
+    let pattern_to_viewer = build_pattern_bytes(8 * 1024 * 1024, 19);
+
+    let viewer_reader = spawn_hash_reader(
+        viewer_program
+            .try_clone()
+            .expect("clone the viewer program end"),
+    );
+    let router_reader = spawn_hash_reader(
+        router_program
+            .try_clone()
+            .expect("clone the router program end"),
+    );
+    let viewer_writer_program = viewer_program
+        .try_clone()
+        .expect("clone the viewer program end");
+    let pattern_to_router_for_writer = pattern_to_router.clone();
+    let viewer_writer = std::thread::spawn(move || {
+        let mut writer = viewer_writer_program;
+        writer
+            .write_all(&pattern_to_router_for_writer)
+            .expect("write to the router");
+    });
+    let router_writer_program = router_program
+        .try_clone()
+        .expect("clone the router program end");
+    let pattern_to_viewer_for_writer = pattern_to_viewer.clone();
+    let router_writer = std::thread::spawn(move || {
+        let mut writer = router_writer_program;
+        writer
+            .write_all(&pattern_to_viewer_for_writer)
+            .expect("write to the viewer");
+    });
+
+    for target_read_byte_count in [1024 * 1024u64, 4 * 1024 * 1024, 7 * 1024 * 1024] {
+        wait_until(|| {
+            outgoing_counts(&engine_pair.viewer_engine, 1).1 >= target_read_byte_count
+                && outgoing_counts(&engine_pair.router_harness.engine, 1).1
+                    >= target_read_byte_count
+        });
+        engine_pair.viewer_engine.pause_stream_socket_io();
+        engine_pair.router_harness.engine.pause_stream_socket_io();
+        assert!(engine_pair.viewer_engine.is_stream_io_paused());
+        assert!(engine_pair.router_harness.engine.is_stream_io_paused());
+        assert_outgoing_count_invariant(&engine_pair.viewer_engine);
+        assert_outgoing_count_invariant(&engine_pair.router_harness.engine);
+        engine_pair.viewer_engine.resume_stream_socket_io();
+        engine_pair.router_harness.engine.resume_stream_socket_io();
+        assert!(!engine_pair.viewer_engine.is_stream_io_paused());
+        assert!(!engine_pair.router_harness.engine.is_stream_io_paused());
+    }
+
+    viewer_writer.join().expect("the viewer writer ends");
+    router_writer.join().expect("the router writer ends");
+    wait_until(|| {
+        let viewer_table = lock_stream_table(&engine_pair.viewer_engine.shared_table);
+        let router_table = lock_stream_table(&engine_pair.router_harness.engine.shared_table);
+        let viewer_stream = viewer_table.stream_by_id.get(&1);
+        let router_stream = router_table.stream_by_id.get(&1);
+        viewer_stream.is_some_and(|stream| stream.incoming.written_byte_count == 8 * 1024 * 1024)
+            && router_stream
+                .is_some_and(|stream| stream.incoming.written_byte_count == 8 * 1024 * 1024)
+    });
+    let viewer_table = lock_stream_table(&engine_pair.viewer_engine.shared_table);
+    let viewer_stream = viewer_table
+        .stream_by_id
+        .get(&1)
+        .expect("the viewer stream stands");
+    assert_eq!(viewer_stream.outgoing.read_byte_count, 8 * 1024 * 1024);
+    assert_eq!(
+        viewer_stream.incoming.written_byte_count
+            + viewer_stream.incoming.queued_bytes.len() as u64,
+        8 * 1024 * 1024
+    );
+    drop(viewer_table);
+    let router_table = lock_stream_table(&engine_pair.router_harness.engine.shared_table);
+    let router_stream = router_table
+        .stream_by_id
+        .get(&1)
+        .expect("the router stream stands");
+    assert_eq!(router_stream.outgoing.read_byte_count, 8 * 1024 * 1024);
+    assert_eq!(
+        router_stream.incoming.written_byte_count
+            + router_stream.incoming.queued_bytes.len() as u64,
+        8 * 1024 * 1024
+    );
+    drop(router_table);
+    viewer_program
+        .shutdown(Shutdown::Write)
+        .expect("end to the router");
+    router_program
+        .shutdown(Shutdown::Write)
+        .expect("end to the viewer");
+    let (router_digest, router_byte_count) = router_reader.join().expect("the router reader ends");
+    let (viewer_digest, viewer_byte_count) = viewer_reader.join().expect("the viewer reader ends");
+    assert_eq!(router_byte_count, pattern_to_router.len());
+    assert_eq!(router_digest, sha256_hex(&pattern_to_router));
+    assert_eq!(viewer_byte_count, pattern_to_viewer.len());
+    assert_eq!(viewer_digest, sha256_hex(&pattern_to_viewer));
+}
+
+/// `carried` with every stream descriptor replaced by a duplicate of it.
+/// The import then owns numbers of its own, and the old engine closes its
+/// originals.
+#[cfg(unix)]
+fn duplicate_carried_stream_descriptors(
+    mut carried: CarriedForwardConnection,
+) -> CarriedForwardConnection {
+    for stream in &mut carried.streams {
+        if let CarriedSocket::UnixStream { descriptor, .. } = &mut stream.socket {
+            // SAFETY: `dup` returns a new descriptor for the same open
+            // file, or -1 on failure.
+            let duplicated_descriptor = unsafe { libc::dup(*descriptor) };
+            assert!(
+                duplicated_descriptor >= 0,
+                "the carried descriptor duplicates"
+            );
+            *descriptor = duplicated_descriptor;
+        }
+    }
+    carried
+}
+
+#[test]
+fn export_then_import_resumes_with_the_same_sha256() {
+    let engine_pair = build_engine_pair();
+    let viewer_program = open_viewer_stream(&engine_pair, 1);
+    let router_program = engine_pair.router_program_end(1);
+    let pattern_to_router = build_pattern_bytes(4 * 1024 * 1024, 41);
+    let pattern_to_viewer = build_pattern_bytes(4 * 1024 * 1024, 97);
+
+    let viewer_reader = spawn_hash_reader(
+        viewer_program
+            .try_clone()
+            .expect("clone the viewer program end"),
+    );
+    let router_reader = spawn_hash_reader(
+        router_program
+            .try_clone()
+            .expect("clone the router program end"),
+    );
+    let viewer_writer_program = viewer_program
+        .try_clone()
+        .expect("clone the viewer program end");
+    let pattern_to_router_for_writer = pattern_to_router.clone();
+    let viewer_writer = std::thread::spawn(move || {
+        let mut writer = viewer_writer_program;
+        writer
+            .write_all(&pattern_to_router_for_writer)
+            .expect("write to the router");
+        writer.shutdown(Shutdown::Write).expect("end to the router");
+    });
+    let router_writer_program = router_program
+        .try_clone()
+        .expect("clone the router program end");
+    let pattern_to_viewer_for_writer = pattern_to_viewer.clone();
+    let router_writer = std::thread::spawn(move || {
+        let mut writer = router_writer_program;
+        writer
+            .write_all(&pattern_to_viewer_for_writer)
+            .expect("write to the viewer");
+        writer.shutdown(Shutdown::Write).expect("end to the viewer");
+    });
+
+    wait_until(|| {
+        outgoing_counts(&engine_pair.viewer_engine, 1).1 >= 1024 * 1024
+            && outgoing_counts(&engine_pair.router_harness.engine, 1).1 >= 1024 * 1024
+    });
+    let old_router_engine = engine_pair.router_harness.engine.clone();
+    old_router_engine.pause_stream_socket_io();
+    engine_pair.cut_link();
+    engine_pair.wait_for_router_link_drop();
+    let carried = old_router_engine
+        .export_carried_connection(std::process::id())
+        .expect("the paused router engine exports");
+    assert_eq!(carried.dropped_stream_ids, Vec::<u32>::new());
+    assert_eq!(carried.streams.len(), 1);
+    assert_eq!(carried.streams[0].stream_id, 1);
+    assert_eq!(carried.streams[0].forward_id, 1);
+    let viewer_engine = engine_pair.viewer_engine.clone();
+    #[cfg(unix)]
+    let carried = duplicate_carried_stream_descriptors(carried);
+
+    let imported = ForwardStreamEngine::import_carried_connection(carried, connect_test_tcp_end)
+        .expect("the carried connection imports");
+    assert_eq!(imported.dropped_streams, Vec::<(u32, u64)>::new());
+    let new_router_engine = imported.engine;
+    assert!(!new_router_engine.is_stream_io_paused());
+
+    viewer_engine.wait_for_link_drop(1);
+    let viewer_claimed_generation = viewer_engine
+        .claim_link_generation()
+        .expect("the viewer claims");
+    let router_claimed_generation = new_router_engine
+        .claim_link_generation()
+        .expect("the imported router claims");
+    let viewer_counts = viewer_engine
+        .take_stream_resume_counts(viewer_claimed_generation)
+        .expect("the viewer counts");
+    new_router_engine
+        .prepare_resume(router_claimed_generation, &viewer_counts)
+        .expect("the imported router prepares");
+    let router_counts = new_router_engine
+        .take_stream_resume_counts(router_claimed_generation)
+        .expect("the imported router counts");
+    viewer_engine
+        .prepare_resume(viewer_claimed_generation, &router_counts)
+        .expect("the viewer prepares");
+    let (viewer_link_stream, router_link_stream) = build_tcp_pair();
+    let (viewer_reader_half, viewer_writer_half) = build_link_halves(&viewer_link_stream);
+    viewer_engine
+        .attach_link(
+            viewer_claimed_generation,
+            viewer_reader_half,
+            viewer_writer_half,
+        )
+        .expect("the viewer link attaches");
+    let (router_reader_half, router_writer_half) = build_link_halves(&router_link_stream);
+    new_router_engine
+        .attach_link(
+            router_claimed_generation,
+            router_reader_half,
+            router_writer_half,
+        )
+        .expect("the imported router link attaches");
+
+    viewer_writer.join().expect("the viewer writer ends");
+    router_writer.join().expect("the router writer ends");
+    let (router_digest, router_byte_count) = router_reader.join().expect("the router reader ends");
+    let (viewer_digest, viewer_byte_count) = viewer_reader.join().expect("the viewer reader ends");
+    assert_eq!(router_byte_count, pattern_to_router.len());
+    assert_eq!(router_digest, sha256_hex(&pattern_to_router));
+    assert_eq!(viewer_byte_count, pattern_to_viewer.len());
+    assert_eq!(viewer_digest, sha256_hex(&pattern_to_viewer));
+    assert_eq!(new_router_engine.get_link_end_reason(), None);
+}
+
+#[test]
+fn resume_after_pause_without_export_keeps_streaming() {
+    let engine_pair = build_engine_pair();
+    let viewer_program = open_viewer_stream(&engine_pair, 1);
+    let router_program = engine_pair.router_program_end(1);
+    let pattern = build_pattern_bytes(2 * 1024 * 1024, 3);
+    let reader = spawn_hash_reader(
+        router_program
+            .try_clone()
+            .expect("clone the router program end"),
+    );
+    let writer_program = viewer_program
+        .try_clone()
+        .expect("clone the viewer program end");
+    let pattern_for_writer = pattern.clone();
+    let writer = std::thread::spawn(move || {
+        let mut writer_stream = writer_program;
+        writer_stream.write_all(&pattern_for_writer).expect("write");
+        writer_stream.shutdown(Shutdown::Write).expect("end");
+    });
+    wait_until(|| outgoing_counts(&engine_pair.viewer_engine, 1).1 >= 512 * 1024);
+    engine_pair.viewer_engine.pause_stream_socket_io();
+    assert!(engine_pair.viewer_engine.is_stream_io_paused());
+    assert_outgoing_count_invariant(&engine_pair.viewer_engine);
+    engine_pair.viewer_engine.resume_stream_socket_io();
+    assert!(!engine_pair.viewer_engine.is_stream_io_paused());
+    writer.join().expect("the writer ends");
+    let (digest, byte_count) = reader.join().expect("the reader ends");
+    assert_eq!(byte_count, pattern.len());
+    assert_eq!(digest, sha256_hex(&pattern));
+}
+
+#[test]
+fn a_pending_open_is_forgotten_at_the_pause() {
+    let engine_pair = build_engine_pair_with(None, Duration::from_secs(2));
+    let (engine_end_stream, _program_end_stream) = build_tcp_pair();
+    let opened_stream_id = open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1);
+    assert_eq!(opened_stream_id, 1);
+    wait_until(|| {
+        lock_stream_table(&engine_pair.viewer_engine.shared_table)
+            .stream_by_id
+            .get(&1)
+            .is_some_and(|stream| stream.open_state == StreamOpenState::PendingOpen)
+    });
+    engine_pair.viewer_engine.pause_stream_socket_io();
+    assert!(engine_pair.viewer_engine.is_stream_io_paused());
+    let table = lock_stream_table(&engine_pair.viewer_engine.shared_table);
+    assert_eq!(table.stream_by_id.len(), 0);
+    drop(table);
+    engine_pair.viewer_engine.resume_stream_socket_io();
+    assert!(!engine_pair.viewer_engine.is_stream_io_paused());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_import_refuses_a_descriptor_that_is_not_a_stream_socket() {
+    use std::os::fd::AsRawFd;
+    let mut pipe_descriptors = [0i32; 2];
+    // SAFETY: `pipe_descriptors` is a writable pair of descriptor places.
+    let pipe_result = unsafe { libc::pipe(pipe_descriptors.as_mut_ptr()) };
+    assert_eq!(pipe_result, 0, "the pipe opens");
+    let (pipe_read_descriptor, pipe_write_descriptor) = (pipe_descriptors[0], pipe_descriptors[1]);
+    let carried = CarriedForwardConnection {
+        role: ForwardStreamRole::Router,
+        link_generation: 3,
+        next_viewer_stream_id: 3,
+        next_router_stream_id: 2,
+        highest_viewer_open_stream_id: 1,
+        highest_router_open_stream_id: 0,
+        held_forwards: Vec::new(),
+        streams: vec![CarriedForwardStream {
+            stream_id: 1,
+            forward_id: 1,
+            kept_bytes_base64: String::new(),
+            granted_byte_count: 0,
+            read_byte_count: 0,
+            has_seen_end_of_input: false,
+            queued_bytes_base64: String::new(),
+            written_byte_count: 0,
+            last_granted_byte_count: 0,
+            peer_end_byte_count: None,
+            has_delivered_end: false,
+            socket: CarriedSocket::UnixStream {
+                descriptor: pipe_read_descriptor,
+                socket_kind: crate::forward_stream::CarriedSocketKind::Tcp,
+            },
+        }],
+        dropped_stream_ids: Vec::new(),
+    };
+    let imported = ForwardStreamEngine::import_carried_connection(carried, connect_test_tcp_end)
+        .expect("the carried connection imports");
+    assert_eq!(imported.dropped_streams, vec![(1, 1)]);
+    let table = lock_stream_table(&imported.engine.shared_table);
+    assert_eq!(table.stream_by_id.len(), 0);
+    drop(table);
+    // SAFETY: the write end is still ours to close.
+    unsafe {
+        libc::close(pipe_write_descriptor);
+    }
+    let _ = pipe_read_descriptor.as_raw_fd();
 }

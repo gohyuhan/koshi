@@ -198,10 +198,15 @@ pub fn dial_forward_connection(
             forward_resume_token,
             ..
         } => {
-            let engine = ForwardStreamEngine::new(
+            let engine = ForwardStreamEngine::try_new(
                 ForwardStreamRole::Viewer,
                 koshi_ipc::forward_stream::connect_forward_end,
-            );
+            )
+            .map_err(|engine_error| {
+                ForwardDialError::Transport(koshi_ipc::error::IpcError::Transport {
+                    error_detail: engine_error.to_string(),
+                })
+            })?;
             let Some(claimed_link_generation) = engine.claim_link_generation() else {
                 engine.close_all();
                 return Err(ForwardDialError::ConnectionClosed);

@@ -111,9 +111,11 @@ use crate::runtime_file_keeper::RuntimeFileKeeper;
 #[cfg(unix)]
 use koshi_ipc::endpoint::{EndpointFile, ServerProgramFile};
 #[cfg(unix)]
+use koshi_ipc::forward_stream::set_descriptor_close_on_exec;
+#[cfg(unix)]
 use koshi_pty::kill::PtyChildKillControl;
 #[cfg(unix)]
-use koshi_pty::portable::{find_terminal_master_name, set_terminal_cloexec, PortablePtyBackend};
+use koshi_pty::portable::{find_terminal_master_name, PortablePtyBackend};
 
 #[cfg(windows)]
 use koshi_ipc::supervisor::compute_supervisor_socket_address;
@@ -1331,7 +1333,7 @@ fn take_one_pane_back(
             .into());
         }
     }
-    set_terminal_cloexec(terminal_file.as_raw_fd(), true)?;
+    set_descriptor_close_on_exec(terminal_file.as_raw_fd(), true)?;
     pty_backend.adopt(
         carried_pane.pane_id,
         terminal_file,
@@ -2630,7 +2632,7 @@ fn build_resume_command(
 fn keep_terminals_across_exec(resume_header: &ResumeHeader) -> std::io::Result<()> {
     for carried_pane in &resume_header.carried_panes {
         if let Some(terminal_file_descriptor) = carried_pane.terminal_fd {
-            set_terminal_cloexec(terminal_file_descriptor, false)?;
+            set_descriptor_close_on_exec(terminal_file_descriptor, false)?;
         }
     }
     Ok(())
@@ -2643,7 +2645,7 @@ fn keep_terminals_across_exec(resume_header: &ResumeHeader) -> std::io::Result<(
 fn put_close_on_exec_back(resume_header: &ResumeHeader) {
     for carried_pane in &resume_header.carried_panes {
         if let Some(terminal_file_descriptor) = carried_pane.terminal_fd {
-            let _ = set_terminal_cloexec(terminal_file_descriptor, true);
+            let _ = set_descriptor_close_on_exec(terminal_file_descriptor, true);
         }
     }
 }
