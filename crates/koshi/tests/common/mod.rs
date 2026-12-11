@@ -518,46 +518,115 @@ pub fn write_test_config(home_directory: &Path, config_text: &str) {
 /// environment names.
 pub fn build_koshi_command_at(binary_path: &Path, home_directory: &Path) -> Command {
     let mut process_command = Command::new(binary_path);
+    let (environment_variables, removed_variable_names) =
+        build_koshi_child_environment(home_directory);
+    process_command.current_dir(home_directory);
+    for (variable_name, variable_value) in &environment_variables {
+        process_command.env(variable_name, variable_value);
+    }
+    for removed_variable_name in &removed_variable_names {
+        process_command.env_remove(removed_variable_name);
+    }
     process_command
-        .current_dir(home_directory)
-        .env("HOME", home_directory)
-        .env("USERPROFILE", home_directory)
-        .env(
-            "KOSHI_RUNTIME_DIR",
-            resolve_runtime_directory_under_home(home_directory),
-        )
-        // The five variables the runtime sets in a pane. The child gets none
-        // of them, so `InSessionContext::from_env` finds no `KOSHI` marker.
-        .env_remove("KOSHI")
-        .env_remove("KOSHI_SESSION_ID")
-        .env_remove("KOSHI_CLIENT_ID")
-        .env_remove("KOSHI_PANE_ID")
-        .env_remove("KOSHI_SOCKET")
-        // The child gets no `KOSHI_REMOTE_SECRET`, `KOSHI_REJOIN_CLIENT_ID` or
-        // `KOSHI_REJOIN_TOKEN` from the developer's environment.
-        .env_remove("KOSHI_REMOTE_SECRET")
-        .env_remove("KOSHI_REJOIN_CLIENT_ID")
-        .env_remove("KOSHI_REJOIN_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    process_command
+}
+
+/// The environment of one koshi child under `home_directory`: the
+/// variables to set, and the names to remove, in that order.
+///
+/// `HOME` and `USERPROFILE` name `home_directory`, and
+/// `KOSHI_RUNTIME_DIR` names its runtime directory. On Unix `SHELL`
+/// names `/bin/sh`. On Unix other than macOS the `XDG_*` variables
+/// name `.config`, `.local/share`, `.local/state` and `.xdg-runtime`
+/// inside it. On Windows `APPDATA` and `LOCALAPPDATA` name
+/// `AppData\Roaming` and `AppData\Local` inside it. Removed on every
+/// platform: the pane identity variables a pane carries (`KOSHI`,
+/// `KOSHI_SESSION_ID`, `KOSHI_CLIENT_ID`, `KOSHI_PANE_ID`,
+/// `KOSHI_SOCKET`), `KOSHI_REMOTE_SECRET`, `KOSHI_REJOIN_CLIENT_ID`
+/// and `KOSHI_REJOIN_TOKEN`, so `InSessionContext::from_env` finds no
+/// `KOSHI` marker. On Unix also `ENV`, `BASH_ENV` and `ZDOTDIR`.
+///
+/// One caller applies the sets to a `Command`; a caller whose spawn
+/// API can only set variables (a pane `SpawnSpec`) applies the sets
+/// as its overlay and the removals to its own process environment
+/// for the duration of the spawn, because the child inherits it.
+pub fn build_koshi_child_environment(
+    home_directory: &Path,
+) -> (
+    Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    Vec<&'static str>,
+) {
+    let mut environment_variables: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+        ("HOME".into(), home_directory.as_os_str().to_os_string()),
+        (
+            "USERPROFILE".into(),
+            home_directory.as_os_str().to_os_string(),
+        ),
+        (
+            "KOSHI_RUNTIME_DIR".into(),
+            resolve_runtime_directory_under_home(home_directory).into_os_string(),
+        ),
+    ];
     #[cfg(unix)]
-    process_command
-        .env("SHELL", "/bin/sh")
-        .env_remove("ENV")
-        .env_remove("BASH_ENV")
-        .env_remove("ZDOTDIR");
+    environment_variables.push(("SHELL".into(), "/bin/sh".into()));
     #[cfg(all(unix, not(target_os = "macos")))]
-    process_command
-        .env("XDG_CONFIG_HOME", home_directory.join(".config"))
-        .env("XDG_DATA_HOME", home_directory.join(".local/share"))
-        .env("XDG_STATE_HOME", home_directory.join(".local/state"))
-        .env("XDG_RUNTIME_DIR", home_directory.join(".xdg-runtime"));
+    {
+        environment_variables.push((
+            "XDG_CONFIG_HOME".into(),
+            home_directory.join(".config").into_os_string(),
+        ));
+        environment_variables.push((
+            "XDG_DATA_HOME".into(),
+            home_directory.join(".local/share").into_os_string(),
+        ));
+        environment_variables.push((
+            "XDG_STATE_HOME".into(),
+            home_directory.join(".local/state").into_os_string(),
+        ));
+        environment_variables.push((
+            "XDG_RUNTIME_DIR".into(),
+            home_directory.join(".xdg-runtime").into_os_string(),
+        ));
+    }
     #[cfg(windows)]
-    process_command
-        .env("APPDATA", home_directory.join("AppData").join("Roaming"))
-        .env("LOCALAPPDATA", home_directory.join("AppData").join("Local"));
-    process_command
+    {
+        environment_variables.push((
+            "APPDATA".into(),
+            home_directory
+                .join("AppData")
+                .join("Roaming")
+                .into_os_string(),
+        ));
+        environment_variables.push((
+            "LOCALAPPDATA".into(),
+            home_directory
+                .join("AppData")
+                .join("Local")
+                .into_os_string(),
+        ));
+    }
+    let pane_variable_names = [
+        "KOSHI",
+        "KOSHI_SESSION_ID",
+        "KOSHI_CLIENT_ID",
+        "KOSHI_PANE_ID",
+        "KOSHI_SOCKET",
+        "KOSHI_REMOTE_SECRET",
+        "KOSHI_REJOIN_CLIENT_ID",
+        "KOSHI_REJOIN_TOKEN",
+    ];
+    #[cfg(unix)]
+    let shell_startup_variable_names: &[&'static str] = &["ENV", "BASH_ENV", "ZDOTDIR"];
+    #[cfg(not(unix))]
+    let shell_startup_variable_names: &[&'static str] = &[];
+    let removed_variable_names: Vec<&'static str> = pane_variable_names
+        .into_iter()
+        .chain(shell_startup_variable_names.iter().copied())
+        .collect();
+    (environment_variables, removed_variable_names)
 }
 
 /// [`build_koshi_command_at`], run from the binary this build produced.

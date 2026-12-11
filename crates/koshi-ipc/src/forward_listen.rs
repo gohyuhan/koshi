@@ -578,13 +578,28 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
 fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpListener> {
     use std::os::windows::io::FromRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
-        bind, closesocket, listen, setsockopt, socket, AF_INET6, INVALID_SOCKET, IPPROTO_IPV6,
-        IPPROTO_TCP, IPV6_V6ONLY, SOCKADDR_IN6, SOCK_STREAM,
+        bind, closesocket, listen, setsockopt, socket, WSAStartup, AF_INET6, IN6_ADDR, IN6_ADDR_0,
+        INVALID_SOCKET, IPPROTO_IPV6, IPPROTO_TCP, IPV6_V6ONLY, SOCKADDR_IN6, SOCKADDR_IN6_0,
+        SOCK_STREAM, WSADATA,
     };
+
+    // Winsock stands initialized before the first raw `socket` call:
+    // std initializes it inside its own net calls, and this bind may
+    // be the process's first socket operation, so it runs here once.
+    // A failed startup leaves the socket call below to report it.
+    static WINSOCK_STARTUP: std::sync::Once = std::sync::Once::new();
+    WINSOCK_STARTUP.call_once(|| {
+        let mut winsock_data = WSADATA::default();
+        // SAFETY: `winsock_data` outlives the call and holds the
+        // structure WSAStartup fills.
+        unsafe {
+            WSAStartup(0x0202, &mut winsock_data);
+        }
+    });
 
     // SAFETY: `socket` creates a stream socket or returns
     // `INVALID_SOCKET`; no pointers are involved.
-    let socket_handle = unsafe { socket(AF_INET6 as i32, SOCK_STREAM, IPPROTO_TCP as i32) };
+    let socket_handle = unsafe { socket(AF_INET6 as i32, SOCK_STREAM, IPPROTO_TCP) };
     if socket_handle == INVALID_SOCKET {
         return Err(io::Error::last_os_error());
     }
@@ -594,7 +609,7 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
     let v6only_result = unsafe {
         setsockopt(
             socket_handle,
-            IPPROTO_IPV6 as i32,
+            IPPROTO_IPV6,
             IPV6_V6ONLY,
             (&only_ipv6 as *const i32).cast::<u8>(),
             std::mem::size_of::<i32>() as i32,
@@ -608,16 +623,19 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
         }
         return Err(set_error);
     }
-    let mut socket_address_in6 = SOCKADDR_IN6::default();
-    socket_address_in6.sin6_family = AF_INET6;
-    socket_address_in6.sin6_port = address_v6.port().to_be();
-    socket_address_in6.sin6_flowinfo = address_v6.flowinfo();
-    // SAFETY: `Byte` is the address array of the union; writing it
-    // fills the IPv6 address bytes of this fresh struct.
-    unsafe {
-        socket_address_in6.sin6_addr.u.Byte = address_v6.ip().octets();
-    }
-    socket_address_in6.Anonymous.sin6_scope_id = address_v6.scope_id();
+    let socket_address_in6 = SOCKADDR_IN6 {
+        sin6_family: AF_INET6,
+        sin6_port: address_v6.port().to_be(),
+        sin6_flowinfo: address_v6.flowinfo(),
+        sin6_addr: IN6_ADDR {
+            u: IN6_ADDR_0 {
+                Byte: address_v6.ip().octets(),
+            },
+        },
+        Anonymous: SOCKADDR_IN6_0 {
+            sin6_scope_id: address_v6.scope_id(),
+        },
+    };
     // SAFETY: `socket_address_in6` is fully written above and outlives
     // the call; its size is the bind length.
     let bind_result = unsafe {
@@ -648,8 +666,11 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
         return Err(listen_error);
     }
     // SAFETY: `socket_handle` is a live listening socket and nothing
-    // else owns it; the listener takes ownership.
-    Ok(unsafe { TcpListener::from_raw_socket(socket_handle) })
+    // else owns it; the listener takes ownership. The cast to
+    // `RawSocket` (u64) from windows-sys `SOCKET` (usize) is lossless
+    // on every Windows target: equal width on 64-bit, zero-extending
+    // on 32-bit.
+    Ok(unsafe { TcpListener::from_raw_socket(socket_handle as std::os::windows::io::RawSocket) })
 }
 
 /// Bind one IPv6 TCP listener where no socket API sets the flag

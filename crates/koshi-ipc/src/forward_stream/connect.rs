@@ -3,20 +3,22 @@
 //! function serves the router side and the viewer side of a forward
 //! connection.
 
-use std::io;
 use std::net::ToSocketAddrs;
 #[cfg(unix)]
 use std::path::PathBuf;
 
 use super::frame::{classify_connect_error, ForwardConnectEnd, StreamRefusal};
 use super::stream_socket::StreamSocket;
-use crate::transport::{connect_tcp_stream, CONNECT_WAIT_DURATION};
+use crate::transport::CONNECT_WAIT_DURATION;
 
 /// Connect one stream's end on this machine.
 ///
 /// A TCP name that resolves to no address reads as
-/// [`StreamRefusal::HostNotFound`]. The connect limit,
-/// [`CONNECT_WAIT_DURATION`], bounds each connect attempt after resolution.
+/// [`StreamRefusal::HostNotFound`]. The resolved addresses are dialled
+/// staggered, as the TLS dial dials them: the next address starts
+/// after the attempt delay while the earlier attempt still waits, the
+/// first that connects wins, and the whole connect finishes inside
+/// [`CONNECT_WAIT_DURATION`].
 ///
 /// Example — a Unix socket end with names `["run", "app.sock"]` connects to
 /// `/run/app.sock`.
@@ -34,24 +36,25 @@ fn connect_tcp_end(host: &str, port: u16) -> Result<StreamSocket, StreamRefusal>
     if host.is_empty() || host.contains('\0') {
         return Err(StreamRefusal::InvalidEndName);
     }
-    let mut socket_addresses = match (host, port).to_socket_addrs() {
-        Ok(socket_addresses) => socket_addresses,
+    let socket_addresses: Vec<std::net::SocketAddr> = match (host, port).to_socket_addrs() {
+        Ok(socket_addresses) => socket_addresses.collect(),
         Err(_) => return Err(StreamRefusal::HostNotFound),
     };
-    let Some(first_socket_address) = socket_addresses.next() else {
+    if socket_addresses.is_empty() {
         return Err(StreamRefusal::HostNotFound);
-    };
-    let mut last_connect_error: Option<io::Error> = None;
-    for socket_address in std::iter::once(first_socket_address).chain(socket_addresses) {
-        match connect_tcp_stream(&socket_address, CONNECT_WAIT_DURATION) {
-            Ok(stream) => return Ok(StreamSocket::from_tcp_stream(stream)),
-            Err(connect_error) => last_connect_error = Some(connect_error),
-        }
     }
-    Err(match last_connect_error {
-        Some(connect_error) => classify_connect_error(&connect_error),
-        None => StreamRefusal::ConnectFailed,
-    })
+    let server_address = format!("{host}:{port}");
+    let deadline = std::time::Instant::now() + CONNECT_WAIT_DURATION;
+    match crate::transport::connect_first_reachable_address(
+        &server_address,
+        socket_addresses,
+        deadline,
+    ) {
+        Ok((stream, _)) => Ok(StreamSocket::from_tcp_stream(stream)),
+        Err(crate::error::IpcError::ConnectRefused { .. }) => Err(StreamRefusal::ConnectionRefused),
+        Err(crate::error::IpcError::ConnectTimedOut { .. }) => Err(StreamRefusal::TimedOut),
+        Err(_) => Err(StreamRefusal::ConnectFailed),
+    }
 }
 
 #[cfg(unix)]
@@ -109,3 +112,6 @@ fn connect_named_pipe_end(pipe_name: &str) -> Result<StreamSocket, StreamRefusal
 fn connect_named_pipe_end(_pipe_name: &str) -> Result<StreamSocket, StreamRefusal> {
     Err(StreamRefusal::EndKindNotSupported)
 }
+
+#[cfg(test)]
+mod tests;

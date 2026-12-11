@@ -84,6 +84,7 @@ use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 #[cfg(windows)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
@@ -615,6 +616,161 @@ pub fn connect_tcp_stream(
     let stream = TcpStream::connect_timeout(socket_address, connect_timeout_duration)?;
     stream.peer_addr()?;
     Ok(stream)
+}
+
+/// How long a dial waits on one address before it also dials the next one:
+/// 250 ms, the connection attempt delay RFC 8305 section 5 recommends.
+pub const CONNECTION_ATTEMPT_DELAY_DURATION: Duration = Duration::from_millis(250);
+
+/// Connect to the first of `resolved_server_addresses` that accepts before
+/// `deadline`, and hand back that socket with the address it reached.
+///
+/// The addresses are dialled in the order RFC 8305 section 4 gives: the family
+/// of the first address first, then the two families taking turns. Each dial
+/// runs on its own thread. The next dial starts when the one before it fails,
+/// or [`CONNECTION_ATTEMPT_DELAY_DURATION`] after it started, whichever comes
+/// first, and every dial already started keeps running. The first socket that
+/// connects is handed back with `TCP_NODELAY` set: each write goes out at
+/// once, without waiting for the peer to acknowledge the write before it
+/// (Nagle's algorithm). A socket that connects after it is closed.
+///
+/// Example: `laptop.example:7654` gives `[2001:db8::20]:7654` and
+/// `192.0.2.20:7654`, and nothing answers on IPv6. The IPv4 dial starts
+/// 250 ms in and connects, while the IPv6 dial still waits.
+///
+/// `server_address` names the target in the errors.
+/// `resolved_server_addresses` holds at least one address.
+///
+/// # Errors
+/// [`IpcError::ConnectTimedOut`] when no time is left before the first dial,
+/// or when no dial connected by `deadline`. When every dial failed before
+/// `deadline`, the failure of the dial to the first address:
+/// [`IpcError::ConnectRefused`] for a refused connection,
+/// [`IpcError::ConnectTimedOut`] for a connect the operating system timed out,
+/// and [`IpcError::Transport`] naming any other failure. A socket that
+/// connected and refuses `TCP_NODELAY` is [`IpcError::Transport`] naming
+/// that refusal.
+pub fn connect_first_reachable_address(
+    server_address: &str,
+    resolved_server_addresses: Vec<SocketAddr>,
+    deadline: Instant,
+) -> Result<(TcpStream, SocketAddr), IpcError> {
+    let dial_addresses = order_addresses_by_family(resolved_server_addresses);
+    let (dial_result_sender, dial_result_receiver) = mpsc::channel();
+    let mut next_dial_index = 0;
+    let mut running_dial_count = 0;
+    let mut next_dial_at = Instant::now();
+    let mut first_address_failure: Option<io::Error> = None;
+    loop {
+        let current_time = Instant::now();
+        let remaining_duration = deadline.saturating_duration_since(current_time);
+        if remaining_duration.is_zero() {
+            return Err(IpcError::ConnectTimedOut {
+                server_address: server_address.to_string(),
+            });
+        }
+        if next_dial_index < dial_addresses.len() && current_time >= next_dial_at {
+            let dial_address = dial_addresses[next_dial_index];
+            let dial_index = next_dial_index;
+            let thread_dial_result_sender = dial_result_sender.clone();
+            let dial_thread = std::thread::Builder::new()
+                .name("koshi-dial".to_string())
+                .spawn(move || {
+                    let dial_result = connect_tcp_stream(&dial_address, remaining_duration);
+                    let _ = thread_dial_result_sender.send((dial_index, dial_address, dial_result));
+                });
+            if let Err(thread_start_error) = dial_thread {
+                let _ =
+                    dial_result_sender.send((dial_index, dial_address, Err(thread_start_error)));
+            }
+            running_dial_count += 1;
+            next_dial_index += 1;
+            next_dial_at = current_time + CONNECTION_ATTEMPT_DELAY_DURATION;
+            continue;
+        }
+        if running_dial_count == 0 {
+            let first_address_error =
+                first_address_failure.expect("the dial to the first address failed");
+            return Err(convert_dial_error(server_address, &first_address_error));
+        }
+        let wait_until = if next_dial_index < dial_addresses.len() {
+            next_dial_at.min(deadline)
+        } else {
+            deadline
+        };
+        match dial_result_receiver.recv_timeout(wait_until.saturating_duration_since(current_time))
+        {
+            Ok((_, dial_address, Ok(socket))) => {
+                socket.set_nodelay(true).map_err(|nodelay_error| {
+                    IpcError::Transport {
+                        error_detail: format!(
+                            "the connection to {server_address} refused TCP_NODELAY: {nodelay_error}"
+                        ),
+                    }
+                })?;
+                return Ok((socket, dial_address));
+            }
+            Ok((dial_index, _, Err(dial_error))) => {
+                running_dial_count -= 1;
+                next_dial_at = Instant::now();
+                if dial_index == 0 {
+                    first_address_failure = Some(dial_error);
+                }
+            }
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+        }
+    }
+}
+
+/// The error a failed dial to `server_address` gives, from `dial_error`:
+/// [`IpcError::ConnectRefused`] for a refused connection,
+/// [`IpcError::ConnectTimedOut`] for a connect the operating system timed out,
+/// and [`IpcError::Transport`] naming any other failure.
+fn convert_dial_error(server_address: &str, dial_error: &io::Error) -> IpcError {
+    match dial_error.kind() {
+        io::ErrorKind::ConnectionRefused => IpcError::ConnectRefused {
+            server_address: server_address.to_string(),
+        },
+        io::ErrorKind::TimedOut => IpcError::ConnectTimedOut {
+            server_address: server_address.to_string(),
+        },
+        _ => IpcError::Transport {
+            error_detail: format!("{server_address} could not be reached: {dial_error}"),
+        },
+    }
+}
+
+/// `resolved_server_addresses` in the order a dial tries them, as RFC 8305
+/// section 4 orders them: the family of the first address first, then the two
+/// families taking turns, each family in the order the lookup gave.
+///
+/// Example: `[2001:db8::1, 2001:db8::2, 192.0.2.1, 192.0.2.2]` (each with
+/// its port) gives `[2001:db8::1, 192.0.2.1, 2001:db8::2, 192.0.2.2]`.
+pub(crate) fn order_addresses_by_family(
+    resolved_server_addresses: Vec<SocketAddr>,
+) -> Vec<SocketAddr> {
+    let Some(first_address) = resolved_server_addresses.first() else {
+        return Vec::new();
+    };
+    let is_first_family_ipv6 = first_address.is_ipv6();
+    let (first_family_addresses, other_family_addresses): (Vec<SocketAddr>, Vec<SocketAddr>) =
+        resolved_server_addresses
+            .into_iter()
+            .partition(|resolved_server_address| {
+                resolved_server_address.is_ipv6() == is_first_family_ipv6
+            });
+    let mut first_family_iterator = first_family_addresses.into_iter();
+    let mut other_family_iterator = other_family_addresses.into_iter();
+    let mut ordered_addresses = Vec::new();
+    loop {
+        let first_family_address = first_family_iterator.next();
+        let other_family_address = other_family_iterator.next();
+        if first_family_address.is_none() && other_family_address.is_none() {
+            return ordered_addresses;
+        }
+        ordered_addresses.extend(first_family_address);
+        ordered_addresses.extend(other_family_address);
+    }
 }
 
 /// Connect a caller end to the named pipe `\\.\pipe\<pipe_name>`, waiting

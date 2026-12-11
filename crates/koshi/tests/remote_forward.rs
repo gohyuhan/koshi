@@ -125,27 +125,32 @@ fn start_echo_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the echo server");
     let echo_port = listener.local_addr().expect("the echo address").port();
     std::thread::spawn(move || {
-        let Ok((mut echo_stream, _)) = listener.accept() else {
-            return;
-        };
-        let mut read_buffer = [0u8; 32768];
-        loop {
-            match echo_stream.read(&mut read_buffer) {
-                Ok(0) => {
-                    let _ = echo_stream.shutdown(Shutdown::Write);
-                    return;
-                }
-                Ok(read_byte_count) => {
-                    if echo_stream
-                        .write_all(&read_buffer[..read_byte_count])
-                        .is_err()
-                    {
-                        return;
+        for accepted_stream in listener.incoming() {
+            let Ok(mut echo_stream) = accepted_stream else {
+                continue;
+            };
+            let _ = echo_stream.set_read_timeout(Some(TEST_DIAL_TIMEOUT_DURATION));
+            std::thread::spawn(move || {
+                let mut read_buffer = [0u8; 32768];
+                loop {
+                    match echo_stream.read(&mut read_buffer) {
+                        Ok(0) => {
+                            let _ = echo_stream.shutdown(Shutdown::Write);
+                            return;
+                        }
+                        Ok(read_byte_count) => {
+                            if echo_stream
+                                .write_all(&read_buffer[..read_byte_count])
+                                .is_err()
+                            {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => return,
                     }
-                    std::thread::sleep(Duration::from_millis(1));
                 }
-                Err(_) => return,
-            }
+            });
         }
     });
     echo_port
@@ -1064,6 +1069,14 @@ fn ctrl_c_on_koshi_forward_removes_its_records_from_the_list() {
     }
 }
 
+/// The last 2000 bytes the attach client wrote to its terminal, as
+/// lossy text, for a failure message to name its cause.
+fn format_terminal_output_tail(output_bytes: &Arc<Mutex<Vec<u8>>>) -> String {
+    let locked_output_bytes = output_bytes.lock().expect("the terminal output lock");
+    let tail_start = locked_output_bytes.len().saturating_sub(2000);
+    String::from_utf8_lossy(&locked_output_bytes[tail_start..]).into_owned()
+}
+
 /// One attach client started on a pseudo terminal: its writer, the
 /// bytes it wrote to the terminal, and the end that stops it.
 struct SpawnedAttachClient {
@@ -1219,18 +1232,28 @@ fn spawn_attach_client_on_pty(
         Arc::clone(&output_bytes),
     ))));
     let pane_id = PaneId::new();
+    let (child_environment_variables, removed_variable_names) =
+        common::build_koshi_child_environment(home_directory);
     let mut environment_variables: BTreeMap<String, String> = BTreeMap::new();
-    environment_variables.insert("HOME".to_string(), home_directory.display().to_string());
-    environment_variables.insert(
-        "USERPROFILE".to_string(),
-        home_directory.display().to_string(),
-    );
-    environment_variables.insert(
-        "KOSHI_RUNTIME_DIR".to_string(),
-        resolve_runtime_directory_under_home(home_directory)
-            .display()
-            .to_string(),
-    );
+    for (variable_name, variable_value) in &child_environment_variables {
+        environment_variables.insert(
+            variable_name.to_string_lossy().into_owned(),
+            variable_value.to_string_lossy().into_owned(),
+        );
+    }
+    // A SpawnSpec sets variables but cannot remove any, and the child
+    // inherits this process's environment under the overlay. Take the
+    // removed names out of this process's environment for the spawn
+    // call alone, then put them back: the child gets none of them
+    // either way.
+    let saved_removed_variables: Vec<(&'static str, Option<std::ffi::OsString>)> =
+        removed_variable_names
+            .iter()
+            .map(|variable_name| (*variable_name, std::env::var_os(variable_name)))
+            .collect();
+    for variable_name in &removed_variable_names {
+        std::env::remove_var(variable_name);
+    }
     let spawn_spec = SpawnSpec {
         shell_kind: ShellKind::Other("koshi".to_string()),
         program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_koshi")),
@@ -1243,16 +1266,20 @@ fn spawn_attach_client_on_pty(
         working_directory: Some(home_directory.to_path_buf()),
         environment_variables,
     };
-    backend
-        .spawn_pane(
-            pane_id,
-            spawn_spec,
-            PtySize {
-                column_count: 80,
-                row_count: 24,
-            },
-        )
-        .expect("the attach client starts");
+    let spawn_result = backend.spawn_pane(
+        pane_id,
+        spawn_spec,
+        PtySize {
+            column_count: 80,
+            row_count: 24,
+        },
+    );
+    for (variable_name, saved_value) in saved_removed_variables {
+        if let Some(saved_value) = saved_value {
+            std::env::set_var(variable_name, saved_value);
+        }
+    }
+    spawn_result.expect("the attach client starts");
     let backend_for_terminate = Arc::clone(&backend);
     SpawnedAttachClient {
         writer: Box::new(BackendWriter {
@@ -1314,7 +1341,12 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
         attach_client
             .writer
             .write_all(b"echo KOSHI-PANE-READY-MARKER\r")
-            .expect("type the readiness marker");
+            .unwrap_or_else(|write_error| {
+                panic!(
+                    "type the readiness marker: {write_error}; terminal tail: {}",
+                    format_terminal_output_tail(&terminal_output_bytes)
+                )
+            });
         let marker_attempt_deadline = Instant::now() + Duration::from_secs(2);
         let mut is_marker_shown = false;
         while Instant::now() < marker_attempt_deadline {
@@ -1336,7 +1368,8 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
         }
         assert!(
             Instant::now() < ready_deadline,
-            "the pane shell never echoed the readiness marker"
+            "the pane shell never echoed the readiness marker; terminal tail: {}",
+            format_terminal_output_tail(&terminal_output_bytes)
         );
     }
 
@@ -1354,7 +1387,12 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
         attach_client
             .writer
             .write_all(typed_command.as_bytes())
-            .expect("type the forward command");
+            .unwrap_or_else(|write_error| {
+                panic!(
+                    "type the forward command: {write_error}; terminal tail: {}",
+                    format_terminal_output_tail(&terminal_output_bytes)
+                )
+            });
         let echo_deadline = Instant::now() + Duration::from_secs(5);
         let mut is_command_echoed = false;
         while Instant::now() < echo_deadline {
@@ -1394,7 +1432,8 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
         }
         assert!(
             Instant::now() < echo_deadline,
-            "the pane-started forward never carried a connection"
+            "the pane-started forward never carried a connection; terminal tail: {}",
+            format_terminal_output_tail(&terminal_output_bytes)
         );
         std::thread::sleep(Duration::from_millis(50));
     }
