@@ -185,37 +185,34 @@ pub(crate) struct ProcNetTcpRow {
 #[cfg(target_os = "linux")]
 const PROC_NET_TCP_LISTEN_STATE: &str = "0A";
 
-/// Parse the text of `/proc/net/tcp` or `/proc/net/tcp6`. Columns are
-/// found by header name; a header without `local_address`, `st`, `uid`
-/// or `inode` gives no rows. A row with an unparsable `uid` or `inode`
-/// is skipped.
+/// Field positions in one `/proc/net/tcp` data row, in the order the
+/// kernel prints them (`get_tcp4_sock`/`get_tcp6_sock` in
+/// `net/ipv4/tcp_ipv4.c` and `net/ipv6/tcp_ipv6.c`): index 0 is the
+/// row number, 1 the local address, 2 the remote address, 3 the state,
+/// 4 `tx_queue:rx_queue` as one field, 5 `tr:tm->when` as one field,
+/// 6 retrnsmt, 7 the user id, 8 timeout, 9 the inode. The header
+/// line's words do not line up with these fields, because the two
+/// colon pairs print as one field each while the header names them
+/// as two words apiece.
+#[cfg(target_os = "linux")]
+const PROC_NET_TCP_LOCAL_ADDRESS_FIELD_INDEX: usize = 1;
+#[cfg(target_os = "linux")]
+const PROC_NET_TCP_REMOTE_ADDRESS_FIELD_INDEX: usize = 2;
+#[cfg(target_os = "linux")]
+const PROC_NET_TCP_STATE_FIELD_INDEX: usize = 3;
+#[cfg(target_os = "linux")]
+const PROC_NET_TCP_USER_ID_FIELD_INDEX: usize = 7;
+#[cfg(target_os = "linux")]
+const PROC_NET_TCP_INODE_FIELD_INDEX: usize = 9;
+
+/// Parse the text of `/proc/net/tcp` or `/proc/net/tcp6`: skip the
+/// header line, then read each row's fields by the positions above.
+/// A row with fewer fields than the inode position, or with an
+/// unparsable user id or inode, is skipped.
 #[cfg(target_os = "linux")]
 pub(crate) fn parse_proc_net_tcp(table_text: &str) -> Vec<ProcNetTcpRow> {
     let mut lines = table_text.lines();
-    let Some(header_line) = lines.next() else {
-        return Vec::new();
-    };
-    let column_index_by_name: std::collections::HashMap<&str, usize> = header_line
-        .split_whitespace()
-        .enumerate()
-        .map(|(column_index, column_name)| (column_name, column_index))
-        .collect();
-    let (
-        Some(&local_address_index),
-        Some(&remote_address_index),
-        Some(&state_index),
-        Some(&user_id_index),
-        Some(&inode_index),
-    ) = (
-        column_index_by_name.get("local_address"),
-        column_index_by_name.get("rem_address"),
-        column_index_by_name.get("st"),
-        column_index_by_name.get("uid"),
-        column_index_by_name.get("inode"),
-    )
-    else {
-        return Vec::new();
-    };
+    let _header_line = lines.next();
     let mut rows = Vec::new();
     for row_line in lines {
         let columns: Vec<&str> = row_line.split_whitespace().collect();
@@ -226,11 +223,11 @@ pub(crate) fn parse_proc_net_tcp(table_text: &str) -> Vec<ProcNetTcpRow> {
             Some(&user_id_text),
             Some(&inode_text),
         ) = (
-            columns.get(local_address_index),
-            columns.get(remote_address_index),
-            columns.get(state_index),
-            columns.get(user_id_index),
-            columns.get(inode_index),
+            columns.get(PROC_NET_TCP_LOCAL_ADDRESS_FIELD_INDEX),
+            columns.get(PROC_NET_TCP_REMOTE_ADDRESS_FIELD_INDEX),
+            columns.get(PROC_NET_TCP_STATE_FIELD_INDEX),
+            columns.get(PROC_NET_TCP_USER_ID_FIELD_INDEX),
+            columns.get(PROC_NET_TCP_INODE_FIELD_INDEX),
         )
         else {
             continue;

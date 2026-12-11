@@ -61,7 +61,7 @@ fn the_peer_of_a_unix_pair_is_owned_by_the_current_user() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn parse_proc_net_tcp_reads_rows_by_header_name() {
+fn parse_proc_net_tcp_reads_fields_by_kernel_position() {
     let table_text = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
    0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000   501        0 12345 1 00000000 100 0 0 10 0\n\
@@ -91,11 +91,15 @@ fn parse_proc_net_tcp_reads_rows_by_header_name() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn parse_proc_net_tcp_without_the_uid_column_gives_no_rows() {
+fn parse_proc_net_tcp_skips_rows_with_too_few_fields() {
     let table_text = "\
-  sl  local_address rem_address   st tx_queue inode\n\
-   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 12345\n";
-    assert!(parse_proc_net_tcp(table_text).is_empty());
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 12345\n\
+   1: 0100007F:9C40 0100007F:1F90 01 00000000:00000000 00:00000000 00000000   502        0 67890 1 00000000 100 0 0 10 0\n";
+    let rows = parse_proc_net_tcp(table_text);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].user_id, 502);
+    assert_eq!(rows[0].inode, 67890);
 }
 
 #[cfg(target_os = "linux")]

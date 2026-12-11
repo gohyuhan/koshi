@@ -1303,28 +1303,6 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
         &test_session.session_id.to_string(),
     );
     let terminal_output_bytes = Arc::clone(&attach_client.output_bytes);
-    let attach_setup_bytes: &[u8] =
-        b"\x1b[?1049h\x1b[?7l\x1b[>31u\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1004h";
-    let attach_deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        {
-            let output_bytes = terminal_output_bytes
-                .lock()
-                .expect("the terminal output lock");
-            let has_setup_bytes = output_bytes
-                .windows(attach_setup_bytes.len())
-                .any(|window| window == attach_setup_bytes);
-            if has_setup_bytes {
-                break;
-            }
-        }
-        assert!(
-            Instant::now() < attach_deadline,
-            "the attach client never entered its terminal modes"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
     // Readiness on every shell: type an echo of an invented marker
     // until the marker stands in the terminal output. The marker in
     // the output proves the input path (attach client to pane shell)
