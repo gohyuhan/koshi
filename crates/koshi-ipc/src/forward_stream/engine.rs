@@ -2518,7 +2518,7 @@ fn run_link_writer(
     mut frame_writer: FrameWriter,
 ) {
     loop {
-        let mut did_forget_completed_stream = false;
+        let mut has_forgotten_completed_stream = false;
         let writer_step = {
             let mut table = lock_stream_table(&shared_table);
             loop {
@@ -2558,7 +2558,7 @@ fn run_link_writer(
                 table.pending_control_frames.extend(announcement_frames);
                 for announced_stream_id in announced_end_stream_ids {
                     if forget_completed_stream_locked(&mut table, announced_stream_id) {
-                        did_forget_completed_stream = true;
+                        has_forgotten_completed_stream = true;
                     }
                 }
                 if let Some(control_frame) = table.pending_control_frames.pop_front() {
@@ -2579,7 +2579,7 @@ fn run_link_writer(
                     .unwrap_or_else(|poison_error| poison_error.into_inner());
             }
         };
-        if did_forget_completed_stream {
+        if has_forgotten_completed_stream {
             shared_table.notify_engine_waiters();
         }
         match writer_step {
