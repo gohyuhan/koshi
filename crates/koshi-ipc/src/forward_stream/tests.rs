@@ -3604,7 +3604,6 @@ fn a_connecting_stream_carried_across_an_export_connects_again_and_carries_bytes
         .export_carried_connection(std::process::id())
         .expect("the paused router engine exports");
     old_router_engine.close_all();
-    engine_pair.router_harness.release_held_connects();
     assert_eq!(carried.dropped_stream_ids, Vec::<u32>::new());
     assert_eq!(carried.streams.len(), 1);
     assert_eq!(
@@ -3619,6 +3618,7 @@ fn a_connecting_stream_carried_across_an_export_connects_again_and_carries_bytes
         stream_open_state(&new_router_engine, 1),
         Some(StreamOpenState::Connecting)
     );
+    engine_pair.router_harness.release_held_connects();
 
     let viewer_engine = engine_pair.viewer_engine.clone();
     engine_pair.wait_for_viewer_link_drop();
