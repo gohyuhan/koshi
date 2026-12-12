@@ -1,7 +1,7 @@
 //! Tests of pane listening-port detection: the eligibility table, the
 //! scan due time, changed-set delivery to eligible subscribers alone,
 //! the desynced snapshot's set, and the sends eligibility changes
-//! and stop reports make.
+//! make.
 
 use super::*;
 
@@ -446,7 +446,7 @@ fn a_client_turning_eligible_gets_the_current_set() {
 }
 
 #[test]
-fn a_client_leaving_resends_the_set_to_the_remaining_eligible_clients() {
+fn a_client_leaving_sends_the_remaining_eligible_clients_nothing() {
     let (mut runtime, session_id, pane_id, tab_id) = build_runtime_with_session();
     let (leaving_client_id, _leaving_receiver) = attach_client(
         &mut runtime,
@@ -472,130 +472,13 @@ fn a_client_leaving_resends_the_set_to_the_remaining_eligible_clients() {
     runtime.pane_listening_ports = Some(pane_listening_ports.clone());
     drain_deliveries(&remaining_receiver);
     runtime.handle_client_detach(leaving_client_id);
-    assert_eq!(
-        remaining_receiver.try_recv(),
-        Ok(Delivery::PaneListeningPortsChanged(
-            pane_listening_ports.clone()
-        ))
+    assert!(
+        !remaining_receiver
+            .try_iter()
+            .any(|delivery| matches!(delivery, Delivery::PaneListeningPortsChanged(_))),
+        "the remaining client already holds the set"
     );
     assert_eq!(runtime.pane_listening_ports, Some(pane_listening_ports));
-}
-
-#[test]
-fn a_stop_report_resends_the_set_to_each_eligible_client() {
-    let (mut runtime, session_id, pane_id, tab_id) = build_runtime_with_session();
-    let (stopped_client_id, stopped_receiver) = attach_client(
-        &mut runtime,
-        session_id,
-        tab_id,
-        ClientOrigin::Remote {
-            has_whole_machine_grant: true,
-        },
-        true,
-        false,
-    );
-    let (_eligible_client_id, eligible_receiver) = attach_client(
-        &mut runtime,
-        session_id,
-        tab_id,
-        ClientOrigin::Remote {
-            has_whole_machine_grant: true,
-        },
-        true,
-        true,
-    );
-    let pane_listening_ports = vec![build_pane_listening_port(pane_id)];
-    runtime.pane_listening_ports = Some(pane_listening_ports.clone());
-    drain_deliveries(&stopped_receiver);
-    drain_deliveries(&eligible_receiver);
-
-    let _ = runtime.handle_runtime_event(RuntimeEvent::AutomaticForwardsStopped {
-        client_id: stopped_client_id,
-    });
-
-    assert_eq!(
-        eligible_receiver.try_recv(),
-        Ok(Delivery::PaneListeningPortsChanged(pane_listening_ports))
-    );
-    assert!(
-        stopped_receiver.try_recv().is_err(),
-        "the client that stopped is not eligible and takes no set"
-    );
-}
-
-#[test]
-fn a_stop_report_from_a_client_without_a_whole_machine_grant_sends_nothing() {
-    let (mut runtime, session_id, pane_id, tab_id) = build_runtime_with_session();
-    let (_eligible_client_id, eligible_receiver) = attach_client(
-        &mut runtime,
-        session_id,
-        tab_id,
-        ClientOrigin::Remote {
-            has_whole_machine_grant: true,
-        },
-        true,
-        true,
-    );
-    runtime.pane_listening_ports = Some(vec![build_pane_listening_port(pane_id)]);
-    for reporter_origin in [
-        ClientOrigin::Local { is_same_user: true },
-        ClientOrigin::Remote {
-            has_whole_machine_grant: false,
-        },
-    ] {
-        let (reporter_client_id, _reporter_receiver) = attach_client(
-            &mut runtime,
-            session_id,
-            tab_id,
-            reporter_origin,
-            true,
-            true,
-        );
-        drain_deliveries(&eligible_receiver);
-
-        let _ = runtime.handle_runtime_event(RuntimeEvent::AutomaticForwardsStopped {
-            client_id: reporter_client_id,
-        });
-
-        assert!(
-            eligible_receiver.try_recv().is_err(),
-            "a report from {reporter_origin:?} sends no set"
-        );
-    }
-}
-
-#[test]
-fn a_stop_report_with_no_set_sends_nothing() {
-    let (mut runtime, session_id, _pane_id, tab_id) = build_runtime_with_session();
-    let (stopped_client_id, _stopped_receiver) = attach_client(
-        &mut runtime,
-        session_id,
-        tab_id,
-        ClientOrigin::Remote {
-            has_whole_machine_grant: true,
-        },
-        true,
-        false,
-    );
-    let (_eligible_client_id, eligible_receiver) = attach_client(
-        &mut runtime,
-        session_id,
-        tab_id,
-        ClientOrigin::Remote {
-            has_whole_machine_grant: true,
-        },
-        true,
-        true,
-    );
-    runtime.pane_listening_ports = None;
-    drain_deliveries(&eligible_receiver);
-
-    let _ = runtime.handle_runtime_event(RuntimeEvent::AutomaticForwardsStopped {
-        client_id: stopped_client_id,
-    });
-
-    assert!(eligible_receiver.try_recv().is_err());
-    assert_eq!(runtime.pane_listening_ports, None);
 }
 
 #[test]

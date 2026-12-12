@@ -266,9 +266,6 @@ impl Server {
                 forward_start_request_id,
                 outcome,
             } => self.answer_forward_start(client_id, forward_start_request_id, outcome),
-            RuntimeEvent::AutomaticForwardsStopped { client_id } => {
-                self.note_client_automatic_forwards_stopped(client_id)
-            }
             RuntimeEvent::ListeningPortScanFinished { scan_result } => {
                 self.handle_port_scan_finished(scan_result)
             }

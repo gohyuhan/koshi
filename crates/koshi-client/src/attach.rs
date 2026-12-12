@@ -2442,22 +2442,9 @@ struct Uplink {
     /// The loop's incoming queue, which the forward worker sends its
     /// reports onto.
     incoming_sender: mpsc::SyncSender<Incoming>,
-    /// What the forward worker was last told about automatic forwards.
-    automatic_forwarding: AutomaticForwarding,
-}
-
-/// What an attachment last told its forward worker about automatic
-/// forwards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AutomaticForwarding {
-    /// No port set went to the worker since the attachment started.
-    NeverStarted,
-    /// A port set went to the worker after its last
-    /// `StopAutomaticForwards` job: it may hold automatic forwards.
-    Running,
-    /// A `StopAutomaticForwards` job went to the worker, and no port set
-    /// went to it since.
-    Stopped,
+    /// Whether the forward worker may hold automatic forwards: a port set
+    /// went to it after its last `StopAutomaticForwards` job.
+    is_automatic_forwarding_on: bool,
 }
 
 /// One writer thread [`spawn_uplink_writer`] started: the queue it writes from,
@@ -2539,9 +2526,7 @@ impl Uplink {
     /// last named become `sent_placement_preview_target`,
     /// `sent_is_viewer_local_input_mode_on` and `sent_viewer_consent`, the
     /// ones the new connection's Attach named, and the link has reported no
-    /// terminal focus. The action table stays. While automatic forwarding
-    /// stands stopped, a `StopAutomaticForwards` job is queued again, and its
-    /// report sends `AutomaticForwardsStopped` on the new connection.
+    /// terminal focus. The action table stays.
     fn start_connection(
         &mut self,
         uplink_writer: UplinkWriter,
@@ -2555,9 +2540,6 @@ impl Uplink {
         self.sent_is_viewer_local_input_mode_on = sent_is_viewer_local_input_mode_on;
         self.sent_viewer_consent = sent_viewer_consent;
         self.sent_is_terminal_focused = None;
-        if self.automatic_forwarding == AutomaticForwarding::Stopped {
-            self.queue_forward_job(forward_worker::ForwardWorkerJob::StopAutomaticForwards);
-        }
     }
 
     /// Note the session name `mouse_frame` names, when it differs from the
@@ -2689,7 +2671,7 @@ impl Uplink {
 
     /// Hand the session's whole set of pane listening ports to the forward
     /// worker, when this link's consent allows automatic forwards, and mark
-    /// automatic forwarding running. A set that names a port starts the worker
+    /// automatic forwarding on. A set that names a port starts the worker
     /// when none stands; an empty set with no worker standing does nothing.
     fn note_pane_listening_ports_received(
         &mut self,
@@ -2712,12 +2694,13 @@ impl Uplink {
         self.queue_forward_job(forward_worker::ForwardWorkerJob::SetDesiredPorts {
             desired_ports: pane_listening_ports,
         });
-        self.automatic_forwarding = AutomaticForwarding::Running;
+        self.is_automatic_forwarding_on = true;
     }
 
     /// Stand the carrier and its worker thread, creating the carrier
     /// on the first start. The refusal sentence is the answer's when
-    /// the saved server cannot be read or names no fingerprint. The
+    /// the saved server cannot be read or names no fingerprint, or when
+    /// this machine has no state folder for the forward port locks. The
     /// worker thread owns the carrier alone.
     fn ensure_forward_worker(&mut self, server_address: &str) -> Result<(), String> {
         if self.forward_job_sender.is_some() {
@@ -2737,11 +2720,20 @@ impl Uplink {
                 "the saved server at {server_address} has no certificate fingerprint"
             ));
         };
+        let Some(port_lock_directory) =
+            koshi_link::forward_client::port_lock::resolve_forward_port_lock_directory()
+        else {
+            return Err("this machine has no state folder for forward port locks".to_string());
+        };
         let server_label = saved_server
             .server_name
             .unwrap_or_else(|| server_address.to_string());
         self.install_forward_worker(
-            AttachedForwardCarrier::new(server_address.to_string(), certificate_fingerprint),
+            AttachedForwardCarrier::new(
+                server_address.to_string(),
+                certificate_fingerprint,
+                port_lock_directory,
+            ),
             server_label,
         );
         Ok(())
@@ -2760,8 +2752,7 @@ impl Uplink {
     }
 
     /// Apply one forward worker report: a pane forward answer goes to the
-    /// session, a notice posts on `client`, and a finished stop of the
-    /// automatic forwards sends `AutomaticForwardsStopped`.
+    /// session, and a notice posts on `client`.
     fn handle_forward_worker_report(
         &mut self,
         client: &mut Client,
@@ -2779,9 +2770,6 @@ impl Uplink {
             }
             forward_worker::ForwardWorkerReport::Notice(forward_notice) => {
                 post_forward_notice(client, &forward_notice);
-            }
-            forward_worker::ForwardWorkerReport::AutomaticForwardsStopped => {
-                self.send_request(IpcRequestKind::AutomaticForwardsStopped);
             }
         }
     }
@@ -2816,14 +2804,11 @@ impl Uplink {
     /// Say what the session may do on this machine (`SetViewerConsent`)
     /// when `viewer_consent` differs from what this link said last. Sends
     /// nothing when they are equal. A consent that does not allow automatic
-    /// forwards while automatic forwarding runs first queues a
-    /// `StopAutomaticForwards` job, and automatic forwarding stands stopped;
-    /// the worker's report of that stop sends `AutomaticForwardsStopped`.
+    /// forwards while the forward worker may hold some first queues a
+    /// `StopAutomaticForwards` job.
     fn send_viewer_consent(&mut self, viewer_consent: ViewerConsent) {
-        if !viewer_consent.should_auto_forward_ports
-            && self.automatic_forwarding == AutomaticForwarding::Running
-        {
-            self.automatic_forwarding = AutomaticForwarding::Stopped;
+        if !viewer_consent.should_auto_forward_ports && self.is_automatic_forwarding_on {
+            self.is_automatic_forwarding_on = false;
             self.queue_forward_job(forward_worker::ForwardWorkerJob::StopAutomaticForwards);
         }
         if self.sent_viewer_consent == viewer_consent {
@@ -3947,7 +3932,7 @@ fn attach_once(
         forward_job_sender: None,
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: incoming_sender.clone(),
-        automatic_forwarding: AutomaticForwarding::NeverStarted,
+        is_automatic_forwarding_on: false,
     };
     uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
     uplink.send_viewer_consent(compute_viewer_consent_for_home(

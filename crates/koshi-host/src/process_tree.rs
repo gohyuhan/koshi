@@ -421,6 +421,22 @@ pub fn wait_for_processes_to_end(
     }
 }
 
+/// Block until the process `process_id` that started at `started_at` has
+/// ended. Returns at once when no running process has that id and that start
+/// time; a zombie counts as ended.
+///
+/// The end is the system's process exit signal: a pidfd on Linux, a
+/// `NOTE_EXIT` kqueue event on macOS, and the process handle on Windows. Each
+/// system gives that signal only after it closed every file and socket the
+/// process held. On other Unix systems, this returns at once.
+///
+/// # Errors
+/// The [`io::Error`] of an exit signal that could not be opened or waited on,
+/// such as `ENOSYS` from a Linux kernel older than 5.3, which has no pidfd.
+pub fn wait_for_process_end(process_id: u32, started_at: SystemTime) -> io::Result<()> {
+    platform::wait_for_process_end(process_id, started_at)
+}
+
 /// End every process in `process_records` that still runs, and give back the
 /// records of the processes that ran when this was called. A process that
 /// ends while an earlier one is ended is still given back. Example: for a
@@ -534,6 +550,7 @@ mod unix_signals {
 mod platform {
     use std::fs;
     use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
     use std::sync::OnceLock;
@@ -542,6 +559,54 @@ mod platform {
     use super::ProcessRecord;
 
     pub(super) use super::unix_signals::{ignore_terminal_signals, stop_processes};
+
+    /// Opens a pidfd for `process_id`, checks the start time through
+    /// [`find_process_record`], then polls the pidfd until it reads as ready.
+    /// `ESRCH` from `pidfd_open` means the process has ended.
+    pub(super) fn wait_for_process_end(process_id: u32, started_at: SystemTime) -> io::Result<()> {
+        let Ok(unix_process_id) = libc::pid_t::try_from(process_id) else {
+            return Ok(());
+        };
+        if unix_process_id <= 0 {
+            return Ok(());
+        }
+        // SAFETY: `pidfd_open` takes a process id and flags, and reads no
+        // memory of this process.
+        let pidfd_number = unsafe { libc::syscall(libc::SYS_pidfd_open, unix_process_id, 0) };
+        if pidfd_number < 0 {
+            let open_error = io::Error::last_os_error();
+            if open_error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(open_error);
+        }
+        let pidfd_number = libc::c_int::try_from(pidfd_number)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        // SAFETY: `pidfd_number` is a descriptor this call opened, and nothing
+        // else owns it.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd_number) };
+        let is_same_process = find_process_record(process_id)
+            .is_some_and(|process_record| process_record.started_at == started_at);
+        if !is_same_process {
+            return Ok(());
+        }
+        let mut poll_entry = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: `poll_entry` is one entry that lives for the call.
+            let ready_count = unsafe { libc::poll(&mut poll_entry, 1, -1) };
+            if ready_count > 0 {
+                return Ok(());
+            }
+            let poll_error = io::Error::last_os_error();
+            if poll_error.kind() != io::ErrorKind::Interrupted {
+                return Err(poll_error);
+            }
+        }
+    }
 
     /// Reads `/proc/<process_id>/stat` for the state, the parent id, the POSIX
     /// session id and the start time, the owner of `/proc/<process_id>` for
@@ -640,11 +705,88 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use std::io;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::ProcessRecord;
 
     pub(super) use super::unix_signals::{ignore_terminal_signals, stop_processes};
+
+    /// Registers a `NOTE_EXIT` filter for `process_id` on a new kqueue,
+    /// checks the start time through [`find_process_record`], then waits for
+    /// the event. `ESRCH` from the registration means the process has ended.
+    pub(super) fn wait_for_process_end(process_id: u32, started_at: SystemTime) -> io::Result<()> {
+        let Ok(unix_process_id) = libc::pid_t::try_from(process_id) else {
+            return Ok(());
+        };
+        if unix_process_id <= 0 {
+            return Ok(());
+        }
+        // SAFETY: `kqueue` takes no argument.
+        let kqueue_number = unsafe { libc::kqueue() };
+        if kqueue_number < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `kqueue_number` is a descriptor this call opened, and
+        // nothing else owns it.
+        let kqueue_fd = unsafe { OwnedFd::from_raw_fd(kqueue_number) };
+        let exit_filter = libc::kevent {
+            ident: unix_process_id as usize,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: `exit_filter` is one change that lives for the call, and
+        // the call reads no event list.
+        let registered_count = unsafe {
+            libc::kevent(
+                kqueue_fd.as_raw_fd(),
+                &exit_filter,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if registered_count < 0 {
+            let register_error = io::Error::last_os_error();
+            if register_error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(register_error);
+        }
+        let is_same_process = find_process_record(process_id)
+            .is_some_and(|process_record| process_record.started_at == started_at);
+        if !is_same_process {
+            return Ok(());
+        }
+        // SAFETY: `kevent` is a plain C struct; all zero bytes is a valid
+        // value of it.
+        let mut fired_event: libc::kevent = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: `fired_event` is one event slot that lives for the
+            // call, and the call reads no change list.
+            let fired_count = unsafe {
+                libc::kevent(
+                    kqueue_fd.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    &mut fired_event,
+                    1,
+                    std::ptr::null(),
+                )
+            };
+            if fired_count > 0 {
+                return Ok(());
+            }
+            let wait_error = io::Error::last_os_error();
+            if wait_error.kind() != io::ErrorKind::Interrupted {
+                return Err(wait_error);
+            }
+        }
+    }
 
     /// Reads the `PROC_PIDTBSDINFO` record `proc_pidinfo` gives: the status,
     /// the parent id, the effective user id, the start time and the program
@@ -751,6 +893,13 @@ mod platform {
     pub(super) fn list_process_records() -> io::Result<Vec<ProcessRecord>> {
         Ok(Vec::new())
     }
+
+    pub(super) fn wait_for_process_end(
+        _process_id: u32,
+        _started_at: std::time::SystemTime,
+    ) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -761,7 +910,7 @@ mod platform {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::{
-        FILETIME, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        FILETIME, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::{
         GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
@@ -778,7 +927,7 @@ mod platform {
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, TerminateProcess,
-        WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         PROCESS_TERMINATE,
     };
 
@@ -958,6 +1107,27 @@ mod platform {
             is_owned_by_current_user,
             posix_session_id: None,
         })
+    }
+
+    /// Opens `process_id` with `PROCESS_SYNCHRONIZE`, checks its start time
+    /// through [`read_running_process_start`], then waits on its handle. A
+    /// process that cannot be opened has ended.
+    pub(super) fn wait_for_process_end(process_id: u32, started_at: SystemTime) -> io::Result<()> {
+        let Some(process_handle) = open_process(
+            process_id,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+        ) else {
+            return Ok(());
+        };
+        if read_running_process_start(&process_handle) != Some(started_at) {
+            return Ok(());
+        }
+        // SAFETY: `process_handle` is an open process handle with
+        // `PROCESS_SYNCHRONIZE`.
+        if unsafe { WaitForSingleObject(process_handle.as_raw_handle(), INFINITE) } == WAIT_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Whether the process `process_record` names still runs, as

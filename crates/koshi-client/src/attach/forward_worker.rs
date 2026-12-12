@@ -4,18 +4,21 @@
 //! forward answers and notices go back into the attach loop as
 //! [`Incoming::ForwardWorkerReport`](super::Incoming::ForwardWorkerReport).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use koshi_core::forward::{ForwardDirection, ForwardListenEnd, PaneListeningPort};
+use koshi_core::forward::{
+    ForwardDirection, ForwardListenEnd, ForwardRegisterRefusal, PaneListeningPort,
+};
 use koshi_ipc::forward_stream::ForwardConnectEnd;
 use koshi_ipc::protocol::{ConnectionToken, ForwardStartOutcome};
 use koshi_ipc::remote_wire::ForwardCredential;
 use koshi_link::forward_client::carrier::{AttachedForwardCarrier, CarrierForwardError};
 use koshi_link::forward_client::format_forward_register_refusal;
 use koshi_link::forward_client::listener::StartForwardError;
+use koshi_link::forward_client::port_lock::wait_for_forward_port_release;
 use koshi_link::forward_client::ForwardDialError;
 
 use super::automatic_forward::{
@@ -48,8 +51,8 @@ pub(super) enum ForwardWorkerJob {
         /// The ports this terminal forwards when it can.
         desired_ports: Vec<PaneListeningPort>,
     },
-    /// Clear the desired pane listening ports, stop every automatic
-    /// forward, then send [`ForwardWorkerReport::AutomaticForwardsStopped`].
+    /// Clear the desired pane listening ports, then stop every automatic
+    /// forward.
     StopAutomaticForwards,
     /// Start one forward a pane asked this terminal to carry.
     StartPaneForward {
@@ -72,6 +75,15 @@ pub(super) enum ForwardWorkerJob {
     /// The carrier's record-ended reporter files the ended listen end in
     /// the worker's inbox, then queues this job.
     NoteForwardEnded,
+    /// A wait for the release of `port` ended; a port release waiter
+    /// thread queues this job.
+    NotePortReleaseWaitEnded {
+        /// The loopback port whose lock the thread waited on.
+        port: u16,
+        /// Whether the holder let go of the port: `false` when the wait
+        /// failed.
+        has_port_released: bool,
+    },
     /// Note that the attach link dropped: no transport retry runs until a
     /// `RestoreLink` job.
     NoteAttachLinkLost,
@@ -99,9 +111,6 @@ pub(super) enum ForwardWorkerReport {
     },
     /// One notice for the person at this terminal.
     Notice(ForwardNotice),
-    /// A `StopAutomaticForwards` job finished: every automatic forward's
-    /// listener is closed.
-    AutomaticForwardsStopped,
 }
 
 /// The next transport retry: its wait and when it is due.
@@ -123,6 +132,12 @@ struct ForwardWorker {
     transfer_ticket_slot: Arc<Mutex<Option<ConnectionToken>>>,
     /// The automatic forwards of this terminal.
     automatic_forward_book: AutomaticForwardBook,
+    /// The loopback ports a port release waiter thread waits on, one
+    /// thread per port.
+    port_release_waiting_ports: BTreeSet<u16>,
+    /// The worker's own job queue, which each port release waiter thread
+    /// sends its outcome onto.
+    job_sender: Sender<ForwardWorkerJob>,
     /// The direction and the bound listen end of each forward the router
     /// ended that no reconcile noted yet, in end order. The carrier's
     /// record-ended reporter files each one while the carrier's listener
@@ -170,6 +185,8 @@ pub(super) fn spawn_forward_worker(
         carrier,
         transfer_ticket_slot,
         automatic_forward_book: AutomaticForwardBook::new(server_label),
+        port_release_waiting_ports: BTreeSet::new(),
+        job_sender: job_sender.clone(),
         ended_listen_end_inbox,
         pending_close_forward_ids: VecDeque::new(),
         incoming_sender,
@@ -216,7 +233,6 @@ impl ForwardWorker {
                 ForwardWorkerJob::StopAutomaticForwards => {
                     self.automatic_forward_book.set_desired_ports(Vec::new());
                     self.reconcile_automatic_forwards(AutomaticForwardTrigger::ConsentChanged);
-                    self.send_report(ForwardWorkerReport::AutomaticForwardsStopped);
                 }
                 ForwardWorkerJob::StartPaneForward {
                     forward_start_request_id,
@@ -239,6 +255,16 @@ impl ForwardWorker {
                 }
                 ForwardWorkerJob::NoteForwardEnded => {
                     self.reconcile_automatic_forwards(AutomaticForwardTrigger::ForwardEnded);
+                }
+                ForwardWorkerJob::NotePortReleaseWaitEnded {
+                    port,
+                    has_port_released,
+                } => {
+                    self.port_release_waiting_ports.remove(&port);
+                    if has_port_released {
+                        self.automatic_forward_book.note_forward_port_released(port);
+                        self.reconcile_automatic_forwards(AutomaticForwardTrigger::PortReleased);
+                    }
                 }
                 ForwardWorkerJob::NoteAttachLinkLost => {
                     self.is_attach_link_up = false;
@@ -395,7 +421,9 @@ impl ForwardWorker {
 
     /// Run the start walk of the last plan: start the automatic forward of
     /// each port the book hands out, in order, and send each notice. The
-    /// cap notice goes out when the walk finishes with it. The first
+    /// cap notice goes out when the walk finishes with it. A port whose lock
+    /// another koshi forward on this machine holds is marked refused, and a
+    /// thread waits for its release. The first
     /// failure on the link marks that port and every queued port
     /// link-failed, sends the notice that names them when one of them was
     /// not marked yet, and stops the walk. Returns whether that failure was
@@ -447,6 +475,25 @@ impl ForwardWorker {
                         self.send_report(ForwardWorkerReport::Notice(notice));
                     }
                 }
+                Err(CarrierForwardError::Start(StartForwardError::ListenPortLocked { port })) => {
+                    if let Some(notice) = self.automatic_forward_book.note_forward_refused(
+                        &starting_port,
+                        &ForwardRegisterRefusal::ListenPortTaken { port },
+                    ) {
+                        self.send_report(ForwardWorkerReport::Notice(notice));
+                    }
+                    self.start_port_release_wait(port);
+                }
+                Err(CarrierForwardError::Start(
+                    lock_error @ StartForwardError::PortLockFailed { .. },
+                )) => {
+                    if let Some(notice) = self
+                        .automatic_forward_book
+                        .note_forward_lock_failed(&starting_port, &lock_error.to_string())
+                    {
+                        self.send_report(ForwardWorkerReport::Notice(notice));
+                    }
+                }
                 Err(CarrierForwardError::Start(StartForwardError::EndedAtStart)) => {
                     self.automatic_forward_book
                         .note_forward_ended_at_start(starting_port.port);
@@ -465,6 +512,42 @@ impl ForwardWorker {
                     return is_transport_failure(&carrier_error);
                 }
             }
+        }
+    }
+
+    /// Start the thread that waits for the release of `port`'s lock, unless
+    /// one already waits on it. The thread queues a
+    /// `NotePortReleaseWaitEnded` job when the wait ends. A thread that the
+    /// system does not start is logged, and no wait runs for the port.
+    fn start_port_release_wait(&mut self, port: u16) {
+        if !self.port_release_waiting_ports.insert(port) {
+            return;
+        }
+        let port_lock_directory = self.carrier.get_port_lock_directory().to_path_buf();
+        let job_sender = self.job_sender.clone();
+        let spawn_outcome = std::thread::Builder::new()
+            .name("koshi-port-release-wait".to_string())
+            .spawn(move || {
+                let has_port_released =
+                    match wait_for_forward_port_release(&port_lock_directory, port) {
+                        Ok(()) => true,
+                        Err(wait_error) => {
+                            tracing::warn!(
+                                "the wait for the release of localhost:{port} failed: {wait_error}"
+                            );
+                            false
+                        }
+                    };
+                let _ = job_sender.send(ForwardWorkerJob::NotePortReleaseWaitEnded {
+                    port,
+                    has_port_released,
+                });
+            });
+        if let Err(spawn_error) = spawn_outcome {
+            tracing::warn!(
+                "the wait for the release of localhost:{port} did not start: {spawn_error}"
+            );
+            self.port_release_waiting_ports.remove(&port);
         }
     }
 
@@ -512,7 +595,9 @@ fn is_transport_failure(carrier_error: &CarrierForwardError) -> bool {
         | CarrierForwardError::Start(
             StartForwardError::BindRefused(_)
             | StartForwardError::RegisterRefused(_)
-            | StartForwardError::EndedAtStart,
+            | StartForwardError::EndedAtStart
+            | StartForwardError::ListenPortLocked { .. }
+            | StartForwardError::PortLockFailed { .. },
         ) => false,
     }
 }

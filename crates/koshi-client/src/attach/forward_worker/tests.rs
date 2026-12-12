@@ -4,8 +4,11 @@
 //! retry, and the end of the thread.
 
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+use koshi_link::forward_client::port_lock::ForwardPortLock;
 
 use super::*;
 
@@ -15,22 +18,26 @@ const UNREACHABLE_SERVER_ADDRESS: &str = "127.0.0.1:1";
 /// The longest a test waits for one worker job: 30 seconds.
 const MAX_JOB_WAIT_DURATION: Duration = Duration::from_secs(30);
 
-/// A carrier whose server never answers.
-fn build_unreachable_carrier() -> AttachedForwardCarrier {
+/// A carrier whose server never answers, with its port locks in
+/// `port_lock_directory`.
+fn build_unreachable_carrier(port_lock_directory: &Path) -> AttachedForwardCarrier {
     AttachedForwardCarrier::new(
         UNREACHABLE_SERVER_ADDRESS.to_string(),
         "test-fingerprint".to_string(),
+        port_lock_directory.to_path_buf(),
     )
 }
 
-/// A worker over an unreachable carrier for the server `desk`, whose
-/// starts present `transfer_ticket`, and the queue its reports land on.
+/// A worker over an unreachable carrier for the server `desk`, with its
+/// port locks in `port_lock_directory`, whose starts present
+/// `transfer_ticket`, and the queue its reports land on.
 fn spawn_test_worker(
+    port_lock_directory: &Path,
     transfer_ticket: Option<ConnectionToken>,
 ) -> (Sender<ForwardWorkerJob>, Receiver<Incoming>) {
     let (incoming_sender, incoming_receiver) = std::sync::mpsc::sync_channel(64);
     let job_sender = spawn_forward_worker(
-        build_unreachable_carrier(),
+        build_unreachable_carrier(port_lock_directory),
         "desk".to_string(),
         Arc::new(Mutex::new(transfer_ticket)),
         incoming_sender,
@@ -48,7 +55,8 @@ fn build_test_connect_end(port: u16) -> ForwardConnectEnd {
 
 /// The sentence a start on an unreachable carrier fails with.
 fn read_unreachable_start_failure_text() -> String {
-    let start_outcome = build_unreachable_carrier().start_forward(
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
+    let start_outcome = build_unreachable_carrier(port_lock_directory.path()).start_forward(
         ForwardCredential::TransferTicket(ConnectionToken::generate()),
         ForwardDirection::ViewerListen,
         &build_automatic_listen_end(5173),
@@ -86,6 +94,8 @@ fn build_test_forward_worker(
         incoming_sender,
         is_attach_link_up: true,
         link_retry: None,
+        port_release_waiting_ports: BTreeSet::new(),
+        job_sender: std::sync::mpsc::channel().0,
     };
     (forward_worker, incoming_receiver)
 }
@@ -116,8 +126,9 @@ fn take_waiting_reports(incoming_receiver: &Receiver<Incoming>) -> Vec<ForwardWo
 
 #[test]
 fn starts_that_fail_on_the_link_post_one_notice_while_they_stay_failed() {
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
     let (mut forward_worker, incoming_receiver) = build_test_forward_worker(
-        build_unreachable_carrier(),
+        build_unreachable_carrier(port_lock_directory.path()),
         Some(ConnectionToken::generate()),
     );
     let both_ports = vec![build_desired_port(5173), build_desired_port(8000)];
@@ -158,8 +169,9 @@ fn starts_that_fail_on_the_link_post_one_notice_while_they_stay_failed() {
 
 #[test]
 fn a_terminal_with_no_ticket_marks_each_start_link_failed() {
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
     let (mut forward_worker, incoming_receiver) =
-        build_test_forward_worker(build_unreachable_carrier(), None);
+        build_test_forward_worker(build_unreachable_carrier(port_lock_directory.path()), None);
     run_test_jobs(
         &mut forward_worker,
         vec![ForwardWorkerJob::SetDesiredPorts {
@@ -178,9 +190,10 @@ fn a_terminal_with_no_ticket_marks_each_start_link_failed() {
 }
 
 #[test]
-fn a_stop_clears_the_desired_ports_then_reports_that_the_forwards_stopped() {
+fn a_stop_clears_the_desired_ports_and_reports_nothing() {
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
     let (mut forward_worker, incoming_receiver) =
-        build_test_forward_worker(build_unreachable_carrier(), None);
+        build_test_forward_worker(build_unreachable_carrier(port_lock_directory.path()), None);
     run_test_jobs(
         &mut forward_worker,
         vec![ForwardWorkerJob::SetDesiredPorts {
@@ -194,7 +207,7 @@ fn a_stop_clears_the_desired_ports_then_reports_that_the_forwards_stopped() {
     );
     assert_eq!(
         take_waiting_reports(&incoming_receiver),
-        vec![ForwardWorkerReport::AutomaticForwardsStopped]
+        Vec::<ForwardWorkerReport>::new()
     );
     assert_eq!(
         forward_worker
@@ -211,8 +224,9 @@ fn a_stop_clears_the_desired_ports_then_reports_that_the_forwards_stopped() {
 
 #[test]
 fn an_end_waiting_in_the_inbox_is_noted_before_the_reconcile_plans() {
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
     let (mut forward_worker, incoming_receiver) = build_test_forward_worker(
-        build_unreachable_carrier(),
+        build_unreachable_carrier(port_lock_directory.path()),
         Some(ConnectionToken::generate()),
     );
     forward_worker
@@ -257,8 +271,9 @@ fn an_end_waiting_in_the_inbox_is_noted_before_the_reconcile_plans() {
 
 #[test]
 fn a_pane_forward_start_answers_the_session_with_its_failure() {
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
     let (mut forward_worker, incoming_receiver) = build_test_forward_worker(
-        build_unreachable_carrier(),
+        build_unreachable_carrier(port_lock_directory.path()),
         Some(ConnectionToken::generate()),
     );
     run_test_jobs(
@@ -283,8 +298,9 @@ fn a_pane_forward_start_answers_the_session_with_its_failure() {
 
 #[test]
 fn a_pane_forward_start_with_no_ticket_answers_that_no_ticket_stands() {
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
     let (mut forward_worker, incoming_receiver) =
-        build_test_forward_worker(build_unreachable_carrier(), None);
+        build_test_forward_worker(build_unreachable_carrier(port_lock_directory.path()), None);
     run_test_jobs(
         &mut forward_worker,
         vec![ForwardWorkerJob::StartPaneForward {
@@ -307,7 +323,8 @@ fn a_pane_forward_start_with_no_ticket_answers_that_no_ticket_stands() {
 
 #[test]
 fn end_all_answers_after_every_earlier_job_and_ends_the_thread() {
-    let (job_sender, incoming_receiver) = spawn_test_worker(None);
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
+    let (job_sender, incoming_receiver) = spawn_test_worker(port_lock_directory.path(), None);
     job_sender
         .send(ForwardWorkerJob::SetDesiredPorts {
             desired_ports: vec![build_desired_port(5173)],
@@ -377,14 +394,18 @@ fn wait_for_accepted_count(accepted_count: &AtomicUsize, expected_count: usize) 
 /// The sentence a start through the listener at `listener_address`
 /// fails with. The start takes one connection.
 fn read_closing_listener_start_failure_text(listener_address: &str) -> String {
-    let start_outcome =
-        AttachedForwardCarrier::new(listener_address.to_string(), "test-fingerprint".to_string())
-            .start_forward(
-                ForwardCredential::TransferTicket(ConnectionToken::generate()),
-                ForwardDirection::ViewerListen,
-                &build_automatic_listen_end(5173),
-                &build_test_connect_end(5173),
-            );
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
+    let start_outcome = AttachedForwardCarrier::new(
+        listener_address.to_string(),
+        "test-fingerprint".to_string(),
+        port_lock_directory.path().to_path_buf(),
+    )
+    .start_forward(
+        ForwardCredential::TransferTicket(ConnectionToken::generate()),
+        ForwardDirection::ViewerListen,
+        &build_automatic_listen_end(5173),
+        &build_test_connect_end(5173),
+    );
     match start_outcome {
         Ok(_) => panic!("a listener that closes every connection carries no forward"),
         Err(carrier_error) => carrier_error.to_string(),
@@ -393,12 +414,17 @@ fn read_closing_listener_start_failure_text(listener_address: &str) -> String {
 
 #[test]
 fn a_transport_failure_dials_again_by_itself_while_the_attach_link_stands() {
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
     let (listener_address, accepted_count) = start_closing_listener();
     let closing_listener_failure_text = read_closing_listener_start_failure_text(&listener_address);
     assert!(wait_for_accepted_count(&accepted_count, 1));
     let (incoming_sender, incoming_receiver) = std::sync::mpsc::sync_channel(64);
     let job_sender = spawn_forward_worker(
-        AttachedForwardCarrier::new(listener_address, "test-fingerprint".to_string()),
+        AttachedForwardCarrier::new(
+            listener_address,
+            "test-fingerprint".to_string(),
+            port_lock_directory.path().to_path_buf(),
+        ),
         "desk".to_string(),
         Arc::new(Mutex::new(Some(ConnectionToken::generate()))),
         incoming_sender,
@@ -436,9 +462,14 @@ fn a_transport_failure_dials_again_by_itself_while_the_attach_link_stands() {
 
 #[test]
 fn a_lost_attach_link_clears_the_retry_and_schedules_none_after_a_failure() {
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
     let (listener_address, accepted_count) = start_closing_listener();
     let (mut forward_worker, _incoming_receiver) = build_test_forward_worker(
-        AttachedForwardCarrier::new(listener_address, "test-fingerprint".to_string()),
+        AttachedForwardCarrier::new(
+            listener_address,
+            "test-fingerprint".to_string(),
+            port_lock_directory.path().to_path_buf(),
+        ),
         Some(ConnectionToken::generate()),
     );
     forward_worker.link_retry = Some(LinkRetry {
@@ -489,4 +520,100 @@ fn only_transport_failures_count_as_transport_failures() {
     assert!(!is_transport_failure(&CarrierForwardError::Start(
         StartForwardError::EndedAtStart
     )));
+}
+
+/// The next report `incoming_receiver` takes within
+/// `MAX_JOB_WAIT_DURATION`.
+fn receive_report(incoming_receiver: &Receiver<Incoming>) -> ForwardWorkerReport {
+    match incoming_receiver.recv_timeout(MAX_JOB_WAIT_DURATION) {
+        Ok(Incoming::ForwardWorkerReport(forward_worker_report)) => *forward_worker_report,
+        Ok(_) => panic!("the worker sends only its reports"),
+        Err(receive_error) => panic!("no report arrived: {receive_error}"),
+    }
+}
+
+#[test]
+fn a_port_another_forward_holds_starts_once_that_forward_lets_go() {
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
+    let other_forward_lock = ForwardPortLock::try_take(port_lock_directory.path(), 5173)
+        .expect("take the port lock")
+        .expect("the port lock is free");
+    let (job_sender, incoming_receiver) = spawn_test_worker(
+        port_lock_directory.path(),
+        Some(ConnectionToken::generate()),
+    );
+    job_sender
+        .send(ForwardWorkerJob::SetDesiredPorts {
+            desired_ports: vec![build_desired_port(5173)],
+        })
+        .expect("the worker takes jobs");
+    assert_eq!(
+        receive_report(&incoming_receiver),
+        ForwardWorkerReport::Notice(ForwardNotice {
+            severity: koshi_core::notification::NotificationSeverity::Warning,
+            text: "localhost:5173 is in use on this machine, so desk's 5173 (pane …a1b2, vite) \
+                   is not forwarded; koshi forward -L 5174:5173"
+                .to_string(),
+        })
+    );
+
+    drop(other_forward_lock);
+    assert_eq!(
+        receive_report(&incoming_receiver),
+        ForwardWorkerReport::Notice(ForwardNotice {
+            severity: koshi_core::notification::NotificationSeverity::Warning,
+            text: format!(
+                "desk's port 5173 is not forwarded: {}",
+                read_unreachable_start_failure_text()
+            ),
+        }),
+        "the release starts the port again, and the start reaches the link"
+    );
+
+    let (finished_sender, finished_receiver) = std::sync::mpsc::channel();
+    job_sender
+        .send(ForwardWorkerJob::EndAll { finished_sender })
+        .expect("the worker takes jobs");
+    finished_receiver
+        .recv_timeout(MAX_JOB_WAIT_DURATION)
+        .expect("the end-all job answers");
+}
+
+#[test]
+fn a_port_lock_that_cannot_be_taken_posts_one_notice_with_the_system_sentence() {
+    let test_directory = tempfile::tempdir().expect("create the test folder");
+    let blocking_file_path = test_directory.path().join("blocking-file");
+    std::fs::write(&blocking_file_path, b"").expect("write the blocking file");
+    let port_lock_directory = blocking_file_path.join("forward-ports");
+    let lock_error = ForwardPortLock::try_take(&port_lock_directory, 5173)
+        .expect_err("a folder under a file cannot be created");
+    let (mut forward_worker, incoming_receiver) = build_test_forward_worker(
+        build_unreachable_carrier(&port_lock_directory),
+        Some(ConnectionToken::generate()),
+    );
+
+    run_test_jobs(
+        &mut forward_worker,
+        vec![ForwardWorkerJob::SetDesiredPorts {
+            desired_ports: vec![build_desired_port(5173)],
+        }],
+    );
+    assert_eq!(
+        take_waiting_reports(&incoming_receiver),
+        vec![ForwardWorkerReport::Notice(ForwardNotice {
+            severity: koshi_core::notification::NotificationSeverity::Warning,
+            text: format!(
+                "desk's port 5173 is not forwarded: the lock of localhost:5173 could not be \
+                 taken: {lock_error}"
+            ),
+        })]
+    );
+    assert_eq!(
+        forward_worker.port_release_waiting_ports,
+        BTreeSet::new(),
+        "a failed lock starts no wait"
+    );
+
+    forward_worker.reconcile_automatic_forwards(AutomaticForwardTrigger::ConsentChanged);
+    assert_eq!(take_waiting_reports(&incoming_receiver), vec![]);
 }

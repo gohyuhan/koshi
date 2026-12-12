@@ -253,8 +253,7 @@ impl Server {
     /// Note that `client_id` may newly receive automatic forwards, or
     /// may no longer: a newly eligible client takes the current set at
     /// once when one exists, and a client that stopped being eligible
-    /// leaves every remaining eligible client a fresh copy of the set
-    /// so a port its terminal held is tried again.
+    /// stops the scan when no eligible client is left.
     /// `was_port_detection_eligible` names its state before the change.
     pub(crate) fn note_client_port_detection_eligibility_change(
         &mut self,
@@ -280,39 +279,14 @@ impl Server {
         }
     }
 
-    /// Note that an eligible client stopped being eligible or left:
-    /// with none left the scan stops and the last set clears; with
-    /// some left each takes the current set again.
+    /// Note that an eligible client stopped being eligible or left: with
+    /// none left the scan stops and the last set clears. The clients left
+    /// take nothing.
     pub(crate) fn note_port_detection_eligible_client_lost(&mut self) {
         if self.list_port_detection_eligible_client_ids().is_empty() {
             self.pane_listening_ports = None;
             self.next_port_scan_deadline = None;
             self.port_scan_sender = None;
-        } else if let Some(pane_listening_ports) = self.pane_listening_ports.clone() {
-            self.send_pane_listening_ports_to_eligible_clients(&pane_listening_ports);
-        }
-    }
-
-    /// Note that `client_id`'s terminal stopped every automatic forward it
-    /// held and closed their listeners: each eligible client takes the
-    /// current set again, when the session holds one. A client that is not
-    /// a whole-machine remote client changes nothing.
-    pub(crate) fn note_client_automatic_forwards_stopped(&mut self, client_id: ClientId) {
-        let Some(client) = self
-            .get_session_for_client(client_id)
-            .and_then(|session| session.clients.get_client_by_id(client_id))
-        else {
-            return;
-        };
-        if client.get_origin()
-            != (ClientOrigin::Remote {
-                has_whole_machine_grant: true,
-            })
-        {
-            return;
-        }
-        if let Some(pane_listening_ports) = self.pane_listening_ports.clone() {
-            self.send_pane_listening_ports_to_eligible_clients(&pane_listening_ports);
         }
     }
 

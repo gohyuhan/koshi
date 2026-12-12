@@ -574,3 +574,92 @@ fn the_suggested_ports_name_each_edge_case() {
     assert_eq!(compute_suggested_port_after_permission_denied(1024), 1025);
     assert_eq!(compute_suggested_port_after_permission_denied(65535), 65534);
 }
+
+#[test]
+fn a_released_refused_port_starts_once_with_no_second_notice() {
+    let mut automatic_forward_book =
+        build_book(vec![build_desired_port(5173), build_desired_port(8000)]);
+    let taken_refusal = ForwardRegisterRefusal::ListenPortTaken { port: 5173 };
+    automatic_forward_book.note_forward_refused(&build_desired_port(5173), &taken_refusal);
+    automatic_forward_book
+        .note_starts_failed_on_link(build_desired_port(8000), "the forward link dropped");
+
+    automatic_forward_book.note_forward_port_released(5173);
+    assert_eq!(
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::PortReleased
+        ),
+        build_plan(vec![], vec![build_desired_port(5173)]),
+        "the release starts the refused port and leaves the link-failed port"
+    );
+    assert_eq!(
+        automatic_forward_book.note_forward_refused(&build_desired_port(5173), &taken_refusal),
+        None,
+        "a port refused again after its release posts no second notice"
+    );
+    assert_eq!(
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::PortReleased
+        ),
+        build_plan(vec![], vec![]),
+        "the release mark lasts one plan"
+    );
+}
+
+#[test]
+fn a_release_of_a_port_that_is_not_refused_changes_nothing() {
+    let mut automatic_forward_book = build_book(vec![build_desired_port(5173)]);
+    automatic_forward_book.note_forward_port_released(5173);
+    let taken_refusal = ForwardRegisterRefusal::ListenPortTaken { port: 5173 };
+    automatic_forward_book.note_forward_refused(&build_desired_port(5173), &taken_refusal);
+    assert_eq!(
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::PortReleased
+        ),
+        build_plan(vec![], vec![]),
+        "a release noted before the refusal does not start the port"
+    );
+}
+
+#[test]
+fn a_failed_port_lock_posts_one_notice_and_starts_again_only_on_a_received_set() {
+    let mut automatic_forward_book = build_book(vec![build_desired_port(5173)]);
+    let lock_failure_text = "the lock of localhost:5173 could not be taken: Permission denied";
+    assert_eq!(
+        automatic_forward_book
+            .note_forward_lock_failed(&build_desired_port(5173), lock_failure_text),
+        Some(ForwardNotice {
+            severity: NotificationSeverity::Warning,
+            text: "desk's port 5173 is not forwarded: the lock of localhost:5173 could not be \
+                   taken: Permission denied"
+                .to_string(),
+        })
+    );
+    assert_eq!(
+        automatic_forward_book
+            .note_forward_lock_failed(&build_desired_port(5173), lock_failure_text),
+        None
+    );
+    assert_eq!(
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::LinkRestored
+        ),
+        build_plan(vec![], vec![])
+    );
+    assert_eq!(
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::ReceivedPorts
+        ),
+        build_plan(vec![], vec![build_desired_port(5173)])
+    );
+}

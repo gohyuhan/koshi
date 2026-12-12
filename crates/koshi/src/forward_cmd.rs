@@ -831,8 +831,17 @@ fn run_viewer_forward_command(
         .certificate_fingerprint
         .clone()
         .expect("checked by resolve_saved_server_for_forward");
-    let mut forward_carrier =
-        AttachedForwardCarrier::new(saved_server.server_address.clone(), certificate_fingerprint);
+    let port_lock_directory =
+        koshi_link::forward_client::port_lock::resolve_forward_port_lock_directory().ok_or_else(
+            || CliError::InvalidArgs {
+                detail: "this machine has no state folder for forward port locks".to_string(),
+            },
+        )?;
+    let mut forward_carrier = AttachedForwardCarrier::new(
+        saved_server.server_address.clone(),
+        certificate_fingerprint,
+        port_lock_directory,
+    );
     forward_carrier.set_report_line(Arc::new(|line| eprintln!("{line}")));
     let grant_credential = ForwardCredential::GrantSecret(saved_server.connection_token.clone());
     match command {

@@ -57,7 +57,7 @@ const TRANSFER_BYTE_COUNT: usize = 8 * 1024 * 1024;
 /// One router with remote access on and one running session.
 struct ForwardTestSession {
     /// The test home the router and the session run under.
-    _server_home_directory: tempfile::TempDir,
+    server_home_directory: tempfile::TempDir,
     /// The router serving its remote listener.
     _router: RunningRouter,
     /// A connection to the router, for grants.
@@ -82,7 +82,7 @@ fn start_forward_test_session() -> ForwardTestSession {
     let created_session = create_session(&mut router_connection);
     let session_id = created_session.session_id;
     ForwardTestSession {
-        _server_home_directory: server_home_directory,
+        server_home_directory,
         _router: router,
         router_connection,
         _session_processes: RunningSessions {
@@ -677,14 +677,20 @@ fn two_concurrent_returns_resume_once_and_the_other_finds_the_link_live() {
     assert_eq!(&echoed_after, b"after the returns");
 }
 
-/// A carrier aimed at the test router with a grant secret credential.
+/// A carrier that dials `dial_address` and checks the test router's
+/// certificate, with its port locks in the test home.
 fn build_test_carrier(
     test_session: &ForwardTestSession,
-    granted_token: &ConnectionToken,
     dial_address: String,
 ) -> AttachedForwardCarrier {
-    let _ = (test_session, granted_token);
-    AttachedForwardCarrier::new(dial_address, test_session.certificate_fingerprint.clone())
+    AttachedForwardCarrier::new(
+        dial_address,
+        test_session.certificate_fingerprint.clone(),
+        test_session
+            .server_home_directory
+            .path()
+            .join("forward-ports"),
+    )
 }
 
 /// A grant secret credential for `granted_token`.
@@ -713,11 +719,7 @@ fn a_viewer_listener_carries_a_connection_to_the_session_machine() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        test_session.listener_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, test_session.listener_address.to_string());
     let registered_forward = carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -752,11 +754,7 @@ fn a_router_listener_carries_a_connection_from_the_session_machine() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        test_session.listener_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, test_session.listener_address.to_string());
     let registered_forward = carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -801,11 +799,7 @@ fn a_taken_viewer_port_refuses_with_that_port() {
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let taken_listener = TcpListener::bind("127.0.0.1:0").expect("bind the taken port");
     let taken_port = taken_listener.local_addr().expect("the taken port").port();
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        test_session.listener_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, test_session.listener_address.to_string());
     let start_result = carrier.start_forward(
         grant_credential(&granted_token),
         ForwardDirection::ViewerListen,
@@ -834,11 +828,7 @@ fn a_connection_through_a_viewer_listener_survives_a_cut_and_a_return() {
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
     let proxy = start_link_proxy(test_session.listener_address);
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        proxy.proxy_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, proxy.proxy_address.to_string());
     let registered_forward = carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -884,11 +874,7 @@ fn the_drop_watcher_reports_each_forward_link_it_brings_back() {
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
     let proxy = start_link_proxy(test_session.listener_address);
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        proxy.proxy_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, proxy.proxy_address.to_string());
     let (restored_sender, restored_receiver) = mpsc::channel::<()>();
     carrier.set_link_restored_reporter(Arc::new(move || {
         let _ = restored_sender.send(());
@@ -978,11 +964,7 @@ fn dropping_the_carrier_ends_its_records_on_the_router() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        test_session.listener_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, test_session.listener_address.to_string());
     carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -1925,11 +1907,7 @@ fn a_carrier_whose_router_engine_ended_dials_fresh_and_registers_its_forward_aga
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
     let carrier_proxy = start_link_proxy(test_session.listener_address);
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        carrier_proxy.proxy_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, carrier_proxy.proxy_address.to_string());
     let registered_forward = carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -2005,11 +1983,7 @@ fn a_record_the_router_ends_stops_the_carriers_local_listener() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        test_session.listener_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, test_session.listener_address.to_string());
     let registered_forward = carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -2057,7 +2031,6 @@ fn a_listing_that_misses_a_router_ended_forward_returns_after_its_reporter() {
     let echo_port = start_echo_server();
     let carrier = Arc::new(build_test_carrier(
         &test_session,
-        &granted_token,
         test_session.listener_address.to_string(),
     ));
     let (entered_sender, entered_receiver) = mpsc::channel::<ForwardListenEnd>();
@@ -2178,7 +2151,7 @@ fn start_forward_test_session_from_copied_binary() -> (ForwardTestSession, std::
                 let session_id = created_session.session_id;
                 return (
                     ForwardTestSession {
-                        _server_home_directory: server_home_directory,
+                        server_home_directory,
                         _router: router,
                         router_connection,
                         _session_processes: RunningSessions {
@@ -2205,11 +2178,7 @@ fn a_stream_through_a_local_forward_survives_a_router_restart() {
     let (mut test_session, _binary_path) = start_forward_test_session_from_copied_binary();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let (echo_port, server_received_byte_count) = start_counting_echo_server();
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        test_session.listener_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, test_session.listener_address.to_string());
     let registered_forward = carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -2293,7 +2262,7 @@ fn a_stream_through_a_local_forward_survives_a_router_restart() {
     }
 
     let runtime_directory =
-        resolve_runtime_directory_under_home(test_session._server_home_directory.path());
+        resolve_runtime_directory_under_home(test_session.server_home_directory.path());
     let endpoint_before_restart =
         EndpointFile::load_from_path(&resolve_router_endpoint_path(&runtime_directory))
             .expect("the router advertises its socket");
@@ -2384,4 +2353,83 @@ fn a_stream_through_a_local_forward_survives_a_router_restart() {
         .collect();
     assert_eq!(digest_hex, expected_digest_hex);
     assert_eq!(reply_bytes, query_bytes);
+}
+
+#[test]
+fn a_viewer_port_another_carrier_holds_starts_once_that_carrier_lets_go() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let free_listener = TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+    let viewer_port = free_listener.local_addr().expect("the free port").port();
+    drop(free_listener);
+    let holding_carrier =
+        build_test_carrier(&test_session, test_session.listener_address.to_string());
+    let waiting_carrier =
+        build_test_carrier(&test_session, test_session.listener_address.to_string());
+    holding_carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(viewer_port),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the first carrier starts");
+
+    let locked_result = waiting_carrier.start_forward(
+        grant_credential(&granted_token),
+        ForwardDirection::ViewerListen,
+        &loopback_listen_end(viewer_port),
+        &tcp_connect_end(echo_port),
+    );
+    assert!(
+        matches!(
+            locked_result,
+            Err(koshi_link::forward_client::carrier::CarrierForwardError::Start(
+                StartForwardError::ListenPortLocked { port }
+            )) if port == viewer_port
+        ),
+        "expected the port lock refusal for {viewer_port}, got {locked_result:?}"
+    );
+
+    let port_lock_directory = waiting_carrier.get_port_lock_directory().to_path_buf();
+    let (released_sender, released_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let wait_outcome = koshi_link::forward_client::port_lock::wait_for_forward_port_release(
+            &port_lock_directory,
+            viewer_port,
+        );
+        let _ = released_sender.send(wait_outcome.map_err(|wait_error| wait_error.to_string()));
+    });
+    assert_eq!(
+        released_receiver.recv_timeout(Duration::from_millis(300)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "the wait runs while the first carrier holds the port"
+    );
+
+    holding_carrier.stop_viewer_forward(&loopback_listen_end(viewer_port));
+    assert_eq!(
+        released_receiver.recv_timeout(Duration::from_secs(10)),
+        Ok(Ok(())),
+        "the wait returns once the first carrier lets go"
+    );
+    waiting_carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(viewer_port),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the second carrier starts on the released port");
+    let mut client_stream =
+        TcpStream::connect(("127.0.0.1", viewer_port)).expect("connect to the second listener");
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    client_stream
+        .write_all(b"after the release")
+        .expect("write");
+    let mut echoed_bytes = [0u8; 17];
+    client_stream.read_exact(&mut echoed_bytes).expect("read");
+    assert_eq!(&echoed_bytes, b"after the release");
 }

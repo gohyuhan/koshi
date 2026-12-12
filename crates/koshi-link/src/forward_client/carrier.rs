@@ -14,6 +14,7 @@
 //! trip to the router.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
@@ -21,7 +22,8 @@ use koshi_ipc::forward_stream::{ForwardConnectEnd, ForwardDirection, ForwardList
 use koshi_ipc::remote_wire::ForwardCredential;
 
 use super::listener::{
-    bind_viewer_listen_end, ActiveForwardListeners, ForwardConnectionHolder, StartForwardError,
+    bind_viewer_listen_end, take_viewer_port_lock, ActiveForwardListeners, ForwardConnectionHolder,
+    StartForwardError,
 };
 use super::{
     dial_forward_connection, ForwardConnection, ForwardControlError, ForwardDialError,
@@ -272,6 +274,9 @@ struct CarrierInner {
     server_address: String,
     /// The fingerprint every dial expects.
     expected_certificate_fingerprint: String,
+    /// The folder that holds the loopback port locks of this user's
+    /// forwards on this machine.
+    port_lock_directory: PathBuf,
 }
 
 impl CarrierInner {
@@ -566,11 +571,13 @@ pub struct AttachedForwardCarrier {
 
 impl AttachedForwardCarrier {
     /// A carrier with no connection yet. It dials on the first call
-    /// that needs one.
+    /// that needs one. Its viewer listeners on loopback ports take their
+    /// port locks in `port_lock_directory`.
     #[must_use]
     pub fn new(
         server_address: String,
         expected_certificate_fingerprint: String,
+        port_lock_directory: PathBuf,
     ) -> AttachedForwardCarrier {
         let holder = Arc::new(ForwardConnectionHolder::new());
         AttachedForwardCarrier {
@@ -585,8 +592,16 @@ impl AttachedForwardCarrier {
                 link_restored_reporter: Mutex::new(None),
                 server_address,
                 expected_certificate_fingerprint,
+                port_lock_directory,
             }),
         }
+    }
+
+    /// The folder that holds the loopback port locks of this carrier's
+    /// viewer listeners.
+    #[must_use]
+    pub fn get_port_lock_directory(&self) -> &Path {
+        &self.inner.port_lock_directory
     }
 
     /// Install the reporter of the forwards that the router's record-ended
@@ -661,14 +676,18 @@ impl AttachedForwardCarrier {
         Ok(closed_forward_ids)
     }
 
-    /// Start one forward, dialling first when no connection stands:
-    /// bind the listen end on this machine when the viewer listens,
-    /// register it with the router, then hold it.
+    /// Start one forward: take the port lock of a viewer listener on a
+    /// loopback port, dial when no connection stands, bind the listen end
+    /// on this machine when the viewer listens, register it with the
+    /// router, then hold it. A start that fails closes its socket first,
+    /// then lets go of its port lock.
     ///
     /// # Errors
     /// [`CarrierForwardError`] naming the refusal, the dial failure,
-    /// or the start failure. [`StartForwardError::EndedAtStart`] when
-    /// the router ended the record before the carrier held it.
+    /// or the start failure. [`StartForwardError::ListenPortLocked`] when
+    /// another koshi forward on this machine holds the port lock, and
+    /// [`StartForwardError::EndedAtStart`] when the router ended the record
+    /// before the carrier held it.
     pub fn start_forward(
         &self,
         credential: ForwardCredential,
@@ -677,6 +696,8 @@ impl AttachedForwardCarrier {
         connect_end: &ForwardConnectEnd,
     ) -> Result<RegisteredForward, CarrierForwardError> {
         let _operation_guard = self.inner.lock_operation();
+        let port_lock =
+            take_viewer_port_lock(&self.inner.port_lock_directory, direction, listen_end)?;
         let connection = self.inner.find_or_connect(credential)?;
         let (bound_listen_end, bound_listener) = bind_viewer_listen_end(direction, listen_end)?;
         let registered = connection
@@ -691,6 +712,7 @@ impl AttachedForwardCarrier {
             direction,
             connect_end.clone(),
             bound_listener,
+            port_lock,
         );
         if listeners.close_forward_local_if_unheld(registered.forward_id, connection.get_engine()) {
             return Err(CarrierForwardError::Start(StartForwardError::EndedAtStart));

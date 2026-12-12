@@ -3695,7 +3695,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         forward_job_sender: None,
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: build_incoming_channel().0,
-        automatic_forwarding: AutomaticForwarding::NeverStarted,
+        is_automatic_forwarding_on: false,
     }
 }
 
@@ -3733,7 +3733,7 @@ fn build_test_control_socket() -> TestControlSocket {
             forward_job_sender: None,
             transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
             incoming_sender: build_incoming_channel().0,
-            automatic_forwarding: AutomaticForwarding::NeverStarted,
+            is_automatic_forwarding_on: false,
         },
     }
 }
@@ -12830,7 +12830,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         forward_job_sender: None,
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: build_incoming_channel().0,
-        automatic_forwarding: AutomaticForwarding::NeverStarted,
+        is_automatic_forwarding_on: false,
     };
     let quit_started_at = Instant::now();
 
@@ -19583,7 +19583,7 @@ fn a_consent_that_turns_automatic_forwards_off_stops_them_and_goes_out_at_once()
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
     uplink.sent_viewer_consent = build_remote_action_consent(true);
-    uplink.automatic_forwarding = AutomaticForwarding::Running;
+    uplink.is_automatic_forwarding_on = true;
     let (forward_job_sender, forward_job_receiver) = mpsc::channel();
     uplink.forward_job_sender = Some(forward_job_sender);
 
@@ -19598,7 +19598,7 @@ fn a_consent_that_turns_automatic_forwards_off_stops_them_and_goes_out_at_once()
         forward_job_receiver.try_recv().map(|_| ()),
         Err(mpsc::TryRecvError::Empty)
     );
-    assert_eq!(uplink.automatic_forwarding, AutomaticForwarding::Stopped);
+    assert!(!uplink.is_automatic_forwarding_on);
     assert_eq!(
         request_receiver.try_iter().collect::<Vec<IpcRequest>>(),
         vec![IpcRequest {
@@ -19615,7 +19615,7 @@ fn a_consent_with_automatic_forwards_off_stops_the_forwards_even_when_the_sessio
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
     uplink.sent_viewer_consent = build_remote_action_consent(false);
-    uplink.automatic_forwarding = AutomaticForwarding::Running;
+    uplink.is_automatic_forwarding_on = true;
     let (forward_job_sender, forward_job_receiver) = mpsc::channel();
     uplink.forward_job_sender = Some(forward_job_sender);
 
@@ -19650,64 +19650,6 @@ fn a_consent_with_automatic_forwards_off_queues_no_stop_while_forwarding_is_off(
 }
 
 #[test]
-fn a_finished_stop_tells_the_session_that_the_automatic_forwards_stopped() {
-    let (request_sender, request_receiver) = mpsc::channel();
-    let mut uplink = build_test_uplink(request_sender);
-    let mut client = build_test_client();
-
-    uplink.handle_forward_worker_report(
-        &mut client,
-        forward_worker::ForwardWorkerReport::AutomaticForwardsStopped,
-    );
-
-    assert_eq!(
-        request_receiver.try_iter().collect::<Vec<IpcRequest>>(),
-        vec![IpcRequest {
-            request_id: FIRST_POST_ATTACH_REQUEST_ID,
-            request_kind: IpcRequestKind::AutomaticForwardsStopped,
-        }]
-    );
-}
-
-#[test]
-fn a_new_connection_announces_the_stop_again_only_while_automatic_forwarding_stands_stopped() {
-    for (automatic_forwarding, should_queue_stop) in [
-        (AutomaticForwarding::NeverStarted, false),
-        (AutomaticForwarding::Running, false),
-        (AutomaticForwarding::Stopped, true),
-    ] {
-        let (old_request_sender, _old_request_receiver) = mpsc::channel();
-        let mut uplink = build_test_uplink(old_request_sender);
-        uplink.automatic_forwarding = automatic_forwarding;
-        let (forward_job_sender, forward_job_receiver) = mpsc::channel();
-        uplink.forward_job_sender = Some(forward_job_sender);
-        let (request_sender, _request_receiver) = mpsc::channel();
-
-        uplink.start_connection(
-            UplinkWriter {
-                request_sender,
-                writer_end_receiver: mpsc::channel().1,
-            },
-            None,
-            false,
-            build_remote_action_consent(false),
-        );
-
-        let queued_jobs: Vec<forward_worker::ForwardWorkerJob> =
-            forward_job_receiver.try_iter().collect();
-        let has_queued_stop = matches!(
-            queued_jobs.as_slice(),
-            [forward_worker::ForwardWorkerJob::StopAutomaticForwards]
-        );
-        assert_eq!(
-            (has_queued_stop, queued_jobs.len()),
-            (should_queue_stop, usize::from(should_queue_stop)),
-            "{automatic_forwarding:?}"
-        );
-    }
-}
-
-#[test]
 fn a_consent_that_turns_automatic_forwards_on_queues_no_job() {
     let (request_sender, _request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
@@ -19737,10 +19679,7 @@ fn a_received_port_set_goes_to_the_worker_only_while_automatic_forwards_are_on()
         forward_job_receiver.try_recv().map(|_| ()),
         Err(mpsc::TryRecvError::Empty)
     );
-    assert_eq!(
-        uplink.automatic_forwarding,
-        AutomaticForwarding::NeverStarted
-    );
+    assert!(!uplink.is_automatic_forwarding_on);
 
     uplink.sent_viewer_consent = build_remote_action_consent(true);
     uplink.note_pane_listening_ports_received(&home, vec![build_test_pane_listening_port(5173)]);
@@ -19750,7 +19689,7 @@ fn a_received_port_set_goes_to_the_worker_only_while_automatic_forwards_are_on()
         panic!("a received set queues one SetDesiredPorts job");
     };
     assert_eq!(desired_ports, vec![build_test_pane_listening_port(5173)]);
-    assert_eq!(uplink.automatic_forwarding, AutomaticForwarding::Running);
+    assert!(uplink.is_automatic_forwarding_on);
 }
 
 #[test]
@@ -19811,9 +19750,14 @@ fn a_pane_forward_start_queues_on_the_worker() {
 #[test]
 fn ending_every_forward_waits_for_the_worker_and_drops_its_queue() {
     let (request_sender, _request_receiver) = mpsc::channel();
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
     let mut uplink = build_test_uplink(request_sender);
     uplink.install_forward_worker(
-        AttachedForwardCarrier::new("127.0.0.1:1".to_string(), "test-fingerprint".to_string()),
+        AttachedForwardCarrier::new(
+            "127.0.0.1:1".to_string(),
+            "test-fingerprint".to_string(),
+            port_lock_directory.path().to_path_buf(),
+        ),
         "desk".to_string(),
     );
 

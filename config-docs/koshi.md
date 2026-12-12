@@ -422,7 +422,9 @@ saved server by its name, or by its address when the saved server has no name.
 `allow-remote-actions` says whether a program in a pane of that server may act
 on the machine of this terminal. `auto-forward-ports` says whether a port a
 program in a pane of that server listens on is forwarded to this machine by
-itself. It acts only with `allow-remote-actions #true`. A terminal on another machine shows a
+itself. It acts only with `allow-remote-actions #true`. If another koshi terminal on
+this machine already forwards the same port, this terminal shows a notice, then
+forwards the port once that terminal lets go of it. A terminal on another machine shows a
 program's notification only when `allow-remote-actions #true` for that server
 and `system-notifications #true` ([`notifications`](#notifications)) are both
 set. A terminal on the session machine needs `system-notifications #true`

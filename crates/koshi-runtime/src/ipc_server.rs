@@ -1617,11 +1617,10 @@ fn serve_connection(
             // a placement preview target, a local input mode report, a
             // consent change, a terminal focus report, a placement confirm, a
             // ping, an attach answer receipt, a paint report, a viewer action
-            // answer, a forward start answer, a report of stopped automatic
-            // forwards and a download decline belong on an attached client's
-            // connection, which the `Attach` arm above hands to
-            // `stream_events`. On this control path they name no client and
-            // close the connection.
+            // answer, a forward start answer and a download decline belong on
+            // an attached client's connection, which the `Attach` arm above
+            // hands to `stream_events`. On this control path they name no
+            // client and close the connection.
             IpcRequestKind::Keyboard { .. }
             | IpcRequestKind::Resize { .. }
             | IpcRequestKind::CellSize { .. }
@@ -1637,7 +1636,6 @@ fn serve_connection(
             | IpcRequestKind::PaintedUpdate { .. }
             | IpcRequestKind::ClientActionAnswer { .. }
             | IpcRequestKind::ForwardStartAnswer { .. }
-            | IpcRequestKind::AutomaticForwardsStopped
             | IpcRequestKind::DeclineDownload { .. } => return,
             IpcRequestKind::OfferDownload {
                 download_id,
@@ -2620,9 +2618,6 @@ fn stream_events(
                 forward_start_request_id,
                 outcome,
             },
-            IpcRequestKind::AutomaticForwardsStopped => {
-                RuntimeEvent::AutomaticForwardsStopped { client_id }
-            }
             IpcRequestKind::DeclineDownload {
                 download_id,
                 receive_failure,

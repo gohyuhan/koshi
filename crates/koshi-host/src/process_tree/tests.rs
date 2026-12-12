@@ -91,6 +91,49 @@ fn wait_for_process_record(process_id: u32) -> ProcessRecord {
 }
 
 #[test]
+fn waiting_for_a_process_end_returns_once_the_process_is_killed() {
+    let mut child_guard = ChildGuard {
+        child: spawn_long_running_child(),
+    };
+    let child_record = wait_for_process_record(child_guard.child.id());
+    let (ended_sender, ended_receiver) = std::sync::mpsc::channel();
+    let waited_record = child_record.clone();
+    std::thread::spawn(move || {
+        let _ = ended_sender.send(
+            wait_for_process_end(waited_record.process_id, waited_record.started_at)
+                .map_err(|wait_error| wait_error.to_string()),
+        );
+    });
+    assert_eq!(
+        ended_receiver.recv_timeout(Duration::from_millis(500)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "the wait holds while the process runs"
+    );
+
+    child_guard.child.kill().expect("kill the child");
+
+    assert_eq!(
+        ended_receiver.recv_timeout(Duration::from_secs(15)),
+        Ok(Ok(())),
+        "the wait returns once the process ended"
+    );
+}
+
+#[test]
+fn waiting_for_a_process_that_started_at_another_time_returns_at_once() {
+    let this_process_record = wait_for_process_record(std::process::id());
+    let other_start = this_process_record.started_at + Duration::from_secs(1);
+    let wait_started_at = Instant::now();
+
+    assert_eq!(
+        wait_for_process_end(this_process_record.process_id, other_start)
+            .map_err(|wait_error| wait_error.to_string()),
+        Ok(())
+    );
+    assert!(wait_started_at.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
 fn is_koshi_executable_name_accepts_koshi_koshi_exe_and_its_backup_names() {
     let name_checks = [
         ("koshi", true),

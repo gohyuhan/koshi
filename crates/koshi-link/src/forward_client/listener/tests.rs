@@ -30,6 +30,7 @@ fn hold_viewer_forward(
             port: 5173,
         },
         bound_listener,
+        None,
     );
     bound_listen_end
 }
@@ -95,6 +96,7 @@ fn a_stop_takes_only_the_listener_on_the_named_listen_end() {
             host: "127.0.0.1".to_string(),
             port: 5173,
         },
+        None,
         None,
     );
 

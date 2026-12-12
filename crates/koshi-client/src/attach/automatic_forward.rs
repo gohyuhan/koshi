@@ -36,6 +36,9 @@ pub(super) enum AutomaticForwardTrigger {
     /// The wait after a transport failure ran out while the attach link
     /// stands. Ports that failed on the link start again.
     LinkRetryDue,
+    /// Another koshi forward on this machine let go of a port this
+    /// terminal was refused. That port starts again.
+    PortReleased,
 }
 
 impl AutomaticForwardTrigger {
@@ -99,6 +102,9 @@ pub(super) struct AutomaticForwardBook {
     /// Desired ports whose automatic forward the router ended. Each one
     /// starts again only after it leaves the desired set and comes back.
     ended_ports: BTreeSet<u16>,
+    /// Refused ports whose holder let go since the last plan. The next
+    /// plan starts each one again, whatever its trigger.
+    released_refused_ports: BTreeSet<u16>,
     /// The ports the last plan starts that the start walk did not take
     /// yet, in port order.
     queued_start_ports: VecDeque<PaneListeningPort>,
@@ -118,6 +124,7 @@ impl AutomaticForwardBook {
             refused_ports: BTreeSet::new(),
             link_failed_ports: BTreeSet::new(),
             ended_ports: BTreeSet::new(),
+            released_refused_ports: BTreeSet::new(),
             queued_start_ports: VecDeque::new(),
             has_posted_cap_notice: false,
         }
@@ -183,9 +190,10 @@ impl AutomaticForwardBook {
     ///    or program changed takes the new labels.
     /// 3. Each desired port is queued for the start walk, in port order,
     ///    unless a held listen end other than a closing one listens on its
-    ///    port, it is marked ended, or it is refused or link-failed and
+    ///    port, it is marked ended, it is refused and neither `trigger` nor
+    ///    a release of its holder starts it again, or it is link-failed and
     ///    `trigger` does not start it again. The queue replaces the one
-    ///    before.
+    ///    before, and the releases are forgotten.
     pub(super) fn plan_reconcile(
         &mut self,
         held_listen_ends: &[ForwardListenEnd],
@@ -224,7 +232,10 @@ impl AutomaticForwardBook {
             if held_ports.contains(port) || self.ended_ports.contains(port) {
                 continue;
             }
-            if self.refused_ports.contains(port) && !should_retry_refused {
+            if self.refused_ports.contains(port)
+                && !should_retry_refused
+                && !self.released_refused_ports.contains(port)
+            {
                 continue;
             }
             if self.link_failed_ports.contains(port) && !should_retry_link_failed {
@@ -232,7 +243,17 @@ impl AutomaticForwardBook {
             }
             self.queued_start_ports.push_back(desired_port.clone());
         }
+        self.released_refused_ports.clear();
         closing_ports
+    }
+
+    /// Note that another koshi forward on this machine let go of `port`.
+    /// A refused port starts again at the next plan; any other port changes
+    /// nothing.
+    pub(super) fn note_forward_port_released(&mut self, port: u16) {
+        if self.refused_ports.contains(&port) {
+            self.released_refused_ports.insert(port);
+        }
     }
 
     /// Take the next step of the start walk. The walk takes the queued
@@ -340,6 +361,30 @@ impl AutomaticForwardBook {
         Some(ForwardNotice {
             severity: NotificationSeverity::Warning,
             text,
+        })
+    }
+
+    /// Note that the lock of `refused_port`'s loopback port could not be
+    /// taken, with `failure_text`: the port is marked refused. Returns the
+    /// notice when the port is not marked refused yet, and `None` when it
+    /// is. Example: `desk's port 5173 is not forwarded: the lock of
+    /// localhost:5173 could not be taken: Permission denied (os error 13)`.
+    pub(super) fn note_forward_lock_failed(
+        &mut self,
+        refused_port: &PaneListeningPort,
+        failure_text: &str,
+    ) -> Option<ForwardNotice> {
+        let port = refused_port.port;
+        self.link_failed_ports.remove(&port);
+        if !self.refused_ports.insert(port) {
+            return None;
+        }
+        Some(ForwardNotice {
+            severity: NotificationSeverity::Warning,
+            text: format!(
+                "{}'s port {port} is not forwarded: {failure_text}",
+                self.server_label
+            ),
         })
     }
 
