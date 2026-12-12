@@ -151,12 +151,18 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 ///
 /// - `ForwardHello` opens a forward connection: it names the remote
 ///   protocol versions, a forward credential, and, on a return dial, the
-///   resume token of the last `ForwardAdmitted` with the written byte
-///   count of each stream the client still holds.
+///   resume token of the last `ForwardAdmitted` with the client's stream
+///   resume: the written and received byte counts of each stream the
+///   client still holds, whether that stream stands open, and the highest
+///   router stream id the client has seen.
 /// - `ForwardAdmitted` answers a `ForwardHello`: it carries the settled
 ///   remote protocol version, a new resume token, and, when the router took
-///   a returning connection back, the written byte count of each stream it
-///   still holds.
+///   a returning connection back, the router's stream resume in the same
+///   shape, with the highest viewer stream id it has seen.
+/// - A stream open the other side has not answered stays across a dropped
+///   link. A return opens it when the other side lists it as open, and
+///   sends its open again when its id is above the highest id the other
+///   side has seen.
 /// - The frames a forward connection carries after its `ForwardAdmitted`:
 ///   stream open, opened, and refusal frames, window grants, end-of-input
 ///   and reset frames, data frames, and the viewer's `Goodbye`.

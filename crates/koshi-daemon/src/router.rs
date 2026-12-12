@@ -1263,9 +1263,19 @@ impl RemoteState {
             }
         }
         let claim_fresh_engine = || {
-            let fresh_engine =
-                ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
-                    .ok()?;
+            let fresh_engine = match ForwardStreamEngine::try_new(
+                ForwardStreamRole::Router,
+                connect_forward_end,
+            ) {
+                Ok(fresh_engine) => fresh_engine,
+                Err(engine_error) => {
+                    tracing::warn!(
+                        %engine_error,
+                        "a forward connection engine could not be created; the forward is refused"
+                    );
+                    return None;
+                }
+            };
             fresh_engine
                 .claim_link_generation()
                 .map(|claimed_link_generation| (fresh_engine, claimed_link_generation))
@@ -1399,7 +1409,7 @@ impl RemoteState {
                 matches!(
                     &remote_connection.connection_role,
                     RemoteConnectionRole::Forward { forward_engine: live_engine, .. }
-                        if live_engine.is_same_engine_as(forward_engine)
+                        if live_engine == forward_engine
                 )
             });
         is_live || self.forward_registry.away_engine_in_use(forward_engine)
@@ -2212,11 +2222,12 @@ struct BuiltRouterResumeForRestart {
     kept_engines: Vec<ForwardStreamEngine>,
 }
 
-/// Pause, link-end and export every live and away forward connection of
+/// Pause and export every live and away forward connection of
 /// `remote_state` into one resume record that the router process
 /// `reader_process_id` reads, on the dispatcher thread that owns the
-/// registries. This process stands in the record as its writer. A live connection's TLS link shuts after its
-/// pause. A connection whose export fails is closed and dropped with a
+/// registries. The pause ends each connection's link. This process stands
+/// in the record as its writer. A live connection's TLS link shuts after
+/// its pause. A connection whose export fails is closed and dropped with a
 /// warning, and its records leave with it; every other connection stands
 /// paused in the returned engines. Router listeners pause accepting
 /// first, and their sources and pending connections carry with the
@@ -2290,9 +2301,9 @@ fn build_router_resume_for_restart(
     let record_snapshots = remote_state.forward_records.list_records_for_carrying(now);
 
     let mut connection_inputs: Vec<resume_record::RouterResumeConnectionInput> = Vec::new();
-    let mut kept_target_indices: Vec<usize> = Vec::new();
+    let mut connection_index_by_engine: HashMap<ForwardStreamEngine, usize> = HashMap::new();
     let mut kept_engines: Vec<ForwardStreamEngine> = Vec::new();
-    for (target_index, target) in targets.iter().enumerate() {
+    for target in &targets {
         target.engine.pause_stream_socket_io();
         if let Some(tcp_stream) = &target.tcp_stream {
             koshi_ipc::tls::shut_down_tcp_stream(tcp_stream);
@@ -2306,7 +2317,7 @@ fn build_router_resume_for_restart(
                         carried_connection.dropped_stream_ids
                     );
                 }
-                kept_target_indices.push(target_index);
+                connection_index_by_engine.insert(target.engine.clone(), connection_inputs.len());
                 kept_engines.push(target.engine.clone());
                 connection_inputs.push(resume_record::RouterResumeConnectionInput {
                     grant_token_hash: target.grant_token_hash.clone(),
@@ -2327,12 +2338,10 @@ fn build_router_resume_for_restart(
 
     let mut recorded_records: Vec<resume_record::RecordedForwardRecord> = Vec::new();
     for record_snapshot in &record_snapshots {
-        let kept_position = kept_target_indices.iter().position(|target_index| {
-            targets[*target_index]
-                .engine
-                .is_same_engine_as(&record_snapshot.carrier_engine)
-        });
-        let Some(connection_index) = kept_position else {
+        let Some(connection_index) = connection_index_by_engine
+            .get(&record_snapshot.carrier_engine)
+            .copied()
+        else {
             continue;
         };
         recorded_records.push(resume_record::RecordedForwardRecord {
@@ -2349,7 +2358,7 @@ fn build_router_resume_for_restart(
         .iter()
         .map(|record| record.forward_id)
         .collect();
-    let kept_listeners: Vec<crate::forward_service::CarriedRouterListenerInput> = remote_state
+    let carried_router_listeners = remote_state
         .forward_records
         .list_carried_router_listeners(reader_process_id, &kept_record_ids);
 
@@ -2360,7 +2369,7 @@ fn build_router_resume_for_restart(
             remote_state.forward_records.get_next_forward_id(),
             recorded_records,
             connection_inputs,
-            kept_listeners,
+            carried_router_listeners,
         ))),
         kept_engines,
     }

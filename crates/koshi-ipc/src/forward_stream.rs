@@ -15,7 +15,8 @@
 //! back. The sender keeps every byte it read from its socket until the
 //! peer's written count covers it, through a `GrantWindow` frame or the
 //! resume counts. After a dropped link, it sends again from the peer's
-//! received count.
+//! received count. A stream open the peer has not answered stays across a
+//! dropped link: the return opens it, waits on, or sends the open again.
 
 pub mod connect;
 pub mod engine;
@@ -25,9 +26,9 @@ pub mod stream_socket;
 pub use connect::connect_forward_end;
 pub use engine::{
     split_stream_socket, CarriedForwardConnection, CarriedForwardStream, CarriedHeldForward,
-    ExportCarriedConnectionError, ForwardControlAnswer, ForwardControlAskRequest,
-    ForwardLinkEndReason, ForwardStreamEngine, ForwardStreamRole, ImportedCarriedConnection,
-    PrepareResumeError, SplitStreamSocket, StreamOpenRefusal,
+    CarriedStreamOpenState, ExportCarriedConnectionError, ForwardControlAnswer,
+    ForwardControlAskRequest, ForwardLinkEndReason, ForwardStreamEngine, ForwardStreamRole,
+    ImportedCarriedConnection, PrepareResumeError, SplitStreamSocket, StreamOpenRefusal,
 };
 pub use frame::{
     build_forward_data_frame_head, classify_connect_error, decode_forward_data_frame,

@@ -372,14 +372,18 @@ fn every_client_frame_travels_as_these_exact_bytes() {
                 ),
                 forward_return: Some(ForwardReturn {
                     forward_resume_token: ConnectionToken::from_secret("r3TurnToken"),
-                    stream_resume_counts: vec![StreamResumeCount {
-                        stream_id: 7,
-                        written_byte_count: 12345,
-                        received_byte_count: 23456,
-                    }],
+                    stream_resume: StreamResume {
+                        stream_resume_counts: vec![StreamResumeCount {
+                            stream_id: 7,
+                            written_byte_count: 12345,
+                            received_byte_count: 23456,
+                            is_open: true,
+                        }],
+                        highest_seen_peer_stream_id: 8,
+                    },
                 }),
             },
-            r#"{"ForwardHello":{"minimum_remote_version":4,"maximum_remote_version":4,"forward_credential":{"TransferTicket":"k7QxSecret"},"forward_return":{"forward_resume_token":"r3TurnToken","stream_resume_counts":[{"stream_id":7,"written_byte_count":12345,"received_byte_count":23456}]}}}"#,
+            r#"{"ForwardHello":{"minimum_remote_version":4,"maximum_remote_version":4,"forward_credential":{"TransferTicket":"k7QxSecret"},"forward_return":{"forward_resume_token":"r3TurnToken","stream_resume":{"stream_resume_counts":[{"stream_id":7,"written_byte_count":12345,"received_byte_count":23456,"is_open":true}],"highest_seen_peer_stream_id":8}}}}"#,
         ),
     ] {
         assert_eq!(
@@ -463,13 +467,17 @@ fn every_server_frame_travels_as_these_exact_bytes() {
             RemoteServerFrame::ForwardAdmitted {
                 remote_protocol_version: 4,
                 forward_resume_token: ConnectionToken::from_secret("n3wResumeToken"),
-                resumed_streams: Some(vec![StreamResumeCount {
-                    stream_id: 9,
-                    written_byte_count: 67890,
-                    received_byte_count: 78901,
-                }]),
+                resumed_streams: Some(StreamResume {
+                    stream_resume_counts: vec![StreamResumeCount {
+                        stream_id: 9,
+                        written_byte_count: 67890,
+                        received_byte_count: 78901,
+                        is_open: false,
+                    }],
+                    highest_seen_peer_stream_id: 11,
+                }),
             },
-            r#"{"ForwardAdmitted":{"remote_protocol_version":4,"forward_resume_token":"n3wResumeToken","resumed_streams":[{"stream_id":9,"written_byte_count":67890,"received_byte_count":78901}]}}"#,
+            r#"{"ForwardAdmitted":{"remote_protocol_version":4,"forward_resume_token":"n3wResumeToken","resumed_streams":{"stream_resume_counts":[{"stream_id":9,"written_byte_count":67890,"received_byte_count":78901,"is_open":false}],"highest_seen_peer_stream_id":11}}}"#,
         ),
     ] {
         assert_eq!(
@@ -738,20 +746,24 @@ fn a_forward_hello_with_256_stream_counts_fits_the_hello_cap() {
         )),
         forward_return: Some(ForwardReturn {
             forward_resume_token: ConnectionToken::from_secret("7f".repeat(32)),
-            stream_resume_counts: (0..256)
-                .map(|stream_index| StreamResumeCount {
-                    stream_id: u32::MAX - stream_index,
-                    written_byte_count: u64::MAX - u64::from(stream_index),
-                    received_byte_count: u64::MAX - u64::from(stream_index),
-                })
-                .collect(),
+            stream_resume: StreamResume {
+                stream_resume_counts: (0..256)
+                    .map(|stream_index| StreamResumeCount {
+                        stream_id: u32::MAX - stream_index,
+                        written_byte_count: u64::MAX - u64::from(stream_index),
+                        received_byte_count: u64::MAX - u64::from(stream_index),
+                        is_open: false,
+                    })
+                    .collect(),
+                highest_seen_peer_stream_id: u32::MAX,
+            },
         }),
     };
 
     let largest_forward_hello_payload_byte_count =
         build_framed_remote_client_frame(&largest_forward_hello_frame).len() as u32 - 4;
 
-    assert_eq!(largest_forward_hello_payload_byte_count, 28488);
+    assert_eq!(largest_forward_hello_payload_byte_count, 32643);
     assert!(
         largest_forward_hello_payload_byte_count < REMOTE_HELLO_MAX_BYTE_COUNT,
         "the largest forward hello of {largest_forward_hello_payload_byte_count} bytes fits the {REMOTE_HELLO_MAX_BYTE_COUNT}-byte cap"

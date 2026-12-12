@@ -477,10 +477,13 @@ impl CarriedSocket {
     }
 
     /// Wrap this socket as a connected stream socket, validating a Unix
-    /// descriptor before taking it. A descriptor that fails
-    /// validation is closed. A wrapped Unix descriptor takes close-on-exec
-    /// back. On Windows the protocol information is consumed once, here,
-    /// into a socket that child processes do not inherit.
+    /// descriptor before taking it. A Unix descriptor that fails
+    /// validation, or that names a listener, is closed when `fstat` reads
+    /// it as a socket; a descriptor that is not open, or that names another
+    /// kind of file, stays as it is. A Windows listener socket is closed.
+    /// A wrapped Unix descriptor takes close-on-exec back. On Windows the
+    /// protocol information is consumed once, here, into a socket that
+    /// child processes do not inherit.
     ///
     /// # Errors
     /// [`io::ErrorKind::InvalidInput`] when this socket names a listener,
@@ -495,7 +498,8 @@ impl CarriedSocket {
                     descriptor,
                     socket_kind,
                 } => (*descriptor, *socket_kind),
-                CarriedSocket::UnixListener { .. } => {
+                CarriedSocket::UnixListener { descriptor, .. } => {
+                    close_descriptor_if_socket(*descriptor);
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "a listener descriptor cannot wrap as a stream",
@@ -504,7 +508,12 @@ impl CarriedSocket {
                 #[cfg(windows)]
                 _ => unreachable!(),
             };
-            validate_unix_carried_descriptor(descriptor, socket_kind, false)?;
+            if let Err(validation_error) =
+                validate_unix_carried_descriptor(descriptor, socket_kind, false)
+            {
+                close_descriptor_if_socket(descriptor);
+                return Err(validation_error);
+            }
             let stream_socket = match socket_kind {
                 CarriedSocketKind::Tcp => StreamSocket::Tcp(
                     // SAFETY: validation proved `descriptor` is an open
@@ -524,17 +533,28 @@ impl CarriedSocket {
         }
         #[cfg(windows)]
         {
+            let is_listener = matches!(
+                &self,
+                CarriedSocket::WindowsTcp {
+                    is_listener: true,
+                    ..
+                } | CarriedSocket::WindowsPipe {
+                    is_listener: true,
+                    ..
+                }
+            );
+            if is_listener {
+                close_carried_socket(&self);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a listener socket cannot wrap as a stream",
+                ));
+            }
             match self {
                 CarriedSocket::WindowsTcp {
                     protocol_info_bytes_base64,
-                    is_listener,
+                    ..
                 } => {
-                    if is_listener {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "a listener socket cannot wrap as a stream",
-                        ));
-                    }
                     let protocol_info_bytes = decode_carried_bytes(&protocol_info_bytes_base64)?;
                     let socket_value =
                         windows_tcp_socket_from_protocol_info_bytes(&protocol_info_bytes)?;
@@ -544,17 +564,7 @@ impl CarriedSocket {
                         std::os::windows::io::FromRawSocket::from_raw_socket(socket_value)
                     }))
                 }
-                CarriedSocket::WindowsPipe {
-                    handle_value,
-                    is_listener,
-                    ..
-                } => {
-                    if is_listener {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "a listener pipe cannot wrap as a stream",
-                        ));
-                    }
+                CarriedSocket::WindowsPipe { handle_value, .. } => {
                     // SAFETY: `handle_value` is a pipe handle duplicated
                     // into this process for this record; wrapping takes
                     // its ownership.
@@ -625,6 +635,22 @@ pub fn close_carried_socket(carried_socket: &CarriedSocket) {
     }
 }
 
+/// Close `descriptor` when `fstat` reads it as a socket. A descriptor that
+/// is not open, or that names another kind of file, stays as it is.
+#[cfg(unix)]
+pub(crate) fn close_descriptor_if_socket(descriptor: i32) {
+    // SAFETY: an all-zero `stat` is valid; `fstat` fills it for an open
+    // descriptor and writes nothing on failure.
+    let mut descriptor_stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `descriptor_stat` is a writable `stat` that lives for the call.
+    if unsafe { libc::fstat(descriptor, &mut descriptor_stat) } != 0 {
+        return;
+    }
+    if is_socket_file_mode(descriptor_stat.st_mode) {
+        close_descriptor(descriptor);
+    }
+}
+
 /// Close one Unix descriptor. A failure is ignored: the descriptor is
 /// gone or was never open, and no caller can act on the difference.
 #[cfg(unix)]
@@ -643,7 +669,7 @@ fn close_descriptor(descriptor: i32) {
 /// # Errors
 /// [`io::ErrorKind::InvalidInput`] naming the failed check, or the OS
 /// failure of the check itself. The descriptor stays open on return; the
-/// caller closes it.
+/// caller closes it with [`close_descriptor_if_socket`].
 #[cfg(unix)]
 pub(crate) fn validate_unix_carried_descriptor(
     descriptor: i32,

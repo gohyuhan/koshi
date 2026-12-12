@@ -2,11 +2,15 @@
 //! its own process image, in `router.resume` in the runtime directory.
 //!
 //! The file is an envelope that always parses even when its body does not:
-//! the format number, the writing process id and its start time, every
-//! carried socket, and the body as raw JSON text. The reader checks the
-//! envelope first: the writer process id and start time must name the
-//! reading process. The descriptor numbers in the envelope are then this
-//! process's own inherited descriptors. The reader deletes the file
+//! the format number, the reading and the writing process ids with their
+//! start times, every carried socket, and the body as raw JSON text. On
+//! Unix the reader and the writer are one process across the exec. On
+//! Windows the reader is the next router the writer spawned, and it waits
+//! for the writer to exit. The reader checks the envelope first: the
+//! reader process id and start time must name the reading process. The socket values in
+//! the envelope are then this process's own: inherited descriptors on Unix,
+//! where the reader and the writer are one process across the exec, and
+//! duplicated handles and protocol information on Windows. The reader deletes the file
 //! whatever the outcome, and only then decodes the body. A body that
 //! cannot be read, a format this build does not read, or an import that
 //! fails closes every carried socket the envelope lists and starts the
@@ -23,7 +27,8 @@ use koshi_ipc::forward_listen::{
 };
 use koshi_ipc::forward_stream::{
     CarriedForwardConnection, CarriedForwardStream, CarriedHeldForward, CarriedSocket,
-    ForwardConnectEnd, ForwardDirection, ForwardListenEnd, ForwardStreamEngine, ForwardStreamRole,
+    CarriedStreamOpenState, ForwardConnectEnd, ForwardDirection, ForwardListenEnd,
+    ForwardStreamEngine, ForwardStreamRole,
 };
 use koshi_ipc::remote_tokens::{TokenScope, TokenStore};
 use serde::{Deserialize, Serialize};
@@ -31,7 +36,7 @@ use serde_json::value::RawValue;
 
 use crate::forward_service::{
     connect_forward_end, spawn_router_accept_threads_from_sources, AwayForwardConnection,
-    CarriedRouterListenerInput, ForwardConnectionRegistry, ForwardRecord, ForwardRecordRegistry,
+    CarriedRouterListeners, ForwardConnectionRegistry, ForwardRecord, ForwardRecordRegistry,
     RouterListenerShared,
 };
 
@@ -178,15 +183,15 @@ pub(super) struct RecordedHeldForward {
     pub(super) connect_end: Option<ForwardConnectEnd>,
 }
 
-/// One open stream as the record carries it.
+/// One stream as the record carries it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct RecordedCarriedStream {
     /// The stream identifier.
     pub(super) stream_id: u32,
     /// The forward record the stream belongs to.
     pub(super) forward_id: u64,
-    /// The stream's socket, by index into the envelope's carried sockets.
-    pub(super) socket_index: usize,
+    /// Where the stream stands in its open, with its socket.
+    pub(super) open_state: RecordedStreamOpenState,
     /// Bytes read from the socket and not yet covered by the peer's
     /// grant, base64.
     pub(super) kept_bytes_base64: String,
@@ -207,6 +212,25 @@ pub(super) struct RecordedCarriedStream {
     pub(super) peer_end_byte_count: Option<u64>,
     /// The socket write half shut down at the peer end count.
     pub(super) has_delivered_end: bool,
+}
+
+/// Where one recorded stream stands in its open. A socket is named by its
+/// index into the envelope's carried sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum RecordedStreamOpenState {
+    /// This router opened the stream, and the viewer's answer is pending.
+    PendingOpen {
+        /// The stream's socket.
+        socket_index: usize,
+    },
+    /// The viewer opened the stream, and this router's connect is pending:
+    /// the reading router connects it again. No socket.
+    Connecting,
+    /// Both ends of the stream are connected.
+    Open {
+        /// The stream's socket.
+        socket_index: usize,
+    },
 }
 
 /// One router listener as the record carries it.
@@ -328,7 +352,9 @@ pub(super) fn write_router_resume_file(
 
 /// Assemble the record file from exported connections, record rows and
 /// carried listeners. Socket indices are assigned here, streams first,
-/// then listeners and their pending connections.
+/// then listeners and their pending connections. The abandoned sockets of
+/// `carried_router_listeners` come last, named by no stream or listener:
+/// the reading process closes them.
 #[must_use]
 pub(super) fn build_router_resume_file(
     reader_process: RouterProcessIdentity,
@@ -336,7 +362,7 @@ pub(super) fn build_router_resume_file(
     next_forward_id: u64,
     records: Vec<RecordedForwardRecord>,
     connections: Vec<RouterResumeConnectionInput>,
-    listeners: Vec<CarriedRouterListenerInput>,
+    carried_router_listeners: CarriedRouterListeners,
 ) -> RouterResumeFile {
     let mut carried_sockets: Vec<CarriedSocket> = Vec::new();
     let mut recorded_connections: Vec<RecordedForwardConnection> =
@@ -345,12 +371,25 @@ pub(super) fn build_router_resume_file(
         let carried = connection.carried;
         let mut recorded_streams = Vec::with_capacity(carried.streams.len());
         for stream in carried.streams {
-            let socket_index = carried_sockets.len();
-            carried_sockets.push(stream.socket);
+            let open_state = match stream.open_state {
+                CarriedStreamOpenState::PendingOpen { socket } => {
+                    carried_sockets.push(socket);
+                    RecordedStreamOpenState::PendingOpen {
+                        socket_index: carried_sockets.len() - 1,
+                    }
+                }
+                CarriedStreamOpenState::Open { socket } => {
+                    carried_sockets.push(socket);
+                    RecordedStreamOpenState::Open {
+                        socket_index: carried_sockets.len() - 1,
+                    }
+                }
+                CarriedStreamOpenState::Connecting => RecordedStreamOpenState::Connecting,
+            };
             recorded_streams.push(RecordedCarriedStream {
                 stream_id: stream.stream_id,
                 forward_id: stream.forward_id,
-                socket_index,
+                open_state,
                 kept_bytes_base64: stream.kept_bytes_base64,
                 granted_byte_count: stream.granted_byte_count,
                 read_byte_count: stream.read_byte_count,
@@ -388,7 +427,7 @@ pub(super) fn build_router_resume_file(
         });
     }
     let mut recorded_listeners: Vec<RecordedRouterListener> = Vec::new();
-    for listener_input in listeners {
+    for listener_input in carried_router_listeners.listeners {
         let mut socket_indices: Vec<usize> = Vec::new();
         for carried_socket in listener_input.listener_sockets {
             socket_indices.push(carried_sockets.len());
@@ -407,6 +446,7 @@ pub(super) fn build_router_resume_file(
             });
         }
     }
+    carried_sockets.extend(carried_router_listeners.abandoned_sockets);
     RouterResumeFile {
         format: ROUTER_RESUME_FORMAT.maximum_version,
         reader_process_id: reader_process.process_id,
@@ -598,9 +638,18 @@ pub(super) fn rebuild_registries_from_resume(
         }
         let mut carried_streams: Vec<CarriedForwardStream> = Vec::new();
         for recorded_stream in &recorded_connection.streams {
-            let Some(carried_socket) =
-                take_carried_socket(&mut carried_sockets, recorded_stream.socket_index)
-            else {
+            let open_state = match recorded_stream.open_state {
+                RecordedStreamOpenState::PendingOpen { socket_index } => {
+                    take_carried_socket(&mut carried_sockets, socket_index)
+                        .map(|socket| CarriedStreamOpenState::PendingOpen { socket })
+                }
+                RecordedStreamOpenState::Open { socket_index } => {
+                    take_carried_socket(&mut carried_sockets, socket_index)
+                        .map(|socket| CarriedStreamOpenState::Open { socket })
+                }
+                RecordedStreamOpenState::Connecting => Some(CarriedStreamOpenState::Connecting),
+            };
+            let Some(open_state) = open_state else {
                 tracing::warn!(
                     "a carried stream {} of forward {} names no socket; the stream is dropped",
                     recorded_stream.stream_id,
@@ -620,7 +669,7 @@ pub(super) fn rebuild_registries_from_resume(
                 last_granted_byte_count: recorded_stream.last_granted_byte_count,
                 peer_end_byte_count: recorded_stream.peer_end_byte_count,
                 has_delivered_end: recorded_stream.has_delivered_end,
-                socket: carried_socket,
+                open_state,
             });
         }
         let carried_connection = CarriedForwardConnection {
@@ -689,17 +738,17 @@ pub(super) fn rebuild_registries_from_resume(
             listener_by_forward_id.get(&recorded_record.forward_id)
         {
             let mut listener_sockets: Vec<CarriedSocket> = Vec::new();
-            let mut all_sockets_taken = true;
+            let mut has_taken_all_sockets = true;
             for socket_index in &recorded_listener.socket_indices {
                 match take_carried_socket(&mut carried_sockets, *socket_index) {
                     Some(carried_socket) => listener_sockets.push(carried_socket),
                     None => {
-                        all_sockets_taken = false;
+                        has_taken_all_sockets = false;
                         break;
                     }
                 }
             }
-            if !all_sockets_taken {
+            if !has_taken_all_sockets {
                 tracing::warn!(
                     "a carried listener of forward {} names no socket; the record is dropped",
                     recorded_record.forward_id

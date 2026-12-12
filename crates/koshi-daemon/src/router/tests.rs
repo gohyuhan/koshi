@@ -10724,7 +10724,7 @@ fn a_return_with_a_token_no_entry_holds_is_a_first_dial() {
             ForwardCredential::GrantSecret(granted_token),
             Some(ForwardReturn {
                 forward_resume_token: unmatched_token,
-                stream_resume_counts: Vec::new(),
+                stream_resume: koshi_ipc::remote_wire::StreamResume::default(),
             }),
             build_forward_admission_stream(),
         )
@@ -10760,16 +10760,14 @@ fn a_return_with_an_away_token_takes_that_engine_back() {
             ForwardCredential::GrantSecret(granted_token),
             Some(ForwardReturn {
                 forward_resume_token: resume_token,
-                stream_resume_counts: Vec::new(),
+                stream_resume: koshi_ipc::remote_wire::StreamResume::default(),
             }),
             build_forward_admission_stream(),
         )
         .expect("the return admits");
 
     assert!(forward_admission.has_matching_resume_entry);
-    assert!(forward_admission
-        .forward_engine
-        .is_same_engine_as(&away_engine));
+    assert!(forward_admission.forward_engine == away_engine);
     let registered_connection = &remote_state.admitted_remote_connections[0];
     assert!(matches!(
         &registered_connection.connection_role,
@@ -10925,7 +10923,7 @@ fn admit_forward_with_return(
             ForwardCredential::GrantSecret(granted_token.clone()),
             presented_resume_token.map(|forward_resume_token| ForwardReturn {
                 forward_resume_token,
-                stream_resume_counts: Vec::new(),
+                stream_resume: koshi_ipc::remote_wire::StreamResume::default(),
             }),
             build_forward_admission_stream(),
         )
@@ -10957,7 +10955,7 @@ fn a_resume_token_presented_twice_with_lost_answers_still_takes_the_engine_back(
         Some(first_resume_token.clone()),
     );
     assert!(second_admission.has_matching_resume_entry);
-    assert!(second_admission.forward_engine.is_same_engine_as(&engine));
+    assert!(second_admission.forward_engine == engine);
     remote_state.handle_forward_connection_ended(
         second_admission.remote_connection_id,
         second_admission.forward_engine.clone(),
@@ -10972,7 +10970,7 @@ fn a_resume_token_presented_twice_with_lost_answers_still_takes_the_engine_back(
         Some(first_resume_token.clone()),
     );
     assert!(third_admission.has_matching_resume_entry);
-    assert!(third_admission.forward_engine.is_same_engine_as(&engine));
+    assert!(third_admission.forward_engine == engine);
     remote_state.handle_forward_connection_ended(
         third_admission.remote_connection_id,
         third_admission.forward_engine.clone(),
@@ -10987,7 +10985,7 @@ fn a_resume_token_presented_twice_with_lost_answers_still_takes_the_engine_back(
         Some(first_resume_token),
     );
     assert!(fourth_admission.has_matching_resume_entry);
-    assert!(fourth_admission.forward_engine.is_same_engine_as(&engine));
+    assert!(fourth_admission.forward_engine == engine);
 }
 
 #[test]
@@ -11075,9 +11073,7 @@ fn a_closed_matched_away_engine_admits_with_a_fresh_engine_as_a_first_dial() {
     );
 
     assert!(!forward_admission.has_matching_resume_entry);
-    assert!(!forward_admission
-        .forward_engine
-        .is_same_engine_as(&closed_engine));
+    assert!(forward_admission.forward_engine != closed_engine);
     let registered_connection = &remote_state.admitted_remote_connections[0];
     assert!(matches!(
         &registered_connection.connection_role,
@@ -11144,7 +11140,7 @@ fn the_record_round_trips_registries() {
         10,
         records,
         vec![build_record_test_connection_input()],
-        Vec::new(),
+        crate::forward_service::CarriedRouterListeners::default(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let outcome = resume_record::read_router_resume_record(&record_path).outcome;
@@ -11177,9 +11173,7 @@ fn the_record_round_trips_registries() {
     assert_eq!(record_rows.len(), 1);
     assert_eq!(record_rows[0].forward_id, 7);
     assert_eq!(record_rows[0].away_elapsed_ms, 5_000);
-    assert!(record_rows[0]
-        .carrier_engine
-        .is_same_engine_as(&away_connections[0].engine));
+    assert!(record_rows[0].carrier_engine == away_connections[0].engine);
     assert_eq!(forward_records.get_next_forward_id(), 10);
 }
 
@@ -11210,7 +11204,7 @@ fn a_router_listen_record_that_carries_no_listener_is_dropped() {
         10,
         records,
         vec![build_record_test_connection_input()],
-        Vec::new(),
+        crate::forward_service::CarriedRouterListeners::default(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let resume_record::RouterResumeReadOutcome::Parsed(parsed) =
@@ -11276,12 +11270,9 @@ fn a_record_of_another_process_is_deleted_and_touches_no_descriptor() {
     use std::os::fd::AsRawFd;
     let runtime_directory = build_test_runtime_directory();
     let record_path = resolve_router_resume_record_path(runtime_directory.path());
-    let (sentinel_stream, _peer_stream) =
+    let (mut sentinel_stream, mut peer_stream) =
         std::os::unix::net::UnixStream::pair().expect("the sentinel pair");
     let sentinel_descriptor = sentinel_stream.as_raw_fd();
-    // SAFETY: `F_GETFD` reads no memory.
-    let flags_before = unsafe { libc::fcntl(sentinel_descriptor, libc::F_GETFD) };
-    assert_ne!(flags_before, -1, "the sentinel descriptor stands open");
 
     let mut connection_input = build_record_test_connection_input();
     connection_input
@@ -11299,9 +11290,11 @@ fn a_record_of_another_process_is_deleted_and_touches_no_descriptor() {
             last_granted_byte_count: 0,
             peer_end_byte_count: None,
             has_delivered_end: false,
-            socket: koshi_ipc::forward_stream::CarriedSocket::UnixStream {
-                descriptor: sentinel_descriptor,
-                socket_kind: koshi_ipc::forward_stream::CarriedSocketKind::Unix,
+            open_state: koshi_ipc::forward_stream::CarriedStreamOpenState::Open {
+                socket: koshi_ipc::forward_stream::CarriedSocket::UnixStream {
+                    descriptor: sentinel_descriptor,
+                    socket_kind: koshi_ipc::forward_stream::CarriedSocketKind::Unix,
+                },
             },
         });
     let other_process_id = std::process::id().wrapping_add(1);
@@ -11316,7 +11309,7 @@ fn a_record_of_another_process_is_deleted_and_touches_no_descriptor() {
         10,
         Vec::new(),
         vec![connection_input],
-        Vec::new(),
+        crate::forward_service::CarriedRouterListeners::default(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
 
@@ -11326,21 +11319,21 @@ fn a_record_of_another_process_is_deleted_and_touches_no_descriptor() {
         resume_record::RouterResumeReadOutcome::Rejected
     ));
     assert!(!record_path.exists(), "the stale record is deleted");
-    // SAFETY: `F_GETFD` reads no memory.
-    let flags_after = unsafe { libc::fcntl(sentinel_descriptor, libc::F_GETFD) };
-    assert_ne!(flags_after, -1, "the sentinel descriptor was never touched");
-    std::mem::forget(sentinel_stream);
+    assert_stream_still_open(&mut sentinel_stream, &mut peer_stream);
 }
 
 #[cfg(unix)]
 #[test]
 fn a_record_whose_body_cannot_be_read_closes_every_carried_socket() {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::IntoRawFd;
     let runtime_directory = build_test_runtime_directory();
     let record_path = resolve_router_resume_record_path(runtime_directory.path());
-    let (carried_stream, _peer_stream) =
+    let (carried_stream, mut peer_stream) =
         std::os::unix::net::UnixStream::pair().expect("the carried pair");
-    let carried_descriptor = carried_stream.as_raw_fd();
+    peer_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set the read timeout");
+    let carried_descriptor = carried_stream.into_raw_fd();
     let own_start_millis =
         resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
     let record_text = format!(
@@ -11355,10 +11348,7 @@ fn a_record_whose_body_cannot_be_read_closes_every_carried_socket() {
         resume_record::RouterResumeReadOutcome::Rejected
     ));
     assert!(!record_path.exists(), "the unreadable record is deleted");
-    // SAFETY: `F_GETFD` reports a closed descriptor as -1.
-    let flags_after = unsafe { libc::fcntl(carried_descriptor, libc::F_GETFD) };
-    assert_eq!(flags_after, -1, "the carried descriptor is closed");
-    std::mem::forget(carried_stream);
+    assert_peer_end_closed(&mut peer_stream);
 }
 
 #[cfg(unix)]
@@ -11552,7 +11542,7 @@ fn a_restart_keeps_every_carried_connection_of_one_grant() {
         (0..carried_connection_count)
             .map(|_| build_record_test_connection_input())
             .collect(),
-        Vec::new(),
+        crate::forward_service::CarriedRouterListeners::default(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let resume_record::RouterResumeReadOutcome::Parsed(parsed) =
@@ -11624,7 +11614,7 @@ fn write_and_read_simple_record(
             connection_index: 0,
         }],
         vec![build_record_test_connection_input()],
-        Vec::new(),
+        crate::forward_service::CarriedRouterListeners::default(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let outcome = resume_record::read_router_resume_record(&record_path).outcome;
@@ -11674,7 +11664,7 @@ fn a_record_whose_start_time_differs_is_deleted_and_touches_no_descriptor() {
     use std::os::fd::AsRawFd;
     let runtime_directory = build_test_runtime_directory();
     let record_path = resolve_router_resume_record_path(runtime_directory.path());
-    let (sentinel_stream, _peer_stream) =
+    let (mut sentinel_stream, mut peer_stream) =
         std::os::unix::net::UnixStream::pair().expect("the sentinel pair");
     let sentinel_descriptor = sentinel_stream.as_raw_fd();
     let own_start_millis =
@@ -11695,9 +11685,11 @@ fn a_record_whose_start_time_differs_is_deleted_and_touches_no_descriptor() {
             last_granted_byte_count: 0,
             peer_end_byte_count: None,
             has_delivered_end: false,
-            socket: koshi_ipc::forward_stream::CarriedSocket::UnixStream {
-                descriptor: sentinel_descriptor,
-                socket_kind: koshi_ipc::forward_stream::CarriedSocketKind::Unix,
+            open_state: koshi_ipc::forward_stream::CarriedStreamOpenState::Open {
+                socket: koshi_ipc::forward_stream::CarriedSocket::UnixStream {
+                    descriptor: sentinel_descriptor,
+                    socket_kind: koshi_ipc::forward_stream::CarriedSocketKind::Unix,
+                },
             },
         });
     let file = resume_record::build_router_resume_file(
@@ -11710,7 +11702,7 @@ fn a_record_whose_start_time_differs_is_deleted_and_touches_no_descriptor() {
         10,
         Vec::new(),
         vec![connection_input],
-        Vec::new(),
+        crate::forward_service::CarriedRouterListeners::default(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let outcome = resume_record::read_router_resume_record(&record_path).outcome;
@@ -11719,16 +11711,14 @@ fn a_record_whose_start_time_differs_is_deleted_and_touches_no_descriptor() {
         resume_record::RouterResumeReadOutcome::Rejected
     ));
     assert!(!record_path.exists(), "the stale-start record is deleted");
-    // SAFETY: `F_GETFD` reads no memory.
-    let flags_after = unsafe { libc::fcntl(sentinel_descriptor, libc::F_GETFD) };
-    assert_ne!(flags_after, -1, "the sentinel descriptor was never touched");
-    std::mem::forget(sentinel_stream);
+    assert_stream_still_open(&mut sentinel_stream, &mut peer_stream);
 }
 
 #[cfg(unix)]
 #[test]
 fn a_record_naming_a_regular_file_leaves_it_open() {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
     let runtime_directory = build_test_runtime_directory();
     let record_path = resolve_router_resume_record_path(runtime_directory.path());
     let regular_file = std::fs::File::create(runtime_directory.path().join("regular-file"))
@@ -11761,7 +11751,7 @@ fn a_record_naming_a_regular_file_leaves_it_open() {
                 "streams": [{
                     "stream_id": 1,
                     "forward_id": 7,
-                    "socket_index": 0,
+                    "open_state": {"Open": {"socket_index": 0}},
                     "kept_bytes_base64": "",
                     "granted_byte_count": 0,
                     "read_byte_count": 0,
@@ -11789,10 +11779,14 @@ fn a_record_naming_a_regular_file_leaves_it_open() {
         Some(&token_store_path),
     );
     assert_eq!(forward_registry.list_away_connections().len(), 1);
-    // SAFETY: `F_GETFD` reads no memory.
-    let flags_after = unsafe { libc::fcntl(regular_descriptor, libc::F_GETFD) };
-    assert_ne!(
-        flags_after, -1,
+    let open_file_metadata = regular_file
+        .metadata()
+        .expect("the regular file stays open");
+    let path_metadata = std::fs::metadata(runtime_directory.path().join("regular-file"))
+        .expect("the regular file exists");
+    assert_eq!(
+        (open_file_metadata.dev(), open_file_metadata.ino()),
+        (path_metadata.dev(), path_metadata.ino()),
         "a descriptor that fails validation is not closed"
     );
 }
@@ -11800,12 +11794,15 @@ fn a_record_naming_a_regular_file_leaves_it_open() {
 #[cfg(unix)]
 #[test]
 fn a_newer_format_record_closes_every_socket_it_lists() {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::IntoRawFd;
     let runtime_directory = build_test_runtime_directory();
     let record_path = resolve_router_resume_record_path(runtime_directory.path());
-    let (carried_stream, _peer_stream) =
+    let (carried_stream, mut peer_stream) =
         std::os::unix::net::UnixStream::pair().expect("the carried pair");
-    let carried_descriptor = carried_stream.as_raw_fd();
+    peer_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set the read timeout");
+    let carried_descriptor = carried_stream.into_raw_fd();
     let own_start_millis =
         resume_record::process_start_unix_millis(std::process::id()).expect("own start time");
     let record_text = serde_json::json!({
@@ -11826,10 +11823,86 @@ fn a_newer_format_record_closes_every_socket_it_lists() {
         resume_record::RouterResumeReadOutcome::Rejected
     ));
     assert!(!record_path.exists(), "the newer record is deleted");
-    // SAFETY: `F_GETFD` reports a closed descriptor as -1.
-    let flags_after = unsafe { libc::fcntl(carried_descriptor, libc::F_GETFD) };
-    assert_eq!(flags_after, -1, "every listed socket is closed");
-    std::mem::forget(carried_stream);
+    assert_peer_end_closed(&mut peer_stream);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_abandoned_listener_socket_is_listed_last_and_closed_by_the_reader() {
+    use std::os::fd::IntoRawFd;
+    let runtime_directory = build_test_runtime_directory();
+    let record_path = resolve_router_resume_record_path(runtime_directory.path());
+    let (abandoned_stream, mut peer_stream) =
+        std::os::unix::net::UnixStream::pair().expect("the abandoned pair");
+    peer_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set the read timeout");
+    let abandoned_descriptor = abandoned_stream.into_raw_fd();
+    let abandoned_socket = koshi_ipc::forward_stream::CarriedSocket::UnixStream {
+        descriptor: abandoned_descriptor,
+        socket_kind: koshi_ipc::forward_stream::CarriedSocketKind::Unix,
+    };
+    let file = resume_record::build_router_resume_file(
+        resume_record::RouterProcessIdentity::find(std::process::id())
+            .expect("this process's start time reads"),
+        resume_record::RouterProcessIdentity::find(std::process::id())
+            .expect("this process's start time reads"),
+        1,
+        Vec::new(),
+        vec![build_record_test_connection_input()],
+        crate::forward_service::CarriedRouterListeners {
+            listeners: Vec::new(),
+            abandoned_sockets: vec![abandoned_socket.clone()],
+        },
+    );
+    assert_eq!(file.carried_sockets.last(), Some(&abandoned_socket));
+    resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
+    let outcome = resume_record::read_router_resume_record(&record_path).outcome;
+    let resume_record::RouterResumeReadOutcome::Parsed(parsed) = outcome else {
+        panic!("the written record reads back parsed");
+    };
+    let token_store_path = write_active_grant_store(runtime_directory.path(), "a-grant-hash");
+    let (forward_registry, _forward_records) = resume_record::rebuild_registries_from_resume(
+        *parsed,
+        Instant::now(),
+        Some(&token_store_path),
+    );
+    assert_eq!(forward_registry.list_away_connections().len(), 1);
+    assert_peer_end_closed(&mut peer_stream);
+}
+
+/// Assert that the other end of `peer_stream` is closed: a read sees end of
+/// input. The caller sets the read timeout of `peer_stream` while both ends
+/// stand open.
+#[cfg(unix)]
+fn assert_peer_end_closed(peer_stream: &mut std::os::unix::net::UnixStream) {
+    use std::io::Read as _;
+    let mut read_buffer = [0u8; 1];
+    let read_byte_count = peer_stream
+        .read(&mut read_buffer)
+        .expect("the peer end reads");
+    assert_eq!(read_byte_count, 0, "the other end is closed");
+}
+
+/// Assert that `sentinel_stream` still names its open socket: one byte
+/// written to it arrives at `peer_stream`.
+#[cfg(unix)]
+fn assert_stream_still_open(
+    sentinel_stream: &mut std::os::unix::net::UnixStream,
+    peer_stream: &mut std::os::unix::net::UnixStream,
+) {
+    use std::io::{Read as _, Write as _};
+    sentinel_stream
+        .write_all(b"s")
+        .expect("the sentinel stream writes");
+    peer_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set the read timeout");
+    let mut read_buffer = [0u8; 1];
+    peer_stream
+        .read_exact(&mut read_buffer)
+        .expect("the byte arrives");
+    assert_eq!(&read_buffer, b"s");
 }
 
 /// One TCP link half for the carry test's raw frame peer.
@@ -11854,10 +11927,17 @@ impl std::io::Write for TcpLinkHalf {
 
 impl koshi_ipc::transport::Deadlined for TcpLinkHalf {
     fn set_deadline(&mut self, deadline: Option<Instant>) {
-        let _ = deadline;
+        let timeout = deadline.map(|deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        });
+        let _ = self.stream.set_read_timeout(timeout);
+        let _ = self.stream.set_write_timeout(timeout);
     }
     fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
-        let _ = idle_timeout;
+        let _ = self.stream.set_read_timeout(idle_timeout);
+        let _ = self.stream.set_write_timeout(idle_timeout);
     }
 }
 
@@ -12015,7 +12095,24 @@ fn a_connection_accepted_while_away_and_one_arriving_during_the_pause_survive_a_
             paused_pending_sockets: Vec::new(),
         },
     ));
-    crate::forward_service::spawn_router_accept_threads(&shared_listener, bound_listener);
+    // The link drops. The first connection arrives while no link stands:
+    // its accept thread holds it unopened, with its bytes.
+    peer_link_stream
+        .shutdown(std::net::Shutdown::Both)
+        .expect("cut the first link");
+    engine.wait_for_link_drop(claimed_generation);
+    let (mut first_client, first_accepted_stream) = build_tcp_pair();
+    first_client
+        .write_all(b"pending-through-carry")
+        .expect("write from the first client");
+    crate::forward_service::spawn_router_accept_threads_from_sources(
+        &shared_listener,
+        bound_listener.into_accept_sources(),
+        vec![koshi_ipc::forward_listen::PendingAcceptedSocket::Accepted(
+            koshi_ipc::forward_listen::AcceptedForwardSocket::Tcp(first_accepted_stream),
+        )],
+    );
+    let held_listener = std::sync::Arc::clone(&shared_listener);
     let mut forward_records = ForwardRecordRegistry::new();
     forward_records.insert_carried_record(crate::forward_service::ForwardRecord {
         forward_id: 1,
@@ -12043,19 +12140,21 @@ fn a_connection_accepted_while_away_and_one_arriving_during_the_pause_survive_a_
     remote_state.forward_records = forward_records;
     remote_state.forward_registry = forward_registry;
 
-    // One connection accepted while the record is away: its bytes wait in
-    // the accept thread's held socket. Pause accepting, then connect a
-    // second connection, which waits in the kernel accept queue of the
-    // paused listener source.
-    let mut first_client =
-        std::net::TcpStream::connect(("127.0.0.1", listener_port)).expect("connect first client");
-    first_client
-        .write_all(b"pending-through-carry")
-        .expect("write from the first client");
+    // Pause accepting: the accept thread hands back the held first
+    // connection. Then connect a second connection, which waits in the
+    // kernel accept queue of the paused listener source.
     remote_state.forward_records.pause_all_router_accepting();
     remote_state
         .forward_records
         .wait_until_router_accepting_paused();
+    assert_eq!(
+        held_listener
+            .lock()
+            .expect("the listener state locks")
+            .paused_pending_sockets
+            .len(),
+        1
+    );
     let mut second_client =
         std::net::TcpStream::connect(("127.0.0.1", listener_port)).expect("connect second client");
     second_client
@@ -12165,7 +12264,7 @@ fn a_record_another_router_wrote_names_that_router_as_the_previous_router() {
         1,
         Vec::new(),
         Vec::new(),
-        Vec::new(),
+        crate::forward_service::CarriedRouterListeners::default(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let router_resume_read = resume_record::read_router_resume_record(&record_path);
@@ -12201,7 +12300,7 @@ fn a_record_this_process_wrote_names_no_previous_router() {
         1,
         Vec::new(),
         Vec::new(),
-        Vec::new(),
+        crate::forward_service::CarriedRouterListeners::default(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let router_resume_read = resume_record::read_router_resume_record(&record_path);
@@ -12257,7 +12356,7 @@ fn a_record_of_another_reader_names_no_previous_router() {
         1,
         Vec::new(),
         Vec::new(),
-        Vec::new(),
+        crate::forward_service::CarriedRouterListeners::default(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let router_resume_read = resume_record::read_router_resume_record(&record_path);

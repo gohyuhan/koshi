@@ -18,7 +18,7 @@ use crate::forward_stream::{
 
 #[cfg(unix)]
 use crate::forward_stream::stream_socket::{
-    set_descriptor_close_on_exec, validate_unix_carried_descriptor,
+    close_descriptor_if_socket, set_descriptor_close_on_exec, validate_unix_carried_descriptor,
 };
 #[cfg(unix)]
 use crate::forward_stream::CarriedSocketKind;
@@ -83,6 +83,12 @@ impl ForwardPipeListener {
     /// Stop accepting: a waiting accept and every accept after the stop fail.
     pub(crate) fn stop_accepting(&self) {
         self.inner.stop_accepting();
+    }
+
+    /// Clear a stop: the next accept waits for a caller again. The caller
+    /// holds that no accept runs on this listener.
+    pub(crate) fn clear_accept_stop(&self) {
+        self.inner.clear_accept_stop();
     }
 
     /// The pipe name this listener serves.
@@ -272,6 +278,20 @@ impl AcceptSource {
             AcceptSource::Unix { wake_pair, .. } => drain_wake_read_end(&wake_pair.read_end),
             #[cfg(windows)]
             AcceptSource::NamedPipe(_) => {}
+        }
+    }
+
+    /// Make a pipe source accept again after a pause ended its accept loop:
+    /// the pause waker stopped the pipe's accepts, and this clears that
+    /// stop. A TCP or Unix source keeps no stop and is left as it is. The
+    /// caller holds that no accept runs on this source.
+    fn clear_pause_stop(&self) {
+        match self {
+            AcceptSource::Tcp { .. } => {}
+            #[cfg(unix)]
+            AcceptSource::Unix { .. } => {}
+            #[cfg(windows)]
+            AcceptSource::NamedPipe(listener) => listener.clear_accept_stop(),
         }
     }
 
@@ -683,8 +703,9 @@ impl BoundForwardListener {
 
     /// Adopt each socket `carried_socket_iter` yields into one bound
     /// listener, stopping at the first failure. The sockets adopted before
-    /// a failure close; the sockets the iterator still holds stay with the
-    /// caller.
+    /// a failure close, and so does the socket that failed: a Unix
+    /// descriptor only when `fstat` reads it as a socket. The sockets the
+    /// iterator still holds stay with the caller.
     fn adopt_carried_sockets(
         carried_socket_iter: &mut std::vec::IntoIter<CarriedSocket>,
     ) -> io::Result<BoundForwardListener> {
@@ -703,14 +724,20 @@ impl BoundForwardListener {
                     socket_kind: CarriedSocketKind::Tcp,
                 } => {
                     let descriptor = *descriptor;
-                    validate_unix_carried_descriptor(descriptor, CarriedSocketKind::Tcp, true)?;
+                    if let Err(validation_error) =
+                        validate_unix_carried_descriptor(descriptor, CarriedSocketKind::Tcp, true)
+                    {
+                        close_descriptor_if_socket(descriptor);
+                        return Err(validation_error);
+                    }
                     // SAFETY: validation proved `descriptor` is an open
                     // listening TCP socket, and this takes its ownership.
                     tcp_listeners
                         .push(unsafe { std::os::unix::io::FromRawFd::from_raw_fd(descriptor) });
                     set_descriptor_close_on_exec(descriptor, true)?;
                 }
-                CarriedSocket::UnixStream { .. } => {
+                CarriedSocket::UnixStream { descriptor, .. } => {
+                    close_descriptor_if_socket(*descriptor);
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "a stream socket cannot rebuild a listener",
@@ -723,12 +750,18 @@ impl BoundForwardListener {
                     inode,
                 } => {
                     let descriptor = *descriptor;
-                    validate_unix_carried_descriptor(descriptor, CarriedSocketKind::Unix, true)?;
                     if unix_guard.is_some() {
+                        close_descriptor_if_socket(descriptor);
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             "a listener carries two unix sockets",
                         ));
+                    }
+                    if let Err(validation_error) =
+                        validate_unix_carried_descriptor(descriptor, CarriedSocketKind::Unix, true)
+                    {
+                        close_descriptor_if_socket(descriptor);
+                        return Err(validation_error);
                     }
                     unix_guard = Some(UnixListenGuard {
                         // SAFETY: validation proved `descriptor` is an open
@@ -769,6 +802,7 @@ impl BoundForwardListener {
                     pipe_name: Some(pipe_name),
                 } => {
                     if pipe_listener.is_some() {
+                        crate::forward_stream::close_carried_socket(&carried_socket);
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             "a listener carries two pipes",
@@ -788,6 +822,7 @@ impl BoundForwardListener {
                     });
                 }
                 _ => {
+                    crate::forward_stream::close_carried_socket(&carried_socket);
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "this socket cannot rebuild a listener",
@@ -1615,7 +1650,9 @@ impl AcceptSource {
 /// still unopened when it leaves. On a stop the source comes back with
 /// no pending socket. On a pause the source comes back with every
 /// connection it accepted and held unopened, and its listen backlog
-/// holds only connections that peers made.
+/// holds only connections that peers made. A pipe source comes back from
+/// a pause with its accept stop cleared: a new accept loop on it waits for
+/// a caller again.
 ///
 /// For each accepted connection, `snapshot` is read after the accept, and
 /// again after every wait: the stream opens on the engine and the record
@@ -1717,6 +1754,9 @@ where
     };
     for wake_waker_id in wake_waker_ids {
         signal.remove_waker(wake_waker_id);
+    }
+    if !signal.is_stopped() {
+        loop_return.0.clear_pause_stop();
     }
     loop_return
 }

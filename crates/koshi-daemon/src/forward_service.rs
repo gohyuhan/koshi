@@ -221,7 +221,7 @@ impl ForwardConnectionRegistry {
     pub(crate) fn away_engine_in_use(&self, engine: &ForwardStreamEngine) -> bool {
         self.away_connections
             .iter()
-            .any(|entry| entry.engine.is_same_engine_as(engine))
+            .any(|entry| entry.engine == *engine)
     }
 }
 
@@ -319,6 +319,35 @@ pub(crate) struct CarriedRouterListenerInput {
     pub(crate) pending_sockets: Vec<CarriedSocket>,
 }
 
+/// Every paused router listener a restart carry takes, and the sockets
+/// it carried for a listener it then left out.
+#[derive(Default)]
+pub(crate) struct CarriedRouterListeners {
+    /// The listeners the record carries.
+    pub(crate) listeners: Vec<CarriedRouterListenerInput>,
+    /// Sockets already in carried form, of a listener that could not be
+    /// carried whole. The record lists them under no listener, and the
+    /// reading process closes them.
+    pub(crate) abandoned_sockets: Vec<CarriedSocket>,
+}
+
+/// One socket's carried form from `carried_socket_outcome`, with its Unix
+/// descriptor's close-on-exec cleared after the form is built. `None` when
+/// the form failed or the flag did not clear.
+fn carry_socket(
+    carried_socket_outcome: std::io::Result<CarriedSocket>,
+    unix_descriptor: Option<i32>,
+) -> Option<CarriedSocket> {
+    let carried_socket = carried_socket_outcome.ok()?;
+    #[cfg(unix)]
+    if let Some(descriptor) = unix_descriptor {
+        koshi_ipc::forward_stream::set_descriptor_close_on_exec(descriptor, false).ok()?;
+    }
+    #[cfg(not(unix))]
+    let _ = unix_descriptor;
+    Some(carried_socket)
+}
+
 /// The forward records of this router.
 pub(crate) struct ForwardRecordRegistry {
     records: Vec<ForwardRecord>,
@@ -382,7 +411,7 @@ impl ForwardRecordRegistry {
         }
         if let Some(record_index) = self.records.iter().position(|record| {
             record.direction == direction
-                && record.carrier_engine.is_same_engine_as(carrier_engine)
+                && record.carrier_engine == *carrier_engine
                 && is_same_listen_end(&record.bound_listen_end, &listen_end)
         }) {
             let record = &mut self.records[record_index];
@@ -496,9 +525,8 @@ impl ForwardRecordRegistry {
                     koshi_ipc::forward_listen::is_reachable_from_other_machines(
                         &record.bound_listen_end,
                     ),
-                is_carried_by_this_connection: asking_engine.is_some_and(|asking_engine| {
-                    record.carrier_engine.is_same_engine_as(asking_engine)
-                }),
+                is_carried_by_this_connection: asking_engine
+                    .is_some_and(|asking_engine| record.carrier_engine == *asking_engine),
             })
             .collect()
     }
@@ -531,7 +559,7 @@ impl ForwardRecordRegistry {
     /// Mark every record of `engine` away at `at`.
     pub(crate) fn mark_engine_away(&mut self, engine: &ForwardStreamEngine, at: Instant) {
         for record in &mut self.records {
-            if record.carrier_engine.is_same_engine_as(engine) {
+            if record.carrier_engine == *engine {
                 record.away_since = Some(at);
             }
         }
@@ -540,7 +568,7 @@ impl ForwardRecordRegistry {
     /// Mark every record of `engine` active.
     pub(crate) fn mark_engine_active(&mut self, engine: &ForwardStreamEngine) {
         for record in &mut self.records {
-            if record.carrier_engine.is_same_engine_as(engine) {
+            if record.carrier_engine == *engine {
                 record.away_since = None;
             }
         }
@@ -576,7 +604,7 @@ impl ForwardRecordRegistry {
             .records
             .iter()
             .enumerate()
-            .filter(|(_, record)| record.carrier_engine.is_same_engine_as(engine))
+            .filter(|(_, record)| record.carrier_engine == *engine)
             .map(|(record_index, _)| record_index)
             .collect();
         for record_index in record_indices.into_iter().rev() {
@@ -683,17 +711,20 @@ impl ForwardRecordRegistry {
 
     /// The carried sockets of the paused router listener of every record
     /// whose id `kept_record_ids` holds: its listener sockets and its
-    /// pending connections, with close-on-exec cleared on Unix before any
-    /// record is built from them. A socket whose flag cannot be cleared, or
-    /// that cannot be carried, leaves its listener out whole. The listeners
-    /// of every other record keep close-on-exec.
+    /// pending connections. Each socket's carried form is built first; on
+    /// Unix its close-on-exec then clears. A socket whose carried form
+    /// cannot be built, or whose flag does not clear, leaves its listener
+    /// out whole, and every socket of that listener carried before it
+    /// joins `abandoned_sockets`: the record lists those for the reading
+    /// process to close. The listeners of every other record keep
+    /// close-on-exec.
     #[must_use]
     pub(crate) fn list_carried_router_listeners(
         &self,
         target_process_id: u32,
         kept_record_ids: &std::collections::HashSet<u64>,
-    ) -> Vec<CarriedRouterListenerInput> {
-        let mut carried_listeners: Vec<CarriedRouterListenerInput> = Vec::new();
+    ) -> CarriedRouterListeners {
+        let mut carried_router_listeners = CarriedRouterListeners::default();
         for record in &self.records {
             if !kept_record_ids.contains(&record.forward_id) {
                 continue;
@@ -704,64 +735,66 @@ impl ForwardRecordRegistry {
             let shared = lock_router_listener(shared_listener);
             let mut listener_sockets: Vec<CarriedSocket> = Vec::new();
             let mut pending_sockets: Vec<CarriedSocket> = Vec::new();
-            let mut carry_failed = false;
+            let mut has_carry_failed = false;
             for source in &shared.paused_listener_sources {
                 #[cfg(unix)]
-                if let Some(descriptor) = source.get_unix_descriptor() {
-                    if koshi_ipc::forward_stream::set_descriptor_close_on_exec(descriptor, false)
-                        .is_err()
-                    {
-                        carry_failed = true;
-                        break;
-                    }
-                }
-                match source.get_carried_socket(target_process_id) {
-                    Ok(carried_socket) => listener_sockets.push(carried_socket),
-                    Err(_) => {
-                        carry_failed = true;
+                let unix_descriptor = source.get_unix_descriptor();
+                #[cfg(not(unix))]
+                let unix_descriptor: Option<i32> = None;
+                match carry_socket(
+                    source.get_carried_socket(target_process_id),
+                    unix_descriptor,
+                ) {
+                    Some(carried_socket) => listener_sockets.push(carried_socket),
+                    None => {
+                        has_carry_failed = true;
                         break;
                     }
                 }
             }
-            if !carry_failed {
+            if !has_carry_failed {
                 for pending_socket in &shared.paused_pending_sockets {
                     #[cfg(unix)]
-                    if let Some(descriptor) = pending_socket.get_unix_descriptor() {
-                        if koshi_ipc::forward_stream::set_descriptor_close_on_exec(
-                            descriptor, false,
-                        )
-                        .is_err()
-                        {
-                            carry_failed = true;
-                            break;
-                        }
-                    }
-                    match pending_socket.get_carried_socket(target_process_id) {
-                        Ok(carried_socket) => pending_sockets.push(carried_socket),
-                        Err(_) => {
-                            carry_failed = true;
+                    let unix_descriptor = pending_socket.get_unix_descriptor();
+                    #[cfg(not(unix))]
+                    let unix_descriptor: Option<i32> = None;
+                    match carry_socket(
+                        pending_socket.get_carried_socket(target_process_id),
+                        unix_descriptor,
+                    ) {
+                        Some(carried_socket) => pending_sockets.push(carried_socket),
+                        None => {
+                            has_carry_failed = true;
                             break;
                         }
                     }
                 }
             }
-            if carry_failed {
+            if has_carry_failed {
                 tracing::warn!(
                     "a router listener socket of forward {} could not be carried; \
                      the listener and its record are left out",
                     record.forward_id
                 );
+                carried_router_listeners
+                    .abandoned_sockets
+                    .extend(listener_sockets);
+                carried_router_listeners
+                    .abandoned_sockets
+                    .extend(pending_sockets);
                 continue;
             }
             if !listener_sockets.is_empty() {
-                carried_listeners.push(CarriedRouterListenerInput {
-                    forward_id: record.forward_id,
-                    listener_sockets,
-                    pending_sockets,
-                });
+                carried_router_listeners
+                    .listeners
+                    .push(CarriedRouterListenerInput {
+                        forward_id: record.forward_id,
+                        listener_sockets,
+                        pending_sockets,
+                    });
             }
         }
-        carried_listeners
+        carried_router_listeners
     }
 
     /// Hold one carried record, as a restart import rebuilds it.

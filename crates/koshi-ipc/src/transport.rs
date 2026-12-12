@@ -403,6 +403,16 @@ impl NamedPipeListener {
         }
     }
 
+    /// Clear a stop asked for with [`stop_accepting`](Self::stop_accepting):
+    /// the next accept waits for a caller again. The caller holds that no
+    /// accept runs on this listener.
+    pub(crate) fn clear_accept_stop(&self) {
+        self.accept_state
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .is_stopped = false;
+    }
+
     /// Block until a caller opens the listening instance. Then wrap a second
     /// handle to the opened instance as a stream with [`wrap_pipe_handle`],
     /// create the instance the next caller opens, and hand the stream out.

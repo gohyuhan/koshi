@@ -28,8 +28,9 @@
 //! return dial, a forward return. The server answers
 //! [`ForwardAdmitted`](crate::remote_wire::RemoteServerFrame::ForwardAdmitted)
 //! with the settled remote protocol version, a new forward resume token, and
-//! on a return the router took back, the resume counts of each stream it
-//! still holds. The bytes after that answer are the stream frames of
+//! on a return the router took back, the router's stream resume: the
+//! resume counts of each stream it still holds, and the highest viewer
+//! stream id it has seen. The bytes after that answer are the stream frames of
 //! `crate::forward_stream`. One refusal sentence answers a credential the
 //! server does not admit, as it answers a Hello.
 //!
@@ -97,11 +98,11 @@ pub const MAX_LIVE_TRANSFER_CONNECTION_COUNT: u32 = 4;
 /// The cap covers the first frame of every remote connection.
 ///
 /// A `ForwardHello` that returns carries up to 256 resume counts. One count
-/// at the largest values is 109 bytes:
-/// `{"stream_id":4294967295,"written_byte_count":18446744073709551615,"received_byte_count":18446744073709551615}`.
-/// 256 counts with their separators are 28159 bytes. The credential, the
-/// resume token, and the frame keys add under 1000 bytes. A test pins the
-/// exact encoded size of the largest such hello.
+/// at the largest values is 125 bytes:
+/// `{"stream_id":4294967295,"written_byte_count":18446744073709551615,"received_byte_count":18446744073709551615,"is_open":false}`.
+/// 256 counts with their separators are 32255 bytes. The credential, the
+/// resume token, the highest seen stream id, and the frame keys add under
+/// 400 bytes. A test pins the exact encoded size of the largest such hello.
 pub const REMOTE_HELLO_MAX_BYTE_COUNT: u32 = 32 * 1024;
 
 /// How long the server counts one address's connection attempts over: 60 s.
@@ -274,15 +275,27 @@ pub enum ForwardCredential {
 }
 
 /// What a returning client presents: the token the last `ForwardAdmitted`
-/// carried, and, for each stream the client still holds, its resume counts.
+/// carried, and the client's stream resume.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardReturn {
     /// The token the last `ForwardAdmitted` carried.
     pub forward_resume_token: ConnectionToken,
-    /// For each stream the client still holds: how many bytes the client
-    /// wrote to its own socket, and how many bytes the client received off
-    /// the link.
+    /// The streams the client still holds, and the highest router stream
+    /// id the client has seen.
+    pub stream_resume: StreamResume,
+}
+
+/// One side's stream resume of a forward connection: the resume counts of
+/// each stream it still holds, and the highest stream id the other side
+/// opened that it has seen.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamResume {
+    /// For each stream this side still holds: its resume counts.
     pub stream_resume_counts: Vec<StreamResumeCount>,
+    /// The highest stream id the other side opened that this side has
+    /// seen an `OpenStream` for, or `0` when it has seen none. A stream
+    /// the other side opened with a higher id never reached this side.
+    pub highest_seen_peer_stream_id: u32,
 }
 
 /// The resume counts of one stream, from one side of a forward connection.
@@ -295,6 +308,10 @@ pub struct StreamResumeCount {
     /// How many bytes this side received off the link for the stream: the
     /// written count plus the bytes still queued for the socket.
     pub received_byte_count: u64,
+    /// Whether both ends of the stream stand connected on this side.
+    /// `false` while this side waits for the other side's answer to its
+    /// open, or still connects a stream the other side opened.
+    pub is_open: bool,
 }
 
 /// One message from the machine serving a remote client back to it.
@@ -359,14 +376,14 @@ pub enum RemoteServerFrame {
         remote_protocol_version: u32,
         /// A new token for the next return. The router keeps only its hash.
         forward_resume_token: ConnectionToken,
-        /// Present when the router took the connection back: for each stream
-        /// it still holds, how many bytes it wrote to its own socket, and
-        /// how many bytes it received off the link.
+        /// Present when the router took the connection back: the router's
+        /// stream resume, with the streams it still holds and the highest
+        /// viewer stream id it has seen.
         /// Absent on a first dial, and when the router holds nothing for the
         /// presented token: every stream the client held has ended. Left off
         /// the wire when `None`; absent, it reads as `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        resumed_streams: Option<Vec<StreamResumeCount>>,
+        resumed_streams: Option<StreamResume>,
     },
     /// Sent once to a transfer connection that arrived while its grant already
     /// held [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] transfer connections,

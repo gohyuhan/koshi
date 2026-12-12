@@ -665,14 +665,14 @@ fn carry_snapshots_report_exact_record_and_away_fields() {
     assert_eq!(snapshots[0].forward_id, 1);
     assert_eq!(snapshots[0].grant_token_hash, "a-grant-hash");
     assert_eq!(snapshots[0].away_elapsed_ms, 3_600_000);
-    assert!(snapshots[0].carrier_engine.is_same_engine_as(&away_engine));
+    assert!(snapshots[0].carrier_engine == away_engine);
     assert_eq!(forward_records.get_next_forward_id(), 2);
-    assert!(forward_records
-        .list_carried_router_listeners(
-            std::process::id(),
-            &std::collections::HashSet::from([1_u64])
-        )
-        .is_empty());
+    let carried_router_listeners = forward_records.list_carried_router_listeners(
+        std::process::id(),
+        &std::collections::HashSet::from([1_u64]),
+    );
+    assert!(carried_router_listeners.listeners.is_empty());
+    assert!(carried_router_listeners.abandoned_sockets.is_empty());
 
     let mut forward_registry = ForwardConnectionRegistry::new();
     forward_registry.insert_away_connection(crate::forward_service::AwayForwardConnection {

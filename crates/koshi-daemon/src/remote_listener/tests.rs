@@ -2065,11 +2065,15 @@ mod admission_answers {
             ),
             forward_return: Some(ForwardReturn {
                 forward_resume_token: first_resume_token,
-                stream_resume_counts: vec![StreamResumeCount {
-                    stream_id: 1,
-                    written_byte_count: 0,
-                    received_byte_count: 0,
-                }],
+                stream_resume: koshi_ipc::remote_wire::StreamResume {
+                    stream_resume_counts: vec![StreamResumeCount {
+                        stream_id: 1,
+                        written_byte_count: 0,
+                        received_byte_count: 0,
+                        is_open: true,
+                    }],
+                    highest_seen_peer_stream_id: 0,
+                },
             }),
         };
         let (mut second_reader, mut second_writer, second_answer) =
