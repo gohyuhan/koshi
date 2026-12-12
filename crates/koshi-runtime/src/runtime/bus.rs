@@ -88,6 +88,7 @@ use koshi_core::action::ActionReference;
 use koshi_core::attention::HeldPane;
 use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::event::{Event, HeldCommandRejection, RejectReason, SubscriberLagged};
+use koshi_core::forward::PaneListeningPort;
 use koshi_core::ids::{CommandId, SessionId, SubscriberId};
 use koshi_core::mouse::MouseAnswer;
 use koshi_core::notification::{
@@ -594,6 +595,15 @@ impl EventBus {
     /// Example: a notification posts while `bob`'s subscriber waits → after
     /// the release, `bob` reads a resync snapshot that counts `1` missed
     /// delivery and carries the notification queue, then live events.
+    /// Whether `subscriber_id`'s client has not yet read its attach
+    /// answer. An unknown subscriber reads as not awaiting.
+    pub(crate) fn is_awaiting_attach_answer(&self, subscriber_id: SubscriberId) -> bool {
+        self.subscribers
+            .iter()
+            .find(|subscriber| subscriber.subscriber_id == subscriber_id)
+            .is_some_and(|subscriber| subscriber.is_awaiting_attach_answer)
+    }
+
     pub(crate) fn release_attach_answer_hold(&mut self, subscriber_id: SubscriberId) {
         let Some(subscriber_index) = self.find_subscriber_index(subscriber_id) else {
             return;
@@ -670,9 +680,11 @@ impl EventBus {
     }
 
     /// Put `snapshot`, `notification_queue`, the session's notification
-    /// queue, `held_panes`, every pane the session holds, and
+    /// queue, `held_panes`, every pane the session holds,
     /// `download_offers`, every pane download offered to the subscriber's
-    /// client that has not ended, on desynced subscriber `subscriber_id`'s
+    /// client that has not ended, and `pane_listening_ports`, the whole
+    /// set of pane listening ports the subscriber's client may receive
+    /// automatic forwards of, on desynced subscriber `subscriber_id`'s
     /// queue and return it to live delivery, reporting how many deliveries it
     /// missed and carrying the command rejections it held.
     ///
@@ -689,6 +701,7 @@ impl EventBus {
         notification_queue: Box<NotificationQueue>,
         held_panes: Vec<HeldPane>,
         download_offers: Vec<DownloadOfferDelivery>,
+        pane_listening_ports: Option<Vec<PaneListeningPort>>,
     ) -> Option<u64> {
         let subscriber_index = self.find_subscriber_index(subscriber_id)?;
         let subscriber = &mut self.subscribers[subscriber_index];
@@ -722,6 +735,7 @@ impl EventBus {
                 held_command_rejections,
                 dropped_command_rejection_count,
                 download_offers,
+                pane_listening_ports,
             },
         ) {
             Ok(frame_number) => {
@@ -949,6 +963,28 @@ impl EventBus {
                 download_id_bytes: download_id.get_bytes(),
             },
         );
+    }
+
+    /// Put [`Delivery::PaneListeningPortsChanged`] holding
+    /// `pane_listening_ports` on a live subscriber's queue.
+    ///
+    /// Returns `true` when `subscriber_id` stays registered: the set is on
+    /// its queue, or the subscriber is desynced and its next
+    /// [`Delivery::Snapshot`] names the set the session holds for it. A
+    /// full queue marks the subscriber desynced. Returns `false` for a
+    /// subscriber that is unknown or whose receiver is gone, which is
+    /// removed.
+    #[allow(dead_code)]
+    pub(crate) fn send_pane_listening_ports(
+        &mut self,
+        subscriber_id: SubscriberId,
+        pane_listening_ports: Vec<PaneListeningPort>,
+    ) -> bool {
+        let _ = self.try_send_delivery(
+            subscriber_id,
+            Delivery::PaneListeningPortsChanged(pane_listening_ports),
+        );
+        self.find_subscriber_index(subscriber_id).is_some()
     }
 
     /// Add `host_write` behind the host writes that wait for the terminal
@@ -1298,6 +1334,7 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
             held_command_rejections,
             dropped_command_rejection_count,
             download_offers,
+            pane_listening_ports,
             ..
         } => Some(SessionEvent::Resync {
             dropped_event_count: lag_report.dropped_event_count,
@@ -1309,6 +1346,7 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
                 .iter()
                 .map(build_held_download_offer)
                 .collect(),
+            pane_listening_ports: pane_listening_ports.clone(),
         }),
         Delivery::NotificationPosted {
             revision,
@@ -1360,6 +1398,11 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
         Delivery::DownloadOfferWithdrawn { download_id_bytes } => {
             Some(SessionEvent::DownloadOfferWithdrawn {
                 download_id: TransferId::from_bytes(*download_id_bytes),
+            })
+        }
+        Delivery::PaneListeningPortsChanged(pane_listening_ports) => {
+            Some(SessionEvent::PaneListeningPortsChanged {
+                pane_listening_ports: pane_listening_ports.clone(),
             })
         }
         Delivery::ForwardStartRequested {

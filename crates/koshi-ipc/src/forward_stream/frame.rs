@@ -158,7 +158,7 @@ pub enum ForwardControlFrame {
 
 pub use koshi_core::forward::{
     ForwardConnectEnd, ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRecordState,
-    ForwardRegisterRefusal,
+    ForwardRegisterRefusal, PaneListeningPort,
 };
 
 /// Why the side that connects an end refused one stream.

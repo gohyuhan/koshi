@@ -147,6 +147,7 @@ fn a_frame_takes_the_place_of_the_frame_at_the_tail_and_of_nothing_else() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         })
         .expect("the resync snapshot fits");
     assert_eq!(
@@ -168,6 +169,7 @@ fn a_frame_takes_the_place_of_the_frame_at_the_tail_and_of_nothing_else() {
                 held_command_rejections: Vec::new(),
                 dropped_command_rejection_count: 0,
                 download_offers: Vec::new(),
+                pane_listening_ports: None,
             },
             Delivery::Frame(build_named_frame(&base_render_snapshot, "d")),
         ]
@@ -250,6 +252,7 @@ fn a_frame_taken_notice_follows_the_frame_that_took_the_requested_frames_place_a
         held_command_rejections: Vec::new(),
         dropped_command_rejection_count: 0,
         download_offers: Vec::new(),
+        pane_listening_ports: None,
     };
     assert_eq!(
         delivery_sender.try_send_frame(Delivery::Frame(build_named_frame(
@@ -532,6 +535,7 @@ fn a_paced_receive_holds_a_resync_snapshot_as_it_holds_a_frame() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         })
         .expect("the resync snapshot fits");
 
@@ -549,6 +553,7 @@ fn a_paced_receive_holds_a_resync_snapshot_as_it_holds_a_frame() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         })
     );
 }

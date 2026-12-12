@@ -58,6 +58,7 @@ fn build_fixture() -> RelayFixture {
         host_client_id,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );
@@ -342,6 +343,7 @@ fn a_withdrawal_reaches_every_terminal_whose_origin_can_receive_and_no_other() {
         "laptop",
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     );
@@ -351,6 +353,7 @@ fn a_withdrawal_reaches_every_terminal_whose_origin_can_receive_and_no_other() {
         "guest",
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );
@@ -362,6 +365,7 @@ fn a_withdrawal_reaches_every_terminal_whose_origin_can_receive_and_no_other() {
         "other-account",
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );
@@ -403,6 +407,7 @@ fn a_withdrawal_reaches_the_terminal_that_got_the_notification_after_another_typ
         "second",
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );
@@ -505,6 +510,7 @@ fn a_refused_notification_still_starts_the_one_second_window() {
         fixture.host_client_id,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     );
@@ -515,6 +521,7 @@ fn a_refused_notification_still_starts_the_one_second_window() {
         fixture.host_client_id,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );
@@ -548,6 +555,7 @@ fn a_remote_terminal_without_action_consent_gets_nothing_until_it_allows_and_aft
         "bob (laptop)",
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );
@@ -567,6 +575,7 @@ fn a_remote_terminal_without_action_consent_gets_nothing_until_it_allows_and_aft
         bob_client_id,
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );
@@ -586,6 +595,7 @@ fn a_remote_terminal_without_action_consent_gets_nothing_until_it_allows_and_aft
             client_id: bob_client_id,
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: true,
             },
         });
@@ -608,6 +618,7 @@ fn a_local_terminal_with_system_notifications_off_gets_nothing() {
         fixture.host_client_id,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     );
@@ -632,6 +643,7 @@ fn a_remote_terminal_with_actions_allowed_and_system_notifications_off_gets_noth
         "bob (laptop)",
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     );
@@ -657,6 +669,7 @@ fn the_last_typist_is_the_only_terminal_that_gets_the_notification() {
         "bob (laptop)",
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );
@@ -699,6 +712,7 @@ fn a_one_session_token_last_typist_gets_nothing_to_anyone() {
         "bob (tablet)",
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );
@@ -724,6 +738,7 @@ fn with_no_last_typist_the_only_capable_terminal_gets_it_and_two_capable_get_not
         "bob (laptop)",
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );

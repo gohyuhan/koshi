@@ -1041,9 +1041,11 @@ impl Server {
         client_id: ClientId,
         viewer_consent: ViewerConsent,
     ) {
+        let was_port_detection_eligible = self.is_client_eligible_for_port_detection(client_id);
         if let Some(consent_slot) = self.viewer_consent_by_client_id.get_mut(&client_id) {
             *consent_slot = viewer_consent;
         }
+        self.note_client_port_detection_eligibility_change(client_id, was_port_detection_eligible);
     }
 
     /// Release every mouse button the client `client_id` holds
@@ -1090,6 +1092,7 @@ impl Server {
         departure: Option<PresenceChange>,
         emitted_events: &mut Vec<Event>,
     ) -> Option<SessionId> {
+        let was_port_detection_eligible = self.is_client_eligible_for_port_detection(client_id);
         self.release_client_mouse_buttons(client_id);
         self.answer_departed_client_actions(client_id);
         self.note_forward_start_client_departed(client_id);
@@ -1115,6 +1118,9 @@ impl Server {
         }
         let active_tab_id = removed_client.get_active_tab_id();
         self.unsubscribe_client(client_id);
+        if was_port_detection_eligible {
+            self.note_port_detection_eligible_client_lost();
+        }
 
         // Reflow the tab the client left, if any other client still views it; a
         // tab whose last viewer just left has no tab size and keeps its sizes.

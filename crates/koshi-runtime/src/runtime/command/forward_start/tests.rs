@@ -70,6 +70,7 @@ fn build_runtime_with_remote_client(
         remote_client_id,
         ViewerConsent {
             can_server_act_on_viewer: can_server_act,
+            should_auto_forward_ports: false,
             should_show_system_notifications: can_server_act,
         },
     );

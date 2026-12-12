@@ -517,6 +517,7 @@ pub fn run_session_server(
             return Err(start_error);
         }
     };
+    session_server.attach_runtime_inbox_sender(runtime_event_sender.clone());
     post_config_warnings(&mut session_server, session_id, &config_warnings);
     let _config_file_watch = match start_session_config_watch(
         &session_start,
@@ -552,6 +553,9 @@ pub fn run_session_server(
                 // on the terms `run_session_serve_loop` states. Its program
                 // file watch tries the restart again.
                 Ok(Some((restored_session_server, restored_ipc_server))) => {
+                    let mut restored_session_server = restored_session_server;
+                    restored_session_server
+                        .attach_runtime_inbox_sender(runtime_event_sender.clone());
                     session_server = restored_session_server;
                     ipc_server = restored_ipc_server;
                     #[cfg(unix)]

@@ -1460,6 +1460,7 @@ pub(crate) mod client_action;
 pub mod download_offer;
 pub(crate) mod forward_start;
 mod pane;
+pub mod port_detection;
 mod resolve;
 mod tab;
 mod visual;

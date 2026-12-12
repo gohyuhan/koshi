@@ -795,6 +795,7 @@ fn resyncing_hands_a_paused_subscriber_a_frame_of_the_client_it_views() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         }]
     );
     assert_eq!(
@@ -864,6 +865,7 @@ fn resyncing_a_starving_sole_viewer_keeps_its_subscription() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         }]
     );
 }
@@ -939,6 +941,7 @@ fn a_resync_blocked_by_a_full_queue_retries_with_a_newer_frame() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         }]
     );
 }
@@ -978,6 +981,7 @@ fn one_unresyncable_subscriber_does_not_block_the_others_frame() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         }]
     );
     assert!(!server.event_bus.has_subscriber(orphan_subscriber_id));
@@ -1250,6 +1254,7 @@ fn a_frame_blocked_by_a_full_queue_leaves_the_subscription_in_place() {
         held_command_rejections: Vec::new(),
         dropped_command_rejection_count: 0,
         download_offers: Vec::new(),
+        pane_listening_ports: None,
     });
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),
@@ -1424,6 +1429,7 @@ fn a_freed_slot_for_a_paused_subscriber_takes_the_resync_snapshot_and_no_frame()
         held_command_rejections: Vec::new(),
         dropped_command_rejection_count: 0,
         download_offers: Vec::new(),
+        pane_listening_ports: None,
     });
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),
@@ -4974,6 +4980,7 @@ fn a_paused_subscriber_that_missed_a_post_gets_the_whole_queue_in_its_resync() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         }]
     );
 }

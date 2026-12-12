@@ -1471,6 +1471,340 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
 
     (attach_client.terminate)();
 }
+/// The address this machine reaches the network by, read from a UDP
+/// socket that sends nothing. The pane listener binds it on systems
+/// where `127.0.0.2` is not routed to loopback, so the viewer's
+/// loopback listener never collides with it.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn find_pane_listener_address() -> std::net::IpAddr {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")
+        .expect("bind a UDP socket to read this machine's address");
+    socket
+        .connect("8.8.8.8:80")
+        .expect("name a network address to read this machine's address");
+    socket.local_addr().expect("the UDP address").ip()
+}
+
+/// The shell command that starts a pane listener on
+/// `listen_address:port`: it prints its ready marker, answers each
+/// connection with `pane-listener-ready`, and exits after five
+/// seconds with none, then three seconds after the last one.
+#[cfg(unix)]
+fn build_pane_listener_command(
+    listen_address: std::net::IpAddr,
+    port: u16,
+    listener_ready_file_path: &std::path::Path,
+) -> String {
+    let listener_ready_file_text = listener_ready_file_path.display();
+    format!(
+        "python3 -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((\"{listen_address}\",{port})); s.listen(5); open(\"{listener_ready_file_text}\",\"w\").close(); s.settimeout(5); print(\"PANE\"+\"-LISTENER-READY\", flush=True);\nwhile True:\n try:\n  c,_=s.accept(); s.settimeout(3)\n except socket.timeout:\n  break\n try:\n  c.sendall(b\"pane-listener-ready\")\n except OSError:\n  pass\n c.close()' &\r"
+    )
+}
+
+/// Base64 of the UTF-16LE bytes of `script`, the form
+/// `powershell -EncodedCommand` takes. Example: `AB` gives
+/// `QQBCAA==`.
+#[cfg(any(windows, test))]
+fn encode_utf16le_command_base64(script: &str) -> String {
+    let script_bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|code_unit| code_unit.to_le_bytes())
+        .collect();
+    const BASE64_ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded_text = String::with_capacity(script_bytes.len().div_ceil(3) * 4);
+    for chunk in script_bytes.chunks(3) {
+        let first_byte = chunk[0] as u32;
+        let second_byte = *chunk.get(1).unwrap_or(&0) as u32;
+        let third_byte = *chunk.get(2).unwrap_or(&0) as u32;
+        let combined_word = (first_byte << 16) | (second_byte << 8) | third_byte;
+        encoded_text.push(BASE64_ALPHABET[(combined_word >> 18) as usize & 63] as char);
+        encoded_text.push(BASE64_ALPHABET[(combined_word >> 12) as usize & 63] as char);
+        encoded_text.push(if chunk.len() > 1 {
+            BASE64_ALPHABET[(combined_word >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        encoded_text.push(if chunk.len() > 2 {
+            BASE64_ALPHABET[combined_word as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    encoded_text
+}
+
+/// One line that starts PowerShell with the pane listener script
+/// encoded, so no PowerShell text reaches the pane's `cmd.exe`. The
+/// script answers each connection until three seconds pass with
+/// none. Windows only.
+#[cfg(windows)]
+fn build_pane_listener_command(
+    listen_address: std::net::IpAddr,
+    port: u16,
+    listener_ready_file_path: &std::path::Path,
+) -> String {
+    let listener_ready_file_text = listener_ready_file_path.display();
+    let listener_script = format!(
+        "$listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Parse(\"{listen_address}\"), {port}); $listener.Start(); [IO.File]::WriteAllText(\"{listener_ready_file_text}\", \"\"); [Console]::Out.WriteLine(\"PANE-LISTENER\" + \"-READY\"); [Console]::Out.Flush(); $bytes = [System.Text.Encoding]::ASCII.GetBytes(\"pane-listener-ready\"); while ($true) {{ $pending = $listener.AcceptTcpClientAsync(); if (-not $pending.Wait(3000)) {{ break }}; $client = $pending.Result; $stream = $client.GetStream(); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush(); $client.Close() }}; $listener.Stop()"
+    );
+    format!(
+        "powershell -NoProfile -EncodedCommand {}\r",
+        encode_utf16le_command_base64(&listener_script)
+    )
+}
+
+/// The UTF-16LE command encoding names its known vectors.
+#[test]
+fn the_utf16le_command_encoding_names_its_known_vectors() {
+    assert_eq!(encode_utf16le_command_base64("AB"), "QQBCAA==");
+    assert_eq!(encode_utf16le_command_base64("A"), "QQA=");
+    assert_eq!(encode_utf16le_command_base64(""), "");
+}
+
+/// The one line that creates `shell_ready_file_path` in the pane
+/// shell on Unix.
+#[cfg(unix)]
+fn build_shell_ready_command(shell_ready_file_path: &std::path::Path) -> String {
+    format!(": > '{}'\r", shell_ready_file_path.display())
+}
+
+/// The one line that creates `shell_ready_file_path` in the pane
+/// shell on Windows, where the shell is `cmd.exe`.
+#[cfg(windows)]
+fn build_shell_ready_command(shell_ready_file_path: &std::path::Path) -> String {
+    format!("type nul > \"{}\"\r", shell_ready_file_path.display())
+}
+
+/// Poll until `ready_file_path` exists or `deadline` passes.
+fn wait_for_ready_file(ready_file_path: &std::path::Path, deadline: Instant) -> bool {
+    while Instant::now() < deadline {
+        if ready_file_path.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ready_file_path.exists()
+}
+
+/// What one automatic-forward scenario observed.
+struct PaneListenerScenarioOutcome {
+    /// How long after the listener created its ready file a
+    /// connection to the viewer port first succeeded, when it did.
+    first_connect_elapsed_after_ready: Option<Duration>,
+    /// How long after the listener created its ready file the
+    /// listener's ready bytes first arrived through the viewer port,
+    /// when they did.
+    first_read_elapsed_after_ready: Option<Duration>,
+    /// Whether the viewer port refused connections once the listener
+    /// program exited.
+    is_viewer_port_closed_after_exit: bool,
+    /// Whether the viewer port refused every connection of the whole
+    /// observation window.
+    did_viewer_port_refuse_throughout: bool,
+    /// The attach terminal's last output, for failure messages.
+    terminal_output_tail: String,
+}
+
+/// Run a pane listener under a real remote attach whose viewer config
+/// holds `allow-remote-actions #true` and, when
+/// `should_auto_forward_ports`, `auto-forward-ports #true`.
+fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerScenarioOutcome {
+    use std::io::Write;
+    use std::time::SystemTime;
+
+    use common::{write_saved_server_store, write_test_config};
+
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let viewer_home_directory = build_short_test_directory();
+    let saved_server = koshi_ipc::remote_servers::SavedServer {
+        server_name: Some("desk".to_string()),
+        server_address: test_session.listener_address.to_string(),
+        connection_token: granted_token.clone(),
+        certificate_fingerprint: Some(test_session.certificate_fingerprint.clone()),
+        added_at: SystemTime::UNIX_EPOCH,
+        last_used_at: None,
+    };
+    write_saved_server_store(viewer_home_directory.path(), vec![saved_server]);
+    let auto_forward_key_line = if should_auto_forward_ports {
+        "    auto-forward-ports #true\n"
+    } else {
+        ""
+    };
+    write_test_config(
+        viewer_home_directory.path(),
+        &format!(
+            "version 1\nremote-server \"desk\" {{\n    allow-remote-actions #true\n{auto_forward_key_line}}}\n"
+        ),
+    );
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let listen_address = std::net::IpAddr::from([127, 0, 0, 2]);
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let listen_address = find_pane_listener_address();
+    let listen_port = TcpListener::bind((listen_address, 0))
+        .expect("bind a free port")
+        .local_addr()
+        .expect("the free port")
+        .port();
+
+    let mut attach_client = spawn_attach_client_on_pty(
+        viewer_home_directory.path(),
+        &test_session.session_id.to_string(),
+    );
+    let terminal_output_bytes = Arc::clone(&attach_client.output_bytes);
+    let ready_directory = build_short_test_directory();
+    let shell_ready_file_path = ready_directory.path().join("shell-ready");
+    let listener_ready_file_path = ready_directory.path().join("listener-ready");
+    // The pane shell answers typed input once it creates the shell
+    // ready file; a typing before the attach joined is lost, so the
+    // shell ready command repeats until the file exists. Readiness
+    // goes through files, never terminal bytes.
+    let shell_ready_command = build_shell_ready_command(&shell_ready_file_path);
+    let ready_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        attach_client
+            .writer
+            .write_all(shell_ready_command.as_bytes())
+            .expect("type the shell ready command");
+        if wait_for_ready_file(
+            &shell_ready_file_path,
+            Instant::now() + Duration::from_secs(2),
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "the pane shell never created its ready file; terminal tail: {}",
+            format_terminal_output_tail(&terminal_output_bytes)
+        );
+    }
+    // Type the listener command once. It creates the listener ready
+    // file after it listens; the test polls for that file.
+    let listener_command =
+        build_pane_listener_command(listen_address, listen_port, &listener_ready_file_path);
+    attach_client
+        .writer
+        .write_all(listener_command.as_bytes())
+        .expect("type the listener command");
+    let listener_deadline = Instant::now() + Duration::from_secs(20);
+    let listener_ready_at = loop {
+        if listener_ready_file_path.exists() {
+            break Instant::now();
+        }
+        assert!(
+            Instant::now() < listener_deadline,
+            "the pane listener never created its ready file; terminal tail: {}",
+            format_terminal_output_tail(&terminal_output_bytes)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let mut first_connect_elapsed_after_ready: Option<Duration> = None;
+    let mut first_read_elapsed_after_ready: Option<Duration> = None;
+    let mut did_viewer_port_refuse_throughout = true;
+    let observation_deadline = if should_auto_forward_ports {
+        listener_ready_at + Duration::from_secs(10)
+    } else {
+        Instant::now() + Duration::from_secs(3)
+    };
+    let ready_bytes: &[u8] = b"pane-listener-ready";
+    while Instant::now() < observation_deadline {
+        if let Ok(mut client_stream) = TcpStream::connect(("127.0.0.1", listen_port)) {
+            did_viewer_port_refuse_throughout = false;
+            if first_connect_elapsed_after_ready.is_none() {
+                first_connect_elapsed_after_ready =
+                    Some(Instant::now().duration_since(listener_ready_at));
+            }
+            if cfg!(not(any(target_os = "linux", target_os = "windows"))) {
+                break;
+            }
+            client_stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("set the read timeout");
+            let mut read_bytes = vec![0u8; ready_bytes.len()];
+            if client_stream.read_exact(&mut read_bytes).is_ok() && read_bytes == ready_bytes {
+                first_read_elapsed_after_ready =
+                    Some(Instant::now().duration_since(listener_ready_at));
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut is_viewer_port_closed_after_exit = false;
+    if should_auto_forward_ports {
+        // The listener exits after three seconds with no connection,
+        // so attempts stand seconds apart: each attempt the forward
+        // still carries dials it and holds it one idle window longer.
+        // The viewer port closes once a scan finds no pane listening
+        // on it.
+        let close_deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < close_deadline {
+            if TcpStream::connect(("127.0.0.1", listen_port)).is_err() {
+                is_viewer_port_closed_after_exit = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(4));
+        }
+    }
+    let terminal_output_tail = format_terminal_output_tail(&terminal_output_bytes);
+    (attach_client.terminate)();
+    PaneListenerScenarioOutcome {
+        first_connect_elapsed_after_ready,
+        first_read_elapsed_after_ready,
+        is_viewer_port_closed_after_exit,
+        did_viewer_port_refuse_throughout,
+        terminal_output_tail,
+    }
+}
+
+#[test]
+fn a_pane_program_listening_port_is_forwarded_to_the_viewer_by_itself() {
+    let outcome = run_pane_listener_scenario(true);
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        let Some(first_read_elapsed) = outcome.first_read_elapsed_after_ready else {
+            panic!(
+                "the listener's bytes arrived through the viewer port; terminal tail: {}",
+                outcome.terminal_output_tail
+            );
+        };
+        assert!(
+            first_read_elapsed < Duration::from_secs(2),
+            "the listener's bytes arrived {first_read_elapsed:?} after the program listened; terminal tail: {}",
+            outcome.terminal_output_tail
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        assert_eq!(outcome.first_read_elapsed_after_ready, None);
+        let Some(first_connect_elapsed) = outcome.first_connect_elapsed_after_ready else {
+            panic!(
+                "a connection to the viewer port succeeded through the automatic forward; terminal tail: {}",
+                outcome.terminal_output_tail
+            );
+        };
+        assert!(
+            first_connect_elapsed < Duration::from_secs(2),
+            "the viewer port listened {first_connect_elapsed:?} after the program listened; terminal tail: {}",
+            outcome.terminal_output_tail
+        );
+    }
+    assert!(
+        outcome.is_viewer_port_closed_after_exit,
+        "the viewer port stayed open after the program stopped listening"
+    );
+}
+
+#[test]
+fn a_pane_program_listening_port_is_not_forwarded_when_auto_forward_ports_is_off() {
+    let outcome = run_pane_listener_scenario(false);
+    assert_eq!(outcome.first_connect_elapsed_after_ready, None);
+    assert!(
+        outcome.did_viewer_port_refuse_throughout,
+        "the viewer port listened while auto-forward-ports was off"
+    );
+}
 
 /// Poll the router until it holds exactly `expected_count` admitted remote
 /// connections.

@@ -349,6 +349,10 @@ pub struct RemoteServerConfig {
     /// Whether a program in a pane of that server may act on this machine:
     /// the `allow-remote-actions` key. `false` by default.
     pub can_server_act_on_viewer: bool,
+    /// Whether a port a pane program of that server listens on is
+    /// forwarded to this machine by itself: the `auto-forward-ports` key.
+    /// It acts only with `can_server_act_on_viewer`. `false` by default.
+    pub should_auto_forward_ports: bool,
 }
 
 /// The viewer's keys of the `file-transfer` block.

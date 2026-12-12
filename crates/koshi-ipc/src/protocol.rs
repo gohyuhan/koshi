@@ -377,6 +377,11 @@ pub struct ViewerConsent {
     /// `allow-remote-actions` key of the `remote-server` block of this server.
     /// `false` on a local attach.
     pub can_server_act_on_viewer: bool,
+    /// Whether a port a pane program listens on may be forwarded to this
+    /// machine by itself: the `auto-forward-ports` key of the
+    /// `remote-server` block of this server, with
+    /// `can_server_act_on_viewer`. `false` on a local attach.
+    pub should_auto_forward_ports: bool,
     /// Whether a program's desktop notification may reach the terminal app:
     /// the `system-notifications` key of the `notifications` block.
     pub should_show_system_notifications: bool,

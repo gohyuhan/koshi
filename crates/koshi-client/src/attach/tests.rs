@@ -715,6 +715,7 @@ fn every_other_frame_keeps_the_stream_reading() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         },
     ];
     for session_event in session_events {
@@ -1528,6 +1529,7 @@ fn a_remote_join_whose_answer_receipt_cannot_be_written_leaves_its_attach_unansw
         false,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         MIN_LINK_TIMEOUT_MS,
@@ -1572,6 +1574,7 @@ fn a_local_join_says_it_read_the_attached_answer_right_after_it() {
             false,
             ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
             None,
@@ -1671,6 +1674,7 @@ fn a_remote_join_prepares_under_the_link_deadline_commits_under_a_fresh_join_tim
         false,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         MIN_LINK_TIMEOUT_MS,
@@ -1727,10 +1731,12 @@ fn a_remote_server_block_matches_its_saved_server_by_name_or_unnamed_address() {
     let desk_block = RemoteServerConfig {
         server_reference: "desk".to_string(),
         can_server_act_on_viewer: true,
+        should_auto_forward_ports: false,
     };
     let address_block = RemoteServerConfig {
         server_reference: "laptop.local:7654".to_string(),
         can_server_act_on_viewer: true,
+        should_auto_forward_ports: false,
     };
     let remote_servers = vec![desk_block.clone(), address_block.clone()];
     let named_server = SavedServer {
@@ -1770,10 +1776,12 @@ fn a_remote_join_carries_the_viewer_consent_it_is_given_in_its_attach() {
     for viewer_consent in [
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     ] {
@@ -1913,6 +1921,7 @@ fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_m
             true,
             ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
             MIN_LINK_TIMEOUT_MS,
@@ -2091,6 +2100,7 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             false,
             ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
             MIN_LINK_TIMEOUT_MS,
@@ -2130,6 +2140,7 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             false,
             ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false
             },
         )
@@ -2248,7 +2259,7 @@ fn coming_back_after_a_restart_presents_the_resume_token_and_keeps_the_one_it_mi
             max_frames_per_second: DEFAULT_MAX_FRAMES_PER_SECOND,
             placement_preview_target: None,
             painted_input_view: None,
-            is_viewer_local_input_mode_on: false,            viewer_consent: ViewerConsent { can_server_act_on_viewer: false, should_show_system_notifications: false },
+            is_viewer_local_input_mode_on: false,            viewer_consent: ViewerConsent { can_server_act_on_viewer: false, should_auto_forward_ports: false, should_show_system_notifications: false },
 
         }),
         "the restart path claims the client record with its token and reports this terminal's capability"
@@ -2283,6 +2294,7 @@ fn attach_asks_for_the_frame_rate_its_settings_name() {
             false,
             ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         );
@@ -2313,6 +2325,7 @@ fn attach_advertises_the_selected_native_protocol() {
         false,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     );
@@ -2334,6 +2347,7 @@ fn attach_advertises_the_selected_native_protocol() {
         false,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     );
@@ -3667,6 +3681,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         sent_is_viewer_local_input_mode_on: false,
         sent_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         sent_is_terminal_focused: None,
@@ -3677,7 +3692,16 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         remote_link_timeout_ms: 30_000,
         paste_upload: build_test_paste_upload(),
         pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
-        forward_carrier: None,
+        forward_worker: None,
+        forward_jobs_submitted_count: 0,
+        forward_jobs_completed_count: 0,
+        transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
+        incoming_sender: build_incoming_channel().0,
+        pane_started_forward_by_id: BTreeMap::new(),
+        received_pane_listening_ports: None,
+        automatic_forward_state_by_port: BTreeMap::new(),
+        has_posted_automatic_forward_cap_notice: false,
+        refused_notice_posted_ports: std::collections::BTreeSet::new(),
     }
 }
 
@@ -3701,6 +3725,7 @@ fn build_test_control_socket() -> TestControlSocket {
             sent_is_viewer_local_input_mode_on: false,
             sent_viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
             sent_is_terminal_focused: None,
@@ -3711,7 +3736,16 @@ fn build_test_control_socket() -> TestControlSocket {
             remote_link_timeout_ms: 30_000,
             paste_upload: build_test_paste_upload(),
             pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
-            forward_carrier: None,
+            forward_worker: None,
+            forward_jobs_submitted_count: 0,
+            forward_jobs_completed_count: 0,
+            transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
+            incoming_sender: build_incoming_channel().0,
+            pane_started_forward_by_id: BTreeMap::new(),
+            received_pane_listening_ports: None,
+            automatic_forward_state_by_port: BTreeMap::new(),
+            has_posted_automatic_forward_cap_notice: false,
+            refused_notice_posted_ports: std::collections::BTreeSet::new(),
         },
     }
 }
@@ -3740,6 +3774,7 @@ fn a_new_connection_starts_from_what_its_attach_named() {
         false,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     );
@@ -3769,18 +3804,22 @@ fn the_viewer_consent_goes_up_only_when_it_changes() {
     for viewer_consent in [
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     ] {
@@ -3795,6 +3834,7 @@ fn the_viewer_consent_goes_up_only_when_it_changes() {
                 request_kind: IpcRequestKind::SetViewerConsent {
                     viewer_consent: ViewerConsent {
                         can_server_act_on_viewer: true,
+                        should_auto_forward_ports: false,
                         should_show_system_notifications: true,
                     },
                 },
@@ -3804,6 +3844,7 @@ fn the_viewer_consent_goes_up_only_when_it_changes() {
                 request_kind: IpcRequestKind::SetViewerConsent {
                     viewer_consent: ViewerConsent {
                         can_server_act_on_viewer: false,
+                        should_auto_forward_ports: false,
                         should_show_system_notifications: true,
                     },
                 },
@@ -3826,12 +3867,14 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
         false,
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );
 
     uplink.send_viewer_consent(ViewerConsent {
         can_server_act_on_viewer: true,
+        should_auto_forward_ports: false,
         should_show_system_notifications: true,
     });
     assert_eq!(
@@ -3841,6 +3884,7 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
 
     uplink.send_viewer_consent(ViewerConsent {
         can_server_act_on_viewer: false,
+        should_auto_forward_ports: false,
         should_show_system_notifications: true,
     });
     assert_eq!(
@@ -3850,6 +3894,7 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
             request_kind: IpcRequestKind::SetViewerConsent {
                 viewer_consent: ViewerConsent {
                     can_server_act_on_viewer: false,
+                    should_auto_forward_ports: false,
                     should_show_system_notifications: true,
                 },
             },
@@ -3912,6 +3957,7 @@ fn a_new_connection_reports_the_terminal_focus_again() {
         false,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     );
@@ -10729,6 +10775,7 @@ fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
         transfer_ticket: None,
         attach_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         attach_answer: SessionAttachAnswer {
@@ -12781,6 +12828,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         sent_is_viewer_local_input_mode_on: false,
         sent_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         sent_is_terminal_focused: None,
@@ -12791,7 +12839,16 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         remote_link_timeout_ms: 30_000,
         paste_upload: build_test_paste_upload(),
         pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
-        forward_carrier: None,
+        forward_worker: None,
+        forward_jobs_submitted_count: 0,
+        forward_jobs_completed_count: 0,
+        transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
+        incoming_sender: build_incoming_channel().0,
+        pane_started_forward_by_id: BTreeMap::new(),
+        received_pane_listening_ports: None,
+        automatic_forward_state_by_port: BTreeMap::new(),
+        has_posted_automatic_forward_cap_notice: false,
+        refused_notice_posted_ports: std::collections::BTreeSet::new(),
     };
     let quit_started_at = Instant::now();
 
@@ -14835,6 +14892,7 @@ fn an_attach_request_carries_the_link_timeout_it_is_given() {
             false,
             ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         );
@@ -17720,6 +17778,7 @@ fn the_viewer_holds_each_session_post_once_and_a_resync_adds_only_what_it_missed
                 held_command_rejections: Vec::new(),
                 dropped_command_rejection_count: 0,
                 download_offers: Vec::new(),
+                pane_listening_ports: None,
             }),
             build_session_event_incoming(SessionEvent::NotificationPosted {
                 revision: 1,
@@ -17783,6 +17842,7 @@ fn a_resync_posts_each_held_rejection_run_once_with_its_count_and_counts_the_dro
                 ],
                 dropped_command_rejection_count: 2,
                 download_offers: Vec::new(),
+                pane_listening_ports: None,
             }),
         ],
     );
@@ -17839,6 +17899,7 @@ fn a_resync_carrying_another_sessions_queue_leaves_the_history_as_it_was() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         })],
     );
 
@@ -18733,6 +18794,7 @@ fn a_resync_keeps_the_lock_command_the_viewer_waits_for() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         })],
     );
 
@@ -19432,6 +19494,7 @@ fn a_resync_takes_down_the_toast_of_a_pane_that_waits_no_more_and_shows_one_that
                 held_command_rejections: Vec::new(),
                 dropped_command_rejection_count: 0,
                 download_offers: Vec::new(),
+                pane_listening_ports: None,
             }),
         ],
     );
@@ -19504,4 +19567,636 @@ fn a_refresh_that_starts_a_blocked_program_toast_writes_one_bel_before_the_frame
         Vec::<Vec<u8>>::new(),
         "the next step of the same toast writes no BEL"
     );
+}
+
+/// One uplink whose carrier stands at an unreachable address and whose
+/// worker thread runs for real, with its incoming queue kept. Starts
+/// settle only when a test feeds their results to
+/// `handle_forward_worker_result`.
+fn build_reconcile_uplink() -> (Uplink, mpsc::Receiver<Incoming>) {
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.incoming_sender = incoming_sender;
+    uplink.install_forward_worker(AttachedForwardCarrier::new(
+        "127.0.0.1:1".to_string(),
+        "test-fingerprint".to_string(),
+    ));
+    uplink.set_transfer_ticket(Some(ConnectionToken::generate()));
+    uplink.sent_viewer_consent = ViewerConsent {
+        can_server_act_on_viewer: true,
+        should_auto_forward_ports: true,
+        should_show_system_notifications: false,
+    };
+    (uplink, incoming_receiver)
+}
+
+/// The remote home of `build_reconcile_uplink`'s carrier address.
+fn build_reconcile_home() -> Home {
+    Home::Remote {
+        server_address: "127.0.0.1:1".to_string(),
+    }
+}
+
+/// One received pane listening port entry.
+fn build_received_pane_listening_port(port: u16, pane_id: PaneId) -> PaneListeningPort {
+    PaneListeningPort {
+        pane_id,
+        port,
+        connect_host: "127.0.0.1".to_string(),
+        program_name: "vite".to_string(),
+    }
+}
+
+/// Every notification this client posted, as (severity, text) pairs.
+fn list_posted_notices(client: &Client) -> Vec<(NotificationSeverity, String)> {
+    client
+        .get_notification_history()
+        .list_merged_entries()
+        .map(|entry| (entry.severity, entry.text.clone()))
+        .collect()
+}
+
+/// Start the automatic forward of `entry` with record id
+/// `forward_id` by reconciling and feeding its started result.
+fn start_automatic_forward(
+    uplink: &mut Uplink,
+    client: &mut Client,
+    home: &Home,
+    entry: &PaneListeningPort,
+    forward_id: u64,
+) {
+    uplink.received_pane_listening_ports = Some(vec![entry.clone()]);
+    uplink.reconcile_automatic_forwards(client, home, false);
+    uplink.handle_forward_worker_result(
+        home,
+        client,
+        forward_worker::ForwardWorkerResult {
+            outcome: forward_worker::ForwardWorkerOutcome::Started {
+                purpose: forward_worker::ForwardJobPurpose::Automatic { port: entry.port },
+                direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+                registered_forward: koshi_link::forward_client::RegisteredForward {
+                    forward_id,
+                    bound_listen_end: koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+                        bind_address: None,
+                        port: entry.port,
+                    },
+                },
+            },
+        },
+    );
+}
+
+#[test]
+fn a_new_desired_port_starts() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let entry = build_received_pane_listening_port(5173, PaneId::new());
+    uplink.received_pane_listening_ports = Some(vec![entry.clone()]);
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    assert!(matches!(
+        uplink.automatic_forward_state_by_port.get(&5173),
+        Some(AutomaticForwardState::Starting)
+    ));
+}
+
+#[test]
+fn a_gone_port_closes() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let entry = build_received_pane_listening_port(5173, PaneId::new());
+    start_automatic_forward(&mut uplink, &mut client, &home, &entry, 7);
+    uplink.received_pane_listening_ports = Some(Vec::new());
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    assert!(matches!(
+        uplink.automatic_forward_state_by_port.get(&5173),
+        Some(AutomaticForwardState::Closing { forward_id: 7, .. })
+    ));
+    uplink.handle_forward_worker_result(
+        &home,
+        &mut client,
+        forward_worker::ForwardWorkerResult {
+            outcome: forward_worker::ForwardWorkerOutcome::Closed {
+                purpose: forward_worker::ForwardJobPurpose::Automatic { port: 5173 },
+                closed_forward_ids: vec![7],
+            },
+        },
+    );
+    assert!(!uplink.automatic_forward_state_by_port.contains_key(&5173));
+    assert!(!uplink.automatic_forward_state_by_port.contains_key(&5173));
+}
+
+#[test]
+fn a_refused_port_is_not_retried_while_it_stays_and_is_retried_after_it_returns() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let pane_id = PaneId::new();
+    let entry = build_received_pane_listening_port(5173, pane_id);
+    uplink.received_pane_listening_ports = Some(vec![entry]);
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    uplink.handle_forward_worker_result(
+        &home,
+        &mut client,
+        forward_worker::ForwardWorkerResult {
+            outcome: forward_worker::ForwardWorkerOutcome::StartRefused {
+                purpose: forward_worker::ForwardJobPurpose::Automatic { port: 5173 },
+                direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+                connect_port: 5173,
+                refusal: koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPortTaken {
+                    port: 5173,
+                },
+            },
+        },
+    );
+    assert!(matches!(
+        uplink.automatic_forward_state_by_port.get(&5173),
+        Some(AutomaticForwardState::Refused)
+    ));
+    assert_eq!(
+        list_posted_notices(&client),
+        vec![(
+            NotificationSeverity::Warning,
+            format!(
+                "localhost:5173 is in use on this machine, so {}'s 5173 ({}, vite) is not \
+                 forwarded; koshi forward -L 5174:5173",
+                find_forward_server_label(&home),
+                pane_id.format_short_label(),
+            ),
+        )]
+    );
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    assert!(matches!(
+        uplink.automatic_forward_state_by_port.get(&5173),
+        Some(AutomaticForwardState::Refused)
+    ));
+    uplink.received_pane_listening_ports = Some(Vec::new());
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    assert!(!uplink.automatic_forward_state_by_port.contains_key(&5173));
+    uplink.received_pane_listening_ports =
+        Some(vec![build_received_pane_listening_port(5173, pane_id)]);
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    assert!(matches!(
+        uplink.automatic_forward_state_by_port.get(&5173),
+        Some(AutomaticForwardState::Starting)
+    ));
+}
+
+#[test]
+fn a_taken_port_is_retried_on_the_next_received_set_and_starts_when_free() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let pane_id = PaneId::new();
+    let entry = build_received_pane_listening_port(5173, pane_id);
+    uplink.received_pane_listening_ports = Some(vec![entry]);
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    let taken_result = || forward_worker::ForwardWorkerResult {
+        outcome: forward_worker::ForwardWorkerOutcome::StartRefused {
+            purpose: forward_worker::ForwardJobPurpose::Automatic { port: 5173 },
+            direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+            connect_port: 5173,
+            refusal: koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPortTaken {
+                port: 5173,
+            },
+        },
+    };
+    uplink.handle_forward_worker_result(&home, &mut client, taken_result());
+    uplink.reconcile_automatic_forwards(&mut client, &home, true);
+    assert!(matches!(
+        uplink.automatic_forward_state_by_port.get(&5173),
+        Some(AutomaticForwardState::Starting)
+    ));
+    uplink.handle_forward_worker_result(
+        &home,
+        &mut client,
+        forward_worker::ForwardWorkerResult {
+            outcome: forward_worker::ForwardWorkerOutcome::Started {
+                purpose: forward_worker::ForwardJobPurpose::Automatic { port: 5173 },
+                direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+                registered_forward: koshi_link::forward_client::RegisteredForward {
+                    forward_id: 7,
+                    bound_listen_end: koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+                        bind_address: None,
+                        port: 5173,
+                    },
+                },
+            },
+        },
+    );
+    assert_eq!(
+        list_posted_notices(&client),
+        vec![
+            (
+                NotificationSeverity::Warning,
+                format!(
+                    "localhost:5173 is in use on this machine, so {}'s 5173 ({}, vite) is not \
+                     forwarded; koshi forward -L 5174:5173",
+                    find_forward_server_label(&home),
+                    pane_id.format_short_label(),
+                ),
+            ),
+            (
+                NotificationSeverity::Info,
+                format!(
+                    "localhost:5173 \u{2192} {} ({}, vite)",
+                    find_forward_server_label(&home),
+                    pane_id.format_short_label(),
+                ),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_port_refused_on_three_received_sets_posts_one_warning() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let pane_id = PaneId::new();
+    let entry = build_received_pane_listening_port(5173, pane_id);
+    uplink.received_pane_listening_ports = Some(vec![entry]);
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    for _retry_index in 0..3 {
+        uplink.handle_forward_worker_result(
+            &home,
+            &mut client,
+            forward_worker::ForwardWorkerResult {
+                outcome: forward_worker::ForwardWorkerOutcome::StartRefused {
+                    purpose: forward_worker::ForwardJobPurpose::Automatic { port: 5173 },
+                    direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+                    connect_port: 5173,
+                    refusal: koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPortTaken {
+                        port: 5173,
+                    },
+                },
+            },
+        );
+        uplink.reconcile_automatic_forwards(&mut client, &home, true);
+        assert!(matches!(
+            uplink.automatic_forward_state_by_port.get(&5173),
+            Some(AutomaticForwardState::Starting)
+        ));
+    }
+    assert_eq!(
+        list_posted_notices(&client),
+        vec![(
+            NotificationSeverity::Warning,
+            format!(
+                "localhost:5173 is in use on this machine, so {}'s 5173 ({}, vite) is not \
+                 forwarded; koshi forward -L 5174:5173",
+                find_forward_server_label(&home),
+                pane_id.format_short_label(),
+            ),
+        )]
+    );
+    let repeat_counts: Vec<u32> = client
+        .get_notification_history()
+        .list_merged_entries()
+        .map(|entry| entry.repeat_count)
+        .collect();
+    assert_eq!(
+        repeat_counts,
+        vec![1],
+        "the warning posted once, not once per received set"
+    );
+}
+
+#[test]
+fn a_hand_closed_port_is_not_restarted() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let entry = build_received_pane_listening_port(5173, PaneId::new());
+    start_automatic_forward(&mut uplink, &mut client, &home, &entry, 7);
+    uplink.handle_forward_worker_result(
+        &home,
+        &mut client,
+        forward_worker::ForwardWorkerResult {
+            outcome: forward_worker::ForwardWorkerOutcome::RecordEnded { forward_id: 7 },
+        },
+    );
+    assert!(matches!(
+        uplink.automatic_forward_state_by_port.get(&5173),
+        Some(AutomaticForwardState::ClosedByPerson)
+    ));
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    assert!(matches!(
+        uplink.automatic_forward_state_by_port.get(&5173),
+        Some(AutomaticForwardState::ClosedByPerson)
+    ));
+}
+
+#[test]
+fn a_failed_automatic_close_restores_the_forward_and_the_next_reconcile_closes_it_again() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let pane_id = PaneId::new();
+    let entry = build_received_pane_listening_port(5173, pane_id);
+    start_automatic_forward(&mut uplink, &mut client, &home, &entry, 7);
+    uplink.received_pane_listening_ports = Some(Vec::new());
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    assert!(matches!(
+        uplink.automatic_forward_state_by_port.get(&5173),
+        Some(AutomaticForwardState::Closing { forward_id: 7, .. })
+    ));
+    uplink.handle_forward_worker_result(
+        &home,
+        &mut client,
+        forward_worker::ForwardWorkerResult {
+            outcome: forward_worker::ForwardWorkerOutcome::CloseFailed {
+                purpose: forward_worker::ForwardJobPurpose::Automatic { port: 5173 },
+                message: "the forward link dropped".to_string(),
+            },
+        },
+    );
+    assert!(matches!(
+        uplink.automatic_forward_state_by_port.get(&5173),
+        Some(AutomaticForwardState::Forwarded {
+            forward_id: 7,
+            connect_host,
+            pane_id: restored_pane_id,
+            program_name,
+        }) if connect_host == "127.0.0.1" && *restored_pane_id == pane_id && program_name == "vite"
+    ));
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    assert!(matches!(
+        uplink.automatic_forward_state_by_port.get(&5173),
+        Some(AutomaticForwardState::Closing { forward_id: 7, .. })
+    ));
+}
+
+#[test]
+fn a_record_ended_forwarded_port_no_longer_desired_is_forgotten_not_hand_closed() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let entry = build_received_pane_listening_port(5173, PaneId::new());
+    start_automatic_forward(&mut uplink, &mut client, &home, &entry, 7);
+    uplink.received_pane_listening_ports = Some(Vec::new());
+    uplink.handle_forward_worker_result(
+        &home,
+        &mut client,
+        forward_worker::ForwardWorkerResult {
+            outcome: forward_worker::ForwardWorkerOutcome::RecordEnded { forward_id: 7 },
+        },
+    );
+    assert!(!uplink.automatic_forward_state_by_port.contains_key(&5173));
+}
+
+#[test]
+fn consent_off_closes_all_automatic_forwards() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let entry = build_received_pane_listening_port(5173, PaneId::new());
+    start_automatic_forward(&mut uplink, &mut client, &home, &entry, 7);
+    uplink.sent_viewer_consent.should_auto_forward_ports = false;
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    assert!(matches!(
+        uplink.automatic_forward_state_by_port.get(&5173),
+        Some(AutomaticForwardState::Closing { forward_id: 7, .. })
+    ));
+}
+
+#[test]
+fn a_hundred_ports_start_sixty_four_and_post_one_cap_notice() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let pane_id = PaneId::new();
+    uplink.received_pane_listening_ports = Some(
+        (4000..4100)
+            .map(|port| build_received_pane_listening_port(port, pane_id))
+            .collect(),
+    );
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    assert_eq!(
+        uplink
+            .automatic_forward_state_by_port
+            .values()
+            .filter(|state| matches!(state, AutomaticForwardState::Starting))
+            .count(),
+        64
+    );
+    assert_eq!(
+        list_posted_notices(&client),
+        vec![(
+            NotificationSeverity::Warning,
+            format!(
+                "{} listens on more ports than koshi forwards by itself (64); koshi forward -L <port>",
+                find_forward_server_label(&home),
+            ),
+        )]
+    );
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    assert_eq!(list_posted_notices(&client).len(), 1);
+}
+
+#[test]
+fn a_started_automatic_forward_posts_its_notice() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let pane_id = PaneId::new();
+    let entry = build_received_pane_listening_port(5173, pane_id);
+    start_automatic_forward(&mut uplink, &mut client, &home, &entry, 7);
+    assert_eq!(
+        list_posted_notices(&client),
+        vec![(
+            NotificationSeverity::Info,
+            format!(
+                "localhost:5173 \u{2192} {} ({}, vite)",
+                find_forward_server_label(&home),
+                pane_id.format_short_label(),
+            ),
+        )]
+    );
+}
+
+#[test]
+fn a_permission_refusal_posts_its_notice_with_the_suggested_port() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let entry = build_received_pane_listening_port(80, PaneId::new());
+    uplink.received_pane_listening_ports = Some(vec![entry]);
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    uplink.handle_forward_worker_result(
+        &home,
+        &mut client,
+        forward_worker::ForwardWorkerResult {
+            outcome: forward_worker::ForwardWorkerOutcome::StartRefused {
+                purpose: forward_worker::ForwardJobPurpose::Automatic { port: 80 },
+                direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+                connect_port: 80,
+                refusal:
+                    koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPermissionDenied {
+                        port: 80,
+                    },
+            },
+        },
+    );
+    assert_eq!(
+        list_posted_notices(&client),
+        vec![(
+            NotificationSeverity::Warning,
+            "this account cannot listen on port 80; koshi forward -L 8080:80".to_string(),
+        )]
+    );
+}
+
+#[test]
+fn a_started_automatic_forward_with_no_program_name_omits_it() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let pane_id = PaneId::new();
+    let mut entry = build_received_pane_listening_port(5173, pane_id);
+    entry.program_name = String::new();
+    start_automatic_forward(&mut uplink, &mut client, &home, &entry, 7);
+    assert_eq!(
+        list_posted_notices(&client),
+        vec![(
+            NotificationSeverity::Info,
+            format!(
+                "localhost:5173 \u{2192} {} ({})",
+                find_forward_server_label(&home),
+                pane_id.format_short_label(),
+            ),
+        )]
+    );
+}
+
+#[test]
+fn a_taken_automatic_forward_with_no_program_name_omits_it() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let pane_id = PaneId::new();
+    let mut entry = build_received_pane_listening_port(5173, pane_id);
+    entry.program_name = String::new();
+    uplink.received_pane_listening_ports = Some(vec![entry]);
+    uplink.reconcile_automatic_forwards(&mut client, &home, false);
+    uplink.handle_forward_worker_result(
+        &home,
+        &mut client,
+        forward_worker::ForwardWorkerResult {
+            outcome: forward_worker::ForwardWorkerOutcome::StartRefused {
+                purpose: forward_worker::ForwardJobPurpose::Automatic { port: 5173 },
+                direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+                connect_port: 5173,
+                refusal: koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPortTaken {
+                    port: 5173,
+                },
+            },
+        },
+    );
+    assert_eq!(
+        list_posted_notices(&client),
+        vec![(
+            NotificationSeverity::Warning,
+            format!(
+                "localhost:5173 is in use on this machine, so {}'s 5173 ({}) is not forwarded; \
+                 koshi forward -L 5174:5173",
+                find_forward_server_label(&home),
+                pane_id.format_short_label(),
+            ),
+        )]
+    );
+}
+
+#[test]
+fn the_worker_ends_every_forward_on_the_end_all_job_and_acknowledges_it() {
+    let (mut uplink, incoming_receiver) = build_reconcile_uplink();
+    uplink.end_all_forwards();
+    assert!(
+        uplink.drain_forward_worker_jobs(Instant::now() + Duration::from_secs(5)),
+        "the worker acknowledged the end-all job"
+    );
+    let result = incoming_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the end-all result arrives");
+    assert!(matches!(
+        result,
+        Incoming::ForwardWorkerResult(worker_result)
+            if matches!(worker_result.outcome, forward_worker::ForwardWorkerOutcome::EndAllFinished)
+    ));
+    uplink.queue_forward_job(forward_worker::ForwardWorkerJob::NoteRecordEnded { forward_id: 41 });
+    assert!(
+        !uplink.drain_forward_worker_jobs(Instant::now() + Duration::from_millis(300)),
+        "the worker thread ended after the end-all job, so no later job settles"
+    );
+}
+
+#[test]
+fn a_record_ended_note_becomes_a_record_ended_result_in_worker_order() {
+    let (mut uplink, incoming_receiver) = build_reconcile_uplink();
+    uplink.queue_forward_job(forward_worker::ForwardWorkerJob::NoteRecordEnded { forward_id: 41 });
+    let result = incoming_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the record-ended result arrives");
+    assert!(matches!(
+        result,
+        Incoming::ForwardWorkerResult(worker_result)
+            if matches!(
+                worker_result.outcome,
+                forward_worker::ForwardWorkerOutcome::RecordEnded { forward_id: 41 }
+            )
+    ));
+}
+
+#[test]
+fn the_suggested_ports_name_each_edge_case() {
+    assert_eq!(compute_suggested_port_after_taken(5173), 5174);
+    assert_eq!(compute_suggested_port_after_taken(65535), 65534);
+    assert_eq!(compute_suggested_port_after_permission_denied(80), 8080);
+    assert_eq!(compute_suggested_port_after_permission_denied(443), 8443);
+    assert_eq!(compute_suggested_port_after_permission_denied(1023), 9023);
+    assert_eq!(compute_suggested_port_after_permission_denied(1024), 1025);
+    assert_eq!(compute_suggested_port_after_permission_denied(65535), 65534);
+}
+
+#[test]
+fn a_pane_forward_start_queues_on_the_worker_and_answers_on_its_result() {
+    let (mut uplink, _incoming_receiver) = build_reconcile_uplink();
+    let mut client = build_test_client();
+    let home = build_reconcile_home();
+    let settled_at_queue_time = uplink.take_forward_start(
+        &home,
+        41,
+        koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+        koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+            bind_address: None,
+            port: 5173,
+        },
+        koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 5173,
+        },
+    );
+    assert_eq!(settled_at_queue_time, None);
+    uplink.handle_forward_worker_result(
+        &home,
+        &mut client,
+        forward_worker::ForwardWorkerResult {
+            outcome: forward_worker::ForwardWorkerOutcome::Started {
+                purpose: forward_worker::ForwardJobPurpose::PaneStart {
+                    forward_start_request_id: 41,
+                },
+                direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+                registered_forward: koshi_link::forward_client::RegisteredForward {
+                    forward_id: 9,
+                    bound_listen_end: koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+                        bind_address: None,
+                        port: 5173,
+                    },
+                },
+            },
+        },
+    );
+    assert!(uplink.pane_started_forward_by_id.contains_key(&9));
 }

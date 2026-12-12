@@ -23,7 +23,7 @@
 
 use super::*;
 
-use std::collections::{btree_map, HashSet};
+use std::collections::btree_map;
 use std::sync::mpsc::Sender;
 
 use koshi_core::client::ClientOrigin;
@@ -204,6 +204,7 @@ impl Server {
             .copied()
             .unwrap_or(ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             });
         match client_origin {
@@ -335,20 +336,10 @@ impl Server {
         let root_process_id = pane_record.process_id;
         let all_process_records =
             koshi_host::process_tree::list_process_records().unwrap_or_default();
-        let Some(root_record) = all_process_records
-            .iter()
-            .find(|process_record| process_record.process_id == root_process_id)
-        else {
-            return IpcResult::PaneListeningPorts { ports: Vec::new() };
-        };
-        let member_records = koshi_host::process_tree::list_member_records(
-            std::slice::from_ref(root_record),
+        let process_ids = crate::runtime::command::port_detection::list_member_process_ids_of_pane(
+            root_process_id,
             &all_process_records,
         );
-        let mut process_ids: HashSet<u32> = HashSet::from([root_process_id]);
-        for member_record in &member_records {
-            process_ids.insert(member_record.process_id);
-        }
         let ports: Vec<u16> =
             koshi_host::socket_table::list_listening_tcp_ports_of_processes(&process_ids)
                 .into_iter()

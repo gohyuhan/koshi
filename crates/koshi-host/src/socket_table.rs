@@ -6,10 +6,20 @@
 //! `false` or an empty list. A check that cannot get its answer refuses.
 
 use std::collections::{BTreeMap, HashSet};
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream};
+
+mod listening_port_scanner;
+
+pub use listening_port_scanner::{ListeningPortScanError, ListeningPortScanner};
 
 #[cfg(test)]
 mod tests;
+
+/// Serializes the tests that bind listeners in this test process: a
+/// scanner test reads every socket of this process, so no other such
+/// test may bind or close one while it runs.
+#[cfg(test)]
+pub(crate) static LISTENING_PORT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// One listening TCP socket: the port it listens on and the process that
 /// owns it.
@@ -19,6 +29,35 @@ pub struct ListeningTcpPort {
     pub port: u16,
     /// The process that owns the socket.
     pub process_id: u32,
+    /// The local address the socket listens on.
+    pub listen_address: IpAddr,
+}
+
+/// The address a connection to a socket on `listen_address` dials:
+/// `127.0.0.1` for `0.0.0.0`, `::1` for `::`, and the address itself for
+/// every other address. Example: `192.0.2.7` gives `192.0.2.7`.
+#[must_use]
+pub fn compute_listening_port_connect_host(listen_address: IpAddr) -> IpAddr {
+    match listen_address {
+        IpAddr::V4(address_v4) if address_v4.is_unspecified() => IpAddr::from([127, 0, 0, 1]),
+        IpAddr::V6(address_v6) if address_v6.is_unspecified() => {
+            IpAddr::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        }
+        other_address => other_address,
+    }
+}
+
+/// Whether `candidate` stands over `standing` for one port: the lower owning
+/// process id stands, and among one process's sockets an IPv4 socket stands
+/// over an IPv6 one.
+pub(crate) fn does_port_entry_stand_over(
+    candidate: &ListeningTcpPort,
+    standing: &ListeningTcpPort,
+) -> bool {
+    candidate.process_id < standing.process_id
+        || (candidate.process_id == standing.process_id
+            && candidate.listen_address.is_ipv4()
+            && standing.listen_address.is_ipv6())
 }
 
 /// Whether the peer of `peer_socket` runs as the current user.
@@ -68,19 +107,29 @@ pub fn is_unix_peer_owned_by_current_user(peer_socket: &std::os::unix::net::Unix
 /// contributes nothing.
 #[must_use]
 pub fn list_listening_tcp_ports_of_processes(process_ids: &HashSet<u32>) -> Vec<ListeningTcpPort> {
-    let mut lowest_process_id_by_port: BTreeMap<u16, u32> = BTreeMap::new();
-    for listening_port in list_listening_tcp_ports(process_ids) {
-        let lowest_process_id = lowest_process_id_by_port
-            .entry(listening_port.port)
-            .or_insert(listening_port.process_id);
-        if listening_port.process_id < *lowest_process_id {
-            *lowest_process_id = listening_port.process_id;
+    dedupe_listening_ports(list_listening_tcp_ports(process_ids))
+}
+
+/// One entry per port in port order: the lowest owning process id
+/// stands, and among that process's sockets an IPv4 one stands over
+/// an IPv6 one.
+pub(crate) fn dedupe_listening_ports(
+    listening_ports: Vec<ListeningTcpPort>,
+) -> Vec<ListeningTcpPort> {
+    let mut standing_entry_by_port: BTreeMap<u16, ListeningTcpPort> = BTreeMap::new();
+    for listening_port in listening_ports {
+        match standing_entry_by_port.entry(listening_port.port) {
+            std::collections::btree_map::Entry::Vacant(vacant_entry) => {
+                vacant_entry.insert(listening_port);
+            }
+            std::collections::btree_map::Entry::Occupied(mut occupied_entry) => {
+                if does_port_entry_stand_over(&listening_port, occupied_entry.get()) {
+                    occupied_entry.insert(listening_port);
+                }
+            }
         }
     }
-    lowest_process_id_by_port
-        .into_iter()
-        .map(|(port, process_id)| ListeningTcpPort { port, process_id })
-        .collect()
+    standing_entry_by_port.into_values().collect()
 }
 
 /// The listening TCP ports of `process_ids`, before the lowest-owner
@@ -254,6 +303,50 @@ pub(crate) fn parse_proc_net_tcp_local_port(local_address: &str) -> Option<u16> 
     u32::from_str_radix(port_text, 16).ok()?.try_into().ok()
 }
 
+/// The local address a `/proc/net/tcp` local address names: eight hex digits
+/// for IPv4, thirty-two for IPv6, each four-byte word in little-endian byte
+/// order. Example: `0100007F:1F90` gives `127.0.0.1`.
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_proc_net_tcp_local_address(local_address: &str) -> Option<IpAddr> {
+    let address_text = local_address.rsplit_once(':')?.0;
+    let mut address_bytes = [0u8; 16];
+    if address_text.len() == 8 {
+        let mut reversed_bytes = [0u8; 4];
+        parse_proc_net_tcp_address_word(address_text, &mut reversed_bytes)?;
+        address_bytes[..4].copy_from_slice(&reversed_bytes);
+        return Some(IpAddr::from([
+            address_bytes[0],
+            address_bytes[1],
+            address_bytes[2],
+            address_bytes[3],
+        ]));
+    }
+    if address_text.len() != 32 {
+        return None;
+    }
+    for word_index in 0..4 {
+        let mut reversed_bytes = [0u8; 4];
+        parse_proc_net_tcp_address_word(
+            &address_text[word_index * 8..word_index * 8 + 8],
+            &mut reversed_bytes,
+        )?;
+        address_bytes[word_index * 4..word_index * 4 + 4].copy_from_slice(&reversed_bytes);
+    }
+    Some(IpAddr::from(address_bytes))
+}
+
+/// Read one eight-digit `/proc/net/tcp` address word into `reversed_bytes` in
+/// network byte order.
+#[cfg(target_os = "linux")]
+fn parse_proc_net_tcp_address_word(address_word: &str, reversed_bytes: &mut [u8; 4]) -> Option<()> {
+    for byte_index in 0..4 {
+        let byte_text = &address_word[byte_index * 2..byte_index * 2 + 2];
+        reversed_bytes[byte_index] = u8::from_str_radix(byte_text, 16).ok()?;
+    }
+    reversed_bytes.reverse();
+    Some(())
+}
+
 /// Format one address as a `/proc/net/tcp` column value: the address
 /// hex with each four-byte word in little-endian byte order, a colon,
 /// and the port as four hex digits.
@@ -293,14 +386,31 @@ mod linux_adapter {
     use std::os::unix::io::AsRawFd;
 
     /// Read `/proc/net/tcp` and `/proc/net/tcp6` as rows.
-    fn read_proc_net_tcp_rows() -> Vec<ProcNetTcpRow> {
-        let mut rows = Vec::new();
-        for table_path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            if let Ok(table_text) = std::fs::read_to_string(table_path) {
-                rows.extend(parse_proc_net_tcp(&table_text));
-            }
+    pub(super) fn read_proc_net_tcp_rows() -> Vec<ProcNetTcpRow> {
+        read_proc_net_tcp_rows_checked().unwrap_or_default()
+    }
+
+    /// Read `/proc/net/tcp` and `/proc/net/tcp6` as rows. A missing
+    /// `/proc/net/tcp6` (a kernel with no IPv6) reads as an empty
+    /// table; any other failure names its table.
+    pub(super) fn read_proc_net_tcp_rows_checked(
+    ) -> Result<Vec<ProcNetTcpRow>, super::listening_port_scanner::ListeningPortScanError> {
+        use super::listening_port_scanner::ListeningPortScanError;
+        let tcp_table_text = std::fs::read_to_string("/proc/net/tcp")
+            .map_err(|_| ListeningPortScanError::TcpTableReadFailed)?;
+        let mut rows = parse_proc_net_tcp(&tcp_table_text);
+        match std::fs::read_to_string("/proc/net/tcp6") {
+            Ok(tcp6_table_text) => rows.extend(parse_proc_net_tcp(&tcp6_table_text)),
+            Err(read_error) if read_error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ListeningPortScanError::Tcp6TableReadFailed),
         }
-        rows
+        Ok(rows)
+    }
+
+    /// The current effective user id.
+    pub(super) fn read_current_user_id() -> u32 {
+        // SAFETY: `geteuid` reads no memory and takes no arguments.
+        unsafe { libc::geteuid() }
     }
 
     pub(super) fn is_tcp_peer_owned_by_current_user(peer_socket: &TcpStream) -> bool {
@@ -382,7 +492,14 @@ mod linux_adapter {
             let Some(port) = parse_proc_net_tcp_local_port(&row.local_address) else {
                 continue;
             };
-            listening_ports.push(ListeningTcpPort { port, process_id });
+            let Some(listen_address) = parse_proc_net_tcp_local_address(&row.local_address) else {
+                continue;
+            };
+            listening_ports.push(ListeningTcpPort {
+                port,
+                process_id,
+                listen_address,
+            });
         }
         listening_ports
     }
@@ -537,19 +654,36 @@ const MACOS_TCP_STATE_OFFSET_IN_PROTOCOL_UNION: usize =
 /// them.
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MacosSocketAddresses {
+pub(super) struct MacosSocketAddresses {
     /// The version flag: 1 for IPv4, 2 for IPv6.
-    version_flag: u8,
+    pub(super) version_flag: u8,
     /// The local address bytes as the kernel reports them.
-    local_address: [u8; 16],
+    pub(super) local_address: [u8; 16],
     /// The local port.
-    local_port: u16,
+    pub(super) local_port: u16,
     /// The foreign address bytes as the kernel reports them.
-    foreign_address: [u8; 16],
+    pub(super) foreign_address: [u8; 16],
     /// The foreign port.
-    foreign_port: u16,
+    pub(super) foreign_port: u16,
     /// The TCP state, or -1 when the socket is not a TCP socket.
-    tcp_state: i32,
+    pub(super) tcp_state: i32,
+}
+
+/// The listen address `MacosSocketAddresses` names: the last four bytes for
+/// version 1 (`in4in6_addr` pads the address4 with three words before it),
+/// all sixteen for version 2, in network byte order.
+#[cfg(target_os = "macos")]
+pub(super) fn macos_listen_address(addresses: &MacosSocketAddresses) -> Option<IpAddr> {
+    match addresses.version_flag {
+        1 => Some(IpAddr::from([
+            addresses.local_address[12],
+            addresses.local_address[13],
+            addresses.local_address[14],
+            addresses.local_address[15],
+        ])),
+        2 => Some(IpAddr::from(addresses.local_address)),
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -560,7 +694,7 @@ mod macos_adapter {
 
     /// Read socket information with its kind word: the kind decides
     /// whether the protocol union holds TCP addresses.
-    fn read_tcp_socket_addresses(
+    pub(super) fn read_tcp_socket_addresses(
         process_id: i32,
         file_descriptor_number: i32,
     ) -> Option<MacosSocketAddresses> {
@@ -612,7 +746,7 @@ mod macos_adapter {
     }
 
     /// The file descriptors of one process and their types.
-    fn list_process_file_descriptors(process_id: i32) -> Vec<(i32, u32)> {
+    pub(super) fn list_process_file_descriptors(process_id: i32) -> Vec<(i32, u32)> {
         // SAFETY: `proc_pidinfo` with a null buffer reports the byte count the descriptor list needs.
         let needed_byte_count = unsafe {
             libc::proc_pidinfo(
@@ -794,9 +928,13 @@ mod macos_adapter {
                     continue;
                 };
                 if addresses.tcp_state == TCP_STATE_LISTEN {
+                    let Some(listen_address) = super::macos_listen_address(&addresses) else {
+                        continue;
+                    };
                     listening_ports.push(ListeningTcpPort {
                         port: addresses.local_port,
                         process_id,
+                        listen_address,
                     });
                 }
             }
@@ -820,10 +958,21 @@ mod windows_adapter {
     };
 
     /// The TCP state that listens.
-    const TCP_STATE_LISTEN: u32 = 2;
+    pub(super) const TCP_STATE_LISTEN: u32 = 2;
+
+    /// Read the IPv4 owner-pid table rows, or an empty list when the table
+    /// does not read.
+    pub(super) fn read_ipv4_tcp_rows() -> Vec<MIB_TCPROW_OWNER_PID> {
+        read_ipv4_tcp_rows_checked().unwrap_or_default()
+    }
 
     /// Read the IPv4 owner-pid table rows.
-    fn read_ipv4_tcp_rows() -> Vec<MIB_TCPROW_OWNER_PID> {
+    ///
+    /// # Errors
+    /// The scan error naming this table when it does not read.
+    pub(super) fn read_ipv4_tcp_rows_checked(
+    ) -> Result<Vec<MIB_TCPROW_OWNER_PID>, super::listening_port_scanner::ListeningPortScanError>
+    {
         let mut needed_byte_count: u32 = 0;
         // SAFETY: A null table pointer makes the call report the needed byte count in `needed_byte_count`.
         let first_call_result = unsafe {
@@ -837,7 +986,9 @@ mod windows_adapter {
             )
         };
         if first_call_result != 0 && needed_byte_count == 0 {
-            return Vec::new();
+            return Err(
+                super::listening_port_scanner::ListeningPortScanError::Ipv4TcpTableReadFailed,
+            );
         }
         let mut table_buffer = vec![0u8; needed_byte_count as usize];
         // SAFETY: `table_buffer` is `needed_byte_count` bytes, the size the sizing call reported.
@@ -852,7 +1003,9 @@ mod windows_adapter {
             )
         };
         if second_call_result != 0 {
-            return Vec::new();
+            return Err(
+                super::listening_port_scanner::ListeningPortScanError::Ipv4TcpTableReadFailed,
+            );
         }
         // SAFETY: `table_buffer` was filled by the call above with `dwNumEntries` rows past its count word.
         let table = unsafe { &*(table_buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()) };
@@ -870,11 +1023,22 @@ mod windows_adapter {
                 std::ptr::read_unaligned(row_bytes.as_ptr().cast::<MIB_TCPROW_OWNER_PID>())
             });
         }
-        rows
+        Ok(rows)
+    }
+
+    /// Read the IPv6 owner-pid table rows, or an empty list when the table
+    /// does not read.
+    pub(super) fn read_ipv6_tcp_rows() -> Vec<MIB_TCP6ROW_OWNER_PID> {
+        read_ipv6_tcp_rows_checked().unwrap_or_default()
     }
 
     /// Read the IPv6 owner-pid table rows.
-    fn read_ipv6_tcp_rows() -> Vec<MIB_TCP6ROW_OWNER_PID> {
+    ///
+    /// # Errors
+    /// The scan error naming this table when it does not read.
+    pub(super) fn read_ipv6_tcp_rows_checked(
+    ) -> Result<Vec<MIB_TCP6ROW_OWNER_PID>, super::listening_port_scanner::ListeningPortScanError>
+    {
         let mut needed_byte_count: u32 = 0;
         // SAFETY: A null table pointer makes the call report the needed byte count in `needed_byte_count`.
         let first_call_result = unsafe {
@@ -888,7 +1052,9 @@ mod windows_adapter {
             )
         };
         if first_call_result != 0 && needed_byte_count == 0 {
-            return Vec::new();
+            return Err(
+                super::listening_port_scanner::ListeningPortScanError::Ipv6TcpTableReadFailed,
+            );
         }
         let mut table_buffer = vec![0u8; needed_byte_count as usize];
         // SAFETY: `table_buffer` is `needed_byte_count` bytes, the size the sizing call reported.
@@ -903,7 +1069,9 @@ mod windows_adapter {
             )
         };
         if second_call_result != 0 {
-            return Vec::new();
+            return Err(
+                super::listening_port_scanner::ListeningPortScanError::Ipv6TcpTableReadFailed,
+            );
         }
         // SAFETY: `table_buffer` was filled by the call above with `dwNumEntries` rows past its count word.
         let table = unsafe { &*(table_buffer.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>()) };
@@ -921,12 +1089,12 @@ mod windows_adapter {
                 std::ptr::read_unaligned(row_bytes.as_ptr().cast::<MIB_TCP6ROW_OWNER_PID>())
             });
         }
-        rows
+        Ok(rows)
     }
 
     /// The port a table row's port word names: the port in network
     /// byte order in the low sixteen bits.
-    fn read_table_port(port_word: u32) -> u16 {
+    pub(super) fn read_table_port(port_word: u32) -> u16 {
         u16::from_be(port_word as u16)
     }
 
@@ -1111,6 +1279,7 @@ mod windows_adapter {
                 listening_ports.push(ListeningTcpPort {
                     port: read_table_port(row.dwLocalPort),
                     process_id: row.dwOwningPid,
+                    listen_address: IpAddr::from(row.dwLocalAddr.to_le_bytes()),
                 });
             }
         }
@@ -1119,6 +1288,7 @@ mod windows_adapter {
                 listening_ports.push(ListeningTcpPort {
                     port: read_table_port(row.dwLocalPort),
                     process_id: row.dwOwningPid,
+                    listen_address: IpAddr::from(row.ucLocalAddr),
                 });
             }
         }

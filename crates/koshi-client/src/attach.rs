@@ -156,6 +156,7 @@
 //! compares these values with the state shown on the screen and repaints when
 //! one changes.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::io::Write;
 use std::mem::take;
@@ -193,6 +194,7 @@ use koshi_core::command::{
 };
 use koshi_core::constant::{compute_frame_interval, compute_heartbeat_interval};
 use koshi_core::event::RejectReason;
+use koshi_core::forward::PaneListeningPort;
 use koshi_core::geometry::{Direction, PixelCellSize, Rect as CoreRect, Size};
 use koshi_core::ids::{ClientId, CommandId, FloatingPaneId, PaneId, SessionId, TabId};
 use koshi_core::key::{KeyEventKind, KeyInput, KeySequence};
@@ -243,9 +245,8 @@ use koshi_link::config::{
 };
 use koshi_link::discovery::{self, SessionRow};
 use koshi_link::error::CliError;
-use koshi_link::forward_client::carrier::{AttachedForwardCarrier, CarrierForwardError};
+use koshi_link::forward_client::carrier::AttachedForwardCarrier;
 use koshi_link::forward_client::format_forward_register_refusal;
-use koshi_link::forward_client::listener::StartForwardError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client;
 use koshi_link::progress_line::ProgressLine;
@@ -262,6 +263,7 @@ use koshi_link::talk;
 use pane_download::{EndedDownloadAttempt, PaneDownload};
 use paste_upload::{PasteUpload, PasteUploadEvent, RemoteSession, UploadDestination};
 
+mod forward_worker;
 /// Rebuilding the snapshot this terminal paints from the frame the session
 /// sent.
 pub mod paint;
@@ -2307,6 +2309,9 @@ enum Incoming {
     /// The end of one pane download attempt, boxed
     /// ([`Uplink::handle_ended_download_attempt`]).
     DownloadAttemptEnded(Box<EndedDownloadAttempt>),
+    /// What one forward worker job settled, boxed, or a forward record
+    /// the router ended while no job waited on it.
+    ForwardWorkerResult(Box<forward_worker::ForwardWorkerResult>),
     /// A reading of this viewer's config files that differs from the one
     /// before it, boxed ([`viewer_config_watch`]).
     ConfigFilesRead(Box<viewer_config_watch::ConfigFilesRead>),
@@ -2428,9 +2433,87 @@ struct Uplink {
     paste_upload: PasteUpload,
     /// The pane downloads offered to this viewer. They live across links.
     pane_download: PaneDownload,
-    /// The forwards this terminal carries for pane-started starts.
-    /// Created on the first start; lives across links.
-    forward_carrier: Option<AttachedForwardCarrier>,
+    /// The forward worker thread and its job queue, spawned with the
+    /// carrier's first start. Lives across links.
+    forward_worker: Option<forward_worker::ForwardWorkerHandle>,
+    /// How many worker jobs were queued.
+    forward_jobs_submitted_count: u64,
+    /// How many worker jobs reported finished.
+    forward_jobs_completed_count: u64,
+    /// The transfer ticket start and close jobs present, shared with
+    /// the worker thread. The loop sets it on every restored link.
+    transfer_ticket_slot: Arc<std::sync::Mutex<Option<ConnectionToken>>>,
+    /// The loop's incoming queue, which the worker thread and the
+    /// record-ended reporter send results onto.
+    incoming_sender: mpsc::SyncSender<Incoming>,
+    /// The forwards a pane started this terminal carrying, by record
+    /// id. Lives across links.
+    pane_started_forward_by_id: BTreeMap<u64, PaneStartedForward>,
+    /// The last whole set of pane listening ports this link received,
+    /// in port order, or `None` before the first set arrived or the
+    /// snapshot named none. Lives across links.
+    received_pane_listening_ports: Option<Vec<PaneListeningPort>>,
+    /// The state of every automatic forward port this terminal
+    /// tracks, by viewer port. Lives across links.
+    automatic_forward_state_by_port: BTreeMap<u16, AutomaticForwardState>,
+    /// Whether the automatic-forward cap notice stands posted until a
+    /// reconcile leaves no port out.
+    has_posted_automatic_forward_cap_notice: bool,
+    /// Viewer ports whose refusal notice stands posted for their
+    /// current appearance in the desired set, by port.
+    refused_notice_posted_ports: std::collections::BTreeSet<u16>,
+}
+
+/// The most automatic forwards one terminal carries by itself.
+const MAX_AUTOMATIC_FORWARD_COUNT: usize = 64;
+
+/// The state of one automatic forward port.
+#[derive(Debug, Clone)]
+enum AutomaticForwardState {
+    /// The start job runs on the worker and has not settled.
+    Starting,
+    /// The forward stands under this record id, dialing this connect
+    /// host for this pane's program.
+    Forwarded {
+        /// The record's id.
+        forward_id: u64,
+        /// The host a connection through the forward dials on the
+        /// session machine: an IP literal.
+        connect_host: String,
+        /// The pane whose program listens.
+        pane_id: PaneId,
+        /// The file name of the listening program. Empty when the
+        /// system did not tell the session the name.
+        program_name: String,
+    },
+    /// This terminal queued the close of this record and no result
+    /// settled it yet. The labels are the Forwarded ones the close
+    /// began from; `pane_id` is `None` when the close began from a
+    /// start whose port the received set no longer held.
+    Closing {
+        /// The record's id.
+        forward_id: u64,
+        /// The connect host the forward dialed.
+        connect_host: String,
+        /// The pane whose program listened, when known.
+        pane_id: Option<PaneId>,
+        /// The file name of the listening program.
+        program_name: String,
+    },
+    /// The latest start was refused while the port stays desired.
+    Refused,
+    /// The person closed this forward while its port stays desired.
+    ClosedByPerson,
+}
+
+/// One forward a pane started this terminal carrying, as its start
+/// registered it.
+#[derive(Debug, Clone)]
+struct PaneStartedForward {
+    /// Which machine listens.
+    direction: koshi_ipc::forward_stream::ForwardDirection,
+    /// The listen end with its bound port filled in.
+    bound_listen_end: koshi_ipc::forward_stream::ForwardListenEnd,
 }
 
 /// One writer thread [`spawn_uplink_writer`] started: the queue it writes from,
@@ -2558,111 +2641,881 @@ impl Uplink {
     ) {
         self.is_linked = true;
         self.link_serial += 1;
-        self.transfer_ticket = transfer_ticket.clone();
+        self.set_transfer_ticket(transfer_ticket.clone());
         self.note_forward_link_restored();
         self.note_upload_link_restored(client);
         self.note_download_link_restored(client);
     }
 
+    /// Set the transfer ticket the forward worker's start and close
+    /// jobs present, beside this link's own ticket.
+    fn set_transfer_ticket(&mut self, transfer_ticket: Option<ConnectionToken>) {
+        self.transfer_ticket = transfer_ticket.clone();
+        *self
+            .transfer_ticket_slot
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner()) = transfer_ticket;
+    }
+
     /// Restore the forward carrier on a returned attach link, when one
-    /// stands and the server handed this attach a ticket.
+    /// stands and the server handed this attach a ticket. The restore
+    /// runs as a worker job; its failure is logged when its result
+    /// arrives.
     fn note_forward_link_restored(&mut self) {
         let Some(transfer_ticket) = self.transfer_ticket.clone() else {
             return;
         };
-        if let Some(forward_carrier) = &mut self.forward_carrier {
-            if let Err(carrier_error) = forward_carrier.note_link_restored(
-                koshi_ipc::remote_wire::ForwardCredential::TransferTicket(transfer_ticket),
-            ) {
-                tracing::warn!("{carrier_error}");
+        if self.forward_worker.is_some() {
+            self.queue_forward_job(forward_worker::ForwardWorkerJob::RestoreLink {
+                credential: koshi_ipc::remote_wire::ForwardCredential::TransferTicket(
+                    transfer_ticket,
+                ),
+            });
+        }
+    }
+
+    /// Queue one job on the forward worker thread.
+    fn queue_forward_job(&mut self, job: forward_worker::ForwardWorkerJob) {
+        self.forward_jobs_submitted_count += 1;
+        if let Some(forward_worker) = &self.forward_worker {
+            let _ = forward_worker.job_sender.send(job);
+        }
+    }
+
+    /// Wait until every queued worker job reported finished, at most
+    /// until `deadline`. Returns whether the worker went idle: `true`
+    /// at once when no job waits. A result whose job finished stands
+    /// on the incoming queue for the loop to take.
+    fn drain_forward_worker_jobs(&mut self, deadline: Instant) -> bool {
+        let Some(forward_worker) = &self.forward_worker else {
+            return true;
+        };
+        while self.forward_jobs_completed_count < self.forward_jobs_submitted_count {
+            let wait_duration = deadline.saturating_duration_since(Instant::now());
+            match forward_worker
+                .completion_receiver
+                .recv_timeout(wait_duration)
+            {
+                Ok(()) => self.forward_jobs_completed_count += 1,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Queue one forward the session asked this terminal to carry on
+    /// the worker thread. The consent this link last sent is rechecked
+    /// against the person's config as it stands. `Some(outcome)` is an
+    /// answer that settled here; `None` means the worker's result
+    /// carries the answer when it arrives.
+    fn take_forward_start(
+        &mut self,
+        home: &Home,
+        forward_start_request_id: u64,
+        direction: koshi_ipc::forward_stream::ForwardDirection,
+        listen_end: koshi_ipc::forward_stream::ForwardListenEnd,
+        connect_end: koshi_ipc::forward_stream::ForwardConnectEnd,
+    ) -> Option<koshi_ipc::protocol::ForwardStartOutcome> {
+        use koshi_ipc::protocol::ForwardStartOutcome;
+        if !self.sent_viewer_consent.can_server_act_on_viewer {
+            return Some(ForwardStartOutcome::Refused {
+                message: "allow-remote-actions is off for this server".to_string(),
+            });
+        }
+        let Home::Remote { server_address } = home else {
+            return Some(ForwardStartOutcome::Refused {
+                message: "this terminal has no server to forward to".to_string(),
+            });
+        };
+        if self.transfer_ticket.is_none() {
+            return Some(ForwardStartOutcome::Refused {
+                message: "this terminal holds no ticket to carry a forward".to_string(),
+            });
+        }
+        if let Err(message) = self.ensure_forward_worker(server_address) {
+            return Some(ForwardStartOutcome::Refused { message });
+        }
+        self.queue_forward_job(forward_worker::ForwardWorkerJob::StartForward {
+            purpose: forward_worker::ForwardJobPurpose::PaneStart {
+                forward_start_request_id,
+            },
+            direction,
+            listen_end,
+            connect_end,
+        });
+        None
+    }
+
+    /// Stand the carrier and its worker thread, creating the carrier
+    /// on the first start. The refusal sentence is the answer's when
+    /// the saved server cannot be read or names no fingerprint. The
+    /// worker thread owns the carrier alone.
+    fn ensure_forward_worker(&mut self, server_address: &str) -> Result<(), String> {
+        if self.forward_worker.is_some() {
+            return Ok(());
+        }
+        let saved_server =
+            match koshi_link::remote_client::find_saved_server_at_address(server_address) {
+                Ok(saved_server) => saved_server,
+                Err(_) => {
+                    return Err(format!(
+                        "this machine has no saved server at {server_address}"
+                    ));
+                }
+            };
+        let Some(certificate_fingerprint) = saved_server.certificate_fingerprint else {
+            return Err(format!(
+                "the saved server at {server_address} has no certificate fingerprint"
+            ));
+        };
+        self.install_forward_worker(AttachedForwardCarrier::new(
+            server_address.to_string(),
+            certificate_fingerprint,
+        ));
+        Ok(())
+    }
+
+    /// Give `carrier` to a new worker thread. The thread owns the
+    /// carrier alone; this link keeps only its handle.
+    fn install_forward_worker(&mut self, carrier: AttachedForwardCarrier) {
+        self.forward_worker = Some(forward_worker::spawn_forward_worker(
+            carrier,
+            Arc::clone(&self.transfer_ticket_slot),
+            self.incoming_sender.clone(),
+        ));
+    }
+
+    /// Apply one worker result on the loop thread. A pane-started
+    /// start answers the session here; an automatic start, refusal,
+    /// close, or ended record moves its port's state and posts its
+    /// notice here; a restore failure logs here. Every result ends
+    /// in a reconcile.
+    fn handle_forward_worker_result(
+        &mut self,
+        home: &Home,
+        client: &mut Client,
+        result: forward_worker::ForwardWorkerResult,
+    ) {
+        use forward_worker::{ForwardJobPurpose, ForwardWorkerOutcome};
+        let mut excluded_port: Option<u16> = None;
+        match result.outcome {
+            ForwardWorkerOutcome::Started {
+                purpose:
+                    ForwardJobPurpose::PaneStart {
+                        forward_start_request_id,
+                    },
+                direction,
+                registered_forward,
+            } => {
+                self.note_pane_started_forward(direction, &registered_forward);
+                self.send_request(IpcRequestKind::ForwardStartAnswer {
+                    forward_start_request_id,
+                    outcome: koshi_ipc::protocol::ForwardStartOutcome::Started {
+                        forward_id: registered_forward.forward_id,
+                        bound_listen_end: registered_forward.bound_listen_end,
+                    },
+                });
+            }
+            ForwardWorkerOutcome::StartRefused {
+                purpose:
+                    ForwardJobPurpose::PaneStart {
+                        forward_start_request_id,
+                    },
+                direction,
+                connect_port,
+                refusal,
+            } => {
+                self.send_request(IpcRequestKind::ForwardStartAnswer {
+                    forward_start_request_id,
+                    outcome: koshi_ipc::protocol::ForwardStartOutcome::Refused {
+                        message: format_forward_register_refusal(
+                            &refusal,
+                            direction,
+                            connect_port,
+                            &find_forward_server_label(home),
+                        ),
+                    },
+                });
+            }
+            ForwardWorkerOutcome::StartFailed {
+                purpose:
+                    ForwardJobPurpose::PaneStart {
+                        forward_start_request_id,
+                    },
+                message,
+            } => {
+                self.send_request(IpcRequestKind::ForwardStartAnswer {
+                    forward_start_request_id,
+                    outcome: koshi_ipc::protocol::ForwardStartOutcome::Refused { message },
+                });
+            }
+            ForwardWorkerOutcome::Started {
+                purpose: ForwardJobPurpose::Automatic { port },
+                registered_forward,
+                ..
+            } => {
+                self.note_automatic_forward_started(port, registered_forward.forward_id);
+                if self.is_pane_listening_port_desired(port) {
+                    self.post_automatic_forward_started_notice(client, home, port);
+                }
+            }
+            ForwardWorkerOutcome::StartRefused {
+                purpose: ForwardJobPurpose::Automatic { port },
+                refusal,
+                ..
+            } => {
+                self.note_automatic_forward_start_refused(client, home, port, &refusal);
+            }
+            ForwardWorkerOutcome::StartFailed {
+                purpose: ForwardJobPurpose::Automatic { port },
+                ..
+            } => {
+                self.automatic_forward_state_by_port.remove(&port);
+                excluded_port = Some(port);
+            }
+            ForwardWorkerOutcome::Closed {
+                purpose: ForwardJobPurpose::Automatic { port },
+                closed_forward_ids,
+            } => {
+                self.note_automatic_forwards_closed(port, &closed_forward_ids);
+            }
+            ForwardWorkerOutcome::Closed {
+                purpose: ForwardJobPurpose::PaneStart { .. },
+                closed_forward_ids,
+            } => {
+                self.note_forwards_closed(&closed_forward_ids);
+            }
+            ForwardWorkerOutcome::CloseFailed {
+                purpose: ForwardJobPurpose::Automatic { port },
+                message,
+            } => {
+                self.note_automatic_forward_close_failed(port);
+                excluded_port = Some(port);
+                tracing::warn!("{message}");
+            }
+            ForwardWorkerOutcome::CloseFailed {
+                purpose: ForwardJobPurpose::PaneStart { .. },
+                message,
+            } => {
+                tracing::warn!("{message}");
+            }
+            ForwardWorkerOutcome::Restored { message } => {
+                if let Some(message) = message {
+                    tracing::warn!("{message}");
+                }
+            }
+            ForwardWorkerOutcome::RecordEnded { forward_id } => {
+                self.note_forward_record_ended(forward_id);
+            }
+            ForwardWorkerOutcome::EndAllFinished => {}
+        }
+        self.reconcile_automatic_forwards_inner(client, home, excluded_port, false);
+    }
+
+    /// Record one pane-started forward in the registry the
+    /// already-carried check of reconcile reads.
+    fn note_pane_started_forward(
+        &mut self,
+        direction: koshi_ipc::forward_stream::ForwardDirection,
+        registered_forward: &koshi_link::forward_client::RegisteredForward,
+    ) {
+        self.pane_started_forward_by_id.insert(
+            registered_forward.forward_id,
+            PaneStartedForward {
+                direction,
+                bound_listen_end: registered_forward.bound_listen_end.clone(),
+            },
+        );
+    }
+
+    /// Move one automatic start to Forwarded under `forward_id`, with
+    /// the labels the received set holds for its port. A start whose
+    /// port the set no longer holds closes at once.
+    fn note_automatic_forward_started(&mut self, port: u16, forward_id: u64) {
+        let received_entry = self
+            .received_pane_listening_ports
+            .as_ref()
+            .and_then(|received| received.iter().find(|entry| entry.port == port))
+            .cloned();
+        match received_entry {
+            Some(received_entry) => {
+                self.automatic_forward_state_by_port.insert(
+                    port,
+                    AutomaticForwardState::Forwarded {
+                        forward_id,
+                        connect_host: received_entry.connect_host,
+                        pane_id: received_entry.pane_id,
+                        program_name: received_entry.program_name,
+                    },
+                );
+            }
+            None => {
+                self.queue_automatic_forward_close(port, forward_id, None);
             }
         }
     }
 
-    /// Start one forward the session asked this terminal to carry, and
-    /// answer with what settled. The consent this link last sent is
-    /// rechecked against the person's config as it stands.
-    fn take_forward_start(
+    /// Post the `Started` notice of the automatic forward on `port`.
+    fn post_automatic_forward_started_notice(
         &mut self,
+        client: &mut Client,
         home: &Home,
-        direction: koshi_ipc::forward_stream::ForwardDirection,
-        listen_end: &koshi_ipc::forward_stream::ForwardListenEnd,
-        connect_end: &koshi_ipc::forward_stream::ForwardConnectEnd,
-    ) -> koshi_ipc::protocol::ForwardStartOutcome {
-        use koshi_ipc::protocol::ForwardStartOutcome;
-        if !self.sent_viewer_consent.can_server_act_on_viewer {
-            return ForwardStartOutcome::Refused {
-                message: "allow-remote-actions is off for this server".to_string(),
-            };
-        }
-        let Home::Remote { server_address } = home else {
-            return ForwardStartOutcome::Refused {
-                message: "this terminal has no server to forward to".to_string(),
-            };
+        port: u16,
+    ) {
+        let Some(AutomaticForwardState::Forwarded {
+            pane_id,
+            program_name,
+            ..
+        }) = self.automatic_forward_state_by_port.get(&port).cloned()
+        else {
+            return;
         };
-        let Some(transfer_ticket) = self.transfer_ticket.clone() else {
-            return ForwardStartOutcome::Refused {
-                message: "this terminal holds no ticket to carry a forward".to_string(),
-            };
-        };
-        if self.forward_carrier.is_none() {
-            let saved_server =
-                match koshi_link::remote_client::find_saved_server_at_address(server_address) {
-                    Ok(saved_server) => saved_server,
-                    Err(_) => {
-                        return ForwardStartOutcome::Refused {
-                            message: format!(
-                                "this machine has no saved server at {server_address}"
+        let text = format!(
+            "localhost:{port} \u{2192} {} ({})",
+            find_forward_server_label(home),
+            format_pane_program_label(pane_id, &program_name),
+        );
+        client.post_core_notification(
+            koshi_core::notification::NotificationSeverity::Info,
+            &text,
+            NonZeroU32::MIN,
+            SystemTime::now(),
+        );
+    }
+
+    /// Settle one refused automatic start on `port`: a taken port a
+    /// pane-started forward now covers drops silently, a taken or
+    /// unprivileged port is Refused with its Warning notice, and
+    /// every other refusal drops the port so an outside reconcile
+    /// tries again.
+    fn note_automatic_forward_start_refused(
+        &mut self,
+        client: &mut Client,
+        home: &Home,
+        port: u16,
+        refusal: &koshi_ipc::forward_stream::ForwardRegisterRefusal,
+    ) {
+        let received_entry = self
+            .received_pane_listening_ports
+            .as_ref()
+            .and_then(|received| received.iter().find(|entry| entry.port == port))
+            .cloned();
+        match refusal {
+            koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPortTaken { .. }
+                if self.does_pane_started_forward_listen_on(port) =>
+            {
+                self.automatic_forward_state_by_port.remove(&port);
+            }
+            koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPortTaken { .. } => {
+                match received_entry {
+                    Some(received_entry) => {
+                        self.automatic_forward_state_by_port
+                            .insert(port, AutomaticForwardState::Refused);
+                        if !self.refused_notice_posted_ports.insert(port) {
+                            return;
+                        }
+                        let text = format!(
+                            "localhost:{port} is in use on this machine, so {}'s {port} ({}) is \
+                             not forwarded; koshi forward -L {}:{port}",
+                            find_forward_server_label(home),
+                            format_pane_program_label(
+                                received_entry.pane_id,
+                                &received_entry.program_name,
                             ),
-                        };
+                            compute_suggested_port_after_taken(port),
+                        );
+                        client.post_core_notification(
+                            koshi_core::notification::NotificationSeverity::Warning,
+                            &text,
+                            NonZeroU32::MIN,
+                            SystemTime::now(),
+                        );
                     }
-                };
-            let Some(certificate_fingerprint) = saved_server.certificate_fingerprint else {
-                return ForwardStartOutcome::Refused {
-                    message: format!(
-                        "the saved server at {server_address} has no certificate fingerprint"
-                    ),
-                };
-            };
-            self.forward_carrier = Some(AttachedForwardCarrier::new(
-                server_address.clone(),
-                certificate_fingerprint,
-            ));
-        }
-        let server_label = koshi_link::remote_client::find_saved_server_at_address(server_address)
-            .ok()
-            .and_then(|saved_server| saved_server.server_name)
-            .unwrap_or_else(|| server_address.clone());
-        let forward_carrier = self.forward_carrier.as_mut().expect("the carrier stands");
-        match forward_carrier.start_forward(
-            koshi_ipc::remote_wire::ForwardCredential::TransferTicket(transfer_ticket),
-            direction,
-            listen_end,
-            connect_end,
-        ) {
-            Ok(registered_forward) => ForwardStartOutcome::Started {
-                forward_id: registered_forward.forward_id,
-                bound_listen_end: registered_forward.bound_listen_end,
-            },
-            Err(CarrierForwardError::Refused(message)) => ForwardStartOutcome::Refused { message },
-            Err(CarrierForwardError::Start(StartForwardError::BindRefused(refusal)))
-            | Err(CarrierForwardError::Start(StartForwardError::RegisterRefused(refusal))) => {
-                let connect_port = match connect_end {
-                    koshi_ipc::forward_stream::ForwardConnectEnd::Tcp { port, .. } => *port,
-                    _ => 0,
-                };
-                ForwardStartOutcome::Refused {
-                    message: format_forward_register_refusal(
-                        &refusal,
-                        direction,
-                        connect_port,
-                        &server_label,
-                    ),
+                    None => {
+                        self.automatic_forward_state_by_port.remove(&port);
+                    }
                 }
             }
-            Err(carrier_error) => ForwardStartOutcome::Refused {
-                message: carrier_error.to_string(),
+            koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPermissionDenied {
+                ..
+            } => {
+                self.automatic_forward_state_by_port
+                    .insert(port, AutomaticForwardState::Refused);
+                if !self.refused_notice_posted_ports.insert(port) {
+                    return;
+                }
+                let suggested_port = compute_suggested_port_after_permission_denied(port);
+                let text = format!(
+                    "this account cannot listen on port {port}; koshi forward -L {suggested_port}:{port}"
+                );
+                client.post_core_notification(
+                    koshi_core::notification::NotificationSeverity::Warning,
+                    &text,
+                    NonZeroU32::MIN,
+                    SystemTime::now(),
+                );
+            }
+            _ => {
+                self.automatic_forward_state_by_port.remove(&port);
+            }
+        }
+    }
+
+    /// Restore one automatic forward whose close failed: the record
+    /// and its viewer listener still stand, so the port is Forwarded
+    /// under the labels the close began from. A close that began
+    /// with no labels known forgets the port.
+    fn note_automatic_forward_close_failed(&mut self, port: u16) {
+        let closing_state = self.automatic_forward_state_by_port.get(&port).cloned();
+        match closing_state {
+            Some(AutomaticForwardState::Closing {
+                forward_id,
+                connect_host,
+                pane_id: Some(pane_id),
+                program_name,
+            }) => {
+                self.automatic_forward_state_by_port.insert(
+                    port,
+                    AutomaticForwardState::Forwarded {
+                        forward_id,
+                        connect_host,
+                        pane_id,
+                        program_name,
+                    },
+                );
+            }
+            _ => {
+                self.automatic_forward_state_by_port.remove(&port);
+            }
+        }
+    }
+
+    /// Forget one automatic forward whose close this terminal queued
+    /// settled, and every registry entry naming a closed record.
+    fn note_automatic_forwards_closed(&mut self, port: u16, closed_forward_ids: &[u64]) {
+        let is_closing_closed_record = match self.automatic_forward_state_by_port.get(&port) {
+            Some(AutomaticForwardState::Closing { forward_id, .. }) => {
+                closed_forward_ids.contains(forward_id)
+            }
+            _ => false,
+        };
+        if is_closing_closed_record {
+            self.automatic_forward_state_by_port.remove(&port);
+        }
+        self.note_forwards_closed(closed_forward_ids);
+    }
+
+    /// Forget every registry entry naming one of `closed_forward_ids`.
+    fn note_forwards_closed(&mut self, closed_forward_ids: &[u64]) {
+        for closed_forward_id in closed_forward_ids {
+            self.pane_started_forward_by_id.remove(closed_forward_id);
+        }
+        self.automatic_forward_state_by_port
+            .retain(|_, state| match state {
+                AutomaticForwardState::Forwarded { forward_id, .. }
+                | AutomaticForwardState::Closing { forward_id, .. } => {
+                    !closed_forward_ids.contains(forward_id)
+                }
+                AutomaticForwardState::Starting
+                | AutomaticForwardState::Refused
+                | AutomaticForwardState::ClosedByPerson => true,
+            });
+    }
+
+    /// Settle one record the router ended: a record this terminal
+    /// closed itself only finishes the close; a forwarded automatic
+    /// record makes its port ClosedByPerson.
+    fn note_forward_record_ended(&mut self, forward_id: u64) {
+        self.pane_started_forward_by_id.remove(&forward_id);
+        let ended_port_state: Option<(u16, AutomaticForwardState)> = self
+            .automatic_forward_state_by_port
+            .iter()
+            .find(|(_, state)| match state {
+                AutomaticForwardState::Forwarded {
+                    forward_id: state_forward_id,
+                    ..
+                }
+                | AutomaticForwardState::Closing {
+                    forward_id: state_forward_id,
+                    ..
+                } => *state_forward_id == forward_id,
+                AutomaticForwardState::Starting
+                | AutomaticForwardState::Refused
+                | AutomaticForwardState::ClosedByPerson => false,
+            })
+            .map(|(&port, state)| (port, state.clone()));
+        if let Some((ended_port, ended_state)) = ended_port_state {
+            match ended_state {
+                AutomaticForwardState::Closing { .. } => {
+                    self.automatic_forward_state_by_port.remove(&ended_port);
+                }
+                AutomaticForwardState::Forwarded { .. } => {
+                    if self.is_pane_listening_port_desired(ended_port) {
+                        self.automatic_forward_state_by_port
+                            .insert(ended_port, AutomaticForwardState::ClosedByPerson);
+                    } else {
+                        self.automatic_forward_state_by_port.remove(&ended_port);
+                    }
+                }
+                AutomaticForwardState::Starting
+                | AutomaticForwardState::Refused
+                | AutomaticForwardState::ClosedByPerson => {}
+            }
+        }
+    }
+
+    /// Whether the pane-started forwards this terminal carries listen
+    /// (viewer side, TCP) on `port`.
+    fn does_pane_started_forward_listen_on(&self, port: u16) -> bool {
+        self.pane_started_forward_by_id
+            .values()
+            .any(|pane_started_forward| {
+                pane_started_forward.direction
+                    == koshi_ipc::forward_stream::ForwardDirection::ViewerListen
+                    && matches!(
+                        &pane_started_forward.bound_listen_end,
+                        koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+                            port: bound_port,
+                            ..
+                        } if *bound_port == port
+                    )
+            })
+    }
+
+    /// Whether `port` stands in the desired set: received, with this
+    /// link's consent allowing automatic forwards.
+    fn is_pane_listening_port_desired(&self, port: u16) -> bool {
+        self.sent_viewer_consent.should_auto_forward_ports
+            && self
+                .received_pane_listening_ports
+                .as_ref()
+                .is_some_and(|received| received.iter().any(|entry| entry.port == port))
+    }
+
+    /// Reconcile the automatic forwards with the desired set after an
+    /// outside trigger: a received set or a consent change.
+    /// `should_retry_refused` names whether Refused ports the set
+    /// still holds start again: received sets retry them, consent
+    /// changes do not.
+    fn reconcile_automatic_forwards(
+        &mut self,
+        client: &mut Client,
+        home: &Home,
+        should_retry_refused: bool,
+    ) {
+        self.reconcile_automatic_forwards_inner(client, home, None, should_retry_refused);
+    }
+
+    /// Reconcile the automatic forwards with the desired set. Closes
+    /// every Forwarded port the set no longer holds or whose connect
+    /// host changed, updates labels a Forwarded port changed under,
+    /// forgets Refused and ClosedByPerson ports the set no longer
+    /// holds, and starts each remaining desired port in port order
+    /// up to [`MAX_AUTOMATIC_FORWARD_COUNT`] automatic forwards.
+    /// `excluded_port` names a port whose latest result this
+    /// reconcile does not retry. `should_retry_refused` names
+    /// whether Refused ports still desired start again.
+    fn reconcile_automatic_forwards_inner(
+        &mut self,
+        client: &mut Client,
+        home: &Home,
+        excluded_port: Option<u16>,
+        should_retry_refused: bool,
+    ) {
+        let desired_ports: Vec<u16> = if self.sent_viewer_consent.should_auto_forward_ports {
+            self.received_pane_listening_ports
+                .as_ref()
+                .map(|received| received.iter().map(|entry| entry.port).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.refused_notice_posted_ports
+            .retain(|port| desired_ports.contains(port));
+        self.automatic_forward_state_by_port
+            .retain(|port, state| match state {
+                AutomaticForwardState::Refused | AutomaticForwardState::ClosedByPerson => {
+                    desired_ports.contains(port)
+                }
+                AutomaticForwardState::Starting
+                | AutomaticForwardState::Forwarded { .. }
+                | AutomaticForwardState::Closing { .. } => true,
+            });
+        let mut closes_to_queue: Vec<(u16, u64, PaneId, String, String)> = Vec::new();
+        let mut label_updates: Vec<(u16, PaneId, String)> = Vec::new();
+        for (&forwarded_port, state) in &self.automatic_forward_state_by_port {
+            let AutomaticForwardState::Forwarded {
+                forward_id,
+                connect_host,
+                pane_id,
+                program_name,
+            } = state
+            else {
+                continue;
+            };
+            let desired_entry = if self.sent_viewer_consent.should_auto_forward_ports {
+                self.received_pane_listening_ports
+                    .as_ref()
+                    .and_then(|received| received.iter().find(|entry| entry.port == forwarded_port))
+            } else {
+                None
+            };
+            match desired_entry {
+                None => closes_to_queue.push((
+                    forwarded_port,
+                    *forward_id,
+                    *pane_id,
+                    connect_host.clone(),
+                    program_name.clone(),
+                )),
+                Some(desired_entry) if desired_entry.connect_host != *connect_host => {
+                    closes_to_queue.push((
+                        forwarded_port,
+                        *forward_id,
+                        *pane_id,
+                        connect_host.clone(),
+                        program_name.clone(),
+                    ));
+                }
+                Some(desired_entry)
+                    if desired_entry.pane_id != *pane_id
+                        || desired_entry.program_name != *program_name =>
+                {
+                    label_updates.push((
+                        forwarded_port,
+                        desired_entry.pane_id,
+                        desired_entry.program_name.clone(),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for (forwarded_port, pane_id, program_name) in label_updates {
+            if let Some(AutomaticForwardState::Forwarded {
+                pane_id: stored_pane_id,
+                program_name: stored_program_name,
+                ..
+            }) = self
+                .automatic_forward_state_by_port
+                .get_mut(&forwarded_port)
+            {
+                *stored_pane_id = pane_id;
+                *stored_program_name = program_name;
+            }
+        }
+        for (forwarded_port, forward_id, pane_id, connect_host, program_name) in closes_to_queue {
+            if Some(forwarded_port) != excluded_port {
+                self.queue_automatic_forward_close(
+                    forwarded_port,
+                    forward_id,
+                    Some((pane_id, connect_host, program_name)),
+                );
+            }
+        }
+        if should_retry_refused {
+            self.automatic_forward_state_by_port.retain(|port, state| {
+                !(desired_ports.contains(port) && matches!(state, AutomaticForwardState::Refused))
+            });
+        }
+        let mut automatic_forward_count = self
+            .automatic_forward_state_by_port
+            .values()
+            .filter(|state| {
+                matches!(
+                    state,
+                    AutomaticForwardState::Starting
+                        | AutomaticForwardState::Forwarded { .. }
+                        | AutomaticForwardState::Closing { .. }
+                )
+            })
+            .count();
+        let mut has_port_left_out_by_cap = false;
+        for port in desired_ports {
+            if Some(port) == excluded_port
+                || self.automatic_forward_state_by_port.contains_key(&port)
+                || self.does_pane_started_forward_listen_on(port)
+            {
+                continue;
+            }
+            if automatic_forward_count >= MAX_AUTOMATIC_FORWARD_COUNT {
+                has_port_left_out_by_cap = true;
+                continue;
+            }
+            if self.transfer_ticket.is_none() {
+                continue;
+            }
+            let Home::Remote { server_address } = home else {
+                continue;
+            };
+            if self.ensure_forward_worker(server_address).is_err() {
+                continue;
+            }
+            let Some(desired_entry) = self
+                .received_pane_listening_ports
+                .as_ref()
+                .and_then(|received| received.iter().find(|entry| entry.port == port))
+                .cloned()
+            else {
+                continue;
+            };
+            self.automatic_forward_state_by_port
+                .insert(port, AutomaticForwardState::Starting);
+            self.queue_forward_job(forward_worker::ForwardWorkerJob::StartForward {
+                purpose: forward_worker::ForwardJobPurpose::Automatic { port },
+                direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+                listen_end: koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+                    bind_address: None,
+                    port,
+                },
+                connect_end: koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+                    host: desired_entry.connect_host,
+                    port,
+                },
+            });
+            automatic_forward_count += 1;
+        }
+        if has_port_left_out_by_cap {
+            if !self.has_posted_automatic_forward_cap_notice {
+                self.has_posted_automatic_forward_cap_notice = true;
+                let text = format!(
+                    "{} listens on more ports than koshi forwards by itself ({}); koshi forward -L <port>",
+                    find_forward_server_label(home),
+                    MAX_AUTOMATIC_FORWARD_COUNT,
+                );
+                client.post_core_notification(
+                    koshi_core::notification::NotificationSeverity::Warning,
+                    &text,
+                    NonZeroU32::MIN,
+                    SystemTime::now(),
+                );
+            }
+        } else {
+            self.has_posted_automatic_forward_cap_notice = false;
+        }
+    }
+
+    /// Queue the close of one automatic forward and mark its port
+    /// Closing under its record id with `labels` — the pane, connect
+    /// host, and program name the forward stood under. `labels` is
+    /// `None` when the close begins from a start whose port the
+    /// received set no longer held.
+    fn queue_automatic_forward_close(
+        &mut self,
+        port: u16,
+        forward_id: u64,
+        labels: Option<(PaneId, String, String)>,
+    ) {
+        let (pane_id, connect_host, program_name) = match labels {
+            Some((pane_id, connect_host, program_name)) => {
+                (Some(pane_id), connect_host, program_name)
+            }
+            None => (None, String::new(), String::new()),
+        };
+        self.automatic_forward_state_by_port.insert(
+            port,
+            AutomaticForwardState::Closing {
+                forward_id,
+                connect_host,
+                pane_id,
+                program_name,
             },
+        );
+        self.queue_forward_job(forward_worker::ForwardWorkerJob::CloseForward {
+            purpose: forward_worker::ForwardJobPurpose::Automatic { port },
+            forward_id: Some(forward_id),
+        });
+    }
+
+    /// Ask the worker to end every forward this terminal carries.
+    /// Called before a deliberate detach leaves; the caller drains
+    /// the worker for its acknowledgment.
+    fn end_all_forwards(&mut self) {
+        if self.forward_worker.is_some() {
+            self.queue_forward_job(forward_worker::ForwardWorkerJob::EndAll);
+        }
+    }
+
+    /// Note one worker result while no link stands. It settles the
+    /// registries and nothing else: no answer goes out, no notice
+    /// posts, and no reconcile queues a job.
+    fn note_forward_worker_result_without_link(
+        &mut self,
+        result: forward_worker::ForwardWorkerResult,
+    ) {
+        use forward_worker::{ForwardJobPurpose, ForwardWorkerOutcome};
+        match result.outcome {
+            ForwardWorkerOutcome::Started {
+                purpose: ForwardJobPurpose::PaneStart { .. },
+                direction,
+                registered_forward,
+            } => {
+                self.note_pane_started_forward(direction, &registered_forward);
+            }
+            ForwardWorkerOutcome::Started {
+                purpose: ForwardJobPurpose::Automatic { port },
+                registered_forward,
+                ..
+            } => {
+                self.note_automatic_forward_started(port, registered_forward.forward_id);
+            }
+            ForwardWorkerOutcome::StartRefused {
+                purpose: ForwardJobPurpose::Automatic { port },
+                refusal,
+                ..
+            } => match refusal {
+                koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPortTaken { .. }
+                    if self.does_pane_started_forward_listen_on(port) =>
+                {
+                    self.automatic_forward_state_by_port.remove(&port);
+                }
+                koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPortTaken { .. }
+                | koshi_ipc::forward_stream::ForwardRegisterRefusal::ListenPermissionDenied {
+                    ..
+                } => {
+                    self.automatic_forward_state_by_port
+                        .insert(port, AutomaticForwardState::Refused);
+                }
+                _ => {
+                    self.automatic_forward_state_by_port.remove(&port);
+                }
+            },
+            ForwardWorkerOutcome::StartFailed {
+                purpose: ForwardJobPurpose::Automatic { port },
+                ..
+            } => {
+                self.automatic_forward_state_by_port.remove(&port);
+            }
+            ForwardWorkerOutcome::Closed {
+                purpose: ForwardJobPurpose::Automatic { port },
+                closed_forward_ids,
+            } => {
+                self.note_automatic_forwards_closed(port, &closed_forward_ids);
+            }
+            ForwardWorkerOutcome::Closed {
+                closed_forward_ids, ..
+            } => {
+                self.note_forwards_closed(&closed_forward_ids);
+            }
+            ForwardWorkerOutcome::CloseFailed {
+                purpose: ForwardJobPurpose::Automatic { port },
+                ..
+            } => {
+                self.note_automatic_forward_close_failed(port);
+            }
+            ForwardWorkerOutcome::StartRefused {
+                purpose: ForwardJobPurpose::PaneStart { .. },
+                ..
+            }
+            | ForwardWorkerOutcome::StartFailed {
+                purpose: ForwardJobPurpose::PaneStart { .. },
+                ..
+            }
+            | ForwardWorkerOutcome::CloseFailed { .. }
+            | ForwardWorkerOutcome::Restored { .. }
+            | ForwardWorkerOutcome::EndAllFinished => {}
+            ForwardWorkerOutcome::RecordEnded { forward_id } => {
+                self.note_forward_record_ended(forward_id);
+            }
         }
     }
 
@@ -3815,8 +4668,18 @@ fn attach_once(
         remote_link_timeout_ms: client_config.remote_link_timeout_ms,
         paste_upload: PasteUpload::from_destination(upload_destination, incoming_sender.clone()),
         pane_download: PaneDownload::from_remote_session(remote_session, incoming_sender.clone()),
-        forward_carrier: None,
+        forward_worker: None,
+        forward_jobs_submitted_count: 0,
+        forward_jobs_completed_count: 0,
+        transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
+        incoming_sender: incoming_sender.clone(),
+        pane_started_forward_by_id: BTreeMap::new(),
+        received_pane_listening_ports: None,
+        automatic_forward_state_by_port: BTreeMap::new(),
+        has_posted_automatic_forward_cap_notice: false,
+        refused_notice_posted_ports: std::collections::BTreeSet::new(),
     };
+    uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
     uplink.send_viewer_consent(compute_viewer_consent_for_home(
         home,
         &client.get_client_config().remote_servers,
@@ -3825,6 +4688,7 @@ fn attach_once(
             .notifications
             .should_show_system_notifications,
     ));
+    uplink.reconcile_automatic_forwards(&mut client, home, false);
     // Every frame is drawn at the client's viewport size, read here and on
     // each resize event. A terminal that reports no size, which is what a
     // `koshi attach` with redirected output finds, draws at
@@ -4273,9 +5137,15 @@ fn run_attachment<B: Backend, W: Write>(
                             held_command_rejections,
                             dropped_command_rejection_count,
                             download_offers,
+                            pane_listening_ports,
                             ..
                         }) => {
                             uplink.reconcile_download_offers(client, &download_offers);
+                            if let Some(received_pane_listening_ports) = pane_listening_ports {
+                                uplink.received_pane_listening_ports =
+                                    Some(received_pane_listening_ports);
+                                uplink.reconcile_automatic_forwards(client, home, true);
+                            }
                             sent_border_moves.clear();
                             client.prepare_placement_reconciliation();
                             client.forget_sent_floating_pane_move();
@@ -4334,16 +5204,27 @@ fn run_attachment<B: Backend, W: Write>(
                             listen_end,
                             connect_end,
                         }) => {
-                            let outcome = uplink.take_forward_start(
+                            if let Some(outcome) = uplink.take_forward_start(
                                 home,
-                                direction,
-                                &listen_end,
-                                &connect_end,
-                            );
-                            uplink.send_request(IpcRequestKind::ForwardStartAnswer {
                                 forward_start_request_id,
-                                outcome,
-                            });
+                                direction,
+                                listen_end,
+                                connect_end,
+                            ) {
+                                uplink.send_request(IpcRequestKind::ForwardStartAnswer {
+                                    forward_start_request_id,
+                                    outcome,
+                                });
+                            }
+                        }
+                        // The whole set of pane listening ports changed:
+                        // this link takes it as its received set and
+                        // reconciles its automatic forwards with it.
+                        Ok(SessionEvent::PaneListeningPortsChanged {
+                            pane_listening_ports,
+                        }) => {
+                            uplink.received_pane_listening_ports = Some(pane_listening_ports);
+                            uplink.reconcile_automatic_forwards(client, home, true);
                         }
                         // A pane of the session offers this viewer files.
                         Ok(SessionEvent::DownloadOffered {
@@ -4411,6 +5292,9 @@ fn run_attachment<B: Backend, W: Write>(
                 Incoming::DownloadAttemptEnded(ended_download_attempt) => {
                     uplink.handle_ended_download_attempt(client, *ended_download_attempt);
                 }
+                Incoming::ForwardWorkerResult(forward_worker_result) => {
+                    uplink.handle_forward_worker_result(home, client, *forward_worker_result);
+                }
                 Incoming::ConfigFilesRead(config_files_read) => {
                     viewer_config_watch::apply_config_files_read(client, *config_files_read);
                     let viewer_consent = compute_viewer_consent_for_home(
@@ -4422,6 +5306,7 @@ fn run_attachment<B: Backend, W: Write>(
                             .should_show_system_notifications,
                     );
                     uplink.send_viewer_consent(viewer_consent);
+                    uplink.reconcile_automatic_forwards(client, home, false);
                 }
                 // The pass ends with the refresh that paints the result.
                 Incoming::ImageOutputReady => {}
@@ -4595,6 +5480,7 @@ fn run_attachment<B: Backend, W: Write>(
                     .notifications
                     .should_show_system_notifications,
             ));
+            uplink.reconcile_automatic_forwards(client, home, false);
             let locally_measured_cell_size = terminal::read_local_cell_size();
             report_terminal_size_with_cell_size(
                 client,
@@ -4685,6 +5571,10 @@ fn run_attachment<B: Backend, W: Write>(
         attachment_ending,
         AttachmentEnding::TerminalGone | AttachmentEnding::SwitchSession { .. }
     ) {
+        uplink.end_all_forwards();
+        if !uplink.drain_forward_worker_jobs(Instant::now() + MAX_QUIT_WRITE_WAIT_DURATION) {
+            tracing::warn!("the forward worker did not finish its closes in time; leaving anyway");
+        }
         uplink.send_request(IpcRequestKind::Leaving {
             is_returning: false,
         });
@@ -4738,6 +5628,7 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::RejoinAnswer(_)
         | Incoming::PasteUpload(_)
         | Incoming::DownloadAttemptEnded(_)
+        | Incoming::ForwardWorkerResult(_)
         | Incoming::ConfigFilesRead(_)
         | Incoming::ImageOutputReady => 0,
     }
@@ -4829,6 +5720,7 @@ fn dial_session(
                         false,
                         ViewerConsent {
                             can_server_act_on_viewer: false,
+                            should_auto_forward_ports: false,
                             should_show_system_notifications,
                         },
                         None,
@@ -4841,6 +5733,7 @@ fn dial_session(
                         transfer_ticket: None,
                         attach_viewer_consent: ViewerConsent {
                             can_server_act_on_viewer: false,
+                            should_auto_forward_ports: false,
                             should_show_system_notifications,
                         },
                     })
@@ -4896,14 +5789,21 @@ fn compute_viewer_consent(
     should_show_system_notifications: bool,
     server_address: &str,
 ) -> ViewerConsent {
-    let can_server_act_on_viewer = match remote_client::find_saved_server_at_address(server_address)
-    {
-        Ok(saved_server) => find_remote_server_config(remote_servers, &saved_server)
-            .is_some_and(|remote_server_config| remote_server_config.can_server_act_on_viewer),
-        Err(_) => false,
-    };
+    let (can_server_act_on_viewer, should_auto_forward_ports) =
+        match remote_client::find_saved_server_at_address(server_address) {
+            Ok(saved_server) => {
+                let remote_server_config = find_remote_server_config(remote_servers, &saved_server);
+                let can_server_act_on_viewer =
+                    remote_server_config.is_some_and(|config| config.can_server_act_on_viewer);
+                let should_auto_forward_ports = can_server_act_on_viewer
+                    && remote_server_config.is_some_and(|config| config.should_auto_forward_ports);
+                (can_server_act_on_viewer, should_auto_forward_ports)
+            }
+            Err(_) => (false, false),
+        };
     ViewerConsent {
         can_server_act_on_viewer,
+        should_auto_forward_ports,
         should_show_system_notifications,
     }
 }
@@ -4923,8 +5823,59 @@ fn compute_viewer_consent_for_home(
         ),
         Home::Local { .. } => ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications,
         },
+    }
+}
+
+/// The label a forward notice names for this attachment's server: the
+/// saved server's name, else its address. A local attach names its
+/// session server's address empty; no forward starts there.
+/// The listen port a taken-port notice suggests instead of `port`:
+/// `port + 1`, and `port - 1` for 65535. Example: 5173 gives 5174.
+fn compute_suggested_port_after_taken(port: u16) -> u16 {
+    if port == u16::MAX {
+        port - 1
+    } else {
+        port + 1
+    }
+}
+
+/// The listen port a permission notice suggests instead of `port`:
+/// `port + 8000` below 1024, else `port + 1`, and `port - 1` for
+/// 65535. Example: 80 gives 8080.
+fn compute_suggested_port_after_permission_denied(port: u16) -> u16 {
+    if port < 1024 {
+        port + 8000
+    } else if port == u16::MAX {
+        port - 1
+    } else {
+        port + 1
+    }
+}
+
+/// The pane-and-program label a forward notice names: the pane's
+/// short label, with `, <program_name>` when the session named a
+/// program. Example: `pane …a1b2, vite`, or `pane …a1b2` for
+/// an empty program name.
+fn format_pane_program_label(pane_id: PaneId, program_name: &str) -> String {
+    if program_name.is_empty() {
+        pane_id.format_short_label()
+    } else {
+        format!("{}, {program_name}", pane_id.format_short_label())
+    }
+}
+
+fn find_forward_server_label(home: &Home) -> String {
+    match home {
+        Home::Remote { server_address } => {
+            koshi_link::remote_client::find_saved_server_at_address(server_address)
+                .ok()
+                .and_then(|saved_server| saved_server.server_name)
+                .unwrap_or_else(|| server_address.clone())
+        }
+        Home::Local { .. } => String::new(),
     }
 }
 
@@ -4989,9 +5940,13 @@ fn dial_remote(
     if let Some(dial_progress_line) = dial_progress_line {
         dial_progress_line.show_text(&format_dial_stage_text(DialStage::Attaching));
     }
+    let remote_server_config = find_remote_server_config(remote_servers, &saved_server);
+    let can_server_act_on_viewer =
+        remote_server_config.is_some_and(|config| config.can_server_act_on_viewer);
     let viewer_consent = ViewerConsent {
-        can_server_act_on_viewer: find_remote_server_config(remote_servers, &saved_server)
-            .is_some_and(|remote_server_config| remote_server_config.can_server_act_on_viewer),
+        can_server_act_on_viewer,
+        should_auto_forward_ports: can_server_act_on_viewer
+            && remote_server_config.is_some_and(|config| config.should_auto_forward_ports),
         should_show_system_notifications,
     };
     join_remote_session(
@@ -5852,6 +6807,11 @@ fn run_without_link<B: Backend, W: Write>(
             Incoming::DownloadAttemptEnded(ended_download_attempt) => {
                 uplink.handle_ended_download_attempt(client, *ended_download_attempt);
             }
+            // A worker result settles its bookkeeping and nothing else
+            // while no link stands: no answer can go out on this link.
+            Incoming::ForwardWorkerResult(forward_worker_result) => {
+                uplink.note_forward_worker_result_without_link(*forward_worker_result);
+            }
             Incoming::ConfigFilesRead(config_files_read) => {
                 viewer_config_watch::apply_config_files_read(client, *config_files_read);
             }
@@ -6234,6 +7194,10 @@ fn send_held_inputs(client: &mut Client, uplink: &mut Uplink, held_inputs: Vec<H
 /// [`MAX_QUIT_WRITE_WAIT_DURATION`] for its writer thread to hand every queued
 /// request to the socket, and return [`AttachmentEnding::Detached`].
 fn leave_after_quit(uplink: &mut Uplink) -> AttachmentEnding {
+    uplink.end_all_forwards();
+    if !uplink.drain_forward_worker_jobs(Instant::now() + MAX_QUIT_WRITE_WAIT_DURATION) {
+        tracing::warn!("the forward worker did not finish its closes in time; leaving anyway");
+    }
     if !uplink.drain_request_queue(Instant::now() + MAX_QUIT_WRITE_WAIT_DURATION) {
         tracing::warn!("the connection did not take the quit in time; leaving without it");
     }
@@ -6753,6 +7717,7 @@ fn rejoin_session(
 ) -> Result<JoinedSession, AttachmentEnding> {
     let viewer_consent = ViewerConsent {
         can_server_act_on_viewer: false,
+        should_auto_forward_ports: false,
         should_show_system_notifications,
     };
     if connection_token.expose_secret().is_empty() {

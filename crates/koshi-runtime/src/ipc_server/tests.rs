@@ -1440,6 +1440,7 @@ fn build_attach_request(
             is_viewer_local_input_mode_on: false,
             viewer_consent: koshi_ipc::protocol::ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -1491,6 +1492,7 @@ fn attach_test_client_with_graphics(
                 is_viewer_local_input_mode_on: false,
                 viewer_consent: koshi_ipc::protocol::ViewerConsent {
                     can_server_act_on_viewer: false,
+                    should_auto_forward_ports: false,
                     should_show_system_notifications: false,
                 },
             },
@@ -1562,6 +1564,7 @@ fn an_attach_forwards_its_initial_cell_measurement_and_painted_input_view_before
                 is_viewer_local_input_mode_on: false,
                 viewer_consent: koshi_ipc::protocol::ViewerConsent {
                     can_server_act_on_viewer: false,
+                    should_auto_forward_ports: false,
                     should_show_system_notifications: false,
                 },
             },
@@ -8091,6 +8094,7 @@ fn an_attach_with_a_link_timeout_below_the_minimum_is_refused_and_the_connection
                 is_viewer_local_input_mode_on: false,
                 viewer_consent: koshi_ipc::protocol::ViewerConsent {
                     can_server_act_on_viewer: false,
+                    should_auto_forward_ports: false,
                     should_show_system_notifications: false,
                 },
             },
@@ -8156,6 +8160,7 @@ fn an_attach_with_a_viewport_over_the_cell_limit_is_refused_and_the_connection_k
             is_viewer_local_input_mode_on: false,
             viewer_consent: koshi_ipc::protocol::ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -8247,6 +8252,7 @@ fn an_attach_with_a_frame_rate_outside_30_to_120_is_refused_and_the_connection_k
                 is_viewer_local_input_mode_on: false,
                 viewer_consent: koshi_ipc::protocol::ViewerConsent {
                     can_server_act_on_viewer: false,
+                    should_auto_forward_ports: false,
                     should_show_system_notifications: false,
                 },
             },
@@ -8642,6 +8648,7 @@ fn a_resynced_client_reads_the_resync_then_the_frame_it_resumes_from() {
             Box::new(notification_queue.clone()),
             Vec::new(),
             Vec::new(),
+            None,
         ),
         Some(1)
     );
@@ -8664,6 +8671,7 @@ fn a_resynced_client_reads_the_resync_then_the_frame_it_resumes_from() {
                 held_command_rejections: Vec::new(),
                 dropped_command_rejection_count: 0,
                 download_offers: Vec::new(),
+                pane_listening_ports: None,
             }),
             SessionFrame::Painted(Box::new(build_first_received_painted_frame(
                 &render_snapshot,

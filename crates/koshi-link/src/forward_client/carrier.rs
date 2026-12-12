@@ -83,6 +83,9 @@ impl From<StartForwardError> for CarrierForwardError {
 /// A state-change reporter a viewer shell command installs.
 pub(crate) type CarrierReportLine = Arc<dyn Fn(String) + Send + Sync>;
 
+/// A reporter of one forward record that ended, by its record id.
+pub type CarrierRecordEndedReporter = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// The lock-held credential slot state.
 #[derive(Debug)]
 struct CredentialSlotState {
@@ -253,6 +256,8 @@ struct CarrierInner {
     /// The failure reporter, for a viewer shell command: one line per
     /// change of state.
     report_line: Mutex<Option<CarrierReportLine>>,
+    /// The reporter of a forward record that ended, by its record id.
+    record_ended_reporter: Arc<Mutex<Option<CarrierRecordEndedReporter>>>,
     /// The server address every dial names.
     server_address: String,
     /// The fingerprint every dial expects.
@@ -310,12 +315,20 @@ impl CarrierInner {
         )?);
         let listeners_for_handler: Weak<Mutex<ActiveForwardListeners>> =
             Arc::downgrade(&self.listeners);
+        let record_ended_reporter = Arc::clone(&self.record_ended_reporter);
         connection.set_forward_record_ended_handler(Arc::new(move |forward_id| {
             if let Some(listeners) = listeners_for_handler.upgrade() {
                 listeners
                     .lock()
                     .unwrap_or_else(|poison_error| poison_error.into_inner())
                     .close_forward_local(forward_id);
+            }
+            let reporter = record_ended_reporter
+                .lock()
+                .unwrap_or_else(|poison_error| poison_error.into_inner())
+                .clone();
+            if let Some(reporter) = reporter {
+                reporter(forward_id);
             }
         }));
         {
@@ -547,10 +560,22 @@ impl AttachedForwardCarrier {
                 operation_lock: Mutex::new(()),
                 is_watcher_started: Mutex::new(false),
                 report_line: Mutex::new(None),
+                record_ended_reporter: Arc::new(Mutex::new(None)),
                 server_address,
                 expected_certificate_fingerprint,
             }),
         }
+    }
+
+    /// Install the reporter of a forward record that ended, by its
+    /// record id. The reporter runs on the thread that applies the
+    /// router's record-ended frame, after the local listener closes.
+    pub fn set_record_ended_reporter(&self, reporter: CarrierRecordEndedReporter) {
+        *self
+            .inner
+            .record_ended_reporter
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner()) = Some(reporter);
     }
 
     /// Install the reporter a viewer shell command reads its state
