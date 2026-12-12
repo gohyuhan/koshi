@@ -4,7 +4,9 @@
 //! forward answers and notices go back into the attach loop as
 //! [`Incoming::ForwardWorkerReport`](super::Incoming::ForwardWorkerReport).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -122,9 +124,37 @@ struct LinkRetry {
     due_at: Instant,
 }
 
+/// One worker that waits on a port release: its id and its job queue.
+struct PortReleaseWaiter {
+    /// The id of the waiting worker.
+    worker_id: u64,
+    /// The waiting worker's job queue.
+    job_sender: Sender<ForwardWorkerJob>,
+}
+
+/// The port release waits of this process, by lock folder and port. One
+/// thread waits per entry. When the wait ends, the thread removes the entry
+/// and sends each listed worker a `NotePortReleaseWaitEnded` job. An entry
+/// that lists no worker keeps its thread waiting until the wait ends.
+static PORT_RELEASE_WAITERS_BY_PORT: Mutex<BTreeMap<(PathBuf, u16), Vec<PortReleaseWaiter>>> =
+    Mutex::new(BTreeMap::new());
+
+/// The id the next forward worker takes.
+static NEXT_FORWARD_WORKER_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Lock [`PORT_RELEASE_WAITERS_BY_PORT`].
+fn lock_port_release_waiters(
+) -> std::sync::MutexGuard<'static, BTreeMap<(PathBuf, u16), Vec<PortReleaseWaiter>>> {
+    PORT_RELEASE_WAITERS_BY_PORT
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner())
+}
+
 /// The worker thread's carrier, its automatic forward book, the router
 /// records it still has to close, and its transport retry.
 struct ForwardWorker {
+    /// The id of this worker in [`PORT_RELEASE_WAITERS_BY_PORT`].
+    worker_id: u64,
     /// The carrier every forward of this terminal runs on.
     carrier: AttachedForwardCarrier,
     /// The transfer ticket that starts and closes present, shared with the
@@ -132,11 +162,11 @@ struct ForwardWorker {
     transfer_ticket_slot: Arc<Mutex<Option<ConnectionToken>>>,
     /// The automatic forwards of this terminal.
     automatic_forward_book: AutomaticForwardBook,
-    /// The loopback ports a port release waiter thread waits on, one
-    /// thread per port.
+    /// The loopback ports this worker waits on a release of. Each one lists
+    /// this worker in [`PORT_RELEASE_WAITERS_BY_PORT`].
     port_release_waiting_ports: BTreeSet<u16>,
-    /// The worker's own job queue, which each port release waiter thread
-    /// sends its outcome onto.
+    /// The worker's own job queue, which the port release waits send their
+    /// outcome onto.
     job_sender: Sender<ForwardWorkerJob>,
     /// The direction and the bound listen end of each forward the router
     /// ended that no reconcile noted yet, in end order. The carrier's
@@ -182,6 +212,7 @@ pub(super) fn spawn_forward_worker(
         let _ = link_restored_job_sender.send(ForwardWorkerJob::NoteForwardLinkRestored);
     }));
     let forward_worker = ForwardWorker {
+        worker_id: NEXT_FORWARD_WORKER_ID.fetch_add(1, Ordering::Relaxed),
         carrier,
         transfer_ticket_slot,
         automatic_forward_book: AutomaticForwardBook::new(server_label),
@@ -275,6 +306,7 @@ impl ForwardWorker {
                 }
                 ForwardWorkerJob::EndAll { finished_sender } => {
                     self.carrier.end_all();
+                    self.remove_port_release_waits();
                     let _ = finished_sender.send(());
                     return;
                 }
@@ -476,13 +508,13 @@ impl ForwardWorker {
                     }
                 }
                 Err(CarrierForwardError::Start(StartForwardError::ListenPortLocked { port })) => {
+                    self.start_port_release_wait(port);
                     if let Some(notice) = self.automatic_forward_book.note_forward_refused(
                         &starting_port,
                         &ForwardRegisterRefusal::ListenPortTaken { port },
                     ) {
                         self.send_report(ForwardWorkerReport::Notice(notice));
                     }
-                    self.start_port_release_wait(port);
                 }
                 Err(CarrierForwardError::Start(
                     lock_error @ StartForwardError::PortLockFailed { .. },
@@ -515,21 +547,35 @@ impl ForwardWorker {
         }
     }
 
-    /// Start the thread that waits for the release of `port`'s lock, unless
-    /// one already waits on it. The thread queues a
+    /// List this worker as a waiter on the release of `port`'s lock,
+    /// unless it waits on it already. When no thread of this process waits
+    /// on that lock, start one. The thread sends every listed worker a
     /// `NotePortReleaseWaitEnded` job when the wait ends. A thread that the
     /// system does not start is logged, and no wait runs for the port.
     fn start_port_release_wait(&mut self, port: u16) {
         if !self.port_release_waiting_ports.insert(port) {
             return;
         }
-        let port_lock_directory = self.carrier.get_port_lock_directory().to_path_buf();
-        let job_sender = self.job_sender.clone();
+        let wait_key = (self.carrier.get_port_lock_directory().to_path_buf(), port);
+        let mut waiters_by_port = lock_port_release_waiters();
+        let has_waiting_thread = waiters_by_port.contains_key(&wait_key);
+        waiters_by_port
+            .entry(wait_key.clone())
+            .or_default()
+            .push(PortReleaseWaiter {
+                worker_id: self.worker_id,
+                job_sender: self.job_sender.clone(),
+            });
+        if has_waiting_thread {
+            return;
+        }
+        let thread_wait_key = wait_key.clone();
         let spawn_outcome = std::thread::Builder::new()
             .name("koshi-port-release-wait".to_string())
             .spawn(move || {
+                let (port_lock_directory, port) = &thread_wait_key;
                 let has_port_released =
-                    match wait_for_forward_port_release(&port_lock_directory, port) {
+                    match wait_for_forward_port_release(port_lock_directory, *port) {
                         Ok(()) => true,
                         Err(wait_error) => {
                             tracing::warn!(
@@ -538,16 +584,36 @@ impl ForwardWorker {
                             false
                         }
                     };
-                let _ = job_sender.send(ForwardWorkerJob::NotePortReleaseWaitEnded {
-                    port,
-                    has_port_released,
-                });
+                let waiters = lock_port_release_waiters()
+                    .remove(&thread_wait_key)
+                    .unwrap_or_default();
+                for waiter in waiters {
+                    let _ = waiter
+                        .job_sender
+                        .send(ForwardWorkerJob::NotePortReleaseWaitEnded {
+                            port: *port,
+                            has_port_released,
+                        });
+                }
             });
         if let Err(spawn_error) = spawn_outcome {
             tracing::warn!(
                 "the wait for the release of localhost:{port} did not start: {spawn_error}"
             );
+            waiters_by_port.remove(&wait_key);
             self.port_release_waiting_ports.remove(&port);
+        }
+    }
+
+    /// Take this worker off every port release wait it is listed on. A
+    /// wait's thread keeps waiting until the wait ends.
+    fn remove_port_release_waits(&mut self) {
+        let port_lock_directory = self.carrier.get_port_lock_directory().to_path_buf();
+        let mut waiters_by_port = lock_port_release_waiters();
+        for port in std::mem::take(&mut self.port_release_waiting_ports) {
+            if let Some(waiters) = waiters_by_port.get_mut(&(port_lock_directory.clone(), port)) {
+                waiters.retain(|waiter| waiter.worker_id != self.worker_id);
+            }
         }
     }
 
@@ -570,6 +636,13 @@ impl ForwardWorker {
             .send(Incoming::ForwardWorkerReport(Box::new(
                 forward_worker_report,
             )));
+    }
+}
+
+impl Drop for ForwardWorker {
+    /// Take the worker off every port release wait it is listed on.
+    fn drop(&mut self) {
+        self.remove_port_release_waits();
     }
 }
 

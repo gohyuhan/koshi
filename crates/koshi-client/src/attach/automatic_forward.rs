@@ -17,6 +17,10 @@ mod tests;
 /// The most automatic forwards one terminal holds: 64.
 pub(super) const MAX_AUTOMATIC_FORWARD_COUNT: usize = 64;
 
+/// The most starts one start walk hands out: 128, room for every slot
+/// plus as many starts that do not stand.
+pub(super) const MAX_AUTOMATIC_START_COUNT_PER_WALK: usize = 2 * MAX_AUTOMATIC_FORWARD_COUNT;
+
 /// The event that makes the worker reconcile the automatic forwards. Each
 /// trigger names the left-out ports that the reconcile starts again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +112,8 @@ pub(super) struct AutomaticForwardBook {
     /// The ports the last plan starts that the start walk did not take
     /// yet, in port order.
     queued_start_ports: VecDeque<PaneListeningPort>,
+    /// The starts the walk of the last plan handed out.
+    walk_start_count: usize,
     /// Whether the cap notice stands posted. A start walk that leaves no
     /// port out clears it.
     has_posted_cap_notice: bool,
@@ -126,6 +132,7 @@ impl AutomaticForwardBook {
             ended_ports: BTreeSet::new(),
             released_refused_ports: BTreeSet::new(),
             queued_start_ports: VecDeque::new(),
+            walk_start_count: 0,
             has_posted_cap_notice: false,
         }
     }
@@ -244,6 +251,7 @@ impl AutomaticForwardBook {
             self.queued_start_ports.push_back(desired_port.clone());
         }
         self.released_refused_ports.clear();
+        self.walk_start_count = 0;
         closing_ports
     }
 
@@ -259,16 +267,22 @@ impl AutomaticForwardBook {
     /// Take the next step of the start walk. The walk takes the queued
     /// ports in order while fewer than [`MAX_AUTOMATIC_FORWARD_COUNT`]
     /// automatic forwards stand, so a refused start leaves its slot to the
-    /// next port. A walk that meets the cap with ports still queued drops
-    /// them and finishes with the cap notice mark raised. A walk that
-    /// empties the queue finishes with the mark cleared.
+    /// next port, and while it handed out fewer than
+    /// [`MAX_AUTOMATIC_START_COUNT_PER_WALK`] starts. A walk that meets
+    /// either limit with ports still queued drops them and finishes with
+    /// the cap notice mark raised. A walk that empties the queue finishes
+    /// with the mark cleared.
     pub(super) fn take_next_start(&mut self) -> AutomaticStartStep {
-        let has_room_for_start = self.started_port_by_port.len() < MAX_AUTOMATIC_FORWARD_COUNT;
+        let has_room_for_start = self.started_port_by_port.len() < MAX_AUTOMATIC_FORWARD_COUNT
+            && self.walk_start_count < MAX_AUTOMATIC_START_COUNT_PER_WALK;
         match self.queued_start_ports.pop_front() {
             None => AutomaticStartStep::Finished {
                 cap_notice: self.update_cap_notice(false),
             },
-            Some(starting_port) if has_room_for_start => AutomaticStartStep::Start(starting_port),
+            Some(starting_port) if has_room_for_start => {
+                self.walk_start_count += 1;
+                AutomaticStartStep::Start(starting_port)
+            }
             Some(_) => {
                 self.queued_start_ports.clear();
                 AutomaticStartStep::Finished {

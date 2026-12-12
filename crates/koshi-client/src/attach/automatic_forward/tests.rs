@@ -663,3 +663,38 @@ fn a_failed_port_lock_posts_one_notice_and_starts_again_only_on_a_received_set()
         build_plan(vec![], vec![build_desired_port(5173)])
     );
 }
+
+#[test]
+fn a_walk_hands_out_at_most_128_starts_when_every_start_is_refused() {
+    let desired_ports: Vec<PaneListeningPort> = (7000..7200).map(build_desired_port).collect();
+    let mut automatic_forward_book = build_book(desired_ports);
+    automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts);
+    let taken_refusal_of = |port: u16| ForwardRegisterRefusal::ListenPortTaken { port };
+    let mut handed_out_ports: Vec<u16> = Vec::new();
+    let finished_step = loop {
+        match automatic_forward_book.take_next_start() {
+            AutomaticStartStep::Start(starting_port) => {
+                automatic_forward_book
+                    .note_forward_refused(&starting_port, &taken_refusal_of(starting_port.port));
+                handed_out_ports.push(starting_port.port);
+            }
+            finished_step => break finished_step,
+        }
+    };
+    assert_eq!(handed_out_ports, (7000..7128).collect::<Vec<u16>>());
+    assert_eq!(
+        finished_step,
+        AutomaticStartStep::Finished {
+            cap_notice: Some(build_cap_notice())
+        }
+    );
+    assert_eq!(
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::ForwardEnded
+        ),
+        build_plan(vec![], (7128..7200).map(build_desired_port).collect()),
+        "the next walk takes the ports that were never tried, and skips the refused ones"
+    );
+}

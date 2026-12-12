@@ -86,6 +86,7 @@ fn build_test_forward_worker(
 ) -> (ForwardWorker, Receiver<Incoming>) {
     let (incoming_sender, incoming_receiver) = std::sync::mpsc::sync_channel(64);
     let forward_worker = ForwardWorker {
+        worker_id: NEXT_FORWARD_WORKER_ID.fetch_add(1, Ordering::Relaxed),
         carrier,
         transfer_ticket_slot: Arc::new(Mutex::new(transfer_ticket)),
         automatic_forward_book: AutomaticForwardBook::new("desk".to_string()),
@@ -616,4 +617,79 @@ fn a_port_lock_that_cannot_be_taken_posts_one_notice_with_the_system_sentence() 
 
     forward_worker.reconcile_automatic_forwards(AutomaticForwardTrigger::ConsentChanged);
     assert_eq!(take_waiting_reports(&incoming_receiver), vec![]);
+}
+
+/// The ids of the workers listed on the release wait of `port` in
+/// `port_lock_directory`, or `None` when no wait runs.
+fn list_port_release_waiter_ids(port_lock_directory: &Path, port: u16) -> Option<Vec<u64>> {
+    lock_port_release_waiters()
+        .get(&(port_lock_directory.to_path_buf(), port))
+        .map(|waiters| waiters.iter().map(|waiter| waiter.worker_id).collect())
+}
+
+/// Send `EndAll` on `job_sender` and wait for its answer.
+fn end_test_worker(job_sender: &Sender<ForwardWorkerJob>) {
+    let (finished_sender, finished_receiver) = std::sync::mpsc::channel();
+    job_sender
+        .send(ForwardWorkerJob::EndAll { finished_sender })
+        .expect("the worker takes jobs");
+    finished_receiver
+        .recv_timeout(MAX_JOB_WAIT_DURATION)
+        .expect("the end-all job answers");
+}
+
+#[test]
+fn workers_share_one_release_wait_per_port_and_an_ended_worker_leaves_it() {
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
+    let other_forward_lock = ForwardPortLock::try_take(port_lock_directory.path(), 5173)
+        .expect("take the port lock")
+        .expect("the port lock is free");
+    let (first_job_sender, first_incoming_receiver) = spawn_test_worker(
+        port_lock_directory.path(),
+        Some(ConnectionToken::generate()),
+    );
+    let (second_job_sender, second_incoming_receiver) = spawn_test_worker(
+        port_lock_directory.path(),
+        Some(ConnectionToken::generate()),
+    );
+    for (job_sender, incoming_receiver) in [
+        (&first_job_sender, &first_incoming_receiver),
+        (&second_job_sender, &second_incoming_receiver),
+    ] {
+        job_sender
+            .send(ForwardWorkerJob::SetDesiredPorts {
+                desired_ports: vec![build_desired_port(5173)],
+            })
+            .expect("the worker takes jobs");
+        receive_report(incoming_receiver);
+    }
+    let waiter_ids = list_port_release_waiter_ids(port_lock_directory.path(), 5173)
+        .expect("one wait runs for the port");
+    assert_eq!(waiter_ids.len(), 2, "both workers are listed on one wait");
+
+    end_test_worker(&first_job_sender);
+    assert_eq!(
+        list_port_release_waiter_ids(port_lock_directory.path(), 5173),
+        Some(vec![waiter_ids[1]]),
+        "the ended worker is no longer listed"
+    );
+
+    drop(other_forward_lock);
+    assert_eq!(
+        receive_report(&second_incoming_receiver),
+        ForwardWorkerReport::Notice(ForwardNotice {
+            severity: koshi_core::notification::NotificationSeverity::Warning,
+            text: format!(
+                "desk's port 5173 is not forwarded: {}",
+                read_unreachable_start_failure_text()
+            ),
+        }),
+        "the listed worker starts the port again"
+    );
+    assert_eq!(
+        list_port_release_waiter_ids(port_lock_directory.path(), 5173),
+        None,
+        "the ended wait is removed"
+    );
+    end_test_worker(&second_job_sender);
 }
