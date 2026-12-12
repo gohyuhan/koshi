@@ -33,6 +33,23 @@ pub(super) enum AutomaticForwardTrigger {
     /// The router ended a forward this terminal held. No left-out port
     /// starts again.
     ForwardEnded,
+    /// The wait after a transport failure ran out while the attach link
+    /// stands. Ports that failed on the link start again.
+    LinkRetryDue,
+}
+
+impl AutomaticForwardTrigger {
+    /// Whether a reconcile for this trigger starts ports that failed on the
+    /// link again: `true` for `ReceivedPorts`, `LinkRestored` and
+    /// `LinkRetryDue`.
+    pub(super) fn should_retry_link_failed(self) -> bool {
+        matches!(
+            self,
+            AutomaticForwardTrigger::ReceivedPorts
+                | AutomaticForwardTrigger::LinkRestored
+                | AutomaticForwardTrigger::LinkRetryDue
+        )
+    }
 }
 
 /// One notice for the person at this terminal.
@@ -196,10 +213,7 @@ impl AutomaticForwardBook {
             })
             .collect();
         let should_retry_refused = trigger == AutomaticForwardTrigger::ReceivedPorts;
-        let should_retry_link_failed = matches!(
-            trigger,
-            AutomaticForwardTrigger::ReceivedPorts | AutomaticForwardTrigger::LinkRestored
-        );
+        let should_retry_link_failed = trigger.should_retry_link_failed();
         let mut starting_ports: Vec<PaneListeningPort> = Vec::new();
         let mut has_port_left_out_by_cap = false;
         for (port, desired_port) in &self.desired_port_by_port {
@@ -319,23 +333,30 @@ impl AutomaticForwardBook {
         self.ended_ports.insert(port);
     }
 
-    /// Note that the starts of `failed_ports` failed on the link, and
-    /// return the notice that names them with `failure_text`. Example:
-    /// `desk's ports 5173, 8000 are not forwarded: the forward link
+    /// Note that the starts of `failed_ports` failed on the link. Returns
+    /// the notice that names them with `failure_text` when at least one of
+    /// them was not marked link-failed yet, and `None` when every one was.
+    /// Example: `desk's ports 5173, 8000 are not forwarded: the forward link
     /// dropped`.
     pub(super) fn note_starts_failed_on_link(
         &mut self,
         failed_ports: &[PaneListeningPort],
         failure_text: &str,
-    ) -> ForwardNotice {
+    ) -> Option<ForwardNotice> {
+        let mut has_new_failed_port = false;
+        for failed_port in failed_ports {
+            if self.link_failed_ports.insert(failed_port.port) {
+                has_new_failed_port = true;
+            }
+        }
+        if !has_new_failed_port {
+            return None;
+        }
         let port_list_text = failed_ports
             .iter()
             .map(|failed_port| failed_port.port.to_string())
             .collect::<Vec<String>>()
             .join(", ");
-        for failed_port in failed_ports {
-            self.link_failed_ports.insert(failed_port.port);
-        }
         let text = if failed_ports.len() == 1 {
             format!(
                 "{}'s port {port_list_text} is not forwarded: {failure_text}",
@@ -347,10 +368,10 @@ impl AutomaticForwardBook {
                 self.server_label
             )
         };
-        ForwardNotice {
+        Some(ForwardNotice {
             severity: NotificationSeverity::Warning,
             text,
-        }
+        })
     }
 }
 

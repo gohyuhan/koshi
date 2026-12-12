@@ -5,8 +5,9 @@
 //! [`Incoming::ForwardWorkerReport`](super::Incoming::ForwardWorkerReport).
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, Sender, SyncSender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use koshi_core::forward::{ForwardDirection, ForwardListenEnd, PaneListeningPort};
 use koshi_ipc::forward_stream::ForwardConnectEnd;
@@ -15,6 +16,7 @@ use koshi_ipc::remote_wire::ForwardCredential;
 use koshi_link::forward_client::carrier::{AttachedForwardCarrier, CarrierForwardError};
 use koshi_link::forward_client::format_forward_register_refusal;
 use koshi_link::forward_client::listener::StartForwardError;
+use koshi_link::forward_client::ForwardDialError;
 
 use super::automatic_forward::{
     build_automatic_listen_end, AutomaticForwardBook, AutomaticForwardTrigger, ForwardNotice,
@@ -27,6 +29,14 @@ mod tests;
 /// The failure sentence of a start or a close that has no ticket to
 /// present.
 const NO_TICKET_TEXT: &str = "this terminal holds no ticket to carry a forward";
+
+/// The wait after the first transport failure before the worker tries the
+/// failed starts and closes again: 1 second.
+const FIRST_LINK_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// The longest wait between two transport retries: 30 seconds. Each wait
+/// after a retry that failed is twice the one before, up to this.
+const MAX_LINK_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// One job the attach loop queues on the forward worker.
 #[derive(Debug)]
@@ -68,6 +78,9 @@ pub(super) enum ForwardWorkerJob {
         /// The bound listen end of the forward that ended.
         listen_end: ForwardListenEnd,
     },
+    /// Note that the attach link dropped: no transport retry runs until a
+    /// `RestoreLink` job.
+    NoteAttachLinkLost,
     /// Reconcile the automatic forwards after the carrier's drop watcher
     /// brought the forward link back. The carrier's link-restored reporter
     /// queues this job.
@@ -94,8 +107,17 @@ pub(super) enum ForwardWorkerReport {
     Notice(ForwardNotice),
 }
 
-/// The worker thread's carrier, its automatic forward book, and the
-/// router records it still has to close.
+/// The next transport retry: its wait and when it is due.
+#[derive(Debug, Clone, Copy)]
+struct LinkRetry {
+    /// The wait this retry was scheduled with.
+    delay: Duration,
+    /// When the retry runs.
+    due_at: Instant,
+}
+
+/// The worker thread's carrier, its automatic forward book, the router
+/// records it still has to close, and its transport retry.
 struct ForwardWorker {
     /// The carrier every forward of this terminal runs on.
     carrier: AttachedForwardCarrier,
@@ -109,6 +131,11 @@ struct ForwardWorker {
     pending_close_forward_ids: VecDeque<u64>,
     /// The attach loop's incoming queue.
     incoming_sender: SyncSender<Incoming>,
+    /// Whether the attach link stands, as the attach loop last said.
+    is_attach_link_up: bool,
+    /// The next transport retry, or `None` while no transport failure
+    /// waits.
+    link_retry: Option<LinkRetry>,
 }
 
 /// Start the forward worker thread over `carrier`, and return its job
@@ -139,6 +166,8 @@ pub(super) fn spawn_forward_worker(
         automatic_forward_book: AutomaticForwardBook::new(server_label),
         pending_close_forward_ids: VecDeque::new(),
         incoming_sender,
+        is_attach_link_up: true,
+        link_retry: None,
     };
     std::thread::spawn(move || forward_worker.run_jobs(&job_receiver));
     job_sender
@@ -146,9 +175,29 @@ pub(super) fn spawn_forward_worker(
 
 impl ForwardWorker {
     /// Run jobs from `job_receiver` in order until an `EndAll` job or
-    /// until the queue closes.
+    /// until the queue closes. A transport retry that falls due while no
+    /// job waits runs a `LinkRetryDue` reconcile.
     fn run_jobs(mut self, job_receiver: &Receiver<ForwardWorkerJob>) {
-        while let Ok(forward_worker_job) = job_receiver.recv() {
+        loop {
+            let forward_worker_job = match self.link_retry {
+                Some(link_retry) => {
+                    let wait_duration = link_retry.due_at.saturating_duration_since(Instant::now());
+                    match job_receiver.recv_timeout(wait_duration) {
+                        Ok(forward_worker_job) => forward_worker_job,
+                        Err(RecvTimeoutError::Timeout) => {
+                            self.reconcile_automatic_forwards(
+                                AutomaticForwardTrigger::LinkRetryDue,
+                            );
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                None => match job_receiver.recv() {
+                    Ok(forward_worker_job) => forward_worker_job,
+                    Err(_) => return,
+                },
+            };
             match forward_worker_job {
                 ForwardWorkerJob::SetDesiredPorts {
                     desired_ports,
@@ -174,6 +223,7 @@ impl ForwardWorker {
                     });
                 }
                 ForwardWorkerJob::RestoreLink { credential } => {
+                    self.is_attach_link_up = true;
                     if let Err(carrier_error) = self.carrier.note_link_restored(credential) {
                         tracing::warn!("the forward link did not come back: {carrier_error}");
                     }
@@ -186,6 +236,10 @@ impl ForwardWorker {
                     self.automatic_forward_book
                         .note_forward_ended(direction, &listen_end);
                     self.reconcile_automatic_forwards(AutomaticForwardTrigger::ForwardEnded);
+                }
+                ForwardWorkerJob::NoteAttachLinkLost => {
+                    self.is_attach_link_up = false;
+                    self.link_retry = None;
                 }
                 ForwardWorkerJob::NoteForwardLinkRestored => {
                     self.reconcile_automatic_forwards(AutomaticForwardTrigger::LinkRestored);
@@ -244,7 +298,8 @@ impl ForwardWorker {
         }
     }
 
-    /// Reconcile the automatic forwards for `trigger`:
+    /// Reconcile the automatic forwards for `trigger`, then schedule the
+    /// next transport retry:
     /// 1. Stop each closing forward on this machine, and queue its record
     ///    ids for a close on the router.
     /// 2. Close the queued records on the router.
@@ -263,19 +318,54 @@ impl ForwardWorker {
             self.pending_close_forward_ids.extend(stopped_forward_ids);
         }
         let credential = self.read_transfer_ticket_credential();
-        self.close_pending_router_records(credential.as_ref());
+        let has_close_transport_failure = self.close_pending_router_records(credential.as_ref());
         if let Some(cap_notice) = plan.cap_notice {
             self.send_report(ForwardWorkerReport::Notice(cap_notice));
         }
-        self.start_automatic_forwards(&plan.starting_ports, credential.as_ref());
+        let has_start_transport_failure =
+            self.start_automatic_forwards(&plan.starting_ports, credential.as_ref());
+        self.update_link_retry(
+            trigger,
+            has_close_transport_failure || has_start_transport_failure,
+        );
+    }
+
+    /// Schedule the next transport retry after a reconcile for `trigger`.
+    /// - With the attach link down, no retry is scheduled.
+    /// - After a transport failure, the retry waits
+    ///   [`FIRST_LINK_RETRY_DELAY`], or twice the last wait when a retry was
+    ///   already scheduled, at most [`MAX_LINK_RETRY_DELAY`].
+    /// - A reconcile that started the link-failed ports again with no
+    ///   transport failure clears the schedule.
+    /// - Any other reconcile keeps the schedule.
+    fn update_link_retry(&mut self, trigger: AutomaticForwardTrigger, has_transport_failure: bool) {
+        if !self.is_attach_link_up {
+            self.link_retry = None;
+            return;
+        }
+        if has_transport_failure {
+            let delay = match self.link_retry {
+                Some(link_retry) => (link_retry.delay * 2).min(MAX_LINK_RETRY_DELAY),
+                None => FIRST_LINK_RETRY_DELAY,
+            };
+            self.link_retry = Some(LinkRetry {
+                delay,
+                due_at: Instant::now() + delay,
+            });
+            return;
+        }
+        if trigger.should_retry_link_failed() {
+            self.link_retry = None;
+        }
     }
 
     /// End on the router each record in `pending_close_forward_ids`, in
     /// order. The first close that fails stops the walk, and its record id
-    /// and every one after it stay queued for the next reconcile.
-    fn close_pending_router_records(&mut self, credential: Option<&ForwardCredential>) {
+    /// and every one after it stay queued for the next reconcile. Returns
+    /// whether that close failed on the transport.
+    fn close_pending_router_records(&mut self, credential: Option<&ForwardCredential>) -> bool {
         let Some(credential) = credential else {
-            return;
+            return false;
         };
         while let Some(&forward_id) = self.pending_close_forward_ids.front() {
             if let Err(carrier_error) = self
@@ -286,30 +376,34 @@ impl ForwardWorker {
                     "forward {forward_id} did not close on the router ({carrier_error}); \
                      the next reconcile closes it"
                 );
-                return;
+                return is_transport_failure(&carrier_error);
             }
             self.pending_close_forward_ids.pop_front();
         }
+        false
     }
 
     /// Start the automatic forward of each port in `starting_ports`, in
     /// order, and send each notice. The first failure on the link marks
-    /// that port and every port after it link-failed, sends one notice that
-    /// names them, and stops the walk.
+    /// that port and every port after it link-failed, sends the notice that
+    /// names them when one of them was not marked yet, and stops the walk.
+    /// Returns whether that failure was a transport failure.
     fn start_automatic_forwards(
         &mut self,
         starting_ports: &[PaneListeningPort],
         credential: Option<&ForwardCredential>,
-    ) {
+    ) -> bool {
         if starting_ports.is_empty() {
-            return;
+            return false;
         }
         let Some(credential) = credential else {
-            let notice = self
+            if let Some(notice) = self
                 .automatic_forward_book
-                .note_starts_failed_on_link(starting_ports, NO_TICKET_TEXT);
-            self.send_report(ForwardWorkerReport::Notice(notice));
-            return;
+                .note_starts_failed_on_link(starting_ports, NO_TICKET_TEXT)
+            {
+                self.send_report(ForwardWorkerReport::Notice(notice));
+            }
+            return false;
         };
         for (start_index, starting_port) in starting_ports.iter().enumerate() {
             let connect_end = ForwardConnectEnd::Tcp {
@@ -348,15 +442,17 @@ impl ForwardWorker {
                         "the automatic forward of port {} did not start: {carrier_error}",
                         starting_port.port
                     );
-                    let notice = self.automatic_forward_book.note_starts_failed_on_link(
+                    if let Some(notice) = self.automatic_forward_book.note_starts_failed_on_link(
                         &starting_ports[start_index..],
                         &carrier_error.to_string(),
-                    );
-                    self.send_report(ForwardWorkerReport::Notice(notice));
-                    return;
+                    ) {
+                        self.send_report(ForwardWorkerReport::Notice(notice));
+                    }
+                    return is_transport_failure(&carrier_error);
                 }
             }
         }
+        false
     }
 
     /// The credential a start or a close presents: the ticket the slot
@@ -378,5 +474,32 @@ impl ForwardWorker {
             .send(Incoming::ForwardWorkerReport(Box::new(
                 forward_worker_report,
             )));
+    }
+}
+
+/// Whether `carrier_error` is a transport failure: a failed connect, TLS
+/// handshake or opening frame, a closed connection, or a dropped link. A
+/// refusal from the server, a frame no forward dial expects, and a refused
+/// bind or registration are not.
+fn is_transport_failure(carrier_error: &CarrierForwardError) -> bool {
+    match carrier_error {
+        CarrierForwardError::Dial(
+            ForwardDialError::Transport(_) | ForwardDialError::ConnectionClosed,
+        )
+        | CarrierForwardError::LinkDropped
+        | CarrierForwardError::Start(StartForwardError::LinkDropped | StartForwardError::Closed) => {
+            true
+        }
+        CarrierForwardError::Refused(_)
+        | CarrierForwardError::Dial(
+            ForwardDialError::Refused { .. }
+            | ForwardDialError::UnexpectedFrame
+            | ForwardDialError::LinkNotDropped,
+        )
+        | CarrierForwardError::Start(
+            StartForwardError::BindRefused(_)
+            | StartForwardError::RegisterRefused(_)
+            | StartForwardError::EndedAtStart,
+        ) => false,
     }
 }

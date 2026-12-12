@@ -183,6 +183,7 @@ fn a_taken_port_posts_one_notice_and_starts_again_only_on_a_received_set() {
         AutomaticForwardTrigger::ConsentChanged,
         AutomaticForwardTrigger::LinkRestored,
         AutomaticForwardTrigger::ForwardEnded,
+        AutomaticForwardTrigger::LinkRetryDue,
     ] {
         assert_eq!(
             automatic_forward_book.plan_reconcile(&[], trigger),
@@ -285,10 +286,18 @@ fn starts_that_failed_on_the_link_start_again_only_on_a_restored_link_or_a_recei
             &[build_desired_port(5173), build_desired_port(8000)],
             "the forward link dropped"
         ),
-        ForwardNotice {
+        Some(ForwardNotice {
             severity: NotificationSeverity::Warning,
             text: "desk's ports 5173, 8000 are not forwarded: the forward link dropped".to_string(),
-        }
+        })
+    );
+    assert_eq!(
+        automatic_forward_book.note_starts_failed_on_link(
+            &[build_desired_port(5173), build_desired_port(8000)],
+            "the forward link dropped"
+        ),
+        None,
+        "ports already marked link-failed post no second notice"
     );
     for trigger in [
         AutomaticForwardTrigger::ConsentChanged,
@@ -304,6 +313,7 @@ fn starts_that_failed_on_the_link_start_again_only_on_a_restored_link_or_a_recei
     for trigger in [
         AutomaticForwardTrigger::LinkRestored,
         AutomaticForwardTrigger::ReceivedPorts,
+        AutomaticForwardTrigger::LinkRetryDue,
     ] {
         assert_eq!(
             automatic_forward_book.plan_reconcile(&[], trigger),
@@ -319,8 +329,8 @@ fn one_port_that_failed_on_the_link_is_named_in_the_singular() {
     assert_eq!(
         automatic_forward_book
             .note_starts_failed_on_link(&[build_desired_port(5173)], "the forward link dropped")
-            .text,
-        "desk's port 5173 is not forwarded: the forward link dropped"
+            .map(|forward_notice| forward_notice.text),
+        Some("desk's port 5173 is not forwarded: the forward link dropped".to_string())
     );
 }
 

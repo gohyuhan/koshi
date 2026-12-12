@@ -2556,9 +2556,10 @@ impl Uplink {
     }
 
     /// Note that the attachment's link to the session ended, and apply it to
-    /// the paste upload and the pane downloads.
+    /// the forward worker, the paste upload and the pane downloads.
     fn note_link_lost(&mut self, client: &mut Client) {
         self.is_linked = false;
+        self.queue_forward_job(forward_worker::ForwardWorkerJob::NoteAttachLinkLost);
         self.note_upload_link_lost(client);
         self.note_download_link_lost();
     }

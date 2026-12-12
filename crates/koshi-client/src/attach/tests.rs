@@ -19784,3 +19784,23 @@ fn ending_every_forward_with_no_worker_answers_at_once() {
 
     assert!(uplink.end_all_forwards(Instant::now()));
 }
+
+#[test]
+fn a_lost_link_tells_the_forward_worker() {
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+    uplink.forward_job_sender = Some(forward_job_sender);
+    let mut client = build_test_client();
+
+    uplink.note_link_lost(&mut client);
+
+    let Ok(forward_worker::ForwardWorkerJob::NoteAttachLinkLost) = forward_job_receiver.try_recv()
+    else {
+        panic!("a lost link queues one NoteAttachLinkLost job");
+    };
+    assert_eq!(
+        forward_job_receiver.try_recv().map(|_| ()),
+        Err(mpsc::TryRecvError::Empty)
+    );
+}

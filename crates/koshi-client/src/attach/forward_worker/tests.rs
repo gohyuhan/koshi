@@ -2,6 +2,8 @@
 //! answers: the reports each job sends, how starts that fail on the link
 //! settle, and the end of the thread.
 
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::*;
@@ -98,7 +100,7 @@ fn take_waiting_reports(incoming_receiver: &Receiver<Incoming>) -> Vec<ForwardWo
 }
 
 #[test]
-fn starts_that_fail_on_the_link_post_one_notice_and_wait_for_the_next_received_set() {
+fn starts_that_fail_on_the_link_post_one_notice_while_they_stay_failed() {
     let (job_sender, incoming_receiver) = spawn_test_worker(Some(ConnectionToken::generate()));
     let both_ports = vec![build_desired_port(5173), build_desired_port(8000)];
     let failed_notice = ForwardWorkerReport::Notice(ForwardNotice {
@@ -116,7 +118,7 @@ fn starts_that_fail_on_the_link_post_one_notice_and_wait_for_the_next_received_s
     );
     assert_eq!(
         take_waiting_reports(&incoming_receiver),
-        vec![failed_notice.clone()]
+        vec![failed_notice]
     );
 
     set_desired_ports_and_wait(
@@ -133,7 +135,8 @@ fn starts_that_fail_on_the_link_post_one_notice_and_wait_for_the_next_received_s
     );
     assert_eq!(
         take_waiting_reports(&incoming_receiver),
-        vec![failed_notice]
+        vec![],
+        "ports still marked link-failed post no second notice"
     );
 }
 
@@ -251,4 +254,124 @@ fn end_all_answers_after_every_earlier_job_and_ends_the_thread() {
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
         "the thread ended, so a later job is dropped unrun"
     );
+}
+
+/// A TCP listener on `127.0.0.1` that closes every connection it takes
+/// at once, and the count of connections it took.
+fn start_closing_listener() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback listener");
+    let listener_address = listener
+        .local_addr()
+        .expect("the listener address")
+        .to_string();
+    let accepted_count = Arc::new(AtomicUsize::new(0));
+    let accepted_count_for_thread = Arc::clone(&accepted_count);
+    std::thread::spawn(move || {
+        for accepted_stream in listener.incoming() {
+            accepted_count_for_thread.fetch_add(1, Ordering::SeqCst);
+            drop(accepted_stream);
+        }
+    });
+    (listener_address, accepted_count)
+}
+
+/// Wait until `accepted_count` reaches `expected_count`, at most
+/// `MAX_JOB_WAIT_DURATION`. Returns whether it did.
+fn wait_for_accepted_count(accepted_count: &AtomicUsize, expected_count: usize) -> bool {
+    let deadline = Instant::now() + MAX_JOB_WAIT_DURATION;
+    while accepted_count.load(Ordering::SeqCst) < expected_count {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+#[test]
+fn a_transport_failure_dials_again_by_itself_until_the_attach_link_drops() {
+    let (listener_address, accepted_count) = start_closing_listener();
+    let probe_start_outcome =
+        AttachedForwardCarrier::new(listener_address.clone(), "test-fingerprint".to_string())
+            .start_forward(
+                ForwardCredential::TransferTicket(ConnectionToken::generate()),
+                ForwardDirection::ViewerListen,
+                &build_automatic_listen_end(5173),
+                &build_test_connect_end(5173),
+            );
+    let closing_listener_failure_text = match probe_start_outcome {
+        Ok(_) => panic!("a listener that closes every connection carries no forward"),
+        Err(carrier_error) => carrier_error.to_string(),
+    };
+    assert!(wait_for_accepted_count(&accepted_count, 1));
+    let (incoming_sender, incoming_receiver) = std::sync::mpsc::sync_channel(64);
+    let job_sender = spawn_forward_worker(
+        AttachedForwardCarrier::new(listener_address, "test-fingerprint".to_string()),
+        "desk".to_string(),
+        Arc::new(Mutex::new(Some(ConnectionToken::generate()))),
+        incoming_sender,
+    );
+
+    set_desired_ports_and_wait(
+        &job_sender,
+        vec![build_desired_port(5173)],
+        AutomaticForwardTrigger::ReceivedPorts,
+    );
+    assert_eq!(accepted_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        take_waiting_reports(&incoming_receiver),
+        vec![ForwardWorkerReport::Notice(ForwardNotice {
+            severity: koshi_core::notification::NotificationSeverity::Warning,
+            text: format!("desk's port 5173 is not forwarded: {closing_listener_failure_text}"),
+        })]
+    );
+    assert!(
+        wait_for_accepted_count(&accepted_count, 3),
+        "the worker dials again once the first retry wait runs out"
+    );
+
+    job_sender
+        .send(ForwardWorkerJob::NoteAttachLinkLost)
+        .expect("the worker takes jobs");
+    set_desired_ports_and_wait(
+        &job_sender,
+        vec![build_desired_port(5173)],
+        AutomaticForwardTrigger::ReceivedPorts,
+    );
+    let accepted_count_at_link_loss = accepted_count.load(Ordering::SeqCst);
+    std::thread::sleep(MAX_LINK_RETRY_DELAY.min(Duration::from_secs(3)));
+    assert_eq!(
+        accepted_count.load(Ordering::SeqCst),
+        accepted_count_at_link_loss,
+        "no retry dials while the attach link is down"
+    );
+    assert_eq!(
+        take_waiting_reports(&incoming_receiver),
+        vec![],
+        "a retry that fails again posts no second notice"
+    );
+}
+
+#[test]
+fn only_transport_failures_count_as_transport_failures() {
+    let transport_failure = CarrierForwardError::Dial(ForwardDialError::Transport(
+        koshi_ipc::error::IpcError::Disconnected,
+    ));
+    assert!(is_transport_failure(&transport_failure));
+    assert!(is_transport_failure(&CarrierForwardError::LinkDropped));
+    assert!(is_transport_failure(&CarrierForwardError::Dial(
+        ForwardDialError::ConnectionClosed
+    )));
+    assert!(is_transport_failure(&CarrierForwardError::Start(
+        StartForwardError::LinkDropped
+    )));
+    assert!(!is_transport_failure(&CarrierForwardError::Refused(
+        "the ticket expired".to_string()
+    )));
+    assert!(!is_transport_failure(&CarrierForwardError::Dial(
+        ForwardDialError::UnexpectedFrame
+    )));
+    assert!(!is_transport_failure(&CarrierForwardError::Start(
+        StartForwardError::EndedAtStart
+    )));
 }
