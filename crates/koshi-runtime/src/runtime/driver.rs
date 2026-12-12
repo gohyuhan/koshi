@@ -86,11 +86,15 @@ impl Server {
                         .duration_since(wait_start_wall_time)
                         .unwrap_or(Duration::ZERO)
                 });
+            let port_scan_wakeup = self
+                .find_next_port_scan_deadline()
+                .map(|scan_deadline| scan_deadline.saturating_duration_since(wait_start_time));
             let next_wakeup = [
                 self.compute_next_render_wakeup(wait_start_time),
                 client_action_answer_wakeup,
                 download_offer_rebind_wakeup,
                 download_offer_return_wakeup,
+                port_scan_wakeup,
             ]
             .into_iter()
             .flatten()
@@ -120,6 +124,7 @@ impl Server {
             }
         }
         let pass_end_time = Instant::now();
+        self.run_due_port_detection_scan(pass_end_time);
         self.answer_overdue_client_actions(pass_end_time);
         self.withdraw_unbound_download_offers(pass_end_time);
         self.end_unreturned_client_offers(SystemTime::now());
@@ -261,6 +266,9 @@ impl Server {
                 forward_start_request_id,
                 outcome,
             } => self.answer_forward_start(client_id, forward_start_request_id, outcome),
+            RuntimeEvent::ListeningPortScanFinished { scan_result } => {
+                self.handle_port_scan_finished(scan_result)
+            }
             RuntimeEvent::IpcListPaneListeningPorts {
                 pane_id,
                 response_sender,
@@ -355,7 +363,13 @@ impl Server {
                 self.publish_events(&client_detach_events);
             }
             RuntimeEvent::ClientAttachAnswerReceived { client_id } => {
+                let was_port_detection_eligible =
+                    self.is_client_eligible_for_port_detection(client_id);
                 self.handle_attach_answer_received(client_id);
+                self.note_client_port_detection_eligibility_change(
+                    client_id,
+                    was_port_detection_eligible,
+                );
             }
             RuntimeEvent::AppConfigFileRead {
                 app_config_reading,
@@ -506,6 +520,10 @@ impl Server {
                 if let Some(attach_accepted) = &attach_accepted {
                     self.viewer_consent_by_client_id
                         .insert(attach_accepted.client_id, viewer_consent);
+                    self.note_client_port_detection_eligibility_change(
+                        attach_accepted.client_id,
+                        false,
+                    );
                 }
                 let _ = response_sender.send(attach_accepted);
             }

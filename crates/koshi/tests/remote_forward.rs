@@ -57,7 +57,7 @@ const TRANSFER_BYTE_COUNT: usize = 8 * 1024 * 1024;
 /// One router with remote access on and one running session.
 struct ForwardTestSession {
     /// The test home the router and the session run under.
-    _server_home_directory: tempfile::TempDir,
+    server_home_directory: tempfile::TempDir,
     /// The router serving its remote listener.
     _router: RunningRouter,
     /// A connection to the router, for grants.
@@ -82,7 +82,7 @@ fn start_forward_test_session() -> ForwardTestSession {
     let created_session = create_session(&mut router_connection);
     let session_id = created_session.session_id;
     ForwardTestSession {
-        _server_home_directory: server_home_directory,
+        server_home_directory,
         _router: router,
         router_connection,
         _session_processes: RunningSessions {
@@ -677,14 +677,20 @@ fn two_concurrent_returns_resume_once_and_the_other_finds_the_link_live() {
     assert_eq!(&echoed_after, b"after the returns");
 }
 
-/// A carrier aimed at the test router with a grant secret credential.
+/// A carrier that dials `dial_address` and checks the test router's
+/// certificate, with its port locks in the test home.
 fn build_test_carrier(
     test_session: &ForwardTestSession,
-    granted_token: &ConnectionToken,
     dial_address: String,
 ) -> AttachedForwardCarrier {
-    let _ = (test_session, granted_token);
-    AttachedForwardCarrier::new(dial_address, test_session.certificate_fingerprint.clone())
+    AttachedForwardCarrier::new(
+        dial_address,
+        test_session.certificate_fingerprint.clone(),
+        test_session
+            .server_home_directory
+            .path()
+            .join("forward-ports"),
+    )
 }
 
 /// A grant secret credential for `granted_token`.
@@ -713,11 +719,7 @@ fn a_viewer_listener_carries_a_connection_to_the_session_machine() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        test_session.listener_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, test_session.listener_address.to_string());
     let registered_forward = carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -752,11 +754,7 @@ fn a_router_listener_carries_a_connection_from_the_session_machine() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        test_session.listener_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, test_session.listener_address.to_string());
     let registered_forward = carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -801,11 +799,7 @@ fn a_taken_viewer_port_refuses_with_that_port() {
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let taken_listener = TcpListener::bind("127.0.0.1:0").expect("bind the taken port");
     let taken_port = taken_listener.local_addr().expect("the taken port").port();
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        test_session.listener_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, test_session.listener_address.to_string());
     let start_result = carrier.start_forward(
         grant_credential(&granted_token),
         ForwardDirection::ViewerListen,
@@ -834,11 +828,7 @@ fn a_connection_through_a_viewer_listener_survives_a_cut_and_a_return() {
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
     let proxy = start_link_proxy(test_session.listener_address);
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        proxy.proxy_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, proxy.proxy_address.to_string());
     let registered_forward = carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -876,6 +866,40 @@ fn a_connection_through_a_viewer_listener_survives_a_cut_and_a_return() {
         .read_exact(&mut echoed_after)
         .expect("read after");
     assert_eq!(&echoed_after, b"after the cut");
+}
+
+#[test]
+fn the_drop_watcher_reports_each_forward_link_it_brings_back() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let proxy = start_link_proxy(test_session.listener_address);
+    let carrier = build_test_carrier(&test_session, proxy.proxy_address.to_string());
+    let (restored_sender, restored_receiver) = mpsc::channel::<()>();
+    carrier.set_link_restored_reporter(Arc::new(move || {
+        let _ = restored_sender.send(());
+    }));
+    carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    assert_eq!(
+        restored_receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "the first dial is no restore"
+    );
+
+    proxy.cut();
+
+    assert_eq!(
+        restored_receiver.recv_timeout(Duration::from_secs(15)),
+        Ok(()),
+        "the watcher brought the cut link back and reported it"
+    );
 }
 
 #[test]
@@ -940,11 +964,7 @@ fn dropping_the_carrier_ends_its_records_on_the_router() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        test_session.listener_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, test_session.listener_address.to_string());
     carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -1471,6 +1491,402 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
 
     (attach_client.terminate)();
 }
+/// The address this machine reaches the network by, read from a UDP
+/// socket that sends nothing. The pane listener binds it on systems
+/// where `127.0.0.2` is not routed to loopback, so the viewer's
+/// loopback listener never collides with it.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn find_pane_listener_address() -> std::net::IpAddr {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")
+        .expect("bind a UDP socket to read this machine's address");
+    socket
+        .connect("8.8.8.8:80")
+        .expect("name a network address to read this machine's address");
+    socket.local_addr().expect("the UDP address").ip()
+}
+
+/// The shell command that starts a pane listener on
+/// `listen_address:port`: it prints its ready marker, answers each
+/// connection with `pane-listener-ready`, and exits after five
+/// seconds with none, then three seconds after the last one.
+#[cfg(unix)]
+fn build_pane_listener_command(
+    listen_address: std::net::IpAddr,
+    port: u16,
+    listener_ready_file_path: &std::path::Path,
+) -> String {
+    let listener_ready_file_text = listener_ready_file_path.display();
+    format!(
+        "python3 -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((\"{listen_address}\",{port})); s.listen(5); open(\"{listener_ready_file_text}\",\"w\").close(); s.settimeout(5); print(\"PANE\"+\"-LISTENER-READY\", flush=True);\nwhile True:\n try:\n  c,_=s.accept(); s.settimeout(3)\n except socket.timeout:\n  break\n try:\n  c.sendall(b\"pane-listener-ready\")\n except OSError:\n  pass\n c.close()' &\r"
+    )
+}
+
+/// Base64 of the UTF-16LE bytes of `script`, the form
+/// `powershell -EncodedCommand` takes. Example: `AB` gives
+/// `QQBCAA==`.
+#[cfg(any(windows, test))]
+fn encode_utf16le_command_base64(script: &str) -> String {
+    let script_bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|code_unit| code_unit.to_le_bytes())
+        .collect();
+    const BASE64_ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded_text = String::with_capacity(script_bytes.len().div_ceil(3) * 4);
+    for chunk in script_bytes.chunks(3) {
+        let first_byte = chunk[0] as u32;
+        let second_byte = *chunk.get(1).unwrap_or(&0) as u32;
+        let third_byte = *chunk.get(2).unwrap_or(&0) as u32;
+        let combined_word = (first_byte << 16) | (second_byte << 8) | third_byte;
+        encoded_text.push(BASE64_ALPHABET[(combined_word >> 18) as usize & 63] as char);
+        encoded_text.push(BASE64_ALPHABET[(combined_word >> 12) as usize & 63] as char);
+        encoded_text.push(if chunk.len() > 1 {
+            BASE64_ALPHABET[(combined_word >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        encoded_text.push(if chunk.len() > 2 {
+            BASE64_ALPHABET[combined_word as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    encoded_text
+}
+
+/// One line that starts PowerShell with the pane listener script
+/// encoded, so no PowerShell text reaches the pane's `cmd.exe`. The
+/// script answers each connection until three seconds pass with
+/// none. Windows only.
+#[cfg(windows)]
+fn build_pane_listener_command(
+    listen_address: std::net::IpAddr,
+    port: u16,
+    listener_ready_file_path: &std::path::Path,
+) -> String {
+    let listener_ready_file_text = listener_ready_file_path.display();
+    let listener_script = format!(
+        "$listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Parse(\"{listen_address}\"), {port}); $listener.Start(); [IO.File]::WriteAllText(\"{listener_ready_file_text}\", \"\"); [Console]::Out.WriteLine(\"PANE-LISTENER\" + \"-READY\"); [Console]::Out.Flush(); $bytes = [System.Text.Encoding]::ASCII.GetBytes(\"pane-listener-ready\"); while ($true) {{ $pending = $listener.AcceptTcpClientAsync(); if (-not $pending.Wait(3000)) {{ break }}; $client = $pending.Result; $stream = $client.GetStream(); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush(); $client.Close() }}; $listener.Stop()"
+    );
+    format!(
+        "powershell -NoProfile -EncodedCommand {}\r",
+        encode_utf16le_command_base64(&listener_script)
+    )
+}
+
+/// The UTF-16LE command encoding names its known vectors.
+#[test]
+fn the_utf16le_command_encoding_names_its_known_vectors() {
+    assert_eq!(encode_utf16le_command_base64("AB"), "QQBCAA==");
+    assert_eq!(encode_utf16le_command_base64("A"), "QQA=");
+    assert_eq!(encode_utf16le_command_base64(""), "");
+}
+
+/// The one line that creates `shell_ready_file_path` in the pane
+/// shell on Unix.
+#[cfg(unix)]
+fn build_shell_ready_command(shell_ready_file_path: &std::path::Path) -> String {
+    format!(": > '{}'\r", shell_ready_file_path.display())
+}
+
+/// The one line that creates `shell_ready_file_path` in the pane
+/// shell on Windows, where the shell is `cmd.exe`.
+#[cfg(windows)]
+fn build_shell_ready_command(shell_ready_file_path: &std::path::Path) -> String {
+    format!("type nul > \"{}\"\r", shell_ready_file_path.display())
+}
+
+/// Poll until `ready_file_path` exists or `deadline` passes.
+fn wait_for_ready_file(ready_file_path: &std::path::Path, deadline: Instant) -> bool {
+    while Instant::now() < deadline {
+        if ready_file_path.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ready_file_path.exists()
+}
+
+/// What one automatic-forward scenario observed.
+struct PaneListenerScenarioOutcome {
+    /// How long after the listener created its ready file a
+    /// connection to the viewer port first succeeded, when it did.
+    first_connect_elapsed_after_ready: Option<Duration>,
+    /// How long after the listener created its ready file the
+    /// listener's ready bytes first arrived through the viewer port,
+    /// when they did.
+    first_read_elapsed_after_ready: Option<Duration>,
+    /// Whether the viewer port refused connections once the listener
+    /// program exited.
+    is_viewer_port_closed_after_exit: bool,
+    /// Whether the viewer port refused every connection of the whole
+    /// observation window.
+    did_viewer_port_refuse_throughout: bool,
+    /// The connect ends of the viewer-side records on the listener's
+    /// port, as the router listed them when the viewer port first took a
+    /// connection. Empty when it never took one.
+    forwarded_connect_ends: Vec<ForwardConnectEnd>,
+    /// The attach terminal's last output, for failure messages.
+    terminal_output_tail: String,
+    /// The address the pane listener listened on.
+    listen_address: std::net::IpAddr,
+    /// The port the pane listener listened on.
+    listen_port: u16,
+}
+
+/// Run a pane listener under a real remote attach whose viewer config
+/// holds `allow-remote-actions #true` and, when
+/// `should_auto_forward_ports`, `auto-forward-ports #true`.
+fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerScenarioOutcome {
+    use std::io::Write;
+    use std::time::SystemTime;
+
+    use common::{write_saved_server_store, write_test_config};
+
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let viewer_home_directory = build_short_test_directory();
+    let saved_server = koshi_ipc::remote_servers::SavedServer {
+        server_name: Some("desk".to_string()),
+        server_address: test_session.listener_address.to_string(),
+        connection_token: granted_token.clone(),
+        certificate_fingerprint: Some(test_session.certificate_fingerprint.clone()),
+        added_at: SystemTime::UNIX_EPOCH,
+        last_used_at: None,
+    };
+    write_saved_server_store(viewer_home_directory.path(), vec![saved_server]);
+    let auto_forward_key_line = if should_auto_forward_ports {
+        "    auto-forward-ports #true\n"
+    } else {
+        ""
+    };
+    write_test_config(
+        viewer_home_directory.path(),
+        &format!(
+            "version 1\nremote-server \"desk\" {{\n    allow-remote-actions #true\n{auto_forward_key_line}}}\n"
+        ),
+    );
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let listen_address = std::net::IpAddr::from([127, 0, 0, 2]);
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let listen_address = find_pane_listener_address();
+    let listen_port = TcpListener::bind((listen_address, 0))
+        .expect("bind a free port")
+        .local_addr()
+        .expect("the free port")
+        .port();
+
+    let mut attach_client = spawn_attach_client_on_pty(
+        viewer_home_directory.path(),
+        &test_session.session_id.to_string(),
+    );
+    let terminal_output_bytes = Arc::clone(&attach_client.output_bytes);
+    let ready_directory = build_short_test_directory();
+    let shell_ready_file_path = ready_directory.path().join("shell-ready");
+    let listener_ready_file_path = ready_directory.path().join("listener-ready");
+    // The pane shell answers typed input once it creates the shell
+    // ready file; a typing before the attach joined is lost, so the
+    // shell ready command repeats until the file exists. Readiness
+    // goes through files, never terminal bytes.
+    let shell_ready_command = build_shell_ready_command(&shell_ready_file_path);
+    let ready_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        attach_client
+            .writer
+            .write_all(shell_ready_command.as_bytes())
+            .expect("type the shell ready command");
+        if wait_for_ready_file(
+            &shell_ready_file_path,
+            Instant::now() + Duration::from_secs(2),
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "the pane shell never created its ready file; terminal tail: {}",
+            format_terminal_output_tail(&terminal_output_bytes)
+        );
+    }
+    // Type the listener command once. It creates the listener ready
+    // file after it listens; the test polls for that file.
+    let listener_command =
+        build_pane_listener_command(listen_address, listen_port, &listener_ready_file_path);
+    attach_client
+        .writer
+        .write_all(listener_command.as_bytes())
+        .expect("type the listener command");
+    let listener_deadline = Instant::now() + Duration::from_secs(20);
+    let listener_ready_at = loop {
+        if listener_ready_file_path.exists() {
+            break Instant::now();
+        }
+        assert!(
+            Instant::now() < listener_deadline,
+            "the pane listener never created its ready file; terminal tail: {}",
+            format_terminal_output_tail(&terminal_output_bytes)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let mut first_connect_elapsed_after_ready: Option<Duration> = None;
+    let mut first_read_elapsed_after_ready: Option<Duration> = None;
+    let mut did_viewer_port_refuse_throughout = true;
+    let mut forwarded_connect_ends: Vec<ForwardConnectEnd> = Vec::new();
+    let observation_deadline = if should_auto_forward_ports {
+        listener_ready_at + Duration::from_secs(10)
+    } else {
+        Instant::now() + Duration::from_secs(3)
+    };
+    let ready_bytes: &[u8] = b"pane-listener-ready";
+    while Instant::now() < observation_deadline {
+        if let Ok(mut client_stream) = TcpStream::connect(("127.0.0.1", listen_port)) {
+            did_viewer_port_refuse_throughout = false;
+            if first_connect_elapsed_after_ready.is_none() {
+                first_connect_elapsed_after_ready =
+                    Some(Instant::now().duration_since(listener_ready_at));
+                forwarded_connect_ends =
+                    list_viewer_record_connect_ends(&test_session, &granted_token, listen_port);
+            }
+            client_stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("set the read timeout");
+            let mut read_bytes = vec![0u8; ready_bytes.len()];
+            if client_stream.read_exact(&mut read_bytes).is_ok() && read_bytes == ready_bytes {
+                first_read_elapsed_after_ready =
+                    Some(Instant::now().duration_since(listener_ready_at));
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut is_viewer_port_closed_after_exit = false;
+    if should_auto_forward_ports {
+        // The listener exits after three seconds with no connection,
+        // so attempts stand seconds apart: each attempt the forward
+        // still carries dials it and holds it one idle window longer.
+        // The viewer port closes once a scan finds no pane listening
+        // on it.
+        let close_deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < close_deadline {
+            if TcpStream::connect(("127.0.0.1", listen_port)).is_err() {
+                is_viewer_port_closed_after_exit = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(4));
+        }
+    }
+    let terminal_output_tail = format_terminal_output_tail(&terminal_output_bytes);
+    (attach_client.terminate)();
+    PaneListenerScenarioOutcome {
+        first_connect_elapsed_after_ready,
+        first_read_elapsed_after_ready,
+        is_viewer_port_closed_after_exit,
+        did_viewer_port_refuse_throughout,
+        forwarded_connect_ends,
+        terminal_output_tail,
+        listen_address,
+        listen_port,
+    }
+}
+
+/// The connect ends of the viewer-side records that listen on
+/// `listen_port` with no bind address, as the router lists them to
+/// `granted_token`'s grant.
+fn list_viewer_record_connect_ends(
+    test_session: &ForwardTestSession,
+    granted_token: &ConnectionToken,
+    listen_port: u16,
+) -> Vec<ForwardConnectEnd> {
+    let listing_connection = dial_forward_connection(
+        &test_session.listener_address.to_string(),
+        &test_session.certificate_fingerprint,
+        grant_credential(granted_token),
+    )
+    .expect("the listing connection dials");
+    listing_connection
+        .list_forwards()
+        .expect("list the forwards")
+        .into_iter()
+        .filter(|forward_row| {
+            forward_row.direction == ForwardDirection::ViewerListen
+                && forward_row.bound_listen_end
+                    == (ForwardListenEnd::Tcp {
+                        bind_address: None,
+                        port: listen_port,
+                    })
+        })
+        .map(|forward_row| forward_row.connect_end)
+        .collect()
+}
+
+#[test]
+fn a_pane_program_listening_port_is_forwarded_to_the_viewer_by_itself() {
+    let outcome = run_pane_listener_scenario(true);
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        let Some(first_read_elapsed) = outcome.first_read_elapsed_after_ready else {
+            panic!(
+                "the listener's bytes arrived through the viewer port; terminal tail: {}",
+                outcome.terminal_output_tail
+            );
+        };
+        assert!(
+            first_read_elapsed < Duration::from_secs(2),
+            "the listener's bytes arrived {first_read_elapsed:?} after the program listened; terminal tail: {}",
+            outcome.terminal_output_tail
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let Some(first_connect_elapsed) = outcome.first_connect_elapsed_after_ready else {
+            panic!(
+                "a connection to the viewer port succeeded through the automatic forward; terminal tail: {}",
+                outcome.terminal_output_tail
+            );
+        };
+        assert!(
+            first_connect_elapsed < Duration::from_secs(2),
+            "the viewer port listened {first_connect_elapsed:?} after the program listened; terminal tail: {}",
+            outcome.terminal_output_tail
+        );
+        // The listener binds this machine's network address. A host that
+        // carries no bytes to its own network address delivers none here;
+        // a host that carries them delivers them within 2 seconds.
+        if let Some(first_read_elapsed) = outcome.first_read_elapsed_after_ready {
+            assert!(
+                first_read_elapsed < Duration::from_secs(2),
+                "the listener's bytes arrived {first_read_elapsed:?} after the program listened; terminal tail: {}",
+                outcome.terminal_output_tail
+            );
+        }
+    }
+    assert_eq!(
+        outcome.forwarded_connect_ends,
+        vec![ForwardConnectEnd::Tcp {
+            host: outcome.listen_address.to_string(),
+            port: outcome.listen_port,
+        }],
+        "the automatic forward dials the address the program listens on"
+    );
+    assert!(
+        outcome.is_viewer_port_closed_after_exit,
+        "the viewer port stayed open after the program stopped listening"
+    );
+}
+
+#[test]
+fn a_pane_program_listening_port_is_not_forwarded_when_auto_forward_ports_is_off() {
+    let outcome = run_pane_listener_scenario(false);
+    assert_eq!(outcome.first_connect_elapsed_after_ready, None);
+    assert_eq!(
+        outcome.forwarded_connect_ends,
+        Vec::<ForwardConnectEnd>::new()
+    );
+    assert!(
+        outcome.did_viewer_port_refuse_throughout,
+        "the viewer port listened while auto-forward-ports was off"
+    );
+}
 
 /// Poll the router until it holds exactly `expected_count` admitted remote
 /// connections.
@@ -1491,11 +1907,7 @@ fn a_carrier_whose_router_engine_ended_dials_fresh_and_registers_its_forward_aga
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
     let carrier_proxy = start_link_proxy(test_session.listener_address);
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        carrier_proxy.proxy_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, carrier_proxy.proxy_address.to_string());
     let registered_forward = carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -1571,11 +1983,7 @@ fn a_record_the_router_ends_stops_the_carriers_local_listener() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        test_session.listener_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, test_session.listener_address.to_string());
     let registered_forward = carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -1614,6 +2022,66 @@ fn a_record_the_router_ends_stops_the_carriers_local_listener() {
         .list_forwards(grant_credential(&granted_token))
         .expect("list the forwards")
         .is_empty());
+}
+
+#[test]
+fn a_listing_that_misses_a_router_ended_forward_returns_after_its_reporter() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let carrier = Arc::new(build_test_carrier(
+        &test_session,
+        test_session.listener_address.to_string(),
+    ));
+    let (entered_sender, entered_receiver) = mpsc::channel::<ForwardListenEnd>();
+    let (release_sender, release_receiver) = mpsc::channel::<()>();
+    let release_receiver = Mutex::new(release_receiver);
+    carrier.set_record_ended_reporter(Arc::new(move |_direction, listen_end| {
+        let _ = entered_sender.send(listen_end);
+        let _ = release_receiver
+            .lock()
+            .expect("the release lock")
+            .recv_timeout(Duration::from_secs(30));
+    }));
+    let registered_forward = carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    let closing_connection = dial_forward_connection(
+        &test_session.listener_address.to_string(),
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    )
+    .expect("the closing connection dials");
+    closing_connection
+        .close_forward(Some(registered_forward.forward_id))
+        .expect("close the forward");
+    assert_eq!(
+        entered_receiver.recv_timeout(Duration::from_secs(15)),
+        Ok(registered_forward.bound_listen_end.clone()),
+        "the reporter runs for the ended forward"
+    );
+
+    let (listing_sender, listing_receiver) = mpsc::channel::<Vec<ForwardListenEnd>>();
+    let listing_carrier = Arc::clone(&carrier);
+    std::thread::spawn(move || {
+        let _ = listing_sender.send(listing_carrier.list_viewer_listen_ends());
+    });
+    assert_eq!(
+        listing_receiver.recv_timeout(Duration::from_millis(500)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "the listing waits while the reporter runs"
+    );
+    release_sender.send(()).expect("release the reporter");
+    assert_eq!(
+        listing_receiver.recv_timeout(Duration::from_secs(15)),
+        Ok(Vec::new()),
+        "the listing returns once the reporter returned, without the ended forward"
+    );
 }
 
 /// Start an echo server that counts the bytes it received.
@@ -1683,7 +2151,7 @@ fn start_forward_test_session_from_copied_binary() -> (ForwardTestSession, std::
                 let session_id = created_session.session_id;
                 return (
                     ForwardTestSession {
-                        _server_home_directory: server_home_directory,
+                        server_home_directory,
                         _router: router,
                         router_connection,
                         _session_processes: RunningSessions {
@@ -1710,11 +2178,7 @@ fn a_stream_through_a_local_forward_survives_a_router_restart() {
     let (mut test_session, _binary_path) = start_forward_test_session_from_copied_binary();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let (echo_port, server_received_byte_count) = start_counting_echo_server();
-    let carrier = build_test_carrier(
-        &test_session,
-        &granted_token,
-        test_session.listener_address.to_string(),
-    );
+    let carrier = build_test_carrier(&test_session, test_session.listener_address.to_string());
     let registered_forward = carrier
         .start_forward(
             grant_credential(&granted_token),
@@ -1798,7 +2262,7 @@ fn a_stream_through_a_local_forward_survives_a_router_restart() {
     }
 
     let runtime_directory =
-        resolve_runtime_directory_under_home(test_session._server_home_directory.path());
+        resolve_runtime_directory_under_home(test_session.server_home_directory.path());
     let endpoint_before_restart =
         EndpointFile::load_from_path(&resolve_router_endpoint_path(&runtime_directory))
             .expect("the router advertises its socket");
@@ -1889,4 +2353,83 @@ fn a_stream_through_a_local_forward_survives_a_router_restart() {
         .collect();
     assert_eq!(digest_hex, expected_digest_hex);
     assert_eq!(reply_bytes, query_bytes);
+}
+
+#[test]
+fn a_viewer_port_another_carrier_holds_starts_once_that_carrier_lets_go() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let free_listener = TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+    let viewer_port = free_listener.local_addr().expect("the free port").port();
+    drop(free_listener);
+    let holding_carrier =
+        build_test_carrier(&test_session, test_session.listener_address.to_string());
+    let waiting_carrier =
+        build_test_carrier(&test_session, test_session.listener_address.to_string());
+    holding_carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(viewer_port),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the first carrier starts");
+
+    let locked_result = waiting_carrier.start_forward(
+        grant_credential(&granted_token),
+        ForwardDirection::ViewerListen,
+        &loopback_listen_end(viewer_port),
+        &tcp_connect_end(echo_port),
+    );
+    assert!(
+        matches!(
+            locked_result,
+            Err(koshi_link::forward_client::carrier::CarrierForwardError::Start(
+                StartForwardError::ListenPortLocked { port }
+            )) if port == viewer_port
+        ),
+        "expected the port lock refusal for {viewer_port}, got {locked_result:?}"
+    );
+
+    let port_lock_directory = waiting_carrier.get_port_lock_directory().to_path_buf();
+    let (released_sender, released_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let wait_outcome = koshi_link::forward_client::port_lock::wait_for_forward_port_release(
+            &port_lock_directory,
+            viewer_port,
+        );
+        let _ = released_sender.send(wait_outcome.map_err(|wait_error| wait_error.to_string()));
+    });
+    assert_eq!(
+        released_receiver.recv_timeout(Duration::from_millis(300)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "the wait runs while the first carrier holds the port"
+    );
+
+    holding_carrier.stop_viewer_forward(&loopback_listen_end(viewer_port));
+    assert_eq!(
+        released_receiver.recv_timeout(Duration::from_secs(10)),
+        Ok(Ok(())),
+        "the wait returns once the first carrier lets go"
+    );
+    waiting_carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(viewer_port),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the second carrier starts on the released port");
+    let mut client_stream =
+        TcpStream::connect(("127.0.0.1", viewer_port)).expect("connect to the second listener");
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    client_stream
+        .write_all(b"after the release")
+        .expect("write");
+    let mut echoed_bytes = [0u8; 17];
+    client_stream.read_exact(&mut echoed_bytes).expect("read");
+    assert_eq!(&echoed_bytes, b"after the release");
 }

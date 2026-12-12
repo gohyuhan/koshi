@@ -715,6 +715,7 @@ fn every_other_frame_keeps_the_stream_reading() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         },
     ];
     for session_event in session_events {
@@ -1528,6 +1529,7 @@ fn a_remote_join_whose_answer_receipt_cannot_be_written_leaves_its_attach_unansw
         false,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         MIN_LINK_TIMEOUT_MS,
@@ -1572,6 +1574,7 @@ fn a_local_join_says_it_read_the_attached_answer_right_after_it() {
             false,
             ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
             None,
@@ -1671,6 +1674,7 @@ fn a_remote_join_prepares_under_the_link_deadline_commits_under_a_fresh_join_tim
         false,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         MIN_LINK_TIMEOUT_MS,
@@ -1727,10 +1731,12 @@ fn a_remote_server_block_matches_its_saved_server_by_name_or_unnamed_address() {
     let desk_block = RemoteServerConfig {
         server_reference: "desk".to_string(),
         can_server_act_on_viewer: true,
+        should_auto_forward_ports: false,
     };
     let address_block = RemoteServerConfig {
         server_reference: "laptop.local:7654".to_string(),
         can_server_act_on_viewer: true,
+        should_auto_forward_ports: false,
     };
     let remote_servers = vec![desk_block.clone(), address_block.clone()];
     let named_server = SavedServer {
@@ -1770,10 +1776,12 @@ fn a_remote_join_carries_the_viewer_consent_it_is_given_in_its_attach() {
     for viewer_consent in [
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     ] {
@@ -1913,6 +1921,7 @@ fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_m
             true,
             ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
             MIN_LINK_TIMEOUT_MS,
@@ -2091,6 +2100,7 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             false,
             ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
             MIN_LINK_TIMEOUT_MS,
@@ -2130,6 +2140,7 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             false,
             ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false
             },
         )
@@ -2248,7 +2259,7 @@ fn coming_back_after_a_restart_presents_the_resume_token_and_keeps_the_one_it_mi
             max_frames_per_second: DEFAULT_MAX_FRAMES_PER_SECOND,
             placement_preview_target: None,
             painted_input_view: None,
-            is_viewer_local_input_mode_on: false,            viewer_consent: ViewerConsent { can_server_act_on_viewer: false, should_show_system_notifications: false },
+            is_viewer_local_input_mode_on: false,            viewer_consent: ViewerConsent { can_server_act_on_viewer: false, should_auto_forward_ports: false, should_show_system_notifications: false },
 
         }),
         "the restart path claims the client record with its token and reports this terminal's capability"
@@ -2283,6 +2294,7 @@ fn attach_asks_for_the_frame_rate_its_settings_name() {
             false,
             ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         );
@@ -2313,6 +2325,7 @@ fn attach_advertises_the_selected_native_protocol() {
         false,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     );
@@ -2334,6 +2347,7 @@ fn attach_advertises_the_selected_native_protocol() {
         false,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     );
@@ -3667,6 +3681,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         sent_is_viewer_local_input_mode_on: false,
         sent_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         sent_is_terminal_focused: None,
@@ -3677,7 +3692,10 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         remote_link_timeout_ms: 30_000,
         paste_upload: build_test_paste_upload(),
         pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
-        forward_carrier: None,
+        forward_job_sender: None,
+        transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
+        incoming_sender: build_incoming_channel().0,
+        is_automatic_forwarding_on: false,
     }
 }
 
@@ -3701,6 +3719,7 @@ fn build_test_control_socket() -> TestControlSocket {
             sent_is_viewer_local_input_mode_on: false,
             sent_viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
             sent_is_terminal_focused: None,
@@ -3711,7 +3730,10 @@ fn build_test_control_socket() -> TestControlSocket {
             remote_link_timeout_ms: 30_000,
             paste_upload: build_test_paste_upload(),
             pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
-            forward_carrier: None,
+            forward_job_sender: None,
+            transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
+            incoming_sender: build_incoming_channel().0,
+            is_automatic_forwarding_on: false,
         },
     }
 }
@@ -3740,6 +3762,7 @@ fn a_new_connection_starts_from_what_its_attach_named() {
         false,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     );
@@ -3769,18 +3792,22 @@ fn the_viewer_consent_goes_up_only_when_it_changes() {
     for viewer_consent in [
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     ] {
@@ -3795,6 +3822,7 @@ fn the_viewer_consent_goes_up_only_when_it_changes() {
                 request_kind: IpcRequestKind::SetViewerConsent {
                     viewer_consent: ViewerConsent {
                         can_server_act_on_viewer: true,
+                        should_auto_forward_ports: false,
                         should_show_system_notifications: true,
                     },
                 },
@@ -3804,6 +3832,7 @@ fn the_viewer_consent_goes_up_only_when_it_changes() {
                 request_kind: IpcRequestKind::SetViewerConsent {
                     viewer_consent: ViewerConsent {
                         can_server_act_on_viewer: false,
+                        should_auto_forward_ports: false,
                         should_show_system_notifications: true,
                     },
                 },
@@ -3826,12 +3855,14 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
         false,
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );
 
     uplink.send_viewer_consent(ViewerConsent {
         can_server_act_on_viewer: true,
+        should_auto_forward_ports: false,
         should_show_system_notifications: true,
     });
     assert_eq!(
@@ -3841,6 +3872,7 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
 
     uplink.send_viewer_consent(ViewerConsent {
         can_server_act_on_viewer: false,
+        should_auto_forward_ports: false,
         should_show_system_notifications: true,
     });
     assert_eq!(
@@ -3850,6 +3882,7 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
             request_kind: IpcRequestKind::SetViewerConsent {
                 viewer_consent: ViewerConsent {
                     can_server_act_on_viewer: false,
+                    should_auto_forward_ports: false,
                     should_show_system_notifications: true,
                 },
             },
@@ -3912,6 +3945,7 @@ fn a_new_connection_reports_the_terminal_focus_again() {
         false,
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     );
@@ -10729,6 +10763,7 @@ fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
         transfer_ticket: None,
         attach_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         attach_answer: SessionAttachAnswer {
@@ -12781,6 +12816,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         sent_is_viewer_local_input_mode_on: false,
         sent_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         sent_is_terminal_focused: None,
@@ -12791,7 +12827,10 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         remote_link_timeout_ms: 30_000,
         paste_upload: build_test_paste_upload(),
         pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
-        forward_carrier: None,
+        forward_job_sender: None,
+        transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
+        incoming_sender: build_incoming_channel().0,
+        is_automatic_forwarding_on: false,
     };
     let quit_started_at = Instant::now();
 
@@ -14835,6 +14874,7 @@ fn an_attach_request_carries_the_link_timeout_it_is_given() {
             false,
             ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         );
@@ -17720,6 +17760,7 @@ fn the_viewer_holds_each_session_post_once_and_a_resync_adds_only_what_it_missed
                 held_command_rejections: Vec::new(),
                 dropped_command_rejection_count: 0,
                 download_offers: Vec::new(),
+                pane_listening_ports: None,
             }),
             build_session_event_incoming(SessionEvent::NotificationPosted {
                 revision: 1,
@@ -17783,6 +17824,7 @@ fn a_resync_posts_each_held_rejection_run_once_with_its_count_and_counts_the_dro
                 ],
                 dropped_command_rejection_count: 2,
                 download_offers: Vec::new(),
+                pane_listening_ports: None,
             }),
         ],
     );
@@ -17839,6 +17881,7 @@ fn a_resync_carrying_another_sessions_queue_leaves_the_history_as_it_was() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         })],
     );
 
@@ -18733,6 +18776,7 @@ fn a_resync_keeps_the_lock_command_the_viewer_waits_for() {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         })],
     );
 
@@ -19432,6 +19476,7 @@ fn a_resync_takes_down_the_toast_of_a_pane_that_waits_no_more_and_shows_one_that
                 held_command_rejections: Vec::new(),
                 dropped_command_rejection_count: 0,
                 download_offers: Vec::new(),
+                pane_listening_ports: None,
             }),
         ],
     );
@@ -19503,5 +19548,258 @@ fn a_refresh_that_starts_a_blocked_program_toast_writes_one_bel_before_the_frame
         sliding_writes,
         Vec::<Vec<u8>>::new(),
         "the next step of the same toast writes no BEL"
+    );
+}
+
+/// The consent that allows remote actions with automatic forwards on or
+/// off, as `should_auto_forward_ports` says.
+fn build_remote_action_consent(should_auto_forward_ports: bool) -> ViewerConsent {
+    ViewerConsent {
+        can_server_act_on_viewer: true,
+        should_auto_forward_ports,
+        should_show_system_notifications: false,
+    }
+}
+
+/// One pane listening port of a `vite` program, dialed on `127.0.0.1`.
+fn build_test_pane_listening_port(port: u16) -> PaneListeningPort {
+    PaneListeningPort {
+        pane_id: PaneId::from_uuid(uuid::Uuid::from_u128(0xa1b2)),
+        port,
+        connect_host: "127.0.0.1".to_string(),
+        program_name: "vite".to_string(),
+    }
+}
+
+/// A remote home at an address no test server listens on.
+fn build_unreachable_remote_home() -> Home {
+    Home::Remote {
+        server_address: "127.0.0.1:1".to_string(),
+    }
+}
+
+#[test]
+fn a_consent_that_turns_automatic_forwards_off_stops_them_and_goes_out_at_once() {
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.sent_viewer_consent = build_remote_action_consent(true);
+    uplink.is_automatic_forwarding_on = true;
+    let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+    uplink.forward_job_sender = Some(forward_job_sender);
+
+    uplink.send_viewer_consent(build_remote_action_consent(false));
+
+    let Ok(forward_worker::ForwardWorkerJob::StopAutomaticForwards) =
+        forward_job_receiver.try_recv()
+    else {
+        panic!("the consent queues one StopAutomaticForwards job");
+    };
+    assert_eq!(
+        forward_job_receiver.try_recv().map(|_| ()),
+        Err(mpsc::TryRecvError::Empty)
+    );
+    assert!(!uplink.is_automatic_forwarding_on);
+    assert_eq!(
+        request_receiver.try_iter().collect::<Vec<IpcRequest>>(),
+        vec![IpcRequest {
+            request_id: FIRST_POST_ATTACH_REQUEST_ID,
+            request_kind: IpcRequestKind::SetViewerConsent {
+                viewer_consent: build_remote_action_consent(false),
+            },
+        }]
+    );
+}
+
+#[test]
+fn a_consent_with_automatic_forwards_off_stops_the_forwards_even_when_the_session_heard_it() {
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.sent_viewer_consent = build_remote_action_consent(false);
+    uplink.is_automatic_forwarding_on = true;
+    let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+    uplink.forward_job_sender = Some(forward_job_sender);
+
+    uplink.send_viewer_consent(build_remote_action_consent(false));
+
+    let Ok(forward_worker::ForwardWorkerJob::StopAutomaticForwards) =
+        forward_job_receiver.try_recv()
+    else {
+        panic!("the consent queues one StopAutomaticForwards job");
+    };
+    assert_eq!(
+        request_receiver.try_iter().collect::<Vec<IpcRequest>>(),
+        Vec::<IpcRequest>::new(),
+        "the session already holds this consent"
+    );
+}
+
+#[test]
+fn a_consent_with_automatic_forwards_off_queues_no_stop_while_forwarding_is_off() {
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.sent_viewer_consent = build_remote_action_consent(true);
+    let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+    uplink.forward_job_sender = Some(forward_job_sender);
+
+    uplink.send_viewer_consent(build_remote_action_consent(false));
+
+    assert_eq!(
+        forward_job_receiver.try_recv().map(|_| ()),
+        Err(mpsc::TryRecvError::Empty)
+    );
+}
+
+#[test]
+fn a_consent_that_turns_automatic_forwards_on_queues_no_job() {
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.sent_viewer_consent = build_remote_action_consent(false);
+    let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+    uplink.forward_job_sender = Some(forward_job_sender);
+
+    uplink.send_viewer_consent(build_remote_action_consent(true));
+
+    assert_eq!(
+        forward_job_receiver.try_recv().map(|_| ()),
+        Err(mpsc::TryRecvError::Empty)
+    );
+}
+
+#[test]
+fn a_received_port_set_goes_to_the_worker_only_while_automatic_forwards_are_on() {
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+    uplink.forward_job_sender = Some(forward_job_sender);
+    let home = build_unreachable_remote_home();
+
+    uplink.sent_viewer_consent = build_remote_action_consent(false);
+    uplink.note_pane_listening_ports_received(&home, vec![build_test_pane_listening_port(5173)]);
+    assert_eq!(
+        forward_job_receiver.try_recv().map(|_| ()),
+        Err(mpsc::TryRecvError::Empty)
+    );
+    assert!(!uplink.is_automatic_forwarding_on);
+
+    uplink.sent_viewer_consent = build_remote_action_consent(true);
+    uplink.note_pane_listening_ports_received(&home, vec![build_test_pane_listening_port(5173)]);
+    let Ok(forward_worker::ForwardWorkerJob::SetDesiredPorts { desired_ports }) =
+        forward_job_receiver.try_recv()
+    else {
+        panic!("a received set queues one SetDesiredPorts job");
+    };
+    assert_eq!(desired_ports, vec![build_test_pane_listening_port(5173)]);
+    assert!(uplink.is_automatic_forwarding_on);
+}
+
+#[test]
+fn an_empty_port_set_with_no_worker_starts_no_worker() {
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.sent_viewer_consent = build_remote_action_consent(true);
+
+    uplink.note_pane_listening_ports_received(&build_unreachable_remote_home(), Vec::new());
+
+    assert_eq!(uplink.forward_job_sender.map(|_| ()), None);
+}
+
+#[test]
+fn a_pane_forward_start_queues_on_the_worker() {
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.sent_viewer_consent = build_remote_action_consent(false);
+    uplink.set_transfer_ticket(Some(ConnectionToken::generate()));
+    let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+    uplink.forward_job_sender = Some(forward_job_sender);
+    let listen_end = koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+        bind_address: None,
+        port: 5173,
+    };
+    let connect_end = koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+        host: "127.0.0.1".to_string(),
+        port: 5173,
+    };
+
+    let settled_outcome = uplink.take_forward_start(
+        &build_unreachable_remote_home(),
+        41,
+        koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+        listen_end.clone(),
+        connect_end.clone(),
+    );
+
+    assert_eq!(settled_outcome, None);
+    let Ok(forward_worker::ForwardWorkerJob::StartPaneForward {
+        forward_start_request_id,
+        direction,
+        listen_end: queued_listen_end,
+        connect_end: queued_connect_end,
+    }) = forward_job_receiver.try_recv()
+    else {
+        panic!("the start queues one StartPaneForward job");
+    };
+    assert_eq!(forward_start_request_id, 41);
+    assert_eq!(
+        direction,
+        koshi_ipc::forward_stream::ForwardDirection::ViewerListen
+    );
+    assert_eq!(queued_listen_end, listen_end);
+    assert_eq!(queued_connect_end, connect_end);
+}
+
+#[test]
+fn ending_every_forward_waits_for_the_worker_and_drops_its_queue() {
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.install_forward_worker(
+        AttachedForwardCarrier::new(
+            "127.0.0.1:1".to_string(),
+            "test-fingerprint".to_string(),
+            port_lock_directory.path().to_path_buf(),
+        ),
+        "desk".to_string(),
+    );
+
+    assert!(uplink.end_all_forwards(Instant::now() + Duration::from_secs(30)));
+    assert_eq!(uplink.forward_job_sender.map(|_| ()), None);
+}
+
+#[test]
+fn ending_every_forward_gives_up_at_its_deadline() {
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+    uplink.forward_job_sender = Some(forward_job_sender);
+
+    assert!(!uplink.end_all_forwards(Instant::now() + Duration::from_millis(100)));
+    drop(forward_job_receiver);
+}
+
+#[test]
+fn ending_every_forward_with_no_worker_answers_at_once() {
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+
+    assert!(uplink.end_all_forwards(Instant::now()));
+}
+
+#[test]
+fn a_lost_link_tells_the_forward_worker() {
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+    uplink.forward_job_sender = Some(forward_job_sender);
+    let mut client = build_test_client();
+
+    uplink.note_link_lost(&mut client);
+
+    let Ok(forward_worker::ForwardWorkerJob::NoteAttachLinkLost) = forward_job_receiver.try_recv()
+    else {
+        panic!("a lost link queues one NoteAttachLinkLost job");
+    };
+    assert_eq!(
+        forward_job_receiver.try_recv().map(|_| ()),
+        Err(mpsc::TryRecvError::Empty)
     );
 }

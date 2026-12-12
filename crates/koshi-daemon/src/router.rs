@@ -1412,7 +1412,10 @@ impl RemoteState {
                         if live_engine == forward_engine
                 )
             });
-        is_live || self.forward_registry.away_engine_in_use(forward_engine)
+        is_live
+            || self
+                .forward_registry
+                .is_engine_held_by_away_connection(forward_engine)
     }
 }
 
@@ -2665,7 +2668,7 @@ fn run_dispatch_loop(
         let has_unwaited_child = !router_sessions.unwaited_child_process_ids.is_empty();
         #[cfg(not(unix))]
         let has_unwaited_child = false;
-        let next_away_wake_at = remote_state.forward_registry.next_away_deadline();
+        let next_away_wake_at = remote_state.forward_registry.find_next_away_deadline();
         let next_record_wake_at = remote_state.forward_records.next_record_deadline();
         let next_wake_at = [
             (has_unwatched_session || has_unwaited_child).then_some(next_liveness_check_at),

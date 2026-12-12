@@ -130,6 +130,7 @@ fn build_attention_fixture() -> AttentionFixture {
         alice_client_id,
         koshi_ipc::protocol::ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
     );

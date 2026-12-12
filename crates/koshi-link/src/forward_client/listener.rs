@@ -2,6 +2,7 @@
 //! connection they currently open streams on, and the accept threads
 //! that turn each accepted connection into one stream.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use koshi_ipc::forward_listen::{
@@ -13,7 +14,11 @@ use koshi_ipc::forward_stream::{
     ForwardStreamEngine,
 };
 
+use super::port_lock::ForwardPortLock;
 use super::{ForwardConnection, ForwardRegisterError, RegisteredForward};
+
+#[cfg(test)]
+mod tests;
 
 /// The connection a set of listeners currently opens streams on. A
 /// return after a drop keeps the same connection; a fresh dial after
@@ -72,6 +77,19 @@ pub enum StartForwardError {
     Closed,
     /// The router ended the record before this side held it.
     EndedAtStart,
+    /// Another koshi forward on this machine holds the lock of this
+    /// loopback port.
+    ListenPortLocked {
+        /// The port another forward listens on.
+        port: u16,
+    },
+    /// The lock of this loopback port could not be taken.
+    PortLockFailed {
+        /// The port whose lock failed.
+        port: u16,
+        /// The system's sentence for the failure.
+        failure_text: String,
+    },
 }
 
 impl std::fmt::Display for StartForwardError {
@@ -88,6 +106,14 @@ impl std::fmt::Display for StartForwardError {
             StartForwardError::EndedAtStart => {
                 write!(formatter, "the router ended the forward as it started")
             }
+            StartForwardError::ListenPortLocked { port } => write!(
+                formatter,
+                "another koshi forward on this machine listens on localhost:{port}"
+            ),
+            StartForwardError::PortLockFailed { port, failure_text } => write!(
+                formatter,
+                "the lock of localhost:{port} could not be taken: {failure_text}"
+            ),
         }
     }
 }
@@ -123,6 +149,10 @@ struct ListenerState {
 pub struct ActiveForwardListener {
     state: Mutex<ListenerState>,
     signal: ForwardListenerSignal,
+    /// The lock of the loopback port this forward listens on, or `None`
+    /// for a forward that holds no port lock. Let go once the accept
+    /// threads closed their sockets.
+    port_lock: Mutex<Option<ForwardPortLock>>,
 }
 
 impl ActiveForwardListener {
@@ -151,6 +181,16 @@ impl ActiveForwardListener {
 
     fn get_forward_id(&self) -> Option<u64> {
         self.lock_state().forward_id
+    }
+
+    /// Let go of the port lock this forward holds, if any.
+    fn release_port_lock(&self) {
+        drop(
+            self.port_lock
+                .lock()
+                .unwrap_or_else(|poison_error| poison_error.into_inner())
+                .take(),
+        );
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ListenerState> {
@@ -201,12 +241,15 @@ impl ActiveForwardListeners {
     /// holder's current connection. A forward already held under the same
     /// record id stops first: each record id holds one spec. `bound_listener` is the viewer listener of a
     /// `ViewerListen` forward: one accept thread starts per bound socket.
+    /// `port_lock` is the lock of its loopback port, held until the forward
+    /// stops.
     pub fn insert_started_forward(
         &mut self,
         registered: &RegisteredForward,
         direction: ForwardDirection,
         connect_end: ForwardConnectEnd,
         bound_listener: Option<BoundForwardListener>,
+        port_lock: Option<ForwardPortLock>,
     ) {
         self.close_forward_local(registered.forward_id);
         let listener = Arc::new(ActiveForwardListener {
@@ -217,6 +260,7 @@ impl ActiveForwardListeners {
                 connect_end,
             }),
             signal: ForwardListenerSignal::new(),
+            port_lock: Mutex::new(port_lock),
         });
         if let Some(bound_listener) = bound_listener {
             spawn_viewer_accept_threads(&self.holder, &listener, bound_listener);
@@ -244,25 +288,78 @@ impl ActiveForwardListeners {
             .collect()
     }
 
-    /// Stop holding `listener`: its accept threads stop.
+    /// The bound listen ends of every `ViewerListen` forward this set
+    /// holds, registered or not.
+    #[must_use]
+    pub fn list_viewer_listen_ends(&self) -> Vec<ForwardListenEnd> {
+        self.listeners
+            .iter()
+            .filter_map(|listener| {
+                let listener_state = listener.lock_state();
+                match listener_state.direction {
+                    ForwardDirection::ViewerListen => Some(listener_state.bound_listen_end.clone()),
+                    ForwardDirection::RouterListen => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Stop holding every `ViewerListen` forward whose bound listen end
+    /// equals `listen_end`, and return once their accept threads closed
+    /// their sockets. Returns the record ids those forwards held on the
+    /// holder's current connection.
+    pub fn stop_viewer_listeners(&mut self, listen_end: &ForwardListenEnd) -> Vec<u64> {
+        let stopped_listeners: Vec<Arc<ActiveForwardListener>> = self
+            .listeners
+            .iter()
+            .filter(|listener| {
+                let listener_state = listener.lock_state();
+                listener_state.direction == ForwardDirection::ViewerListen
+                    && listener_state.bound_listen_end == *listen_end
+            })
+            .cloned()
+            .collect();
+        let mut stopped_forward_ids = Vec::new();
+        for stopped_listener in &stopped_listeners {
+            if let Some(forward_id) = stopped_listener.get_forward_id() {
+                stopped_forward_ids.push(forward_id);
+            }
+            self.remove_listener(stopped_listener);
+        }
+        stopped_forward_ids
+    }
+
+    /// Stop holding `listener`, and return once its accept threads closed
+    /// their sockets and its port lock is let go.
     pub fn remove_listener(&mut self, listener: &Arc<ActiveForwardListener>) {
         listener.signal.request_stop();
         self.listeners
             .retain(|held_listener| !Arc::ptr_eq(held_listener, listener));
+        listener.signal.wait_until_accept_threads_left();
+        listener.release_port_lock();
     }
 
-    /// Stop holding the forward whose record is `forward_id`: its
-    /// accept threads stop. A forward with no such record changes nothing.
-    pub fn close_forward_local(&mut self, forward_id: u64) {
+    /// Stop holding the forward whose record is `forward_id`, and return
+    /// once its accept threads closed their sockets. Returns the direction
+    /// and the bound listen end of each forward it stopped: empty when no
+    /// held forward has that record.
+    pub fn close_forward_local(
+        &mut self,
+        forward_id: u64,
+    ) -> Vec<(ForwardDirection, ForwardListenEnd)> {
         let closed_listeners: Vec<Arc<ActiveForwardListener>> = self
             .listeners
             .iter()
             .filter(|listener| listener.get_forward_id() == Some(forward_id))
             .cloned()
             .collect();
+        let mut closed_listener_specs = Vec::new();
         for closed_listener in &closed_listeners {
+            let (direction, bound_listen_end, _) = closed_listener.read_spec();
+            closed_listener_specs.push((direction, bound_listen_end));
             self.remove_listener(closed_listener);
         }
+        closed_listener_specs
     }
 
     /// Stop holding the forward `forward_id` when `engine` no longer
@@ -295,10 +392,16 @@ impl ActiveForwardListeners {
         }
     }
 
-    /// Stop holding every forward.
+    /// Stop holding every forward, and return once every accept thread
+    /// closed its socket and every port lock is let go.
     pub fn close_all_listeners(&mut self) {
-        for listener in std::mem::take(&mut self.listeners) {
+        let closed_listeners = std::mem::take(&mut self.listeners);
+        for listener in &closed_listeners {
             listener.signal.request_stop();
+        }
+        for listener in &closed_listeners {
+            listener.signal.wait_until_accept_threads_left();
+            listener.release_port_lock();
         }
     }
 }
@@ -322,6 +425,43 @@ pub fn bind_viewer_listen_end(
             Ok((filled_listen_end, Some(bound_listener)))
         }
         ForwardDirection::RouterListen => Ok((listen_end.clone(), None)),
+    }
+}
+
+/// Take the port lock of `listen_end` in `port_lock_directory` when
+/// `direction` is `ViewerListen` and `listen_end` is TCP on the loopback
+/// addresses (no bind address) with a port other than `0`. Every other end
+/// takes no lock and gives `Ok(None)`.
+///
+/// # Errors
+/// [`StartForwardError::ListenPortLocked`] when another open file holds the
+/// lock, and [`StartForwardError::PortLockFailed`] when the lock could not
+/// be taken.
+pub fn take_viewer_port_lock(
+    port_lock_directory: &Path,
+    direction: ForwardDirection,
+    listen_end: &ForwardListenEnd,
+) -> Result<Option<ForwardPortLock>, StartForwardError> {
+    let (
+        ForwardDirection::ViewerListen,
+        ForwardListenEnd::Tcp {
+            bind_address: None,
+            port,
+        },
+    ) = (direction, listen_end)
+    else {
+        return Ok(None);
+    };
+    if *port == 0 {
+        return Ok(None);
+    }
+    match ForwardPortLock::try_take(port_lock_directory, *port) {
+        Ok(Some(port_lock)) => Ok(Some(port_lock)),
+        Ok(None) => Err(StartForwardError::ListenPortLocked { port: *port }),
+        Err(lock_error) => Err(StartForwardError::PortLockFailed {
+            port: *port,
+            failure_text: lock_error.to_string(),
+        }),
     }
 }
 
@@ -349,11 +489,24 @@ fn spawn_viewer_accept_threads(
             }
         };
         let signal = listener.signal.clone();
+        signal.note_accept_thread_started();
+        let signal_for_spawn_failure = signal.clone();
         let thread_builder_result = std::thread::Builder::new()
             .name("koshi-forward-viewer-accept".to_string())
             .spawn(move || {
-                koshi_ipc::forward_listen::run_forward_accept_loop(snapshot, accept_source, signal);
+                let accept_loop_return = koshi_ipc::forward_listen::run_forward_accept_loop(
+                    snapshot,
+                    accept_source,
+                    signal.clone(),
+                );
+                drop(accept_loop_return);
+                signal.note_accept_thread_left();
             });
-        let _ = thread_builder_result;
+        if let Err(spawn_error) = thread_builder_result {
+            tracing::warn!(
+                "a viewer accept thread could not start ({spawn_error}); that listen socket closes"
+            );
+            signal_for_spawn_failure.note_accept_thread_left();
+        }
     }
 }

@@ -312,6 +312,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
             is_viewer_local_input_mode_on: false,
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -351,6 +352,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         IpcRequestKind::SetViewerConsent {
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: true,
+                should_auto_forward_ports: true,
                 should_show_system_notifications: true,
             },
         },
@@ -1119,6 +1121,7 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
             is_viewer_local_input_mode_on: false,
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -1142,7 +1145,7 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
                         "dropped_input_request_count": 2
                     },
                     "is_viewer_local_input_mode_on": false,
-                    "viewer_consent": {"can_server_act_on_viewer": false, "should_show_system_notifications": false}
+                    "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "should_show_system_notifications": false}
                 }
             }
         })
@@ -1209,6 +1212,7 @@ fn attach_reports_positive_kitty_support_and_defaults_an_absent_report_to_false(
             is_viewer_local_input_mode_on: false,
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -1229,7 +1233,7 @@ fn attach_reports_positive_kitty_support_and_defaults_an_absent_report_to_false(
                     "placement_preview_target": null,
                     "painted_input_view": null,
                     "is_viewer_local_input_mode_on": false,
-                    "viewer_consent": {"can_server_act_on_viewer": false, "should_show_system_notifications": false}
+                    "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "should_show_system_notifications": false}
                 }
             }
         })
@@ -1246,7 +1250,7 @@ fn attach_reports_positive_kitty_support_and_defaults_an_absent_report_to_false(
                 "pane_area": null,
                 "painted_input_view": null,
                 "is_viewer_local_input_mode_on": false,
-                "viewer_consent": {"can_server_act_on_viewer": false, "should_show_system_notifications": false}
+                "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "should_show_system_notifications": false}
             }
         }
     }))
@@ -1276,6 +1280,7 @@ fn attach_reports_positive_kitty_support_and_defaults_an_absent_report_to_false(
                 is_viewer_local_input_mode_on: false,
                 viewer_consent: ViewerConsent {
                     can_server_act_on_viewer: false,
+                    should_auto_forward_ports: false,
                     should_show_system_notifications: false
                 },
             },
@@ -1563,6 +1568,7 @@ fn attach_request_round_trips() {
             is_viewer_local_input_mode_on: false,
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -1594,6 +1600,7 @@ fn attach_and_resize_keep_cell_measurements_and_default_omitted_optional_fields(
             is_viewer_local_input_mode_on: false,
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -1619,7 +1626,7 @@ fn attach_and_resize_keep_cell_measurements_and_default_omitted_optional_fields(
     );
     assert_eq!(
         serde_json::from_str::<IpcRequest>(
-            r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_show_system_notifications":false}}}}"#,
+            r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false,"should_show_system_notifications":false}}}}"#,
         )
         .expect("an attach naming only its viewport decodes"),
         IpcRequest {
@@ -1635,7 +1642,7 @@ fn attach_and_resize_keep_cell_measurements_and_default_omitted_optional_fields(
                 max_frames_per_second: 60,
                 placement_preview_target: None,
                 painted_input_view: None,
-                is_viewer_local_input_mode_on: false,                viewer_consent: ViewerConsent { can_server_act_on_viewer: false, should_show_system_notifications: false },
+                is_viewer_local_input_mode_on: false,                viewer_consent: ViewerConsent { can_server_act_on_viewer: false, should_auto_forward_ports: false, should_show_system_notifications: false },
 
             },
         }
@@ -1680,6 +1687,7 @@ fn an_attach_request_naming_a_client_to_come_back_as_round_trips() {
             is_viewer_local_input_mode_on: false,
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -1709,6 +1717,7 @@ fn an_attach_request_carrying_a_resume_token_keeps_the_secret_whole() {
             is_viewer_local_input_mode_on: false,
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -1733,7 +1742,7 @@ fn an_attach_request_written_without_a_resume_token_beside_a_resume_decodes_as_n
     // An attach written with `resume_client_id` and without `resume_token` decodes with
     // `resume_token: None`.
     let decoded_wire_message: IpcRequest = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_show_system_notifications":false},"resume_client_id":"00000000-0000-0000-0000-000000000001"}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false,"should_show_system_notifications":false},"resume_client_id":"00000000-0000-0000-0000-000000000001"}}}"#,
     )
     .expect("an attach without the resume token field decodes");
 
@@ -1758,6 +1767,7 @@ fn an_attach_request_written_without_a_resume_token_beside_a_resume_decodes_as_n
                 is_viewer_local_input_mode_on: false,
                 viewer_consent: ViewerConsent {
                     can_server_act_on_viewer: false,
+                    should_auto_forward_ports: false,
                     should_show_system_notifications: false
                 },
             },
@@ -1815,6 +1825,7 @@ fn an_attach_request_reporting_a_pane_area_round_trips() {
             is_viewer_local_input_mode_on: false,
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -1834,7 +1845,7 @@ fn an_attach_request_reporting_a_pane_area_round_trips() {
                     "placement_preview_target": null,
                     "painted_input_view": null,
                     "is_viewer_local_input_mode_on": false,
-                    "viewer_consent": {"can_server_act_on_viewer": false, "should_show_system_notifications": false}
+                    "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "should_show_system_notifications": false}
                 }
             }
         })
@@ -1863,6 +1874,7 @@ fn an_attach_request_reporting_a_pane_area_round_trips() {
             is_viewer_local_input_mode_on: false,
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -1882,7 +1894,7 @@ fn an_attach_request_reporting_a_pane_area_round_trips() {
                     "placement_preview_target": null,
                     "painted_input_view": null,
                     "is_viewer_local_input_mode_on": false,
-                    "viewer_consent": {"can_server_act_on_viewer": false, "should_show_system_notifications": false}
+                    "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "should_show_system_notifications": false}
                 }
             }
         })
@@ -2036,7 +2048,7 @@ fn an_attach_naming_where_it_connected_from_carries_none_of_it() {
     // An `origin` inside the `Attach` payload is ignored. The decoded request
     // holds the viewport size and nothing of it.
     let attach_request_with_origin: IpcRequest = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_show_system_notifications":false},"origin":"Remote"}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false,"should_show_system_notifications":false},"origin":"Remote"}}}"#,
     )
     .expect("an attach carrying an extra field still decodes");
 
@@ -2061,6 +2073,7 @@ fn an_attach_naming_where_it_connected_from_carries_none_of_it() {
                 is_viewer_local_input_mode_on: false,
                 viewer_consent: ViewerConsent {
                     can_server_act_on_viewer: false,
+                    should_auto_forward_ports: false,
                     should_show_system_notifications: false
                 },
             },
@@ -2073,12 +2086,12 @@ fn an_attach_naming_its_own_authority_carries_none_of_it() {
     // A field inside the `Attach` payload that this build does not have is
     // ignored. The decoded request holds the viewport size and nothing of it.
     let attach_request_with_tier: IpcRequest = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_show_system_notifications":false},"tier":"admin"}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false,"should_show_system_notifications":false},"tier":"admin"}}}"#,
     )
     .expect("an attach carrying an extra field still decodes");
 
     let attach_request_without_tier: IpcRequest = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_show_system_notifications":false}}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false,"should_show_system_notifications":false}}}}"#,
     )
     .expect("the same attach without the extra field decodes");
 
@@ -2101,6 +2114,7 @@ fn an_attach_naming_its_own_authority_carries_none_of_it() {
             is_viewer_local_input_mode_on: false,
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -2519,6 +2533,7 @@ fn attach_carries_a_link_timeout_only_when_it_has_one() {
             is_viewer_local_input_mode_on: false,
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
                 should_show_system_notifications: false,
             },
         },
@@ -3018,14 +3033,17 @@ fn a_viewer_consent_request_uses_the_declared_wire_field_names_and_round_trips()
     for viewer_consent in [
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     ] {
@@ -3057,10 +3075,12 @@ fn an_attach_request_carries_a_viewer_consent_and_refuses_its_absence() {
     for viewer_consent in [
         ViewerConsent {
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications: false,
         },
     ] {

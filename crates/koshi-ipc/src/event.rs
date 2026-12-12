@@ -205,6 +205,11 @@ pub enum SessionEvent {
         /// list does not name, and adds each offer the list names that it
         /// does not hold.
         download_offers: Vec<HeldDownloadOffer>,
+        /// The whole set of pane listening ports this client may receive
+        /// automatic forwards of, in port order, when the session holds
+        /// one for this client; `None` when it holds none. The client
+        /// takes the set as its received set.
+        pane_listening_ports: Option<Vec<crate::forward_stream::PaneListeningPort>>,
     },
     /// The session's notification queue took one post. Sent once to every
     /// attached client.
@@ -337,6 +342,14 @@ pub enum SessionEvent {
         /// The end a connection through the forward connects to.
         connect_end: crate::forward_stream::ForwardConnectEnd,
     },
+    /// The whole set of TCP ports pane programs listen on, in port order.
+    /// Sent to a client alone, only while it may receive automatic
+    /// forwards. The client forwards each port by itself where its
+    /// consent allows.
+    PaneListeningPortsChanged {
+        /// Every pane listening port, in port order.
+        pane_listening_ports: Vec<crate::forward_stream::PaneListeningPort>,
+    },
 }
 
 /// One pane download offered to a client that has not ended, as
@@ -377,6 +390,7 @@ impl SessionEvent {
             SessionEvent::DownloadOffered { .. } => "DownloadOffered",
             SessionEvent::DownloadOfferWithdrawn { .. } => "DownloadOfferWithdrawn",
             SessionEvent::ForwardStartRequested { .. } => "ForwardStartRequested",
+            SessionEvent::PaneListeningPortsChanged { .. } => "PaneListeningPortsChanged",
         }
     }
 }
@@ -407,6 +421,7 @@ impl WireVariants for SessionEvent {
         "DownloadOffered",
         "DownloadOfferWithdrawn",
         "ForwardStartRequested",
+        "PaneListeningPortsChanged",
     ];
 }
 

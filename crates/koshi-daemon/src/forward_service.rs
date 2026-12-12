@@ -194,10 +194,10 @@ impl ForwardConnectionRegistry {
     /// The earliest instant at which an away connection comes due, or `None`
     /// when no connection is away.
     #[must_use]
-    pub(crate) fn next_away_deadline(&self) -> Option<Instant> {
+    pub(crate) fn find_next_away_deadline(&self) -> Option<Instant> {
         self.away_connections
             .iter()
-            .map(|entry| entry.went_away_at + self.away_limit_duration)
+            .map(|away_connection| away_connection.went_away_at + self.away_limit_duration)
             .min()
     }
 
@@ -218,10 +218,10 @@ impl ForwardConnectionRegistry {
 
     /// Whether an away connection holds `engine`.
     #[must_use]
-    pub(crate) fn away_engine_in_use(&self, engine: &ForwardStreamEngine) -> bool {
+    pub(crate) fn is_engine_held_by_away_connection(&self, engine: &ForwardStreamEngine) -> bool {
         self.away_connections
             .iter()
-            .any(|entry| entry.engine == *engine)
+            .any(|away_connection| away_connection.engine == *engine)
     }
 }
 

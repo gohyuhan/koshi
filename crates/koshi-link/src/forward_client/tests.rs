@@ -170,6 +170,7 @@ fn starting_a_forward_under_a_held_record_id_replaces_its_spec() {
                 port: connect_port,
             },
             None,
+            None,
         );
     }
     assert_eq!(listeners.list_registered_forward_ids(), vec![7]);

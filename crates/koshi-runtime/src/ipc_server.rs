@@ -1615,8 +1615,9 @@ fn serve_connection(
             }
             // A keyboard event, a resize, a cell size, a paste, a mouse round,
             // a placement preview target, a local input mode report, a
-            // terminal focus report, a placement confirm, a ping, a paint
-            // report, a viewer action answer and a download decline belong on
+            // consent change, a terminal focus report, a placement confirm, a
+            // ping, an attach answer receipt, a paint report, a viewer action
+            // answer, a forward start answer and a download decline belong on
             // an attached client's connection, which the `Attach` arm above
             // hands to `stream_events`. On this control path they name no
             // client and close the connection.

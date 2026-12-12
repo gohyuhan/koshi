@@ -551,7 +551,9 @@ fn take_resync_offers(client_queue: &DeliveryReceiver) -> Vec<DownloadOfferDeliv
     let mut resync_offers = None;
     while let Ok(delivery) = client_queue.try_recv() {
         if let Delivery::Snapshot {
-            download_offers, ..
+            download_offers,
+            pane_listening_ports: None,
+            ..
         } = delivery
         {
             resync_offers = Some(download_offers);

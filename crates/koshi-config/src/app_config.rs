@@ -989,13 +989,15 @@ fn parse_file_transfer_config(
 }
 
 /// Reads one `remote-server "<server>" { … }` block and appends it to
-/// `remote_server_configs`: `allow-remote-actions`, a boolean. A block with
-/// no string argument, an empty argument, or a server an earlier block
-/// already names records a warning and appends nothing.
+/// `remote_server_configs`: `allow-remote-actions` and
+/// `auto-forward-ports`, both booleans. A block with no string argument, an
+/// empty argument, or a server an earlier block already names records a
+/// warning and appends nothing.
 ///
 /// `remote-server "desk" { allow-remote-actions #true }` appends
 /// `RemoteServerConfig { server_reference: "desk", can_server_act_on_viewer:
-/// true }`. `remote-server { allow-remote-actions #true }` records
+/// true, should_auto_forward_ports: false }`. `remote-server {
+/// allow-remote-actions #true }` records
 /// ``ignored `remote-server`: expected a string``.
 fn parse_remote_server_config(
     config_node: &KdlNode,
@@ -1046,6 +1048,7 @@ fn parse_remote_server_config(
         return;
     }
     let mut can_server_act_on_viewer: Option<bool> = None;
+    let mut should_auto_forward_ports: Option<bool> = None;
     if let Some(section_children) = config_node.children() {
         for field_node in section_children.nodes() {
             let field_name = field_node.name().value();
@@ -1057,13 +1060,23 @@ fn parse_remote_server_config(
                     field_node,
                     parse_problems,
                 ),
+                "auto-forward-ports" => set_parsed_field(
+                    &mut should_auto_forward_ports,
+                    parse_boolean_kdl_value(field_node),
+                    "remote-server",
+                    field_node,
+                    parse_problems,
+                ),
                 unknown_field_name => parse_problems.record_warning(
                     field_node.span(),
                     format!(
                         "ignored {}",
                         format_unknown_key(
                             &format!("remote-server.{unknown_field_name}"),
-                            &["remote-server.allow-remote-actions"],
+                            &[
+                                "remote-server.allow-remote-actions",
+                                "remote-server.auto-forward-ports",
+                            ],
                         )
                     ),
                 ),
@@ -1075,6 +1088,7 @@ fn parse_remote_server_config(
         .push(RemoteServerConfig {
             server_reference,
             can_server_act_on_viewer: can_server_act_on_viewer.unwrap_or(false),
+            should_auto_forward_ports: should_auto_forward_ports.unwrap_or(false),
         });
 }
 

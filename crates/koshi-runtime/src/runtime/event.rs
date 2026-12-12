@@ -352,6 +352,16 @@ pub enum RuntimeEvent {
         /// What the terminal settled on.
         outcome: koshi_ipc::protocol::ForwardStartOutcome,
     },
+    /// One finished pane listening-port scan from the scan thread:
+    /// the whole scanned set in port order, or the error naming the
+    /// table that did not read.
+    ListeningPortScanFinished {
+        /// What the scan settled.
+        scan_result: Result<
+            Vec<koshi_core::forward::PaneListeningPort>,
+            koshi_host::socket_table::ListeningPortScanError,
+        >,
+    },
     /// A `koshi forward open <pane>` asks which TCP ports the processes
     /// under one pane listen on
     /// ([`IpcRequestKind::ListPaneListeningPorts`](koshi_ipc::protocol::IpcRequestKind::ListPaneListeningPorts)).
@@ -670,6 +680,7 @@ impl RuntimeEvent {
             | RuntimeEvent::IpcClipboardCopyPrepare { .. }
             | RuntimeEvent::IpcClipboardCopy { .. }
             | RuntimeEvent::DropUnclaimedClients { .. }
+            | RuntimeEvent::ListeningPortScanFinished { .. }
             | RuntimeEvent::QueueRoomFreed
             | RuntimeEvent::QueuedFrameTaken => None,
         }

@@ -829,3 +829,40 @@ fn a_removed_waker_has_finished_the_run_that_began_before_its_removal() {
     assert!(has_waker_finished.load(std::sync::atomic::Ordering::SeqCst));
     pause_thread.join().expect("the pause thread ends");
 }
+
+#[cfg(unix)]
+#[test]
+fn an_ipv6_listener_closes_on_exec() {
+    use std::os::fd::AsRawFd;
+    if !is_ipv6_loopback_available() {
+        return;
+    }
+    let listener =
+        bind_tcp_listener("[::1]:0".parse().expect("parse the address")).expect("bind [::1]:0");
+    // SAFETY: `F_GETFD` reads no memory.
+    let descriptor_flags = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFD) };
+    assert_eq!(descriptor_flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+}
+
+#[cfg(windows)]
+#[test]
+fn an_ipv6_listener_is_not_inherited_by_child_processes() {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+    if !is_ipv6_loopback_available() {
+        return;
+    }
+    let listener =
+        bind_tcp_listener("[::1]:0".parse().expect("parse the address")).expect("bind [::1]:0");
+    let mut handle_flags: u32 = 0;
+    // SAFETY: the listener's socket is a handle this process holds, and
+    // `handle_flags` outlives the call.
+    let has_read_flags = unsafe {
+        GetHandleInformation(
+            listener.as_raw_socket() as usize as HANDLE,
+            &raw mut handle_flags,
+        )
+    } != 0;
+    assert!(has_read_flags, "GetHandleInformation reads the flags");
+    assert_eq!(handle_flags & HANDLE_FLAG_INHERIT, 0);
+}

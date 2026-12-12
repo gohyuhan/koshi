@@ -29,6 +29,7 @@ mod tests;
 
 pub mod carrier;
 pub mod listener;
+pub mod port_lock;
 
 /// One forward as the router registered it.
 #[derive(Debug, Clone, PartialEq, Eq)]

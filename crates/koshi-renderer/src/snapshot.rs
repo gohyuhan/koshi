@@ -385,6 +385,10 @@ pub enum Delivery {
         /// Every pane download offered to the subscriber's client that has
         /// not ended, in download id order.
         download_offers: Vec<DownloadOfferDelivery>,
+        /// The whole set of pane listening ports the subscriber's client
+        /// may receive automatic forwards of, in port order, when the
+        /// session holds one for this client; `None` when it holds none.
+        pane_listening_ports: Option<Vec<koshi_core::forward::PaneListeningPort>>,
     },
     /// One post the session's notification queue took, for every subscriber.
     NotificationPosted {
@@ -458,6 +462,9 @@ pub enum Delivery {
         /// The end a connection through the forward connects to.
         connect_end: koshi_core::forward::ForwardConnectEnd,
     },
+    /// The whole set of TCP ports pane programs listen on, in port order,
+    /// for a subscriber whose client may receive automatic forwards.
+    PaneListeningPortsChanged(Vec<koshi_core::forward::PaneListeningPort>),
 }
 
 /// One pane download offered to a subscriber's client.

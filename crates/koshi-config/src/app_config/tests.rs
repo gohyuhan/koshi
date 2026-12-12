@@ -2426,6 +2426,7 @@ fn a_remote_server_section_records_its_server_and_key() {
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
@@ -2442,10 +2443,12 @@ fn two_remote_server_sections_record_in_file_order_with_the_default_off() {
             RemoteServerConfig {
                 server_reference: "desk".to_string(),
                 can_server_act_on_viewer: true,
+                should_auto_forward_ports: false,
             },
             RemoteServerConfig {
                 server_reference: "laptop".to_string(),
                 can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
             },
         ])
     );
@@ -2461,6 +2464,7 @@ fn an_unknown_remote_server_key_warns_with_a_suggestion_and_the_block_records_of
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
         }])
     );
     assert_eq!(
@@ -2482,6 +2486,7 @@ fn a_non_boolean_allow_remote_actions_warns_and_the_block_records_off() {
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
         }])
     );
     assert_eq!(
@@ -2492,6 +2497,58 @@ fn a_non_boolean_allow_remote_actions_warns_and_the_block_records_off() {
                 .to_string()
         ]
     );
+}
+
+#[test]
+fn an_auto_forward_ports_true_records_on() {
+    let (app_config_layer, parse_warnings) =
+        parse_with_warnings("remote-server \"desk\" {\n    auto-forward-ports #true\n}");
+    assert_eq!(
+        app_config_layer.remote_servers,
+        Some(vec![RemoteServerConfig {
+            server_reference: "desk".to_string(),
+            can_server_act_on_viewer: false,
+            should_auto_forward_ports: true,
+        }])
+    );
+    assert_eq!(parse_warnings, Vec::<String>::new());
+}
+
+#[test]
+fn a_non_boolean_auto_forward_ports_warns_and_the_block_records_off() {
+    let (app_config_layer, parse_warnings) =
+        parse_with_warnings("remote-server \"desk\" {\n    auto-forward-ports \"yes\"\n}");
+    assert_eq!(
+        app_config_layer.remote_servers,
+        Some(vec![RemoteServerConfig {
+            server_reference: "desk".to_string(),
+            can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
+        }])
+    );
+    assert_eq!(
+        parse_warnings,
+        vec![
+            "line 3, column 5: ignored `remote-server.auto-forward-ports`: expected a boolean \
+             (#true or #false)"
+                .to_string()
+        ]
+    );
+}
+
+#[test]
+fn an_absent_auto_forward_ports_records_off() {
+    let (app_config_layer, parse_warnings) =
+        parse_with_warnings("remote-server \"desk\" {\n    allow-remote-actions #true\n}");
+    assert_eq!(
+        app_config_layer.remote_servers,
+        Some(vec![RemoteServerConfig {
+            server_reference: "desk".to_string(),
+            can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
+        }])
+    );
+    assert_eq!(parse_warnings, Vec::<String>::new());
 }
 
 #[test]
@@ -2534,6 +2591,7 @@ fn a_second_remote_server_naming_the_same_server_warns_and_is_ignored() {
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
         }])
     );
     assert_eq!(

@@ -196,6 +196,7 @@ fn the_table_pins_every_surface_by_name_and_numbers() {
             ("endpoint file format", 1, 2, Some(2)),
             ("program file format", 1, 1, Some(1)),
             ("router resume file format", 1, 1, None),
+            ("forward port lock file format", 1, 1, None),
         ]
     );
 }

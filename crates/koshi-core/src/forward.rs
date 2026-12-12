@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ids::PaneId;
+
 /// One end a stream connects to, on the machine that connects: the
 /// router's machine for a `ViewerListen` forward, the viewer machine for a
 /// `RouterListen` one. The wire names the end in no machine's own form: a
@@ -66,6 +68,22 @@ pub enum ForwardListenEnd {
         /// The pipe name after `\\.\pipe\`.
         pipe_name: String,
     },
+}
+
+/// One TCP port a pane program listens on, as the session sends it to
+/// a terminal that may receive automatic forwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneListeningPort {
+    /// The pane whose program listens.
+    pub pane_id: PaneId,
+    /// The port the program listens on.
+    pub port: u16,
+    /// The host a connection through the forward dials on the session
+    /// machine: an IP literal, such as `127.0.0.1`.
+    pub connect_host: String,
+    /// The file name of the listening program, such as `vite`. Empty
+    /// when the system did not tell the session the name.
+    pub program_name: String,
 }
 
 /// Whether a record's carrying client is connected.

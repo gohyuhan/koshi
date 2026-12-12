@@ -102,6 +102,7 @@ fn list_test_events() -> Vec<SessionEvent> {
                 download_id: TransferId::from_bytes([0x11; 32]),
                 offer_summary: build_report_offer_summary(),
             }],
+            pane_listening_ports: Some(vec![build_test_pane_listening_port(pane_id)]),
         },
         SessionEvent::NotificationPosted {
             revision: 1,
@@ -133,7 +134,21 @@ fn list_test_events() -> Vec<SessionEvent> {
         SessionEvent::DownloadOfferWithdrawn {
             download_id: TransferId::from_bytes([0x11; 32]),
         },
+        SessionEvent::PaneListeningPortsChanged {
+            pane_listening_ports: vec![build_test_pane_listening_port(pane_id)],
+        },
     ]
+}
+
+/// One pane listening port: pane `pane_id`, port 5173, connect host
+/// `127.0.0.1`, program `vite`.
+fn build_test_pane_listening_port(pane_id: PaneId) -> crate::forward_stream::PaneListeningPort {
+    crate::forward_stream::PaneListeningPort {
+        pane_id,
+        port: 5173,
+        connect_host: "127.0.0.1".to_string(),
+        program_name: "vite".to_string(),
+    }
 }
 
 /// The summary of an offer of `report.pdf`, 2100000 bytes.
@@ -416,6 +431,12 @@ fn the_event_wire_shape_belongs_to_this_protocol_version() {
                         "top_level_entry_count": 1,
                         "total_byte_count": 2_100_000
                     }
+                }],
+                "pane_listening_ports": [{
+                    "pane_id": wire_identifier,
+                    "port": 5173,
+                    "connect_host": "127.0.0.1",
+                    "program_name": "vite"
                 }]
             } }),
             json!({ "NotificationPosted": {
@@ -443,6 +464,12 @@ fn the_event_wire_shape_belongs_to_this_protocol_version() {
                 }
             } }),
             json!({ "DownloadOfferWithdrawn": { "download_id": "11".repeat(32) } }),
+            json!({ "PaneListeningPortsChanged": { "pane_listening_ports": [{
+                "pane_id": wire_identifier,
+                "port": 5173,
+                "connect_host": "127.0.0.1",
+                "program_name": "vite"
+            }] } }),
         ]
     );
 }
@@ -675,6 +702,7 @@ fn numeric_fields_round_trip_at_their_extremes() {
             }],
             dropped_command_rejection_count: u64::MAX,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         },
         SessionEvent::MouseAnswer {
             request_id: u64::MAX,

@@ -193,6 +193,7 @@ use koshi_core::command::{
 };
 use koshi_core::constant::{compute_frame_interval, compute_heartbeat_interval};
 use koshi_core::event::RejectReason;
+use koshi_core::forward::PaneListeningPort;
 use koshi_core::geometry::{Direction, PixelCellSize, Rect as CoreRect, Size};
 use koshi_core::ids::{ClientId, CommandId, FloatingPaneId, PaneId, SessionId, TabId};
 use koshi_core::key::{KeyEventKind, KeyInput, KeySequence};
@@ -243,9 +244,7 @@ use koshi_link::config::{
 };
 use koshi_link::discovery::{self, SessionRow};
 use koshi_link::error::CliError;
-use koshi_link::forward_client::carrier::{AttachedForwardCarrier, CarrierForwardError};
-use koshi_link::forward_client::format_forward_register_refusal;
-use koshi_link::forward_client::listener::StartForwardError;
+use koshi_link::forward_client::carrier::AttachedForwardCarrier;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client;
 use koshi_link::progress_line::ProgressLine;
@@ -262,6 +261,8 @@ use koshi_link::talk;
 use pane_download::{EndedDownloadAttempt, PaneDownload};
 use paste_upload::{PasteUpload, PasteUploadEvent, RemoteSession, UploadDestination};
 
+mod automatic_forward;
+mod forward_worker;
 /// Rebuilding the snapshot this terminal paints from the frame the session
 /// sent.
 pub mod paint;
@@ -2307,6 +2308,9 @@ enum Incoming {
     /// The end of one pane download attempt, boxed
     /// ([`Uplink::handle_ended_download_attempt`]).
     DownloadAttemptEnded(Box<EndedDownloadAttempt>),
+    /// One report of the forward worker, boxed
+    /// ([`Uplink::handle_forward_worker_report`]).
+    ForwardWorkerReport(Box<forward_worker::ForwardWorkerReport>),
     /// A reading of this viewer's config files that differs from the one
     /// before it, boxed ([`viewer_config_watch`]).
     ConfigFilesRead(Box<viewer_config_watch::ConfigFilesRead>),
@@ -2428,9 +2432,19 @@ struct Uplink {
     paste_upload: PasteUpload,
     /// The pane downloads offered to this viewer. They live across links.
     pane_download: PaneDownload,
-    /// The forwards this terminal carries for pane-started starts.
-    /// Created on the first start; lives across links.
-    forward_carrier: Option<AttachedForwardCarrier>,
+    /// The forward worker's job queue, or `None` before the carrier's
+    /// first start. Lives across links.
+    forward_job_sender: Option<mpsc::Sender<forward_worker::ForwardWorkerJob>>,
+    /// The transfer ticket the forward worker's starts and closes
+    /// present, shared with the worker thread. The loop sets it on every
+    /// restored link.
+    transfer_ticket_slot: Arc<std::sync::Mutex<Option<ConnectionToken>>>,
+    /// The loop's incoming queue, which the forward worker sends its
+    /// reports onto.
+    incoming_sender: mpsc::SyncSender<Incoming>,
+    /// Whether the forward worker may hold automatic forwards: a port set
+    /// went to it after its last `StopAutomaticForwards` job.
+    is_automatic_forwarding_on: bool,
 }
 
 /// One writer thread [`spawn_uplink_writer`] started: the queue it writes from,
@@ -2541,9 +2555,10 @@ impl Uplink {
     }
 
     /// Note that the attachment's link to the session ended, and apply it to
-    /// the paste upload and the pane downloads.
+    /// the forward worker, the paste upload and the pane downloads.
     fn note_link_lost(&mut self, client: &mut Client) {
         self.is_linked = false;
+        self.queue_forward_job(forward_worker::ForwardWorkerJob::NoteAttachLinkLost);
         self.note_upload_link_lost(client);
         self.note_download_link_lost();
     }
@@ -2558,111 +2573,204 @@ impl Uplink {
     ) {
         self.is_linked = true;
         self.link_serial += 1;
-        self.transfer_ticket = transfer_ticket.clone();
+        self.set_transfer_ticket(transfer_ticket.clone());
         self.note_forward_link_restored();
         self.note_upload_link_restored(client);
         self.note_download_link_restored(client);
     }
 
-    /// Restore the forward carrier on a returned attach link, when one
-    /// stands and the server handed this attach a ticket.
+    /// Set the transfer ticket the forward worker's start and close
+    /// jobs present, beside this link's own ticket.
+    fn set_transfer_ticket(&mut self, transfer_ticket: Option<ConnectionToken>) {
+        self.transfer_ticket = transfer_ticket.clone();
+        *self
+            .transfer_ticket_slot
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner()) = transfer_ticket;
+    }
+
+    /// Restore the forward carrier on a returned attach link, when the
+    /// server handed this attach a ticket. The restore runs as a forward
+    /// worker job.
     fn note_forward_link_restored(&mut self) {
         let Some(transfer_ticket) = self.transfer_ticket.clone() else {
             return;
         };
-        if let Some(forward_carrier) = &mut self.forward_carrier {
-            if let Err(carrier_error) = forward_carrier.note_link_restored(
-                koshi_ipc::remote_wire::ForwardCredential::TransferTicket(transfer_ticket),
-            ) {
-                tracing::warn!("{carrier_error}");
-            }
+        self.queue_forward_job(forward_worker::ForwardWorkerJob::RestoreLink {
+            credential: koshi_ipc::remote_wire::ForwardCredential::TransferTicket(transfer_ticket),
+        });
+    }
+
+    /// Queue `forward_worker_job` on the forward worker thread. With no
+    /// worker standing, the job is dropped.
+    fn queue_forward_job(&self, forward_worker_job: forward_worker::ForwardWorkerJob) {
+        if let Some(forward_job_sender) = &self.forward_job_sender {
+            let _ = forward_job_sender.send(forward_worker_job);
         }
     }
 
-    /// Start one forward the session asked this terminal to carry, and
-    /// answer with what settled. The consent this link last sent is
-    /// rechecked against the person's config as it stands.
+    /// Queue an `EndAll` job on the forward worker, and wait for it at
+    /// most until `deadline`. Returns whether every forward ended in time:
+    /// `true` at once when no worker stands.
+    fn end_all_forwards(&mut self, deadline: Instant) -> bool {
+        let Some(forward_job_sender) = self.forward_job_sender.take() else {
+            return true;
+        };
+        let (finished_sender, finished_receiver) = mpsc::channel();
+        if forward_job_sender
+            .send(forward_worker::ForwardWorkerJob::EndAll { finished_sender })
+            .is_err()
+        {
+            return true;
+        }
+        finished_receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+    }
+
+    /// Queue one forward the session asked this terminal to carry on
+    /// the worker thread. The consent this link last sent is rechecked
+    /// against the person's config as it stands. `Some(outcome)` is an
+    /// answer that settled here; `None` means the worker's report
+    /// carries the answer when it arrives.
     fn take_forward_start(
         &mut self,
         home: &Home,
+        forward_start_request_id: u64,
         direction: koshi_ipc::forward_stream::ForwardDirection,
-        listen_end: &koshi_ipc::forward_stream::ForwardListenEnd,
-        connect_end: &koshi_ipc::forward_stream::ForwardConnectEnd,
-    ) -> koshi_ipc::protocol::ForwardStartOutcome {
+        listen_end: koshi_ipc::forward_stream::ForwardListenEnd,
+        connect_end: koshi_ipc::forward_stream::ForwardConnectEnd,
+    ) -> Option<koshi_ipc::protocol::ForwardStartOutcome> {
         use koshi_ipc::protocol::ForwardStartOutcome;
         if !self.sent_viewer_consent.can_server_act_on_viewer {
-            return ForwardStartOutcome::Refused {
+            return Some(ForwardStartOutcome::Refused {
                 message: "allow-remote-actions is off for this server".to_string(),
-            };
+            });
         }
         let Home::Remote { server_address } = home else {
-            return ForwardStartOutcome::Refused {
+            return Some(ForwardStartOutcome::Refused {
                 message: "this terminal has no server to forward to".to_string(),
-            };
+            });
         };
-        let Some(transfer_ticket) = self.transfer_ticket.clone() else {
-            return ForwardStartOutcome::Refused {
+        if self.transfer_ticket.is_none() {
+            return Some(ForwardStartOutcome::Refused {
                 message: "this terminal holds no ticket to carry a forward".to_string(),
-            };
-        };
-        if self.forward_carrier.is_none() {
-            let saved_server =
-                match koshi_link::remote_client::find_saved_server_at_address(server_address) {
-                    Ok(saved_server) => saved_server,
-                    Err(_) => {
-                        return ForwardStartOutcome::Refused {
-                            message: format!(
-                                "this machine has no saved server at {server_address}"
-                            ),
-                        };
-                    }
-                };
-            let Some(certificate_fingerprint) = saved_server.certificate_fingerprint else {
-                return ForwardStartOutcome::Refused {
-                    message: format!(
-                        "the saved server at {server_address} has no certificate fingerprint"
-                    ),
-                };
-            };
-            self.forward_carrier = Some(AttachedForwardCarrier::new(
-                server_address.clone(),
-                certificate_fingerprint,
-            ));
+            });
         }
-        let server_label = koshi_link::remote_client::find_saved_server_at_address(server_address)
-            .ok()
-            .and_then(|saved_server| saved_server.server_name)
-            .unwrap_or_else(|| server_address.clone());
-        let forward_carrier = self.forward_carrier.as_mut().expect("the carrier stands");
-        match forward_carrier.start_forward(
-            koshi_ipc::remote_wire::ForwardCredential::TransferTicket(transfer_ticket),
+        if let Err(message) = self.ensure_forward_worker(server_address) {
+            return Some(ForwardStartOutcome::Refused { message });
+        }
+        self.queue_forward_job(forward_worker::ForwardWorkerJob::StartPaneForward {
+            forward_start_request_id,
             direction,
             listen_end,
             connect_end,
-        ) {
-            Ok(registered_forward) => ForwardStartOutcome::Started {
-                forward_id: registered_forward.forward_id,
-                bound_listen_end: registered_forward.bound_listen_end,
-            },
-            Err(CarrierForwardError::Refused(message)) => ForwardStartOutcome::Refused { message },
-            Err(CarrierForwardError::Start(StartForwardError::BindRefused(refusal)))
-            | Err(CarrierForwardError::Start(StartForwardError::RegisterRefused(refusal))) => {
-                let connect_port = match connect_end {
-                    koshi_ipc::forward_stream::ForwardConnectEnd::Tcp { port, .. } => *port,
-                    _ => 0,
-                };
-                ForwardStartOutcome::Refused {
-                    message: format_forward_register_refusal(
-                        &refusal,
-                        direction,
-                        connect_port,
-                        &server_label,
-                    ),
+        });
+        None
+    }
+
+    /// Hand the session's whole set of pane listening ports to the forward
+    /// worker, when this link's consent allows automatic forwards, and mark
+    /// automatic forwarding on. A set that names a port starts the worker
+    /// when none stands; an empty set with no worker standing does nothing.
+    fn note_pane_listening_ports_received(
+        &mut self,
+        home: &Home,
+        pane_listening_ports: Vec<PaneListeningPort>,
+    ) {
+        if !self.sent_viewer_consent.should_auto_forward_ports {
+            return;
+        }
+        if self.forward_job_sender.is_none() && pane_listening_ports.is_empty() {
+            return;
+        }
+        let Home::Remote { server_address } = home else {
+            return;
+        };
+        if let Err(message) = self.ensure_forward_worker(server_address) {
+            tracing::warn!("automatic forwards cannot start: {message}");
+            return;
+        }
+        self.queue_forward_job(forward_worker::ForwardWorkerJob::SetDesiredPorts {
+            desired_ports: pane_listening_ports,
+        });
+        self.is_automatic_forwarding_on = true;
+    }
+
+    /// Stand the carrier and its worker thread, creating the carrier
+    /// on the first start. The refusal sentence is the answer's when
+    /// the saved server cannot be read or names no fingerprint, or when
+    /// this machine has no state folder for the forward port locks. The
+    /// worker thread owns the carrier alone.
+    fn ensure_forward_worker(&mut self, server_address: &str) -> Result<(), String> {
+        if self.forward_job_sender.is_some() {
+            return Ok(());
+        }
+        let saved_server =
+            match koshi_link::remote_client::find_saved_server_at_address(server_address) {
+                Ok(saved_server) => saved_server,
+                Err(_) => {
+                    return Err(format!(
+                        "this machine has no saved server at {server_address}"
+                    ));
                 }
+            };
+        let Some(certificate_fingerprint) = saved_server.certificate_fingerprint else {
+            return Err(format!(
+                "the saved server at {server_address} has no certificate fingerprint"
+            ));
+        };
+        let Some(port_lock_directory) =
+            koshi_link::forward_client::port_lock::resolve_forward_port_lock_directory()
+        else {
+            return Err("this machine has no state folder for forward port locks".to_string());
+        };
+        let server_label = saved_server
+            .server_name
+            .unwrap_or_else(|| server_address.to_string());
+        self.install_forward_worker(
+            AttachedForwardCarrier::new(
+                server_address.to_string(),
+                certificate_fingerprint,
+                port_lock_directory,
+            ),
+            server_label,
+        );
+        Ok(())
+    }
+
+    /// Give `carrier` to a new worker thread whose notices name the
+    /// session's machine `server_label`. The thread owns the carrier
+    /// alone; this link keeps only its job queue.
+    fn install_forward_worker(&mut self, carrier: AttachedForwardCarrier, server_label: String) {
+        self.forward_job_sender = Some(forward_worker::spawn_forward_worker(
+            carrier,
+            server_label,
+            Arc::clone(&self.transfer_ticket_slot),
+            self.incoming_sender.clone(),
+        ));
+    }
+
+    /// Apply one forward worker report: a pane forward answer goes to the
+    /// session, and a notice posts on `client`.
+    fn handle_forward_worker_report(
+        &mut self,
+        client: &mut Client,
+        forward_worker_report: forward_worker::ForwardWorkerReport,
+    ) {
+        match forward_worker_report {
+            forward_worker::ForwardWorkerReport::PaneForwardStartAnswer {
+                forward_start_request_id,
+                outcome,
+            } => {
+                self.send_request(IpcRequestKind::ForwardStartAnswer {
+                    forward_start_request_id,
+                    outcome,
+                });
             }
-            Err(carrier_error) => ForwardStartOutcome::Refused {
-                message: carrier_error.to_string(),
-            },
+            forward_worker::ForwardWorkerReport::Notice(forward_notice) => {
+                post_forward_notice(client, &forward_notice);
+            }
         }
     }
 
@@ -2695,8 +2803,14 @@ impl Uplink {
 
     /// Say what the session may do on this machine (`SetViewerConsent`)
     /// when `viewer_consent` differs from what this link said last. Sends
-    /// nothing when they are equal.
+    /// nothing when they are equal. A consent that does not allow automatic
+    /// forwards while the forward worker may hold some first queues a
+    /// `StopAutomaticForwards` job.
     fn send_viewer_consent(&mut self, viewer_consent: ViewerConsent) {
+        if !viewer_consent.should_auto_forward_ports && self.is_automatic_forwarding_on {
+            self.is_automatic_forwarding_on = false;
+            self.queue_forward_job(forward_worker::ForwardWorkerJob::StopAutomaticForwards);
+        }
         if self.sent_viewer_consent == viewer_consent {
             return;
         }
@@ -3815,8 +3929,12 @@ fn attach_once(
         remote_link_timeout_ms: client_config.remote_link_timeout_ms,
         paste_upload: PasteUpload::from_destination(upload_destination, incoming_sender.clone()),
         pane_download: PaneDownload::from_remote_session(remote_session, incoming_sender.clone()),
-        forward_carrier: None,
+        forward_job_sender: None,
+        transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
+        incoming_sender: incoming_sender.clone(),
+        is_automatic_forwarding_on: false,
     };
+    uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
     uplink.send_viewer_consent(compute_viewer_consent_for_home(
         home,
         &client.get_client_config().remote_servers,
@@ -4273,9 +4391,16 @@ fn run_attachment<B: Backend, W: Write>(
                             held_command_rejections,
                             dropped_command_rejection_count,
                             download_offers,
+                            pane_listening_ports,
                             ..
                         }) => {
                             uplink.reconcile_download_offers(client, &download_offers);
+                            if let Some(received_pane_listening_ports) = pane_listening_ports {
+                                uplink.note_pane_listening_ports_received(
+                                    home,
+                                    received_pane_listening_ports,
+                                );
+                            }
                             sent_border_moves.clear();
                             client.prepare_placement_reconciliation();
                             client.forget_sent_floating_pane_move();
@@ -4334,16 +4459,26 @@ fn run_attachment<B: Backend, W: Write>(
                             listen_end,
                             connect_end,
                         }) => {
-                            let outcome = uplink.take_forward_start(
+                            if let Some(outcome) = uplink.take_forward_start(
                                 home,
-                                direction,
-                                &listen_end,
-                                &connect_end,
-                            );
-                            uplink.send_request(IpcRequestKind::ForwardStartAnswer {
                                 forward_start_request_id,
-                                outcome,
-                            });
+                                direction,
+                                listen_end,
+                                connect_end,
+                            ) {
+                                uplink.send_request(IpcRequestKind::ForwardStartAnswer {
+                                    forward_start_request_id,
+                                    outcome,
+                                });
+                            }
+                        }
+                        // The whole set of pane listening ports changed:
+                        // the forward worker reconciles the automatic
+                        // forwards with it.
+                        Ok(SessionEvent::PaneListeningPortsChanged {
+                            pane_listening_ports,
+                        }) => {
+                            uplink.note_pane_listening_ports_received(home, pane_listening_ports);
                         }
                         // A pane of the session offers this viewer files.
                         Ok(SessionEvent::DownloadOffered {
@@ -4410,6 +4545,9 @@ fn run_attachment<B: Backend, W: Write>(
                 }
                 Incoming::DownloadAttemptEnded(ended_download_attempt) => {
                     uplink.handle_ended_download_attempt(client, *ended_download_attempt);
+                }
+                Incoming::ForwardWorkerReport(forward_worker_report) => {
+                    uplink.handle_forward_worker_report(client, *forward_worker_report);
                 }
                 Incoming::ConfigFilesRead(config_files_read) => {
                     viewer_config_watch::apply_config_files_read(client, *config_files_read);
@@ -4685,6 +4823,9 @@ fn run_attachment<B: Backend, W: Write>(
         attachment_ending,
         AttachmentEnding::TerminalGone | AttachmentEnding::SwitchSession { .. }
     ) {
+        if !uplink.end_all_forwards(Instant::now() + MAX_QUIT_WRITE_WAIT_DURATION) {
+            tracing::warn!("the forward worker did not end its forwards in time; leaving anyway");
+        }
         uplink.send_request(IpcRequestKind::Leaving {
             is_returning: false,
         });
@@ -4738,6 +4879,7 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::RejoinAnswer(_)
         | Incoming::PasteUpload(_)
         | Incoming::DownloadAttemptEnded(_)
+        | Incoming::ForwardWorkerReport(_)
         | Incoming::ConfigFilesRead(_)
         | Incoming::ImageOutputReady => 0,
     }
@@ -4829,6 +4971,7 @@ fn dial_session(
                         false,
                         ViewerConsent {
                             can_server_act_on_viewer: false,
+                            should_auto_forward_ports: false,
                             should_show_system_notifications,
                         },
                         None,
@@ -4841,6 +4984,7 @@ fn dial_session(
                         transfer_ticket: None,
                         attach_viewer_consent: ViewerConsent {
                             can_server_act_on_viewer: false,
+                            should_auto_forward_ports: false,
                             should_show_system_notifications,
                         },
                     })
@@ -4896,14 +5040,21 @@ fn compute_viewer_consent(
     should_show_system_notifications: bool,
     server_address: &str,
 ) -> ViewerConsent {
-    let can_server_act_on_viewer = match remote_client::find_saved_server_at_address(server_address)
-    {
-        Ok(saved_server) => find_remote_server_config(remote_servers, &saved_server)
-            .is_some_and(|remote_server_config| remote_server_config.can_server_act_on_viewer),
-        Err(_) => false,
-    };
+    let (can_server_act_on_viewer, should_auto_forward_ports) =
+        match remote_client::find_saved_server_at_address(server_address) {
+            Ok(saved_server) => {
+                let remote_server_config = find_remote_server_config(remote_servers, &saved_server);
+                let can_server_act_on_viewer =
+                    remote_server_config.is_some_and(|config| config.can_server_act_on_viewer);
+                let should_auto_forward_ports = can_server_act_on_viewer
+                    && remote_server_config.is_some_and(|config| config.should_auto_forward_ports);
+                (can_server_act_on_viewer, should_auto_forward_ports)
+            }
+            Err(_) => (false, false),
+        };
     ViewerConsent {
         can_server_act_on_viewer,
+        should_auto_forward_ports,
         should_show_system_notifications,
     }
 }
@@ -4923,9 +5074,20 @@ fn compute_viewer_consent_for_home(
         ),
         Home::Local { .. } => ViewerConsent {
             can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
             should_show_system_notifications,
         },
     }
+}
+
+/// Post `forward_notice` on `client` as a core notification.
+fn post_forward_notice(client: &mut Client, forward_notice: &automatic_forward::ForwardNotice) {
+    client.post_core_notification(
+        forward_notice.severity,
+        &forward_notice.text,
+        NonZeroU32::MIN,
+        SystemTime::now(),
+    );
 }
 
 /// Dial the saved server at `server_address`, ask it for the session `session_selector`
@@ -4989,9 +5151,13 @@ fn dial_remote(
     if let Some(dial_progress_line) = dial_progress_line {
         dial_progress_line.show_text(&format_dial_stage_text(DialStage::Attaching));
     }
+    let remote_server_config = find_remote_server_config(remote_servers, &saved_server);
+    let can_server_act_on_viewer =
+        remote_server_config.is_some_and(|config| config.can_server_act_on_viewer);
     let viewer_consent = ViewerConsent {
-        can_server_act_on_viewer: find_remote_server_config(remote_servers, &saved_server)
-            .is_some_and(|remote_server_config| remote_server_config.can_server_act_on_viewer),
+        can_server_act_on_viewer,
+        should_auto_forward_ports: can_server_act_on_viewer
+            && remote_server_config.is_some_and(|config| config.should_auto_forward_ports),
         should_show_system_notifications,
     };
     join_remote_session(
@@ -5852,6 +6018,15 @@ fn run_without_link<B: Backend, W: Write>(
             Incoming::DownloadAttemptEnded(ended_download_attempt) => {
                 uplink.handle_ended_download_attempt(client, *ended_download_attempt);
             }
+            // A pane forward answer is dropped while no link stands; a
+            // notice posts.
+            Incoming::ForwardWorkerReport(forward_worker_report) => {
+                if let forward_worker::ForwardWorkerReport::Notice(forward_notice) =
+                    *forward_worker_report
+                {
+                    post_forward_notice(client, &forward_notice);
+                }
+            }
             Incoming::ConfigFilesRead(config_files_read) => {
                 viewer_config_watch::apply_config_files_read(client, *config_files_read);
             }
@@ -6230,10 +6405,15 @@ fn send_held_inputs(client: &mut Client, uplink: &mut Uplink, held_inputs: Vec<H
     }
 }
 
-/// Close `uplink`'s request queue behind the `core:quit` it holds, wait up to
+/// End every forward of `uplink`, waiting up to
+/// [`MAX_QUIT_WRITE_WAIT_DURATION`] for the forward worker. Then close
+/// `uplink`'s request queue behind the `core:quit` it holds, wait up to
 /// [`MAX_QUIT_WRITE_WAIT_DURATION`] for its writer thread to hand every queued
 /// request to the socket, and return [`AttachmentEnding::Detached`].
 fn leave_after_quit(uplink: &mut Uplink) -> AttachmentEnding {
+    if !uplink.end_all_forwards(Instant::now() + MAX_QUIT_WRITE_WAIT_DURATION) {
+        tracing::warn!("the forward worker did not end its forwards in time; leaving anyway");
+    }
     if !uplink.drain_request_queue(Instant::now() + MAX_QUIT_WRITE_WAIT_DURATION) {
         tracing::warn!("the connection did not take the quit in time; leaving without it");
     }
@@ -6753,6 +6933,7 @@ fn rejoin_session(
 ) -> Result<JoinedSession, AttachmentEnding> {
     let viewer_consent = ViewerConsent {
         can_server_act_on_viewer: false,
+        should_auto_forward_ports: false,
         should_show_system_notifications,
     };
     if connection_token.expose_secret().is_empty() {

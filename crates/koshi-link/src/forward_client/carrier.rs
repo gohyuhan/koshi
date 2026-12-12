@@ -14,6 +14,7 @@
 //! trip to the router.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
@@ -21,7 +22,8 @@ use koshi_ipc::forward_stream::{ForwardConnectEnd, ForwardDirection, ForwardList
 use koshi_ipc::remote_wire::ForwardCredential;
 
 use super::listener::{
-    bind_viewer_listen_end, ActiveForwardListeners, ForwardConnectionHolder, StartForwardError,
+    bind_viewer_listen_end, take_viewer_port_lock, ActiveForwardListeners, ForwardConnectionHolder,
+    StartForwardError,
 };
 use super::{
     dial_forward_connection, ForwardConnection, ForwardControlError, ForwardDialError,
@@ -82,6 +84,17 @@ impl From<StartForwardError> for CarrierForwardError {
 
 /// A state-change reporter a viewer shell command installs.
 pub(crate) type CarrierReportLine = Arc<dyn Fn(String) + Send + Sync>;
+
+/// A reporter of one forward link that the drop watcher brought back.
+pub type CarrierLinkRestoredReporter = Arc<dyn Fn() + Send + Sync>;
+
+/// A reporter of one forward that a record-ended frame from the router
+/// stopped on this side: its direction and its bound listen end. It runs
+/// while the carrier's listener lock is held, so a
+/// [`list_viewer_listen_ends`](AttachedForwardCarrier::list_viewer_listen_ends)
+/// call that no longer lists the stopped forward returns after the
+/// reporter returned. The reporter must not call the carrier.
+pub type CarrierRecordEndedReporter = Arc<dyn Fn(ForwardDirection, ForwardListenEnd) + Send + Sync>;
 
 /// The lock-held credential slot state.
 #[derive(Debug)]
@@ -253,10 +266,17 @@ struct CarrierInner {
     /// The failure reporter, for a viewer shell command: one line per
     /// change of state.
     report_line: Mutex<Option<CarrierReportLine>>,
+    /// The reporter of each forward that a record-ended frame stopped.
+    record_ended_reporter: Arc<Mutex<Option<CarrierRecordEndedReporter>>>,
+    /// The reporter of each forward link the drop watcher brought back.
+    link_restored_reporter: Mutex<Option<CarrierLinkRestoredReporter>>,
     /// The server address every dial names.
     server_address: String,
     /// The fingerprint every dial expects.
     expected_certificate_fingerprint: String,
+    /// The folder that holds the loopback port locks of this user's
+    /// forwards on this machine.
+    port_lock_directory: PathBuf,
 }
 
 impl CarrierInner {
@@ -310,12 +330,23 @@ impl CarrierInner {
         )?);
         let listeners_for_handler: Weak<Mutex<ActiveForwardListeners>> =
             Arc::downgrade(&self.listeners);
+        let record_ended_reporter = Arc::clone(&self.record_ended_reporter);
         connection.set_forward_record_ended_handler(Arc::new(move |forward_id| {
-            if let Some(listeners) = listeners_for_handler.upgrade() {
-                listeners
-                    .lock()
-                    .unwrap_or_else(|poison_error| poison_error.into_inner())
-                    .close_forward_local(forward_id);
+            let Some(listeners) = listeners_for_handler.upgrade() else {
+                return;
+            };
+            let mut listeners_guard = listeners
+                .lock()
+                .unwrap_or_else(|poison_error| poison_error.into_inner());
+            let closed_listener_specs = listeners_guard.close_forward_local(forward_id);
+            let reporter = record_ended_reporter
+                .lock()
+                .unwrap_or_else(|poison_error| poison_error.into_inner())
+                .clone();
+            if let Some(reporter) = reporter {
+                for (direction, bound_listen_end) in closed_listener_specs {
+                    reporter(direction, bound_listen_end);
+                }
             }
         }));
         {
@@ -500,6 +531,14 @@ fn run_link_watcher(inner: Arc<CarrierInner>) {
                     inner.report("koshi forward: the forward link is back".to_string());
                     has_reported_failure = false;
                 }
+                let link_restored_reporter = inner
+                    .link_restored_reporter
+                    .lock()
+                    .unwrap_or_else(|poison_error| poison_error.into_inner())
+                    .clone();
+                if let Some(link_restored_reporter) = link_restored_reporter {
+                    link_restored_reporter();
+                }
             }
             Ok(RestoreOutcome::AlreadyLive) => {}
             Err(carrier_error) => {
@@ -532,11 +571,13 @@ pub struct AttachedForwardCarrier {
 
 impl AttachedForwardCarrier {
     /// A carrier with no connection yet. It dials on the first call
-    /// that needs one.
+    /// that needs one. Its viewer listeners on loopback ports take their
+    /// port locks in `port_lock_directory`.
     #[must_use]
     pub fn new(
         server_address: String,
         expected_certificate_fingerprint: String,
+        port_lock_directory: PathBuf,
     ) -> AttachedForwardCarrier {
         let holder = Arc::new(ForwardConnectionHolder::new());
         AttachedForwardCarrier {
@@ -547,10 +588,43 @@ impl AttachedForwardCarrier {
                 operation_lock: Mutex::new(()),
                 is_watcher_started: Mutex::new(false),
                 report_line: Mutex::new(None),
+                record_ended_reporter: Arc::new(Mutex::new(None)),
+                link_restored_reporter: Mutex::new(None),
                 server_address,
                 expected_certificate_fingerprint,
+                port_lock_directory,
             }),
         }
+    }
+
+    /// The folder that holds the loopback port locks of this carrier's
+    /// viewer listeners.
+    #[must_use]
+    pub fn get_port_lock_directory(&self) -> &Path {
+        &self.inner.port_lock_directory
+    }
+
+    /// Install the reporter of the forwards that the router's record-ended
+    /// frames stop on this side. The reporter runs once per stopped
+    /// forward, on the thread that applies the frame, after the forward's
+    /// sockets closed.
+    pub fn set_record_ended_reporter(&self, reporter: CarrierRecordEndedReporter) {
+        *self
+            .inner
+            .record_ended_reporter
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner()) = Some(reporter);
+    }
+
+    /// Install the reporter of the forward links that the drop watcher
+    /// brings back. The reporter runs on the watcher thread after each
+    /// restore that landed, once the held forwards registered again.
+    pub fn set_link_restored_reporter(&self, reporter: CarrierLinkRestoredReporter) {
+        *self
+            .inner
+            .link_restored_reporter
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner()) = Some(reporter);
     }
 
     /// Install the reporter a viewer shell command reads its state
@@ -602,14 +676,18 @@ impl AttachedForwardCarrier {
         Ok(closed_forward_ids)
     }
 
-    /// Start one forward, dialling first when no connection stands:
-    /// bind the listen end on this machine when the viewer listens,
-    /// register it with the router, then hold it.
+    /// Start one forward: take the port lock of a viewer listener on a
+    /// loopback port, dial when no connection stands, bind the listen end
+    /// on this machine when the viewer listens, register it with the
+    /// router, then hold it. A start that fails closes its socket first,
+    /// then lets go of its port lock.
     ///
     /// # Errors
     /// [`CarrierForwardError`] naming the refusal, the dial failure,
-    /// or the start failure. [`StartForwardError::EndedAtStart`] when
-    /// the router ended the record before the carrier held it.
+    /// or the start failure. [`StartForwardError::ListenPortLocked`] when
+    /// another koshi forward on this machine holds the port lock, and
+    /// [`StartForwardError::EndedAtStart`] when the router ended the record
+    /// before the carrier held it.
     pub fn start_forward(
         &self,
         credential: ForwardCredential,
@@ -618,6 +696,8 @@ impl AttachedForwardCarrier {
         connect_end: &ForwardConnectEnd,
     ) -> Result<RegisteredForward, CarrierForwardError> {
         let _operation_guard = self.inner.lock_operation();
+        let port_lock =
+            take_viewer_port_lock(&self.inner.port_lock_directory, direction, listen_end)?;
         let connection = self.inner.find_or_connect(credential)?;
         let (bound_listen_end, bound_listener) = bind_viewer_listen_end(direction, listen_end)?;
         let registered = connection
@@ -632,11 +712,31 @@ impl AttachedForwardCarrier {
             direction,
             connect_end.clone(),
             bound_listener,
+            port_lock,
         );
         if listeners.close_forward_local_if_unheld(registered.forward_id, connection.get_engine()) {
             return Err(CarrierForwardError::Start(StartForwardError::EndedAtStart));
         }
         Ok(registered)
+    }
+
+    /// The bound listen ends of every viewer-side forward this carrier
+    /// holds, registered or not.
+    #[must_use]
+    pub fn list_viewer_listen_ends(&self) -> Vec<ForwardListenEnd> {
+        self.inner.lock_listeners().list_viewer_listen_ends()
+    }
+
+    /// Stop every viewer-side forward whose bound listen end equals
+    /// `listen_end`, with no round trip to the router. The sockets are
+    /// closed when this returns. Returns the record ids those forwards held
+    /// on the current connection; [`close_forward`](Self::close_forward)
+    /// ends them on the router.
+    pub fn stop_viewer_forward(&self, listen_end: &ForwardListenEnd) -> Vec<u64> {
+        let _operation_guard = self.inner.lock_operation();
+        self.inner
+            .lock_listeners()
+            .stop_viewer_listeners(listen_end)
     }
 
     /// Restore the carrier after its attach link returned, presenting

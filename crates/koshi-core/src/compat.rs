@@ -69,6 +69,13 @@ pub struct Surface {
 /// - The `SetViewerConsent` request says what the attached client lets the
 ///   session do on its machine, changed after the attach. 6 has no such
 ///   request.
+/// - The `StartForward` request starts a forward through the attached
+///   terminal that receives it, `ForwardStartAnswer` carries that
+///   terminal's answer, and `ListPaneListeningPorts` lists the ports a
+///   pane's programs listen on. 6 has no such requests.
+/// - The `PaneListeningPortsChanged` event carries the session's set of
+///   pane listening ports to each client that may receive automatic
+///   forwards. 6 has no such event.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A
@@ -415,6 +422,21 @@ pub const ROUTER_RESUME_FORMAT: Surface = Surface {
     released_version: None,
 };
 
+/// The forward port lock file: `<port>.lock` in `forward-ports` under the
+/// per-user state folder. A koshi forward holds an exclusive lock on it while
+/// it listens on that loopback port, and its text names the holder: the
+/// format number, the process id and the process start time in nanoseconds
+/// after the Unix epoch, such as `1 5000 0`. A holder that lets go of the port
+/// empties the file first.
+///
+/// No release before this one carries this file.
+pub const FORWARD_PORT_LOCK_FORMAT: Surface = Surface {
+    surface_name: "forward port lock file format",
+    minimum_version: 1,
+    maximum_version: 1,
+    released_version: None,
+};
+
 /// Every versioned surface this build carries. A surface absent from this list
 /// is not checked against the cadence rule.
 pub const SURFACES: &[Surface] = &[
@@ -432,6 +454,7 @@ pub const SURFACES: &[Surface] = &[
     ENDPOINT_FILE_FORMAT,
     PROGRAM_FILE_FORMAT,
     ROUTER_RESUME_FORMAT,
+    FORWARD_PORT_LOCK_FORMAT,
 ];
 
 impl Surface {

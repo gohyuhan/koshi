@@ -395,6 +395,29 @@ pub struct Server {
     /// entry goes with its pane. Never carried across an image swap.
     pub(crate) notification_relay_windows_by_pane_id:
         HashMap<PaneId, crate::runtime::notification_relay::NotificationRelayWindows>,
+    /// The queue of the scan thread that reads pane listening ports.
+    /// `None` while no scan thread runs: it starts at the first
+    /// eligible client and its sender drops when none is left.
+    pub(crate) port_scan_sender: Option<
+        std::sync::mpsc::Sender<
+            crate::runtime::command::port_detection::PaneListeningPortScanRequest,
+        >,
+    >,
+    /// The sender end of this server's runtime inbox, cloned for the
+    /// scan thread when it starts. `None` until a caller attaches one
+    /// with [`attach_runtime_inbox_sender`]. Never carried across an
+    /// image swap: the new server is attached again.
+    pub(crate) runtime_inbox_sender: Option<std::sync::mpsc::Sender<RuntimeEvent>>,
+    /// The last set of pane listening ports a finished scan posted,
+    /// in port order, or `None` when no scan posted one. Cleared when
+    /// the last eligible client leaves.
+    pub(crate) pane_listening_ports: Option<Vec<koshi_core::forward::PaneListeningPort>>,
+    /// When the next scan is due, or `None` when no eligible client
+    /// reads the session.
+    pub(crate) next_port_scan_deadline: Option<Instant>,
+    /// Whether a scan order waits on the scan thread or its finished
+    /// event waits in the inbox.
+    pub(crate) is_port_scan_in_flight: bool,
 }
 
 impl Server {
@@ -446,6 +469,11 @@ impl Server {
             download_offers: DownloadOffers::default(),
             last_typist_client_id_by_pane_id: HashMap::new(),
             notification_relay_windows_by_pane_id: HashMap::new(),
+            port_scan_sender: None,
+            runtime_inbox_sender: None,
+            pane_listening_ports: None,
+            next_port_scan_deadline: None,
+            is_port_scan_in_flight: false,
             app_layer,
             config,
             client_config,
@@ -927,12 +955,14 @@ impl Server {
                 .map(|peer_snapshot| (peer_snapshot.client_id, peer_snapshot.typed_pane_id))
                 .collect();
             let download_offers = self.list_client_download_offers(client_id);
+            let pane_listening_ports = self.find_client_pane_listening_ports(client_id);
             if let Some(queued_frame_number) = self.event_bus.try_resync(
                 desynced_subscriber_id,
                 Box::new(snapshot),
                 notification_queue,
                 held_panes,
                 download_offers,
+                pane_listening_ports,
             ) {
                 let frame_subscription = &mut self.subscriptions[subscription_index];
                 frame_subscription
@@ -1734,6 +1764,16 @@ impl Server {
     /// withdraws its endpoint file with the rest of teardown.
     pub fn attach_ipc_server(&mut self, ipc_server: IpcServer) {
         self.ipc_server = Some(ipc_server);
+    }
+
+    /// Attach the sender end of this server's runtime inbox, which
+    /// the listening-port scan thread posts its finished scans on.
+    /// The thread starts at the first eligible client.
+    pub fn attach_runtime_inbox_sender(
+        &mut self,
+        inbox_sender: std::sync::mpsc::Sender<RuntimeEvent>,
+    ) {
+        self.runtime_inbox_sender = Some(inbox_sender);
     }
     /// Borrow the runtime event inbox receiver.
     pub fn get_inbox_receiver(&self) -> &Receiver<RuntimeEvent> {

@@ -172,82 +172,136 @@ pub fn list_member_records(
     root_records: &[ProcessRecord],
     process_records: &[ProcessRecord],
 ) -> Vec<ProcessRecord> {
-    let this_process_id = std::process::id();
-    let mut child_records_by_parent_process_id: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
-    let mut session_records_by_posix_session_id: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
-    for process_record in process_records {
-        if !can_be_member(process_record, this_process_id) {
-            continue;
-        }
-        child_records_by_parent_process_id
-            .entry(process_record.parent_process_id)
-            .or_default()
-            .push(process_record);
-        if let Some(posix_session_id) = process_record.posix_session_id {
-            session_records_by_posix_session_id
-                .entry(posix_session_id)
+    ProcessTreeIndex::build(process_records).list_member_records(root_records)
+}
+
+/// The lookups [`list_member_records`] walks, built once from one read of
+/// the process table: the children of each parent, the processes of each
+/// POSIX session, and each record by its id. One index serves any number of
+/// walks: 50 panes walk one index, not 50.
+pub struct ProcessTreeIndex<'records> {
+    /// The id of the process that built the index, which is never a member.
+    this_process_id: u32,
+    /// The records that may be members, by their parent's id.
+    child_records_by_parent_process_id: HashMap<u32, Vec<&'records ProcessRecord>>,
+    /// The records that may be members, by their POSIX session id.
+    session_records_by_posix_session_id: HashMap<u32, Vec<&'records ProcessRecord>>,
+    /// Every record, by its process id.
+    record_by_process_id: HashMap<u32, &'records ProcessRecord>,
+}
+
+impl<'records> ProcessTreeIndex<'records> {
+    /// Index `process_records`, one read of the process table.
+    #[must_use]
+    pub fn build(process_records: &'records [ProcessRecord]) -> ProcessTreeIndex<'records> {
+        let this_process_id = std::process::id();
+        let mut child_records_by_parent_process_id: HashMap<u32, Vec<&ProcessRecord>> =
+            HashMap::new();
+        let mut session_records_by_posix_session_id: HashMap<u32, Vec<&ProcessRecord>> =
+            HashMap::new();
+        for process_record in process_records {
+            if !can_be_member(process_record, this_process_id) {
+                continue;
+            }
+            child_records_by_parent_process_id
+                .entry(process_record.parent_process_id)
                 .or_default()
                 .push(process_record);
+            if let Some(posix_session_id) = process_record.posix_session_id {
+                session_records_by_posix_session_id
+                    .entry(posix_session_id)
+                    .or_default()
+                    .push(process_record);
+            }
+        }
+        let record_by_process_id: HashMap<u32, &ProcessRecord> = process_records
+            .iter()
+            .map(|process_record| (process_record.process_id, process_record))
+            .collect();
+        ProcessTreeIndex {
+            this_process_id,
+            child_records_by_parent_process_id,
+            session_records_by_posix_session_id,
+            record_by_process_id,
         }
     }
-    let record_by_process_id: HashMap<u32, &ProcessRecord> = process_records
-        .iter()
-        .map(|process_record| (process_record.process_id, process_record))
-        .collect();
-    let root_and_ancestor_process_ids =
-        list_root_and_ancestor_process_ids(root_records, &record_by_process_id);
 
-    let mut member_process_ids: HashSet<u32> = root_records
-        .iter()
-        .map(|root_record| root_record.process_id)
-        .collect();
-    let mut member_records = Vec::new();
-    let mut parent_records: Vec<&ProcessRecord> = root_records.iter().collect();
-    let mut session_leader_records: Vec<&ProcessRecord> = Vec::new();
-    loop {
-        while let Some(parent_record) = parent_records.pop() {
-            let Some(child_records) =
-                child_records_by_parent_process_id.remove(&parent_record.process_id)
+    /// The record of `process_id`, or `None` when the indexed table holds
+    /// no such process.
+    #[must_use]
+    pub fn find_record(&self, process_id: u32) -> Option<&'records ProcessRecord> {
+        self.record_by_process_id.get(&process_id).copied()
+    }
+
+    /// The member records of `root_records`, by the rules of
+    /// [`list_member_records`]. The roots themselves are left out.
+    #[must_use]
+    pub fn list_member_records(&self, root_records: &[ProcessRecord]) -> Vec<ProcessRecord> {
+        let root_and_ancestor_process_ids =
+            list_root_and_ancestor_process_ids(root_records, &self.record_by_process_id);
+        let mut member_process_ids: HashSet<u32> = root_records
+            .iter()
+            .map(|root_record| root_record.process_id)
+            .collect();
+        let mut member_records = Vec::new();
+        let mut walked_parent_process_ids: HashSet<u32> = HashSet::new();
+        let mut walked_session_ids: HashSet<u32> = HashSet::new();
+        let mut parent_records: Vec<&ProcessRecord> = root_records.iter().collect();
+        let mut session_leader_records: Vec<&ProcessRecord> = Vec::new();
+        loop {
+            while let Some(parent_record) = parent_records.pop() {
+                if !walked_parent_process_ids.insert(parent_record.process_id) {
+                    continue;
+                }
+                let Some(child_records) = self
+                    .child_records_by_parent_process_id
+                    .get(&parent_record.process_id)
+                else {
+                    continue;
+                };
+                for &child_record in child_records {
+                    if child_record.started_at < parent_record.started_at
+                        || !member_process_ids.insert(child_record.process_id)
+                    {
+                        continue;
+                    }
+                    member_records.push(child_record.clone());
+                    parent_records.push(child_record);
+                    if child_record.posix_session_id == Some(child_record.process_id) {
+                        session_leader_records.push(child_record);
+                    }
+                }
+            }
+            let Some(session_leader_record) = session_leader_records.pop() else {
+                break;
+            };
+            if !walked_session_ids.insert(session_leader_record.process_id) {
+                continue;
+            }
+            let Some(session_records) = self
+                .session_records_by_posix_session_id
+                .get(&session_leader_record.process_id)
             else {
                 continue;
             };
-            for child_record in child_records {
-                if child_record.started_at < parent_record.started_at
-                    || !member_process_ids.insert(child_record.process_id)
-                {
-                    continue;
-                }
-                member_records.push(child_record.clone());
-                parent_records.push(child_record);
-                if child_record.posix_session_id == Some(child_record.process_id) {
-                    session_leader_records.push(child_record);
+            for &session_record in session_records {
+                let is_session_member = session_record.started_at
+                    >= session_leader_record.started_at
+                    && !is_under_left_out_session_process(
+                        session_record,
+                        &root_and_ancestor_process_ids,
+                        &self.record_by_process_id,
+                        self.this_process_id,
+                    )
+                    && member_process_ids.insert(session_record.process_id);
+                if is_session_member {
+                    member_records.push(session_record.clone());
+                    parent_records.push(session_record);
                 }
             }
         }
-        let Some(session_leader_record) = session_leader_records.pop() else {
-            break;
-        };
-        let Some(session_records) =
-            session_records_by_posix_session_id.remove(&session_leader_record.process_id)
-        else {
-            continue;
-        };
-        for session_record in session_records {
-            let is_session_member = session_record.started_at >= session_leader_record.started_at
-                && !is_under_left_out_session_process(
-                    session_record,
-                    &root_and_ancestor_process_ids,
-                    &record_by_process_id,
-                    this_process_id,
-                )
-                && member_process_ids.insert(session_record.process_id);
-            if is_session_member {
-                member_records.push(session_record.clone());
-                parent_records.push(session_record);
-            }
-        }
+        member_records
     }
-    member_records
 }
 
 /// Whether `process_record` holds rules 3, 4 and 5 of
@@ -367,6 +421,22 @@ pub fn wait_for_processes_to_end(
     }
 }
 
+/// Block until the process `process_id` that started at `started_at` has
+/// ended. Returns at once when no running process has that id and that start
+/// time; a zombie counts as ended.
+///
+/// The end is the system's process exit signal: a pidfd on Linux, a
+/// `NOTE_EXIT` kqueue event on macOS, and the process handle on Windows. Each
+/// system gives that signal only after it closed every file and socket the
+/// process held. On other Unix systems, this returns at once.
+///
+/// # Errors
+/// The [`io::Error`] of an exit signal that could not be opened or waited on,
+/// such as `ENOSYS` from a Linux kernel older than 5.3, which has no pidfd.
+pub fn wait_for_process_end(process_id: u32, started_at: SystemTime) -> io::Result<()> {
+    platform::wait_for_process_end(process_id, started_at)
+}
+
 /// End every process in `process_records` that still runs, and give back the
 /// records of the processes that ran when this was called. A process that
 /// ends while an earlier one is ended is still given back. Example: for a
@@ -480,6 +550,7 @@ mod unix_signals {
 mod platform {
     use std::fs;
     use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
     use std::sync::OnceLock;
@@ -488,6 +559,54 @@ mod platform {
     use super::ProcessRecord;
 
     pub(super) use super::unix_signals::{ignore_terminal_signals, stop_processes};
+
+    /// Opens a pidfd for `process_id`, checks the start time through
+    /// [`find_process_record`], then polls the pidfd until it reads as ready.
+    /// `ESRCH` from `pidfd_open` means the process has ended.
+    pub(super) fn wait_for_process_end(process_id: u32, started_at: SystemTime) -> io::Result<()> {
+        let Ok(unix_process_id) = libc::pid_t::try_from(process_id) else {
+            return Ok(());
+        };
+        if unix_process_id <= 0 {
+            return Ok(());
+        }
+        // SAFETY: `pidfd_open` takes a process id and flags, and reads no
+        // memory of this process.
+        let pidfd_number = unsafe { libc::syscall(libc::SYS_pidfd_open, unix_process_id, 0) };
+        if pidfd_number < 0 {
+            let open_error = io::Error::last_os_error();
+            if open_error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(open_error);
+        }
+        let pidfd_number = libc::c_int::try_from(pidfd_number)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        // SAFETY: `pidfd_number` is a descriptor this call opened, and nothing
+        // else owns it.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd_number) };
+        let is_same_process = find_process_record(process_id)
+            .is_some_and(|process_record| process_record.started_at == started_at);
+        if !is_same_process {
+            return Ok(());
+        }
+        let mut poll_entry = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: `poll_entry` is one entry that lives for the call.
+            let ready_count = unsafe { libc::poll(&mut poll_entry, 1, -1) };
+            if ready_count > 0 {
+                return Ok(());
+            }
+            let poll_error = io::Error::last_os_error();
+            if poll_error.kind() != io::ErrorKind::Interrupted {
+                return Err(poll_error);
+            }
+        }
+    }
 
     /// Reads `/proc/<process_id>/stat` for the state, the parent id, the POSIX
     /// session id and the start time, the owner of `/proc/<process_id>` for
@@ -586,11 +705,88 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use std::io;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::ProcessRecord;
 
     pub(super) use super::unix_signals::{ignore_terminal_signals, stop_processes};
+
+    /// Registers a `NOTE_EXIT` filter for `process_id` on a new kqueue,
+    /// checks the start time through [`find_process_record`], then waits for
+    /// the event. `ESRCH` from the registration means the process has ended.
+    pub(super) fn wait_for_process_end(process_id: u32, started_at: SystemTime) -> io::Result<()> {
+        let Ok(unix_process_id) = libc::pid_t::try_from(process_id) else {
+            return Ok(());
+        };
+        if unix_process_id <= 0 {
+            return Ok(());
+        }
+        // SAFETY: `kqueue` takes no argument.
+        let kqueue_number = unsafe { libc::kqueue() };
+        if kqueue_number < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `kqueue_number` is a descriptor this call opened, and
+        // nothing else owns it.
+        let kqueue_fd = unsafe { OwnedFd::from_raw_fd(kqueue_number) };
+        let exit_filter = libc::kevent {
+            ident: unix_process_id as usize,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: `exit_filter` is one change that lives for the call, and
+        // the call reads no event list.
+        let registered_count = unsafe {
+            libc::kevent(
+                kqueue_fd.as_raw_fd(),
+                &exit_filter,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if registered_count < 0 {
+            let register_error = io::Error::last_os_error();
+            if register_error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(register_error);
+        }
+        let is_same_process = find_process_record(process_id)
+            .is_some_and(|process_record| process_record.started_at == started_at);
+        if !is_same_process {
+            return Ok(());
+        }
+        // SAFETY: `kevent` is a plain C struct; all zero bytes is a valid
+        // value of it.
+        let mut fired_event: libc::kevent = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: `fired_event` is one event slot that lives for the
+            // call, and the call reads no change list.
+            let fired_count = unsafe {
+                libc::kevent(
+                    kqueue_fd.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    &mut fired_event,
+                    1,
+                    std::ptr::null(),
+                )
+            };
+            if fired_count > 0 {
+                return Ok(());
+            }
+            let wait_error = io::Error::last_os_error();
+            if wait_error.kind() != io::ErrorKind::Interrupted {
+                return Err(wait_error);
+            }
+        }
+    }
 
     /// Reads the `PROC_PIDTBSDINFO` record `proc_pidinfo` gives: the status,
     /// the parent id, the effective user id, the start time and the program
@@ -697,6 +893,13 @@ mod platform {
     pub(super) fn list_process_records() -> io::Result<Vec<ProcessRecord>> {
         Ok(Vec::new())
     }
+
+    pub(super) fn wait_for_process_end(
+        _process_id: u32,
+        _started_at: std::time::SystemTime,
+    ) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -707,7 +910,7 @@ mod platform {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::{
-        FILETIME, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        FILETIME, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::{
         GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
@@ -724,7 +927,7 @@ mod platform {
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, TerminateProcess,
-        WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         PROCESS_TERMINATE,
     };
 
@@ -904,6 +1107,27 @@ mod platform {
             is_owned_by_current_user,
             posix_session_id: None,
         })
+    }
+
+    /// Opens `process_id` with `PROCESS_SYNCHRONIZE`, checks its start time
+    /// through [`read_running_process_start`], then waits on its handle. A
+    /// process that cannot be opened has ended.
+    pub(super) fn wait_for_process_end(process_id: u32, started_at: SystemTime) -> io::Result<()> {
+        let Some(process_handle) = open_process(
+            process_id,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+        ) else {
+            return Ok(());
+        };
+        if read_running_process_start(&process_handle) != Some(started_at) {
+            return Ok(());
+        }
+        // SAFETY: `process_handle` is an open process handle with
+        // `PROCESS_SYNCHRONIZE`.
+        if unsafe { WaitForSingleObject(process_handle.as_raw_handle(), INFINITE) } == WAIT_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Whether the process `process_record` names still runs, as

@@ -17,8 +17,16 @@ fn build_connected_pair() -> (TcpListener, TcpStream, TcpStream) {
     (listener, client_stream, accepted_stream)
 }
 
+/// Hold the listener-test lock until the guard drops.
+fn lock_listening_port_tests() -> std::sync::MutexGuard<'static, ()> {
+    LISTENING_PORT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn the_peer_of_a_connected_pair_is_owned_by_the_current_user() {
+    let _lock = lock_listening_port_tests();
     let (_listener, _client_stream, accepted_stream) = build_connected_pair();
     assert!(is_tcp_peer_owned_by_current_user(&accepted_stream));
     assert!(is_tcp_peer_owned_by_current_user(&_client_stream));
@@ -26,6 +34,7 @@ fn the_peer_of_a_connected_pair_is_owned_by_the_current_user() {
 
 #[test]
 fn the_listening_ports_of_this_process_hold_the_bound_port() {
+    let _lock = lock_listening_port_tests();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the loopback listener");
     let bound_port = listener.local_addr().expect("the listener address").port();
     let process_ids: HashSet<u32> = HashSet::from([std::process::id()]);
@@ -34,7 +43,8 @@ fn the_listening_ports_of_this_process_hold_the_bound_port() {
         listening_ports
             .iter()
             .any(|listening_port| listening_port.port == bound_port
-                && listening_port.process_id == std::process::id()),
+                && listening_port.process_id == std::process::id()
+                && listening_port.listen_address == std::net::IpAddr::from([127, 0, 0, 1])),
         "expected port {bound_port} in {listening_ports:?}"
     );
 }

@@ -773,6 +773,7 @@ fn sample_events() -> Vec<SessionEvent> {
             held_command_rejections: Vec::new(),
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
+            pane_listening_ports: None,
         },
         SessionEvent::NotificationPosted {
             revision: 1,
@@ -828,6 +829,16 @@ fn sample_events() -> Vec<SessionEvent> {
                 host: "localhost".to_string(),
                 port: 5173,
             },
+        },
+        SessionEvent::PaneListeningPortsChanged {
+            pane_listening_ports: vec![crate::forward_stream::PaneListeningPort {
+                pane_id: koshi_core::ids::PaneId::from_uuid(
+                    crate::protocol::tests::build_fixed_test_uuid(),
+                ),
+                port: 5173,
+                connect_host: "127.0.0.1".to_string(),
+                program_name: "vite".to_string(),
+            }],
         },
     ]
 }

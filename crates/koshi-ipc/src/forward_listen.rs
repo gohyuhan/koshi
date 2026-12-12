@@ -1016,13 +1016,13 @@ fn bind_tcp_listener(socket_address: std::net::SocketAddr) -> io::Result<TcpList
 }
 
 /// Bind one IPv6 TCP listener with `IPV6_V6ONLY` set before the bind.
-/// Unix only.
+/// The socket closes on exec: Linux creates it with `SOCK_CLOEXEC`, and
+/// every other Unix system sets `FD_CLOEXEC` on it right after
+/// `socket` returns. Unix only.
 #[cfg(unix)]
 fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpListener> {
     use std::os::unix::io::FromRawFd;
 
-    // SAFETY: `socket` creates a stream socket or returns -1; no
-    // pointers are involved.
     #[cfg(target_os = "linux")]
     let socket_type_flags = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
@@ -1040,6 +1040,13 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
             libc::close(socket_fd);
         }
     };
+    #[cfg(not(target_os = "linux"))]
+    if let Err(close_on_exec_error) =
+        crate::forward_stream::set_descriptor_close_on_exec(socket_fd, true)
+    {
+        close_on_error(socket_fd);
+        return Err(close_on_exec_error);
+    }
     let only_ipv6: libc::c_int = 1;
     // SAFETY: `only_ipv6` outlives the call and the length names its
     // size; the level and option name the IPv6-only flag.
@@ -1110,14 +1117,15 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
 
 /// Bind one IPv6 TCP listener with `IPV6_V6ONLY` set before the bind.
 /// Windows defaults the flag on; setting it changes nothing there and
-/// keeps one rule for every OS.
+/// keeps one rule for every OS. The socket is overlapped, and child
+/// processes do not inherit its handle.
 #[cfg(windows)]
 fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpListener> {
     use std::os::windows::io::FromRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
-        bind, closesocket, listen, setsockopt, socket, WSAStartup, AF_INET6, IN6_ADDR, IN6_ADDR_0,
-        INVALID_SOCKET, IPPROTO_IPV6, IPPROTO_TCP, IPV6_V6ONLY, SOCKADDR_IN6, SOCKADDR_IN6_0,
-        SOCK_STREAM, WSADATA,
+        bind, closesocket, listen, setsockopt, WSASocketW, WSAStartup, AF_INET6, IN6_ADDR,
+        IN6_ADDR_0, INVALID_SOCKET, IPPROTO_IPV6, IPPROTO_TCP, IPV6_V6ONLY, SOCKADDR_IN6,
+        SOCKADDR_IN6_0, SOCK_STREAM, WSADATA, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
     };
 
     // Winsock stands initialized before the first raw `socket` call:
@@ -1134,9 +1142,19 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
         }
     });
 
-    // SAFETY: `socket` creates a stream socket or returns
-    // `INVALID_SOCKET`; no pointers are involved.
-    let socket_handle = unsafe { socket(AF_INET6 as i32, SOCK_STREAM, IPPROTO_TCP) };
+    // SAFETY: `WSASocketW` creates a stream socket or returns
+    // `INVALID_SOCKET`; the protocol info pointer is null, which it
+    // accepts.
+    let socket_handle = unsafe {
+        WSASocketW(
+            AF_INET6 as i32,
+            SOCK_STREAM,
+            IPPROTO_TCP,
+            std::ptr::null(),
+            0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+        )
+    };
     if socket_handle == INVALID_SOCKET {
         return Err(io::Error::last_os_error());
     }
@@ -1154,7 +1172,7 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
     };
     if v6only_result != 0 {
         let set_error = io::Error::last_os_error();
-        // SAFETY: `socket_handle` is the socket `socket` returned above.
+        // SAFETY: `socket_handle` is the socket `WSASocketW` returned above.
         unsafe {
             closesocket(socket_handle);
         }
@@ -1185,18 +1203,18 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
     };
     if bind_result != 0 {
         let bind_error = io::Error::last_os_error();
-        // SAFETY: `socket_handle` is the socket `socket` returned above.
+        // SAFETY: `socket_handle` is the socket `WSASocketW` returned above.
         unsafe {
             closesocket(socket_handle);
         }
         return Err(bind_error);
     }
-    // SAFETY: `socket` returned `socket_handle`; `listen` takes only
+    // SAFETY: `WSASocketW` returned `socket_handle`; `listen` takes only
     // the handle and a backlog.
     let listen_result = unsafe { listen(socket_handle, 128) };
     if listen_result != 0 {
         let listen_error = io::Error::last_os_error();
-        // SAFETY: `socket_handle` is the socket `socket` returned above.
+        // SAFETY: `socket_handle` is the socket `WSASocketW` returned above.
         unsafe {
             closesocket(socket_handle);
         }
