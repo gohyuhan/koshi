@@ -288,8 +288,9 @@ fn an_eligible_client_makes_a_scan_due_and_the_scan_runs_once_per_second() {
     let _first_request = scan_receiver
         .try_recv()
         .expect("the first scan was ordered");
+    assert_eq!(runtime.find_next_port_scan_deadline(), None);
     assert_eq!(
-        runtime.find_next_port_scan_deadline(),
+        runtime.next_port_scan_deadline,
         Some(first_due_at + Duration::from_secs(1))
     );
     runtime.run_due_port_detection_scan(first_due_at);
@@ -505,7 +506,7 @@ fn a_second_scan_without_a_load_still_maps_the_resolved_owner() {
     let first_set = read_finished_scan(&inbox_receiver);
     let bound_entries: Vec<&PaneListeningPort> = first_set
         .iter()
-        .filter(|entry| entry.port == bound_port)
+        .filter(|pane_listening_port| pane_listening_port.port == bound_port)
         .collect();
     assert_eq!(bound_entries.len(), 1);
     assert_eq!(bound_entries[0].pane_id, pane_id);
@@ -516,7 +517,7 @@ fn a_second_scan_without_a_load_still_maps_the_resolved_owner() {
     let second_set = read_finished_scan(&inbox_receiver);
     let second_bound_entries: Vec<&PaneListeningPort> = second_set
         .iter()
-        .filter(|entry| entry.port == bound_port)
+        .filter(|pane_listening_port| pane_listening_port.port == bound_port)
         .collect();
     assert_eq!(
         second_bound_entries, bound_entries,
@@ -603,7 +604,6 @@ fn the_last_eligible_client_leaving_clears_the_set_and_stops_the_scan() {
 /// A scan whose system table did not read keeps the set the session
 /// holds and sends nothing: `Err` after a set of one port leaves that
 /// set in place, and no delivery reaches the eligible subscriber.
-#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_failed_scan_keeps_the_last_set_and_sends_nothing() {
     let (mut runtime, session_id, pane_id, tab_id) = build_runtime_with_session();
@@ -621,14 +621,39 @@ fn a_failed_scan_keeps_the_last_set_and_sends_nothing() {
     let held_set = vec![build_pane_listening_port(pane_id)];
     runtime.handle_port_scan_finished(Ok(held_set.clone()));
     drain_deliveries(&delivery_receiver);
-    #[cfg(target_os = "linux")]
-    let scan_error = koshi_host::socket_table::ListeningPortScanError::TcpTableReadFailed;
-    #[cfg(windows)]
-    let scan_error = koshi_host::socket_table::ListeningPortScanError::Ipv4TcpTableReadFailed;
-    runtime.handle_port_scan_finished(Err(scan_error));
+    runtime.handle_port_scan_finished(Err(
+        koshi_host::socket_table::ListeningPortScanError::ProcessTableReadFailed,
+    ));
     assert_eq!(runtime.pane_listening_ports, Some(held_set));
     assert!(
         delivery_receiver.try_recv().is_err(),
         "a failed scan sends nothing"
     );
+}
+
+#[test]
+fn a_running_scan_holds_no_due_time_and_its_finish_sets_the_next_one() {
+    let (mut runtime, session_id, _pane_id, tab_id) = build_runtime_with_session();
+    let (scan_sender, scan_receiver) = mpsc::channel();
+    runtime.port_scan_sender = Some(scan_sender);
+    let (_client_id, _delivery_receiver) = attach_client(
+        &mut runtime,
+        session_id,
+        tab_id,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        true,
+        true,
+    );
+    let due_time = Instant::now();
+    runtime.next_port_scan_deadline = Some(due_time);
+    runtime.run_due_port_detection_scan(due_time);
+    assert!(scan_receiver.try_recv().is_ok(), "the due scan was ordered");
+    assert_eq!(runtime.find_next_port_scan_deadline(), None);
+    runtime.handle_port_scan_finished(Ok(Vec::new()));
+    let next_due_time = runtime
+        .find_next_port_scan_deadline()
+        .expect("the finished scan sets the next due time");
+    assert!(next_due_time > due_time);
 }

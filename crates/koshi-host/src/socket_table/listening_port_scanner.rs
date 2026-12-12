@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(any(target_os = "linux", windows))]
 use std::net::IpAddr;
 
-use super::{does_port_entry_stand_over, ListeningTcpPort};
+use super::{does_listening_port_stand_over, ListeningTcpPort};
 
 #[cfg(test)]
 mod tests;
@@ -31,6 +31,9 @@ pub enum ListeningPortScanError {
     /// The IPv6 owner-pid table did not read.
     #[cfg(windows)]
     Ipv6TcpTableReadFailed,
+    /// The process table did not read, so no socket could be given its
+    /// owner.
+    ProcessTableReadFailed,
     /// This operating system has no listening-port table source.
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     UnsupportedPlatform,
@@ -47,10 +50,9 @@ impl std::fmt::Display for ListeningPortScanError {
             ListeningPortScanError::Ipv4TcpTableReadFailed => "the IPv4 TCP table",
             #[cfg(windows)]
             ListeningPortScanError::Ipv6TcpTableReadFailed => "the IPv6 TCP table",
+            ListeningPortScanError::ProcessTableReadFailed => "the process table",
             #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             ListeningPortScanError::UnsupportedPlatform => "this platform's socket table",
-            #[cfg(target_os = "macos")]
-            _ => "this platform's socket table",
         };
         write!(formatter, "{table_name} did not read")
     }
@@ -117,14 +119,16 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
     /// hang under. When it differs from the roots of the last load,
     /// every socket resolves again in this scan. `load_owners` reads
     /// the process table and returns each indexed process's owner by
-    /// process id.
+    /// process id, or `None` when the process table did not read.
     ///
     /// # Errors
-    /// [`ListeningPortScanError`] naming the table that did not read.
+    /// [`ListeningPortScanError`] naming the table that did not read. A
+    /// process table that did not read leaves every owner the scanner
+    /// holds as it was, and the next scan loads again.
     pub fn scan_listening_ports(
         &mut self,
         pane_root_process_ids: &HashSet<u32>,
-        load_owners: &mut dyn FnMut() -> HashMap<u32, Owner>,
+        load_owners: &mut dyn FnMut() -> Option<HashMap<u32, Owner>>,
     ) -> Result<Vec<(ListeningTcpPort, Owner)>, ListeningPortScanError> {
         #[cfg(target_os = "linux")]
         {
@@ -137,7 +141,7 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
         #[cfg(target_os = "macos")]
         {
             let _ = pane_root_process_ids;
-            Ok(self.scan_listening_ports_macos(load_owners))
+            self.scan_listening_ports_macos(load_owners)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
@@ -164,7 +168,7 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
     fn scan_listening_ports_linux(
         &mut self,
         pane_root_process_ids: &HashSet<u32>,
-        load_owners: &mut dyn FnMut() -> HashMap<u32, Owner>,
+        load_owners: &mut dyn FnMut() -> Option<HashMap<u32, Owner>>,
     ) -> Result<Vec<(ListeningTcpPort, Owner)>, ListeningPortScanError> {
         use super::linux_adapter;
 
@@ -188,7 +192,9 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
             .keys()
             .any(|socket_inode| !self.owner_by_socket_inode.contains_key(socket_inode));
         if has_unresolved_socket || self.have_pane_roots_changed(pane_root_process_ids) {
-            let owners_by_process_id = load_owners();
+            let Some(owners_by_process_id) = load_owners() else {
+                return Err(ListeningPortScanError::ProcessTableReadFailed);
+            };
             self.note_pane_roots_loaded(pane_root_process_ids);
             let mut owner_process_id_by_socket_inode: HashMap<u64, u32> = HashMap::new();
             for &process_id in owners_by_process_id.keys() {
@@ -245,7 +251,7 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
     fn scan_listening_ports_windows(
         &mut self,
         pane_root_process_ids: &HashSet<u32>,
-        load_owners: &mut dyn FnMut() -> HashMap<u32, Owner>,
+        load_owners: &mut dyn FnMut() -> Option<HashMap<u32, Owner>>,
     ) -> Result<Vec<(ListeningTcpPort, Owner)>, ListeningPortScanError> {
         use super::windows_adapter;
 
@@ -290,7 +296,9 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
             .iter()
             .any(|identity| !self.owner_by_listening_row.contains_key(identity));
         if has_unresolved_row || self.have_pane_roots_changed(pane_root_process_ids) {
-            let owners_by_process_id = load_owners();
+            let Some(owners_by_process_id) = load_owners() else {
+                return Err(ListeningPortScanError::ProcessTableReadFailed);
+            };
             self.note_pane_roots_loaded(pane_root_process_ids);
             for identity in &current_identities {
                 let resolved_owner = owners_by_process_id.get(&identity.process_id).cloned();
@@ -317,9 +325,11 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
     #[cfg(target_os = "macos")]
     fn scan_listening_ports_macos(
         &self,
-        load_owners: &mut dyn FnMut() -> HashMap<u32, Owner>,
-    ) -> Vec<(ListeningTcpPort, Owner)> {
-        let owners_by_process_id = load_owners();
+        load_owners: &mut dyn FnMut() -> Option<HashMap<u32, Owner>>,
+    ) -> Result<Vec<(ListeningTcpPort, Owner)>, ListeningPortScanError> {
+        let Some(owners_by_process_id) = load_owners() else {
+            return Err(ListeningPortScanError::ProcessTableReadFailed);
+        };
         let mut listening_ports = Vec::new();
         for (&process_id, owner) in &owners_by_process_id {
             for (file_descriptor_number, file_type) in
@@ -350,7 +360,7 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
                 ));
             }
         }
-        dedupe_listening_port_owners(listening_ports)
+        Ok(dedupe_listening_port_owners(listening_ports))
     }
 }
 
@@ -385,19 +395,22 @@ struct WindowsListeningRow {
 fn dedupe_listening_port_owners<Owner: Clone>(
     listening_port_owners: Vec<(ListeningTcpPort, Owner)>,
 ) -> Vec<(ListeningTcpPort, Owner)> {
-    let mut standing_entry_by_port: std::collections::BTreeMap<u16, (ListeningTcpPort, Owner)> =
-        std::collections::BTreeMap::new();
+    let mut standing_port_owner_by_port: std::collections::BTreeMap<
+        u16,
+        (ListeningTcpPort, Owner),
+    > = std::collections::BTreeMap::new();
     for listening_port_owner in listening_port_owners {
-        match standing_entry_by_port.entry(listening_port_owner.0.port) {
+        match standing_port_owner_by_port.entry(listening_port_owner.0.port) {
             std::collections::btree_map::Entry::Vacant(vacant_entry) => {
                 vacant_entry.insert(listening_port_owner);
             }
             std::collections::btree_map::Entry::Occupied(mut occupied_entry) => {
-                if does_port_entry_stand_over(&listening_port_owner.0, &occupied_entry.get().0) {
+                if does_listening_port_stand_over(&listening_port_owner.0, &occupied_entry.get().0)
+                {
                     occupied_entry.insert(listening_port_owner);
                 }
             }
         }
     }
-    standing_entry_by_port.into_values().collect()
+    standing_port_owner_by_port.into_values().collect()
 }

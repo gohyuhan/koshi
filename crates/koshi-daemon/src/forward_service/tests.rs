@@ -7,8 +7,8 @@ use koshi_ipc::forward_stream::{
     ForwardConnectEnd, ForwardStreamEngine, ForwardStreamRole, StreamRefusal,
 };
 
-/// One away entry with the given hashes and engine.
-fn build_away_entry(
+/// One away connection with the given hashes and engine.
+fn build_away_connection(
     grant_token_hash: &str,
     current_resume_token_hash: &str,
     previous_resume_token_hash: Option<&str>,
@@ -27,16 +27,16 @@ fn build_away_entry(
 #[test]
 fn a_return_takes_the_away_entry_by_its_current_token() {
     let mut registry = ForwardConnectionRegistry::new();
-    registry.insert_away_connection(build_away_entry(
+    registry.insert_away_connection(build_away_connection(
         "grant-a",
         "current-a",
         Some("previous-a"),
         Instant::now(),
     ));
-    let taken_entry = registry
+    let taken_away_connection = registry
         .take_away_for_return("grant-a", "current-a")
-        .expect("the return takes the entry");
-    assert_eq!(taken_entry.current_resume_token_hash, "current-a");
+        .expect("the return takes the away connection");
+    assert_eq!(taken_away_connection.current_resume_token_hash, "current-a");
     assert!(registry
         .take_away_for_return("grant-a", "current-a")
         .is_none());
@@ -45,22 +45,22 @@ fn a_return_takes_the_away_entry_by_its_current_token() {
 #[test]
 fn a_return_takes_the_away_entry_by_its_previous_token() {
     let mut registry = ForwardConnectionRegistry::new();
-    registry.insert_away_connection(build_away_entry(
+    registry.insert_away_connection(build_away_connection(
         "grant-a",
         "current-a",
         Some("previous-a"),
         Instant::now(),
     ));
-    let taken_entry = registry
+    let taken_away_connection = registry
         .take_away_for_return("grant-a", "previous-a")
-        .expect("the return takes the entry");
-    assert_eq!(taken_entry.current_resume_token_hash, "current-a");
+        .expect("the return takes the away connection");
+    assert_eq!(taken_away_connection.current_resume_token_hash, "current-a");
 }
 
 #[test]
 fn a_return_with_another_grants_token_takes_nothing() {
     let mut registry = ForwardConnectionRegistry::new();
-    registry.insert_away_connection(build_away_entry(
+    registry.insert_away_connection(build_away_connection(
         "grant-a",
         "current-a",
         None,
@@ -78,23 +78,28 @@ fn a_return_with_another_grants_token_takes_nothing() {
 fn a_ninth_away_connection_ends_the_one_away_longest() {
     let mut registry = ForwardConnectionRegistry::new();
     let longest_away_at = Instant::now() - Duration::from_secs(60);
-    let oldest_entry = build_away_entry("grant-a", "token-0", None, longest_away_at);
-    let oldest_engine = oldest_entry.engine.clone();
-    registry.insert_away_connection(oldest_entry);
+    let oldest_away_connection = build_away_connection("grant-a", "token-0", None, longest_away_at);
+    let oldest_engine = oldest_away_connection.engine.clone();
+    registry.insert_away_connection(oldest_away_connection);
     for entry_index in 1..MAX_AWAY_FORWARD_CONNECTION_COUNT_PER_GRANT {
-        registry.insert_away_connection(build_away_entry(
+        registry.insert_away_connection(build_away_connection(
             "grant-a",
             &format!("token-{entry_index}"),
             None,
             Instant::now(),
         ));
     }
-    registry.insert_away_connection(build_away_entry("grant-a", "token-8", None, Instant::now()));
+    registry.insert_away_connection(build_away_connection(
+        "grant-a",
+        "token-8",
+        None,
+        Instant::now(),
+    ));
     assert!(oldest_engine.is_closed());
     let mut remaining_token_hashes: Vec<String> = registry
         .away_connections
         .iter()
-        .map(|entry| entry.current_resume_token_hash.clone())
+        .map(|away_connection| away_connection.current_resume_token_hash.clone())
         .collect();
     remaining_token_hashes.sort();
     assert_eq!(
@@ -109,17 +114,18 @@ fn a_ninth_away_connection_ends_the_one_away_longest() {
 fn an_away_connection_ends_at_the_away_limit() {
     let mut registry =
         ForwardConnectionRegistry::new_with_away_limit_duration(Duration::from_millis(50));
-    let expired_entry = build_away_entry(
+    let expired_away_connection = build_away_connection(
         "grant-a",
         "expired-token",
         None,
         Instant::now() - Duration::from_millis(100),
     );
-    let expired_engine = expired_entry.engine.clone();
-    registry.insert_away_connection(expired_entry);
-    let fresh_entry = build_away_entry("grant-a", "fresh-token", None, Instant::now());
-    let fresh_engine = fresh_entry.engine.clone();
-    registry.insert_away_connection(fresh_entry);
+    let expired_engine = expired_away_connection.engine.clone();
+    registry.insert_away_connection(expired_away_connection);
+    let fresh_away_connection =
+        build_away_connection("grant-a", "fresh-token", None, Instant::now());
+    let fresh_engine = fresh_away_connection.engine.clone();
+    registry.insert_away_connection(fresh_away_connection);
 
     registry.expire_away_connections(Instant::now());
 
@@ -135,12 +141,12 @@ fn an_away_connection_ends_at_the_away_limit() {
 #[test]
 fn ending_away_connections_by_token_hash_closes_only_theirs() {
     let mut registry = ForwardConnectionRegistry::new();
-    let ended_entry = build_away_entry("grant-a", "token-a", None, Instant::now());
-    let ended_engine = ended_entry.engine.clone();
-    registry.insert_away_connection(ended_entry);
-    let kept_entry = build_away_entry("grant-b", "token-b", None, Instant::now());
-    let kept_engine = kept_entry.engine.clone();
-    registry.insert_away_connection(kept_entry);
+    let ended_away_connection = build_away_connection("grant-a", "token-a", None, Instant::now());
+    let ended_engine = ended_away_connection.engine.clone();
+    registry.insert_away_connection(ended_away_connection);
+    let kept_away_connection = build_away_connection("grant-b", "token-b", None, Instant::now());
+    let kept_engine = kept_away_connection.engine.clone();
+    registry.insert_away_connection(kept_away_connection);
 
     registry.end_away_connections_for_token_hashes(&["grant-a".to_string()]);
 
@@ -150,14 +156,19 @@ fn ending_away_connections_by_token_hash_closes_only_theirs() {
 }
 
 #[test]
-fn the_next_away_deadline_is_the_earliest_entry_deadline() {
+fn the_next_away_deadline_is_the_earliest_away_connection_deadline() {
     let mut registry =
         ForwardConnectionRegistry::new_with_away_limit_duration(Duration::from_secs(90));
-    assert_eq!(registry.next_away_deadline(), None);
+    assert_eq!(registry.find_next_away_deadline(), None);
     let went_away_at = Instant::now();
-    registry.insert_away_connection(build_away_entry("grant-a", "token-a", None, went_away_at));
+    registry.insert_away_connection(build_away_connection(
+        "grant-a",
+        "token-a",
+        None,
+        went_away_at,
+    ));
     assert_eq!(
-        registry.next_away_deadline(),
+        registry.find_next_away_deadline(),
         Some(went_away_at + Duration::from_secs(90))
     );
 }

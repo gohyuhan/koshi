@@ -172,82 +172,136 @@ pub fn list_member_records(
     root_records: &[ProcessRecord],
     process_records: &[ProcessRecord],
 ) -> Vec<ProcessRecord> {
-    let this_process_id = std::process::id();
-    let mut child_records_by_parent_process_id: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
-    let mut session_records_by_posix_session_id: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
-    for process_record in process_records {
-        if !can_be_member(process_record, this_process_id) {
-            continue;
-        }
-        child_records_by_parent_process_id
-            .entry(process_record.parent_process_id)
-            .or_default()
-            .push(process_record);
-        if let Some(posix_session_id) = process_record.posix_session_id {
-            session_records_by_posix_session_id
-                .entry(posix_session_id)
+    ProcessTreeIndex::build(process_records).list_member_records(root_records)
+}
+
+/// The lookups [`list_member_records`] walks, built once from one read of
+/// the process table: the children of each parent, the processes of each
+/// POSIX session, and each record by its id. One index serves any number of
+/// walks: 50 panes walk one index, not 50.
+pub struct ProcessTreeIndex<'records> {
+    /// The id of the process that built the index, which is never a member.
+    this_process_id: u32,
+    /// The records that may be members, by their parent's id.
+    child_records_by_parent_process_id: HashMap<u32, Vec<&'records ProcessRecord>>,
+    /// The records that may be members, by their POSIX session id.
+    session_records_by_posix_session_id: HashMap<u32, Vec<&'records ProcessRecord>>,
+    /// Every record, by its process id.
+    record_by_process_id: HashMap<u32, &'records ProcessRecord>,
+}
+
+impl<'records> ProcessTreeIndex<'records> {
+    /// Index `process_records`, one read of the process table.
+    #[must_use]
+    pub fn build(process_records: &'records [ProcessRecord]) -> ProcessTreeIndex<'records> {
+        let this_process_id = std::process::id();
+        let mut child_records_by_parent_process_id: HashMap<u32, Vec<&ProcessRecord>> =
+            HashMap::new();
+        let mut session_records_by_posix_session_id: HashMap<u32, Vec<&ProcessRecord>> =
+            HashMap::new();
+        for process_record in process_records {
+            if !can_be_member(process_record, this_process_id) {
+                continue;
+            }
+            child_records_by_parent_process_id
+                .entry(process_record.parent_process_id)
                 .or_default()
                 .push(process_record);
+            if let Some(posix_session_id) = process_record.posix_session_id {
+                session_records_by_posix_session_id
+                    .entry(posix_session_id)
+                    .or_default()
+                    .push(process_record);
+            }
+        }
+        let record_by_process_id: HashMap<u32, &ProcessRecord> = process_records
+            .iter()
+            .map(|process_record| (process_record.process_id, process_record))
+            .collect();
+        ProcessTreeIndex {
+            this_process_id,
+            child_records_by_parent_process_id,
+            session_records_by_posix_session_id,
+            record_by_process_id,
         }
     }
-    let record_by_process_id: HashMap<u32, &ProcessRecord> = process_records
-        .iter()
-        .map(|process_record| (process_record.process_id, process_record))
-        .collect();
-    let root_and_ancestor_process_ids =
-        list_root_and_ancestor_process_ids(root_records, &record_by_process_id);
 
-    let mut member_process_ids: HashSet<u32> = root_records
-        .iter()
-        .map(|root_record| root_record.process_id)
-        .collect();
-    let mut member_records = Vec::new();
-    let mut parent_records: Vec<&ProcessRecord> = root_records.iter().collect();
-    let mut session_leader_records: Vec<&ProcessRecord> = Vec::new();
-    loop {
-        while let Some(parent_record) = parent_records.pop() {
-            let Some(child_records) =
-                child_records_by_parent_process_id.remove(&parent_record.process_id)
+    /// The record of `process_id`, or `None` when the indexed table holds
+    /// no such process.
+    #[must_use]
+    pub fn find_record(&self, process_id: u32) -> Option<&'records ProcessRecord> {
+        self.record_by_process_id.get(&process_id).copied()
+    }
+
+    /// The member records of `root_records`, by the rules of
+    /// [`list_member_records`]. The roots themselves are left out.
+    #[must_use]
+    pub fn list_member_records(&self, root_records: &[ProcessRecord]) -> Vec<ProcessRecord> {
+        let root_and_ancestor_process_ids =
+            list_root_and_ancestor_process_ids(root_records, &self.record_by_process_id);
+        let mut member_process_ids: HashSet<u32> = root_records
+            .iter()
+            .map(|root_record| root_record.process_id)
+            .collect();
+        let mut member_records = Vec::new();
+        let mut walked_parent_process_ids: HashSet<u32> = HashSet::new();
+        let mut walked_session_ids: HashSet<u32> = HashSet::new();
+        let mut parent_records: Vec<&ProcessRecord> = root_records.iter().collect();
+        let mut session_leader_records: Vec<&ProcessRecord> = Vec::new();
+        loop {
+            while let Some(parent_record) = parent_records.pop() {
+                if !walked_parent_process_ids.insert(parent_record.process_id) {
+                    continue;
+                }
+                let Some(child_records) = self
+                    .child_records_by_parent_process_id
+                    .get(&parent_record.process_id)
+                else {
+                    continue;
+                };
+                for &child_record in child_records {
+                    if child_record.started_at < parent_record.started_at
+                        || !member_process_ids.insert(child_record.process_id)
+                    {
+                        continue;
+                    }
+                    member_records.push(child_record.clone());
+                    parent_records.push(child_record);
+                    if child_record.posix_session_id == Some(child_record.process_id) {
+                        session_leader_records.push(child_record);
+                    }
+                }
+            }
+            let Some(session_leader_record) = session_leader_records.pop() else {
+                break;
+            };
+            if !walked_session_ids.insert(session_leader_record.process_id) {
+                continue;
+            }
+            let Some(session_records) = self
+                .session_records_by_posix_session_id
+                .get(&session_leader_record.process_id)
             else {
                 continue;
             };
-            for child_record in child_records {
-                if child_record.started_at < parent_record.started_at
-                    || !member_process_ids.insert(child_record.process_id)
-                {
-                    continue;
-                }
-                member_records.push(child_record.clone());
-                parent_records.push(child_record);
-                if child_record.posix_session_id == Some(child_record.process_id) {
-                    session_leader_records.push(child_record);
+            for &session_record in session_records {
+                let is_session_member = session_record.started_at
+                    >= session_leader_record.started_at
+                    && !is_under_left_out_session_process(
+                        session_record,
+                        &root_and_ancestor_process_ids,
+                        &self.record_by_process_id,
+                        self.this_process_id,
+                    )
+                    && member_process_ids.insert(session_record.process_id);
+                if is_session_member {
+                    member_records.push(session_record.clone());
+                    parent_records.push(session_record);
                 }
             }
         }
-        let Some(session_leader_record) = session_leader_records.pop() else {
-            break;
-        };
-        let Some(session_records) =
-            session_records_by_posix_session_id.remove(&session_leader_record.process_id)
-        else {
-            continue;
-        };
-        for session_record in session_records {
-            let is_session_member = session_record.started_at >= session_leader_record.started_at
-                && !is_under_left_out_session_process(
-                    session_record,
-                    &root_and_ancestor_process_ids,
-                    &record_by_process_id,
-                    this_process_id,
-                )
-                && member_process_ids.insert(session_record.process_id);
-            if is_session_member {
-                member_records.push(session_record.clone());
-                parent_records.push(session_record);
-            }
-        }
+        member_records
     }
-    member_records
 }
 
 /// Whether `process_record` holds rules 3, 4 and 5 of

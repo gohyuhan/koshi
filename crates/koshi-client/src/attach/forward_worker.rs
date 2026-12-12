@@ -1,45 +1,51 @@
-//! The one forward worker thread of an attachment: every call into
-//! the [`AttachedForwardCarrier`] runs here, in the order the attach
-//! loop asked for them, so a dial or a router answer never waits on
-//! the loop thread. Results come back into the loop as
-//! [`Incoming::ForwardWorkerResult`](super::Incoming::ForwardWorkerResult).
+//! The forward worker thread of one attachment. Every call into the
+//! [`AttachedForwardCarrier`] runs here, one job at a time in queue order,
+//! and the thread owns the attachment's [`AutomaticForwardBook`]. Pane
+//! forward answers and notices go back into the attach loop as
+//! [`Incoming::ForwardWorkerReport`](super::Incoming::ForwardWorkerReport).
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 
-use koshi_core::forward::{ForwardDirection, ForwardListenEnd, ForwardRegisterRefusal};
+use koshi_core::forward::{ForwardDirection, ForwardListenEnd, PaneListeningPort};
 use koshi_ipc::forward_stream::ForwardConnectEnd;
-use koshi_ipc::protocol::ConnectionToken;
+use koshi_ipc::protocol::{ConnectionToken, ForwardStartOutcome};
 use koshi_ipc::remote_wire::ForwardCredential;
 use koshi_link::forward_client::carrier::{AttachedForwardCarrier, CarrierForwardError};
+use koshi_link::forward_client::format_forward_register_refusal;
 use koshi_link::forward_client::listener::StartForwardError;
-use koshi_link::forward_client::RegisteredForward;
 
+use super::automatic_forward::{
+    build_automatic_listen_end, AutomaticForwardBook, AutomaticForwardTrigger, ForwardNotice,
+};
 use super::Incoming;
 
-/// Why a worker job runs: a pane-started forward the session asked
-/// this terminal to carry, or one automatic forward of one port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ForwardJobPurpose {
-    /// A pane-started start numbered `forward_start_request_id`.
-    PaneStart {
-        /// The number the session's answer carries.
-        forward_start_request_id: u64,
-    },
-    /// An automatic forward of `port`.
-    Automatic {
-        /// The viewer port the forward listens on.
-        port: u16,
-    },
-}
+#[cfg(test)]
+mod tests;
 
-/// One call the attach loop asks the worker to run on the carrier.
+/// The failure sentence of a start or a close that has no ticket to
+/// present.
+const NO_TICKET_TEXT: &str = "this terminal holds no ticket to carry a forward";
+
+/// One job the attach loop queues on the forward worker.
 #[derive(Debug)]
 pub(super) enum ForwardWorkerJob {
-    /// Start one forward.
-    StartForward {
-        /// Why the start runs.
-        purpose: ForwardJobPurpose,
+    /// Replace the desired pane listening ports, then reconcile the
+    /// automatic forwards with them.
+    SetDesiredPorts {
+        /// The ports this terminal forwards when it can.
+        desired_ports: Vec<PaneListeningPort>,
+        /// The event behind the change.
+        trigger: AutomaticForwardTrigger,
+        /// Receives one unit after the reconcile's closes and starts
+        /// finished, or `None` when no caller waits.
+        finished_sender: Option<Sender<()>>,
+    },
+    /// Start one forward a pane asked this terminal to carry.
+    StartPaneForward {
+        /// The number the session's answer carries.
+        forward_start_request_id: u64,
         /// Which machine listens.
         direction: ForwardDirection,
         /// The listen end to start.
@@ -47,255 +53,330 @@ pub(super) enum ForwardWorkerJob {
         /// The end a connection through the forward connects to.
         connect_end: ForwardConnectEnd,
     },
-    /// End one forward, or every visible forward with `None`.
-    CloseForward {
-        /// Why the close runs.
-        purpose: ForwardJobPurpose,
-        /// The record to end, or `None` for every visible record.
-        forward_id: Option<u64>,
-    },
-    /// Restore the carrier on a returned attach link.
+    /// Restore the carrier on a returned attach link, close the router
+    /// records whose close failed, then reconcile the automatic forwards.
     RestoreLink {
         /// The credential the restore presents.
         credential: ForwardCredential,
     },
-    /// Note that the router ended the record `forward_id`. The
-    /// carrier's record-ended reporter queues this job; it runs no
-    /// carrier call.
-    NoteRecordEnded {
-        /// The record that ended.
-        forward_id: u64,
-    },
-    /// End the carrier: every forward stops and the worker thread
-    /// ends after acknowledging.
-    EndAll,
-}
-
-/// What one worker job settled, or a record the router ended while no
-/// job waited on it.
-#[derive(Debug)]
-pub(super) enum ForwardWorkerOutcome {
-    /// A start registered its forward.
-    Started {
-        /// Why the start ran.
-        purpose: ForwardJobPurpose,
-        /// Which machine listens.
+    /// Note that the router ended the forward that listened on
+    /// `listen_end`, then reconcile the automatic forwards. The carrier's
+    /// record-ended reporter queues this job.
+    NoteForwardEnded {
+        /// Which machine listened.
         direction: ForwardDirection,
-        /// The record as the router registered it.
-        registered_forward: RegisteredForward,
+        /// The bound listen end of the forward that ended.
+        listen_end: ForwardListenEnd,
     },
-    /// A start's bind or registration was refused, with the refusal
-    /// kind kept.
-    StartRefused {
-        /// Why the start ran.
-        purpose: ForwardJobPurpose,
-        /// Which machine listens, for the refusal sentence.
-        direction: ForwardDirection,
-        /// The connect port, for the refusal sentence's suggestion.
-        connect_port: u16,
-        /// Why the start was refused.
-        refusal: ForwardRegisterRefusal,
+    /// Reconcile the automatic forwards after the carrier's drop watcher
+    /// brought the forward link back. The carrier's link-restored reporter
+    /// queues this job.
+    NoteForwardLinkRestored,
+    /// End every forward. The worker thread ends after it sends one unit
+    /// on `finished_sender`.
+    EndAll {
+        /// Receives one unit once every forward's sockets closed.
+        finished_sender: Sender<()>,
     },
-    /// A start failed before any refusal kind: a dial, a dropped link,
-    /// or no ticket to present. `message` is the carrier error's text.
-    StartFailed {
-        /// Why the start ran.
-        purpose: ForwardJobPurpose,
-        /// The failure sentence.
-        message: String,
-    },
-    /// A close ended the records it names.
-    Closed {
-        /// Why the close ran.
-        purpose: ForwardJobPurpose,
-        /// The record ids that ended.
-        closed_forward_ids: Vec<u64>,
-    },
-    /// A close failed. `message` is the carrier error's text.
-    CloseFailed {
-        /// Why the close ran.
-        purpose: ForwardJobPurpose,
-        /// The failure sentence.
-        message: String,
-    },
-    /// A restore finished. `message` is `None` on success and the
-    /// carrier error's text on failure.
-    Restored {
-        /// The failure sentence, or `None` when the restore finished.
-        message: Option<String>,
-    },
-    /// The router ended the record `forward_id` while no job waited on
-    /// it: another connection closed it, its grant ended, or it stood
-    /// away past its limit.
-    RecordEnded {
-        /// The record that ended.
-        forward_id: u64,
-    },
-    /// The carrier ended every forward. The worker thread ends after
-    /// this outcome.
-    EndAllFinished,
 }
 
-/// One worker result, returned to the attach loop.
-#[derive(Debug)]
-pub(super) struct ForwardWorkerResult {
-    /// What settled.
-    pub(super) outcome: ForwardWorkerOutcome,
+/// One report the worker sends the attach loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ForwardWorkerReport {
+    /// The answer to one pane forward start, for the session.
+    PaneForwardStartAnswer {
+        /// The number the session's answer carries.
+        forward_start_request_id: u64,
+        /// The start's outcome.
+        outcome: ForwardStartOutcome,
+    },
+    /// One notice for the person at this terminal.
+    Notice(ForwardNotice),
 }
 
-/// The worker thread's queue ends and its finished-job reports.
-pub(super) struct ForwardWorkerHandle {
-    /// The queue every job goes onto.
-    pub(super) job_sender: Sender<ForwardWorkerJob>,
-    /// One unit per finished job, in job order.
-    pub(super) completion_receiver: Receiver<()>,
+/// The worker thread's carrier, its automatic forward book, and the
+/// router records it still has to close.
+struct ForwardWorker {
+    /// The carrier every forward of this terminal runs on.
+    carrier: AttachedForwardCarrier,
+    /// The transfer ticket that starts and closes present, shared with the
+    /// attach loop.
+    transfer_ticket_slot: Arc<Mutex<Option<ConnectionToken>>>,
+    /// The automatic forwards of this terminal.
+    automatic_forward_book: AutomaticForwardBook,
+    /// The record ids of stopped automatic forwards that the router did
+    /// not close yet, in stop order.
+    pending_close_forward_ids: VecDeque<u64>,
+    /// The attach loop's incoming queue.
+    incoming_sender: SyncSender<Incoming>,
 }
 
-/// Start the forward worker thread over `carrier`. Start and close
-/// jobs present the ticket `transfer_ticket_slot` holds when they run.
-/// The thread ends after an `EndAll` job, or when its result cannot
-/// go out on `incoming_sender`.
+/// Start the forward worker thread over `carrier`, and return its job
+/// queue. Notices name the session's machine `server_label`. Starts and
+/// closes present the ticket `transfer_ticket_slot` holds when they run.
+/// The thread ends after an `EndAll` job, or when the job queue closes.
 pub(super) fn spawn_forward_worker(
     carrier: AttachedForwardCarrier,
+    server_label: String,
     transfer_ticket_slot: Arc<Mutex<Option<ConnectionToken>>>,
     incoming_sender: SyncSender<Incoming>,
-) -> ForwardWorkerHandle {
+) -> Sender<ForwardWorkerJob> {
     let (job_sender, job_receiver) = std::sync::mpsc::channel::<ForwardWorkerJob>();
-    let (completion_sender, completion_receiver) = std::sync::mpsc::channel::<()>();
-    let record_ended_job_sender = job_sender.clone();
-    carrier.set_record_ended_reporter(Arc::new(move |forward_id| {
-        let _ = record_ended_job_sender.send(ForwardWorkerJob::NoteRecordEnded { forward_id });
-    }));
-    std::thread::spawn(move || {
-        run_forward_worker(
-            carrier,
-            transfer_ticket_slot,
-            job_receiver,
-            completion_sender,
-            incoming_sender,
-        );
-    });
-    ForwardWorkerHandle {
-        job_sender,
-        completion_receiver,
-    }
-}
-
-/// Run jobs from `job_receiver` in order until the queue closes. One
-/// completion report goes out per finished job, before its result.
-fn run_forward_worker(
-    carrier: AttachedForwardCarrier,
-    transfer_ticket_slot: Arc<Mutex<Option<ConnectionToken>>>,
-    job_receiver: Receiver<ForwardWorkerJob>,
-    completion_sender: Sender<()>,
-    incoming_sender: SyncSender<Incoming>,
-) {
-    while let Ok(job) = job_receiver.recv() {
-        let should_end_after_job = matches!(job, ForwardWorkerJob::EndAll);
-        let outcome = run_forward_job(&carrier, &transfer_ticket_slot, job);
-        let _ = completion_sender.send(());
-        let result = ForwardWorkerResult { outcome };
-        if incoming_sender
-            .send(Incoming::ForwardWorkerResult(Box::new(result)))
-            .is_err()
-            || should_end_after_job
-        {
-            break;
-        }
-    }
-}
-
-/// Run one job on `carrier` and name what it settled.
-fn run_forward_job(
-    carrier: &AttachedForwardCarrier,
-    transfer_ticket_slot: &Arc<Mutex<Option<ConnectionToken>>>,
-    job: ForwardWorkerJob,
-) -> ForwardWorkerOutcome {
-    match job {
-        ForwardWorkerJob::StartForward {
-            purpose,
+    let forward_ended_job_sender = job_sender.clone();
+    carrier.set_record_ended_reporter(Arc::new(move |direction, listen_end| {
+        let _ = forward_ended_job_sender.send(ForwardWorkerJob::NoteForwardEnded {
             direction,
             listen_end,
-            connect_end,
-        } => {
-            let connect_port = match &connect_end {
-                ForwardConnectEnd::Tcp { port, .. } => *port,
-                _ => 0,
-            };
-            let Some(credential) = read_transfer_ticket_credential(transfer_ticket_slot) else {
-                return ForwardWorkerOutcome::StartFailed {
-                    purpose,
-                    message: "this terminal holds no ticket to carry a forward".to_string(),
-                };
-            };
-            match carrier.start_forward(credential, direction, &listen_end, &connect_end) {
-                Ok(registered_forward) => ForwardWorkerOutcome::Started {
-                    purpose,
+        });
+    }));
+    let link_restored_job_sender = job_sender.clone();
+    carrier.set_link_restored_reporter(Arc::new(move || {
+        let _ = link_restored_job_sender.send(ForwardWorkerJob::NoteForwardLinkRestored);
+    }));
+    let forward_worker = ForwardWorker {
+        carrier,
+        transfer_ticket_slot,
+        automatic_forward_book: AutomaticForwardBook::new(server_label),
+        pending_close_forward_ids: VecDeque::new(),
+        incoming_sender,
+    };
+    std::thread::spawn(move || forward_worker.run_jobs(&job_receiver));
+    job_sender
+}
+
+impl ForwardWorker {
+    /// Run jobs from `job_receiver` in order until an `EndAll` job or
+    /// until the queue closes.
+    fn run_jobs(mut self, job_receiver: &Receiver<ForwardWorkerJob>) {
+        while let Ok(forward_worker_job) = job_receiver.recv() {
+            match forward_worker_job {
+                ForwardWorkerJob::SetDesiredPorts {
+                    desired_ports,
+                    trigger,
+                    finished_sender,
+                } => {
+                    self.automatic_forward_book.set_desired_ports(desired_ports);
+                    self.reconcile_automatic_forwards(trigger);
+                    if let Some(finished_sender) = finished_sender {
+                        let _ = finished_sender.send(());
+                    }
+                }
+                ForwardWorkerJob::StartPaneForward {
+                    forward_start_request_id,
                     direction,
-                    registered_forward,
-                },
+                    listen_end,
+                    connect_end,
+                } => {
+                    let outcome = self.start_pane_forward(direction, &listen_end, &connect_end);
+                    self.send_report(ForwardWorkerReport::PaneForwardStartAnswer {
+                        forward_start_request_id,
+                        outcome,
+                    });
+                }
+                ForwardWorkerJob::RestoreLink { credential } => {
+                    if let Err(carrier_error) = self.carrier.note_link_restored(credential) {
+                        tracing::warn!("the forward link did not come back: {carrier_error}");
+                    }
+                    self.reconcile_automatic_forwards(AutomaticForwardTrigger::LinkRestored);
+                }
+                ForwardWorkerJob::NoteForwardEnded {
+                    direction,
+                    listen_end,
+                } => {
+                    self.automatic_forward_book
+                        .note_forward_ended(direction, &listen_end);
+                    self.reconcile_automatic_forwards(AutomaticForwardTrigger::ForwardEnded);
+                }
+                ForwardWorkerJob::NoteForwardLinkRestored => {
+                    self.reconcile_automatic_forwards(AutomaticForwardTrigger::LinkRestored);
+                }
+                ForwardWorkerJob::EndAll { finished_sender } => {
+                    self.carrier.end_all();
+                    let _ = finished_sender.send(());
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Start one pane forward and return the answer for the session. A
+    /// refusal answers with its sentence for this server, and every other
+    /// failure with the carrier error's sentence.
+    fn start_pane_forward(
+        &self,
+        direction: ForwardDirection,
+        listen_end: &ForwardListenEnd,
+        connect_end: &ForwardConnectEnd,
+    ) -> ForwardStartOutcome {
+        let Some(credential) = self.read_transfer_ticket_credential() else {
+            return ForwardStartOutcome::Refused {
+                message: NO_TICKET_TEXT.to_string(),
+            };
+        };
+        match self
+            .carrier
+            .start_forward(credential, direction, listen_end, connect_end)
+        {
+            Ok(registered_forward) => ForwardStartOutcome::Started {
+                forward_id: registered_forward.forward_id,
+                bound_listen_end: registered_forward.bound_listen_end,
+            },
+            Err(CarrierForwardError::Start(
+                StartForwardError::BindRefused(refusal)
+                | StartForwardError::RegisterRefused(refusal),
+            )) => {
+                let connect_port = match connect_end {
+                    ForwardConnectEnd::Tcp { port, .. } => *port,
+                    _ => 0,
+                };
+                ForwardStartOutcome::Refused {
+                    message: format_forward_register_refusal(
+                        &refusal,
+                        direction,
+                        connect_port,
+                        self.automatic_forward_book.get_server_label(),
+                    ),
+                }
+            }
+            Err(carrier_error) => ForwardStartOutcome::Refused {
+                message: carrier_error.to_string(),
+            },
+        }
+    }
+
+    /// Reconcile the automatic forwards for `trigger`:
+    /// 1. Stop each closing forward on this machine, and queue its record
+    ///    ids for a close on the router.
+    /// 2. Close the queued records on the router.
+    /// 3. Send the cap notice, when the plan holds one.
+    /// 4. Start each planned forward in order, and send each start's
+    ///    notice.
+    fn reconcile_automatic_forwards(&mut self, trigger: AutomaticForwardTrigger) {
+        let held_listen_ends = self.carrier.list_viewer_listen_ends();
+        let plan = self
+            .automatic_forward_book
+            .plan_reconcile(&held_listen_ends, trigger);
+        for closing_port in plan.closing_ports {
+            let stopped_forward_ids = self
+                .carrier
+                .stop_viewer_forward(&build_automatic_listen_end(closing_port));
+            self.pending_close_forward_ids.extend(stopped_forward_ids);
+        }
+        let credential = self.read_transfer_ticket_credential();
+        self.close_pending_router_records(credential.as_ref());
+        if let Some(cap_notice) = plan.cap_notice {
+            self.send_report(ForwardWorkerReport::Notice(cap_notice));
+        }
+        self.start_automatic_forwards(&plan.starting_ports, credential.as_ref());
+    }
+
+    /// End on the router each record in `pending_close_forward_ids`, in
+    /// order. The first close that fails stops the walk, and its record id
+    /// and every one after it stay queued for the next reconcile.
+    fn close_pending_router_records(&mut self, credential: Option<&ForwardCredential>) {
+        let Some(credential) = credential else {
+            return;
+        };
+        while let Some(&forward_id) = self.pending_close_forward_ids.front() {
+            if let Err(carrier_error) = self
+                .carrier
+                .close_forward(credential.clone(), Some(forward_id))
+            {
+                tracing::warn!(
+                    "forward {forward_id} did not close on the router ({carrier_error}); \
+                     the next reconcile closes it"
+                );
+                return;
+            }
+            self.pending_close_forward_ids.pop_front();
+        }
+    }
+
+    /// Start the automatic forward of each port in `starting_ports`, in
+    /// order, and send each notice. The first failure on the link marks
+    /// that port and every port after it link-failed, sends one notice that
+    /// names them, and stops the walk.
+    fn start_automatic_forwards(
+        &mut self,
+        starting_ports: &[PaneListeningPort],
+        credential: Option<&ForwardCredential>,
+    ) {
+        if starting_ports.is_empty() {
+            return;
+        }
+        let Some(credential) = credential else {
+            let notice = self
+                .automatic_forward_book
+                .note_starts_failed_on_link(starting_ports, NO_TICKET_TEXT);
+            self.send_report(ForwardWorkerReport::Notice(notice));
+            return;
+        };
+        for (start_index, starting_port) in starting_ports.iter().enumerate() {
+            let connect_end = ForwardConnectEnd::Tcp {
+                host: starting_port.connect_host.clone(),
+                port: starting_port.port,
+            };
+            match self.carrier.start_forward(
+                credential.clone(),
+                ForwardDirection::ViewerListen,
+                &build_automatic_listen_end(starting_port.port),
+                &connect_end,
+            ) {
+                Ok(_) => {
+                    let notice = self
+                        .automatic_forward_book
+                        .note_forward_started(starting_port.clone());
+                    self.send_report(ForwardWorkerReport::Notice(notice));
+                }
                 Err(CarrierForwardError::Start(
                     StartForwardError::BindRefused(refusal)
                     | StartForwardError::RegisterRefused(refusal),
-                )) => ForwardWorkerOutcome::StartRefused {
-                    purpose,
-                    direction,
-                    connect_port,
-                    refusal: refusal.clone(),
-                },
-                Err(carrier_error) => ForwardWorkerOutcome::StartFailed {
-                    purpose,
-                    message: carrier_error.to_string(),
-                },
+                )) => {
+                    if let Some(notice) = self
+                        .automatic_forward_book
+                        .note_forward_refused(starting_port, &refusal)
+                    {
+                        self.send_report(ForwardWorkerReport::Notice(notice));
+                    }
+                }
+                Err(CarrierForwardError::Start(StartForwardError::EndedAtStart)) => {
+                    self.automatic_forward_book
+                        .note_forward_ended_at_start(starting_port.port);
+                }
+                Err(carrier_error) => {
+                    tracing::warn!(
+                        "the automatic forward of port {} did not start: {carrier_error}",
+                        starting_port.port
+                    );
+                    let notice = self.automatic_forward_book.note_starts_failed_on_link(
+                        &starting_ports[start_index..],
+                        &carrier_error.to_string(),
+                    );
+                    self.send_report(ForwardWorkerReport::Notice(notice));
+                    return;
+                }
             }
-        }
-        ForwardWorkerJob::CloseForward {
-            purpose,
-            forward_id,
-        } => {
-            let Some(credential) = read_transfer_ticket_credential(transfer_ticket_slot) else {
-                return ForwardWorkerOutcome::CloseFailed {
-                    purpose,
-                    message: "this terminal holds no ticket to carry a forward".to_string(),
-                };
-            };
-            match carrier.close_forward(credential, forward_id) {
-                Ok(closed_forward_ids) => ForwardWorkerOutcome::Closed {
-                    purpose,
-                    closed_forward_ids,
-                },
-                Err(carrier_error) => ForwardWorkerOutcome::CloseFailed {
-                    purpose,
-                    message: carrier_error.to_string(),
-                },
-            }
-        }
-        ForwardWorkerJob::RestoreLink { credential } => {
-            match carrier.note_link_restored(credential) {
-                Ok(()) => ForwardWorkerOutcome::Restored { message: None },
-                Err(carrier_error) => ForwardWorkerOutcome::Restored {
-                    message: Some(carrier_error.to_string()),
-                },
-            }
-        }
-        ForwardWorkerJob::NoteRecordEnded { forward_id } => {
-            ForwardWorkerOutcome::RecordEnded { forward_id }
-        }
-        ForwardWorkerJob::EndAll => {
-            carrier.end_all();
-            ForwardWorkerOutcome::EndAllFinished
         }
     }
-}
 
-/// The credential a start or close presents: the ticket the slot holds
-/// now, as a restored attach's ticket.
-fn read_transfer_ticket_credential(
-    transfer_ticket_slot: &Arc<Mutex<Option<ConnectionToken>>>,
-) -> Option<ForwardCredential> {
-    let transfer_ticket = transfer_ticket_slot
-        .lock()
-        .unwrap_or_else(|poison_error| poison_error.into_inner())
-        .clone()?;
-    Some(ForwardCredential::TransferTicket(transfer_ticket))
+    /// The credential a start or a close presents: the ticket the slot
+    /// holds now, or `None` when it holds none.
+    fn read_transfer_ticket_credential(&self) -> Option<ForwardCredential> {
+        let transfer_ticket = self
+            .transfer_ticket_slot
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .clone()?;
+        Some(ForwardCredential::TransferTicket(transfer_ticket))
+    }
+
+    /// Send `forward_worker_report` to the attach loop. A loop that ended
+    /// drops it.
+    fn send_report(&self, forward_worker_report: ForwardWorkerReport) {
+        let _ = self
+            .incoming_sender
+            .send(Incoming::ForwardWorkerReport(Box::new(
+                forward_worker_report,
+            )));
+    }
 }

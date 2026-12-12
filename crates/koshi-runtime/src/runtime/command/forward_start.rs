@@ -334,11 +334,19 @@ impl Server {
             return IpcResult::PaneListeningPorts { ports: Vec::new() };
         };
         let root_process_id = pane_record.process_id;
-        let all_process_records =
-            koshi_host::process_tree::list_process_records().unwrap_or_default();
+        let all_process_records = match koshi_host::process_tree::list_process_records() {
+            Ok(all_process_records) => all_process_records,
+            Err(read_error) => {
+                return IpcResult::ForwardRefused {
+                    message: format!(
+                        "the process table of this machine did not read ({read_error}); the ports of pane {pane_id} are unknown"
+                    ),
+                };
+            }
+        };
         let process_ids = crate::runtime::command::port_detection::list_member_process_ids_of_pane(
             root_process_id,
-            &all_process_records,
+            &koshi_host::process_tree::ProcessTreeIndex::build(&all_process_records),
         );
         let ports: Vec<u16> =
             koshi_host::socket_table::list_listening_tcp_ports_of_processes(&process_ids)

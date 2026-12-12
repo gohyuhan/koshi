@@ -47,17 +47,27 @@ pub fn compute_listening_port_connect_host(listen_address: IpAddr) -> IpAddr {
     }
 }
 
-/// Whether `candidate` stands over `standing` for one port: the lower owning
-/// process id stands, and among one process's sockets an IPv4 socket stands
-/// over an IPv6 one.
-pub(crate) fn does_port_entry_stand_over(
+/// Whether `candidate` stands over `standing` for one port. The lower owning
+/// process id stands; within one process an IPv4 socket stands over an IPv6
+/// one; within one family the lower address stands. Every two distinct
+/// sockets of one port compare one way, whatever order a scan reads them in.
+/// Example: process 5000 on `127.0.0.2:5173` and `127.0.0.1:5173` gives
+/// `127.0.0.1`.
+pub(crate) fn does_listening_port_stand_over(
     candidate: &ListeningTcpPort,
     standing: &ListeningTcpPort,
 ) -> bool {
-    candidate.process_id < standing.process_id
-        || (candidate.process_id == standing.process_id
-            && candidate.listen_address.is_ipv4()
-            && standing.listen_address.is_ipv6())
+    let candidate_rank = (
+        candidate.process_id,
+        candidate.listen_address.is_ipv6(),
+        candidate.listen_address,
+    );
+    let standing_rank = (
+        standing.process_id,
+        standing.listen_address.is_ipv6(),
+        standing.listen_address,
+    );
+    candidate_rank < standing_rank
 }
 
 /// Whether the peer of `peer_socket` runs as the current user.
@@ -116,20 +126,20 @@ pub fn list_listening_tcp_ports_of_processes(process_ids: &HashSet<u32>) -> Vec<
 pub(crate) fn dedupe_listening_ports(
     listening_ports: Vec<ListeningTcpPort>,
 ) -> Vec<ListeningTcpPort> {
-    let mut standing_entry_by_port: BTreeMap<u16, ListeningTcpPort> = BTreeMap::new();
+    let mut standing_port_by_port: BTreeMap<u16, ListeningTcpPort> = BTreeMap::new();
     for listening_port in listening_ports {
-        match standing_entry_by_port.entry(listening_port.port) {
+        match standing_port_by_port.entry(listening_port.port) {
             std::collections::btree_map::Entry::Vacant(vacant_entry) => {
                 vacant_entry.insert(listening_port);
             }
             std::collections::btree_map::Entry::Occupied(mut occupied_entry) => {
-                if does_port_entry_stand_over(&listening_port, occupied_entry.get()) {
+                if does_listening_port_stand_over(&listening_port, occupied_entry.get()) {
                     occupied_entry.insert(listening_port);
                 }
             }
         }
     }
-    standing_entry_by_port.into_values().collect()
+    standing_port_by_port.into_values().collect()
 }
 
 /// The listening TCP ports of `process_ids`, before the lowest-owner

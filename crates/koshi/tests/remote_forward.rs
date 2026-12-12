@@ -879,6 +879,44 @@ fn a_connection_through_a_viewer_listener_survives_a_cut_and_a_return() {
 }
 
 #[test]
+fn the_drop_watcher_reports_each_forward_link_it_brings_back() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let proxy = start_link_proxy(test_session.listener_address);
+    let carrier = build_test_carrier(
+        &test_session,
+        &granted_token,
+        proxy.proxy_address.to_string(),
+    );
+    let (restored_sender, restored_receiver) = mpsc::channel::<()>();
+    carrier.set_link_restored_reporter(Arc::new(move || {
+        let _ = restored_sender.send(());
+    }));
+    carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    assert_eq!(
+        restored_receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "the first dial is no restore"
+    );
+
+    proxy.cut();
+
+    assert_eq!(
+        restored_receiver.recv_timeout(Duration::from_secs(15)),
+        Ok(()),
+        "the watcher brought the cut link back and reported it"
+    );
+}
+
+#[test]
 fn after_the_carrier_is_cut_the_next_connection_takes_its_remote_forward_over() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
@@ -1602,8 +1640,16 @@ struct PaneListenerScenarioOutcome {
     /// Whether the viewer port refused every connection of the whole
     /// observation window.
     did_viewer_port_refuse_throughout: bool,
+    /// The connect ends of the viewer-side records on the listener's
+    /// port, as the router listed them when the viewer port first took a
+    /// connection. Empty when it never took one.
+    forwarded_connect_ends: Vec<ForwardConnectEnd>,
     /// The attach terminal's last output, for failure messages.
     terminal_output_tail: String,
+    /// The address the pane listener listened on.
+    listen_address: std::net::IpAddr,
+    /// The port the pane listener listened on.
+    listen_port: u16,
 }
 
 /// Run a pane listener under a real remote attach whose viewer config
@@ -1703,6 +1749,7 @@ fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerSc
     let mut first_connect_elapsed_after_ready: Option<Duration> = None;
     let mut first_read_elapsed_after_ready: Option<Duration> = None;
     let mut did_viewer_port_refuse_throughout = true;
+    let mut forwarded_connect_ends: Vec<ForwardConnectEnd> = Vec::new();
     let observation_deadline = if should_auto_forward_ports {
         listener_ready_at + Duration::from_secs(10)
     } else {
@@ -1715,9 +1762,8 @@ fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerSc
             if first_connect_elapsed_after_ready.is_none() {
                 first_connect_elapsed_after_ready =
                     Some(Instant::now().duration_since(listener_ready_at));
-            }
-            if cfg!(not(any(target_os = "linux", target_os = "windows"))) {
-                break;
+                forwarded_connect_ends =
+                    list_viewer_record_connect_ends(&test_session, &granted_token, listen_port);
             }
             client_stream
                 .set_read_timeout(Some(Duration::from_millis(500)))
@@ -1754,8 +1800,41 @@ fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerSc
         first_read_elapsed_after_ready,
         is_viewer_port_closed_after_exit,
         did_viewer_port_refuse_throughout,
+        forwarded_connect_ends,
         terminal_output_tail,
+        listen_address,
+        listen_port,
     }
+}
+
+/// The connect ends of the viewer-side records that listen on
+/// `listen_port` with no bind address, as the router lists them to
+/// `granted_token`'s grant.
+fn list_viewer_record_connect_ends(
+    test_session: &ForwardTestSession,
+    granted_token: &ConnectionToken,
+    listen_port: u16,
+) -> Vec<ForwardConnectEnd> {
+    let listing_connection = dial_forward_connection(
+        &test_session.listener_address.to_string(),
+        &test_session.certificate_fingerprint,
+        grant_credential(granted_token),
+    )
+    .expect("the listing connection dials");
+    listing_connection
+        .list_forwards()
+        .expect("list the forwards")
+        .into_iter()
+        .filter(|forward_row| {
+            forward_row.direction == ForwardDirection::ViewerListen
+                && forward_row.bound_listen_end
+                    == (ForwardListenEnd::Tcp {
+                        bind_address: None,
+                        port: listen_port,
+                    })
+        })
+        .map(|forward_row| forward_row.connect_end)
+        .collect()
 }
 
 #[test]
@@ -1777,7 +1856,6 @@ fn a_pane_program_listening_port_is_forwarded_to_the_viewer_by_itself() {
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        assert_eq!(outcome.first_read_elapsed_after_ready, None);
         let Some(first_connect_elapsed) = outcome.first_connect_elapsed_after_ready else {
             panic!(
                 "a connection to the viewer port succeeded through the automatic forward; terminal tail: {}",
@@ -1789,7 +1867,25 @@ fn a_pane_program_listening_port_is_forwarded_to_the_viewer_by_itself() {
             "the viewer port listened {first_connect_elapsed:?} after the program listened; terminal tail: {}",
             outcome.terminal_output_tail
         );
+        // The listener binds this machine's network address. A host that
+        // carries no bytes to its own network address delivers none here;
+        // a host that carries them delivers them within 2 seconds.
+        if let Some(first_read_elapsed) = outcome.first_read_elapsed_after_ready {
+            assert!(
+                first_read_elapsed < Duration::from_secs(2),
+                "the listener's bytes arrived {first_read_elapsed:?} after the program listened; terminal tail: {}",
+                outcome.terminal_output_tail
+            );
+        }
     }
+    assert_eq!(
+        outcome.forwarded_connect_ends,
+        vec![ForwardConnectEnd::Tcp {
+            host: outcome.listen_address.to_string(),
+            port: outcome.listen_port,
+        }],
+        "the automatic forward dials the address the program listens on"
+    );
     assert!(
         outcome.is_viewer_port_closed_after_exit,
         "the viewer port stayed open after the program stopped listening"
@@ -1800,6 +1896,10 @@ fn a_pane_program_listening_port_is_forwarded_to_the_viewer_by_itself() {
 fn a_pane_program_listening_port_is_not_forwarded_when_auto_forward_ports_is_off() {
     let outcome = run_pane_listener_scenario(false);
     assert_eq!(outcome.first_connect_elapsed_after_ready, None);
+    assert_eq!(
+        outcome.forwarded_connect_ends,
+        Vec::<ForwardConnectEnd>::new()
+    );
     assert!(
         outcome.did_viewer_port_refuse_throughout,
         "the viewer port listened while auto-forward-ports was off"

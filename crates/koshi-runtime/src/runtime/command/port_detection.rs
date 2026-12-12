@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use koshi_core::client::ClientOrigin;
 use koshi_core::forward::PaneListeningPort;
 use koshi_core::ids::{ClientId, PaneId};
-use koshi_host::process_tree::{list_member_records, list_process_records, ProcessRecord};
+use koshi_host::process_tree::{list_process_records, ProcessTreeIndex};
 use koshi_host::socket_table::ListeningPortScanner;
 
 use crate::runtime::event::RuntimeEvent;
@@ -99,23 +99,19 @@ fn run_listening_port_scan_thread(
     }
 }
 
-/// Load the owner of each indexed process of `pane_roots` from one
-/// process table read, keyed by process id. A process two roots both
-/// reach keeps the first root's pane.
+/// Load the owner of each process under `pane_roots` from one read of
+/// the process table and one index of it, keyed by process id. A process
+/// two roots both reach keeps the first root's pane. `None` when the
+/// process table does not read.
 fn load_pane_listening_port_owners(
     pane_roots: &[(PaneId, u32)],
-) -> HashMap<u32, PaneListeningPortOwner> {
-    let all_process_records = list_process_records().unwrap_or_default();
-    let record_by_process_id: HashMap<u32, &ProcessRecord> = all_process_records
-        .iter()
-        .map(|process_record| (process_record.process_id, process_record))
-        .collect();
+) -> Option<HashMap<u32, PaneListeningPortOwner>> {
+    let all_process_records = list_process_records().ok()?;
+    let process_tree_index = ProcessTreeIndex::build(&all_process_records);
     let mut owner_by_process_id: HashMap<u32, PaneListeningPortOwner> = HashMap::new();
     for &(pane_id, root_process_id) in pane_roots {
-        let member_process_ids =
-            list_member_process_ids_of_pane(root_process_id, &all_process_records);
-        for process_id in member_process_ids {
-            let Some(process_record) = record_by_process_id.get(&process_id) else {
+        for process_id in list_member_process_ids_of_pane(root_process_id, &process_tree_index) {
+            let Some(process_record) = process_tree_index.find_record(process_id) else {
                 continue;
             };
             owner_by_process_id
@@ -126,24 +122,20 @@ fn load_pane_listening_port_owners(
                 });
         }
     }
-    owner_by_process_id
+    Some(owner_by_process_id)
 }
 
-/// The member process ids of the pane whose root is
-/// `root_process_id`, root included, read from `all_process_records`.
-/// Empty when no record holds the root.
+/// The member process ids of the pane whose root is `root_process_id`,
+/// root included, read from `process_tree_index`. Empty when the index
+/// holds no record of the root.
 pub(crate) fn list_member_process_ids_of_pane(
     root_process_id: u32,
-    all_process_records: &[ProcessRecord],
+    process_tree_index: &ProcessTreeIndex<'_>,
 ) -> HashSet<u32> {
-    let Some(root_record) = all_process_records
-        .iter()
-        .find(|process_record| process_record.process_id == root_process_id)
-    else {
+    let Some(root_record) = process_tree_index.find_record(root_process_id) else {
         return HashSet::new();
     };
-    let member_records =
-        list_member_records(std::slice::from_ref(root_record), all_process_records);
+    let member_records = process_tree_index.list_member_records(std::slice::from_ref(root_record));
     let mut process_ids: HashSet<u32> = HashSet::from([root_process_id]);
     for member_record in &member_records {
         process_ids.insert(member_record.process_id);
@@ -349,8 +341,12 @@ impl Server {
         self.port_scan_sender = Some(spawn_listening_port_scan_thread(inbox_sender.clone()));
     }
 
-    /// The earliest scan due time, for the dispatch pass's wait.
+    /// The earliest scan due time, for the dispatch pass's wait. `None`
+    /// while a scan runs: its finished event wakes the pass.
     pub(crate) fn find_next_port_scan_deadline(&self) -> Option<Instant> {
+        if self.is_port_scan_in_flight {
+            return None;
+        }
         self.next_port_scan_deadline
     }
 

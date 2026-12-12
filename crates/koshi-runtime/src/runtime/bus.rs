@@ -595,15 +595,6 @@ impl EventBus {
     /// Example: a notification posts while `bob`'s subscriber waits → after
     /// the release, `bob` reads a resync snapshot that counts `1` missed
     /// delivery and carries the notification queue, then live events.
-    /// Whether `subscriber_id`'s client has not yet read its attach
-    /// answer. An unknown subscriber reads as not awaiting.
-    pub(crate) fn is_awaiting_attach_answer(&self, subscriber_id: SubscriberId) -> bool {
-        self.subscribers
-            .iter()
-            .find(|subscriber| subscriber.subscriber_id == subscriber_id)
-            .is_some_and(|subscriber| subscriber.is_awaiting_attach_answer)
-    }
-
     pub(crate) fn release_attach_answer_hold(&mut self, subscriber_id: SubscriberId) {
         let Some(subscriber_index) = self.find_subscriber_index(subscriber_id) else {
             return;
@@ -613,6 +604,15 @@ impl EventBus {
         if subscriber.delivery_state == DeliveryState::from_dropped_event_count(0) {
             subscriber.delivery_state = DeliveryState::Live;
         }
+    }
+
+    /// Whether `subscriber_id`'s client has not yet read its attach
+    /// answer. An unknown subscriber reads as not awaiting.
+    pub(crate) fn is_awaiting_attach_answer(&self, subscriber_id: SubscriberId) -> bool {
+        self.subscribers
+            .iter()
+            .find(|subscriber| subscriber.subscriber_id == subscriber_id)
+            .is_some_and(|subscriber| subscriber.is_awaiting_attach_answer)
     }
 
     /// Whether `subscriber_id` is still registered.
