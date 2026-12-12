@@ -322,7 +322,8 @@ fn create_wake_pair_waker(wake_pair: &std::sync::Arc<ListenerWakePair>) -> Liste
     })
 }
 
-/// A wake callback a listener signal runs.
+/// A wake callback a listener signal runs, under the signal's waker lock.
+/// A waker never registers or removes a waker on its own signal.
 pub(crate) type ListenerWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// When a registered waker runs.
@@ -385,8 +386,9 @@ impl ForwardListenerSignal {
         }
     }
 
-    /// Ask every accept thread holding this signal to stop. Every
-    /// registered waker runs after the flag stands, outside every lock.
+    /// Ask every accept thread holding this signal to stop. Every waker
+    /// registered for a stop or a change runs after the flag stands,
+    /// outside the flag lock and under the waker lock.
     pub fn request_stop(&self) {
         self.lock_flags().is_stopped = true;
         self.state.flags_condvar.notify_all();
@@ -399,8 +401,8 @@ impl ForwardListenerSignal {
     /// Ask every accept thread holding this signal to pause: each thread
     /// leaves its loop with its listener source in hand, and a connection
     /// it holds unopened comes back with it. The change count rises, and
-    /// every waker registered for a pause, a stop or a change runs after
-    /// the flag stands, outside every lock.
+    /// every waker registered for a pause or a change runs after the flag
+    /// stands, outside the flag lock and under the waker lock.
     pub fn request_pause(&self) {
         {
             let mut flags = self.lock_flags();
@@ -464,7 +466,7 @@ impl ForwardListenerSignal {
     /// Raise the change count: the listener's engine or record changed.
     /// Every waiter of [`Self::wait_for_change`] wakes, and every waker
     /// registered with [`Self::register_change_waker`] runs, outside
-    /// every lock.
+    /// the flag lock and under the waker lock.
     pub fn notify_change(&self) {
         self.lock_flags().change_count += 1;
         self.state.flags_condvar.notify_all();
@@ -514,7 +516,8 @@ impl ForwardListenerSignal {
         self.register_waker(ListenerWakerKind::PauseOnly, waker)
     }
 
-    /// Remove the waker `waker_id`, which then never runs.
+    /// Remove the waker `waker_id`. A run of it that began before the
+    /// call has ended when the call returns, and it never runs again.
     pub fn remove_waker(&self, waker_id: usize) {
         self.lock_wakers()
             .waker_entries
@@ -530,15 +533,11 @@ impl ForwardListenerSignal {
     }
 
     fn run_wakers(&self, waker_kinds: &[ListenerWakerKind]) {
-        let wakers_to_run: Vec<ListenerWaker> = self
-            .lock_wakers()
-            .waker_entries
-            .iter()
-            .filter(|(_, waker_kind, _)| waker_kinds.contains(waker_kind))
-            .map(|(_, _, waker)| std::sync::Arc::clone(waker))
-            .collect();
-        for waker in wakers_to_run {
-            waker();
+        let wakers = self.lock_wakers();
+        for (_, waker_kind, waker) in &wakers.waker_entries {
+            if waker_kinds.contains(waker_kind) {
+                waker();
+            }
         }
     }
 

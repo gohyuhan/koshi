@@ -258,9 +258,9 @@ pub(super) struct StreamEntry {
     /// The reader socket its thread handed back at a pause, while the
     /// pause stands. `None` while no pause stands, or when the reader
     /// thread ended before the pause.
-    paused_reader_socket: Option<StreamSocket>,
+    pub(super) paused_reader_socket: Option<StreamSocket>,
     /// The writer socket its thread handed back at a pause.
-    paused_writer_socket: Option<StreamSocket>,
+    pub(super) paused_writer_socket: Option<StreamSocket>,
 }
 
 impl StreamEntry {
@@ -342,7 +342,7 @@ pub(super) struct StreamTable {
     running_socket_step_count: usize,
     /// The reader and writer threads running now. A pause waits for this
     /// count to reach zero.
-    live_stream_worker_count: usize,
+    pub(super) live_stream_worker_count: usize,
     /// The register asks from the peer whose handler runs now.
     pub(super) running_registration_count: usize,
     /// The ids [`ForwardStreamEngine::end_held_forward`] ended while a
@@ -780,7 +780,7 @@ impl ForwardStreamEngine {
         split_socket: SplitStreamSocket,
         forward_id: u64,
     ) -> Result<u32, StreamOpenRefusal> {
-        let (stream_id, reader_socket, writer_socket) = {
+        let (stream_id, published_sockets) = {
             let mut table = lock_stream_table(&self.shared_table);
             if table.is_closed {
                 return Err(StreamOpenRefusal::EngineClosed { split_socket });
@@ -832,19 +832,30 @@ impl ForwardStreamEngine {
                     forward_id,
                 },
             );
-            (stream_id, reader_socket, writer_socket)
+            let published_sockets =
+                publish_stream_sockets_locked(&mut table, stream_id, reader_socket, writer_socket);
+            (stream_id, published_sockets)
         };
         self.shared_table.notify_link_writer();
-        spawn_stream_socket_threads(&self.shared_table, stream_id, reader_socket, writer_socket);
+        if let Some((reader_socket, writer_socket)) = published_sockets {
+            spawn_stream_socket_threads(
+                &self.shared_table,
+                stream_id,
+                reader_socket,
+                writer_socket,
+            );
+        }
         Ok(stream_id)
     }
 
     /// Hand a freshly connected socket to a connecting stream: the
-    /// socket splits for its workers, the stream opens, the
-    /// opened frame queues, and its socket threads start. A split failure
-    /// refuses the stream with [`StreamRefusal::ConnectFailed`] and queues
-    /// no opened frame. Returns whether the stream stood in the table as
-    /// connecting.
+    /// socket splits for its workers, the stream opens, and the opened
+    /// frame queues. Under the lock that opens the stream: while stream
+    /// I/O stands paused, the split sockets go to the stream's entry and
+    /// no thread starts; otherwise its socket threads start. A split failure refuses the stream with
+    /// [`StreamRefusal::ConnectFailed`] and queues no opened frame. Returns
+    /// `false` when the stream did not stand in the table as connecting,
+    /// or when a socket thread did not start.
     pub fn set_stream_socket(&self, stream_id: u32, socket: StreamSocket) -> bool {
         let split_result = socket.split_for_workers();
         let Some((reader_socket, writer_socket)) =
@@ -852,7 +863,7 @@ impl ForwardStreamEngine {
         else {
             return false;
         };
-        {
+        let published_sockets = {
             let mut table = lock_stream_table(&self.shared_table);
             let is_connecting = table
                 .stream_by_id
@@ -868,9 +879,18 @@ impl ForwardStreamEngine {
                 &mut table,
                 ForwardControlFrame::StreamOpened { stream_id },
             );
-        }
+            publish_stream_sockets_locked(&mut table, stream_id, reader_socket, writer_socket)
+        };
         self.shared_table.notify_link_writer();
-        spawn_stream_socket_threads(&self.shared_table, stream_id, reader_socket, writer_socket)
+        match published_sockets {
+            Some((reader_socket, writer_socket)) => spawn_stream_socket_threads(
+                &self.shared_table,
+                stream_id,
+                reader_socket,
+                writer_socket,
+            ),
+            None => true,
+        }
     }
 
     /// Refuse a connecting stream: the stream leaves and the
@@ -1569,15 +1589,16 @@ impl ForwardStreamEngine {
                 if stream.open_state == StreamOpenState::Connecting {
                     continue;
                 }
-                let socket = stream
-                    .paused_reader_socket
-                    .take()
-                    .or_else(|| stream.paused_writer_socket.take())
-                    .or_else(|| match &stream.socket_closer {
-                        Some(StreamSocketCloser::Socket(closer_socket)) => {
-                            closer_socket.try_clone_socket().ok()
+                let paused_reader_socket = stream.paused_reader_socket.take();
+                let paused_writer_socket = stream.paused_writer_socket.take();
+                let socket =
+                    paused_reader_socket.or(paused_writer_socket).or_else(|| {
+                        match &stream.socket_closer {
+                            Some(StreamSocketCloser::Socket(closer_socket)) => {
+                                closer_socket.try_clone_socket().ok()
+                            }
+                            _ => None,
                         }
-                        _ => None,
                     });
                 if let Some(socket) = socket {
                     respawns.push((stream.stream_id, socket));
@@ -1591,18 +1612,22 @@ impl ForwardStreamEngine {
                 mark_stream_for_reset(&self.shared_table, stream_id);
                 continue;
             };
-            {
+            let published_sockets = {
                 let mut table = lock_stream_table(&self.shared_table);
-                if let Some(stream) = table.stream_by_id.get_mut(&stream_id) {
-                    stream.socket_closer = Some(socket_closer);
-                }
+                let Some(stream) = table.stream_by_id.get_mut(&stream_id) else {
+                    continue;
+                };
+                stream.socket_closer = Some(socket_closer);
+                publish_stream_sockets_locked(&mut table, stream_id, reader_socket, writer_socket)
+            };
+            if let Some((reader_socket, writer_socket)) = published_sockets {
+                spawn_stream_socket_threads(
+                    &self.shared_table,
+                    stream_id,
+                    reader_socket,
+                    writer_socket,
+                );
             }
-            spawn_stream_socket_threads(
-                &self.shared_table,
-                stream_id,
-                reader_socket,
-                writer_socket,
-            );
         }
     }
 
@@ -1768,6 +1793,7 @@ impl ForwardStreamEngine {
                 CarriedStreamOpenState::Connecting => (StreamOpenState::Connecting, None),
             };
             let mut stream_entry = StreamEntry::new(stream_id, open_state);
+            let mut split_sockets: Option<(StreamSocket, StreamSocket)> = None;
             match carried_socket {
                 Some(carried_socket) => {
                     let split_result = carried_socket
@@ -1777,7 +1803,7 @@ impl ForwardStreamEngine {
                         dropped_streams.push((stream_id, forward_id));
                         continue;
                     };
-                    spawns.push((stream_id, reader_socket, writer_socket));
+                    split_sockets = Some((reader_socket, writer_socket));
                     stream_entry.socket_closer = Some(socket_closer);
                 }
                 None => {
@@ -1808,6 +1834,16 @@ impl ForwardStreamEngine {
             let is_connecting = stream_entry.open_state == StreamOpenState::Connecting;
             let mut table = lock_stream_table(&engine.shared_table);
             table.stream_by_id.insert(stream_id, stream_entry);
+            if let Some((reader_socket, writer_socket)) = split_sockets {
+                if let Some((reader_socket, writer_socket)) = publish_stream_sockets_locked(
+                    &mut table,
+                    stream_id,
+                    reader_socket,
+                    writer_socket,
+                ) {
+                    spawns.push((stream_id, reader_socket, writer_socket));
+                }
+            }
             if is_connecting && queue_stream_connect_locked(&mut table, stream_id) {
                 connect_worker_start_count += 1;
             }
@@ -2244,8 +2280,37 @@ pub(crate) fn wait_for_raw_socket_or_wake(
     }
 }
 
-/// Start the reader and writer threads of one stream's split socket. A
-/// thread that does not start marks the stream for a reset announcement.
+/// Publish one stream's split sockets under the table lock that holds the
+/// stream's entry. While stream I/O stands paused, the reader socket goes
+/// to the entry's `paused_reader_socket`, the writer socket to its
+/// `paused_writer_socket`, and `None` comes back: no thread starts, and
+/// an export or a resume finds the socket in the entry. Otherwise
+/// `live_stream_worker_count` rises by 2 and both sockets come back for
+/// [`spawn_stream_socket_threads`]: a pause that starts after the lock
+/// drops waits for both threads and finds their sockets in the entry.
+/// With no entry for `stream_id`, the sockets close and `None` comes
+/// back.
+fn publish_stream_sockets_locked(
+    table: &mut StreamTable,
+    stream_id: u32,
+    reader_socket: StreamSocket,
+    writer_socket: StreamSocket,
+) -> Option<(StreamSocket, StreamSocket)> {
+    let is_stream_io_paused = table.is_stream_io_paused;
+    let stream = table.stream_by_id.get_mut(&stream_id)?;
+    if is_stream_io_paused {
+        stream.paused_reader_socket = Some(reader_socket);
+        stream.paused_writer_socket = Some(writer_socket);
+        return None;
+    }
+    table.live_stream_worker_count += 2;
+    Some((reader_socket, writer_socket))
+}
+
+/// Start the reader and writer threads of one stream's split socket,
+/// both already counted in `live_stream_worker_count` by
+/// [`publish_stream_sockets_locked`]. A thread that does not start
+/// leaves the count and marks the stream for a reset announcement.
 fn spawn_stream_socket_threads(
     shared_table: &SharedStreamTable,
     stream_id: u32,
@@ -2254,10 +2319,6 @@ fn spawn_stream_socket_threads(
 ) -> bool {
     let has_non_blocking_failed = reader_socket.set_non_blocking(true).is_err()
         || writer_socket.set_non_blocking(true).is_err();
-    {
-        let mut table = lock_stream_table(shared_table);
-        table.live_stream_worker_count += 2;
-    }
     let reader_shared_table = Arc::clone(shared_table);
     let reader_spawned = std::thread::Builder::new()
         .name("koshi-forward-stream-reader".to_string())

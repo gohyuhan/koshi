@@ -3456,6 +3456,49 @@ fn a_pending_open_carried_across_an_export_is_sent_again_and_carries_its_bytes()
 }
 
 #[test]
+fn a_socket_handed_to_a_connecting_stream_during_a_pause_stays_in_its_entry_and_exports_as_open() {
+    let engine_pair = build_engine_pair_with(None, Duration::from_secs(2));
+    let (engine_end_stream, _viewer_program) = build_tcp_pair();
+    assert_eq!(
+        open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1),
+        1
+    );
+    wait_until(|| {
+        let router_table = lock_stream_table(&engine_pair.router_harness.engine.shared_table);
+        router_table
+            .stream_by_id
+            .get(&1)
+            .is_some_and(|stream| stream.open_state == StreamOpenState::Connecting)
+            && router_table.connect_queue.is_empty()
+    });
+    let router_engine = engine_pair.router_harness.engine.clone();
+    router_engine.pause_stream_socket_io();
+    let (connected_stream, _program_end) = build_tcp_pair();
+    assert!(router_engine.set_stream_socket(1, StreamSocket::from_tcp_stream(connected_stream)));
+    {
+        let router_table = lock_stream_table(&router_engine.shared_table);
+        assert_eq!(router_table.live_stream_worker_count, 0);
+        let stream = router_table
+            .stream_by_id
+            .get(&1)
+            .expect("the stream stands");
+        assert_eq!(stream.open_state, StreamOpenState::Open);
+        assert!(stream.paused_reader_socket.is_some());
+        assert!(stream.paused_writer_socket.is_some());
+    }
+    let carried = router_engine
+        .export_carried_connection(std::process::id())
+        .expect("the paused router engine exports");
+    router_engine.close_all();
+    assert_eq!(carried.dropped_stream_ids, Vec::<u32>::new());
+    assert_eq!(carried.streams.len(), 1);
+    assert!(matches!(
+        carried.streams[0].open_state,
+        CarriedStreamOpenState::Open { .. }
+    ));
+}
+
+#[test]
 fn a_connecting_stream_carried_across_an_export_connects_again_and_carries_bytes() {
     let engine_pair = build_engine_pair_with(None, Duration::from_secs(2));
     let (engine_end_stream, mut viewer_program) = build_tcp_pair();

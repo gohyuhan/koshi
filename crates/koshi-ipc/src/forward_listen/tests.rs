@@ -808,3 +808,24 @@ fn a_carried_unix_listener_does_not_wrap_as_a_stream_and_is_closed() {
         .expect_err("nothing listens at the path");
     assert_eq!(connect_error.kind(), io::ErrorKind::ConnectionRefused);
 }
+
+#[test]
+fn a_removed_waker_has_finished_the_run_that_began_before_its_removal() {
+    let signal = ForwardListenerSignal::new();
+    let (entered_sender, entered_receiver) = std::sync::mpsc::channel::<()>();
+    let has_waker_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let has_waker_finished_for_waker = std::sync::Arc::clone(&has_waker_finished);
+    let waker_id = signal.register_pause_waker(std::sync::Arc::new(move || {
+        let _ = entered_sender.send(());
+        std::thread::sleep(Duration::from_millis(200));
+        has_waker_finished_for_waker.store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let pausing_signal = signal.clone();
+    let pause_thread = std::thread::spawn(move || pausing_signal.request_pause());
+    entered_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the pause runs the waker");
+    signal.remove_waker(waker_id);
+    assert!(has_waker_finished.load(std::sync::atomic::Ordering::SeqCst));
+    pause_thread.join().expect("the pause thread ends");
+}
