@@ -87,7 +87,8 @@ fn build_test_forward_connection(engine: ForwardStreamEngine) -> ForwardConnecti
 
 #[test]
 fn a_return_while_the_link_stands_is_refused_without_a_dial() {
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_forward_end);
+    let engine = ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_forward_end)
+        .expect("the engine wake sockets create");
     let (viewer_link_stream, _peer_link_stream) = build_tcp_pair();
     let (frame_reader, frame_writer) = build_link_halves(&viewer_link_stream);
     let claimed_link_generation = engine.claim_link_generation().expect("claim");
@@ -108,7 +109,8 @@ fn a_return_while_the_link_stands_is_refused_without_a_dial() {
 
 #[test]
 fn closing_a_connection_sends_the_goodbye_frame() {
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_forward_end);
+    let engine = ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_forward_end)
+        .expect("the engine wake sockets create");
     let (viewer_link_stream, peer_link_stream) = build_tcp_pair();
     let (frame_reader, frame_writer) = build_link_halves(&viewer_link_stream);
     let claimed_link_generation = engine.claim_link_generation().expect("claim");
@@ -172,7 +174,8 @@ fn starting_a_forward_under_a_held_record_id_replaces_its_spec() {
     }
     assert_eq!(listeners.list_registered_forward_ids(), vec![7]);
     listeners.set_fresh_connection(Arc::new(build_test_forward_connection(
-        ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_forward_end),
+        ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_forward_end)
+            .expect("the engine wake sockets create"),
     )));
     let unregistered_specs: Vec<(ForwardDirection, ForwardListenEnd, ForwardConnectEnd)> =
         listeners

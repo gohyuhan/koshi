@@ -1,1 +1,2 @@
 msrv = "1.96.0"
+ignore-interior-mutability = ["koshi_ipc::forward_stream::ForwardStreamEngine"]

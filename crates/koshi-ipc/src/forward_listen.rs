@@ -12,8 +12,23 @@ use crate::transport::NamedPipeListener;
 #[cfg(unix)]
 use crate::forward_stream::connect::validate_unix_socket_path;
 use crate::forward_stream::{
-    split_stream_socket, ForwardListenEnd, ForwardRegisterRefusal, ForwardStreamEngine,
-    SplitStreamSocket, StreamOpenRefusal, StreamSocket,
+    split_stream_socket, CarriedSocket, ForwardListenEnd, ForwardRegisterRefusal,
+    ForwardStreamEngine, SplitStreamSocket, StreamOpenRefusal, StreamSocket,
+};
+
+#[cfg(unix)]
+use crate::forward_stream::stream_socket::{
+    close_descriptor_if_socket, set_descriptor_close_on_exec, validate_unix_carried_descriptor,
+};
+#[cfg(unix)]
+use crate::forward_stream::CarriedSocketKind;
+
+#[cfg(windows)]
+use crate::forward_stream::stream_socket::windows_tcp_socket_from_protocol_info_bytes;
+
+use crate::forward_stream::engine::{
+    create_wake_socket_pair, drain_wake_read_end, wait_for_raw_socket_or_wake, write_wake_byte,
+    SocketWaitOutcome, WakeReadEnd, WakeWriteEnd, SOCKET_READ_EVENT,
 };
 
 #[cfg(test)]
@@ -69,16 +84,70 @@ impl ForwardPipeListener {
     pub(crate) fn stop_accepting(&self) {
         self.inner.stop_accepting();
     }
+
+    /// Clear a stop: the next accept waits for a caller again. The caller
+    /// holds that no accept runs on this listener.
+    pub(crate) fn clear_accept_stop(&self) {
+        self.inner.clear_accept_stop();
+    }
+
+    /// The pipe name this listener serves.
+    #[must_use]
+    pub(crate) fn get_pipe_name(&self) -> String {
+        self.inner.get_pipe_name()
+    }
+
+    /// The handle value of the instance the next caller opens now.
+    #[must_use]
+    pub(crate) fn get_current_listening_instance_handle_value(&self) -> u64 {
+        self.inner.get_current_listening_instance_handle_value()
+    }
 }
 
-/// A bound listen end, before its accept threads take it.
+/// The wake pair the accept threads of one bound listener poll beside
+/// their listen sockets. A stop or a pause writes one byte to its write
+/// end. An accept thread that wakes on the byte with neither a stop nor a
+/// pause asked for reads one byte.
+#[derive(Debug)]
+pub struct ListenerWakePair {
+    read_end: WakeReadEnd,
+    write_end: WakeWriteEnd,
+}
+
+impl ListenerWakePair {
+    /// A new wake pair.
+    ///
+    /// # Errors
+    /// The OS failure of creating the pair.
+    fn create() -> io::Result<std::sync::Arc<ListenerWakePair>> {
+        let (read_end, write_end) = create_wake_socket_pair()?;
+        Ok(std::sync::Arc::new(ListenerWakePair {
+            read_end,
+            write_end,
+        }))
+    }
+}
+
+/// A bound listen end, before its accept threads take it. Every TCP and
+/// Unix listen socket is non-blocking.
 #[derive(Debug)]
 pub enum BoundForwardListener {
-    /// TCP listeners, one per bound address, in bind order.
-    Tcp(Vec<TcpListener>),
-    /// A Unix listener. Unix only.
+    /// TCP listeners, one per bound address, in bind order, and the wake
+    /// pair their accept threads share.
+    Tcp {
+        /// The listeners.
+        listeners: Vec<TcpListener>,
+        /// The wake pair of their accept threads.
+        wake_pair: std::sync::Arc<ListenerWakePair>,
+    },
+    /// A Unix listener and the wake pair of its accept thread. Unix only.
     #[cfg(unix)]
-    Unix(UnixListenGuard),
+    Unix {
+        /// The listener.
+        guard: UnixListenGuard,
+        /// The wake pair of its accept thread.
+        wake_pair: std::sync::Arc<ListenerWakePair>,
+    },
     /// A named pipe listener. Windows only.
     #[cfg(windows)]
     NamedPipe(ForwardPipeListener),
@@ -86,13 +155,25 @@ pub enum BoundForwardListener {
 
 /// One socket an accept thread owns.
 pub enum AcceptSource {
-    /// A TCP listener.
-    Tcp(TcpListener),
-    /// A Unix listener. Unix only.
+    /// A non-blocking TCP listener and the wake pair its accept thread
+    /// polls beside it.
+    Tcp {
+        /// The listener.
+        listener: TcpListener,
+        /// The wake pair the listener's accept thread polls.
+        wake_pair: std::sync::Arc<ListenerWakePair>,
+    },
+    /// A non-blocking Unix listener and the wake pair its accept thread
+    /// polls beside it. Unix only.
     #[cfg(unix)]
-    Unix(UnixListenGuard),
+    Unix {
+        /// The listener.
+        guard: UnixListenGuard,
+        /// The wake pair the listener's accept thread polls.
+        wake_pair: std::sync::Arc<ListenerWakePair>,
+    },
     /// A named pipe listener. Windows only. Its accept blocks until a
-    /// caller opens the pipe.
+    /// caller opens the pipe or the pipe stops accepting.
     #[cfg(windows)]
     NamedPipe(ForwardPipeListener),
 }
@@ -100,9 +181,11 @@ pub enum AcceptSource {
 impl std::fmt::Debug for AcceptSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AcceptSource::Tcp(listener) => formatter.debug_tuple("Tcp").field(listener).finish(),
+            AcceptSource::Tcp { listener, .. } => {
+                formatter.debug_tuple("Tcp").field(listener).finish()
+            }
             #[cfg(unix)]
-            AcceptSource::Unix(listener) => formatter.debug_tuple("Unix").field(listener).finish(),
+            AcceptSource::Unix { guard, .. } => formatter.debug_tuple("Unix").field(guard).finish(),
             #[cfg(windows)]
             AcceptSource::NamedPipe(listener) => {
                 formatter.debug_tuple("NamedPipe").field(listener).finish()
@@ -139,17 +222,17 @@ impl From<AcceptedForwardSocket> for StreamSocket {
 }
 
 impl AcceptSource {
-    /// Accept one connection. A TCP or Unix source in non-blocking
-    /// mode answers `WouldBlock` when no connection waits; a pipe
-    /// source blocks until a caller opens it.
+    /// Accept one connection. A TCP or Unix source answers `WouldBlock`
+    /// when no connection waits; a pipe source blocks until a caller
+    /// opens it or the pipe stops accepting.
     pub fn accept_one(&self) -> io::Result<AcceptedForwardSocket> {
         match self {
-            AcceptSource::Tcp(listener) => {
+            AcceptSource::Tcp { listener, .. } => {
                 let (stream, _) = listener.accept()?;
                 Ok(AcceptedForwardSocket::Tcp(stream))
             }
             #[cfg(unix)]
-            AcceptSource::Unix(guard) => {
+            AcceptSource::Unix { guard, .. } => {
                 let (stream, _) = guard.listener.accept()?;
                 Ok(AcceptedForwardSocket::Unix(stream))
             }
@@ -160,47 +243,121 @@ impl AcceptSource {
         }
     }
 
-    /// Set non-blocking mode on a TCP or Unix source. A pipe source
-    /// has no non-blocking accept; the call does nothing there.
-    pub fn set_non_blocking(&self, is_non_blocking: bool) -> io::Result<()> {
+    /// Wait until a connection waits on this TCP or Unix source, or its
+    /// wake pair holds a byte. A pipe source answers `SocketReady` at
+    /// once: its accept itself waits.
+    fn wait_for_connection_or_wake(&self) -> SocketWaitOutcome {
         match self {
-            AcceptSource::Tcp(listener) => listener.set_nonblocking(is_non_blocking),
+            AcceptSource::Tcp {
+                listener,
+                wake_pair,
+            } => {
+                #[cfg(unix)]
+                let socket_value = std::os::fd::AsRawFd::as_raw_fd(listener);
+                #[cfg(windows)]
+                let socket_value = std::os::windows::io::AsRawSocket::as_raw_socket(listener);
+                wait_for_raw_socket_or_wake(socket_value, SOCKET_READ_EVENT, &wake_pair.read_end)
+            }
             #[cfg(unix)]
-            AcceptSource::Unix(guard) => guard.listener.set_nonblocking(is_non_blocking),
+            AcceptSource::Unix { guard, wake_pair } => wait_for_raw_socket_or_wake(
+                std::os::fd::AsRawFd::as_raw_fd(&guard.listener),
+                SOCKET_READ_EVENT,
+                &wake_pair.read_end,
+            ),
             #[cfg(windows)]
-            AcceptSource::NamedPipe(_) => Ok(()),
+            AcceptSource::NamedPipe(_) => SocketWaitOutcome::SocketReady,
+        }
+    }
+
+    /// Read one byte from this source's wake pair, when one waits. A pipe
+    /// source has no wake pair.
+    fn read_wake_byte(&self) {
+        match self {
+            AcceptSource::Tcp { wake_pair, .. } => drain_wake_read_end(&wake_pair.read_end),
+            #[cfg(unix)]
+            AcceptSource::Unix { wake_pair, .. } => drain_wake_read_end(&wake_pair.read_end),
+            #[cfg(windows)]
+            AcceptSource::NamedPipe(_) => {}
+        }
+    }
+
+    /// Make a pipe source accept again after a pause ended its accept loop:
+    /// the pause waker stopped the pipe's accepts, and this clears that
+    /// stop. A TCP or Unix source keeps no stop and is left as it is. The
+    /// caller holds that no accept runs on this source.
+    fn clear_pause_stop(&self) {
+        match self {
+            AcceptSource::Tcp { .. } => {}
+            #[cfg(unix)]
+            AcceptSource::Unix { .. } => {}
+            #[cfg(windows)]
+            AcceptSource::NamedPipe(listener) => listener.clear_accept_stop(),
+        }
+    }
+
+    /// The waker a stop or a pause runs to end this source's wait: one
+    /// byte written to the wake pair of a TCP or Unix source, or a stop of
+    /// a pipe source's accept.
+    fn create_accept_waker(&self) -> ListenerWaker {
+        match self {
+            AcceptSource::Tcp { wake_pair, .. } => create_wake_pair_waker(wake_pair),
+            #[cfg(unix)]
+            AcceptSource::Unix { wake_pair, .. } => create_wake_pair_waker(wake_pair),
+            #[cfg(windows)]
+            AcceptSource::NamedPipe(listener) => {
+                let pipe_listener_for_waker = listener.clone();
+                std::sync::Arc::new(move || {
+                    pipe_listener_for_waker.stop_accepting();
+                })
+            }
         }
     }
 }
 
-/// A wake callback a listener signal runs.
+/// The waker that writes one byte to `wake_pair`.
+fn create_wake_pair_waker(wake_pair: &std::sync::Arc<ListenerWakePair>) -> ListenerWaker {
+    let wake_pair_for_waker = std::sync::Arc::clone(wake_pair);
+    std::sync::Arc::new(move || {
+        write_wake_byte(&wake_pair_for_waker.write_end);
+    })
+}
+
+/// A wake callback a listener signal runs, under the signal's waker lock.
+/// A waker never registers or removes a waker on its own signal.
 pub(crate) type ListenerWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// When a registered waker runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListenerWakerKind {
-    /// On [`ForwardListenerSignal::request_stop`] only: the dummy
-    /// connection or the pipe stop that ends a blocked accept.
+    /// On [`ForwardListenerSignal::request_stop`] only: the wake byte
+    /// or the pipe stop that ends an accept wait.
     StopOnly,
     /// On a stop and on [`ForwardListenerSignal::notify_change`]: the
     /// wake of an engine wait.
     StopAndChange,
+    /// On [`ForwardListenerSignal::request_pause`] only: the wake byte
+    /// or the pipe stop that ends an accept wait. The accept thread then
+    /// leaves with its listener.
+    PauseOnly,
 }
 
 /// The signal a listener's owner shares with the listener's accept
-/// threads: a stop flag, a change count the owner raises when the
-/// engine or the record the listener opens streams for changes, and the
-/// wakers a stop or a change runs.
+/// threads: a stop flag, a pause flag, a change count the owner raises
+/// when the engine or the record the listener opens streams for changes,
+/// and the wakers a stop, a pause or a change runs.
 #[derive(Debug, Clone)]
 pub struct ForwardListenerSignal {
     state: std::sync::Arc<ForwardListenerSignalState>,
 }
 
-/// The stop flag and the change count, under one lock.
+/// The stop flag, the pause flag, the change count and the live accept
+/// thread count, under one lock.
 #[derive(Debug, Default)]
 struct ListenerSignalFlags {
     is_stopped: bool,
+    is_paused: bool,
     change_count: u64,
+    live_accept_thread_count: usize,
 }
 
 /// The registered wakers and the id the next one takes.
@@ -229,8 +386,9 @@ impl ForwardListenerSignal {
         }
     }
 
-    /// Ask every accept thread holding this signal to stop. Every
-    /// registered waker runs after the flag stands, outside every lock.
+    /// Ask every accept thread holding this signal to stop. Every waker
+    /// registered for a stop or a change runs after the flag stands,
+    /// outside the flag lock and under the waker lock.
     pub fn request_stop(&self) {
         self.lock_flags().is_stopped = true;
         self.state.flags_condvar.notify_all();
@@ -240,10 +398,75 @@ impl ForwardListenerSignal {
         ]);
     }
 
+    /// Ask every accept thread holding this signal to pause: each thread
+    /// leaves its loop with its listener source in hand, and a connection
+    /// it holds unopened comes back with it. The change count rises, and
+    /// every waker registered for a pause or a change runs after the flag
+    /// stands, outside the flag lock and under the waker lock.
+    pub fn request_pause(&self) {
+        {
+            let mut flags = self.lock_flags();
+            flags.is_paused = true;
+            flags.change_count += 1;
+        }
+        self.state.flags_condvar.notify_all();
+        self.run_wakers(&[
+            ListenerWakerKind::PauseOnly,
+            ListenerWakerKind::StopAndChange,
+        ]);
+    }
+
+    /// Clear a pause asked for with [`request_pause`](Self::request_pause).
+    /// The change count rises.
+    pub fn resume_accepting(&self) {
+        {
+            let mut flags = self.lock_flags();
+            flags.is_paused = false;
+            flags.change_count += 1;
+        }
+        self.state.flags_condvar.notify_all();
+    }
+
+    /// Whether a pause was asked for and not yet resumed.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.lock_flags().is_paused
+    }
+
+    /// Block until every accept thread noted with
+    /// [`note_accept_thread_started`](Self::note_accept_thread_started) was
+    /// noted with [`note_accept_thread_left`](Self::note_accept_thread_left).
+    pub fn wait_until_accept_threads_left(&self) {
+        let mut flags = self.lock_flags();
+        while flags.live_accept_thread_count > 0 {
+            flags = self
+                .state
+                .flags_condvar
+                .wait(flags)
+                .unwrap_or_else(|poison_error| poison_error.into_inner());
+        }
+    }
+
+    /// Note one accept thread of this signal as live. The owner notes it
+    /// before the thread starts.
+    pub fn note_accept_thread_started(&self) {
+        self.lock_flags().live_accept_thread_count += 1;
+    }
+
+    /// Note one accept thread of this signal as gone. The owner notes it
+    /// after the thread handed back its source and pending connections, or
+    /// when the thread did not start. Wakes every
+    /// [`wait_until_accept_threads_left`](Self::wait_until_accept_threads_left)
+    /// caller.
+    pub fn note_accept_thread_left(&self) {
+        self.lock_flags().live_accept_thread_count -= 1;
+        self.state.flags_condvar.notify_all();
+    }
+
     /// Raise the change count: the listener's engine or record changed.
     /// Every waiter of [`Self::wait_for_change`] wakes, and every waker
     /// registered with [`Self::register_change_waker`] runs, outside
-    /// every lock.
+    /// the flag lock and under the waker lock.
     pub fn notify_change(&self) {
         self.lock_flags().change_count += 1;
         self.state.flags_condvar.notify_all();
@@ -287,7 +510,14 @@ impl ForwardListenerSignal {
         self.register_waker(ListenerWakerKind::StopAndChange, waker)
     }
 
-    /// Remove the waker `waker_id`, which then never runs.
+    /// Register `waker` to run when a pause is asked for, and hand back
+    /// its id for [`Self::remove_waker`].
+    pub fn register_pause_waker(&self, waker: ListenerWaker) -> usize {
+        self.register_waker(ListenerWakerKind::PauseOnly, waker)
+    }
+
+    /// Remove the waker `waker_id`. A run of it that began before the
+    /// call has ended when the call returns, and it never runs again.
     pub fn remove_waker(&self, waker_id: usize) {
         self.lock_wakers()
             .waker_entries
@@ -303,15 +533,11 @@ impl ForwardListenerSignal {
     }
 
     fn run_wakers(&self, waker_kinds: &[ListenerWakerKind]) {
-        let wakers_to_run: Vec<ListenerWaker> = self
-            .lock_wakers()
-            .waker_entries
-            .iter()
-            .filter(|(_, waker_kind, _)| waker_kinds.contains(waker_kind))
-            .map(|(_, _, waker)| std::sync::Arc::clone(waker))
-            .collect();
-        for waker in wakers_to_run {
-            waker();
+        let wakers = self.lock_wakers();
+        for (_, waker_kind, waker) in &wakers.waker_entries {
+            if waker_kinds.contains(waker_kind) {
+                waker();
+            }
         }
     }
 
@@ -399,7 +625,7 @@ pub fn fill_bound_listen_port(
                 bind_address,
                 port: _,
             },
-            BoundForwardListener::Tcp(listeners),
+            BoundForwardListener::Tcp { listeners, .. },
         ) => {
             let bound_port = listeners
                 .first()
@@ -415,17 +641,282 @@ pub fn fill_bound_listen_port(
     }
 }
 
+/// The path names of a Unix listener socket path: its components after
+/// the root, as text.
+#[cfg(unix)]
+fn socket_path_to_names(socket_path: &std::path::Path) -> Vec<String> {
+    socket_path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(component_name) => {
+                Some(component_name.to_string_lossy().into_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The socket path named by path names from the root.
+#[cfg(unix)]
+fn socket_names_to_path(socket_path_names: &[String]) -> std::path::PathBuf {
+    let mut socket_path = std::path::PathBuf::from("/");
+    for socket_path_name in socket_path_names {
+        socket_path.push(socket_path_name);
+    }
+    socket_path
+}
+
 impl BoundForwardListener {
+    /// Rebuild a bound listener from its carried sockets, validating a
+    /// Unix descriptor before taking it. A descriptor that fails
+    /// validation is closed. TCP sockets group into the TCP variant;
+    /// every other kind stands alone.
+    ///
+    /// Each adopted Unix descriptor takes close-on-exec back. A Windows TCP
+    /// listener is created non-inheritable. When the rebuild fails, every
+    /// carried socket closes.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::InvalidInput`] when the sockets name more than one
+    /// listener kind, name no socket, or a Unix descriptor fails
+    /// validation. Otherwise the OS failure of wrapping a socket or of
+    /// setting close-on-exec.
+    pub fn from_carried_sockets(
+        carried_sockets: Vec<CarriedSocket>,
+    ) -> io::Result<BoundForwardListener> {
+        if carried_sockets.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a listener carries no socket",
+            ));
+        }
+        let mut carried_socket_iter = carried_sockets.into_iter();
+        let rebuild_result = BoundForwardListener::adopt_carried_sockets(&mut carried_socket_iter);
+        if rebuild_result.is_err() {
+            for unadopted_socket in carried_socket_iter {
+                crate::forward_stream::close_carried_socket(&unadopted_socket);
+            }
+        }
+        rebuild_result
+    }
+
+    /// Adopt each socket `carried_socket_iter` yields into one bound
+    /// listener, stopping at the first failure. The sockets adopted before
+    /// a failure close, and so does the socket that failed: a Unix
+    /// descriptor only when `fstat` reads it as a socket. The sockets the
+    /// iterator still holds stay with the caller.
+    fn adopt_carried_sockets(
+        carried_socket_iter: &mut std::vec::IntoIter<CarriedSocket>,
+    ) -> io::Result<BoundForwardListener> {
+        #[cfg(unix)]
+        use std::os::unix::io::FromRawFd;
+        let mut tcp_listeners: Vec<TcpListener> = Vec::new();
+        #[cfg(unix)]
+        let mut unix_guard: Option<UnixListenGuard> = None;
+        #[cfg(windows)]
+        let mut pipe_listener: Option<ForwardPipeListener> = None;
+        for carried_socket in carried_socket_iter {
+            #[cfg(unix)]
+            match &carried_socket {
+                CarriedSocket::UnixStream {
+                    descriptor,
+                    socket_kind: CarriedSocketKind::Tcp,
+                } => {
+                    let descriptor = *descriptor;
+                    if let Err(validation_error) =
+                        validate_unix_carried_descriptor(descriptor, CarriedSocketKind::Tcp, true)
+                    {
+                        close_descriptor_if_socket(descriptor);
+                        return Err(validation_error);
+                    }
+                    // SAFETY: validation proved `descriptor` is an open
+                    // listening TCP socket, and this takes its ownership.
+                    tcp_listeners
+                        .push(unsafe { std::os::unix::io::FromRawFd::from_raw_fd(descriptor) });
+                    set_descriptor_close_on_exec(descriptor, true)?;
+                }
+                CarriedSocket::UnixStream { descriptor, .. } => {
+                    close_descriptor_if_socket(*descriptor);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a stream socket cannot rebuild a listener",
+                    ));
+                }
+                CarriedSocket::UnixListener {
+                    descriptor,
+                    socket_path_names,
+                    device,
+                    inode,
+                } => {
+                    let descriptor = *descriptor;
+                    if unix_guard.is_some() {
+                        close_descriptor_if_socket(descriptor);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "a listener carries two unix sockets",
+                        ));
+                    }
+                    if let Err(validation_error) =
+                        validate_unix_carried_descriptor(descriptor, CarriedSocketKind::Unix, true)
+                    {
+                        close_descriptor_if_socket(descriptor);
+                        return Err(validation_error);
+                    }
+                    unix_guard = Some(UnixListenGuard {
+                        // SAFETY: validation proved `descriptor` is an open
+                        // listening Unix socket, and this takes its ownership.
+                        listener: unsafe {
+                            std::os::unix::net::UnixListener::from_raw_fd(descriptor)
+                        },
+                        socket_path: socket_names_to_path(socket_path_names),
+                        device: *device,
+                        inode: *inode,
+                    });
+                    set_descriptor_close_on_exec(descriptor, true)?;
+                }
+                #[cfg(windows)]
+                _ => unreachable!(),
+            }
+            #[cfg(windows)]
+            match &carried_socket {
+                CarriedSocket::WindowsTcp {
+                    protocol_info_bytes_base64,
+                    is_listener: true,
+                } => {
+                    let protocol_info_bytes =
+                        crate::forward_stream::stream_socket::decode_carried_bytes(
+                            protocol_info_bytes_base64,
+                        )?;
+                    let socket_value =
+                        windows_tcp_socket_from_protocol_info_bytes(&protocol_info_bytes)?;
+                    // SAFETY: `WSASocketW` returned `socket_value` as a live
+                    // listening socket and nothing else owns it.
+                    tcp_listeners.push(unsafe {
+                        std::os::windows::io::FromRawSocket::from_raw_socket(socket_value)
+                    });
+                }
+                CarriedSocket::WindowsPipe {
+                    handle_value,
+                    is_listener: true,
+                    pipe_name: Some(pipe_name),
+                } => {
+                    if pipe_listener.is_some() {
+                        crate::forward_stream::close_carried_socket(&carried_socket);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "a listener carries two pipes",
+                        ));
+                    }
+                    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+                    // SAFETY: `handle_value` is a pipe instance handle
+                    // duplicated into this process for this record, and
+                    // this takes its ownership.
+                    let pipe_handle = unsafe { OwnedHandle::from_raw_handle(*handle_value as _) };
+                    let listener = crate::transport::NamedPipeListener::from_carried_instance(
+                        pipe_handle,
+                        pipe_name,
+                    )?;
+                    pipe_listener = Some(ForwardPipeListener {
+                        inner: std::sync::Arc::new(listener),
+                    });
+                }
+                _ => {
+                    crate::forward_stream::close_carried_socket(&carried_socket);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "this socket cannot rebuild a listener",
+                    ));
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = &carried_socket;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no listener rebuild on this platform",
+                ));
+            }
+        }
+        #[cfg(unix)]
+        if let Some(guard) = unix_guard {
+            if !tcp_listeners.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a listener carries two kinds of socket",
+                ));
+            }
+            return BoundForwardListener::from_unix_guard(guard);
+        }
+        #[cfg(windows)]
+        if let Some(listener) = pipe_listener {
+            if !tcp_listeners.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a listener carries two kinds of socket",
+                ));
+            }
+            return Ok(BoundForwardListener::NamedPipe(listener));
+        }
+        if tcp_listeners.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a listener carries no socket",
+            ));
+        }
+        BoundForwardListener::from_tcp_listeners(tcp_listeners)
+    }
+
+    /// A bound TCP listener from `listeners`: each one set non-blocking,
+    /// with one new wake pair.
+    ///
+    /// # Errors
+    /// The OS failure of setting a listener non-blocking or of creating
+    /// the wake pair. The listeners close.
+    fn from_tcp_listeners(listeners: Vec<TcpListener>) -> io::Result<BoundForwardListener> {
+        for listener in &listeners {
+            listener.set_nonblocking(true)?;
+        }
+        Ok(BoundForwardListener::Tcp {
+            listeners,
+            wake_pair: ListenerWakePair::create()?,
+        })
+    }
+
+    /// A bound Unix listener from `guard`: its listener set non-blocking,
+    /// with one new wake pair.
+    ///
+    /// # Errors
+    /// The OS failure of setting the listener non-blocking or of creating
+    /// the wake pair. The guard drops: the listener closes and its socket
+    /// file is removed.
+    #[cfg(unix)]
+    fn from_unix_guard(guard: UnixListenGuard) -> io::Result<BoundForwardListener> {
+        guard.listener.set_nonblocking(true)?;
+        Ok(BoundForwardListener::Unix {
+            guard,
+            wake_pair: ListenerWakePair::create()?,
+        })
+    }
+
     /// Take the bound sockets as accept sources: one per TCP address,
-    /// one for the other kinds.
+    /// one for the other kinds. The TCP sources share one wake pair.
     #[must_use]
     pub fn into_accept_sources(self) -> Vec<AcceptSource> {
         match self {
-            BoundForwardListener::Tcp(listeners) => {
-                listeners.into_iter().map(AcceptSource::Tcp).collect()
-            }
+            BoundForwardListener::Tcp {
+                listeners,
+                wake_pair,
+            } => listeners
+                .into_iter()
+                .map(|listener| AcceptSource::Tcp {
+                    listener,
+                    wake_pair: std::sync::Arc::clone(&wake_pair),
+                })
+                .collect(),
             #[cfg(unix)]
-            BoundForwardListener::Unix(listener) => vec![AcceptSource::Unix(listener)],
+            BoundForwardListener::Unix { guard, wake_pair } => {
+                vec![AcceptSource::Unix { guard, wake_pair }]
+            }
             #[cfg(windows)]
             BoundForwardListener::NamedPipe(listener) => {
                 vec![AcceptSource::NamedPipe(listener)]
@@ -784,7 +1275,8 @@ fn bind_tcp_listen_end(
         if listeners.is_empty() {
             return Err(ForwardRegisterRefusal::InvalidListenEnd);
         }
-        return Ok(BoundForwardListener::Tcp(listeners));
+        return BoundForwardListener::from_tcp_listeners(listeners)
+            .map_err(|setup_error| refuse_tcp_bind_error(&setup_error, bound_port));
     }
     if last_allocated_port != 0 {
         Err(ForwardRegisterRefusal::ListenPortTaken {
@@ -829,12 +1321,13 @@ fn bind_unix_listen_end(
     let socket_metadata = socket_path
         .symlink_metadata()
         .map_err(|_| ForwardRegisterRefusal::InvalidListenEnd)?;
-    Ok(BoundForwardListener::Unix(UnixListenGuard {
+    BoundForwardListener::from_unix_guard(UnixListenGuard {
         listener,
         socket_path,
         device: socket_metadata.dev(),
         inode: socket_metadata.ino(),
-    }))
+    })
+    .map_err(|_| ForwardRegisterRefusal::InvalidListenEnd)
 }
 
 /// Create each missing parent folder of `parent_path` at mode `0700`.
@@ -890,31 +1383,7 @@ fn bind_named_pipe_listen_end(
     Err(ForwardRegisterRefusal::EndKindNotSupported)
 }
 
-/// The address a stop waker connects to in order to wake one blocked
-/// accept. The connection it makes is dropped unopened by the waking
-/// accept thread, which sees the stop flag first.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ListenWakeAddress {
-    /// A TCP listener address.
-    Tcp(std::net::SocketAddr),
-    /// A Unix socket path. Unix only.
-    #[cfg(unix)]
-    Unix(std::path::PathBuf),
-}
-
 impl AcceptSource {
-    /// The address a stop waker connects to wake this source's accept.
-    #[must_use]
-    pub fn wake_address(&self) -> Option<ListenWakeAddress> {
-        match self {
-            AcceptSource::Tcp(listener) => listener.local_addr().ok().map(ListenWakeAddress::Tcp),
-            #[cfg(unix)]
-            AcceptSource::Unix(guard) => Some(ListenWakeAddress::Unix(guard.socket_path.clone())),
-            #[cfg(windows)]
-            AcceptSource::NamedPipe(_) => None,
-        }
-    }
-
     /// Whether a connection this source accepts must come from this
     /// machine's current user: a TCP source bound to a loopback address,
     /// or one whose address cannot be read, and a Unix source. A TCP
@@ -924,66 +1393,13 @@ impl AcceptSource {
     #[must_use]
     pub fn needs_peer_owner_check(&self) -> bool {
         match self {
-            AcceptSource::Tcp(listener) => listener
+            AcceptSource::Tcp { listener, .. } => listener
                 .local_addr()
                 .map_or(true, |socket_address| socket_address.ip().is_loopback()),
             #[cfg(unix)]
-            AcceptSource::Unix(_) => true,
+            AcceptSource::Unix { .. } => true,
             #[cfg(windows)]
             AcceptSource::NamedPipe(_) => false,
-        }
-    }
-}
-
-/// Wake the accept blocked on `wake_address` with one dummy connection,
-/// made on a thread of its own: the caller never waits on a full listen
-/// backlog. A bound wildcard address connects to the loopback address of
-/// the same family: Windows refuses a connect to an all-zero address with
-/// `WSAEADDRNOTAVAIL`. The TCP connect gives up after
-/// [`CONNECT_WAIT_DURATION`](crate::transport::CONNECT_WAIT_DURATION). A
-/// failed connect changes nothing: a listen backlog that admits no
-/// connection belongs to an accept thread that is not blocked in its
-/// accept, and that thread reads the stop in its own wait. The waking
-/// accept thread checks the stop flag before it opens anything for the
-/// dummy connection. When the thread does not start, the connect runs on
-/// the caller's thread.
-pub fn wake_listen_address(wake_address: &ListenWakeAddress) {
-    let thread_wake_address = wake_address.clone();
-    let spawn_result = std::thread::Builder::new()
-        .name("koshi-forward-wake".to_string())
-        .spawn(move || connect_wake_address(&thread_wake_address));
-    if spawn_result.is_err() {
-        connect_wake_address(wake_address);
-    }
-}
-
-/// Connect one dummy connection to `wake_address` and drop it.
-fn connect_wake_address(wake_address: &ListenWakeAddress) {
-    match wake_address {
-        ListenWakeAddress::Tcp(socket_address) => {
-            let target_address = match socket_address.ip() {
-                std::net::IpAddr::V4(ipv4_address) if ipv4_address.is_unspecified() => {
-                    std::net::SocketAddr::new(
-                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                        socket_address.port(),
-                    )
-                }
-                std::net::IpAddr::V6(ipv6_address) if ipv6_address.is_unspecified() => {
-                    std::net::SocketAddr::new(
-                        std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-                        socket_address.port(),
-                    )
-                }
-                _ => *socket_address,
-            };
-            let _ = std::net::TcpStream::connect_timeout(
-                &target_address,
-                crate::transport::CONNECT_WAIT_DURATION,
-            );
-        }
-        #[cfg(unix)]
-        ListenWakeAddress::Unix(socket_path) => {
-            let _ = std::os::unix::net::UnixStream::connect(socket_path);
         }
     }
 }
@@ -1064,11 +1480,178 @@ pub enum ForwardAcceptSnapshotOutcome {
     Ended,
 }
 
-/// Run one forward accept loop until `signal` stops: block in
-/// `accept_source`, then open one stream per accepted connection. A stop
-/// wakes the blocked accept with a dummy connection, or stops a pipe's
-/// accept. A connection the peer owner check refuses is dropped
+/// A connection an accept loop holds unopened when it leaves on a pause:
+/// accepted whole, or already split for its stream threads.
+#[derive(Debug)]
+pub enum PendingAcceptedSocket {
+    /// Accepted and peer-checked, not yet split.
+    Accepted(AcceptedForwardSocket),
+    /// Split, peer-checked, waiting for its stream to open.
+    Split(SplitStreamSocket),
+}
+
+impl PendingAcceptedSocket {
+    /// The carried form of this pending connection's socket, for a restart
+    /// carry. The socket itself stays with the holder.
+    ///
+    /// # Errors
+    /// The OS failure of duplicating the socket toward the target process.
+    pub fn get_carried_socket(&self, target_process_id: u32) -> io::Result<CarriedSocket> {
+        match self {
+            PendingAcceptedSocket::Accepted(accepted_socket) => {
+                accepted_socket.get_carried_socket(target_process_id)
+            }
+            PendingAcceptedSocket::Split(split_socket) => {
+                split_socket.get_carried_socket(target_process_id)
+            }
+        }
+    }
+
+    /// The Unix descriptor of this pending connection's socket, when it
+    /// has one.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn get_unix_descriptor(&self) -> Option<i32> {
+        match self {
+            PendingAcceptedSocket::Accepted(accepted_socket) => {
+                accepted_socket.get_unix_descriptor()
+            }
+            PendingAcceptedSocket::Split(split_socket) => split_socket.get_unix_descriptor(),
+        }
+    }
+}
+
+impl AcceptedForwardSocket {
+    /// The carried form of this socket, for a restart carry. The socket
+    /// itself stays with the holder.
+    ///
+    /// # Errors
+    /// The OS failure of duplicating the socket toward the target process.
+    pub fn get_carried_socket(&self, target_process_id: u32) -> io::Result<CarriedSocket> {
+        match self {
+            AcceptedForwardSocket::Tcp(stream) => {
+                crate::forward_stream::stream_socket::carried_socket_from_tcp_stream(
+                    stream,
+                    target_process_id,
+                )
+            }
+            #[cfg(unix)]
+            AcceptedForwardSocket::Unix(stream) => {
+                Ok(crate::forward_stream::stream_socket::carried_socket_from_unix_stream(stream))
+            }
+            #[cfg(windows)]
+            AcceptedForwardSocket::NamedPipe(stream) => {
+                crate::forward_stream::stream_socket::carried_socket_from_named_pipe_stream(
+                    stream,
+                    target_process_id,
+                )
+            }
+        }
+    }
+
+    /// The Unix descriptor of this socket, when it has one.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn get_unix_descriptor(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        match self {
+            AcceptedForwardSocket::Tcp(stream) => Some(stream.as_raw_fd()),
+            AcceptedForwardSocket::Unix(stream) => Some(stream.as_raw_fd()),
+            #[cfg(windows)]
+            AcceptedForwardSocket::NamedPipe(_) => None,
+        }
+    }
+}
+
+impl AcceptSource {
+    /// The carried form of this listener socket, for a restart carry. The
+    /// listener itself stays with the holder.
+    ///
+    /// # Errors
+    /// The OS failure of duplicating the socket toward the target process.
+    pub fn get_carried_socket(&self, _target_process_id: u32) -> io::Result<CarriedSocket> {
+        match self {
+            AcceptSource::Tcp { listener, .. } => {
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsRawFd;
+                    Ok(CarriedSocket::UnixStream {
+                        descriptor: listener.as_raw_fd(),
+                        socket_kind: CarriedSocketKind::Tcp,
+                    })
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::{AsRawSocket, AsSocket};
+                    crate::forward_stream::stream_socket::duplicate_tcp_socket_to_process(
+                        listener.as_socket().as_raw_socket(),
+                        _target_process_id,
+                    )
+                    .map(|protocol_info_bytes| CarriedSocket::WindowsTcp {
+                        protocol_info_bytes_base64:
+                            crate::forward_stream::stream_socket::encode_carried_bytes(
+                                &protocol_info_bytes,
+                            ),
+                        is_listener: true,
+                    })
+                }
+            }
+            #[cfg(unix)]
+            AcceptSource::Unix { guard, .. } => {
+                use std::os::fd::AsRawFd;
+                Ok(CarriedSocket::UnixListener {
+                    descriptor: guard.listener.as_raw_fd(),
+                    socket_path_names: socket_path_to_names(&guard.socket_path),
+                    device: guard.device,
+                    inode: guard.inode,
+                })
+            }
+            #[cfg(windows)]
+            AcceptSource::NamedPipe(listener) => Ok(CarriedSocket::WindowsPipe {
+                handle_value: crate::forward_stream::stream_socket::duplicate_handle_to_process(
+                    listener.get_current_listening_instance_handle_value(),
+                    _target_process_id,
+                )?,
+                is_listener: true,
+                pipe_name: Some(listener.get_pipe_name()),
+            }),
+            #[cfg(not(any(unix, windows)))]
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no listener socket kind on this platform",
+            )),
+        }
+    }
+
+    /// The Unix descriptor of this listener socket, when it has one.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn get_unix_descriptor(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        match self {
+            AcceptSource::Tcp { listener, .. } => Some(listener.as_raw_fd()),
+            AcceptSource::Unix { guard, .. } => Some(guard.listener.as_raw_fd()),
+            #[cfg(windows)]
+            AcceptSource::NamedPipe(_) => None,
+        }
+    }
+}
+
+/// Run one forward accept loop until `signal` stops or pauses: wait on
+/// `accept_source`, then open one stream per accepted connection. A TCP
+/// or Unix source waits for a connection or a byte on its wake pair; a
+/// stop and a pause each write one byte there. A pipe source blocks in
+/// its accept, and a stop or a pause stops that accept. A connection the
+/// peer owner check refuses is dropped
 /// ([`AcceptSource::needs_peer_owner_check`]).
+///
+/// The loop returns its `accept_source` and the pending connections
+/// still unopened when it leaves. On a stop the source comes back with
+/// no pending socket. On a pause the source comes back with every
+/// connection it accepted and held unopened, and its listen backlog
+/// holds only connections that peers made. A pipe source comes back from
+/// a pause with its accept stop cleared: a new accept loop on it waits for
+/// a caller again.
 ///
 /// For each accepted connection, `snapshot` is read after the accept, and
 /// again after every wait: the stream opens on the engine and the record
@@ -1082,62 +1665,165 @@ pub fn run_forward_accept_loop<F>(
     snapshot: F,
     accept_source: AcceptSource,
     signal: ForwardListenerSignal,
-) where
+) -> (AcceptSource, Vec<PendingAcceptedSocket>)
+where
     F: Fn() -> ForwardAcceptSnapshotOutcome,
 {
-    let _ = accept_source.set_non_blocking(false);
-    let accept_waker_id = match &accept_source {
-        #[cfg(windows)]
-        AcceptSource::NamedPipe(listener) => {
-            let pipe_listener_for_waker = listener.clone();
-            Some(signal.register_stop_waker(std::sync::Arc::new(move || {
-                pipe_listener_for_waker.stop_accepting();
-            })))
-        }
-        _ => accept_source.wake_address().map(|wake_address| {
-            signal.register_stop_waker(std::sync::Arc::new(move || {
-                wake_listen_address(&wake_address);
-            }))
-        }),
-    };
+    run_forward_accept_loop_with_pending(snapshot, accept_source, signal, Vec::new())
+}
+
+/// Run one forward accept loop, offering each socket of `pending` first,
+/// in order, exactly as if the loop had just accepted it. The returned
+/// pending sockets are the ones still unopened when the loop leaves.
+pub fn run_forward_accept_loop_with_pending<F>(
+    snapshot: F,
+    accept_source: AcceptSource,
+    signal: ForwardListenerSignal,
+    pending_sockets: Vec<PendingAcceptedSocket>,
+) -> (AcceptSource, Vec<PendingAcceptedSocket>)
+where
+    F: Fn() -> ForwardAcceptSnapshotOutcome,
+{
+    let accept_waker = accept_source.create_accept_waker();
+    let wake_waker_ids: [usize; 2] = [
+        signal.register_stop_waker(std::sync::Arc::clone(&accept_waker)),
+        signal.register_pause_waker(accept_waker),
+    ];
     let needs_peer_owner_check = accept_source.needs_peer_owner_check();
-    while !signal.is_stopped() {
+    let mut pending_sockets: std::collections::VecDeque<PendingAcceptedSocket> =
+        pending_sockets.into();
+    let loop_return = loop {
+        if signal.is_stopped() {
+            break (accept_source, Vec::new());
+        }
+        if signal.is_paused() {
+            break (
+                accept_source,
+                pending_sockets.into_iter().collect::<Vec<_>>(),
+            );
+        }
+        if let Some(pending_socket) = pending_sockets.pop_front() {
+            match offer_pending_socket(&snapshot, &signal, pending_socket) {
+                OfferPendingOutcome::Continue => continue,
+                OfferPendingOutcome::Paused(split_socket) => {
+                    pending_sockets.push_front(PendingAcceptedSocket::Split(split_socket));
+                    break (
+                        accept_source,
+                        pending_sockets.into_iter().collect::<Vec<_>>(),
+                    );
+                }
+            }
+        }
+        match accept_source.wait_for_connection_or_wake() {
+            SocketWaitOutcome::WakeReady => {
+                if !signal.is_stopped() && !signal.is_paused() {
+                    accept_source.read_wake_byte();
+                }
+                continue;
+            }
+            SocketWaitOutcome::SocketReady => {}
+            SocketWaitOutcome::Failed => continue,
+        }
         let Ok(accepted_socket) = accept_source.accept_one() else {
             continue;
         };
         if signal.is_stopped() {
-            break;
+            break (accept_source, Vec::new());
         }
         if needs_peer_owner_check && !is_accepted_peer_owned_by_current_user(&accepted_socket) {
             continue;
         }
+        if signal.is_paused() {
+            break (
+                accept_source,
+                vec![PendingAcceptedSocket::Accepted(accepted_socket)],
+            );
+        }
         let Ok(split_socket) = split_stream_socket(StreamSocket::from(accepted_socket)) else {
             continue;
         };
-        open_accepted_stream(&snapshot, &signal, split_socket);
+        if let OpenAcceptedOutcome::Paused(split_socket) =
+            open_accepted_stream(&snapshot, &signal, split_socket)
+        {
+            break (
+                accept_source,
+                vec![PendingAcceptedSocket::Split(split_socket)],
+            );
+        }
+    };
+    for wake_waker_id in wake_waker_ids {
+        signal.remove_waker(wake_waker_id);
     }
-    if let Some(accept_waker_id) = accept_waker_id {
-        signal.remove_waker(accept_waker_id);
+    if !signal.is_stopped() {
+        loop_return.0.clear_pause_stop();
     }
+    loop_return
+}
+
+/// What offering one pending connection ended with.
+enum OfferPendingOutcome {
+    /// The connection opened, was dropped, or the listener ended.
+    Continue,
+    /// A pause arrived while it waited; its split socket comes back.
+    Paused(SplitStreamSocket),
+}
+
+/// Offer one pending connection, which passed the peer owner check when
+/// it was accepted: split it when it is whole, then open its stream.
+fn offer_pending_socket<F>(
+    snapshot: &F,
+    signal: &ForwardListenerSignal,
+    pending_socket: PendingAcceptedSocket,
+) -> OfferPendingOutcome
+where
+    F: Fn() -> ForwardAcceptSnapshotOutcome,
+{
+    let split_socket = match pending_socket {
+        PendingAcceptedSocket::Split(split_socket) => split_socket,
+        PendingAcceptedSocket::Accepted(accepted_socket) => {
+            match split_stream_socket(StreamSocket::from(accepted_socket)) {
+                Ok(split_socket) => split_socket,
+                Err(_) => return OfferPendingOutcome::Continue,
+            }
+        }
+    };
+    match open_accepted_stream(snapshot, signal, split_socket) {
+        OpenAcceptedOutcome::Finished => OfferPendingOutcome::Continue,
+        OpenAcceptedOutcome::Paused(split_socket) => OfferPendingOutcome::Paused(split_socket),
+    }
+}
+
+/// What opening one accepted connection ended with.
+enum OpenAcceptedOutcome {
+    /// The stream opened, was refused at the limit, or the listener ended.
+    Finished,
+    /// A pause arrived while it waited for its stream; the split socket
+    /// comes back unopened.
+    Paused(SplitStreamSocket),
 }
 
 /// Open one stream for an accepted connection, waiting while it cannot
 /// open yet. Returns once the stream opened, the engine refused it at its
-/// stream limit, the listener ended, or the signal stopped.
+/// stream limit, the listener ended, the signal stopped, or a pause
+/// arrived with the socket unopened.
 fn open_accepted_stream<F>(
     snapshot: &F,
     signal: &ForwardListenerSignal,
     mut split_socket: SplitStreamSocket,
-) where
+) -> OpenAcceptedOutcome
+where
     F: Fn() -> ForwardAcceptSnapshotOutcome,
 {
     loop {
         let seen_signal_change_count = signal.get_change_count();
         if signal.is_stopped() {
-            return;
+            return OpenAcceptedOutcome::Finished;
+        }
+        if signal.is_paused() {
+            return OpenAcceptedOutcome::Paused(split_socket);
         }
         let forward_snapshot = match snapshot() {
-            ForwardAcceptSnapshotOutcome::Ended => return,
+            ForwardAcceptSnapshotOutcome::Ended => return OpenAcceptedOutcome::Finished,
             ForwardAcceptSnapshotOutcome::NoEngine => {
                 signal.wait_for_change(seen_signal_change_count);
                 continue;
@@ -1157,7 +1843,9 @@ fn open_accepted_stream<F>(
             .engine
             .open_stream(split_socket, forward_id)
         {
-            Ok(_) | Err(StreamOpenRefusal::StreamLimitReached) => return,
+            Ok(_) | Err(StreamOpenRefusal::StreamLimitReached) => {
+                return OpenAcceptedOutcome::Finished;
+            }
             Err(StreamOpenRefusal::NotReady {
                 split_socket: returned_split_socket,
                 change_count,

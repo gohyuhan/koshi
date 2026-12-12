@@ -18,7 +18,8 @@ fn build_away_entry(
         grant_token_hash: grant_token_hash.to_string(),
         current_resume_token_hash: current_resume_token_hash.to_string(),
         previous_resume_token_hash: previous_resume_token_hash.map(str::to_string),
-        engine: ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end),
+        engine: ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+            .expect("the engine wake sockets create"),
         went_away_at,
     }
 }
@@ -255,7 +256,8 @@ fn loopback_listen_end(port: u16) -> ForwardListenEnd {
 #[test]
 fn a_registered_forward_lists_in_its_grant_only() {
     let mut registry = ForwardRecordRegistry::new();
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
     let answer = registry.register_forward(
         "grant-a",
         &engine,
@@ -293,7 +295,8 @@ fn a_registered_forward_lists_in_its_grant_only() {
 #[test]
 fn registering_the_same_listen_end_takes_the_own_record_over() {
     let mut registry = ForwardRecordRegistry::new();
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
     registry.register_forward(
         "grant-a",
         &engine,
@@ -335,8 +338,11 @@ fn registering_the_same_listen_end_takes_the_own_record_over() {
 #[test]
 fn an_away_record_is_taken_over_by_the_same_grant_newest_first() {
     let mut registry = ForwardRecordRegistry::new();
-    let first_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
-    let second_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let first_engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
+    let second_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+            .expect("the engine wake sockets create");
     registry.register_forward(
         "grant-a",
         &first_engine,
@@ -362,7 +368,8 @@ fn an_away_record_is_taken_over_by_the_same_grant_newest_first() {
     let went_away_at = Instant::now();
     registry.mark_engine_away(&first_engine, went_away_at);
     registry.mark_engine_away(&second_engine, went_away_at + Duration::from_secs(60));
-    let third_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let third_engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
     let answer = registry.register_forward(
         "grant-a",
         &third_engine,
@@ -389,7 +396,8 @@ fn an_away_record_is_taken_over_by_the_same_grant_newest_first() {
 #[test]
 fn another_grants_registration_never_takes_a_record_over() {
     let mut registry = ForwardRecordRegistry::new();
-    let first_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let first_engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
     let first_answer = registry.register_forward(
         "grant-a",
         &first_engine,
@@ -403,7 +411,9 @@ fn another_grants_registration_never_takes_a_record_over() {
         panic!("the first registration stands");
     };
     registry.mark_engine_away(&first_engine, Instant::now());
-    let second_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let second_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+            .expect("the engine wake sockets create");
     let second_answer = registry.register_forward(
         "grant-b",
         &second_engine,
@@ -427,7 +437,8 @@ fn another_grants_registration_never_takes_a_record_over() {
 #[test]
 fn an_explicit_bind_without_a_whole_machine_grant_is_refused() {
     let mut registry = ForwardRecordRegistry::new();
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
     let answer = registry.register_forward(
         "grant-a",
         &engine,
@@ -452,7 +463,8 @@ fn an_explicit_bind_without_a_whole_machine_grant_is_refused() {
 #[test]
 fn an_away_record_ends_at_the_away_limit() {
     let mut registry = ForwardRecordRegistry::new_with_away_limit_duration(Duration::from_secs(10));
-    let engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
     registry.register_forward(
         "grant-a",
         &engine,
@@ -486,8 +498,11 @@ fn an_away_record_ends_at_the_away_limit() {
 #[test]
 fn closing_forwards_ends_only_visible_records() {
     let mut registry = ForwardRecordRegistry::new();
-    let first_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
-    let second_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let first_engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
+    let second_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+            .expect("the engine wake sockets create");
     registry.register_forward(
         "grant-a",
         &first_engine,
@@ -533,8 +548,11 @@ fn closing_forwards_ends_only_visible_records() {
 #[test]
 fn ending_an_engines_records_removes_only_its_records() {
     let mut registry = ForwardRecordRegistry::new();
-    let first_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
-    let second_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let first_engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
+    let second_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+            .expect("the engine wake sockets create");
     registry.register_forward(
         "grant-a",
         &first_engine,
@@ -564,8 +582,11 @@ fn ending_an_engines_records_removes_only_its_records() {
 #[test]
 fn a_listed_row_is_marked_carried_only_for_the_engine_that_carries_it() {
     let mut registry = ForwardRecordRegistry::new();
-    let first_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
-    let second_engine = ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+    let first_engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+        .expect("the engine wake sockets create");
+    let second_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+            .expect("the engine wake sockets create");
     registry.register_forward(
         "grant-a",
         &first_engine,
@@ -598,4 +619,75 @@ fn a_listed_row_is_marked_carried_only_for_the_engine_that_carries_it() {
         .map(|row| (row.forward_id, row.is_carried_by_this_connection))
         .collect();
     assert_eq!(control_plane_flags, vec![(1, false), (2, false)]);
+}
+
+#[test]
+fn carry_snapshots_report_exact_record_and_away_fields() {
+    use super::*;
+    use std::time::Instant;
+
+    let mut forward_records = ForwardRecordRegistry::new();
+    let away_engine = koshi_ipc::forward_stream::ForwardStreamEngine::try_new(
+        koshi_ipc::forward_stream::ForwardStreamRole::Router,
+        koshi_ipc::forward_stream::connect_forward_end,
+    )
+    .expect("the engine wake sockets create");
+    let answer = forward_records.register_forward(
+        "a-grant-hash",
+        &away_engine,
+        true,
+        ForwardControlAskRequest::Register {
+            direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+            listen_end: koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 0,
+            },
+            connect_end: koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 5432,
+            },
+        },
+    );
+    assert_eq!(
+        answer,
+        ForwardControlAnswer::Registered {
+            forward_id: 1,
+            bound_listen_end: koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 0,
+            },
+        }
+    );
+    let away_at = Instant::now();
+    forward_records.mark_engine_away(&away_engine, away_at);
+    let snapshots = forward_records.list_records_for_carrying(away_at + Duration::from_secs(3600));
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].forward_id, 1);
+    assert_eq!(snapshots[0].grant_token_hash, "a-grant-hash");
+    assert_eq!(snapshots[0].away_elapsed_ms, 3_600_000);
+    assert!(snapshots[0].carrier_engine == away_engine);
+    assert_eq!(forward_records.get_next_forward_id(), 2);
+    let carried_router_listeners = forward_records.list_carried_router_listeners(
+        std::process::id(),
+        &std::collections::HashSet::from([1_u64]),
+    );
+    assert!(carried_router_listeners.listeners.is_empty());
+    assert!(carried_router_listeners.abandoned_sockets.is_empty());
+
+    let mut forward_registry = ForwardConnectionRegistry::new();
+    forward_registry.insert_away_connection(crate::forward_service::AwayForwardConnection {
+        grant_token_hash: "a-grant-hash".to_string(),
+        current_resume_token_hash: "aa-current".to_string(),
+        previous_resume_token_hash: Some("aa-previous".to_string()),
+        engine: away_engine.clone(),
+        went_away_at: away_at,
+    });
+    let away_snapshots = forward_registry.list_away_connections();
+    assert_eq!(away_snapshots.len(), 1);
+    assert_eq!(away_snapshots[0].current_resume_token_hash, "aa-current");
+    assert_eq!(
+        away_snapshots[0].previous_resume_token_hash.as_deref(),
+        Some("aa-previous")
+    );
+    assert_eq!(away_snapshots[0].went_away_at, away_at);
 }

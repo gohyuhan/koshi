@@ -1218,9 +1218,9 @@ fn serve_forward_hello(
         forward_return,
         admission_deadline,
     } = forward_hello_opening;
-    let peer_stream_resume_counts = forward_return
+    let peer_stream_resume = forward_return
         .as_ref()
-        .map(|forward_return| forward_return.stream_resume_counts.clone())
+        .map(|forward_return| forward_return.stream_resume.clone())
         .unwrap_or_default();
     let Some(agreed_remote_protocol_version) = compute_agreed_protocol_version(
         minimum_remote_version,
@@ -1293,10 +1293,10 @@ fn serve_forward_hello(
     );
     let resumed_streams = if has_matching_resume_entry {
         let resume_outcome = forward_engine
-            .prepare_resume(claimed_link_generation, &peer_stream_resume_counts)
-            .and_then(|()| forward_engine.take_stream_resume_counts(claimed_link_generation));
+            .prepare_resume(claimed_link_generation, &peer_stream_resume)
+            .and_then(|()| forward_engine.take_stream_resume(claimed_link_generation));
         match resume_outcome {
-            Ok(own_stream_resume_counts) => Some(own_stream_resume_counts),
+            Ok(own_stream_resume) => Some(own_stream_resume),
             Err(_) => {
                 report_forward_connection_ended(
                     dispatcher_events_sender,

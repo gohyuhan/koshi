@@ -115,6 +115,7 @@ use widestring::{U16CStr, U16CString};
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, LocalFree, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
     ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_FAILED,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
@@ -130,7 +131,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
-    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Pipes::{
@@ -139,7 +140,8 @@ use windows_sys::Win32::System::Pipes::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, QueueUserAPC,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenEventW, OpenProcess, OpenProcessToken,
+    QueueUserAPC, SetEvent, WaitForMultipleObjects, WaitForSingleObject, EVENT_MODIFY_STATE,
     PROCESS_QUERY_LIMITED_INFORMATION, THREAD_SET_CONTEXT,
 };
 #[cfg(windows)]
@@ -331,6 +333,53 @@ impl NamedPipeListener {
         })
     }
 
+    /// A listener whose next-caller instance is `carried_instance`, a pipe
+    /// instance handle duplicated into this process from the process that
+    /// created the pipe at `socket_address` (the part after `\\.\pipe\`).
+    /// The first [`accept`](Self::accept) hands that instance out and
+    /// creates the next one with this account's access, as a bound listener
+    /// does.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::InvalidInput`] when `socket_address` holds a NUL
+    /// character. Otherwise the failure of building this account's access
+    /// descriptor.
+    pub(crate) fn from_carried_instance(
+        carried_instance: OwnedHandle,
+        socket_address: &str,
+    ) -> io::Result<NamedPipeListener> {
+        let pipe_path = format_pipe_path(socket_address)?;
+        let access =
+            build_pipe_access().map_err(|ipc_error| io::Error::other(ipc_error.to_string()))?;
+        Ok(NamedPipeListener {
+            pipe_path,
+            access,
+            listening_instance: Mutex::new(carried_instance),
+            accept_state: Mutex::new(PipeAcceptState::default()),
+        })
+    }
+
+    /// The pipe name this listener serves: the part of its path after
+    /// `\\.\pipe\`.
+    #[must_use]
+    pub(crate) fn get_pipe_name(&self) -> String {
+        let pipe_path_text = self.pipe_path.to_string_lossy();
+        match pipe_path_text.strip_prefix(r"\\.\pipe\") {
+            Some(pipe_name) => pipe_name.to_string(),
+            None => pipe_path_text.to_string(),
+        }
+    }
+
+    /// The handle value of the instance the next caller opens now.
+    #[must_use]
+    pub(crate) fn get_current_listening_instance_handle_value(&self) -> u64 {
+        let listening_instance = self
+            .listening_instance
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        listening_instance.as_raw_handle() as u64
+    }
+
     /// Stop accepting: every accept from now on fails with
     /// `ERROR_OPERATION_ABORTED`. The pending connect an accept thread
     /// waits on is cancelled, and a connect an accept registers after
@@ -352,6 +401,16 @@ impl NamedPipeListener {
                 CancelIoEx(pending_connect.instance_handle, pending_connect.overlapped);
             }
         }
+    }
+
+    /// Clear a stop asked for with [`stop_accepting`](Self::stop_accepting):
+    /// the next accept waits for a caller again. The caller holds that no
+    /// accept runs on this listener.
+    pub(crate) fn clear_accept_stop(&self) {
+        self.accept_state
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .is_stopped = false;
     }
 
     /// Block until a caller opens the listening instance. Then wrap a second
@@ -1979,6 +2038,24 @@ fn run_pipe_step_canceller(shared_step_watch: &(Mutex<PipeStepWatch>, Condvar)) 
     }
 }
 
+/// What one pausable pipe step reports when it ends
+/// ([`PipeDirectionWatch::run_pausable_pipe_step`]).
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) enum PausablePipeStepOutcome {
+    /// The step finished: this many bytes moved, from the overlapped
+    /// result. Zero on a read means the end of the stream.
+    Completed(usize),
+    /// A pause cancelled the step after it moved this many bytes, from
+    /// the overlapped result. More than zero.
+    MovedBeforePause(usize),
+    /// A pause cancelled the step while it waited, or the direction stood
+    /// paused before the step started: no byte moved.
+    PausedWhileWaiting,
+    /// The step failed with this error.
+    Failed(io::Error),
+}
+
 /// One direction of a named pipe, its reads or its writes, shared by every
 /// handle that runs a step in that direction or closes it. The read
 /// direction is shared by the [`Connection`], the reading half it splits into,
@@ -2011,6 +2088,10 @@ pub(crate) struct PipeDirectionWatch {
 struct PipeDirectionState {
     /// Set by [`PipeDirectionWatch::close_direction`]; never cleared.
     is_direction_closed: bool,
+    /// Set by [`PipeDirectionWatch::pause_direction`]; never cleared. A
+    /// paused watch belongs to a process image that is ending or has
+    /// handed its socket over; no step runs on it again.
+    is_direction_paused: bool,
     /// What cancels the step that runs on the pipe in this direction, or
     /// `None` while no step runs.
     running_step: Option<PipeStepTarget>,
@@ -2057,6 +2138,64 @@ impl PipeDirectionWatch {
             return build_closed_outcome();
         }
         step_outcome
+    }
+
+    /// Pause the direction, and return at once. A step that runs is cancelled
+    /// on its own thread ([`queue_pipe_step_cancel`]); the step reports the
+    /// bytes it moved before the cancel through
+    /// [`PausablePipeStepOutcome::MovedBeforePause`] when it ran through
+    /// [`run_pausable_pipe_step`](Self::run_pausable_pipe_step), never the
+    /// closed outcome. A step in the other direction keeps running until
+    /// its own pause.
+    pub(crate) fn pause_direction(&self) {
+        let mut direction_state = self.lock_direction_state();
+        direction_state.is_direction_paused = true;
+        if let Some(running_step) = direction_state.running_step {
+            queue_pipe_step_cancel(running_step);
+        }
+    }
+
+    /// Whether [`pause_direction`](Self::pause_direction) ran.
+    #[must_use]
+    pub(crate) fn is_direction_paused(&self) -> bool {
+        self.lock_direction_state().is_direction_paused
+    }
+
+    /// Run `run_step`, one pausable read or write on the pipe, and return
+    /// the outcome the step itself reports. A direction closed before the
+    /// step starts gives `build_closed_outcome()` and runs no step. A step
+    /// that completed before a pause reports its full count through
+    /// [`PausablePipeStepOutcome::Completed`].
+    ///
+    /// # Errors
+    /// The failure of recording the step ([`start_pipe_step`]).
+    pub(crate) fn run_pausable_pipe_step(
+        &self,
+        run_step: impl FnOnce() -> PausablePipeStepOutcome,
+        build_closed_outcome: impl Fn() -> PausablePipeStepOutcome,
+    ) -> io::Result<PausablePipeStepOutcome> {
+        let pipe_step_guard = {
+            let mut direction_state = self.lock_direction_state();
+            if direction_state.is_direction_closed {
+                return Ok(build_closed_outcome());
+            }
+            if direction_state.is_direction_paused {
+                return Ok(PausablePipeStepOutcome::PausedWhileWaiting);
+            }
+            let pipe_step_guard = start_pipe_step(self.pipe_handle)?;
+            direction_state.running_step = Some(pipe_step_guard.pipe_step_target);
+            pipe_step_guard
+        };
+        let step_outcome = run_step();
+        let mut direction_state = self.lock_direction_state();
+        direction_state.running_step = None;
+        let is_direction_closed = direction_state.is_direction_closed;
+        drop(direction_state);
+        drop(pipe_step_guard);
+        if is_direction_closed {
+            return Ok(build_closed_outcome());
+        }
+        Ok(step_outcome)
     }
 
     /// Close the direction, and return at once. A step that runs is cancelled
@@ -3201,19 +3340,146 @@ unsafe fn get_owner_sid_from_token_buffer(token_buffer: &[u64]) -> PSID {
     unsafe { (*token_buffer.as_ptr().cast::<TOKEN_OWNER>()).Owner }
 }
 
-/// Build the security descriptor of a pipe this process creates, from
-/// Windows' [security descriptor string format][sddl]: this process's user
-/// owns the pipe (`O:`) and has every right on it (`FA`), and no one else has
-/// any access.
-///
-/// Example: for the user `S-1-5-21-1-2-3-1001` the text is
-/// `O:S-1-5-21-1-2-3-1001D:(A;;FA;;;S-1-5-21-1-2-3-1001)`.
+/// Wrap `pipe_handle`, a connected pipe instance handle duplicated into
+/// this process, as a byte-mode local socket stream.
 ///
 /// # Errors
-/// The failure of reading this process's user, or of parsing the text.
+/// The failure of impersonating the anonymous logon token, or of wrapping
+/// the handle.
+#[cfg(windows)]
+pub(crate) fn wrap_carried_pipe_handle(
+    pipe_handle: OwnedHandle,
+) -> io::Result<interprocess::local_socket::Stream> {
+    wrap_pipe_handle(pipe_handle)
+}
+
+/// Create the named event `event_name`, signalled by
+/// [`signal_named_event`], with a security descriptor that admits this
+/// account alone.
 ///
-/// [sddl]:
-/// https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format
+/// # Errors
+/// [`io::ErrorKind::InvalidInput`] when `event_name` holds a NUL character.
+/// Otherwise the failure of building this account's access descriptor, or
+/// of creating the event.
+#[cfg(windows)]
+pub fn create_named_event_for_current_user(event_name: &str) -> io::Result<OwnedHandle> {
+    let event_name_wide = U16CString::from_str(event_name).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the event name holds a NUL character",
+        )
+    })?;
+    let access =
+        build_pipe_access().map_err(|ipc_error| io::Error::other(ipc_error.to_string()))?;
+    let security_attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+            .expect("SECURITY_ATTRIBUTES is a few bytes long"),
+        lpSecurityDescriptor: access.as_sd().cast_mut(),
+        bInheritHandle: 0,
+    };
+    // SAFETY: `security_attributes` and the descriptor it names live for the
+    // call, and `event_name_wide` is NUL-terminated. Manual reset, first
+    // state nonsignalled.
+    let event_handle =
+        unsafe { CreateEventW(&security_attributes, 1, 0, event_name_wide.as_ptr()) };
+    if event_handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `CreateEventW` succeeded, so the handle is open and owned by
+    // nothing else.
+    Ok(unsafe { OwnedHandle::from_raw_handle(event_handle) })
+}
+
+/// Signal the named event `event_name`.
+///
+/// # Errors
+/// [`io::ErrorKind::InvalidInput`] when `event_name` holds a NUL character.
+/// Otherwise the failure of opening or signalling the event, such as the
+/// event not existing.
+#[cfg(windows)]
+pub fn signal_named_event(event_name: &str) -> io::Result<()> {
+    let event_name_wide = U16CString::from_str(event_name).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the event name holds a NUL character",
+        )
+    })?;
+    // SAFETY: `event_name_wide` is NUL-terminated; no inheritance is asked.
+    let event_handle = unsafe {
+        OpenEventW(
+            EVENT_MODIFY_STATE | SYNCHRONIZE,
+            0,
+            event_name_wide.as_ptr(),
+        )
+    };
+    if event_handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `OpenEventW` succeeded, so the handle is open and owned by
+    // nothing else; it closes when the guard drops.
+    let event_handle = unsafe { OwnedHandle::from_raw_handle(event_handle) };
+    // SAFETY: the event handle is open.
+    if unsafe { SetEvent(event_handle.as_raw_handle()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Open the process `process_id` with the right to wait for its exit. The
+/// open handle keeps `process_id` from naming another process until it
+/// closes.
+///
+/// # Errors
+/// The failure of `OpenProcess`, such as `ERROR_INVALID_PARAMETER` when
+/// no process has the id.
+#[cfg(windows)]
+pub fn open_process_for_exit_wait(process_id: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: `OpenProcess` takes its arguments by value and reads no
+    // memory.
+    let process_handle = unsafe { OpenProcess(SYNCHRONIZE, 0, process_id) };
+    if process_handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `OpenProcess` succeeded, so the handle is open and owned by
+    // nothing else; it closes when the guard drops.
+    Ok(unsafe { OwnedHandle::from_raw_handle(process_handle) })
+}
+
+/// Wait until the process `process_handle` names exits, with no time
+/// limit. A process that exited already returns at once.
+///
+/// # Errors
+/// The failure of the wait.
+#[cfg(windows)]
+pub fn wait_for_process_exit(process_handle: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: `process_handle` is open for the call.
+    let wait_outcome = unsafe { WaitForSingleObject(process_handle.as_raw_handle(), u32::MAX) };
+    if wait_outcome == WAIT_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Wait until the event `event_handle` is signalled or the process
+/// `process_id` exits, with no time limit. Either wake returns.
+///
+/// # Errors
+/// The failure of opening the process, or of the wait.
+#[cfg(windows)]
+pub fn wait_for_event_or_process_exit(
+    event_handle: &OwnedHandle,
+    process_id: u32,
+) -> io::Result<()> {
+    let process_handle = open_process_for_exit_wait(process_id)?;
+    let wait_handles = [event_handle.as_raw_handle(), process_handle.as_raw_handle()];
+    // SAFETY: `wait_handles` holds two open handles that live for the call.
+    let wait_outcome = unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, u32::MAX) };
+    if wait_outcome == WAIT_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Bind one named pipe listener that admits the current user's
 /// account alone, for a forward listen end.
 ///
@@ -3227,6 +3493,19 @@ pub(crate) fn bind_forward_pipe_listener(pipe_name: &str) -> io::Result<NamedPip
     NamedPipeListener::bind(pipe_name, access)
 }
 
+/// Build the security descriptor of a pipe this process creates, from
+/// Windows' [security descriptor string format][sddl]: this process's user
+/// owns the pipe (`O:`) and has every right on it (`FA`), and no one else has
+/// any access.
+///
+/// Example: for the user `S-1-5-21-1-2-3-1001` the text is
+/// `O:S-1-5-21-1-2-3-1001D:(A;;FA;;;S-1-5-21-1-2-3-1001)`.
+///
+/// # Errors
+/// The failure of reading this process's user, or of parsing the text.
+///
+/// [sddl]:
+/// https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format
 #[cfg(windows)]
 fn build_pipe_access() -> Result<SecurityDescriptor, IpcError> {
     // SAFETY: `GetCurrentProcess` takes no arguments and gives a pseudo

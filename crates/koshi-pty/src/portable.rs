@@ -291,44 +291,6 @@ fn resize_terminal(terminal_fd: &std::os::fd::OwnedFd, pty_size: PtySize) -> std
     }
 }
 
-/// Set or clear the close-on-exec flag on a pane's terminal descriptor.
-///
-/// `should_close_on_exec = false` keeps the descriptor open across this process
-/// replacing its own image; `should_close_on_exec = true` closes it in every
-/// child spawned afterwards. Every other descriptor flag is left as it was.
-///
-/// # Errors
-/// Returns the OS error if the descriptor's flags cannot be read or written.
-#[cfg(unix)]
-pub fn set_terminal_cloexec(
-    terminal_file_descriptor: std::os::fd::RawFd,
-    should_close_on_exec: bool,
-) -> std::io::Result<()> {
-    // SAFETY: `F_GETFD` reads no memory, and a descriptor that is not open
-    // gives `-1`.
-    let descriptor_flags = unsafe { libc::fcntl(terminal_file_descriptor, libc::F_GETFD) };
-    if descriptor_flags < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let desired_descriptor_flags = if should_close_on_exec {
-        descriptor_flags | libc::FD_CLOEXEC
-    } else {
-        descriptor_flags & !libc::FD_CLOEXEC
-    };
-    // SAFETY: `F_SETFD` takes the flags by value and reads no memory.
-    if unsafe {
-        libc::fcntl(
-            terminal_file_descriptor,
-            libc::F_SETFD,
-            desired_descriptor_flags,
-        )
-    } < 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 // Apple's own `ptsname_r`, declared here. `libc` 0.2.189 declares this call
 // for the Linux-like targets, FreeBSD, NetBSD, Fuchsia, Hurd, Cygwin, QNX and
 // illumos, and for no Apple target. macOS ships it in libSystem from 10.13.4

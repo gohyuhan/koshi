@@ -151,12 +151,18 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 ///
 /// - `ForwardHello` opens a forward connection: it names the remote
 ///   protocol versions, a forward credential, and, on a return dial, the
-///   resume token of the last `ForwardAdmitted` with the written byte
-///   count of each stream the client still holds.
+///   resume token of the last `ForwardAdmitted` with the client's stream
+///   resume: the written and received byte counts of each stream the
+///   client still holds, whether that stream stands open, and the highest
+///   router stream id the client has seen.
 /// - `ForwardAdmitted` answers a `ForwardHello`: it carries the settled
 ///   remote protocol version, a new resume token, and, when the router took
-///   a returning connection back, the written byte count of each stream it
-///   still holds.
+///   a returning connection back, the router's stream resume in the same
+///   shape, with the highest viewer stream id it has seen.
+/// - A stream open the other side has not answered stays across a dropped
+///   link. A return opens it when the other side lists it as open, and
+///   sends its open again when its id is above the highest id the other
+///   side has seen.
 /// - The frames a forward connection carries after its `ForwardAdmitted`:
 ///   stream open, opened, and refusal frames, window grants, end-of-input
 ///   and reset frames, data frames, and the viewer's `Goodbye`.
@@ -393,6 +399,22 @@ pub const PROGRAM_FILE_FORMAT: Surface = Surface {
     released_version: Some(1),
 };
 
+/// The router resume file: the state a router writes in the runtime
+/// directory before it replaces its own process image, and the next image
+/// reads back. It holds every forward record, every open forward stream
+/// with its byte counts and kept bytes, and every router listener socket,
+/// each socket named by a carried descriptor or duplicated handle.
+///
+/// No release before this one carries this file: a router of an older
+/// release holds no forward connection, so its restart into this build
+/// carries nothing and writes no record.
+pub const ROUTER_RESUME_FORMAT: Surface = Surface {
+    surface_name: "router resume file format",
+    minimum_version: 1,
+    maximum_version: 1,
+    released_version: None,
+};
+
 /// Every versioned surface this build carries. A surface absent from this list
 /// is not checked against the cadence rule.
 pub const SURFACES: &[Surface] = &[
@@ -409,6 +431,7 @@ pub const SURFACES: &[Surface] = &[
     CONFIG_SCHEMA,
     ENDPOINT_FILE_FORMAT,
     PROGRAM_FILE_FORMAT,
+    ROUTER_RESUME_FORMAT,
 ];
 
 impl Surface {

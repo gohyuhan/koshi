@@ -20,26 +20,32 @@ use koshi_core::forward::{
     ForwardConnectEnd, ForwardDirection, ForwardListenEnd, ForwardRecordState,
 };
 use koshi_core::ids::SessionId;
+use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::protocol::{ConnectionToken, IpcResponse, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::remote_wire::{
     ForwardCredential, RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION,
     REMOTE_PROTOCOL_VERSION,
 };
-use koshi_ipc::router::{RouterRequestKind, RouterResult, SessionSelector};
+use koshi_ipc::router::{
+    resolve_router_endpoint_path, RouterRequestKind, RouterResult, SessionSelector,
+};
 use koshi_ipc::tls::connect_tls_stream;
 use koshi_ipc::transport::{build_frame_halves, Connection};
 use koshi_link::forward_client::carrier::AttachedForwardCarrier;
 use koshi_link::forward_client::listener::StartForwardError;
+use sha2::{Digest, Sha256};
+
 use koshi_link::forward_client::{
     dial_forward_connection, ForwardConnection, ForwardDialError, ForwardReturnOutcome,
 };
 use koshi_link::remote_client::{attach_remote_session, RemoteLink};
 
 use common::{
-    build_koshi_command_under_home, build_short_test_directory, create_session,
-    resolve_runtime_directory_under_home, send_router_request, start_router_with_remote_access,
-    write_saved_server_store, RunningRouter, RunningSessions,
+    build_koshi_command_under_home, build_short_test_directory, connect_to_router,
+    copy_koshi_binary, create_session, resolve_runtime_directory_under_home, send_router_request,
+    start_router_from_binary, start_router_with_remote_access, write_saved_server_store,
+    write_test_config, RunningRouter, RunningSessions, WAIT_DURATION,
 };
 
 /// How long a dial in this test may take.
@@ -1608,4 +1614,279 @@ fn a_record_the_router_ends_stops_the_carriers_local_listener() {
         .list_forwards(grant_credential(&granted_token))
         .expect("list the forwards")
         .is_empty());
+}
+
+/// Start an echo server that counts the bytes it received.
+fn start_counting_echo_server() -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the echo server");
+    let echo_port = listener.local_addr().expect("the echo address").port();
+    let received_byte_count = Arc::new(AtomicUsize::new(0));
+    let received_for_thread = Arc::clone(&received_byte_count);
+    std::thread::spawn(move || {
+        for accepted_stream in listener.incoming() {
+            let Ok(mut echo_stream) = accepted_stream else {
+                continue;
+            };
+            let received_for_connection = Arc::clone(&received_for_thread);
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 64 * 1024];
+                loop {
+                    match echo_stream.read(&mut buffer) {
+                        Ok(0) => return,
+                        Ok(read_byte_count) => {
+                            received_for_connection.fetch_add(read_byte_count, Ordering::SeqCst);
+                            if echo_stream.write_all(&buffer[..read_byte_count]).is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+        }
+    });
+    (echo_port, received_byte_count)
+}
+
+/// Start a forward test session whose router runs a copied binary, so a
+/// restart request execs the copy and replaces the router image for real.
+fn start_forward_test_session_from_copied_binary() -> (ForwardTestSession, std::path::PathBuf) {
+    let server_home_directory = build_short_test_directory();
+    let runtime_directory = resolve_runtime_directory_under_home(server_home_directory.path());
+    let binary_path = copy_koshi_binary(server_home_directory.path());
+    let mut last_router_result = None;
+    for _attempt_index in 0..8 {
+        let remote_listen_port = TcpListener::bind("127.0.0.1:0")
+            .expect("a free loopback port")
+            .local_addr()
+            .expect("the free port's address can be read")
+            .port();
+        write_test_config(
+            server_home_directory.path(),
+            &format!(
+                "version 2\n\
+                 remote-listen \"127.0.0.1:{remote_listen_port}\"\n"
+            ),
+        );
+        let router = start_router_from_binary(
+            &binary_path,
+            server_home_directory.path(),
+            &runtime_directory,
+        );
+        let mut router_connection = connect_to_router(&runtime_directory);
+        match send_router_request(&mut router_connection, RouterRequestKind::EnableRemote) {
+            RouterResult::RemoteEnabled {
+                remote_listen_address,
+                certificate_fingerprint,
+            } => {
+                let created_session = create_session(&mut router_connection);
+                let session_id = created_session.session_id;
+                return (
+                    ForwardTestSession {
+                        _server_home_directory: server_home_directory,
+                        _router: router,
+                        router_connection,
+                        _session_processes: RunningSessions {
+                            runtime_directory,
+                            session_addresses: vec![created_session],
+                        },
+                        listener_address: remote_listen_address,
+                        certificate_fingerprint,
+                        session_id,
+                    },
+                    binary_path,
+                );
+            }
+            router_result => last_router_result = Some(router_result),
+        }
+    }
+    panic!(
+        "remote access was not switched on in 8 tries; the last answer was {last_router_result:?}"
+    );
+}
+
+#[test]
+fn a_stream_through_a_local_forward_survives_a_router_restart() {
+    let (mut test_session, _binary_path) = start_forward_test_session_from_copied_binary();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let (echo_port, server_received_byte_count) = start_counting_echo_server();
+    let carrier = build_test_carrier(
+        &test_session,
+        &granted_token,
+        test_session.listener_address.to_string(),
+    );
+    let registered_forward = carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    let ForwardListenEnd::Tcp {
+        port: bound_port, ..
+    } = registered_forward.bound_listen_end
+    else {
+        panic!("a loopback listen end fills its port");
+    };
+    let forward_rows_before = carrier
+        .list_forwards(grant_credential(&granted_token))
+        .expect("list before the restart");
+    let forward_ids_before: Vec<u64> = forward_rows_before
+        .iter()
+        .map(|row| row.forward_id)
+        .collect();
+    assert_eq!(forward_ids_before, vec![registered_forward.forward_id]);
+
+    let transfer_byte_count: usize = 64 * 1024 * 1024;
+    let pattern_bytes: Vec<u8> = (0..transfer_byte_count)
+        .map(|index| ((index as u32).wrapping_mul(31).wrapping_add(7) % 251) as u8)
+        .collect();
+    let query_bytes: &[u8] = b"after-the-restart-query";
+    let client_stream =
+        TcpStream::connect(("127.0.0.1", bound_port)).expect("connect to the viewer listener");
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(180)))
+        .expect("set the read timeout");
+    let reader_stream = client_stream
+        .try_clone()
+        .expect("clone the client stream for the reader");
+    let reader_thread = std::thread::spawn(move || {
+        let mut stream = reader_stream;
+        let mut hasher = Sha256::new();
+        let mut remaining_byte_count = transfer_byte_count;
+        let mut buffer = [0u8; 64 * 1024];
+        while remaining_byte_count > 0 {
+            let read_limit = remaining_byte_count.min(buffer.len());
+            let read_byte_count = stream
+                .read(&mut buffer[..read_limit])
+                .expect("read the transfer echo");
+            assert_ne!(read_byte_count, 0, "the echo ended before the transfer");
+            hasher.update(&buffer[..read_byte_count]);
+            remaining_byte_count -= read_byte_count;
+        }
+        let mut reply_bytes = vec![0u8; query_bytes.len()];
+        stream.read_exact(&mut reply_bytes).expect("read the reply");
+        let digest_hex: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        (digest_hex, reply_bytes)
+    });
+    let (release_sender, release_receiver) = mpsc::channel::<()>();
+    let pattern_for_writer = pattern_bytes.clone();
+    let writer_thread = std::thread::spawn(move || {
+        let mut stream = client_stream;
+        stream
+            .write_all(&pattern_for_writer)
+            .expect("write the transfer");
+        release_receiver.recv().expect("the release");
+        stream
+            .write_all(query_bytes)
+            .expect("write the query after the restart");
+        stream.shutdown(Shutdown::Write).expect("end the stream");
+    });
+
+    let transfer_deadline = Instant::now() + Duration::from_secs(60);
+    while server_received_byte_count.load(Ordering::SeqCst) < 1024 * 1024 {
+        assert!(
+            Instant::now() < transfer_deadline,
+            "the transfer never started flowing"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let runtime_directory =
+        resolve_runtime_directory_under_home(test_session._server_home_directory.path());
+    let endpoint_before_restart =
+        EndpointFile::load_from_path(&resolve_router_endpoint_path(&runtime_directory))
+            .expect("the router advertises its socket");
+    assert_eq!(
+        send_router_request(
+            &mut test_session.router_connection,
+            RouterRequestKind::Restart
+        ),
+        RouterResult::Restarting
+    );
+
+    let endpoint_deadline = Instant::now() + WAIT_DURATION;
+    let restarted_endpoint = loop {
+        match EndpointFile::load_from_path(&resolve_router_endpoint_path(&runtime_directory)) {
+            Ok(advertised_endpoint)
+                if advertised_endpoint.connection_token.expose_secret()
+                    != endpoint_before_restart.connection_token.expose_secret() =>
+            {
+                break advertised_endpoint;
+            }
+            _ => {
+                assert!(
+                    Instant::now() < endpoint_deadline,
+                    "the restarted router never advertised itself"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
+    #[cfg(windows)]
+    let _restarted_router_process = {
+        assert_ne!(
+            restarted_endpoint.process_id, endpoint_before_restart.process_id,
+            "the restart handed over to a new process"
+        );
+        common::RunningProcess {
+            process_id: restarted_endpoint.process_id,
+        }
+    };
+    #[cfg(unix)]
+    assert_eq!(
+        restarted_endpoint.process_id, endpoint_before_restart.process_id,
+        "the restart replaced the image in place"
+    );
+    drop(connect_to_router(&runtime_directory));
+
+    let restore_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match carrier.note_link_restored(grant_credential(&granted_token)) {
+            Ok(()) => break,
+            Err(_) => {
+                assert!(
+                    Instant::now() < restore_deadline,
+                    "the carrier never returned after the restart"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    let forward_rows_after = loop {
+        let rows = carrier
+            .list_forwards(grant_credential(&granted_token))
+            .expect("list after the restart");
+        let is_active = rows
+            .iter()
+            .all(|row| row.state == ForwardRecordState::Active);
+        if is_active {
+            break rows;
+        }
+        assert!(
+            Instant::now() < restore_deadline,
+            "the forward never went active after the restart"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let forward_ids_after: Vec<u64> = forward_rows_after
+        .iter()
+        .map(|row| row.forward_id)
+        .collect();
+    assert_eq!(forward_ids_after, forward_ids_before);
+
+    release_sender.send(()).expect("release the writer");
+    let (digest_hex, reply_bytes) = reader_thread.join().expect("the reader ends");
+    writer_thread.join().expect("the writer ends");
+    let expected_digest_hex: String = Sha256::digest(&pattern_bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(digest_hex, expected_digest_hex);
+    assert_eq!(reply_bytes, query_bytes);
 }

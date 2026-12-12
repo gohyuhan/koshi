@@ -121,6 +121,10 @@ fn spawn_without_working_directory_inherits_koshis_current_directory() {
     let pane_id = spawn_pane(&pty_backend, build_spawn_spec("/bin/pwd", &[]));
     let child_output_text =
         read_pane_output_until(&pane_output_recorder, pane_id, "\n", Duration::from_secs(5));
+    assert!(
+        child_output_text.contains('\n'),
+        "the child never printed a whole line, got {child_output_text:?}"
+    );
     let child_working_directory = PathBuf::from(child_output_text.trim())
         .canonicalize()
         .expect("child cwd exists");
@@ -144,6 +148,10 @@ fn spawn_with_working_directory_starts_the_child_there() {
     let pane_id = spawn_pane(&pty_backend, spawn_spec);
     let child_output_text =
         read_pane_output_until(&pane_output_recorder, pane_id, "\n", Duration::from_secs(5));
+    assert!(
+        child_output_text.contains('\n'),
+        "the child never printed a whole line, got {child_output_text:?}"
+    );
     let child_working_directory = PathBuf::from(child_output_text.trim())
         .canonicalize()
         .expect("child cwd exists");

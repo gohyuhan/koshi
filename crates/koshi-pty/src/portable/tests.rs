@@ -10,6 +10,9 @@ use super::*;
 use std::sync::atomic::AtomicBool;
 
 #[cfg(unix)]
+use koshi_ipc::forward_stream::set_descriptor_close_on_exec;
+
+#[cfg(unix)]
 use koshi_core::process::ShellKind;
 #[cfg(unix)]
 use std::{collections::BTreeMap, path::PathBuf};
@@ -1644,7 +1647,7 @@ fn duplicate_terminal_for_process_swap(
 ) -> std::os::fd::OwnedFd {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    set_terminal_cloexec(terminal_file_descriptor, false).expect("clear close-on-exec");
+    set_descriptor_close_on_exec(terminal_file_descriptor, false).expect("clear close-on-exec");
     // SAFETY: `dup` takes the descriptor by value and reads no memory.
     let carried_file_descriptor = unsafe { libc::dup(terminal_file_descriptor) };
     assert!(
@@ -1654,7 +1657,7 @@ fn duplicate_terminal_for_process_swap(
     // SAFETY: `dup` just opened `carried_file_descriptor`, and nothing else
     // owns it.
     let carried_terminal_fd = unsafe { OwnedFd::from_raw_fd(carried_file_descriptor) };
-    set_terminal_cloexec(carried_terminal_fd.as_raw_fd(), true).expect("set close-on-exec");
+    set_descriptor_close_on_exec(carried_terminal_fd.as_raw_fd(), true).expect("set close-on-exec");
     carried_terminal_fd
 }
 
@@ -2144,21 +2147,21 @@ fn setting_close_on_exec_touches_only_that_one_flag() {
     // descriptor open for the whole test.
     let descriptor_flags = || unsafe { libc::fcntl(terminal_file_descriptor, libc::F_GETFD) };
 
-    set_terminal_cloexec(terminal_file_descriptor, false).expect("clear close-on-exec");
+    set_descriptor_close_on_exec(terminal_file_descriptor, false).expect("clear close-on-exec");
     assert_eq!(
         descriptor_flags(),
         0,
         "clearing must leave no descriptor flag set"
     );
 
-    set_terminal_cloexec(terminal_file_descriptor, true).expect("set close-on-exec");
+    set_descriptor_close_on_exec(terminal_file_descriptor, true).expect("set close-on-exec");
     assert_eq!(
         descriptor_flags(),
         libc::FD_CLOEXEC,
         "setting must leave close-on-exec and nothing else"
     );
 
-    set_terminal_cloexec(terminal_file_descriptor, true).expect("set close-on-exec again");
+    set_descriptor_close_on_exec(terminal_file_descriptor, true).expect("set close-on-exec again");
     assert_eq!(
         descriptor_flags(),
         libc::FD_CLOEXEC,
@@ -2830,7 +2833,7 @@ fn a_descriptor_this_process_does_not_hold_refuses_the_close_on_exec_change() {
         "the descriptor under test must not be open"
     );
 
-    let set_cloexec_error = set_terminal_cloexec(unopened_file_descriptor, true)
+    let set_cloexec_error = set_descriptor_close_on_exec(unopened_file_descriptor, true)
         .expect_err("a descriptor this process does not hold must refuse the change");
     assert_eq!(
         set_cloexec_error.raw_os_error(),
@@ -2838,7 +2841,7 @@ fn a_descriptor_this_process_does_not_hold_refuses_the_close_on_exec_change() {
         "and must name the descriptor as bad"
     );
 
-    let clear_cloexec_error = set_terminal_cloexec(unopened_file_descriptor, false)
+    let clear_cloexec_error = set_descriptor_close_on_exec(unopened_file_descriptor, false)
         .expect_err("clearing the flag must refuse it the same way");
     assert_eq!(clear_cloexec_error.raw_os_error(), Some(libc::EBADF));
 }

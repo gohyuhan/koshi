@@ -20,7 +20,7 @@ use crate::forward_stream::{
 
 /// The port the first listener of a bound TCP listener set listens on.
 fn bound_tcp_port(bound_listener: &BoundForwardListener) -> Option<u16> {
-    let BoundForwardListener::Tcp(listeners) = bound_listener else {
+    let BoundForwardListener::Tcp { listeners, .. } = bound_listener else {
         return None;
     };
     let first_listener = listeners.first()?;
@@ -37,7 +37,7 @@ fn a_loopback_port_zero_binds_both_families_to_one_port() {
         port: 0,
     };
     let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the loopback listener");
-    let BoundForwardListener::Tcp(listeners) = &bound_listener else {
+    let BoundForwardListener::Tcp { listeners, .. } = &bound_listener else {
         panic!("a tcp listen end binds tcp listeners");
     };
     let expected_family_count = if is_ipv6_loopback_available() { 2 } else { 1 };
@@ -84,7 +84,7 @@ fn a_star_bind_binds_wildcard_addresses() {
         port: 0,
     };
     let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the wildcard");
-    let BoundForwardListener::Tcp(listeners) = &bound_listener else {
+    let BoundForwardListener::Tcp { listeners, .. } = &bound_listener else {
         panic!("a tcp listen end binds tcp listeners");
     };
     let expected_family_count = if is_ipv6_loopback_available() { 2 } else { 1 };
@@ -210,9 +210,11 @@ fn build_engines_holding_forward_one() -> (
     TcpStream,
 ) {
     let viewer_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_end_keeping_stream);
+        ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_end_keeping_stream)
+            .expect("the engine wake sockets create");
     let router_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Router, connect_test_end_keeping_stream);
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_end_keeping_stream)
+            .expect("the engine wake sockets create");
     router_engine.set_forward_control_handler(Arc::new(|_engine, ask| match ask {
         ForwardControlAskRequest::Register { listen_end, .. } => ForwardControlAnswer::Registered {
             forward_id: 1,
@@ -371,7 +373,8 @@ fn a_stop_ends_a_loop_waiting_for_its_record_to_register() {
 #[test]
 fn a_stop_ends_a_loop_waiting_for_a_link() {
     let unlinked_engine =
-        ForwardStreamEngine::new(ForwardStreamRole::Viewer, connect_test_end_keeping_stream);
+        ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_end_keeping_stream)
+            .expect("the engine wake sockets create");
     let snapshot_count = Arc::new(AtomicUsize::new(0));
     let snapshot_count_for_loop = Arc::clone(&snapshot_count);
     let snapshot_engine = unlinked_engine.clone();
@@ -429,6 +432,185 @@ fn a_waiting_connection_opens_once_the_listener_gains_an_engine_and_a_record() {
 
     signal.request_stop();
     assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
+}
+
+#[test]
+fn a_paused_loop_hands_back_only_peer_connections_and_a_resumed_loop_accepts_again() {
+    let (accept_source, listen_address) = bind_loopback_accept_source();
+    let signal = ForwardListenerSignal::new();
+    let paused_snapshot_count = Arc::new(AtomicUsize::new(0));
+    let paused_snapshot_count_for_loop = Arc::clone(&paused_snapshot_count);
+    let signal_for_paused_loop = signal.clone();
+    let (paused_return_sender, paused_return_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let returned = run_forward_accept_loop(
+            move || {
+                paused_snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+                ForwardAcceptSnapshotOutcome::NoEngine
+            },
+            accept_source,
+            signal_for_paused_loop,
+        );
+        let _ = paused_return_sender.send(returned);
+    });
+    let _held_client = TcpStream::connect(listen_address).expect("connect the held client");
+    wait_until(|| paused_snapshot_count.load(Ordering::SeqCst) == 1);
+
+    signal.request_pause();
+    let (returned_source, returned_pending_sockets) = paused_return_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the loop returns on the pause");
+    assert_eq!(returned_pending_sockets.len(), 1);
+    assert!(matches!(
+        returned_pending_sockets[0],
+        PendingAcceptedSocket::Split(_)
+    ));
+    assert_eq!(
+        returned_source
+            .accept_one()
+            .expect_err("the backlog holds no connection")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    signal.resume_accepting();
+    let resumed_snapshot_count = Arc::new(AtomicUsize::new(0));
+    let resumed_snapshot_count_for_loop = Arc::clone(&resumed_snapshot_count);
+    let signal_for_resumed_loop = signal.clone();
+    let (resumed_return_sender, resumed_return_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let returned = run_forward_accept_loop(
+            move || {
+                resumed_snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+                ForwardAcceptSnapshotOutcome::NoEngine
+            },
+            returned_source,
+            signal_for_resumed_loop,
+        );
+        let _ = resumed_return_sender.send(returned);
+    });
+    let _resumed_client = TcpStream::connect(listen_address).expect("connect the resumed client");
+    wait_until(|| resumed_snapshot_count.load(Ordering::SeqCst) == 1);
+
+    signal.request_stop();
+    let (_stopped_source, stopped_pending_sockets) = resumed_return_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the loop returns on the stop");
+    assert_eq!(stopped_pending_sockets.len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rebuilt_carried_listener_takes_close_on_exec_back() {
+    let (accept_source, _listen_address) = bind_loopback_accept_source();
+    let carried_socket = accept_source
+        .get_carried_socket(std::process::id())
+        .expect("the listener carries");
+    let descriptor = accept_source
+        .get_unix_descriptor()
+        .expect("a tcp listener has a descriptor");
+    set_descriptor_close_on_exec(descriptor, false).expect("clear close-on-exec for the carry");
+    std::mem::forget(accept_source);
+    let rebuilt_listener = BoundForwardListener::from_carried_sockets(vec![carried_socket])
+        .expect("the listener rebuilds");
+    // SAFETY: `F_GETFD` reads no memory.
+    let descriptor_flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+    assert_eq!(descriptor_flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+    drop(rebuilt_listener);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_connected_stream_carried_as_a_listener_is_closed_when_the_rebuild_refuses_it() {
+    use std::os::fd::IntoRawFd;
+    let (connected_stream, mut peer_stream) = build_tcp_pair();
+    peer_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set the read timeout");
+    let descriptor = connected_stream.into_raw_fd();
+    let rebuild_error =
+        BoundForwardListener::from_carried_sockets(vec![CarriedSocket::UnixStream {
+            descriptor,
+            socket_kind: CarriedSocketKind::Tcp,
+        }])
+        .expect_err("a connected stream does not rebuild a listener");
+    assert_eq!(rebuild_error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        rebuild_error.to_string(),
+        "the socket listening state does not match the carried kind"
+    );
+    let mut read_buffer = [0u8; 1];
+    let read_byte_count = peer_stream
+        .read(&mut read_buffer)
+        .expect("the peer end reads");
+    assert_eq!(read_byte_count, 0, "the refused stream is closed");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_pipe_loop_paused_after_its_first_accept_accepts_again_once_resumed() {
+    let pipe_name = "koshi-forward-pause-resume-test".to_string();
+    let listen_end = ForwardListenEnd::NamedPipe {
+        pipe_name: pipe_name.clone(),
+    };
+    let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the pipe listener");
+    let mut accept_sources = bound_listener.into_accept_sources();
+    assert_eq!(accept_sources.len(), 1);
+    let signal = ForwardListenerSignal::new();
+    let paused_snapshot_count = Arc::new(AtomicUsize::new(0));
+    let paused_snapshot_count_for_loop = Arc::clone(&paused_snapshot_count);
+    let signal_for_paused_loop = signal.clone();
+    let paused_source = accept_sources.remove(0);
+    let (paused_return_sender, paused_return_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let returned = run_forward_accept_loop(
+            move || {
+                paused_snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+                ForwardAcceptSnapshotOutcome::NoEngine
+            },
+            paused_source,
+            signal_for_paused_loop,
+        );
+        let _ = paused_return_sender.send(returned);
+    });
+    let pipe_connect_end = ForwardConnectEnd::NamedPipe {
+        pipe_name: pipe_name.clone(),
+    };
+    let _held_client = crate::forward_stream::connect_forward_end(&pipe_connect_end)
+        .expect("connect the held client");
+    wait_until(|| paused_snapshot_count.load(Ordering::SeqCst) == 1);
+
+    signal.request_pause();
+    let (returned_source, returned_pending_sockets) = paused_return_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the loop returns on the pause");
+    assert_eq!(returned_pending_sockets.len(), 1);
+
+    signal.resume_accepting();
+    let resumed_snapshot_count = Arc::new(AtomicUsize::new(0));
+    let resumed_snapshot_count_for_loop = Arc::clone(&resumed_snapshot_count);
+    let signal_for_resumed_loop = signal.clone();
+    let (resumed_return_sender, resumed_return_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let returned = run_forward_accept_loop(
+            move || {
+                resumed_snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+                ForwardAcceptSnapshotOutcome::NoEngine
+            },
+            returned_source,
+            signal_for_resumed_loop,
+        );
+        let _ = resumed_return_sender.send(returned);
+    });
+    let _resumed_client = crate::forward_stream::connect_forward_end(&pipe_connect_end)
+        .expect("connect the resumed client");
+    wait_until(|| resumed_snapshot_count.load(Ordering::SeqCst) == 1);
+
+    signal.request_stop();
+    let (_stopped_source, stopped_pending_sockets) = resumed_return_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the loop returns on the stop");
+    assert_eq!(stopped_pending_sockets.len(), 0);
 }
 
 /// Whether this machine can bind an IPv6 loopback socket.
@@ -489,4 +671,161 @@ fn a_named_pipe_listeners_thread_ends_on_stop_and_the_pipe_binds_again() {
     drop(signal);
     let rebound_listener = bind_forward_listen_end(&listen_end).expect("rebind the same pipe");
     drop(rebound_listener);
+}
+
+/// A Unix forward listener bound at `socket_path`, carried toward this
+/// process. Its accept source is released without closing anything: the
+/// carried form owns the descriptor, and the socket file stays.
+#[cfg(unix)]
+fn carry_unix_listener_at(socket_path: &std::path::Path) -> CarriedSocket {
+    let socket_path_names: Vec<String> = socket_path
+        .strip_prefix("/")
+        .expect("an absolute path")
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let bound_listener =
+        bind_forward_listen_end(&ForwardListenEnd::UnixSocket { socket_path_names })
+            .expect("bind the unix listener");
+    let mut accept_sources = bound_listener.into_accept_sources();
+    assert_eq!(accept_sources.len(), 1);
+    let accept_source = accept_sources.remove(0);
+    let carried_socket = accept_source
+        .get_carried_socket(std::process::id())
+        .expect("the unix listener carries");
+    std::mem::forget(accept_source);
+    carried_socket
+}
+
+#[cfg(unix)]
+#[test]
+fn a_unix_stream_carried_as_a_listener_is_closed_when_the_rebuild_refuses_it() {
+    use std::os::fd::IntoRawFd;
+    let (carried_stream, mut peer_stream) =
+        std::os::unix::net::UnixStream::pair().expect("the carried pair");
+    peer_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set the read timeout");
+    let descriptor = carried_stream.into_raw_fd();
+    let rebuild_error =
+        BoundForwardListener::from_carried_sockets(vec![CarriedSocket::UnixStream {
+            descriptor,
+            socket_kind: CarriedSocketKind::Unix,
+        }])
+        .expect_err("a unix stream does not rebuild a listener");
+    assert_eq!(rebuild_error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        rebuild_error.to_string(),
+        "a stream socket cannot rebuild a listener"
+    );
+    let mut read_buffer = [0u8; 1];
+    let read_byte_count = peer_stream
+        .read(&mut read_buffer)
+        .expect("the peer end reads");
+    assert_eq!(read_byte_count, 0, "the refused stream is closed");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_connected_unix_stream_carried_as_a_unix_listener_is_closed_when_validation_refuses_it() {
+    use std::os::fd::IntoRawFd;
+    let socket_directory = tempfile::tempdir().expect("the socket directory");
+    let (carried_stream, mut peer_stream) =
+        std::os::unix::net::UnixStream::pair().expect("the carried pair");
+    peer_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set the read timeout");
+    let descriptor = carried_stream.into_raw_fd();
+    let socket_path_names: Vec<String> = socket_directory
+        .path()
+        .join("app.sock")
+        .strip_prefix("/")
+        .expect("an absolute path")
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let rebuild_error =
+        BoundForwardListener::from_carried_sockets(vec![CarriedSocket::UnixListener {
+            descriptor,
+            socket_path_names,
+            device: 0,
+            inode: 0,
+        }])
+        .expect_err("a connected stream does not rebuild a unix listener");
+    assert_eq!(rebuild_error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        rebuild_error.to_string(),
+        "the socket listening state does not match the carried kind"
+    );
+    let mut read_buffer = [0u8; 1];
+    let read_byte_count = peer_stream
+        .read(&mut read_buffer)
+        .expect("the peer end reads");
+    assert_eq!(read_byte_count, 0, "the refused stream is closed");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_carry_of_two_unix_listeners_closes_both_when_the_rebuild_refuses_it() {
+    let socket_directory = tempfile::tempdir().expect("the socket directory");
+    let first_socket_path = socket_directory.path().join("first.sock");
+    let second_socket_path = socket_directory.path().join("second.sock");
+    let first_carried_socket = carry_unix_listener_at(&first_socket_path);
+    let second_carried_socket = carry_unix_listener_at(&second_socket_path);
+    let rebuild_error = BoundForwardListener::from_carried_sockets(vec![
+        first_carried_socket,
+        second_carried_socket,
+    ])
+    .expect_err("two unix listeners do not rebuild one listener");
+    assert_eq!(rebuild_error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        rebuild_error.to_string(),
+        "a listener carries two unix sockets"
+    );
+    // The adopted first listener closes and removes its socket file; the
+    // second closes and leaves its file.
+    assert!(!first_socket_path.exists());
+    let connect_error = std::os::unix::net::UnixStream::connect(&second_socket_path)
+        .expect_err("nothing listens at the second path");
+    assert_eq!(connect_error.kind(), io::ErrorKind::ConnectionRefused);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_carried_unix_listener_does_not_wrap_as_a_stream_and_is_closed() {
+    let socket_directory = tempfile::tempdir().expect("the socket directory");
+    let socket_path = socket_directory.path().join("app.sock");
+    let carried_socket = carry_unix_listener_at(&socket_path);
+    let wrap_error = carried_socket
+        .wrap_stream_socket()
+        .expect_err("a unix listener does not wrap as a stream");
+    assert_eq!(wrap_error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        wrap_error.to_string(),
+        "a listener descriptor cannot wrap as a stream"
+    );
+    let connect_error = std::os::unix::net::UnixStream::connect(&socket_path)
+        .expect_err("nothing listens at the path");
+    assert_eq!(connect_error.kind(), io::ErrorKind::ConnectionRefused);
+}
+
+#[test]
+fn a_removed_waker_has_finished_the_run_that_began_before_its_removal() {
+    let signal = ForwardListenerSignal::new();
+    let (entered_sender, entered_receiver) = std::sync::mpsc::channel::<()>();
+    let has_waker_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let has_waker_finished_for_waker = std::sync::Arc::clone(&has_waker_finished);
+    let waker_id = signal.register_pause_waker(std::sync::Arc::new(move || {
+        let _ = entered_sender.send(());
+        std::thread::sleep(Duration::from_millis(200));
+        has_waker_finished_for_waker.store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let pausing_signal = signal.clone();
+    let pause_thread = std::thread::spawn(move || pausing_signal.request_pause());
+    entered_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the pause runs the waker");
+    signal.remove_waker(waker_id);
+    assert!(has_waker_finished.load(std::sync::atomic::Ordering::SeqCst));
+    pause_thread.join().expect("the pause thread ends");
 }

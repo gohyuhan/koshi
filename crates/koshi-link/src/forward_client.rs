@@ -198,10 +198,15 @@ pub fn dial_forward_connection(
             forward_resume_token,
             ..
         } => {
-            let engine = ForwardStreamEngine::new(
+            let engine = ForwardStreamEngine::try_new(
                 ForwardStreamRole::Viewer,
                 koshi_ipc::forward_stream::connect_forward_end,
-            );
+            )
+            .map_err(|engine_error| {
+                ForwardDialError::Transport(koshi_ipc::error::IpcError::Transport {
+                    error_detail: engine_error.to_string(),
+                })
+            })?;
             let Some(claimed_link_generation) = engine.claim_link_generation() else {
                 engine.close_all();
                 return Err(ForwardDialError::ConnectionClosed);
@@ -238,7 +243,8 @@ impl ForwardConnection {
 
     /// Dial again after the link dropped: claim the next link generation,
     /// then present the resume token the last admitted answer carried and
-    /// the resume counts of each stream this side still holds. One return
+    /// this side's stream resume: the resume counts of each stream it still
+    /// holds, and the highest router stream id it has seen. One return
     /// runs at a time: a caller waits for the return ahead of it, then
     /// finds the link live and answers `LinkNotDropped`.
     ///
@@ -267,10 +273,7 @@ impl ForwardConnection {
         let Some(claimed_link_generation) = self.engine.claim_link_generation() else {
             return Err(ForwardDialError::ConnectionClosed);
         };
-        let Ok(stream_resume_counts) = self
-            .engine
-            .take_stream_resume_counts(claimed_link_generation)
-        else {
+        let Ok(stream_resume) = self.engine.take_stream_resume(claimed_link_generation) else {
             return Err(ForwardDialError::ConnectionClosed);
         };
         let forward_resume_token = self
@@ -284,7 +287,7 @@ impl ForwardConnection {
             forward_credential,
             forward_return: Some(ForwardReturn {
                 forward_resume_token,
-                stream_resume_counts,
+                stream_resume,
             }),
         };
         let (frame_reader, frame_writer, opening_answer) = open_remote_connection(
@@ -303,10 +306,10 @@ impl ForwardConnection {
                 resumed_streams,
                 ..
             } => match resumed_streams {
-                Some(router_stream_resume_counts) => {
+                Some(router_stream_resume) => {
                     if self
                         .engine
-                        .prepare_resume(claimed_link_generation, &router_stream_resume_counts)
+                        .prepare_resume(claimed_link_generation, &router_stream_resume)
                         .is_err()
                     {
                         self.engine.close_all();

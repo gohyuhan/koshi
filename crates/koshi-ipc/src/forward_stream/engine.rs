@@ -13,14 +13,17 @@ use super::frame::{
     FORWARD_LINK_SILENCE_LIMIT_DURATION, MAX_FORWARD_DATA_BYTE_COUNT,
     MAX_STREAM_COUNT_PER_CONNECTION, STREAM_RECEIVE_WINDOW_BYTE_COUNT,
 };
-use super::stream_socket::{StreamSocket, StreamSocketCloser};
-use crate::remote_wire::StreamResumeCount;
+use super::stream_socket::{
+    carried_socket_from_stream_socket, CarriedSocket, PausableStepOutcome, StreamSocket,
+    StreamSocketCloser,
+};
+use crate::remote_wire::{StreamResume, StreamResumeCount};
 use crate::transport::{FrameReader, FrameWriter, ReceivedFrame, WorkProgress};
 
 /// Which side of a forward connection the engine serves. Each side opens
 /// the streams of the forward records it listens for, and connects the
 /// streams the other side opens for the records it does not listen for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ForwardStreamRole {
     /// The viewer side: this engine opens odd stream identifiers.
     Viewer,
@@ -34,6 +37,24 @@ pub struct SplitStreamSocket {
     reader_socket: StreamSocket,
     writer_socket: StreamSocket,
     socket_closer: StreamSocketCloser,
+}
+
+impl SplitStreamSocket {
+    /// The carried form of this socket's reader end, for a restart carry.
+    /// The split socket itself stays with the holder.
+    ///
+    /// # Errors
+    /// The OS failure of duplicating the socket toward the target process.
+    pub fn get_carried_socket(&self, target_process_id: u32) -> io::Result<CarriedSocket> {
+        carried_socket_from_stream_socket(&self.reader_socket, target_process_id)
+    }
+
+    /// The Unix descriptor of this socket's reader end.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn get_unix_descriptor(&self) -> Option<i32> {
+        Some(self.reader_socket.get_descriptor())
+    }
 }
 
 impl std::fmt::Debug for SplitStreamSocket {
@@ -137,7 +158,7 @@ pub enum ForwardLinkEndReason {
     Closed,
 }
 
-/// Why a resume could not be prepared from the peer's resume counts.
+/// Why a resume could not be prepared from the peer's stream resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrepareResumeError {
     /// A peer count outside
@@ -150,6 +171,13 @@ pub enum PrepareResumeError {
     /// The peer listed one stream twice. `stream_id` names the stream.
     DuplicateStreamCount {
         /// The stream listed twice.
+        stream_id: u32,
+    },
+    /// The peer listed a stream as open while this side still connects
+    /// it, or as not open while this side holds the peer's open answer
+    /// for a stream this side opened. `stream_id` names the stream.
+    OpenStateMismatch {
+        /// The stream whose open state the peer contradicted.
         stream_id: u32,
     },
     /// Another admission claimed a newer link generation.
@@ -227,6 +255,12 @@ pub(super) struct StreamEntry {
     reader_condvar: Arc<Condvar>,
     /// Woken when bytes arrive for the writer.
     writer_condvar: Arc<Condvar>,
+    /// The reader socket its thread handed back at a pause, while the
+    /// pause stands. `None` while no pause stands, or when the reader
+    /// thread ended before the pause.
+    pub(super) paused_reader_socket: Option<StreamSocket>,
+    /// The writer socket its thread handed back at a pause.
+    pub(super) paused_writer_socket: Option<StreamSocket>,
 }
 
 impl StreamEntry {
@@ -243,6 +277,8 @@ impl StreamEntry {
             has_announced_reset_on_current_link: false,
             reader_condvar: Arc::new(Condvar::new()),
             writer_condvar: Arc::new(Condvar::new()),
+            paused_reader_socket: None,
+            paused_writer_socket: None,
         }
     }
 }
@@ -297,6 +333,16 @@ pub(super) struct StreamTable {
     /// state change, a held record change, a close, and
     /// [`ForwardStreamEngine::wake_waiters`].
     change_count: u64,
+    /// Whether stream socket I/O stands paused for a carry: every
+    /// reader and writer thread has left, or leaves at its next check,
+    /// and its socket stands in its entry.
+    pub(super) is_stream_io_paused: bool,
+    /// The socket read or write steps running now, one per thread at
+    /// most. A pause waits for this count to reach zero.
+    running_socket_step_count: usize,
+    /// The reader and writer threads running now. A pause waits for this
+    /// count to reach zero.
+    pub(super) live_stream_worker_count: usize,
     /// The register asks from the peer whose handler runs now.
     pub(super) running_registration_count: usize,
     /// The ids [`ForwardStreamEngine::end_held_forward`] ended while a
@@ -357,6 +403,83 @@ pub(super) struct SharedStreamTableState {
     table: Mutex<StreamTable>,
     link_writer_condvar: Condvar,
     engine_condvar: Condvar,
+    /// The read end every stream thread polls beside its socket. A pause
+    /// writes one byte here; threads that leave on the pause do not read
+    /// it, so level-triggered readiness wakes every poller in turn.
+    wake_read_end: WakeReadEnd,
+    /// The write end a pause writes its one byte to.
+    wake_write_end: WakeWriteEnd,
+}
+
+/// The read end of a wake pair.
+#[cfg(unix)]
+pub(crate) type WakeReadEnd = std::os::unix::net::UnixStream;
+/// The read end of a wake pair.
+#[cfg(windows)]
+pub(crate) type WakeReadEnd = std::net::TcpStream;
+/// The write end of a wake pair.
+#[cfg(unix)]
+pub(crate) type WakeWriteEnd = std::os::unix::net::UnixStream;
+/// The write end of a wake pair.
+#[cfg(windows)]
+pub(crate) type WakeWriteEnd = std::net::TcpStream;
+
+/// One connected wake pair for an engine or a bound listener: a Unix
+/// socket pair on Unix, a loopback TCP pair on Windows. Both ends
+/// non-blocking. The pair is close-on-exec (std sets it on Unix) and never
+/// carried. On Windows the accepted read end is the connection this
+/// process's own write end made: acceptances from any other peer address
+/// are dropped.
+///
+/// # Errors
+/// The OS failure of creating, connecting or configuring the pair, such
+/// as a process out of descriptors or sockets.
+pub(crate) fn create_wake_socket_pair() -> io::Result<(WakeReadEnd, WakeWriteEnd)> {
+    #[cfg(unix)]
+    {
+        let (read_end, write_end) = std::os::unix::net::UnixStream::pair()?;
+        read_end.set_nonblocking(true)?;
+        write_end.set_nonblocking(true)?;
+        Ok((read_end, write_end))
+    }
+    #[cfg(windows)]
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let listen_address = listener.local_addr()?;
+        let write_end = std::net::TcpStream::connect(listen_address)?;
+        let write_end_address = write_end.local_addr()?;
+        let read_end = loop {
+            let (accepted_stream, peer_address) = listener.accept()?;
+            if peer_address == write_end_address {
+                break accepted_stream;
+            }
+        };
+        read_end.set_nonblocking(true)?;
+        write_end.set_nonblocking(true)?;
+        Ok((read_end, write_end))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no wake pair on this platform",
+        ))
+    }
+}
+
+/// Write the one wake byte to `wake_write_end`. A full wake pipe already
+/// holds a wake byte, which wakes the same pollers.
+pub(crate) fn write_wake_byte(wake_write_end: &WakeWriteEnd) {
+    let mut writer = wake_write_end;
+    let _ = writer.write_all(&[1]);
+}
+
+/// Read one wake byte from `wake_read_end`, when one waits. Only a resume
+/// and a thread that woke without a pause awaiting it read here.
+pub(crate) fn drain_wake_read_end(wake_read_end: &WakeReadEnd) {
+    let mut reader = wake_read_end;
+    let mut wake_byte = [0u8; 1];
+    let _ = reader.read(&mut wake_byte);
 }
 
 impl SharedStreamTableState {
@@ -381,6 +504,22 @@ pub(super) type SharedStreamTable = Arc<SharedStreamTableState>;
 #[derive(Clone)]
 pub struct ForwardStreamEngine {
     pub(super) shared_table: SharedStreamTable,
+}
+
+/// Two engines are equal when they share one stream table.
+impl PartialEq for ForwardStreamEngine {
+    fn eq(&self, other: &ForwardStreamEngine) -> bool {
+        Arc::ptr_eq(&self.shared_table, &other.shared_table)
+    }
+}
+
+impl Eq for ForwardStreamEngine {}
+
+/// An engine hashes by the address of its stream table.
+impl std::hash::Hash for ForwardStreamEngine {
+    fn hash<Hasher: std::hash::Hasher>(&self, hasher: &mut Hasher) {
+        Arc::as_ptr(&self.shared_table).hash(hasher);
+    }
 }
 
 pub(super) fn lock_stream_table(shared_table: &SharedStreamTable) -> MutexGuard<'_, StreamTable> {
@@ -425,20 +564,16 @@ pub(super) fn forget_stream_locked(table: &mut StreamTable, stream_id: u32) -> b
     true
 }
 
-/// Forget a stream whose both directions ended and whose kept bytes the
-/// peer granted whole. Returns whether the stream left the table.
+/// Forget a stream whose both directions ended, whose writer shut its
+/// socket's write half down at the peer end, and whose kept bytes the peer
+/// granted whole. Returns whether the stream left the table.
 fn forget_completed_stream_locked(table: &mut StreamTable, stream_id: u32) -> bool {
     let is_completed = table.stream_by_id.get(&stream_id).is_some_and(|stream| {
         stream.open_state == StreamOpenState::Open
             && stream.outgoing.has_seen_end_of_input
             && stream.outgoing.has_announced_end_on_current_link
             && stream.outgoing.granted_byte_count == stream.outgoing.read_byte_count
-            && stream
-                .incoming
-                .peer_end_byte_count
-                .is_some_and(|peer_end_byte_count| {
-                    stream.incoming.written_byte_count == peer_end_byte_count
-                })
+            && stream.incoming.has_delivered_end
     });
     if is_completed {
         return forget_stream_locked(table, stream_id);
@@ -449,59 +584,43 @@ fn forget_completed_stream_locked(table: &mut StreamTable, stream_id: u32) -> bo
 /// End the current link generation: clear the pending control frames
 /// and the register asks waiting for answers, and raise the change
 /// count. A generation that is not current changes nothing.
-fn end_link_locked(
-    table: &mut StreamTable,
-    generation: u64,
-    end_reason: ForwardLinkEndReason,
-) -> bool {
+fn end_link_locked(table: &mut StreamTable, generation: u64, end_reason: ForwardLinkEndReason) {
     if table.link_generation != generation || matches!(table.link_state, LinkState::Closed) {
-        return false;
+        return;
     }
     table.link_state = LinkState::Down;
     table.link_end_reason = Some(end_reason);
     table.pending_control_frames.clear();
     table.pending_registration_by_id.clear();
     table.change_count += 1;
-    true
 }
 
 fn end_link(shared_table: &SharedStreamTable, generation: u64, end_reason: ForwardLinkEndReason) {
     {
         let mut table = lock_stream_table(shared_table);
-        let was_current_generation = end_link_locked(&mut table, generation, end_reason);
-        if was_current_generation {
-            fail_pending_opens_locked(&mut table);
-        }
+        end_link_locked(&mut table, generation, end_reason);
     }
     shared_table.notify_link_writer();
     shared_table.notify_engine_waiters();
-}
-
-/// Forget every stream whose open the peer has not answered: its socket
-/// closes.
-fn fail_pending_opens_locked(table: &mut StreamTable) {
-    let pending_stream_ids: Vec<u32> = table
-        .stream_by_id
-        .values()
-        .filter(|stream| stream.open_state == StreamOpenState::PendingOpen)
-        .map(|stream| stream.stream_id)
-        .collect();
-    for pending_stream_id in pending_stream_ids {
-        forget_stream_locked(table, pending_stream_id);
-    }
 }
 
 impl ForwardStreamEngine {
     /// An engine with no link. `connect_stream_end` connects the end of
     /// each stream the peer opens, from a connect worker thread. The
     /// function pointer holds no engine.
-    #[must_use]
-    pub fn new(
+    ///
+    /// # Errors
+    /// The OS failure of creating the engine's wake pair, such as a
+    /// process out of descriptors or sockets.
+    pub fn try_new(
         role: ForwardStreamRole,
         connect_stream_end: ConnectStreamEndFunction,
-    ) -> ForwardStreamEngine {
-        ForwardStreamEngine {
+    ) -> io::Result<ForwardStreamEngine> {
+        let (wake_read_end, wake_write_end) = create_wake_socket_pair()?;
+        Ok(ForwardStreamEngine {
             shared_table: Arc::new(SharedStreamTableState {
+                wake_read_end,
+                wake_write_end,
                 table: Mutex::new(StreamTable {
                     stream_by_id: BTreeMap::new(),
                     pending_control_frames: VecDeque::new(),
@@ -523,6 +642,9 @@ impl ForwardStreamEngine {
                     held_forward_by_id: HashMap::new(),
                     pending_registration_by_id: HashMap::new(),
                     change_count: 0,
+                    is_stream_io_paused: false,
+                    running_socket_step_count: 0,
+                    live_stream_worker_count: 0,
                     running_registration_count: 0,
                     ended_forward_ids_during_registration: HashSet::new(),
                     connect_queue: VecDeque::new(),
@@ -532,20 +654,14 @@ impl ForwardStreamEngine {
                 link_writer_condvar: Condvar::new(),
                 engine_condvar: Condvar::new(),
             }),
-        }
-    }
-
-    /// Whether `other` shares this engine's stream table.
-    #[must_use]
-    pub fn is_same_engine_as(&self, other: &ForwardStreamEngine) -> bool {
-        Arc::ptr_eq(&self.shared_table, &other.shared_table)
+        })
     }
 
     /// Claim the next link generation for one admission. The claim ends
     /// the generation that stands: the pending control frames and
-    /// register asks clear, the streams whose opens the peer has not
-    /// answered end, and the link writer and engine waiters wake. Only the claimed generation
-    /// prepares a resume and attaches.
+    /// register asks clear, and the link writer and engine waiters wake.
+    /// A stream whose open the peer has not answered stays for the
+    /// resume. Only the claimed generation prepares a resume and attaches.
     ///
     /// Returns the claimed generation, or `None` when the engine is
     /// closed.
@@ -561,7 +677,6 @@ impl ForwardStreamEngine {
             table.pending_control_frames.clear();
             table.pending_registration_by_id.clear();
             table.change_count += 1;
-            fail_pending_opens_locked(&mut table);
             claimed_generation
         };
         self.shared_table.notify_link_writer();
@@ -665,7 +780,7 @@ impl ForwardStreamEngine {
         split_socket: SplitStreamSocket,
         forward_id: u64,
     ) -> Result<u32, StreamOpenRefusal> {
-        let (stream_id, reader_socket, writer_socket) = {
+        let (stream_id, published_sockets) = {
             let mut table = lock_stream_table(&self.shared_table);
             if table.is_closed {
                 return Err(StreamOpenRefusal::EngineClosed { split_socket });
@@ -717,19 +832,30 @@ impl ForwardStreamEngine {
                     forward_id,
                 },
             );
-            (stream_id, reader_socket, writer_socket)
+            let published_sockets =
+                publish_stream_sockets_locked(&mut table, stream_id, reader_socket, writer_socket);
+            (stream_id, published_sockets)
         };
         self.shared_table.notify_link_writer();
-        spawn_stream_socket_threads(&self.shared_table, stream_id, reader_socket, writer_socket);
+        if let Some((reader_socket, writer_socket)) = published_sockets {
+            spawn_stream_socket_threads(
+                &self.shared_table,
+                stream_id,
+                reader_socket,
+                writer_socket,
+            );
+        }
         Ok(stream_id)
     }
 
     /// Hand a freshly connected socket to a connecting stream: the
-    /// socket splits for its workers, the stream opens, the
-    /// opened frame queues, and its socket threads start. A split failure
-    /// refuses the stream with [`StreamRefusal::ConnectFailed`] and queues
-    /// no opened frame. Returns whether the stream stood in the table as
-    /// connecting.
+    /// socket splits for its workers, the stream opens, and the opened
+    /// frame queues. Under the lock that opens the stream: while stream
+    /// I/O stands paused, the split sockets go to the stream's entry and
+    /// no thread starts; otherwise its socket threads start. A split failure refuses the stream with
+    /// [`StreamRefusal::ConnectFailed`] and queues no opened frame. Returns
+    /// `false` when the stream did not stand in the table as connecting,
+    /// or when a socket thread did not start.
     pub fn set_stream_socket(&self, stream_id: u32, socket: StreamSocket) -> bool {
         let split_result = socket.split_for_workers();
         let Some((reader_socket, writer_socket)) =
@@ -737,7 +863,7 @@ impl ForwardStreamEngine {
         else {
             return false;
         };
-        {
+        let published_sockets = {
             let mut table = lock_stream_table(&self.shared_table);
             let is_connecting = table
                 .stream_by_id
@@ -753,9 +879,18 @@ impl ForwardStreamEngine {
                 &mut table,
                 ForwardControlFrame::StreamOpened { stream_id },
             );
-        }
+            publish_stream_sockets_locked(&mut table, stream_id, reader_socket, writer_socket)
+        };
         self.shared_table.notify_link_writer();
-        spawn_stream_socket_threads(&self.shared_table, stream_id, reader_socket, writer_socket)
+        match published_sockets {
+            Some((reader_socket, writer_socket)) => spawn_stream_socket_threads(
+                &self.shared_table,
+                stream_id,
+                reader_socket,
+                writer_socket,
+            ),
+            None => true,
+        }
     }
 
     /// Refuse a connecting stream: the stream leaves and the
@@ -966,13 +1101,16 @@ impl ForwardStreamEngine {
         }
     }
 
-    /// Take this side's resume counts for a claimed link generation, from
+    /// Take this side's stream resume for a claimed link generation, from
     /// one lock: for each stream, how many bytes this side wrote to its own
-    /// socket and how many it received off the link. Every queued grant
-    /// leaves the queue, and each stream's last granted count becomes its
-    /// written count: the counts tell the peer what those grants told it.
-    /// A grant queued after this call names a larger count. No stream
-    /// waits on a socket write for its counts.
+    /// socket, how many it received off the link, and whether both ends of
+    /// the stream stand connected; and the highest stream id the peer
+    /// opened that this side has seen. Every queued grant leaves the queue,
+    /// and each stream's last granted count becomes its written count: the
+    /// counts tell the peer what those grants told it. A grant queued after
+    /// this call names a larger count. Every queued `StreamOpened` leaves
+    /// the queue: its stream is listed as open. No stream waits on a socket
+    /// write for its counts.
     ///
     /// Example — a stream wrote 70000 bytes, holds 2000 more in its queue,
     /// and a grant for 4096 waits in the queue: the call returns written
@@ -982,10 +1120,10 @@ impl ForwardStreamEngine {
     /// [`PrepareResumeError::Superseded`] when another admission claimed a
     /// newer generation, and [`PrepareResumeError::Closed`] on a closed
     /// connection.
-    pub fn take_stream_resume_counts(
+    pub fn take_stream_resume(
         &self,
         claimed_generation: u64,
-    ) -> Result<Vec<StreamResumeCount>, PrepareResumeError> {
+    ) -> Result<StreamResume, PrepareResumeError> {
         let mut table = lock_stream_table(&self.shared_table);
         if table.is_closed {
             return Err(PrepareResumeError::Closed);
@@ -994,7 +1132,10 @@ impl ForwardStreamEngine {
             return Err(PrepareResumeError::Superseded);
         }
         table.pending_control_frames.retain(|queued_frame| {
-            !matches!(queued_frame, ForwardControlFrame::GrantWindow { .. })
+            !matches!(
+                queued_frame,
+                ForwardControlFrame::GrantWindow { .. } | ForwardControlFrame::StreamOpened { .. }
+            )
         });
         let stream_resume_counts = table
             .stream_by_id
@@ -1006,34 +1147,56 @@ impl ForwardStreamEngine {
                     written_byte_count: stream.incoming.written_byte_count,
                     received_byte_count: stream.incoming.written_byte_count
                         + stream.incoming.queued_bytes.len() as u64,
+                    is_open: stream.open_state == StreamOpenState::Open,
                 }
             })
             .collect();
-        Ok(stream_resume_counts)
+        let highest_seen_peer_stream_id = match table.role {
+            ForwardStreamRole::Viewer => table.highest_router_open_stream_id,
+            ForwardStreamRole::Router => table.highest_viewer_open_stream_id,
+        };
+        Ok(StreamResume {
+            stream_resume_counts,
+            highest_seen_peer_stream_id,
+        })
     }
 
-    /// Prepare a return from the peer's resume counts, for a claimed link
+    /// Prepare a return from the peer's stream resume, for a claimed link
     /// generation. Each stream the peer still holds restarts its outgoing
     /// direction at the peer's written count and its sent count at the
-    /// peer's received count; its incoming queue stands. Streams the peer
-    /// no longer lists end. This side's own counts come from
-    /// [`Self::take_stream_resume_counts`].
+    /// peer's received count; its incoming queue stands. A stream this
+    /// side opened and still waits on opens when the peer lists it as
+    /// open, and keeps waiting when the peer lists it as connecting.
+    ///
+    /// A stream the peer does not list ends, with one exception: a stream
+    /// this side opened and still waits on, whose id is above the highest
+    /// id the peer has seen, has its `OpenStream` queued again, in id
+    /// order, unless its socket failed. This side's own resume comes from
+    /// [`Self::take_stream_resume`].
+    ///
+    /// Example — this viewer opened stream `5`, and the link dropped
+    /// before the router read the open: the router lists no stream `5` and
+    /// has seen viewer streams up to `3`, so `OpenStream` for `5` goes
+    /// out first on the new link.
     ///
     /// # Errors
     /// [`PrepareResumeError::PeerCountOutOfRange`] for a count outside
     /// `[granted, peer written, peer received, read]`,
     /// [`PrepareResumeError::DuplicateStreamCount`] for a repeated stream,
+    /// [`PrepareResumeError::OpenStateMismatch`] for a stream the peer
+    /// lists as open while this side is still connecting it, or as not open
+    /// while this side already holds the peer's open answer,
     /// [`PrepareResumeError::Superseded`] when another admission claimed
     /// a newer generation, and [`PrepareResumeError::Closed`] on a closed
     /// connection.
     pub fn prepare_resume(
         &self,
         claimed_generation: u64,
-        peer_stream_resume_counts: &[StreamResumeCount],
+        peer_stream_resume: &StreamResume,
     ) -> Result<(), PrepareResumeError> {
         let mut peer_count_by_stream_id: HashMap<u32, StreamResumeCount> =
-            HashMap::with_capacity(peer_stream_resume_counts.len());
-        for peer_count in peer_stream_resume_counts {
+            HashMap::with_capacity(peer_stream_resume.stream_resume_counts.len());
+        for peer_count in &peer_stream_resume.stream_resume_counts {
             if peer_count_by_stream_id
                 .insert(peer_count.stream_id, *peer_count)
                 .is_some()
@@ -1050,16 +1213,37 @@ impl ForwardStreamEngine {
         if table.link_generation != claimed_generation {
             return Err(PrepareResumeError::Superseded);
         }
-        fail_pending_opens_locked(&mut table);
+        let role = table.role;
+        let mut reopened_stream_ids: Vec<u32> = Vec::new();
         let stream_ids: Vec<u32> = table.stream_by_id.keys().copied().collect();
         for stream_id in stream_ids {
-            let Some(peer_count) = peer_count_by_stream_id.get(&stream_id).copied() else {
-                forget_stream_locked(&mut table, stream_id);
-                continue;
-            };
             let Some(stream) = table.stream_by_id.get_mut(&stream_id) else {
                 continue;
             };
+            let Some(peer_count) = peer_count_by_stream_id.get(&stream_id).copied() else {
+                let should_send_open_again = stream.open_state == StreamOpenState::PendingOpen
+                    && !stream.needs_reset_announcement
+                    && stream_id > peer_stream_resume.highest_seen_peer_stream_id;
+                if should_send_open_again {
+                    reopened_stream_ids.push(stream_id);
+                } else {
+                    forget_stream_locked(&mut table, stream_id);
+                }
+                continue;
+            };
+            let is_opened_by_this_side = is_stream_opened_by_role(role, stream_id);
+            match (stream.open_state, peer_count.is_open) {
+                (StreamOpenState::PendingOpen, true) => {
+                    stream.open_state = StreamOpenState::Open;
+                }
+                (StreamOpenState::PendingOpen, false)
+                | (StreamOpenState::Connecting, false)
+                | (StreamOpenState::Open, true) => {}
+                (StreamOpenState::Open, false) if !is_opened_by_this_side => {}
+                (StreamOpenState::Open, false) | (StreamOpenState::Connecting, true) => {
+                    return Err(PrepareResumeError::OpenStateMismatch { stream_id });
+                }
+            }
             if peer_count.written_byte_count < stream.outgoing.granted_byte_count
                 || peer_count.written_byte_count > peer_count.received_byte_count
                 || peer_count.received_byte_count > stream.outgoing.read_byte_count
@@ -1073,6 +1257,22 @@ impl ForwardStreamEngine {
             stream.outgoing.sent_byte_count = peer_count.received_byte_count;
             stream.reader_condvar.notify_all();
             stream.writer_condvar.notify_all();
+        }
+        for reopened_stream_id in reopened_stream_ids {
+            let Some(forward_id) = table
+                .stream_by_id
+                .get(&reopened_stream_id)
+                .map(|stream| stream.forward_id)
+            else {
+                continue;
+            };
+            enqueue_control_frame_locked(
+                &mut table,
+                ForwardControlFrame::OpenStream {
+                    stream_id: reopened_stream_id,
+                    forward_id,
+                },
+            );
         }
         drop(table);
         self.shared_table.notify_engine_waiters();
@@ -1169,6 +1369,529 @@ impl ForwardStreamEngine {
     }
 }
 
+/// One side's standing with a forward record, as a carry exports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarriedHeldForward {
+    /// This side listens: it opens the record's streams.
+    Listens,
+    /// The peer listens: this side connects each stream the peer opens
+    /// for the record to `connect_end`.
+    Connects {
+        /// The end each of the record's streams connects to.
+        connect_end: ForwardConnectEnd,
+    },
+}
+
+impl CarriedHeldForward {
+    /// The table form of this standing.
+    fn into_held_forward(self) -> HeldForward {
+        match self {
+            CarriedHeldForward::Listens => HeldForward::Listens,
+            CarriedHeldForward::Connects { connect_end } => HeldForward::Connects { connect_end },
+        }
+    }
+}
+
+/// One stream as a carry exports it: both directions' counts and bytes,
+/// and where it stands in its open, with its socket. `sent_byte_count` is
+/// not carried: a return sets it from the peer's received count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriedForwardStream {
+    /// The stream identifier.
+    pub stream_id: u32,
+    /// The forward record the stream belongs to.
+    pub forward_id: u64,
+    /// Bytes read from the socket and not yet covered by the peer's
+    /// grant, base64 as the record writes it.
+    pub kept_bytes_base64: String,
+    /// The peer's last written count for the outgoing direction.
+    pub granted_byte_count: u64,
+    /// Bytes read from the socket.
+    pub read_byte_count: u64,
+    /// The socket read returned end of input.
+    pub has_seen_end_of_input: bool,
+    /// Received, unwritten bytes, base64 as the record writes it.
+    pub queued_bytes_base64: String,
+    /// Bytes written to the socket.
+    pub written_byte_count: u64,
+    /// The last count a grant named.
+    pub last_granted_byte_count: u64,
+    /// The total bytes the peer sends in this direction, once its end
+    /// frame arrived.
+    pub peer_end_byte_count: Option<u64>,
+    /// The socket write half shut down at the peer end count.
+    pub has_delivered_end: bool,
+    /// Where the stream stands in its open, with its carried socket.
+    pub open_state: CarriedStreamOpenState,
+}
+
+/// Where one carried stream stands in its open, with its carried socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarriedStreamOpenState {
+    /// This side opened the stream, and the peer's answer is pending.
+    PendingOpen {
+        /// This side's end of the stream.
+        socket: CarriedSocket,
+    },
+    /// The peer opened the stream, and this side's connect is pending. No
+    /// socket is carried: the importing engine connects the stream again.
+    Connecting,
+    /// Both ends of the stream are connected.
+    Open {
+        /// This side's end of the stream.
+        socket: CarriedSocket,
+    },
+}
+
+impl CarriedStreamOpenState {
+    /// The carried socket, or `None` for a connecting stream.
+    #[must_use]
+    pub fn get_socket(&self) -> Option<&CarriedSocket> {
+        match self {
+            CarriedStreamOpenState::PendingOpen { socket }
+            | CarriedStreamOpenState::Open { socket } => Some(socket),
+            CarriedStreamOpenState::Connecting => None,
+        }
+    }
+}
+
+/// One forward connection as a carry exports it, paused and with its link
+/// ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriedForwardConnection {
+    /// Which side of the connection this engine serves.
+    pub role: ForwardStreamRole,
+    /// The link generation the table holds; a return claims the next.
+    pub link_generation: u64,
+    /// The next viewer stream identifier.
+    pub next_viewer_stream_id: u64,
+    /// The next router stream identifier.
+    pub next_router_stream_id: u64,
+    /// The highest viewer stream identifier opened.
+    pub highest_viewer_open_stream_id: u32,
+    /// The highest router stream identifier opened.
+    pub highest_router_open_stream_id: u32,
+    /// The forward records this side holds, with their standing.
+    pub held_forwards: Vec<(u64, CarriedHeldForward)>,
+    /// Every carried stream.
+    pub streams: Vec<CarriedForwardStream>,
+    /// Streams an export dropped without carrying: no socket stood for
+    /// them, or the socket could not be carried. Their ids only; the
+    /// caller warns with them.
+    pub dropped_stream_ids: Vec<u32>,
+}
+
+/// One imported carried connection: the engine, and the streams import
+/// dropped (their socket failed validation or wrapping, or their bytes
+/// did not decode), as `(stream_id, forward_id)` pairs for the caller's
+/// warning.
+pub struct ImportedCarriedConnection {
+    /// The engine, in `LinkState::Down` at the carried generation, its
+    /// stream threads running.
+    pub engine: ForwardStreamEngine,
+    /// The streams import dropped, by stream and forward id.
+    pub dropped_streams: Vec<(u32, u64)>,
+}
+
+/// Why a carried connection could not be exported.
+#[derive(Debug)]
+pub enum ExportCarriedConnectionError {
+    /// The engine is closed.
+    EngineClosed,
+}
+
+impl ForwardStreamEngine {
+    /// Pause every stream reader and writer of this engine: end the
+    /// current link generation as a dropped link and move the generation
+    /// past every claim on it, set the pause flag, write the wake byte,
+    /// wake every stream condvar, and wait until no socket step is marked
+    /// running and every stream thread has left, handing its socket back
+    /// into its entry. After the call, the link reader applies no frame,
+    /// no admission attaches a link, and every byte that left or entered a
+    /// socket stands in the table: an export reads a table no thread
+    /// changes. Streams in every open state stay.
+    ///
+    /// A second call while paused returns at once. A closed engine
+    /// returns at once.
+    pub fn pause_stream_socket_io(&self) {
+        let stream_condvars = {
+            let mut table = lock_stream_table(&self.shared_table);
+            if table.is_stream_io_paused || table.is_closed {
+                return;
+            }
+            let ended_link_generation = table.link_generation;
+            end_link_locked(
+                &mut table,
+                ended_link_generation,
+                ForwardLinkEndReason::Dropped,
+            );
+            table.link_generation += 1;
+            table.is_stream_io_paused = true;
+            table
+                .stream_by_id
+                .values()
+                .map(|stream| (stream.reader_condvar.clone(), stream.writer_condvar.clone()))
+                .collect::<Vec<(Arc<Condvar>, Arc<Condvar>)>>()
+        };
+        #[cfg(windows)]
+        {
+            let table = lock_stream_table(&self.shared_table);
+            let mut pipe_watches: Vec<Arc<crate::transport::PipeDirectionWatch>> = Vec::new();
+            for stream in table.stream_by_id.values() {
+                if let Some(StreamSocketCloser::NamedPipe {
+                    read_pipe_watch,
+                    write_pipe_watch,
+                }) = &stream.socket_closer
+                {
+                    pipe_watches.push(read_pipe_watch.clone());
+                    pipe_watches.push(write_pipe_watch.clone());
+                }
+            }
+            drop(table);
+            for pipe_watch in &pipe_watches {
+                pipe_watch.pause_direction();
+            }
+        }
+        self.shared_table.notify_link_writer();
+        self.shared_table.notify_engine_waiters();
+        write_wake_byte(&self.shared_table.wake_write_end);
+        for (reader_condvar, writer_condvar) in &stream_condvars {
+            reader_condvar.notify_all();
+            writer_condvar.notify_all();
+        }
+        let mut table = lock_stream_table(&self.shared_table);
+        while table.running_socket_step_count > 0 || table.live_stream_worker_count > 0 {
+            table = self
+                .shared_table
+                .engine_condvar
+                .wait(table)
+                .unwrap_or_else(|poison_error| poison_error.into_inner());
+        }
+    }
+
+    /// Resume stream socket I/O after a pause that carried nothing: clear
+    /// the flag, drain the wake byte, and respawn the reader and writer of
+    /// every open stream and every stream whose open waits on the peer,
+    /// from the socket its entry holds (its paused reader or writer socket,
+    /// else its closer's socket). A stream with no socket anywhere keeps no
+    /// threads; its reset announcement, when one is owed, still goes out on
+    /// the next link. A connecting stream keeps its connect worker.
+    pub fn resume_stream_socket_io(&self) {
+        let mut respawns: Vec<(u32, StreamSocket)> = Vec::new();
+        {
+            let mut table = lock_stream_table(&self.shared_table);
+            if !table.is_stream_io_paused {
+                return;
+            }
+            table.is_stream_io_paused = false;
+            drain_wake_read_end(&self.shared_table.wake_read_end);
+            for stream in table.stream_by_id.values_mut() {
+                if stream.open_state == StreamOpenState::Connecting {
+                    continue;
+                }
+                let paused_reader_socket = stream.paused_reader_socket.take();
+                let paused_writer_socket = stream.paused_writer_socket.take();
+                let socket =
+                    paused_reader_socket.or(paused_writer_socket).or_else(|| {
+                        match &stream.socket_closer {
+                            Some(StreamSocketCloser::Socket(closer_socket)) => {
+                                closer_socket.try_clone_socket().ok()
+                            }
+                            _ => None,
+                        }
+                    });
+                if let Some(socket) = socket {
+                    respawns.push((stream.stream_id, socket));
+                }
+            }
+        }
+        self.shared_table.notify_engine_waiters();
+        for (stream_id, socket) in respawns {
+            let split_result = socket.split_for_workers();
+            let Ok((reader_socket, writer_socket, socket_closer)) = split_result else {
+                mark_stream_for_reset(&self.shared_table, stream_id);
+                continue;
+            };
+            let published_sockets = {
+                let mut table = lock_stream_table(&self.shared_table);
+                let Some(stream) = table.stream_by_id.get_mut(&stream_id) else {
+                    continue;
+                };
+                stream.socket_closer = Some(socket_closer);
+                publish_stream_sockets_locked(&mut table, stream_id, reader_socket, writer_socket)
+            };
+            if let Some((reader_socket, writer_socket)) = published_sockets {
+                spawn_stream_socket_threads(
+                    &self.shared_table,
+                    stream_id,
+                    reader_socket,
+                    writer_socket,
+                );
+            }
+        }
+    }
+
+    /// Export this connection for a carry. The pause must stand: it ended
+    /// the link. Every stream's open state, counts, and kept and queued
+    /// bytes are collected under one lock. A stream that is open, or whose
+    /// open waits on the peer, carries its socket, converted where it
+    /// stands in its entry: the descriptor number written down stays open
+    /// in this process until the exec, so the entry keeps its socket. On
+    /// Unix the descriptor's close-on-exec clears once its carried form is
+    /// built. A connecting stream carries no socket: the importing engine
+    /// connects it again. A stream with no socket standing, or whose
+    /// socket cannot be carried toward `target_process_id`, is dropped and
+    /// named in `dropped_stream_ids`; the peer's resume ends it there.
+    /// `sent_byte_count` is not carried: a return sets it from the peer's
+    /// received count.
+    ///
+    /// # Errors
+    /// [`ExportCarriedConnectionError::EngineClosed`] on a closed engine.
+    pub fn export_carried_connection(
+        &self,
+        target_process_id: u32,
+    ) -> Result<CarriedForwardConnection, ExportCarriedConnectionError> {
+        use base64::Engine;
+        let mut dropped_stream_ids: Vec<u32> = Vec::new();
+        let mut streams: Vec<CarriedForwardStream> = Vec::new();
+        let table = lock_stream_table(&self.shared_table);
+        debug_assert!(table.is_stream_io_paused);
+        if table.is_closed {
+            return Err(ExportCarriedConnectionError::EngineClosed);
+        }
+        for stream in table.stream_by_id.values() {
+            let open_state = match stream.open_state {
+                StreamOpenState::Connecting => CarriedStreamOpenState::Connecting,
+                StreamOpenState::PendingOpen | StreamOpenState::Open => {
+                    let Some(carried_socket) = carry_stream_entry_socket(stream, target_process_id)
+                    else {
+                        dropped_stream_ids.push(stream.stream_id);
+                        continue;
+                    };
+                    if stream.open_state == StreamOpenState::Open {
+                        CarriedStreamOpenState::Open {
+                            socket: carried_socket,
+                        }
+                    } else {
+                        CarriedStreamOpenState::PendingOpen {
+                            socket: carried_socket,
+                        }
+                    }
+                }
+            };
+            let kept_bytes: Vec<u8> = stream.outgoing.kept_bytes.iter().copied().collect();
+            let queued_bytes: Vec<u8> = stream.incoming.queued_bytes.iter().copied().collect();
+            streams.push(CarriedForwardStream {
+                stream_id: stream.stream_id,
+                forward_id: stream.forward_id,
+                kept_bytes_base64: base64::engine::general_purpose::STANDARD.encode(&kept_bytes),
+                granted_byte_count: stream.outgoing.granted_byte_count,
+                read_byte_count: stream.outgoing.read_byte_count,
+                has_seen_end_of_input: stream.outgoing.has_seen_end_of_input,
+                queued_bytes_base64: base64::engine::general_purpose::STANDARD
+                    .encode(&queued_bytes),
+                written_byte_count: stream.incoming.written_byte_count,
+                last_granted_byte_count: stream.incoming.last_granted_byte_count,
+                peer_end_byte_count: stream.incoming.peer_end_byte_count,
+                has_delivered_end: stream.incoming.has_delivered_end,
+                open_state,
+            });
+        }
+        let held_forwards: Vec<(u64, CarriedHeldForward)> = table
+            .held_forward_by_id
+            .iter()
+            .map(|(forward_id, held_forward)| {
+                let carried_held_forward = match held_forward {
+                    HeldForward::Listens => CarriedHeldForward::Listens,
+                    HeldForward::Connects { connect_end } => CarriedHeldForward::Connects {
+                        connect_end: connect_end.clone(),
+                    },
+                };
+                (*forward_id, carried_held_forward)
+            })
+            .collect();
+        Ok(CarriedForwardConnection {
+            role: table.role,
+            link_generation: table.link_generation,
+            next_viewer_stream_id: table.next_viewer_stream_id,
+            next_router_stream_id: table.next_router_stream_id,
+            highest_viewer_open_stream_id: table.highest_viewer_open_stream_id,
+            highest_router_open_stream_id: table.highest_router_open_stream_id,
+            held_forwards,
+            streams,
+            dropped_stream_ids,
+        })
+    }
+
+    /// Build the engine a carried connection resumes into: a fresh engine
+    /// in `LinkState::Down` at the carried generation, identifiers and
+    /// held forwards restored, and each stream in its carried open state.
+    /// An open stream, or one whose open waits on the peer, has its socket
+    /// wrapped and its threads spawned; a socket that fails wrapping is
+    /// closed and its stream dropped. A connecting stream joins the
+    /// connect queue toward the end its held forward names, and connect
+    /// workers start; a connecting stream whose forward this side does not
+    /// hold as one it connects is dropped. A stream whose kept or queued
+    /// bytes do not decode has its socket closed and is dropped. When the
+    /// engine's wake pair cannot be created, every carried socket is closed
+    /// and the import gives `None`. A return then runs the existing
+    /// `claim_link_generation`, `take_stream_resume` and `prepare_resume`
+    /// unchanged.
+    pub fn import_carried_connection(
+        carried: CarriedForwardConnection,
+        connect_stream_end: ConnectStreamEndFunction,
+    ) -> Option<ImportedCarriedConnection> {
+        use base64::Engine;
+        let engine = match ForwardStreamEngine::try_new(carried.role, connect_stream_end) {
+            Ok(engine) => engine,
+            Err(_) => {
+                for stream in &carried.streams {
+                    if let Some(carried_socket) = stream.open_state.get_socket() {
+                        super::stream_socket::close_carried_socket(carried_socket);
+                    }
+                }
+                return None;
+            }
+        };
+        {
+            let mut table = lock_stream_table(&engine.shared_table);
+            table.link_state = LinkState::Down;
+            table.link_generation = carried.link_generation;
+            table.next_viewer_stream_id = carried.next_viewer_stream_id;
+            table.next_router_stream_id = carried.next_router_stream_id;
+            table.highest_viewer_open_stream_id = carried.highest_viewer_open_stream_id;
+            table.highest_router_open_stream_id = carried.highest_router_open_stream_id;
+            for (forward_id, held_forward) in &carried.held_forwards {
+                table
+                    .held_forward_by_id
+                    .insert(*forward_id, held_forward.clone().into_held_forward());
+            }
+            table.change_count += 1;
+        }
+        let mut dropped_streams: Vec<(u32, u64)> = Vec::new();
+        let mut spawns: Vec<(u32, StreamSocket, StreamSocket)> = Vec::new();
+        let mut connect_worker_start_count: usize = 0;
+        for stream in carried.streams {
+            let stream_id = stream.stream_id;
+            let forward_id = stream.forward_id;
+            let kept_bytes =
+                base64::engine::general_purpose::STANDARD.decode(&stream.kept_bytes_base64);
+            let queued_bytes =
+                base64::engine::general_purpose::STANDARD.decode(&stream.queued_bytes_base64);
+            let (Ok(kept_bytes), Ok(queued_bytes)) = (kept_bytes, queued_bytes) else {
+                if let Some(carried_socket) = stream.open_state.get_socket() {
+                    super::stream_socket::close_carried_socket(carried_socket);
+                }
+                dropped_streams.push((stream_id, forward_id));
+                continue;
+            };
+            let (open_state, carried_socket) = match stream.open_state {
+                CarriedStreamOpenState::PendingOpen { socket } => {
+                    (StreamOpenState::PendingOpen, Some(socket))
+                }
+                CarriedStreamOpenState::Open { socket } => (StreamOpenState::Open, Some(socket)),
+                CarriedStreamOpenState::Connecting => (StreamOpenState::Connecting, None),
+            };
+            let mut stream_entry = StreamEntry::new(stream_id, open_state);
+            let mut split_sockets: Option<(StreamSocket, StreamSocket)> = None;
+            match carried_socket {
+                Some(carried_socket) => {
+                    let split_result = carried_socket
+                        .wrap_stream_socket()
+                        .and_then(|wrapped_socket| wrapped_socket.split_for_workers());
+                    let Ok((reader_socket, writer_socket, socket_closer)) = split_result else {
+                        dropped_streams.push((stream_id, forward_id));
+                        continue;
+                    };
+                    split_sockets = Some((reader_socket, writer_socket));
+                    stream_entry.socket_closer = Some(socket_closer);
+                }
+                None => {
+                    let held_connect_end = match lock_stream_table(&engine.shared_table)
+                        .held_forward_by_id
+                        .get(&forward_id)
+                    {
+                        Some(HeldForward::Connects { connect_end }) => Some(connect_end.clone()),
+                        Some(HeldForward::Listens) | None => None,
+                    };
+                    let Some(connect_end) = held_connect_end else {
+                        dropped_streams.push((stream_id, forward_id));
+                        continue;
+                    };
+                    stream_entry.connect_end = Some(connect_end);
+                }
+            }
+            stream_entry.forward_id = forward_id;
+            stream_entry.outgoing.kept_bytes = kept_bytes.into();
+            stream_entry.outgoing.granted_byte_count = stream.granted_byte_count;
+            stream_entry.outgoing.read_byte_count = stream.read_byte_count;
+            stream_entry.outgoing.has_seen_end_of_input = stream.has_seen_end_of_input;
+            stream_entry.incoming.queued_bytes = queued_bytes.into();
+            stream_entry.incoming.written_byte_count = stream.written_byte_count;
+            stream_entry.incoming.last_granted_byte_count = stream.last_granted_byte_count;
+            stream_entry.incoming.peer_end_byte_count = stream.peer_end_byte_count;
+            stream_entry.incoming.has_delivered_end = stream.has_delivered_end;
+            let is_connecting = stream_entry.open_state == StreamOpenState::Connecting;
+            let mut table = lock_stream_table(&engine.shared_table);
+            table.stream_by_id.insert(stream_id, stream_entry);
+            if let Some((reader_socket, writer_socket)) = split_sockets {
+                if let Some((reader_socket, writer_socket)) = publish_stream_sockets_locked(
+                    &mut table,
+                    stream_id,
+                    reader_socket,
+                    writer_socket,
+                ) {
+                    spawns.push((stream_id, reader_socket, writer_socket));
+                }
+            }
+            if is_connecting && queue_stream_connect_locked(&mut table, stream_id) {
+                connect_worker_start_count += 1;
+            }
+        }
+        for (stream_id, reader_socket, writer_socket) in spawns {
+            spawn_stream_socket_threads(
+                &engine.shared_table,
+                stream_id,
+                reader_socket,
+                writer_socket,
+            );
+        }
+        for _ in 0..connect_worker_start_count {
+            start_counted_connect_worker(&engine.shared_table);
+        }
+        Some(ImportedCarriedConnection {
+            engine,
+            dropped_streams,
+        })
+    }
+}
+
+/// The carried form of the socket `stream` holds, toward
+/// `target_process_id`: its paused reader socket, else its paused writer
+/// socket, else its closer's socket. The entry keeps the socket. On Unix
+/// the descriptor's close-on-exec clears after the carried form is built.
+/// `None` when the entry holds no socket, the carried form cannot be
+/// built, or the flag does not clear.
+fn carry_stream_entry_socket(
+    stream: &StreamEntry,
+    target_process_id: u32,
+) -> Option<CarriedSocket> {
+    let socket_source = stream
+        .paused_reader_socket
+        .as_ref()
+        .or(stream.paused_writer_socket.as_ref())
+        .or(match &stream.socket_closer {
+            Some(StreamSocketCloser::Socket(closer_socket)) => Some(closer_socket),
+            _ => None,
+        })?;
+    let carried_socket =
+        carried_socket_from_stream_socket(socket_source, target_process_id).ok()?;
+    #[cfg(unix)]
+    super::stream_socket::set_descriptor_close_on_exec(socket_source.get_descriptor(), false)
+        .ok()?;
+    Some(carried_socket)
+}
+
 /// Store the closer of one split stream socket, or resolve the
 /// split failure. On success the stream's closer stands in the table
 /// and the reader and writer sockets come back for their threads. On
@@ -1207,6 +1930,36 @@ pub(super) fn store_stream_socket_split(
     let stream = table.stream_by_id.get_mut(&stream_id)?;
     stream.socket_closer = Some(socket_closer);
     Some((reader_socket, writer_socket))
+}
+
+/// Queue `stream_id` for a connect worker. Returns whether a new worker
+/// must start: fewer than [`MAX_STREAM_COUNT_PER_CONNECTION`] workers run.
+/// The running count already counts that worker.
+fn queue_stream_connect_locked(table: &mut StreamTable, stream_id: u32) -> bool {
+    table.connect_queue.push_back(stream_id);
+    let should_spawn_connect_worker =
+        table.running_connect_worker_count < MAX_STREAM_COUNT_PER_CONNECTION;
+    if should_spawn_connect_worker {
+        table.running_connect_worker_count += 1;
+    }
+    should_spawn_connect_worker
+}
+
+/// Start the connect worker [`queue_stream_connect_locked`] counted. When
+/// its thread does not start, the count drops back, and the last missing
+/// worker refuses every queued connect.
+fn start_counted_connect_worker(shared_table: &SharedStreamTable) {
+    if spawn_connect_worker(shared_table) {
+        return;
+    }
+    let mut table = lock_stream_table(shared_table);
+    table.running_connect_worker_count -= 1;
+    if table.running_connect_worker_count == 0 {
+        refuse_queued_connects_locked(&mut table);
+    }
+    drop(table);
+    shared_table.notify_link_writer();
+    shared_table.notify_engine_waiters();
 }
 
 /// Start one connect worker on the engine. Returns whether the worker
@@ -1289,14 +2042,283 @@ fn run_connect_worker(shared_table: SharedStreamTable) {
     }
 }
 
-/// Start the reader and writer threads of one stream's split socket. A
-/// thread that does not start marks the stream for a reset announcement.
+/// One stream worker thread's ownership of its socket and of its place in
+/// `live_stream_worker_count`. Dropping it — on every thread exit path and
+/// on a panic — hands the socket back into the stream's entry when a pause
+/// stands, settles the count, and wakes a waiting pause.
+struct StreamWorkerGuard {
+    shared_table: SharedStreamTable,
+    stream_id: u32,
+    is_reader: bool,
+    socket: Option<StreamSocket>,
+}
+
+impl StreamWorkerGuard {
+    fn new(
+        shared_table: SharedStreamTable,
+        stream_id: u32,
+        is_reader: bool,
+        socket: StreamSocket,
+    ) -> StreamWorkerGuard {
+        StreamWorkerGuard {
+            shared_table,
+            stream_id,
+            is_reader,
+            socket: Some(socket),
+        }
+    }
+
+    /// The socket this thread works on.
+    fn get_socket(&self) -> &StreamSocket {
+        self.socket.as_ref().expect("the worker holds its socket")
+    }
+
+    /// The socket this thread works on, mutably.
+    fn get_socket_mut(&mut self) -> &mut StreamSocket {
+        self.socket.as_mut().expect("the worker holds its socket")
+    }
+}
+
+impl Drop for StreamWorkerGuard {
+    fn drop(&mut self) {
+        let socket = self.socket.take();
+        {
+            let mut table = lock_stream_table(&self.shared_table);
+            if table.is_stream_io_paused {
+                if let Some(socket) = socket {
+                    if let Some(stream) = table.stream_by_id.get_mut(&self.stream_id) {
+                        if self.is_reader {
+                            stream.paused_reader_socket = Some(socket);
+                        } else {
+                            stream.paused_writer_socket = Some(socket);
+                        }
+                    }
+                }
+            }
+            table.live_stream_worker_count -= 1;
+        }
+        self.shared_table.notify_engine_waiters();
+    }
+}
+
+/// One running socket step's place in `running_socket_step_count`.
+/// Dropping it — after the step's bytes are recorded, and on a panic —
+/// settles the count a pause waits on.
+struct RunningSocketStepGuard {
+    shared_table: SharedStreamTable,
+}
+
+impl Drop for RunningSocketStepGuard {
+    fn drop(&mut self) {
+        {
+            let mut table = lock_stream_table(&self.shared_table);
+            table.running_socket_step_count -= 1;
+        }
+        self.shared_table.notify_engine_waiters();
+    }
+}
+
+/// Mark one socket step running, unless stream I/O stands paused.
+/// Returns `None` when paused: the caller leaves its socket to its worker
+/// guard and ends its thread.
+fn try_mark_socket_step_running(
+    shared_table: &SharedStreamTable,
+) -> Option<RunningSocketStepGuard> {
+    let mut table = lock_stream_table(shared_table);
+    if table.is_stream_io_paused {
+        return None;
+    }
+    table.running_socket_step_count += 1;
+    Some(RunningSocketStepGuard {
+        shared_table: Arc::clone(shared_table),
+    })
+}
+
+/// The readiness a stream reader waits for: poll `POLLIN` on Unix,
+/// `POLLRDNORM` on Windows.
+#[cfg(unix)]
+pub(crate) const SOCKET_READ_EVENT: i16 = libc::POLLIN;
+/// The readiness a stream reader waits for on Windows.
+#[cfg(windows)]
+pub(crate) const SOCKET_READ_EVENT: i16 = windows_sys::Win32::Networking::WinSock::POLLRDNORM;
+/// The readiness a stream writer waits for: poll `POLLOUT` on Unix,
+/// `POLLWRNORM` on Windows.
+#[cfg(unix)]
+const SOCKET_WRITE_EVENT: i16 = libc::POLLOUT;
+/// The readiness a stream writer waits for on Windows.
+#[cfg(windows)]
+const SOCKET_WRITE_EVENT: i16 = windows_sys::Win32::Networking::WinSock::POLLWRNORM;
+
+/// What a wait for socket-or-wake readiness found.
+pub(crate) enum SocketWaitOutcome {
+    /// The socket is ready (or is a named pipe, which never waits here).
+    SocketReady,
+    /// The wake end holds its byte.
+    WakeReady,
+    /// The wait itself failed.
+    Failed,
+}
+
+/// The raw socket a readiness wait polls: a descriptor on Unix.
+#[cfg(unix)]
+pub(crate) type RawSocketValue = std::os::fd::RawFd;
+/// The raw socket a readiness wait polls: a `SOCKET` on Windows.
+#[cfg(windows)]
+pub(crate) type RawSocketValue = std::os::windows::io::RawSocket;
+
+/// Wait until `socket` is ready for `poll_events` or the engine wake byte
+/// stands, with no time limit. A named pipe answers `SocketReady` at
+/// once. The caller re-checks the pause flag under the lock after every
+/// return.
+fn wait_for_socket_or_wake(
+    shared_table: &SharedStreamTable,
+    socket: &StreamSocket,
+    poll_events: i16,
+) -> SocketWaitOutcome {
+    #[cfg(windows)]
+    if matches!(socket, StreamSocket::NamedPipe(_)) {
+        return SocketWaitOutcome::SocketReady;
+    }
+    #[cfg(unix)]
+    let socket_value = socket.get_descriptor();
+    #[cfg(windows)]
+    let socket_value = socket.get_socket_value();
+    #[cfg(any(unix, windows))]
+    {
+        wait_for_raw_socket_or_wake(socket_value, poll_events, &shared_table.wake_read_end)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (shared_table, socket, poll_events);
+        SocketWaitOutcome::SocketReady
+    }
+}
+
+/// Wait until `socket_value` is ready for `poll_events` or
+/// `wake_read_end` holds a byte, with no time limit: `poll` on Unix,
+/// `WSAPoll` on Windows. A wait that a signal interrupts (Unix) or an APC
+/// interrupts (Windows) waits again. A listening socket reports a pending
+/// connection as read readiness.
+#[cfg(any(unix, windows))]
+pub(crate) fn wait_for_raw_socket_or_wake(
+    socket_value: RawSocketValue,
+    poll_events: i16,
+    wake_read_end: &WakeReadEnd,
+) -> SocketWaitOutcome {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            let socket_poll = libc::pollfd {
+                fd: socket_value,
+                events: poll_events,
+                revents: 0,
+            };
+            let mut wake_poll = libc::pollfd {
+                fd: wake_read_end.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let mut polls = [socket_poll, wake_poll];
+            // SAFETY: both `pollfd`s are valid and live through the call,
+            // and both descriptors are open sockets.
+            let ready_count = unsafe { libc::poll(polls.as_mut_ptr(), 2, -1) };
+            if ready_count > 0 {
+                wake_poll = polls[1];
+                if wake_poll.revents & libc::POLLIN != 0 {
+                    return SocketWaitOutcome::WakeReady;
+                }
+                return SocketWaitOutcome::SocketReady;
+            }
+            if ready_count == 0 {
+                continue;
+            }
+            let poll_error = io::Error::last_os_error();
+            if poll_error.kind() != io::ErrorKind::Interrupted {
+                return SocketWaitOutcome::Failed;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawSocket, AsSocket};
+        use windows_sys::Win32::Networking::WinSock::{
+            WSAGetLastError, WSAPoll, POLLIN, WSAEINTR, WSAPOLLFD,
+        };
+        loop {
+            let mut polls = [
+                WSAPOLLFD {
+                    fd: socket_value as usize,
+                    events: poll_events,
+                    revents: 0,
+                },
+                WSAPOLLFD {
+                    fd: wake_read_end.as_socket().as_raw_socket() as usize,
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: both `WSAPOLLFD`s are valid and live through the call,
+            // and both sockets are open.
+            let ready_count = unsafe { WSAPoll(polls.as_mut_ptr(), 2, -1) };
+            if ready_count > 0 {
+                if polls[1].revents & POLLIN != 0 {
+                    return SocketWaitOutcome::WakeReady;
+                }
+                return SocketWaitOutcome::SocketReady;
+            }
+            if ready_count == 0 {
+                continue;
+            }
+            // SAFETY: `WSAGetLastError` takes no argument and reads the calling
+            // thread's last Winsock error.
+            let wait_error_code = unsafe { WSAGetLastError() };
+            if wait_error_code != WSAEINTR {
+                return SocketWaitOutcome::Failed;
+            }
+        }
+    }
+}
+
+/// Publish one stream's split sockets under the table lock that holds the
+/// stream's entry. While stream I/O stands paused, the reader socket goes
+/// to the entry's `paused_reader_socket`, the writer socket to its
+/// `paused_writer_socket`, and `None` comes back: no thread starts, and
+/// an export or a resume finds the socket in the entry. Otherwise
+/// `live_stream_worker_count` rises by 2 and both sockets come back for
+/// [`spawn_stream_socket_threads`]: a pause that starts after the lock
+/// drops waits for both threads and finds their sockets in the entry.
+/// With no entry for `stream_id`, the sockets close and `None` comes
+/// back.
+fn publish_stream_sockets_locked(
+    table: &mut StreamTable,
+    stream_id: u32,
+    reader_socket: StreamSocket,
+    writer_socket: StreamSocket,
+) -> Option<(StreamSocket, StreamSocket)> {
+    let is_stream_io_paused = table.is_stream_io_paused;
+    let stream = table.stream_by_id.get_mut(&stream_id)?;
+    if is_stream_io_paused {
+        stream.paused_reader_socket = Some(reader_socket);
+        stream.paused_writer_socket = Some(writer_socket);
+        return None;
+    }
+    table.live_stream_worker_count += 2;
+    Some((reader_socket, writer_socket))
+}
+
+/// Start the reader and writer threads of one stream's split socket,
+/// both already counted in `live_stream_worker_count` by
+/// [`publish_stream_sockets_locked`]. A thread that does not start
+/// leaves the count and marks the stream for a reset announcement.
 fn spawn_stream_socket_threads(
     shared_table: &SharedStreamTable,
     stream_id: u32,
     reader_socket: StreamSocket,
     writer_socket: StreamSocket,
 ) -> bool {
+    let has_non_blocking_failed = reader_socket.set_non_blocking(true).is_err()
+        || writer_socket.set_non_blocking(true).is_err();
     let reader_shared_table = Arc::clone(shared_table);
     let reader_spawned = std::thread::Builder::new()
         .name("koshi-forward-stream-reader".to_string())
@@ -1307,8 +2329,17 @@ fn spawn_stream_socket_threads(
         .name("koshi-forward-stream-writer".to_string())
         .spawn(move || run_stream_writer(writer_shared_table, stream_id, writer_socket))
         .is_ok();
-    if reader_spawned && writer_spawned {
+    if reader_spawned && writer_spawned && !has_non_blocking_failed {
         return true;
+    }
+    {
+        let mut table = lock_stream_table(shared_table);
+        if !reader_spawned {
+            table.live_stream_worker_count -= 1;
+        }
+        if !writer_spawned {
+            table.live_stream_worker_count -= 1;
+        }
     }
     let mut table = lock_stream_table(shared_table);
     let stream_condvars = table.stream_by_id.get_mut(&stream_id).map(|stream| {
@@ -1325,7 +2356,11 @@ fn spawn_stream_socket_threads(
 }
 
 /// Read one stream's socket into its kept bytes, under the window rule.
-fn run_stream_reader(shared_table: SharedStreamTable, stream_id: u32, mut socket: StreamSocket) {
+/// Each read is one marked step: the pause waits for the mark, and every
+/// byte the step moved is recorded under the lock before the mark clears.
+fn run_stream_reader(shared_table: SharedStreamTable, stream_id: u32, socket: StreamSocket) {
+    let mut worker_guard =
+        StreamWorkerGuard::new(Arc::clone(&shared_table), stream_id, true, socket);
     let mut read_buffer = vec![0u8; MAX_FORWARD_DATA_BYTE_COUNT];
     loop {
         let read_limit_byte_count = {
@@ -1334,7 +2369,7 @@ fn run_stream_reader(shared_table: SharedStreamTable, stream_id: u32, mut socket
                 let Some(stream) = table.stream_by_id.get(&stream_id) else {
                     return;
                 };
-                if table.is_closed || stream.needs_reset_announcement {
+                if table.is_closed || table.is_stream_io_paused || stream.needs_reset_announcement {
                     return;
                 }
                 let ungranted_byte_count =
@@ -1350,42 +2385,74 @@ fn run_stream_reader(shared_table: SharedStreamTable, stream_id: u32, mut socket
                     .unwrap_or_else(|poison_error| poison_error.into_inner());
             }
         };
-        match socket.read(&mut read_buffer[..read_limit_byte_count]) {
-            Ok(0) => {
+        match wait_for_socket_or_wake(&shared_table, worker_guard.get_socket(), SOCKET_READ_EVENT) {
+            SocketWaitOutcome::WakeReady => {
+                {
+                    let table = lock_stream_table(&shared_table);
+                    if table.is_stream_io_paused {
+                        return;
+                    }
+                }
+                drain_wake_read_end(&shared_table.wake_read_end);
+            }
+            SocketWaitOutcome::SocketReady => {}
+            SocketWaitOutcome::Failed => {
+                mark_stream_for_reset(&shared_table, stream_id);
+                return;
+            }
+        }
+        let Some(step_guard) = try_mark_socket_step_running(&shared_table) else {
+            return;
+        };
+        let step_outcome = worker_guard
+            .get_socket_mut()
+            .read_pausable(&mut read_buffer[..read_limit_byte_count]);
+        match step_outcome {
+            PausableStepOutcome::Completed(0) => {
                 let mut table = lock_stream_table(&shared_table);
                 if let Some(stream) = table.stream_by_id.get_mut(&stream_id) {
                     stream.outgoing.has_seen_end_of_input = true;
                 }
                 let is_completed = forget_completed_stream_locked(&mut table, stream_id);
                 drop(table);
+                drop(step_guard);
                 shared_table.notify_link_writer();
                 if is_completed {
                     shared_table.notify_engine_waiters();
                 }
                 return;
             }
-            Ok(read_byte_count) => {
-                let mut table = lock_stream_table(&shared_table);
-                if let Some(stream) = table.stream_by_id.get_mut(&stream_id) {
-                    if !stream.needs_reset_announcement {
-                        stream
-                            .outgoing
-                            .kept_bytes
-                            .extend(&read_buffer[..read_byte_count]);
-                        stream.outgoing.read_byte_count += read_byte_count as u64;
-                    }
+            PausableStepOutcome::Completed(read_byte_count) => {
+                record_read_bytes(&shared_table, stream_id, &read_buffer[..read_byte_count]);
+                drop(step_guard);
+            }
+            #[cfg(windows)]
+            PausableStepOutcome::MovedBeforePause(read_byte_count) => {
+                record_read_bytes(&shared_table, stream_id, &read_buffer[..read_byte_count]);
+                drop(step_guard);
+                return;
+            }
+            PausableStepOutcome::PausedWhileWaiting => {
+                drop(step_guard);
+                let table = lock_stream_table(&shared_table);
+                if table.is_stream_io_paused {
+                    return;
                 }
                 drop(table);
-                shared_table.notify_link_writer();
             }
-            Err(read_error) if read_error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => {
+            PausableStepOutcome::Failed(step_error)
+                if step_error.kind() == io::ErrorKind::Interrupted =>
+            {
+                drop(step_guard);
+            }
+            PausableStepOutcome::Failed(_) => {
                 let mut table = lock_stream_table(&shared_table);
                 let writer_condvar = table.stream_by_id.get_mut(&stream_id).map(|stream| {
                     stream.needs_reset_announcement = true;
                     stream.writer_condvar.clone()
                 });
                 drop(table);
+                drop(step_guard);
                 shared_table.notify_link_writer();
                 if let Some(writer_condvar) = writer_condvar {
                     writer_condvar.notify_all();
@@ -1396,18 +2463,95 @@ fn run_stream_reader(shared_table: SharedStreamTable, stream_id: u32, mut socket
     }
 }
 
+/// Append `read_bytes` to the kept bytes of stream `stream_id` and raise its
+/// read count, unless the stream owes a reset announcement. Wakes the link
+/// writer.
+fn record_read_bytes(shared_table: &SharedStreamTable, stream_id: u32, read_bytes: &[u8]) {
+    let mut table = lock_stream_table(shared_table);
+    if let Some(stream) = table.stream_by_id.get_mut(&stream_id) {
+        if !stream.needs_reset_announcement {
+            stream.outgoing.kept_bytes.extend(read_bytes);
+            stream.outgoing.read_byte_count += read_bytes.len() as u64;
+        }
+    }
+    drop(table);
+    shared_table.notify_link_writer();
+}
+
+/// Remove `written_byte_count` bytes from the incoming queue of stream
+/// `stream_id` and raise its written count. A grant frame queues once the
+/// queue is empty or 64 KiB stand ungranted. Wakes the stream's writer, the
+/// link writer when a grant queued, and the engine waiters when the stream
+/// completed and left the table.
+fn record_written_bytes(
+    shared_table: &SharedStreamTable,
+    stream_id: u32,
+    written_byte_count: usize,
+) {
+    let mut table = lock_stream_table(shared_table);
+    let mut has_enqueued_grant = false;
+    let mut writer_condvar: Option<Arc<Condvar>> = None;
+    if let Some(stream) = table.stream_by_id.get_mut(&stream_id) {
+        writer_condvar = Some(stream.writer_condvar.clone());
+        stream.incoming.queued_bytes.drain(..written_byte_count);
+        stream.incoming.written_byte_count += written_byte_count as u64;
+        if stream.incoming.written_byte_count > stream.incoming.last_granted_byte_count
+            && (stream.incoming.queued_bytes.is_empty()
+                || stream.incoming.written_byte_count - stream.incoming.last_granted_byte_count
+                    >= 64 * 1024)
+        {
+            stream.incoming.last_granted_byte_count = stream.incoming.written_byte_count;
+            has_enqueued_grant = true;
+            let grant_frame = ForwardControlFrame::GrantWindow {
+                stream_id,
+                written_byte_count: stream.incoming.written_byte_count,
+            };
+            enqueue_control_frame_locked(&mut table, grant_frame);
+        }
+    }
+    let is_completed = forget_completed_stream_locked(&mut table, stream_id);
+    drop(table);
+    if let Some(writer_condvar) = writer_condvar {
+        writer_condvar.notify_all();
+    }
+    if has_enqueued_grant {
+        shared_table.notify_link_writer();
+    }
+    if is_completed {
+        shared_table.notify_engine_waiters();
+    }
+}
+
+/// Mark one stream for a reset announcement and wake its reader and writer.
+fn mark_stream_for_reset(shared_table: &SharedStreamTable, stream_id: u32) {
+    let mut table = lock_stream_table(shared_table);
+    let stream_condvars = table.stream_by_id.get_mut(&stream_id).map(|stream| {
+        stream.needs_reset_announcement = true;
+        (stream.reader_condvar.clone(), stream.writer_condvar.clone())
+    });
+    drop(table);
+    shared_table.notify_link_writer();
+    if let Some((reader_condvar, writer_condvar)) = stream_condvars {
+        reader_condvar.notify_all();
+        writer_condvar.notify_all();
+    }
+}
+
 /// Write one stream's incoming queue to its socket, grant as it drains,
-/// and shut the write half down at the peer end count.
-fn run_stream_writer(shared_table: SharedStreamTable, stream_id: u32, mut socket: StreamSocket) {
+/// and shut the write half down at the peer end count. Each write and the
+/// shutdown are marked steps, as the reader's reads are.
+fn run_stream_writer(shared_table: SharedStreamTable, stream_id: u32, socket: StreamSocket) {
     enum WriterStep {
         Write(Vec<u8>),
         ShutDownWrite,
     }
+    let mut worker_guard =
+        StreamWorkerGuard::new(Arc::clone(&shared_table), stream_id, false, socket);
     loop {
         let writer_step = {
             let mut table = lock_stream_table(&shared_table);
             loop {
-                if table.is_closed {
+                if table.is_closed || table.is_stream_io_paused {
                     return;
                 }
                 let Some(stream) = table.stream_by_id.get_mut(&stream_id) else {
@@ -1419,7 +2563,6 @@ fn run_stream_writer(shared_table: SharedStreamTable, stream_id: u32, mut socket
                 if stream.incoming.peer_end_byte_count == Some(stream.incoming.written_byte_count)
                     && !stream.incoming.has_delivered_end
                 {
-                    stream.incoming.has_delivered_end = true;
                     break WriterStep::ShutDownWrite;
                 }
                 if stream.incoming.queued_bytes.is_empty() {
@@ -1446,92 +2589,92 @@ fn run_stream_writer(shared_table: SharedStreamTable, stream_id: u32, mut socket
         };
         match writer_step {
             WriterStep::ShutDownWrite => {
-                let _ = socket.shutdown_write();
+                let Some(step_guard) = try_mark_socket_step_running(&shared_table) else {
+                    return;
+                };
+                let _ = worker_guard.get_socket().shutdown_write();
                 let mut table = lock_stream_table(&shared_table);
+                if let Some(stream) = table.stream_by_id.get_mut(&stream_id) {
+                    stream.incoming.has_delivered_end = true;
+                }
                 let is_completed = forget_completed_stream_locked(&mut table, stream_id);
                 drop(table);
+                drop(step_guard);
                 if is_completed {
                     shared_table.notify_engine_waiters();
                 }
             }
-            WriterStep::Write(chunk_bytes) => match socket.write(&chunk_bytes) {
-                Ok(0) => {
-                    let mut table = lock_stream_table(&shared_table);
-                    let stream_condvars = table.stream_by_id.get_mut(&stream_id).map(|stream| {
-                        stream.needs_reset_announcement = true;
-                        (stream.reader_condvar.clone(), stream.writer_condvar.clone())
-                    });
-                    drop(table);
-                    shared_table.notify_link_writer();
-                    if let Some((reader_condvar, writer_condvar)) = stream_condvars {
-                        reader_condvar.notify_all();
-                        writer_condvar.notify_all();
-                    }
-                    return;
-                }
-                Ok(written_byte_count) => {
-                    let mut table = lock_stream_table(&shared_table);
-                    let mut did_enqueue_grant = false;
-                    let mut writer_condvar: Option<Arc<Condvar>> = None;
-                    if let Some(stream) = table.stream_by_id.get_mut(&stream_id) {
-                        writer_condvar = Some(stream.writer_condvar.clone());
-                        stream.incoming.queued_bytes.drain(..written_byte_count);
-                        stream.incoming.written_byte_count += written_byte_count as u64;
-                        if stream.incoming.written_byte_count
-                            > stream.incoming.last_granted_byte_count
-                            && (stream.incoming.queued_bytes.is_empty()
-                                || stream.incoming.written_byte_count
-                                    - stream.incoming.last_granted_byte_count
-                                    >= 64 * 1024)
+            WriterStep::Write(chunk_bytes) => {
+                match wait_for_socket_or_wake(
+                    &shared_table,
+                    worker_guard.get_socket(),
+                    SOCKET_WRITE_EVENT,
+                ) {
+                    SocketWaitOutcome::WakeReady => {
                         {
-                            stream.incoming.last_granted_byte_count =
-                                stream.incoming.written_byte_count;
-                            did_enqueue_grant = true;
-                            let grant_frame = ForwardControlFrame::GrantWindow {
-                                stream_id,
-                                written_byte_count: stream.incoming.written_byte_count,
-                            };
-                            enqueue_control_frame_locked(&mut table, grant_frame);
+                            let table = lock_stream_table(&shared_table);
+                            if table.is_stream_io_paused {
+                                return;
+                            }
+                        }
+                        drain_wake_read_end(&shared_table.wake_read_end);
+                        continue;
+                    }
+                    SocketWaitOutcome::SocketReady => {}
+                    SocketWaitOutcome::Failed => {
+                        mark_stream_for_reset(&shared_table, stream_id);
+                        return;
+                    }
+                }
+                let Some(step_guard) = try_mark_socket_step_running(&shared_table) else {
+                    return;
+                };
+                let step_outcome = worker_guard.get_socket_mut().write_pausable(&chunk_bytes);
+                match step_outcome {
+                    PausableStepOutcome::Completed(0) => {
+                        drop(step_guard);
+                        mark_stream_for_reset(&shared_table, stream_id);
+                        return;
+                    }
+                    PausableStepOutcome::Completed(written_byte_count) => {
+                        record_written_bytes(&shared_table, stream_id, written_byte_count);
+                        drop(step_guard);
+                    }
+                    #[cfg(windows)]
+                    PausableStepOutcome::MovedBeforePause(written_byte_count) => {
+                        record_written_bytes(&shared_table, stream_id, written_byte_count);
+                        drop(step_guard);
+                        return;
+                    }
+                    PausableStepOutcome::PausedWhileWaiting => {
+                        drop(step_guard);
+                        let table = lock_stream_table(&shared_table);
+                        if table.is_stream_io_paused {
+                            return;
+                        }
+                        drop(table);
+                    }
+                    PausableStepOutcome::Failed(step_error)
+                        if step_error.kind() == io::ErrorKind::Interrupted =>
+                    {
+                        drop(step_guard);
+                        let mut table = lock_stream_table(&shared_table);
+                        let writer_condvar = table
+                            .stream_by_id
+                            .get_mut(&stream_id)
+                            .map(|stream| stream.writer_condvar.clone());
+                        drop(table);
+                        if let Some(writer_condvar) = writer_condvar {
+                            writer_condvar.notify_all();
                         }
                     }
-                    let is_completed = forget_completed_stream_locked(&mut table, stream_id);
-                    drop(table);
-                    if let Some(writer_condvar) = writer_condvar {
-                        writer_condvar.notify_all();
-                    }
-                    if did_enqueue_grant {
-                        shared_table.notify_link_writer();
-                    }
-                    if is_completed {
-                        shared_table.notify_engine_waiters();
+                    PausableStepOutcome::Failed(_) => {
+                        drop(step_guard);
+                        mark_stream_for_reset(&shared_table, stream_id);
+                        return;
                     }
                 }
-                Err(write_error) if write_error.kind() == io::ErrorKind::Interrupted => {
-                    let mut table = lock_stream_table(&shared_table);
-                    let writer_condvar = table
-                        .stream_by_id
-                        .get_mut(&stream_id)
-                        .map(|stream| stream.writer_condvar.clone());
-                    drop(table);
-                    if let Some(writer_condvar) = writer_condvar {
-                        writer_condvar.notify_all();
-                    }
-                }
-                Err(_) => {
-                    let mut table = lock_stream_table(&shared_table);
-                    let stream_condvars = table.stream_by_id.get_mut(&stream_id).map(|stream| {
-                        stream.needs_reset_announcement = true;
-                        (stream.reader_condvar.clone(), stream.writer_condvar.clone())
-                    });
-                    drop(table);
-                    shared_table.notify_link_writer();
-                    if let Some((reader_condvar, writer_condvar)) = stream_condvars {
-                        reader_condvar.notify_all();
-                        writer_condvar.notify_all();
-                    }
-                    return;
-                }
-            },
+            }
         }
     }
 }
@@ -1557,7 +2700,7 @@ fn run_link_writer(
     mut frame_writer: FrameWriter,
 ) {
     loop {
-        let mut did_forget_completed_stream = false;
+        let mut has_forgotten_completed_stream = false;
         let writer_step = {
             let mut table = lock_stream_table(&shared_table);
             loop {
@@ -1597,7 +2740,7 @@ fn run_link_writer(
                 table.pending_control_frames.extend(announcement_frames);
                 for announced_stream_id in announced_end_stream_ids {
                     if forget_completed_stream_locked(&mut table, announced_stream_id) {
-                        did_forget_completed_stream = true;
+                        has_forgotten_completed_stream = true;
                     }
                 }
                 if let Some(control_frame) = table.pending_control_frames.pop_front() {
@@ -1618,7 +2761,7 @@ fn run_link_writer(
                     .unwrap_or_else(|poison_error| poison_error.into_inner());
             }
         };
-        if did_forget_completed_stream {
+        if has_forgotten_completed_stream {
             shared_table.notify_engine_waiters();
         }
         match writer_step {
@@ -1953,6 +3096,15 @@ fn run_link_reader(
     }
 }
 
+/// Whether a side of `role` opened `stream_id`: the viewer opens odd
+/// identifiers, the router even ones.
+fn is_stream_opened_by_role(role: ForwardStreamRole, stream_id: u32) -> bool {
+    match role {
+        ForwardStreamRole::Viewer => !stream_id.is_multiple_of(2),
+        ForwardStreamRole::Router => stream_id.is_multiple_of(2),
+    }
+}
+
 /// Whether `generation` is the live link generation of the table.
 fn is_link_generation_live_locked(table: &StreamTable, generation: u64) -> bool {
     table.link_state == LinkState::Live(generation)
@@ -2017,10 +3169,7 @@ fn apply_control_frame(
         } => {
             let should_spawn_connect_worker = {
                 let mut table = lock_stream_table(shared_table);
-                let is_peer_stream_id = match table.role {
-                    ForwardStreamRole::Viewer => stream_id.is_multiple_of(2),
-                    ForwardStreamRole::Router => !stream_id.is_multiple_of(2),
-                };
+                let is_peer_stream_id = !is_stream_opened_by_role(table.role, stream_id);
                 if !is_link_generation_live_locked(&table, generation) {
                     return ControlApplyOutcome::Applied;
                 }
@@ -2066,23 +3215,10 @@ fn apply_control_frame(
                 stream.forward_id = forward_id;
                 stream.connect_end = Some(connect_end);
                 table.stream_by_id.insert(stream_id, stream);
-                table.connect_queue.push_back(stream_id);
-                let should_spawn_connect_worker =
-                    table.running_connect_worker_count < MAX_STREAM_COUNT_PER_CONNECTION;
-                if should_spawn_connect_worker {
-                    table.running_connect_worker_count += 1;
-                }
-                should_spawn_connect_worker
+                queue_stream_connect_locked(&mut table, stream_id)
             };
-            if should_spawn_connect_worker && !spawn_connect_worker(shared_table) {
-                let mut table = lock_stream_table(shared_table);
-                table.running_connect_worker_count -= 1;
-                if table.running_connect_worker_count == 0 {
-                    refuse_queued_connects_locked(&mut table);
-                }
-                drop(table);
-                shared_table.notify_link_writer();
-                shared_table.notify_engine_waiters();
+            if should_spawn_connect_worker {
+                start_counted_connect_worker(shared_table);
             }
             ControlApplyOutcome::Applied
         }

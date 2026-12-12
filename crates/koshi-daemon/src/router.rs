@@ -78,7 +78,9 @@
 //! every connection it serves to end. Then it serves no connection, and
 //! restarts. On Unix it removes its program file and replaces its own running
 //! image, and keeps the same process id. On Windows it starts the new koshi,
-//! which waits for the router lock, and then runs its own shutdown and exits.
+//! which waits for the router lock, writes `router.resume`, runs its own
+//! shutdown, and waits until the new router imported every carried socket.
+//! Then it exits. The new router binds its socket only after that exit.
 //! A restart that fails writes the exec or spawn error to the router log at
 //! warn level and resumes serving under the same endpoint file and token,
 //! still ignoring the SIGPIPE signal on Unix, and the first check 30 seconds
@@ -104,7 +106,7 @@
 //! connection it admitted: a revoked or replaced secret ends its connections
 //! at once.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader};
@@ -183,6 +185,7 @@ use crate::session_server::{ALLOW_OTHER_USERS_FLAG, SESSION_SERVER_SUBCOMMAND};
 use crate::upload_cleanup::UploadCleaner;
 
 mod request_gate;
+mod resume_record;
 mod token_use_writer;
 
 use request_gate::{AdmittedRouterConnection, RouterRequestGate};
@@ -1260,8 +1263,19 @@ impl RemoteState {
             }
         }
         let claim_fresh_engine = || {
-            let fresh_engine =
-                ForwardStreamEngine::new(ForwardStreamRole::Router, connect_forward_end);
+            let fresh_engine = match ForwardStreamEngine::try_new(
+                ForwardStreamRole::Router,
+                connect_forward_end,
+            ) {
+                Ok(fresh_engine) => fresh_engine,
+                Err(engine_error) => {
+                    tracing::warn!(
+                        %engine_error,
+                        "a forward connection engine could not be created; the forward is refused"
+                    );
+                    return None;
+                }
+            };
             fresh_engine
                 .claim_link_generation()
                 .map(|claimed_link_generation| (fresh_engine, claimed_link_generation))
@@ -1395,7 +1409,7 @@ impl RemoteState {
                 matches!(
                     &remote_connection.connection_role,
                     RemoteConnectionRole::Forward { forward_engine: live_engine, .. }
-                        if live_engine.is_same_engine_as(forward_engine)
+                        if live_engine == forward_engine
                 )
             });
         is_live || self.forward_registry.away_engine_in_use(forward_engine)
@@ -1547,6 +1561,15 @@ pub fn run_router(
     if !take_router_lock(&lock_file, should_wait_for_lock)? {
         return Ok(());
     }
+    // A resume record the previous image wrote stands read and deleted here,
+    // before anything is bound: its carried sockets are this process's own
+    // inherited descriptors (Unix) or handles duplicated into it (Windows).
+    // It rebuilds into the registries below, before the router socket is
+    // bound; no forward admission reaches them until `RemoteState` holds
+    // them.
+    let router_resume_read = resume_record::read_router_resume_record(
+        &resolve_router_resume_record_path(runtime_directory),
+    );
     if let Some(config_migration_error) = config_migration_error {
         tracing::warn!(
             %config_migration_error,
@@ -1565,7 +1588,7 @@ pub fn run_router(
                     "the children of this process could not be listed; the next router takes over"
                 );
                 match hand_over_router_to_next_process(&executable_path, runtime_directory) {
-                    Ok(()) => return Ok(()),
+                    Ok(_new_router_child) => return Ok(()),
                     Err(handover_error) => {
                         tracing::error!(
                             %handover_error,
@@ -1581,6 +1604,45 @@ pub fn run_router(
     if let Some(data_directory) = data_directory.as_deref() {
         for migration_error in migrate_remote_listener_files(data_directory) {
             tracing::warn!(%migration_error, "remote access files could not be migrated");
+        }
+    }
+
+    let (forward_registry, forward_records) = match router_resume_read.outcome {
+        resume_record::RouterResumeReadOutcome::Parsed(parsed_router_resume) => {
+            resume_record::rebuild_registries_from_resume(
+                *parsed_router_resume,
+                Instant::now(),
+                token_store_path.as_deref(),
+            )
+        }
+        resume_record::RouterResumeReadOutcome::Absent
+        | resume_record::RouterResumeReadOutcome::Rejected => (
+            ForwardConnectionRegistry::new(),
+            ForwardRecordRegistry::new(),
+        ),
+    };
+    // On Windows this router opens the previous router the record names,
+    // signals the resume event once every carried socket is imported, and
+    // waits until the previous router exits. Only then does it bind the
+    // router socket and the remote listener.
+    #[cfg(windows)]
+    {
+        let previous_router_process = router_resume_read
+            .previous_router_process
+            .and_then(open_previous_router_process);
+        let _ = koshi_ipc::transport::signal_named_event(&format!(
+            "Local\\koshi-router-resume-{}",
+            std::process::id()
+        ));
+        if let Some(previous_router_process) = previous_router_process {
+            if let Err(wait_error) =
+                koshi_ipc::transport::wait_for_process_exit(&previous_router_process)
+            {
+                tracing::warn!(
+                    %wait_error,
+                    "the wait for the previous router to exit failed; this router binds at once"
+                );
+            }
         }
     }
 
@@ -1664,11 +1726,13 @@ pub fn run_router(
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: token_store_path.clone().and_then(TokenUseWriter::start),
-        forward_registry: ForwardConnectionRegistry::new(),
-        forward_records: ForwardRecordRegistry::new(),
+        forward_registry,
+        forward_records,
     };
     open_remote_listener(&mut remote_state, &executable_watch, &router_events_sender);
 
+    #[cfg(windows)]
+    let mut windows_resume_wait: Option<WindowsResumeWait> = None;
     let router_end: Result<(), Box<dyn std::error::Error>> = loop {
         match run_dispatch_loop(
             runtime_directory,
@@ -1704,18 +1768,48 @@ pub fn run_router(
                 }
                 #[cfg(unix)]
                 {
-                    // The program file is removed before the exec: the image
-                    // that follows writes its own. The call returns only when
-                    // the exec failed, having put the SIGPIPE ignore back. The
+                    // Carry every forward into the next image: pause each
+                    // connection's stream I/O, shut its TLS link, export it,
+                    // and write `router.resume`. The program file is removed
+                    // before the exec: the image that follows writes its own.
+                    // The exec call returns only when it failed, having put
+                    // the SIGPIPE ignore back. A record that cannot be
+                    // written, or an exec that fails, rolls the carry back.
+                    // A start time that cannot be read runs no restart. The
                     // failure is logged, and the loop serves on with the
-                    // program file written again.
-                    let _ = std::fs::remove_file(&program_file_path);
-                    let exec_error = restart_by_exec(&executable_path, runtime_directory);
-                    tracing::warn!(
-                        executable_path = %executable_path.display(),
-                        %exec_error,
-                        "the router could not restart into its program file; it keeps serving its build"
-                    );
+                    // program file written again below.
+                    let resume_record_path = resolve_router_resume_record_path(runtime_directory);
+                    let built_resume =
+                        build_router_resume_for_restart(&remote_state, std::process::id());
+                    if let Some(resume_file) = &built_resume.resume_file {
+                        match resume_record::write_router_resume_file(
+                            &resume_record_path,
+                            resume_file,
+                        ) {
+                            Ok(()) => {
+                                let _ = std::fs::remove_file(&program_file_path);
+                                let exec_error =
+                                    restart_by_exec(&executable_path, runtime_directory);
+                                tracing::warn!(
+                                    executable_path = %executable_path.display(),
+                                    %exec_error,
+                                    "the router could not restart into its program file; it keeps serving its build"
+                                );
+                            }
+                            Err(write_error) => {
+                                tracing::warn!(
+                                    "the router resume record could not be written ({write_error}); \
+                                     the forwards keep serving on this build"
+                                );
+                            }
+                        }
+                        roll_back_router_carry(
+                            &resume_file.carried_sockets,
+                            &resume_record_path,
+                            &built_resume.kept_engines,
+                        );
+                    }
+                    remote_state.forward_records.resume_all_router_accepting();
                     if let Err(program_file_write_error) = executable_watch
                         .build_server_program_file()
                         .write_to_path(&program_file_path)
@@ -1728,10 +1822,33 @@ pub fn run_router(
                     runtime_file_keeper = start_router_file_keeper(runtime_directory);
                 }
                 #[cfg(windows)]
-                // The new router waits for the lock this one drops last. A
-                // spawn that failed is logged, and this router serves on.
                 match hand_over_router_to_next_process(&executable_path, runtime_directory) {
-                    Ok(()) => break Ok(()),
+                    Ok(mut new_router_child) => {
+                        // The new router waits for the lock this one drops
+                        // last. A carry that cannot complete stops that
+                        // waiting router, resumes every forward here, and
+                        // keeps this router serving its build.
+                        match prepare_windows_handover(
+                            &remote_state,
+                            runtime_directory,
+                            new_router_child.id(),
+                        ) {
+                            Some(resume_wait) => {
+                                windows_resume_wait = Some(resume_wait);
+                                break Ok(());
+                            }
+                            None => {
+                                if let Err(kill_error) = new_router_child.kill() {
+                                    tracing::warn!(
+                                        %kill_error,
+                                        "the waiting next router could not be stopped"
+                                    );
+                                }
+                                let _ = new_router_child.wait();
+                                remote_state.forward_records.resume_all_router_accepting();
+                            }
+                        }
+                    }
                     Err(handover_error) => tracing::warn!(
                         executable_path = %executable_path.display(),
                         %handover_error,
@@ -1765,6 +1882,18 @@ pub fn run_router(
     let _ = std::fs::remove_file(&endpoint_path);
     delete_socket_file(&router_socket_address);
     drop(lock_file);
+    #[cfg(windows)]
+    if let Some(resume_wait) = windows_resume_wait.take() {
+        // The lock stands dropped. The wait ends when the next router
+        // signals that it imported every carried socket, or when it exits.
+        // The event handle stays open through the wait. Then this image
+        // closes its own handles, by ending.
+        let _ = koshi_ipc::transport::wait_for_event_or_process_exit(
+            &resume_wait.event_handle,
+            resume_wait.new_router_process_id,
+        );
+        drop(resume_wait);
+    }
     router_end
 }
 
@@ -1950,7 +2079,7 @@ fn restart_by_exec(executable_path: &Path, runtime_directory: &Path) -> std::io:
 fn hand_over_router_to_next_process(
     executable_path: &Path,
     runtime_directory: &Path,
-) -> std::io::Result<()> {
+) -> std::io::Result<std::process::Child> {
     koshi_host::detached_process::configure_detached_process(&mut std::process::Command::new(
         executable_path,
     ))
@@ -1959,7 +2088,291 @@ fn hand_over_router_to_next_process(
     .arg(runtime_directory)
     .arg(WAIT_FOR_LOCK_FLAG)
     .spawn()
-    .map(|_| ())
+}
+
+/// Where the router resume record lives: `router.resume` directly inside
+/// `runtime_directory`, beside the endpoint and program files.
+fn resolve_router_resume_record_path(runtime_directory: &Path) -> PathBuf {
+    runtime_directory.join(resume_record::ROUTER_RESUME_FILE_NAME)
+}
+
+/// Undo a carry whose restart did not complete: put close-on-exec back on
+/// every Unix descriptor of `carried_sockets`, delete the record at
+/// `resume_record_path` when it stands, and resume stream I/O on every
+/// engine of `kept_engines`. Router listeners resume through
+/// `ForwardRecordRegistry::resume_all_router_accepting`.
+fn roll_back_router_carry(
+    carried_sockets: &[koshi_ipc::forward_stream::CarriedSocket],
+    resume_record_path: &Path,
+    kept_engines: &[ForwardStreamEngine],
+) {
+    #[cfg(unix)]
+    for carried_socket in carried_sockets {
+        for descriptor in carried_socket.list_unix_descriptors() {
+            let _ = koshi_ipc::forward_stream::set_descriptor_close_on_exec(descriptor, true);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = carried_sockets;
+    let _ = std::fs::remove_file(resume_record_path);
+    for engine in kept_engines {
+        engine.resume_stream_socket_io();
+    }
+}
+
+/// Open the previous router that `previous_router_process` names, for a
+/// wait on its exit. `None`, with a warning, when that process is gone:
+/// it cannot be opened, or the process with its id started at another
+/// time.
+#[cfg(windows)]
+fn open_previous_router_process(
+    previous_router_process: resume_record::RouterProcessIdentity,
+) -> Option<std::os::windows::io::OwnedHandle> {
+    let process_handle = match koshi_ipc::transport::open_process_for_exit_wait(
+        previous_router_process.process_id,
+    ) {
+        Ok(process_handle) => process_handle,
+        Err(open_error) => {
+            tracing::warn!(
+                %open_error,
+                "the previous router could not be opened; this router binds at once"
+            );
+            return None;
+        }
+    };
+    let is_previous_router =
+        resume_record::RouterProcessIdentity::find(previous_router_process.process_id)
+            == Some(previous_router_process);
+    if !is_previous_router {
+        tracing::warn!(
+            "the previous router exited and its process id names another process; \
+             this router binds at once"
+        );
+        return None;
+    }
+    Some(process_handle)
+}
+
+/// What the old Windows router waits on after its lock drops: the named
+/// event the next router signals once it imported every carried socket,
+/// held open through the wait, and the next router's process id.
+#[cfg(windows)]
+struct WindowsResumeWait {
+    /// This router's handle on the resume event.
+    event_handle: std::os::windows::io::OwnedHandle,
+    /// The process id of the next router.
+    new_router_process_id: u32,
+}
+
+/// Prepare the handover to the next Windows router `new_router_process_id`:
+/// create the resume event `Local\koshi-router-resume-<id>`, build the
+/// record, and write it in `runtime_directory`, also when nothing stands to
+/// carry. `None` when the event, a start time or the record write failed:
+/// every failure is logged, a failure after the build rolls the carry back,
+/// and this router keeps serving.
+#[cfg(windows)]
+fn prepare_windows_handover(
+    remote_state: &RemoteState,
+    runtime_directory: &Path,
+    new_router_process_id: u32,
+) -> Option<WindowsResumeWait> {
+    let event_name = format!("Local\\koshi-router-resume-{new_router_process_id}");
+    let event_handle = match koshi_ipc::transport::create_named_event_for_current_user(&event_name)
+    {
+        Ok(event_handle) => event_handle,
+        Err(event_error) => {
+            tracing::warn!(
+                %event_error,
+                "the router resume event could not be created; this router keeps serving its build"
+            );
+            return None;
+        }
+    };
+    let built_resume = build_router_resume_for_restart(remote_state, new_router_process_id);
+    let resume_file = built_resume.resume_file?;
+    let resume_record_path = resolve_router_resume_record_path(runtime_directory);
+    if let Err(write_error) =
+        resume_record::write_router_resume_file(&resume_record_path, &resume_file)
+    {
+        tracing::warn!(
+            "the router resume record could not be written ({write_error}); \
+             this router keeps serving its build"
+        );
+        roll_back_router_carry(
+            &resume_file.carried_sockets,
+            &resume_record_path,
+            &built_resume.kept_engines,
+        );
+        return None;
+    }
+    Some(WindowsResumeWait {
+        event_handle,
+        new_router_process_id,
+    })
+}
+
+/// What [`build_router_resume_for_restart`] gathered.
+struct BuiltRouterResumeForRestart {
+    /// The record ready to write, also when nothing stands to carry.
+    /// `None` when the start time of the reading or the writing process
+    /// could not be read: nothing was paused, and the restart does not run.
+    resume_file: Option<Box<resume_record::RouterResumeFile>>,
+    /// The engines whose connections exported whole and stand paused: a
+    /// restart that does not complete resumes exactly these.
+    kept_engines: Vec<ForwardStreamEngine>,
+}
+
+/// Pause and export every live and away forward connection of
+/// `remote_state` into one resume record that the router process
+/// `reader_process_id` reads, on the dispatcher thread that owns the
+/// registries. The pause ends each connection's link. This process stands
+/// in the record as its writer. A live connection's TLS link shuts after
+/// its pause. A connection whose export fails is closed and dropped with a
+/// warning, and its records leave with it; every other connection stands
+/// paused in the returned engines. Router listeners pause accepting
+/// first, and their sources and pending connections carry with the
+/// record.
+fn build_router_resume_for_restart(
+    remote_state: &RemoteState,
+    reader_process_id: u32,
+) -> BuiltRouterResumeForRestart {
+    struct ResumeConnectionTarget {
+        engine: ForwardStreamEngine,
+        tcp_stream: Option<std::net::TcpStream>,
+        grant_token_hash: String,
+        current_resume_token_hash: String,
+        previous_resume_token_hash: Option<String>,
+        away_elapsed_ms: u64,
+    }
+    let now = Instant::now();
+    let writer_process = resume_record::RouterProcessIdentity::find(std::process::id());
+    let reader_process = if reader_process_id == std::process::id() {
+        writer_process
+    } else {
+        resume_record::RouterProcessIdentity::find(reader_process_id)
+    };
+    let (Some(writer_process), Some(reader_process)) = (writer_process, reader_process) else {
+        tracing::warn!(
+            "the start time of the writing or the reading router could not be read; \
+             the router does not restart"
+        );
+        return BuiltRouterResumeForRestart {
+            resume_file: None,
+            kept_engines: Vec::new(),
+        };
+    };
+    remote_state.forward_records.pause_all_router_accepting();
+    remote_state
+        .forward_records
+        .wait_until_router_accepting_paused();
+    // Accepting stands paused from here to the exec or the resume below:
+    // every listener source and pending connection sits in its shared
+    // listener state.
+    let mut targets: Vec<ResumeConnectionTarget> = Vec::new();
+    for admitted_connection in &remote_state.admitted_remote_connections {
+        if let RemoteConnectionRole::Forward {
+            forward_engine,
+            current_resume_token_hash,
+            previous_resume_token_hash,
+        } = &admitted_connection.connection_role
+        {
+            targets.push(ResumeConnectionTarget {
+                engine: forward_engine.clone(),
+                tcp_stream: admitted_connection.tcp_stream.try_clone().ok(),
+                grant_token_hash: admitted_connection.token_hash.clone(),
+                current_resume_token_hash: current_resume_token_hash.clone(),
+                previous_resume_token_hash: previous_resume_token_hash.clone(),
+                away_elapsed_ms: 0,
+            });
+        }
+    }
+    for away_snapshot in remote_state.forward_registry.list_away_connections() {
+        targets.push(ResumeConnectionTarget {
+            engine: away_snapshot.engine.clone(),
+            tcp_stream: None,
+            grant_token_hash: away_snapshot.grant_token_hash.clone(),
+            current_resume_token_hash: away_snapshot.current_resume_token_hash.clone(),
+            previous_resume_token_hash: away_snapshot.previous_resume_token_hash.clone(),
+            away_elapsed_ms: now
+                .saturating_duration_since(away_snapshot.went_away_at)
+                .as_millis() as u64,
+        });
+    }
+    let record_snapshots = remote_state.forward_records.list_records_for_carrying(now);
+
+    let mut connection_inputs: Vec<resume_record::RouterResumeConnectionInput> = Vec::new();
+    let mut connection_index_by_engine: HashMap<ForwardStreamEngine, usize> = HashMap::new();
+    let mut kept_engines: Vec<ForwardStreamEngine> = Vec::new();
+    for target in &targets {
+        target.engine.pause_stream_socket_io();
+        if let Some(tcp_stream) = &target.tcp_stream {
+            koshi_ipc::tls::shut_down_tcp_stream(tcp_stream);
+        }
+        match target.engine.export_carried_connection(reader_process_id) {
+            Ok(carried_connection) => {
+                if !carried_connection.dropped_stream_ids.is_empty() {
+                    tracing::warn!(
+                        "carried streams {:?} of a forward connection could not be exported; \
+                         those streams end",
+                        carried_connection.dropped_stream_ids
+                    );
+                }
+                connection_index_by_engine.insert(target.engine.clone(), connection_inputs.len());
+                kept_engines.push(target.engine.clone());
+                connection_inputs.push(resume_record::RouterResumeConnectionInput {
+                    grant_token_hash: target.grant_token_hash.clone(),
+                    current_resume_token_hash: target.current_resume_token_hash.clone(),
+                    previous_resume_token_hash: target.previous_resume_token_hash.clone(),
+                    away_elapsed_ms: target.away_elapsed_ms,
+                    carried: carried_connection,
+                });
+            }
+            Err(export_error) => {
+                tracing::warn!(
+                    "a forward connection could not be exported ({export_error:?}); it ends"
+                );
+                target.engine.close_all();
+            }
+        }
+    }
+
+    let mut recorded_records: Vec<resume_record::RecordedForwardRecord> = Vec::new();
+    for record_snapshot in &record_snapshots {
+        let Some(connection_index) = connection_index_by_engine
+            .get(&record_snapshot.carrier_engine)
+            .copied()
+        else {
+            continue;
+        };
+        recorded_records.push(resume_record::RecordedForwardRecord {
+            forward_id: record_snapshot.forward_id,
+            direction: record_snapshot.direction,
+            bound_listen_end: record_snapshot.bound_listen_end.clone(),
+            connect_end: record_snapshot.connect_end.clone(),
+            grant_token_hash: record_snapshot.grant_token_hash.clone(),
+            away_elapsed_ms: record_snapshot.away_elapsed_ms,
+            connection_index,
+        });
+    }
+    let kept_record_ids: HashSet<u64> = recorded_records
+        .iter()
+        .map(|record| record.forward_id)
+        .collect();
+    let carried_router_listeners = remote_state
+        .forward_records
+        .list_carried_router_listeners(reader_process_id, &kept_record_ids);
+
+    BuiltRouterResumeForRestart {
+        resume_file: Some(Box::new(resume_record::build_router_resume_file(
+            reader_process,
+            writer_process,
+            remote_state.forward_records.get_next_forward_id(),
+            recorded_records,
+            connection_inputs,
+            carried_router_listeners,
+        ))),
+        kept_engines,
+    }
 }
 
 /// Start the thread that accepts router connections.
