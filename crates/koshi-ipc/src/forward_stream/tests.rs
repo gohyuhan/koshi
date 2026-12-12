@@ -1,10 +1,10 @@
 //! Tests for the forward stream codec: the control frames, the connect
 //! ends, the refusal classification, and the data frame decoder.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -303,8 +303,10 @@ pub(crate) fn build_link_halves(stream: &TcpStream) -> (FrameReader, FrameWriter
 }
 
 /// Connect one test end by TCP. The host names the test behavior:
-/// `"refused"` refuses, `"delayed"` waits 2 seconds and then connects to
-/// `("127.0.0.1", port)`, and any other host connects to `(host, port)`.
+/// `"refused"` refuses; `"held-<gate id>"` waits until the gate with that
+/// id is released, or connects at once when no harness holds that gate, and
+/// then connects to `("127.0.0.1", port)`; any other host connects to
+/// `(host, port)`.
 fn connect_test_tcp_end(connect_end: &ForwardConnectEnd) -> Result<StreamSocket, StreamRefusal> {
     let ForwardConnectEnd::Tcp { host, port } = connect_end else {
         return Err(StreamRefusal::EndKindNotSupported);
@@ -312,15 +314,51 @@ fn connect_test_tcp_end(connect_end: &ForwardConnectEnd) -> Result<StreamSocket,
     if host == "refused" {
         return Err(StreamRefusal::ConnectionRefused);
     }
-    let connect_host = if host == "delayed" {
-        std::thread::sleep(Duration::from_secs(2));
-        "127.0.0.1"
-    } else {
-        host.as_str()
+    let connect_host = match host.strip_prefix("held-") {
+        Some(gate_id_text) => {
+            let gate_id: u64 = gate_id_text.parse().expect("a held host names its gate id");
+            wait_for_held_connect_release(gate_id);
+            "127.0.0.1"
+        }
+        None => host.as_str(),
     };
     TcpStream::connect((connect_host, *port))
         .map(StreamSocket::from_tcp_stream)
         .map_err(|connect_error| classify_connect_error(&connect_error))
+}
+
+/// A gate that holds the connects of one router harness: `true` once
+/// released.
+type HeldConnectGate = Arc<(Mutex<bool>, Condvar)>;
+
+/// The gate id the next router harness that holds its connects takes.
+static NEXT_HELD_CONNECT_GATE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Every held connect gate a live router harness owns, by gate id.
+fn held_connect_gate_by_id() -> &'static Mutex<HashMap<u64, HeldConnectGate>> {
+    static HELD_CONNECT_GATE_BY_ID: std::sync::OnceLock<Mutex<HashMap<u64, HeldConnectGate>>> =
+        std::sync::OnceLock::new();
+    HELD_CONNECT_GATE_BY_ID.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Block until the gate `gate_id` is released. Returns at once when no
+/// harness holds that gate.
+fn wait_for_held_connect_release(gate_id: u64) {
+    let held_connect_gate = held_connect_gate_by_id()
+        .lock()
+        .expect("the held connect gates")
+        .get(&gate_id)
+        .cloned();
+    let Some(held_connect_gate) = held_connect_gate else {
+        return;
+    };
+    let (is_released, release_condvar) = &*held_connect_gate;
+    let mut is_released = is_released.lock().expect("the held connect gate");
+    while !*is_released {
+        is_released = release_condvar
+            .wait(is_released)
+            .expect("the held connect gate");
+    }
 }
 
 /// The program ends a connect kept for a raw-peer router test, held so
@@ -384,20 +422,50 @@ pub(crate) fn claim_and_attach_link(engine: &ForwardStreamEngine, stream: &TcpSt
 }
 
 /// The router side of a test: an engine, the program ends its listener
-/// accepted in connect order, and the host its connects name. Dropping it
-/// stops and joins the listener thread, then closes the listener and every
-/// accepted program end.
+/// accepted in connect order, the host its connects name, and the id of
+/// the gate that holds its connects, when it holds them. Dropping it
+/// releases and removes that gate, stops and joins the listener thread,
+/// then closes the listener and every accepted program end.
 struct RouterHarness {
     engine: ForwardStreamEngine,
     accepted_program_ends: Arc<Mutex<Vec<TcpStream>>>,
     listener_port: u16,
     connect_host: String,
+    held_connect_gate_id: Option<u64>,
     is_listener_stopped: Arc<AtomicBool>,
     listener_thread: Option<std::thread::JoinHandle<()>>,
 }
 
+impl RouterHarness {
+    /// Release the gate that holds this harness's connects: every held
+    /// connect goes on, and every later connect goes on at once. A harness
+    /// that holds no connects is left as it is.
+    fn release_held_connects(&self) {
+        let Some(gate_id) = self.held_connect_gate_id else {
+            return;
+        };
+        let held_connect_gate = held_connect_gate_by_id()
+            .lock()
+            .expect("the held connect gates")
+            .get(&gate_id)
+            .cloned();
+        if let Some(held_connect_gate) = held_connect_gate {
+            let (is_released, release_condvar) = &*held_connect_gate;
+            *is_released.lock().expect("the held connect gate") = true;
+            release_condvar.notify_all();
+        }
+    }
+}
+
 impl Drop for RouterHarness {
     fn drop(&mut self) {
+        self.release_held_connects();
+        if let Some(gate_id) = self.held_connect_gate_id {
+            held_connect_gate_by_id()
+                .lock()
+                .expect("the held connect gates")
+                .remove(&gate_id);
+        }
         self.is_listener_stopped.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(("127.0.0.1", self.listener_port));
         if let Some(listener_thread) = self.listener_thread.take() {
@@ -408,7 +476,7 @@ impl Drop for RouterHarness {
 
 fn build_router_harness(
     stream_refusal: Option<StreamRefusal>,
-    connect_delay_duration: Duration,
+    should_hold_connects: bool,
 ) -> RouterHarness {
     let accepted_program_ends: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the router test listener");
@@ -430,12 +498,20 @@ fn build_router_harness(
                 .push(accepted_stream);
         }
     });
-    let connect_host = if stream_refusal.is_some() {
-        "refused".to_string()
-    } else if !connect_delay_duration.is_zero() {
-        "delayed".to_string()
+    let held_connect_gate_id = if should_hold_connects {
+        let gate_id = NEXT_HELD_CONNECT_GATE_ID.fetch_add(1, Ordering::SeqCst);
+        held_connect_gate_by_id()
+            .lock()
+            .expect("the held connect gates")
+            .insert(gate_id, Arc::new((Mutex::new(false), Condvar::new())));
+        Some(gate_id)
     } else {
-        "127.0.0.1".to_string()
+        None
+    };
+    let connect_host = match (stream_refusal, held_connect_gate_id) {
+        (Some(_), _) => "refused".to_string(),
+        (None, Some(gate_id)) => format!("held-{gate_id}"),
+        (None, None) => "127.0.0.1".to_string(),
     };
     RouterHarness {
         engine: ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_test_tcp_end)
@@ -443,6 +519,7 @@ fn build_router_harness(
         accepted_program_ends,
         listener_port,
         connect_host,
+        held_connect_gate_id,
         is_listener_stopped,
         listener_thread: Some(listener_thread),
     }
@@ -459,14 +536,14 @@ struct EnginePair {
 }
 
 fn build_engine_pair() -> EnginePair {
-    build_engine_pair_with(None, Duration::ZERO)
+    build_engine_pair_with(None, false)
 }
 
 fn build_engine_pair_with(
     stream_refusal: Option<StreamRefusal>,
-    connect_delay_duration: Duration,
+    should_hold_connects: bool,
 ) -> EnginePair {
-    let router_harness = build_router_harness(stream_refusal, connect_delay_duration);
+    let router_harness = build_router_harness(stream_refusal, should_hold_connects);
     let viewer_engine =
         ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_tcp_end)
             .expect("the engine wake sockets create");
@@ -921,8 +998,7 @@ fn streams_are_forgotten_after_both_directions_end() {
 
 #[test]
 fn a_refused_stream_leaves_the_table_and_closes_the_opener_socket() {
-    let engine_pair =
-        build_engine_pair_with(Some(StreamRefusal::ConnectionRefused), Duration::ZERO);
+    let engine_pair = build_engine_pair_with(Some(StreamRefusal::ConnectionRefused), false);
     let (engine_end_stream, mut program_end_stream) = build_tcp_pair();
     program_end_stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -1338,7 +1414,7 @@ fn data_past_the_window_ends_the_connection() {
 
 #[test]
 fn a_pending_open_cut_before_its_answer_opens_after_the_return_and_carries_bytes() {
-    let engine_pair = build_engine_pair_with(None, Duration::from_secs(2));
+    let engine_pair = build_engine_pair_with(None, true);
     let (engine_end_stream, mut viewer_program) = build_tcp_pair();
     assert_eq!(
         open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1),
@@ -1354,6 +1430,7 @@ fn a_pending_open_cut_before_its_answer_opens_after_the_return_and_carries_bytes
         stream_open_state(&engine_pair.viewer_engine, 1),
         Some(StreamOpenState::PendingOpen)
     );
+    engine_pair.router_harness.release_held_connects();
     engine_pair.resume_after_cut();
     wait_for_stream_open(&engine_pair.viewer_engine, 1);
     let mut router_program = engine_pair.router_program_end(1);
@@ -1571,7 +1648,7 @@ fn an_answered_open_the_peer_lists_as_not_open_fails_the_resume() {
 
 #[test]
 fn a_connecting_stream_the_peer_lists_as_open_fails_the_resume() {
-    let engine_pair = build_engine_pair_with(None, Duration::from_secs(2));
+    let engine_pair = build_engine_pair_with(None, true);
     let (engine_end_stream, _viewer_program) = build_tcp_pair();
     assert_eq!(
         open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1),
@@ -2005,7 +2082,7 @@ fn bytes_queued_at_a_cut_are_written_once_after_the_resume() {
 
 #[test]
 fn a_second_admission_attach_stays_live_when_the_first_admission_attaches_after_it() {
-    let router_harness = build_router_harness(None, Duration::ZERO);
+    let router_harness = build_router_harness(None, false);
     let viewer_engine =
         ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_test_tcp_end)
             .expect("the engine wake sockets create");
@@ -3457,7 +3534,7 @@ fn a_pending_open_carried_across_an_export_is_sent_again_and_carries_its_bytes()
 
 #[test]
 fn a_socket_handed_to_a_connecting_stream_during_a_pause_stays_in_its_entry_and_exports_as_open() {
-    let engine_pair = build_engine_pair_with(None, Duration::from_secs(2));
+    let engine_pair = build_engine_pair_with(None, true);
     let (engine_end_stream, _viewer_program) = build_tcp_pair();
     assert_eq!(
         open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1),
@@ -3500,7 +3577,7 @@ fn a_socket_handed_to_a_connecting_stream_during_a_pause_stays_in_its_entry_and_
 
 #[test]
 fn a_connecting_stream_carried_across_an_export_connects_again_and_carries_bytes() {
-    let engine_pair = build_engine_pair_with(None, Duration::from_secs(2));
+    let engine_pair = build_engine_pair_with(None, true);
     let (engine_end_stream, mut viewer_program) = build_tcp_pair();
     assert_eq!(
         open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1),
@@ -3510,7 +3587,7 @@ fn a_connecting_stream_carried_across_an_export_connects_again_and_carries_bytes
         .write_all(b"written while connecting")
         .expect("write while the router connects");
     // The old engine's connect worker has taken the stream from its queue:
-    // its connect returns after the close below, and the closed engine
+    // its held connect goes on after the close below, and the closed engine
     // drops that socket.
     wait_until(|| {
         let router_table = lock_stream_table(&engine_pair.router_harness.engine.shared_table);
@@ -3527,6 +3604,7 @@ fn a_connecting_stream_carried_across_an_export_connects_again_and_carries_bytes
         .export_carried_connection(std::process::id())
         .expect("the paused router engine exports");
     old_router_engine.close_all();
+    engine_pair.router_harness.release_held_connects();
     assert_eq!(carried.dropped_stream_ids, Vec::<u32>::new());
     assert_eq!(carried.streams.len(), 1);
     assert_eq!(
@@ -3698,7 +3776,7 @@ fn resume_after_pause_without_export_keeps_streaming() {
 
 #[test]
 fn a_pending_open_stays_through_the_pause_and_opens_after_the_return() {
-    let engine_pair = build_engine_pair_with(None, Duration::from_secs(2));
+    let engine_pair = build_engine_pair_with(None, true);
     let (engine_end_stream, mut viewer_program) = build_tcp_pair();
     let opened_stream_id = open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1);
     assert_eq!(opened_stream_id, 1);
@@ -3714,6 +3792,7 @@ fn a_pending_open_stays_through_the_pause_and_opens_after_the_return() {
     engine_pair.viewer_engine.resume_stream_socket_io();
     assert!(!lock_stream_table(&engine_pair.viewer_engine.shared_table).is_stream_io_paused);
     engine_pair.cut_link();
+    engine_pair.router_harness.release_held_connects();
     engine_pair.resume_after_cut();
     wait_for_stream_open(&engine_pair.viewer_engine, 1);
     let mut router_program = engine_pair.router_program_end(1);
@@ -3726,7 +3805,7 @@ fn a_pending_open_stays_through_the_pause_and_opens_after_the_return() {
 
 #[test]
 fn a_stream_the_router_opens_during_the_return_opens_without_a_second_answer() {
-    let engine_pair = build_engine_pair_with(None, Duration::from_secs(2));
+    let engine_pair = build_engine_pair_with(None, true);
     let (engine_end_stream, mut viewer_program) = build_tcp_pair();
     assert_eq!(
         open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1),
@@ -3746,6 +3825,7 @@ fn a_stream_the_router_opens_during_the_return_opens_without_a_second_answer() {
         .expect("the router claims a generation");
     // The connect finishes after the claim: its opened answer waits in the
     // router's control queue.
+    engine_pair.router_harness.release_held_connects();
     wait_until(|| {
         stream_open_state(&engine_pair.router_harness.engine, 1) == Some(StreamOpenState::Open)
     });
