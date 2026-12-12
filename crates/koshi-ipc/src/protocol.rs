@@ -871,6 +871,15 @@ pub enum IpcRequestKind {
         /// What the terminal settled on.
         outcome: ForwardStartOutcome,
     },
+    /// Say that the client's terminal stopped every automatic forward it
+    /// held, and that their listeners are closed. The session sends its set
+    /// of pane listening ports again to every client that may receive it.
+    /// A client that is not a whole-machine remote client changes nothing.
+    /// Nothing answers it.
+    ///
+    /// On a connection with no attached client, it closes the
+    /// connection.
+    AutomaticForwardsStopped,
     /// Ask which TCP ports the processes under `pane_id` listen on.
     /// The session answers [`IpcResult::PaneListeningPorts`], or
     /// [`IpcResult::ForwardRefused`] with
@@ -1220,6 +1229,7 @@ impl IpcRequestKind {
             IpcRequestKind::ClientActionAnswer { .. } => "ClientActionAnswer",
             IpcRequestKind::StartForward { .. } => "StartForward",
             IpcRequestKind::ForwardStartAnswer { .. } => "ForwardStartAnswer",
+            IpcRequestKind::AutomaticForwardsStopped => "AutomaticForwardsStopped",
             IpcRequestKind::ListPaneListeningPorts { .. } => "ListPaneListeningPorts",
             IpcRequestKind::Prepare(_) => "Prepare",
             IpcRequestKind::OpenUpload { .. } => "OpenUpload",
@@ -1614,6 +1624,7 @@ impl WireVariants for IpcRequestKind {
         "ClientActionAnswer",
         "StartForward",
         "ForwardStartAnswer",
+        "AutomaticForwardsStopped",
         "ListPaneListeningPorts",
         "Prepare",
         "OpenUpload",

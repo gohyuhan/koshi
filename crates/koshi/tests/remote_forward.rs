@@ -2050,6 +2050,67 @@ fn a_record_the_router_ends_stops_the_carriers_local_listener() {
         .is_empty());
 }
 
+#[test]
+fn a_listing_that_misses_a_router_ended_forward_returns_after_its_reporter() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let carrier = Arc::new(build_test_carrier(
+        &test_session,
+        &granted_token,
+        test_session.listener_address.to_string(),
+    ));
+    let (entered_sender, entered_receiver) = mpsc::channel::<ForwardListenEnd>();
+    let (release_sender, release_receiver) = mpsc::channel::<()>();
+    let release_receiver = Mutex::new(release_receiver);
+    carrier.set_record_ended_reporter(Arc::new(move |_direction, listen_end| {
+        let _ = entered_sender.send(listen_end);
+        let _ = release_receiver
+            .lock()
+            .expect("the release lock")
+            .recv_timeout(Duration::from_secs(30));
+    }));
+    let registered_forward = carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    let closing_connection = dial_forward_connection(
+        &test_session.listener_address.to_string(),
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    )
+    .expect("the closing connection dials");
+    closing_connection
+        .close_forward(Some(registered_forward.forward_id))
+        .expect("close the forward");
+    assert_eq!(
+        entered_receiver.recv_timeout(Duration::from_secs(15)),
+        Ok(registered_forward.bound_listen_end.clone()),
+        "the reporter runs for the ended forward"
+    );
+
+    let (listing_sender, listing_receiver) = mpsc::channel::<Vec<ForwardListenEnd>>();
+    let listing_carrier = Arc::clone(&carrier);
+    std::thread::spawn(move || {
+        let _ = listing_sender.send(listing_carrier.list_viewer_listen_ends());
+    });
+    assert_eq!(
+        listing_receiver.recv_timeout(Duration::from_millis(500)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "the listing waits while the reporter runs"
+    );
+    release_sender.send(()).expect("release the reporter");
+    assert_eq!(
+        listing_receiver.recv_timeout(Duration::from_secs(15)),
+        Ok(Vec::new()),
+        "the listing returns once the reporter returned, without the ended forward"
+    );
+}
+
 /// Start an echo server that counts the bytes it received.
 fn start_counting_echo_server() -> (u16, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the echo server");

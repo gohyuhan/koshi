@@ -352,6 +352,12 @@ pub enum RuntimeEvent {
         /// What the terminal settled on.
         outcome: koshi_ipc::protocol::ForwardStartOutcome,
     },
+    /// An attached client's terminal stopped every automatic forward it
+    /// held (`Server::note_client_automatic_forwards_stopped`).
+    AutomaticForwardsStopped {
+        /// The client whose connection carried the report.
+        client_id: ClientId,
+    },
     /// One finished pane listening-port scan from the scan thread:
     /// the whole scanned set in port order, or the error naming the
     /// table that did not read.
@@ -646,6 +652,7 @@ impl RuntimeEvent {
             | RuntimeEvent::ClientPaste { client_id, .. }
             | RuntimeEvent::ClientActionAnswer { client_id, .. }
             | RuntimeEvent::ForwardStartAnswer { client_id, .. }
+            | RuntimeEvent::AutomaticForwardsStopped { client_id }
             | RuntimeEvent::ClientDeclineDownload { client_id, .. }
             | RuntimeEvent::SetPanePlacementPreview { client_id, .. }
             | RuntimeEvent::SetViewerLocalInputMode { client_id, .. }

@@ -1,5 +1,6 @@
 //! Tests for the automatic forward book: which ports each reconcile
-//! closes and starts, which ports it leaves out, and the exact notices.
+//! closes, which ports its start walk hands out, which ports it leaves
+//! out, and the exact notices.
 
 use super::*;
 
@@ -46,16 +47,39 @@ fn build_cap_notice() -> ForwardNotice {
     }
 }
 
-/// A plan that closes `closing_ports`, starts `starting_ports`, and
-/// posts no cap notice.
+/// The closing ports and the started ports of one reconcile, as
+/// [`plan_and_take_starts`] returns them.
 fn build_plan(
     closing_ports: Vec<u16>,
     starting_ports: Vec<PaneListeningPort>,
-) -> AutomaticForwardPlan {
-    AutomaticForwardPlan {
-        closing_ports,
-        starting_ports,
-        cap_notice: None,
+) -> (Vec<u16>, Vec<PaneListeningPort>) {
+    (closing_ports, starting_ports)
+}
+
+/// Plan one reconcile of `automatic_forward_book` over `held_listen_ends`
+/// for `trigger`, then take every start the walk hands out with no
+/// outcome noted. Returns the closing ports and the started ports.
+fn plan_and_take_starts(
+    automatic_forward_book: &mut AutomaticForwardBook,
+    held_listen_ends: &[ForwardListenEnd],
+    trigger: AutomaticForwardTrigger,
+) -> (Vec<u16>, Vec<PaneListeningPort>) {
+    let closing_ports = automatic_forward_book.plan_reconcile(held_listen_ends, trigger);
+    let mut starting_ports = Vec::new();
+    while let AutomaticStartStep::Start(starting_port) = automatic_forward_book.take_next_start() {
+        starting_ports.push(starting_port);
+    }
+    (closing_ports, starting_ports)
+}
+
+/// Take the next start of `automatic_forward_book`'s walk.
+///
+/// # Panics
+/// When the walk finished.
+fn take_start(automatic_forward_book: &mut AutomaticForwardBook) -> PaneListeningPort {
+    match automatic_forward_book.take_next_start() {
+        AutomaticStartStep::Start(starting_port) => starting_port,
+        finished_step => panic!("the walk hands out a start, not {finished_step:?}"),
     }
 }
 
@@ -63,7 +87,11 @@ fn build_plan(
 fn a_new_desired_port_starts() {
     let mut automatic_forward_book = build_book(vec![build_desired_port(5173)]);
     assert_eq!(
-        automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts),
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::ReceivedPorts
+        ),
         build_plan(vec![], vec![build_desired_port(5173)])
     );
 }
@@ -74,14 +102,19 @@ fn a_started_port_that_leaves_the_set_closes() {
     automatic_forward_book.note_forward_started(build_desired_port(5173));
     automatic_forward_book.set_desired_ports(vec![]);
     assert_eq!(
-        automatic_forward_book.plan_reconcile(
+        plan_and_take_starts(
+            &mut automatic_forward_book,
             &[build_automatic_listen_end(5173)],
             AutomaticForwardTrigger::ReceivedPorts
         ),
         build_plan(vec![5173], vec![])
     );
     assert_eq!(
-        automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts),
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::ReceivedPorts
+        ),
         build_plan(vec![], vec![])
     );
 }
@@ -91,7 +124,8 @@ fn a_standing_forward_is_left_alone() {
     let mut automatic_forward_book = build_book(vec![build_desired_port(5173)]);
     automatic_forward_book.note_forward_started(build_desired_port(5173));
     assert_eq!(
-        automatic_forward_book.plan_reconcile(
+        plan_and_take_starts(
+            &mut automatic_forward_book,
             &[build_automatic_listen_end(5173)],
             AutomaticForwardTrigger::ReceivedPorts
         ),
@@ -109,7 +143,8 @@ fn a_new_connect_host_closes_the_forward_and_starts_it_on_the_new_host() {
     };
     automatic_forward_book.set_desired_ports(vec![moved_port.clone()]);
     assert_eq!(
-        automatic_forward_book.plan_reconcile(
+        plan_and_take_starts(
+            &mut automatic_forward_book,
             &[build_automatic_listen_end(5173)],
             AutomaticForwardTrigger::ReceivedPorts
         ),
@@ -133,7 +168,8 @@ fn a_new_pane_or_program_keeps_the_forward_and_takes_the_new_labels() {
     };
     automatic_forward_book.set_desired_ports(vec![relabelled_port.clone()]);
     assert_eq!(
-        automatic_forward_book.plan_reconcile(
+        plan_and_take_starts(
+            &mut automatic_forward_book,
             &[build_automatic_listen_end(5173)],
             AutomaticForwardTrigger::ReceivedPorts
         ),
@@ -150,7 +186,11 @@ fn a_started_port_the_carrier_no_longer_holds_starts_again() {
     let mut automatic_forward_book = build_book(vec![build_desired_port(5173)]);
     automatic_forward_book.note_forward_started(build_desired_port(5173));
     assert_eq!(
-        automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ConsentChanged),
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::ConsentChanged
+        ),
         build_plan(vec![], vec![build_desired_port(5173)])
     );
 }
@@ -163,7 +203,8 @@ fn a_port_another_forward_listens_on_is_skipped_with_no_notice() {
         port: 5173,
     };
     assert_eq!(
-        automatic_forward_book.plan_reconcile(
+        plan_and_take_starts(
+            &mut automatic_forward_book,
             &[pane_forward_listen_end],
             AutomaticForwardTrigger::ReceivedPorts
         ),
@@ -186,13 +227,17 @@ fn a_taken_port_posts_one_notice_and_starts_again_only_on_a_received_set() {
         AutomaticForwardTrigger::LinkRetryDue,
     ] {
         assert_eq!(
-            automatic_forward_book.plan_reconcile(&[], trigger),
+            plan_and_take_starts(&mut automatic_forward_book, &[], trigger),
             build_plan(vec![], vec![]),
             "{trigger:?} does not start a refused port"
         );
     }
     assert_eq!(
-        automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts),
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::ReceivedPorts
+        ),
         build_plan(vec![], vec![build_desired_port(5173)])
     );
     assert_eq!(
@@ -210,7 +255,11 @@ fn a_refused_port_that_leaves_and_returns_posts_its_notice_again() {
     automatic_forward_book.set_desired_ports(vec![]);
     automatic_forward_book.set_desired_ports(vec![build_desired_port(5173)]);
     assert_eq!(
-        automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ConsentChanged),
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::ConsentChanged
+        ),
         build_plan(vec![], vec![build_desired_port(5173)])
     );
     assert_eq!(
@@ -272,30 +321,39 @@ fn a_record_ended_at_registration_marks_the_port_ended_with_no_notice() {
         None
     );
     assert_eq!(
-        automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts),
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::ReceivedPorts
+        ),
         build_plan(vec![], vec![])
     );
 }
 
 #[test]
 fn starts_that_failed_on_the_link_start_again_only_on_a_restored_link_or_a_received_set() {
-    let mut automatic_forward_book =
-        build_book(vec![build_desired_port(5173), build_desired_port(8000)]);
+    let both_ports = vec![build_desired_port(5173), build_desired_port(8000)];
+    let mut automatic_forward_book = build_book(both_ports.clone());
+    let both_failed_notice = ForwardNotice {
+        severity: NotificationSeverity::Warning,
+        text: "desk's ports 5173, 8000 are not forwarded: the forward link dropped".to_string(),
+    };
+    automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts);
+    let first_port = take_start(&mut automatic_forward_book);
+    assert_eq!(first_port, build_desired_port(5173));
     assert_eq!(
-        automatic_forward_book.note_starts_failed_on_link(
-            &[build_desired_port(5173), build_desired_port(8000)],
-            "the forward link dropped"
-        ),
-        Some(ForwardNotice {
-            severity: NotificationSeverity::Warning,
-            text: "desk's ports 5173, 8000 are not forwarded: the forward link dropped".to_string(),
-        })
+        automatic_forward_book.note_starts_failed_on_link(first_port, "the forward link dropped"),
+        Some(both_failed_notice)
     );
     assert_eq!(
-        automatic_forward_book.note_starts_failed_on_link(
-            &[build_desired_port(5173), build_desired_port(8000)],
-            "the forward link dropped"
-        ),
+        automatic_forward_book.take_next_start(),
+        AutomaticStartStep::Finished { cap_notice: None },
+        "the failure empties the walk's queue"
+    );
+    automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::LinkRestored);
+    let first_port = take_start(&mut automatic_forward_book);
+    assert_eq!(
+        automatic_forward_book.note_starts_failed_on_link(first_port, "the forward link dropped"),
         None,
         "ports already marked link-failed post no second notice"
     );
@@ -304,19 +362,18 @@ fn starts_that_failed_on_the_link_start_again_only_on_a_restored_link_or_a_recei
         AutomaticForwardTrigger::ForwardEnded,
     ] {
         assert_eq!(
-            automatic_forward_book.plan_reconcile(&[], trigger),
+            plan_and_take_starts(&mut automatic_forward_book, &[], trigger),
             build_plan(vec![], vec![]),
             "{trigger:?} does not start a link-failed port"
         );
     }
-    let both_ports = vec![build_desired_port(5173), build_desired_port(8000)];
     for trigger in [
         AutomaticForwardTrigger::LinkRestored,
         AutomaticForwardTrigger::ReceivedPorts,
         AutomaticForwardTrigger::LinkRetryDue,
     ] {
         assert_eq!(
-            automatic_forward_book.plan_reconcile(&[], trigger),
+            plan_and_take_starts(&mut automatic_forward_book, &[], trigger),
             build_plan(vec![], both_ports.clone()),
             "{trigger:?} starts the link-failed ports again"
         );
@@ -326,9 +383,11 @@ fn starts_that_failed_on_the_link_start_again_only_on_a_restored_link_or_a_recei
 #[test]
 fn one_port_that_failed_on_the_link_is_named_in_the_singular() {
     let mut automatic_forward_book = build_book(vec![build_desired_port(5173)]);
+    automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts);
+    let failed_port = take_start(&mut automatic_forward_book);
     assert_eq!(
         automatic_forward_book
-            .note_starts_failed_on_link(&[build_desired_port(5173)], "the forward link dropped")
+            .note_starts_failed_on_link(failed_port, "the forward link dropped")
             .map(|forward_notice| forward_notice.text),
         Some("desk's port 5173 is not forwarded: the forward link dropped".to_string())
     );
@@ -343,13 +402,21 @@ fn a_forward_the_router_ended_starts_again_only_after_its_port_leaves_and_return
         &build_automatic_listen_end(5173),
     );
     assert_eq!(
-        automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts),
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::ReceivedPorts
+        ),
         build_plan(vec![], vec![])
     );
     automatic_forward_book.set_desired_ports(vec![]);
     automatic_forward_book.set_desired_ports(vec![build_desired_port(5173)]);
     assert_eq!(
-        automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts),
+        plan_and_take_starts(
+            &mut automatic_forward_book,
+            &[],
+            AutomaticForwardTrigger::ReceivedPorts
+        ),
         build_plan(vec![], vec![build_desired_port(5173)])
     );
 }
@@ -393,31 +460,67 @@ fn an_ended_forward_whose_port_left_the_set_is_forgotten() {
 fn a_hundred_ports_start_sixty_four_and_post_one_cap_notice_until_none_is_left_out() {
     let hundred_ports: Vec<PaneListeningPort> = (6000..6100).map(build_desired_port).collect();
     let mut automatic_forward_book = build_book(hundred_ports.clone());
-    let first_plan =
-        automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts);
-    assert_eq!(first_plan.starting_ports, hundred_ports[..64].to_vec());
-    assert_eq!(first_plan.cap_notice, Some(build_cap_notice()));
+    automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts);
     let mut held_listen_ends = Vec::new();
-    for started_port in first_plan.starting_ports {
+    for expected_port in &hundred_ports[..64] {
+        let started_port = take_start(&mut automatic_forward_book);
+        assert_eq!(&started_port, expected_port);
         held_listen_ends.push(build_automatic_listen_end(started_port.port));
         automatic_forward_book.note_forward_started(started_port);
     }
-    let second_plan = automatic_forward_book
-        .plan_reconcile(&held_listen_ends, AutomaticForwardTrigger::ReceivedPorts);
-    assert_eq!(second_plan, build_plan(vec![], vec![]));
-    automatic_forward_book.set_desired_ports(hundred_ports[..64].to_vec());
     assert_eq!(
-        automatic_forward_book
-            .plan_reconcile(&held_listen_ends, AutomaticForwardTrigger::ReceivedPorts)
-            .cap_notice,
-        None
+        automatic_forward_book.take_next_start(),
+        AutomaticStartStep::Finished {
+            cap_notice: Some(build_cap_notice())
+        }
+    );
+    automatic_forward_book
+        .plan_reconcile(&held_listen_ends, AutomaticForwardTrigger::ReceivedPorts);
+    assert_eq!(
+        automatic_forward_book.take_next_start(),
+        AutomaticStartStep::Finished { cap_notice: None },
+        "a cap notice that stands posted is not posted twice"
+    );
+    automatic_forward_book.set_desired_ports(hundred_ports[..64].to_vec());
+    automatic_forward_book
+        .plan_reconcile(&held_listen_ends, AutomaticForwardTrigger::ReceivedPorts);
+    assert_eq!(
+        automatic_forward_book.take_next_start(),
+        AutomaticStartStep::Finished { cap_notice: None },
+        "a walk that leaves no port out clears the mark"
     );
     automatic_forward_book.set_desired_ports(hundred_ports);
+    automatic_forward_book
+        .plan_reconcile(&held_listen_ends, AutomaticForwardTrigger::ReceivedPorts);
     assert_eq!(
-        automatic_forward_book
-            .plan_reconcile(&held_listen_ends, AutomaticForwardTrigger::ReceivedPorts)
-            .cap_notice,
-        Some(build_cap_notice())
+        automatic_forward_book.take_next_start(),
+        AutomaticStartStep::Finished {
+            cap_notice: Some(build_cap_notice())
+        }
+    );
+}
+
+#[test]
+fn refused_starts_leave_their_slots_to_the_ports_after_them() {
+    let desired_ports: Vec<PaneListeningPort> = (6000..=6064).map(build_desired_port).collect();
+    let mut automatic_forward_book = build_book(desired_ports);
+    automatic_forward_book.plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts);
+    for refused_port_number in 6000..6064 {
+        let refused_port = take_start(&mut automatic_forward_book);
+        assert_eq!(refused_port.port, refused_port_number);
+        automatic_forward_book.note_forward_refused(
+            &refused_port,
+            &ForwardRegisterRefusal::ListenPortTaken {
+                port: refused_port_number,
+            },
+        );
+    }
+    let free_port = take_start(&mut automatic_forward_book);
+    assert_eq!(free_port, build_desired_port(6064));
+    automatic_forward_book.note_forward_started(free_port);
+    assert_eq!(
+        automatic_forward_book.take_next_start(),
+        AutomaticStartStep::Finished { cap_notice: None }
     );
 }
 

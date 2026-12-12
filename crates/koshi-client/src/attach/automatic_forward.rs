@@ -3,7 +3,7 @@
 //! out, and the notices each change posts. The forward worker thread owns
 //! the book and runs the carrier calls that each plan names.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use koshi_core::forward::{ForwardRegisterRefusal, PaneListeningPort};
 use koshi_core::ids::PaneId;
@@ -61,19 +61,18 @@ pub(super) struct ForwardNotice {
     pub(super) text: String,
 }
 
-/// The carrier calls that one reconcile asks for. The worker runs the
-/// closes first, then the starts in order.
+/// The next step of the start walk that follows a plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct AutomaticForwardPlan {
-    /// The viewer ports whose automatic forwards stop, in port order.
-    pub(super) closing_ports: Vec<u16>,
-    /// The pane listening ports whose automatic forwards start, in port
-    /// order.
-    pub(super) starting_ports: Vec<PaneListeningPort>,
-    /// The cap notice. `Some` only on the first reconcile that leaves a
-    /// port out by [`MAX_AUTOMATIC_FORWARD_COUNT`] since the last
-    /// reconcile that left no port out.
-    pub(super) cap_notice: Option<ForwardNotice>,
+pub(super) enum AutomaticStartStep {
+    /// Start the automatic forward of this port, then note its outcome.
+    Start(PaneListeningPort),
+    /// The walk took every queued port, or the cap left the rest out.
+    Finished {
+        /// The cap notice. `Some` only on the first walk that leaves a
+        /// port out by [`MAX_AUTOMATIC_FORWARD_COUNT`] since the last
+        /// walk that left no port out.
+        cap_notice: Option<ForwardNotice>,
+    },
 }
 
 /// The automatic forwards of one attached terminal, and the ports it
@@ -100,7 +99,10 @@ pub(super) struct AutomaticForwardBook {
     /// Desired ports whose automatic forward the router ended. Each one
     /// starts again only after it leaves the desired set and comes back.
     ended_ports: BTreeSet<u16>,
-    /// Whether the cap notice stands posted. A reconcile that leaves no
+    /// The ports the last plan starts that the start walk did not take
+    /// yet, in port order.
+    queued_start_ports: VecDeque<PaneListeningPort>,
+    /// Whether the cap notice stands posted. A start walk that leaves no
     /// port out clears it.
     has_posted_cap_notice: bool,
 }
@@ -116,6 +118,7 @@ impl AutomaticForwardBook {
             refused_ports: BTreeSet::new(),
             link_failed_ports: BTreeSet::new(),
             ended_ports: BTreeSet::new(),
+            queued_start_ports: VecDeque::new(),
             has_posted_cap_notice: false,
         }
     }
@@ -168,24 +171,26 @@ impl AutomaticForwardBook {
         }
     }
 
-    /// Plan one reconcile of the started forwards with the desired set.
-    /// `held_listen_ends` are the viewer listen ends the carrier holds.
+    /// Plan one reconcile of the started forwards with the desired set, and
+    /// return the viewer ports whose automatic forwards stop, in port
+    /// order. `held_listen_ends` are the viewer listen ends the carrier
+    /// holds.
     ///
     /// 1. A started port whose automatic listen end the carrier no longer
     ///    holds leaves the book.
     /// 2. A started port closes when the desired set does not hold it, or
     ///    holds it under another connect host. A started port whose pane
     ///    or program changed takes the new labels.
-    /// 3. Each desired port starts, in port order, unless a held listen
-    ///    end other than a closing one listens on its port, it is marked
-    ///    ended, it is refused or link-failed and `trigger` does not start
-    ///    it again, or [`MAX_AUTOMATIC_FORWARD_COUNT`] forwards stand or
-    ///    start.
+    /// 3. Each desired port is queued for the start walk, in port order,
+    ///    unless a held listen end other than a closing one listens on its
+    ///    port, it is marked ended, or it is refused or link-failed and
+    ///    `trigger` does not start it again. The queue replaces the one
+    ///    before.
     pub(super) fn plan_reconcile(
         &mut self,
         held_listen_ends: &[ForwardListenEnd],
         trigger: AutomaticForwardTrigger,
-    ) -> AutomaticForwardPlan {
+    ) -> Vec<u16> {
         self.started_port_by_port
             .retain(|port, _| held_listen_ends.contains(&build_automatic_listen_end(*port)));
         let mut closing_ports: Vec<u16> = Vec::new();
@@ -214,8 +219,7 @@ impl AutomaticForwardBook {
             .collect();
         let should_retry_refused = trigger == AutomaticForwardTrigger::ReceivedPorts;
         let should_retry_link_failed = trigger.should_retry_link_failed();
-        let mut starting_ports: Vec<PaneListeningPort> = Vec::new();
-        let mut has_port_left_out_by_cap = false;
+        self.queued_start_ports.clear();
         for (port, desired_port) in &self.desired_port_by_port {
             if held_ports.contains(port) || self.ended_ports.contains(port) {
                 continue;
@@ -226,17 +230,30 @@ impl AutomaticForwardBook {
             if self.link_failed_ports.contains(port) && !should_retry_link_failed {
                 continue;
             }
-            if self.started_port_by_port.len() + starting_ports.len() >= MAX_AUTOMATIC_FORWARD_COUNT
-            {
-                has_port_left_out_by_cap = true;
-                continue;
-            }
-            starting_ports.push(desired_port.clone());
+            self.queued_start_ports.push_back(desired_port.clone());
         }
-        AutomaticForwardPlan {
-            closing_ports,
-            starting_ports,
-            cap_notice: self.update_cap_notice(has_port_left_out_by_cap),
+        closing_ports
+    }
+
+    /// Take the next step of the start walk. The walk takes the queued
+    /// ports in order while fewer than [`MAX_AUTOMATIC_FORWARD_COUNT`]
+    /// automatic forwards stand, so a refused start leaves its slot to the
+    /// next port. A walk that meets the cap with ports still queued drops
+    /// them and finishes with the cap notice mark raised. A walk that
+    /// empties the queue finishes with the mark cleared.
+    pub(super) fn take_next_start(&mut self) -> AutomaticStartStep {
+        let has_room_for_start = self.started_port_by_port.len() < MAX_AUTOMATIC_FORWARD_COUNT;
+        match self.queued_start_ports.pop_front() {
+            None => AutomaticStartStep::Finished {
+                cap_notice: self.update_cap_notice(false),
+            },
+            Some(starting_port) if has_room_for_start => AutomaticStartStep::Start(starting_port),
+            Some(_) => {
+                self.queued_start_ports.clear();
+                AutomaticStartStep::Finished {
+                    cap_notice: self.update_cap_notice(true),
+                }
+            }
         }
     }
 
@@ -333,18 +350,21 @@ impl AutomaticForwardBook {
         self.ended_ports.insert(port);
     }
 
-    /// Note that the starts of `failed_ports` failed on the link. Returns
-    /// the notice that names them with `failure_text` when at least one of
-    /// them was not marked link-failed yet, and `None` when every one was.
-    /// Example: `desk's ports 5173, 8000 are not forwarded: the forward link
-    /// dropped`.
+    /// Note that the start of `failed_port` failed on the link: it and
+    /// every port still queued for the start walk are marked link-failed,
+    /// and the queue empties. Returns the notice that names them with
+    /// `failure_text` when at least one of them was not marked link-failed
+    /// yet, and `None` when every one was. Example: `desk's ports 5173,
+    /// 8000 are not forwarded: the forward link dropped`.
     pub(super) fn note_starts_failed_on_link(
         &mut self,
-        failed_ports: &[PaneListeningPort],
+        failed_port: PaneListeningPort,
         failure_text: &str,
     ) -> Option<ForwardNotice> {
+        let mut failed_ports: Vec<PaneListeningPort> = vec![failed_port];
+        failed_ports.extend(self.queued_start_ports.drain(..));
         let mut has_new_failed_port = false;
-        for failed_port in failed_ports {
+        for failed_port in &failed_ports {
             if self.link_failed_ports.insert(failed_port.port) {
                 has_new_failed_port = true;
             }

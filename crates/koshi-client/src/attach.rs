@@ -303,10 +303,6 @@ const MAX_HELD_INPUT_COUNT: usize = 1024;
 /// queued request to the socket: 1 second.
 const MAX_QUIT_WRITE_WAIT_DURATION: Duration = Duration::from_secs(1);
 
-/// How long a consent that turns automatic forwards off waits for the
-/// forward worker to stop them before it goes out: 1 second.
-const MAX_AUTOMATIC_FORWARD_STOP_WAIT_DURATION: Duration = Duration::from_secs(1);
-
 /// The number the first connection of one attachment carries. Coming back after
 /// the session replaces its own process image counts up from here.
 const INITIAL_CONNECTION_INDEX: u64 = 0;
@@ -2446,6 +2442,22 @@ struct Uplink {
     /// The loop's incoming queue, which the forward worker sends its
     /// reports onto.
     incoming_sender: mpsc::SyncSender<Incoming>,
+    /// What the forward worker was last told about automatic forwards.
+    automatic_forwarding: AutomaticForwarding,
+}
+
+/// What an attachment last told its forward worker about automatic
+/// forwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutomaticForwarding {
+    /// No port set went to the worker since the attachment started.
+    NeverStarted,
+    /// A port set went to the worker after its last
+    /// `StopAutomaticForwards` job: it may hold automatic forwards.
+    Running,
+    /// A `StopAutomaticForwards` job went to the worker, and no port set
+    /// went to it since.
+    Stopped,
 }
 
 /// One writer thread [`spawn_uplink_writer`] started: the queue it writes from,
@@ -2527,7 +2539,9 @@ impl Uplink {
     /// last named become `sent_placement_preview_target`,
     /// `sent_is_viewer_local_input_mode_on` and `sent_viewer_consent`, the
     /// ones the new connection's Attach named, and the link has reported no
-    /// terminal focus. The action table stays.
+    /// terminal focus. The action table stays. While automatic forwarding
+    /// stands stopped, a `StopAutomaticForwards` job is queued again, and its
+    /// report sends `AutomaticForwardsStopped` on the new connection.
     fn start_connection(
         &mut self,
         uplink_writer: UplinkWriter,
@@ -2541,6 +2555,9 @@ impl Uplink {
         self.sent_is_viewer_local_input_mode_on = sent_is_viewer_local_input_mode_on;
         self.sent_viewer_consent = sent_viewer_consent;
         self.sent_is_terminal_focused = None;
+        if self.automatic_forwarding == AutomaticForwarding::Stopped {
+            self.queue_forward_job(forward_worker::ForwardWorkerJob::StopAutomaticForwards);
+        }
     }
 
     /// Note the session name `mouse_frame` names, when it differs from the
@@ -2671,9 +2688,9 @@ impl Uplink {
     }
 
     /// Hand the session's whole set of pane listening ports to the forward
-    /// worker, when this link's consent allows automatic forwards. A set
-    /// that names a port starts the worker when none stands; an empty set
-    /// with no worker standing does nothing.
+    /// worker, when this link's consent allows automatic forwards, and mark
+    /// automatic forwarding running. A set that names a port starts the worker
+    /// when none stands; an empty set with no worker standing does nothing.
     fn note_pane_listening_ports_received(
         &mut self,
         home: &Home,
@@ -2694,9 +2711,8 @@ impl Uplink {
         }
         self.queue_forward_job(forward_worker::ForwardWorkerJob::SetDesiredPorts {
             desired_ports: pane_listening_ports,
-            trigger: automatic_forward::AutomaticForwardTrigger::ReceivedPorts,
-            finished_sender: None,
         });
+        self.automatic_forwarding = AutomaticForwarding::Running;
     }
 
     /// Stand the carrier and its worker thread, creating the carrier
@@ -2744,7 +2760,8 @@ impl Uplink {
     }
 
     /// Apply one forward worker report: a pane forward answer goes to the
-    /// session, and a notice posts on `client`.
+    /// session, a notice posts on `client`, and a finished stop of the
+    /// automatic forwards sends `AutomaticForwardsStopped`.
     fn handle_forward_worker_report(
         &mut self,
         client: &mut Client,
@@ -2762,6 +2779,9 @@ impl Uplink {
             }
             forward_worker::ForwardWorkerReport::Notice(forward_notice) => {
                 post_forward_notice(client, &forward_notice);
+            }
+            forward_worker::ForwardWorkerReport::AutomaticForwardsStopped => {
+                self.send_request(IpcRequestKind::AutomaticForwardsStopped);
             }
         }
     }
@@ -2795,30 +2815,19 @@ impl Uplink {
 
     /// Say what the session may do on this machine (`SetViewerConsent`)
     /// when `viewer_consent` differs from what this link said last. Sends
-    /// nothing when they are equal. A consent that turns automatic
-    /// forwards off first stops every automatic forward on the forward
-    /// worker, and goes out once the stop finished or after
-    /// [`MAX_AUTOMATIC_FORWARD_STOP_WAIT_DURATION`].
+    /// nothing when they are equal. A consent that does not allow automatic
+    /// forwards while automatic forwarding runs first queues a
+    /// `StopAutomaticForwards` job, and automatic forwarding stands stopped;
+    /// the worker's report of that stop sends `AutomaticForwardsStopped`.
     fn send_viewer_consent(&mut self, viewer_consent: ViewerConsent) {
+        if !viewer_consent.should_auto_forward_ports
+            && self.automatic_forwarding == AutomaticForwarding::Running
+        {
+            self.automatic_forwarding = AutomaticForwarding::Stopped;
+            self.queue_forward_job(forward_worker::ForwardWorkerJob::StopAutomaticForwards);
+        }
         if self.sent_viewer_consent == viewer_consent {
             return;
-        }
-        if self.sent_viewer_consent.should_auto_forward_ports
-            && !viewer_consent.should_auto_forward_ports
-        {
-            let (finished_sender, finished_receiver) = mpsc::channel();
-            self.queue_forward_job(forward_worker::ForwardWorkerJob::SetDesiredPorts {
-                desired_ports: Vec::new(),
-                trigger: automatic_forward::AutomaticForwardTrigger::ConsentChanged,
-                finished_sender: Some(finished_sender),
-            });
-            let stop_outcome =
-                finished_receiver.recv_timeout(MAX_AUTOMATIC_FORWARD_STOP_WAIT_DURATION);
-            if stop_outcome == Err(mpsc::RecvTimeoutError::Timeout) {
-                tracing::warn!(
-                    "the automatic forwards did not stop in time; the consent goes out anyway"
-                );
-            }
         }
         self.send_request(IpcRequestKind::SetViewerConsent { viewer_consent });
         self.sent_viewer_consent = viewer_consent;
@@ -3938,6 +3947,7 @@ fn attach_once(
         forward_job_sender: None,
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: incoming_sender.clone(),
+        automatic_forwarding: AutomaticForwarding::NeverStarted,
     };
     uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
     uplink.send_viewer_consent(compute_viewer_consent_for_home(

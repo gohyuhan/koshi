@@ -397,6 +397,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
                 message: "no".to_string(),
             },
         },
+        IpcRequestKind::AutomaticForwardsStopped,
         IpcRequestKind::ListPaneListeningPorts {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
         },

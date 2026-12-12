@@ -87,7 +87,11 @@ pub(crate) type CarrierReportLine = Arc<dyn Fn(String) + Send + Sync>;
 pub type CarrierLinkRestoredReporter = Arc<dyn Fn() + Send + Sync>;
 
 /// A reporter of one forward that a record-ended frame from the router
-/// stopped on this side: its direction and its bound listen end.
+/// stopped on this side: its direction and its bound listen end. It runs
+/// while the carrier's listener lock is held, so a
+/// [`list_viewer_listen_ends`](AttachedForwardCarrier::list_viewer_listen_ends)
+/// call that no longer lists the stopped forward returns after the
+/// reporter returned. The reporter must not call the carrier.
 pub type CarrierRecordEndedReporter = Arc<dyn Fn(ForwardDirection, ForwardListenEnd) + Send + Sync>;
 
 /// The lock-held credential slot state.
@@ -323,13 +327,13 @@ impl CarrierInner {
             Arc::downgrade(&self.listeners);
         let record_ended_reporter = Arc::clone(&self.record_ended_reporter);
         connection.set_forward_record_ended_handler(Arc::new(move |forward_id| {
-            let closed_listener_specs = match listeners_for_handler.upgrade() {
-                Some(listeners) => listeners
-                    .lock()
-                    .unwrap_or_else(|poison_error| poison_error.into_inner())
-                    .close_forward_local(forward_id),
-                None => Vec::new(),
+            let Some(listeners) = listeners_for_handler.upgrade() else {
+                return;
             };
+            let mut listeners_guard = listeners
+                .lock()
+                .unwrap_or_else(|poison_error| poison_error.into_inner());
+            let closed_listener_specs = listeners_guard.close_forward_local(forward_id);
             let reporter = record_ended_reporter
                 .lock()
                 .unwrap_or_else(|poison_error| poison_error.into_inner())

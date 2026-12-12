@@ -293,6 +293,29 @@ impl Server {
         }
     }
 
+    /// Note that `client_id`'s terminal stopped every automatic forward it
+    /// held and closed their listeners: each eligible client takes the
+    /// current set again, when the session holds one. A client that is not
+    /// a whole-machine remote client changes nothing.
+    pub(crate) fn note_client_automatic_forwards_stopped(&mut self, client_id: ClientId) {
+        let Some(client) = self
+            .get_session_for_client(client_id)
+            .and_then(|session| session.clients.get_client_by_id(client_id))
+        else {
+            return;
+        };
+        if client.get_origin()
+            != (ClientOrigin::Remote {
+                has_whole_machine_grant: true,
+            })
+        {
+            return;
+        }
+        if let Some(pane_listening_ports) = self.pane_listening_ports.clone() {
+            self.send_pane_listening_ports_to_eligible_clients(&pane_listening_ports);
+        }
+    }
+
     /// Send one scan order at its due time. A missing or future due
     /// time returns at once, before any client is read. The due time
     /// stands only while an eligible client reads the session. A due

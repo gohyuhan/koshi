@@ -69,6 +69,14 @@ pub struct Surface {
 /// - The `SetViewerConsent` request says what the attached client lets the
 ///   session do on its machine, changed after the attach. 6 has no such
 ///   request.
+/// - The `StartForward` request starts a forward through the attached
+///   terminal that receives it, `ForwardStartAnswer` carries that
+///   terminal's answer, and `ListPaneListeningPorts` lists the ports a
+///   pane's programs listen on. 6 has no such requests.
+/// - The `PaneListeningPortsChanged` event carries the session's set of
+///   pane listening ports to each client that may receive automatic
+///   forwards, and the `AutomaticForwardsStopped` request asks the session
+///   to send that set again. 6 has neither.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A
