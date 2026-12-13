@@ -1075,6 +1075,10 @@ pub enum CliCommand {
         /// first one it started ended with no router answering.
         #[arg(long = "wait-for-lock")]
         should_wait_for_lock: bool,
+        /// The soft open-file limit the router held before it raised
+        /// its own, handed over by an exec restart on macOS.
+        #[arg(long = "original-soft-nofile", value_name = "LIMIT")]
+        original_soft_open_file_limit: Option<u64>,
     },
     /// Run one session's server process.
     #[command(hide = true)]

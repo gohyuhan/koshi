@@ -40,6 +40,15 @@
 //!
 //! A dropped link ends the connection and every call on it. The viewer
 //! dials again and asks again.
+//!
+//! A `WriteSessionFile` call carries raw bytes after its record,
+//! one range after another, in range order. The 32 KiB record cap
+//! and the 2 second deadline cover the record only.
+//!
+//! A watch stream opens with `OpenWatchStream`, carries
+//! [`FileServiceWatchRecord`](crate::file_service::FileServiceWatchRecord) records from the serving side only,
+//! and ends with the connection. A folder gets a watch only from a
+//! listing made while the watch stream stands.
 
 use std::io::{self, Read, Write};
 use std::time::Duration;
@@ -105,6 +114,78 @@ pub enum FileServiceCall {
         /// The link's path: names from a root.
         path_names: Vec<String>,
     },
+    /// Write one regular file. The raw bytes of each range follow
+    /// this record on the same call stream, in range order.
+    WriteSessionFile {
+        /// The file's path: names from a root.
+        path_names: Vec<String>,
+        /// The version the viewer read before the write.
+        base_version: String,
+        /// The file length after the write, in bytes.
+        file_length_bytes: u64,
+        /// The byte ranges the viewer sends. Each range follows
+        /// the record in order.
+        written_ranges: Vec<WrittenRange>,
+    },
+    /// Create one empty regular file.
+    CreateFile {
+        /// The file's path: names from a root.
+        path_names: Vec<String>,
+    },
+    /// Create one folder.
+    CreateFolder {
+        /// The folder's path: names from a root.
+        path_names: Vec<String>,
+    },
+    /// Create one symbolic link.
+    CreateLink {
+        /// The link's path: names from a root.
+        path_names: Vec<String>,
+        /// What the link points at.
+        link_target: CreatedLinkTarget,
+    },
+    /// Delete one entry and its version.
+    Delete {
+        /// The entry's path: names from a root.
+        path_names: Vec<String>,
+        /// The version the viewer read before the delete.
+        deleted_version: String,
+    },
+    /// Rename one entry. `replaced_version` is `None` for no replace.
+    Rename {
+        /// The entry's path: names from a root.
+        from_path_names: Vec<String>,
+        /// The new path: names from a root.
+        to_path_names: Vec<String>,
+        /// The version of the entry at the destination, when the
+        /// rename replaces it. `None` refuses a standing destination.
+        replaced_version: Option<String>,
+    },
+}
+
+/// One byte range of a `WriteSessionFile` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrittenRange {
+    /// The byte offset the range starts at.
+    pub start_offset_byte_count: u64,
+    /// How many bytes the range holds.
+    pub byte_count: u64,
+}
+
+/// What a created symbolic link points at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CreatedLinkTarget {
+    /// Names relative to the link's parent folder. A name may be `..`.
+    Relative {
+        /// The relative target names.
+        target_names: Vec<String>,
+    },
+    /// Names from a root of the session machine. The first name is
+    /// the drive letter on a drive machine.
+    SessionMachinePath {
+        /// The target path: names from a root.
+        path_names: Vec<String>,
+    },
 }
 
 /// One answer piece of a call, as a record payload. Most calls answer
@@ -121,7 +202,9 @@ pub enum FileServiceAnswer {
         /// one empty name list.
         root_path_name_lists: Vec<Vec<String>>,
     },
-    /// Answers `ReadAttributes`.
+    /// Answers `ReadAttributes`. It also answers CreateFile,
+    /// CreateFolder, CreateLink and Rename with the entry after
+    /// the change.
     Attributes {
         /// The entry's name as the serving machine stores it.
         entry_name: String,
@@ -146,8 +229,11 @@ pub enum FileServiceAnswer {
     FolderListed {
         /// The folder: names from a root.
         folder_path_names: Vec<String>,
-        /// Whether a change watch stands on the folder.
-        has_change_watch: bool,
+        /// The number of the change watch on the folder for this
+        /// connection. `None` when no watch stands, no watch
+        /// stream stands, the limit leaves no place, or the file
+        /// system is not trusted.
+        change_watch_number: Option<u64>,
     },
     /// Closes a `ListFolder` answer.
     ListingEnd,
@@ -174,6 +260,13 @@ pub enum FileServiceAnswer {
         /// space.
         contained_link_target_names: Option<Vec<String>>,
     },
+    /// Answers `WriteSessionFile`.
+    Saved {
+        /// The file's version after the write.
+        new_version: String,
+    },
+    /// Answers `Delete`.
+    Deleted,
     /// Refuses the call.
     Refused {
         /// Why the serving side refused.
@@ -185,9 +278,11 @@ pub enum FileServiceAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileServiceRefusal {
     /// A path name is empty, `.`, `..`, holds a separator or a NUL
-    /// character, or a name the serving machine cannot hold.
+    /// character, or a name the serving machine cannot hold. A name
+    /// longer than the machine holds is invalid.
     InvalidName,
-    /// No entry stands at the path under the stored names.
+    /// No entry stands at the path under the stored names. The
+    /// write or delete target is missing.
     NotFound,
     /// The path names no folder where a folder is required.
     NotFolder,
@@ -196,7 +291,25 @@ pub enum FileServiceRefusal {
     /// The path names no symbolic link where a link is required.
     NotLink,
     /// The entry at the path changed identity after it was looked at.
+    /// The current version is not the call's base, deleted or
+    /// replaced version.
     Changed,
+    /// An entry stands where the call creates one.
+    Exists,
+    /// A folder to delete or to replace holds entries.
+    NotEmpty,
+    /// The source and the destination stand on different devices.
+    CrossDevice,
+    /// The entry cannot be written.
+    NotWritable {
+        /// Why the entry cannot be written.
+        reason: NotWritableReason,
+    },
+    /// The written ranges break the range rule of
+    /// [`validate_written_ranges`].
+    InvalidWrittenRanges,
+    /// A relative link target climbs above the root.
+    LinkTargetNotContained,
     /// The serving account may not do the call.
     PermissionDenied,
     /// The serving machine's file system failed the call for a reason no
@@ -205,6 +318,105 @@ pub enum FileServiceRefusal {
         /// The OS error kind and text. Never a resolved path.
         error_detail: String,
     },
+}
+
+/// Why an entry cannot be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotWritableReason {
+    /// The account holds no write access to the entry.
+    NoWriteAccess,
+    /// The entry stands on a read-only file system.
+    ReadOnlyFileSystem,
+    /// The volume holds no free space for the write.
+    NoSpace,
+    /// Another program holds the entry open against the write.
+    HeldOpenByAnotherProgram,
+}
+
+/// One record of a watch stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileServiceWatchRecord {
+    /// One entry of a watched folder changed.
+    EntryChanged {
+        /// The watch number from the listing.
+        watch_number: u64,
+        /// The watched folder: names from a root.
+        folder_path_names: Vec<String>,
+        /// The changed entry's stored name.
+        entry_name: String,
+        /// What changed.
+        change_kind: EntryChangeKind,
+        /// The entry's attributes. `None` when the entry does not
+        /// stand or cannot be read at the moment the router reads it.
+        attributes: Option<FileServiceAttributes>,
+    },
+    /// The watch on one folder ended.
+    WatchEnded {
+        /// The watch number from the listing.
+        watch_number: u64,
+        /// The watched folder: names from a root.
+        folder_path_names: Vec<String>,
+    },
+    /// The router lost the changes on every watch of this connection.
+    WatchesLost,
+}
+
+/// What changed about one entry of a watched folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EntryChangeKind {
+    /// The entry was created.
+    Created,
+    /// The entry's bytes changed.
+    ContentChanged,
+    /// The entry's attributes changed.
+    AttributesChanged,
+    /// The entry was removed.
+    Removed,
+    /// The entry was renamed.
+    Renamed,
+}
+
+/// Which kind of stream a call stream handler serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileServiceStreamKind {
+    /// A call stream.
+    Call,
+    /// The watch stream of the connection.
+    Watch,
+}
+
+/// Check the written ranges of one write, and total their bytes.
+///
+/// # Errors
+/// [`FileServiceRefusal::InvalidWrittenRanges`] for a byte count of
+/// zero, a start below the previous range's end, an end past
+/// `file_length_bytes`, or an end past `u64`.
+pub fn validate_written_ranges(
+    written_ranges: &[WrittenRange],
+    file_length_bytes: u64,
+) -> Result<u64, FileServiceRefusal> {
+    let mut total_byte_count: u64 = 0;
+    let mut previous_end_offset_byte_count: u64 = 0;
+    for written_range in written_ranges {
+        if written_range.byte_count == 0 {
+            return Err(FileServiceRefusal::InvalidWrittenRanges);
+        }
+        if written_range.start_offset_byte_count < previous_end_offset_byte_count {
+            return Err(FileServiceRefusal::InvalidWrittenRanges);
+        }
+        let Some(range_end_offset_byte_count) = written_range
+            .start_offset_byte_count
+            .checked_add(written_range.byte_count)
+        else {
+            return Err(FileServiceRefusal::InvalidWrittenRanges);
+        };
+        if range_end_offset_byte_count > file_length_bytes {
+            return Err(FileServiceRefusal::InvalidWrittenRanges);
+        }
+        total_byte_count += written_range.byte_count;
+        previous_end_offset_byte_count = range_end_offset_byte_count;
+    }
+    Ok(total_byte_count)
 }
 
 /// What kind of entry one path names, by looking at the entry itself.

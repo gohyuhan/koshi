@@ -1189,6 +1189,7 @@ fn serve_router_takes_the_wait_for_lock_flag() {
         Some(CliCommand::ServeRouter {
             runtime_directory: Some(PathBuf::from("X")),
             should_wait_for_lock: false,
+            original_soft_open_file_limit: None,
         })
     );
     assert_eq!(
@@ -1203,6 +1204,7 @@ fn serve_router_takes_the_wait_for_lock_flag() {
         Some(CliCommand::ServeRouter {
             runtime_directory: Some(PathBuf::from("X")),
             should_wait_for_lock: true,
+            original_soft_open_file_limit: None,
         })
     );
     assert_eq!(
@@ -1210,6 +1212,7 @@ fn serve_router_takes_the_wait_for_lock_flag() {
         Some(CliCommand::ServeRouter {
             runtime_directory: None,
             should_wait_for_lock: false,
+            original_soft_open_file_limit: None,
         })
     );
 }

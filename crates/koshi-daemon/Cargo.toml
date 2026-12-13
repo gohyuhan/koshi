@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 fs4.workspace = true
+getrandom.workspace = true
 koshi-config.workspace = true
 koshi-core.workspace = true
 koshi-host.workspace = true
@@ -16,6 +17,7 @@ koshi-paths.workspace = true
 koshi-pty.workspace = true
 koshi-runtime.workspace = true
 koshi-storage.workspace = true
+notify = "9.0.0"
 rcgen.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -26,7 +28,7 @@ tracing.workspace = true
 libc.workspace = true
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Wdk_Foundation", "Wdk_Storage", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+windows-sys = { version = "0.101.0", features = ["Wdk_Foundation", "Wdk_Storage", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_WindowsProgramming"] }
 
 [dev-dependencies]
 clap.workspace = true

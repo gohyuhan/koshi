@@ -253,12 +253,13 @@ impl StreamSocket {
         }
     }
 
-    /// One more handle to this socket, as [`split_for_workers`](Self::split_for_workers)
-    /// makes three.
+    /// One more handle to this socket, as the split for workers makes three.
+    /// The copy shares the stream socket state with this socket. The daemon
+    /// watch handler reads and writes the one watch stream from two threads.
     ///
     /// # Errors
     /// The duplication failure the operating system reports.
-    pub(crate) fn try_clone_socket(&self) -> io::Result<StreamSocket> {
+    pub fn try_clone_socket(&self) -> io::Result<StreamSocket> {
         match self {
             StreamSocket::Tcp(stream) => Ok(StreamSocket::Tcp(stream.try_clone()?)),
             #[cfg(unix)]

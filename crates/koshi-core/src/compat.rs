@@ -442,6 +442,20 @@ pub const FORWARD_PORT_LOCK_FORMAT: Surface = Surface {
     released_version: None,
 };
 
+/// The write journal file: `<write id>.journal` in `file-service-writes`
+/// under the per-user state folder, mode 0600, one record per running
+/// write commit naming the target as names from a root and the
+/// temporary file or the backup. The next router start puts the target
+/// back whole and deletes the record.
+///
+/// No release before this one carries this file.
+pub const FILE_SERVICE_WRITE_JOURNAL_FORMAT: Surface = Surface {
+    surface_name: "file service write journal format",
+    minimum_version: 1,
+    maximum_version: 1,
+    released_version: None,
+};
+
 /// Every versioned surface this build carries. A surface absent from this list
 /// is not checked against the cadence rule.
 pub const SURFACES: &[Surface] = &[
@@ -460,6 +474,7 @@ pub const SURFACES: &[Surface] = &[
     PROGRAM_FILE_FORMAT,
     ROUTER_RESUME_FORMAT,
     FORWARD_PORT_LOCK_FORMAT,
+    FILE_SERVICE_WRITE_JOURNAL_FORMAT,
 ];
 
 impl Surface {

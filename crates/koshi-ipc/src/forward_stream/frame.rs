@@ -60,6 +60,15 @@ pub enum ForwardControlFrame {
         /// on one connection.
         stream_id: u32,
     },
+    /// Opens the watch stream of a file service connection. Sent by
+    /// the viewer side. The frame is not counted toward the running
+    /// calls. A second open while one stands is refused with
+    /// [`StreamRefusal::WatchStreamStands`].
+    OpenWatchStream {
+        /// The stream identifier the opening side chose. Never reused
+        /// on one connection.
+        stream_id: u32,
+    },
     /// The side that connects the end connected it. Sent by the side
     /// that received the open.
     StreamOpened {
@@ -197,6 +206,8 @@ pub enum StreamRefusal {
     /// The connection already holds the running-call count of open
     /// call streams.
     TooManyRunningCalls,
+    /// The connection already holds a watch stream.
+    WatchStreamStands,
     /// Any other connect error.
     ConnectFailed,
 }

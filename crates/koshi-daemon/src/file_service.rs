@@ -24,12 +24,18 @@ use std::time::{Duration, Instant};
 use koshi_ipc::file_service::{
     read_file_service_record_with_cap, validate_path_names, write_file_service_record,
     FileEntryKind, FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
-    FileServiceRefusal, MAX_CALL_RECORD_BYTE_COUNT, MAX_FOLDER_ENTRIES_PER_RECORD,
-    MAX_SUBTREE_ENTRY_COUNT,
+    FileServiceRefusal, FileServiceStreamKind, MAX_CALL_RECORD_BYTE_COUNT,
+    MAX_FOLDER_ENTRIES_PER_RECORD, MAX_SUBTREE_ENTRY_COUNT,
 };
+
+pub(crate) mod watch;
+pub(crate) mod write;
+pub(crate) mod write_journal;
 use koshi_ipc::forward_stream::{CallStreamHandler, StreamSocket};
 #[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
+};
 
 /// How long the call record read waits for the whole record: 2 seconds.
 const CALL_RECORD_READ_TIMEOUT_DURATION: Duration = Duration::from_secs(2);
@@ -41,6 +47,14 @@ const CALL_RECORD_READ_TIMEOUT_DURATION: Duration = Duration::from_secs(2);
 pub(crate) struct FileServiceCallServer {
     /// When each folder name list was last listed on this connection.
     last_listed_folder_times: Mutex<HashMap<Vec<String>, Instant>>,
+    /// How long a listed folder counts for the subtree rule.
+    subtree_listing_window_duration: Duration,
+    /// The router-wide watch registry.
+    pub(crate) watch_registry: Arc<watch::FileServiceWatchRegistry>,
+    /// The watch connection of this call server, when its watch stream stands.
+    pub(crate) connection_watch_slot: Mutex<Option<Arc<watch::ConnectionWatches>>>,
+    /// The write context of the router.
+    pub(crate) write_context: Arc<write::FileServiceWriteContext>,
 }
 
 impl FileServiceCallServer {
@@ -51,9 +65,7 @@ impl FileServiceCallServer {
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner());
         match last_listed_times.get(folder_path_names) {
-            Some(listed_at) => {
-                listed_at.elapsed() < koshi_ipc::file_service::LAST_LISTED_PARENT_WINDOW_DURATION
-            }
+            Some(listed_at) => listed_at.elapsed() < self.subtree_listing_window_duration,
             None => false,
         }
     }
@@ -66,8 +78,7 @@ impl FileServiceCallServer {
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner());
         last_listed_times.retain(|_, listed_at| {
-            now.duration_since(*listed_at)
-                < koshi_ipc::file_service::LAST_LISTED_PARENT_WINDOW_DURATION
+            now.duration_since(*listed_at) < self.subtree_listing_window_duration
         });
     }
 
@@ -86,18 +97,31 @@ impl FileServiceCallServer {
 }
 
 /// One call server for one file service connection.
-pub(crate) fn create_call_server() -> Arc<FileServiceCallServer> {
+pub(crate) fn create_call_server(
+    watch_registry: &Arc<watch::FileServiceWatchRegistry>,
+    write_context: &Arc<write::FileServiceWriteContext>,
+) -> Arc<FileServiceCallServer> {
     Arc::new(FileServiceCallServer {
         last_listed_folder_times: Mutex::new(HashMap::new()),
+        subtree_listing_window_duration:
+            koshi_ipc::file_service::LAST_LISTED_PARENT_WINDOW_DURATION,
+        watch_registry: Arc::clone(watch_registry),
+        connection_watch_slot: Mutex::new(None),
+        write_context: Arc::clone(write_context),
     })
 }
 
 /// The engine handler that serves the call streams of `server`.
 pub(crate) fn call_stream_handler_for(server: &Arc<FileServiceCallServer>) -> CallStreamHandler {
     let served_server = Arc::clone(server);
-    Arc::new(move |stream_socket: StreamSocket| {
-        serve_one_call(&served_server, stream_socket);
-    })
+    Arc::new(
+        move |stream_socket: StreamSocket, stream_kind| match stream_kind {
+            FileServiceStreamKind::Call => serve_one_call(&served_server, stream_socket),
+            FileServiceStreamKind::Watch => {
+                watch::serve_watch_stream(&served_server, stream_socket)
+            }
+        },
+    )
 }
 
 /// The length and payload of one call share a single deadline.
@@ -195,6 +219,79 @@ fn dispatch_call(
                 },
             )
         }
+        FileServiceCall::WriteSessionFile {
+            path_names,
+            base_version,
+            file_length_bytes,
+            written_ranges,
+        } => {
+            let write_outcome = write::serve_write_session_file_call(
+                &server.write_context,
+                path_names,
+                base_version,
+                *file_length_bytes,
+                written_ranges,
+                stream_socket,
+            );
+            match write_outcome.outcome {
+                write::CallServeOutcome::Answered(answer) => {
+                    let write_result = write_answer(stream_socket, &answer);
+                    if let Some(backup_path) = &write_outcome.backup_path_to_delete_after_answer {
+                        let _ = std::fs::remove_file(backup_path);
+                    }
+                    write_result
+                }
+                write::CallServeOutcome::Refused(refusal) => Err(refusal),
+                write::CallServeOutcome::StreamEnded => Ok(()),
+            }
+        }
+        FileServiceCall::CreateFile { path_names } => serve_name_change_outcome(
+            write::serve_create_file_call(&server.write_context, path_names),
+            stream_socket,
+        ),
+        FileServiceCall::CreateFolder { path_names } => serve_name_change_outcome(
+            write::serve_create_folder_call(&server.write_context, path_names),
+            stream_socket,
+        ),
+        FileServiceCall::CreateLink {
+            path_names,
+            link_target,
+        } => serve_name_change_outcome(
+            write::serve_create_link_call(&server.write_context, path_names, link_target),
+            stream_socket,
+        ),
+        FileServiceCall::Delete {
+            path_names,
+            deleted_version,
+        } => serve_name_change_outcome(
+            write::serve_delete_call(&server.write_context, path_names, deleted_version),
+            stream_socket,
+        ),
+        FileServiceCall::Rename {
+            from_path_names,
+            to_path_names,
+            replaced_version,
+        } => serve_name_change_outcome(
+            write::serve_rename_call(
+                &server.write_context,
+                from_path_names,
+                to_path_names,
+                replaced_version.as_deref(),
+            ),
+            stream_socket,
+        ),
+    }
+}
+
+/// Write the answer of one name-change call outcome.
+fn serve_name_change_outcome(
+    outcome: write::CallServeOutcome,
+    stream_socket: &mut StreamSocket,
+) -> Result<(), FileServiceRefusal> {
+    match outcome {
+        write::CallServeOutcome::Answered(answer) => write_answer(stream_socket, &answer),
+        write::CallServeOutcome::Refused(refusal) => Err(refusal),
+        write::CallServeOutcome::StreamEnded => Ok(()),
     }
 }
 
@@ -603,7 +700,7 @@ fn case_probe_name(name: &str) -> String {
 ///
 /// # Errors
 /// [`FileServiceRefusal::NotFound`] when the name stands in no entry.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 fn stat_at(parent_folder: &File, entry_name: &str) -> Result<libc::stat, FileServiceRefusal> {
     use std::os::fd::AsRawFd;
     let entry_name_c_string =
@@ -705,31 +802,58 @@ fn open_child_folder_windows(
     Ok(opened_folder)
 }
 
-/// Open `entry_name` relative to `parent_folder` with `NtCreateFile`,
-/// following no link. With `requires_folder`, only a folder opens;
-/// without it, an entry of any kind opens. Windows only.
+/// Map one NTSTATUS from a relative open to its refusal. Windows only.
+#[cfg(windows)]
+fn map_open_status_to_refusal(create_status: i32) -> FileServiceRefusal {
+    use windows_sys::Win32::Foundation::{
+        STATUS_ACCESS_DENIED, STATUS_LOCK_NOT_GRANTED, STATUS_NOT_A_DIRECTORY,
+        STATUS_NOT_SAME_DEVICE, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID,
+        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SHARING_VIOLATION,
+    };
+    match create_status {
+        status
+            if status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND =>
+        {
+            FileServiceRefusal::NotFound
+        }
+        status if status == STATUS_ACCESS_DENIED => FileServiceRefusal::PermissionDenied,
+        status if status == STATUS_NOT_A_DIRECTORY => FileServiceRefusal::NotFolder,
+        status if status == STATUS_OBJECT_NAME_COLLISION => FileServiceRefusal::Exists,
+        status if status == STATUS_OBJECT_NAME_INVALID => FileServiceRefusal::InvalidName,
+        status if status == STATUS_SHARING_VIOLATION || status == STATUS_LOCK_NOT_GRANTED => {
+            FileServiceRefusal::NotWritable {
+                reason: koshi_ipc::file_service::NotWritableReason::HeldOpenByAnotherProgram,
+            }
+        }
+        status if status == STATUS_NOT_SAME_DEVICE => FileServiceRefusal::CrossDevice,
+        _ => FileServiceRefusal::IoError {
+            error_detail: format!("NTSTATUS {create_status:#010x}"),
+        },
+    }
+}
+
+/// Open `entry_name` relative to `parent_folder` with `NtCreateFile`
+/// at one disposition, following no link. With `requires_folder`,
+/// only a folder opens; without it, an entry of any kind opens.
+/// Windows only.
 ///
 /// # Errors
-/// [`FileServiceRefusal::NotFound`] for a missing name,
-/// [`FileServiceRefusal::NotFolder`] when a folder open meets a
-/// non-folder, [`FileServiceRefusal::PermissionDenied`] on access
-/// refused, and [`FileServiceRefusal::IoError`] otherwise.
+/// The NTSTATUS of the failed open.
 #[cfg(windows)]
-fn open_relative_to_folder(
+fn open_relative_with_disposition(
     parent_folder: &File,
     entry_name: &str,
     requires_folder: bool,
     desired_access: u32,
-) -> Result<File, FileServiceRefusal> {
+    create_disposition: u32,
+) -> Result<File, i32> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
-        NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-        FILE_SYNCHRONOUS_IO_NONALERT,
+        NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
     };
     use windows_sys::Win32::Foundation::{
-        HANDLE, OBJ_CASE_INSENSITIVE, STATUS_ACCESS_DENIED, STATUS_NOT_A_DIRECTORY,
-        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, UNICODE_STRING,
+        HANDLE, OBJ_CASE_INSENSITIVE, STATUS_OBJECT_NAME_INVALID, UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -738,7 +862,7 @@ fn open_relative_to_folder(
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     let mut entry_name_wide_characters: Vec<u16> = entry_name.encode_utf16().collect();
     if entry_name_wide_characters.len() > 32767 {
-        return Err(FileServiceRefusal::InvalidName);
+        return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let unicode_entry_name = UNICODE_STRING {
         Length: (entry_name_wide_characters.len() * 2) as u16,
@@ -775,32 +899,47 @@ fn open_relative_to_folder(
             std::ptr::null(),
             0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
+            create_disposition,
             create_options,
             std::ptr::null(),
             0,
         )
     };
     if create_status < 0 {
-        return Err(match create_status {
-            status
-                if status == STATUS_OBJECT_NAME_NOT_FOUND
-                    || status == STATUS_OBJECT_PATH_NOT_FOUND =>
-            {
-                FileServiceRefusal::NotFound
-            }
-            status if status == STATUS_ACCESS_DENIED => FileServiceRefusal::PermissionDenied,
-            status if status == STATUS_NOT_A_DIRECTORY => FileServiceRefusal::NotFolder,
-            _ => FileServiceRefusal::IoError {
-                error_detail: format!("NTSTATUS {create_status:#010x}"),
-            },
-        });
+        return Err(create_status);
     }
     // SAFETY: a negative status opened no handle. A zero or positive
     // status handed back this handle, owned now by the returned file.
     Ok(File::from(unsafe {
         OwnedHandle::from_raw_handle(opened_handle)
     }))
+}
+
+/// Open `entry_name` relative to `parent_folder` with `NtCreateFile`,
+/// following no link. With `requires_folder`, only a folder opens;
+/// without it, an entry of any kind opens. Windows only.
+///
+/// # Errors
+/// [`FileServiceRefusal::NotFound`] for a missing name,
+/// [`FileServiceRefusal::NotFolder`] when a folder open meets a
+/// non-folder, [`FileServiceRefusal::PermissionDenied`] on access
+/// refused, and [`FileServiceRefusal::IoError`] otherwise.
+#[cfg(windows)]
+fn open_relative_to_folder(
+    parent_folder: &File,
+    entry_name: &str,
+    requires_folder: bool,
+    desired_access: u32,
+) -> Result<File, FileServiceRefusal> {
+    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+    open_relative_with_disposition(
+        parent_folder,
+        entry_name,
+        requires_folder,
+        desired_access,
+        FILE_OPEN,
+    )
+    .map_err(map_open_status_to_refusal)
 }
 
 /// Confirm that the entry `opened_file` holds carries the stored name
@@ -942,7 +1081,7 @@ fn get_file_basic_info(
 
 /// One entry's stat: kind, length, mode, modified time, version and
 /// identity key, from one look at the entry.
-struct EntryStat {
+pub(crate) struct EntryStat {
     entry_kind: FileEntryKind,
     file_length_bytes: u64,
     unix_mode: u32,
@@ -1613,10 +1752,11 @@ fn serve_list_folder_call(
     path_names: &[String],
     stream_socket: &mut StreamSocket,
 ) -> ListServeOutcome {
-    let (folder_path_names, entry_iterator) = match open_folder_listing(path_names) {
-        Ok(listing) => listing,
-        Err(refusal) => return ListServeOutcome::Refused(refusal),
-    };
+    let (folder_path_names, entry_iterator, requested_folder_file) =
+        match open_folder_listing(path_names) {
+            Ok(listing) => listing,
+            Err(refusal) => return ListServeOutcome::Refused(refusal),
+        };
     server.prune_listings();
     let should_include_subtree = !is_root_path_names(&folder_path_names)
         && server.was_listed_recently(&parent_path_names(&folder_path_names));
@@ -1635,7 +1775,14 @@ fn serve_list_folder_call(
     }
     server.record_listings(std::slice::from_ref(&folder_path_names));
 
+    struct CollectedSubfolder {
+        folder_path_names: Vec<String>,
+        folder_file: File,
+        outcomes: Vec<Result<FolderEntryOutcome, FileServiceRefusal>>,
+    }
+    let mut collected_subfolders: Vec<CollectedSubfolder> = Vec::new();
     let mut folders_seen = HashSet::new();
+    let mut skipped_subfolder_names: Vec<Vec<String>> = Vec::new();
     while remaining_entry_count > 0 {
         let Some(subfolder_names) = folders_to_list.pop_front() else {
             break;
@@ -1643,30 +1790,87 @@ fn serve_list_folder_call(
         if !folders_seen.insert(subfolder_names.clone()) {
             continue;
         }
-        let Ok((stored_names, subfolder_entries)) = open_folder_listing(&subfolder_names) else {
+        let Ok((stored_names, subfolder_entries, subfolder_file)) =
+            open_folder_listing(&subfolder_names)
+        else {
+            skipped_subfolder_names.push(subfolder_names);
             continue;
         };
         let collected = subfolder_entries
             .take(remaining_entry_count + 1)
             .collect::<Result<Vec<_>, _>>();
         let Ok(entries) = collected else {
+            skipped_subfolder_names.push(stored_names);
             continue;
         };
         if entries.len() > remaining_entry_count {
+            skipped_subfolder_names.push(stored_names);
             continue;
         }
+        remaining_entry_count -= entries.len();
+        for entry_outcome in &entries {
+            if let FolderEntryOutcome::Entry(folder_entry) = entry_outcome {
+                if folder_entry.attributes.entry_kind == FileEntryKind::Directory {
+                    let mut child_names = stored_names.clone();
+                    child_names.push(folder_entry.entry_name.clone());
+                    folders_to_list.push_back(child_names);
+                }
+            }
+        }
+        collected_subfolders.push(CollectedSubfolder {
+            folder_path_names: stored_names,
+            folder_file: subfolder_file,
+            outcomes: entries.into_iter().map(Ok).collect(),
+        });
+    }
+    for skipped_names in &skipped_subfolder_names {
+        server
+            .watch_registry
+            .remove_folder_watch(server, skipped_names);
+    }
+    let listing_start_sequence = server.watch_registry.take_listing_start_sequence();
+    let mut watch_folders: Vec<(Vec<String>, File)> =
+        Vec::with_capacity(collected_subfolders.len() + 1);
+    watch_folders.push((folder_path_names.clone(), requested_folder_file));
+    for collected in &collected_subfolders {
+        let folder_clone = match collected.folder_file.try_clone() {
+            Ok(folder_clone) => folder_clone,
+            Err(_) => continue,
+        };
+        watch_folders.push((collected.folder_path_names.clone(), folder_clone));
+    }
+    let watch_numbers =
+        server
+            .watch_registry
+            .add_folder_watches(server, watch_folders, listing_start_sequence);
+    let requested_watch_number = watch_numbers.first().cloned().flatten();
+    if write_folder_listed(stream_socket, &folder_path_names, requested_watch_number).is_err() {
+        return ListServeOutcome::StreamEnded;
+    }
+    for (subfolder_index, collected) in collected_subfolders.into_iter().enumerate() {
+        let mut ignored_remaining = usize::MAX;
         if stream_folder_entries(
             stream_socket,
-            &stored_names,
-            entries.into_iter().map(Ok),
-            Some(&mut folders_to_list),
-            &mut remaining_entry_count,
+            &collected.folder_path_names,
+            collected.outcomes.into_iter(),
+            None,
+            &mut ignored_remaining,
         )
         .is_err()
         {
             return ListServeOutcome::StreamEnded;
         }
-        server.record_listings(std::slice::from_ref(&stored_names));
+        let subfolder_watch_number = watch_numbers.get(subfolder_index + 1).cloned().flatten();
+        if write_folder_listed(
+            stream_socket,
+            &collected.folder_path_names,
+            subfolder_watch_number,
+        )
+        .is_err()
+        {
+            return ListServeOutcome::StreamEnded;
+        }
+        server.record_listings(std::slice::from_ref(&collected.folder_path_names));
     }
     match write_answer(stream_socket, &FileServiceAnswer::ListingEnd) {
         Ok(()) => ListServeOutcome::Answered,
@@ -1674,20 +1878,37 @@ fn serve_list_folder_call(
     }
 }
 
+/// Write the `FolderListed` record that closes one folder listing.
+fn write_folder_listed(
+    stream_socket: &mut StreamSocket,
+    folder_path_names: &[String],
+    change_watch_number: Option<u64>,
+) -> Result<(), FileServiceRefusal> {
+    write_answer(
+        stream_socket,
+        &FileServiceAnswer::FolderListed {
+            folder_path_names: folder_path_names.to_vec(),
+            change_watch_number,
+        },
+    )
+}
+
 /// Open one folder through its stored names without following links.
 /// A non-directory answers `NotFolder`.
 fn open_folder_listing(
     path_names: &[String],
-) -> Result<(Vec<String>, FolderEntryIterator), FileServiceRefusal> {
+) -> Result<(Vec<String>, FolderEntryIterator, File), FileServiceRefusal> {
     #[cfg(windows)]
     if path_names.len() == 1 {
         let drive_letter =
             validate_path_names(path_names, true)?.ok_or(FileServiceRefusal::InvalidName)?;
         let root =
             open_drive_root_folder(drive_letter, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)?;
+        let root_clone = root.try_clone().map_err(map_io_error_to_refusal)?;
         return Ok((
             vec![drive_letter.to_string()],
             FolderEntryIterator::Windows(WindowsFolderEntries::open(root)?),
+            root_clone,
         ));
     }
     let resolved = resolve_entry_path(path_names)?;
@@ -1698,13 +1919,18 @@ fn open_folder_listing(
         Some(entry_name) => open_child_folder(&resolved.parent_folder, entry_name)?,
         None => resolved.parent_folder,
     };
+    let folder_file_clone = folder_file.try_clone().map_err(map_io_error_to_refusal)?;
     #[cfg(unix)]
     let entry_iterator = FolderEntryIterator::Unix(UnixFolderEntries::open(folder_file)?);
     #[cfg(windows)]
     let entry_iterator = FolderEntryIterator::Windows(WindowsFolderEntries::open(folder_file)?);
     #[cfg(not(any(unix, windows)))]
     let entry_iterator = FolderEntryIterator::Unsupported;
-    Ok((resolved.stored_path_names, entry_iterator))
+    Ok((
+        resolved.stored_path_names,
+        entry_iterator,
+        folder_file_clone,
+    ))
 }
 
 /// Write at most 1024 names per record, then `FolderListed`. Each name
@@ -1760,13 +1986,7 @@ fn stream_folder_entries(
             },
         )?;
     }
-    write_answer(
-        stream_socket,
-        &FileServiceAnswer::FolderListed {
-            folder_path_names: folder_path_names.to_vec(),
-            has_change_watch: false,
-        },
-    )
+    Ok(())
 }
 
 /// How one byte range call ended on the serving side.
@@ -1806,6 +2026,7 @@ fn serve_read_range_call(
         &resolved.parent_folder,
         entry_name,
         &entry_stat.identity_key,
+        FileOpenAccess::Read,
     ) {
         Ok(opened) => opened,
         Err(refusal) => return RangeServeOutcome::Refused(refusal),
@@ -2129,6 +2350,15 @@ fn parse_reparse_target(reparse_bytes: &[u8]) -> Result<Option<RawLinkTarget>, F
     Ok(Some(target))
 }
 
+/// The access one verified regular file open asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileOpenAccess {
+    /// Read access.
+    Read,
+    /// Read and write access.
+    ReadWrite,
+}
+
 /// Open `entry_name` in `parent_folder` as a regular file, without
 /// following a link at the name, and verify the opened file is the
 /// entry `expected_identity_key` named. Returns the file and the
@@ -2141,18 +2371,34 @@ fn open_verified_regular_file_at(
     parent_folder: &File,
     entry_name: &str,
     expected_identity_key: &str,
+    file_open_access: FileOpenAccess,
 ) -> Result<(File, std::fs::Metadata), FileServiceRefusal> {
     #[cfg(unix)]
     {
-        unix_open_verified_regular_file_at(parent_folder, entry_name, expected_identity_key)
+        unix_open_verified_regular_file_at(
+            parent_folder,
+            entry_name,
+            expected_identity_key,
+            file_open_access,
+        )
     }
     #[cfg(windows)]
     {
-        windows_open_verified_regular_file_at(parent_folder, entry_name, expected_identity_key)
+        windows_open_verified_regular_file_at(
+            parent_folder,
+            entry_name,
+            expected_identity_key,
+            file_open_access,
+        )
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (parent_folder, entry_name, expected_identity_key);
+        let _ = (
+            parent_folder,
+            entry_name,
+            expected_identity_key,
+            file_open_access,
+        );
         Err(FileServiceRefusal::IoError {
             error_detail: "no file open on this platform".to_string(),
         })
@@ -2167,6 +2413,7 @@ fn unix_open_verified_regular_file_at(
     parent_folder: &File,
     entry_name: &str,
     expected_identity_key: &str,
+    file_open_access: FileOpenAccess,
 ) -> Result<(File, std::fs::Metadata), FileServiceRefusal> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let entry_name_c_string =
@@ -2175,7 +2422,15 @@ fn unix_open_verified_regular_file_at(
     let open_flags =
         libc::O_PATH | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
-    let open_flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let open_flags = libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_NOCTTY
+        | libc::O_CLOEXEC
+        | if file_open_access == FileOpenAccess::ReadWrite {
+            libc::O_RDWR
+        } else {
+            libc::O_RDONLY
+        };
     // SAFETY: `parent_folder` is an open folder handle. The name bytes
     // end at the string's NUL.
     let opened_descriptor = unsafe {
@@ -2187,7 +2442,10 @@ fn unix_open_verified_regular_file_at(
         )
     };
     if opened_descriptor < 0 {
-        return Err(map_unix_open_error(io::Error::last_os_error()));
+        return Err(map_unix_open_error_for_access(
+            io::Error::last_os_error(),
+            file_open_access,
+        ));
     }
     // SAFETY: `opened_descriptor` is a new owned descriptor from the
     // open call above.
@@ -2206,7 +2464,11 @@ fn unix_open_verified_regular_file_at(
         // Opens the `/proc/self/fd` link of the `O_PATH` descriptor,
         // which names the file that descriptor holds. The identity check
         // after the open compares that file with the expected identity.
-        let reading_file = std::fs::File::open(&proc_fd_path).map_err(map_unix_open_error)?;
+        let reading_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(file_open_access == FileOpenAccess::ReadWrite)
+            .open(&proc_fd_path)
+            .map_err(|open_error| map_unix_open_error_for_access(open_error, file_open_access))?;
         let reading_metadata = reading_file.metadata().map_err(map_io_error_to_refusal)?;
         if identity_key_of_metadata(&reading_metadata) != expected_identity_key
             || entry_kind_of(&reading_metadata) != FileEntryKind::RegularFile
@@ -2221,9 +2483,28 @@ fn unix_open_verified_regular_file_at(
     }
 }
 
-/// Map one Unix open failure to its refusal.
+/// Map one Unix open failure for one open access to its refusal.
 #[cfg(unix)]
-fn map_unix_open_error(open_error: io::Error) -> FileServiceRefusal {
+fn map_unix_open_error_for_access(
+    open_error: io::Error,
+    file_open_access: FileOpenAccess,
+) -> FileServiceRefusal {
+    if file_open_access == FileOpenAccess::ReadWrite {
+        return match open_error.raw_os_error() {
+            Some(libc::EACCES | libc::EPERM) => FileServiceRefusal::NotWritable {
+                reason: koshi_ipc::file_service::NotWritableReason::NoWriteAccess,
+            },
+            Some(libc::EROFS) => FileServiceRefusal::NotWritable {
+                reason: koshi_ipc::file_service::NotWritableReason::ReadOnlyFileSystem,
+            },
+            Some(libc::ETXTBSY) => FileServiceRefusal::NotWritable {
+                reason: koshi_ipc::file_service::NotWritableReason::HeldOpenByAnotherProgram,
+            },
+            Some(libc::ELOOP) => FileServiceRefusal::Changed,
+            Some(libc::ENOENT) => FileServiceRefusal::NotFound,
+            _ => map_io_error_to_refusal(open_error),
+        };
+    }
     match open_error.raw_os_error() {
         Some(libc::ELOOP) => FileServiceRefusal::Changed,
         Some(libc::ENOENT) => FileServiceRefusal::NotFound,
@@ -2240,9 +2521,28 @@ fn windows_open_verified_regular_file_at(
     parent_folder: &File,
     entry_name: &str,
     expected_identity_key: &str,
+    file_open_access: FileOpenAccess,
 ) -> Result<(File, std::fs::Metadata), FileServiceRefusal> {
-    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
-    let opened_file = open_relative_to_folder(parent_folder, entry_name, false, FILE_GENERIC_READ)?;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
+    };
+    let desired_access = if file_open_access == FileOpenAccess::ReadWrite {
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | READ_CONTROL
+    } else {
+        FILE_GENERIC_READ
+    };
+    let opened_file = open_relative_to_folder(parent_folder, entry_name, false, desired_access)
+        .map_err(|refusal| {
+            if file_open_access == FileOpenAccess::ReadWrite
+                && refusal == FileServiceRefusal::PermissionDenied
+            {
+                FileServiceRefusal::NotWritable {
+                    reason: koshi_ipc::file_service::NotWritableReason::NoWriteAccess,
+                }
+            } else {
+                refusal
+            }
+        })?;
     let opened_stat = windows_entry_stat_of_file(&opened_file)?;
     if opened_stat.identity_key != expected_identity_key
         || opened_stat.entry_kind != FileEntryKind::RegularFile

@@ -8,7 +8,7 @@ fn build_router_engine_with_calls(
     stream_count: u32,
     has_answer_ended: bool,
 ) -> ForwardStreamEngine {
-    let call_handler: CallStreamHandler = Arc::new(|_stream_socket| {});
+    let call_handler: CallStreamHandler = Arc::new(|_stream_socket, _stream_kind| {});
     let router_engine =
         ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Router, Some(call_handler))
             .expect("the router engine is created");

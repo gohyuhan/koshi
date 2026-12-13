@@ -17,6 +17,7 @@ use super::stream_socket::{
     carried_socket_from_stream_socket, CarriedSocket, PausableStepOutcome, StreamSocket,
     StreamSocketCloser,
 };
+use crate::file_service::FileServiceStreamKind;
 use crate::remote_wire::{StreamResume, StreamResumeCount};
 use crate::transport::{FrameReader, FrameWriter, ReceivedFrame, WorkProgress};
 
@@ -191,9 +192,11 @@ pub enum PrepareResumeError {
 pub type ConnectStreamEndFunction = fn(&ForwardConnectEnd) -> Result<StreamSocket, StreamRefusal>;
 
 /// Serves one call stream on its own thread, over the socket end the
-/// engine's pair made for it. The handler reads one call and writes one
-/// answer. Dropping the socket ends the stream.
-pub type CallStreamHandler = Arc<dyn Fn(StreamSocket) + Send + Sync>;
+/// engine's pair made for it. The handler receives the stream kind:
+/// [`FileServiceStreamKind::Call`] for a call stream and
+/// [`FileServiceStreamKind::Watch`] for the watch stream. Dropping
+/// the socket ends the stream.
+pub type CallStreamHandler = Arc<dyn Fn(StreamSocket, FileServiceStreamKind) + Send + Sync>;
 
 /// What the streams a peer opens connect to on this machine. One field
 /// stands in the table from construction. No frame changes it.
@@ -259,6 +262,16 @@ pub(super) struct IncomingDirection {
     pub(super) has_delivered_end: bool,
 }
 
+/// Which outgoing stream an engine opens.
+enum OutgoingStreamKind {
+    /// A forward stream of one forward record.
+    Forward { forward_id: u64 },
+    /// A call stream of a file service connection.
+    Call,
+    /// The watch stream of a file service connection.
+    Watch,
+}
+
 /// One stream in the table.
 pub(super) struct StreamEntry {
     stream_id: u32,
@@ -273,6 +286,8 @@ pub(super) struct StreamEntry {
     needs_reset_announcement: bool,
     /// The reset frame went out on the current link.
     has_announced_reset_on_current_link: bool,
+    /// Whether this stream is the watch stream of the connection.
+    pub(super) is_watch_stream: bool,
     /// Woken when the peer grant opens window space for the reader.
     reader_condvar: Arc<Condvar>,
     /// Woken when bytes arrive for the writer.
@@ -295,6 +310,7 @@ impl StreamEntry {
             connect_end: None,
             outgoing: OutgoingDirection::default(),
             incoming: IncomingDirection::default(),
+            is_watch_stream: false,
             needs_reset_announcement: false,
             has_announced_reset_on_current_link: false,
             reader_condvar: Arc::new(Condvar::new()),
@@ -896,7 +912,7 @@ impl ForwardStreamEngine {
         split_socket: SplitStreamSocket,
         forward_id: u64,
     ) -> Result<u32, StreamOpenRefusal> {
-        self.open_outgoing_stream(split_socket, Some(forward_id))
+        self.open_outgoing_stream(split_socket, OutgoingStreamKind::Forward { forward_id })
     }
 
     /// Open one call stream on `split_socket`. The same rules as
@@ -916,15 +932,34 @@ impl ForwardStreamEngine {
         &self,
         split_socket: SplitStreamSocket,
     ) -> Result<u32, StreamOpenRefusal> {
-        self.open_outgoing_stream(split_socket, None)
+        self.open_outgoing_stream(split_socket, OutgoingStreamKind::Call)
     }
 
-    /// Open one outgoing stream. `forward_id` stands for a forward
-    /// stream and is absent for a call stream.
+    /// Open the watch stream on `split_socket`. The same rules as
+    /// [`Self::open_call_stream`] apply. The watch stream does not
+    /// count toward the running calls.
+    ///
+    /// Returns the stream identifier.
+    ///
+    /// # Errors
+    /// [`StreamOpenRefusal::NotReady`] while no link stands or this
+    /// engine is not a file service engine,
+    /// [`StreamOpenRefusal::EngineClosed`] on a closed engine or when
+    /// this side's identifiers ran out (the engine closes then), and
+    /// [`StreamOpenRefusal::StreamLimitReached`] when the connection
+    /// holds [`MAX_STREAM_COUNT_PER_CONNECTION`] streams.
+    pub fn open_watch_stream(
+        &self,
+        split_socket: SplitStreamSocket,
+    ) -> Result<u32, StreamOpenRefusal> {
+        self.open_outgoing_stream(split_socket, OutgoingStreamKind::Watch)
+    }
+
+    /// Open one outgoing stream.
     fn open_outgoing_stream(
         &self,
         split_socket: SplitStreamSocket,
-        forward_id: Option<u64>,
+        outgoing_stream_kind: OutgoingStreamKind,
     ) -> Result<u32, StreamOpenRefusal> {
         let (stream_id, published_sockets) = {
             let mut table = lock_stream_table(&self.shared_table);
@@ -941,13 +976,15 @@ impl ForwardStreamEngine {
                 return Err(StreamOpenRefusal::EngineClosed { split_socket });
             }
             let is_ready = matches!(table.link_state, LinkState::Live(_))
-                && match forward_id {
-                    Some(forward_id) => {
+                && match outgoing_stream_kind {
+                    OutgoingStreamKind::Forward { forward_id } => {
                         matches!(table.stream_service, StreamService::ForwardEnds(_))
                             && table.held_forward_by_id.get(&forward_id)
                                 == Some(&HeldForward::Listens)
                     }
-                    None => table.stream_service.is_file_service(),
+                    OutgoingStreamKind::Call | OutgoingStreamKind::Watch => {
+                        table.stream_service.is_file_service()
+                    }
                 };
             if !is_ready {
                 return Err(StreamOpenRefusal::NotReady {
@@ -976,18 +1013,22 @@ impl ForwardStreamEngine {
             }
             let mut stream = StreamEntry::new(stream_id, StreamOpenState::PendingOpen);
             stream.socket_closer = Some(socket_closer);
-            if let Some(forward_id) = forward_id {
+            if let OutgoingStreamKind::Forward { forward_id } = outgoing_stream_kind {
                 stream.forward_id = forward_id;
+            }
+            if matches!(outgoing_stream_kind, OutgoingStreamKind::Watch) {
+                stream.is_watch_stream = true;
             }
             table.stream_by_id.insert(stream_id, stream);
             enqueue_control_frame_locked(
                 &mut table,
-                match forward_id {
-                    Some(forward_id) => ForwardControlFrame::OpenStream {
+                match outgoing_stream_kind {
+                    OutgoingStreamKind::Forward { forward_id } => ForwardControlFrame::OpenStream {
                         stream_id,
                         forward_id,
                     },
-                    None => ForwardControlFrame::OpenCallStream { stream_id },
+                    OutgoingStreamKind::Call => ForwardControlFrame::OpenCallStream { stream_id },
+                    OutgoingStreamKind::Watch => ForwardControlFrame::OpenWatchStream { stream_id },
                 },
             );
             let published_sockets =
@@ -2161,7 +2202,7 @@ fn run_connect_worker(shared_table: SharedStreamTable) {
     loop {
         enum QueuedConnect {
             Forward(ForwardConnectEnd, ConnectStreamEndFunction),
-            Call(Option<CallStreamHandler>),
+            Call(Option<CallStreamHandler>, FileServiceStreamKind),
         }
         let (stream_id, queued_connect) = {
             let mut table = lock_stream_table(&shared_table);
@@ -2184,7 +2225,15 @@ fn run_connect_worker(shared_table: SharedStreamTable) {
                             } else {
                                 match &table.stream_service {
                                     StreamService::FileServiceCalls(call_stream_handler) => {
-                                        Some(QueuedConnect::Call(call_stream_handler.clone()))
+                                        let stream_kind = if stream.is_watch_stream {
+                                            FileServiceStreamKind::Watch
+                                        } else {
+                                            FileServiceStreamKind::Call
+                                        };
+                                        Some(QueuedConnect::Call(
+                                            call_stream_handler.clone(),
+                                            stream_kind,
+                                        ))
                                     }
                                     StreamService::ForwardEnds(connect_stream_end) => {
                                         stream.connect_end.clone().map(|connect_end| {
@@ -2213,12 +2262,12 @@ fn run_connect_worker(shared_table: SharedStreamTable) {
                     }
                 }
             }
-            QueuedConnect::Call(Some(call_stream_handler)) => {
+            QueuedConnect::Call(Some(call_stream_handler), stream_kind) => {
                 let is_served = match create_stream_socket_pair() {
                     Ok((engine_end, handler_end)) => {
                         let spawn_result = std::thread::Builder::new()
                             .name("koshi-file-service-call".to_string())
-                            .spawn(move || call_stream_handler(handler_end));
+                            .spawn(move || call_stream_handler(handler_end, stream_kind));
                         match spawn_result {
                             Ok(_) => {
                                 engine.set_stream_socket(stream_id, engine_end);
@@ -2233,7 +2282,7 @@ fn run_connect_worker(shared_table: SharedStreamTable) {
                     engine.refuse_stream(stream_id, StreamRefusal::ConnectFailed);
                 }
             }
-            QueuedConnect::Call(None) => {
+            QueuedConnect::Call(None, _stream_kind) => {
                 engine.refuse_stream(stream_id, StreamRefusal::ConnectFailed);
             }
         }
@@ -3421,6 +3470,65 @@ fn apply_control_frame(
             }
             ControlApplyOutcome::Applied
         }
+        ForwardControlFrame::OpenWatchStream { stream_id } => {
+            let should_spawn_connect_worker = {
+                let mut table = lock_stream_table(shared_table);
+                let is_peer_stream_id = !is_stream_opened_by_role(table.role, stream_id);
+                if !is_link_generation_live_locked(&table, generation) {
+                    return ControlApplyOutcome::Applied;
+                }
+                if matches!(table.role, ForwardStreamRole::Viewer) {
+                    return ControlApplyOutcome::ProtocolViolation;
+                }
+                let highest_peer_open_stream_id = match stream_id % 2 {
+                    1 => table.highest_viewer_open_stream_id,
+                    _ => table.highest_router_open_stream_id,
+                };
+                if !is_peer_stream_id
+                    || stream_id <= highest_peer_open_stream_id
+                    || table.stream_by_id.contains_key(&stream_id)
+                {
+                    return ControlApplyOutcome::ProtocolViolation;
+                }
+                match stream_id % 2 {
+                    1 => table.highest_viewer_open_stream_id = stream_id,
+                    _ => table.highest_router_open_stream_id = stream_id,
+                }
+                let refusal = if matches!(table.stream_service, StreamService::ForwardEnds(_)) {
+                    Some(StreamRefusal::UnknownForward)
+                } else if table.stream_by_id.len() >= MAX_STREAM_COUNT_PER_CONNECTION {
+                    Some(StreamRefusal::StreamLimitReached)
+                } else if table
+                    .stream_by_id
+                    .values()
+                    .any(|stream| stream.is_watch_stream)
+                {
+                    Some(StreamRefusal::WatchStreamStands)
+                } else {
+                    None
+                };
+                if let Some(stream_refusal) = refusal {
+                    enqueue_control_frame_locked(
+                        &mut table,
+                        ForwardControlFrame::StreamRefused {
+                            stream_id,
+                            stream_refusal,
+                        },
+                    );
+                    drop(table);
+                    shared_table.notify_link_writer();
+                    return ControlApplyOutcome::Applied;
+                }
+                let mut stream = StreamEntry::new(stream_id, StreamOpenState::Connecting);
+                stream.is_watch_stream = true;
+                table.stream_by_id.insert(stream_id, stream);
+                queue_stream_connect_locked(&mut table, stream_id)
+            };
+            if should_spawn_connect_worker {
+                start_counted_connect_worker(shared_table);
+            }
+            ControlApplyOutcome::Applied
+        }
         ForwardControlFrame::OpenCallStream { stream_id } => {
             let should_spawn_connect_worker = {
                 let mut table = lock_stream_table(shared_table);
@@ -3452,7 +3560,9 @@ fn apply_control_frame(
                 } else if table
                     .stream_by_id
                     .values()
-                    .filter(|stream| !stream.outgoing.has_seen_end_of_input)
+                    .filter(|stream| {
+                        !stream.outgoing.has_seen_end_of_input && !stream.is_watch_stream
+                    })
                     .count()
                     >= crate::file_service::MAX_RUNNING_CALL_COUNT as usize
                 {

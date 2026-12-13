@@ -309,6 +309,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     if let Some(CliCommand::ServeRouter {
         runtime_directory,
         should_wait_for_lock,
+        original_soft_open_file_limit,
     }) = &cli.command
     {
         // This process becomes the router: it serves the control socket in
@@ -323,6 +324,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             loaded_app_config.into_app_config_layer(),
             *should_wait_for_lock,
             config_migration_error.as_ref(),
+            *original_soft_open_file_limit,
         )
         .map_err(|runtime_error| {
             tracing::error!(%runtime_error, "the router ends");
