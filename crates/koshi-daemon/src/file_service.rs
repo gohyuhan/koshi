@@ -984,10 +984,13 @@ fn entry_stat_from_unix_stat(entry_stat: &libc::stat) -> EntryStat {
     let (modified_seconds, modified_nanoseconds, changed_seconds, changed_nanoseconds) =
         unix_stat_times(entry_stat);
     let file_length_bytes = entry_stat.st_size.max(0) as u64;
+    // `st_mode` is `u16` on macOS and `u32` on Linux.
+    #[allow(clippy::useless_conversion)]
+    let unix_mode = u32::from(entry_stat.st_mode) & 0o7777;
     EntryStat {
         entry_kind,
         file_length_bytes,
-        unix_mode: u32::from(entry_stat.st_mode) & 0o7777,
+        unix_mode,
         modified_time_unix_ns: unix_time_to_nanoseconds(modified_seconds, modified_nanoseconds),
         file_version: format!(
             "unix:{}:{}:{modified_seconds}:{modified_nanoseconds}:{changed_seconds}:{changed_nanoseconds}:{file_length_bytes}",
