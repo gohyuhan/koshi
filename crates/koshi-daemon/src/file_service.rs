@@ -1139,6 +1139,7 @@ fn windows_entry_stat_of_file(opened_file: &File) -> Result<EntryStat, FileServi
 /// The kind of one entry, from its own metadata. A link names itself.
 #[cfg(unix)]
 fn entry_kind_of(metadata: &std::fs::Metadata) -> FileEntryKind {
+    use std::os::unix::fs::FileTypeExt;
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
         FileEntryKind::SymbolicLink
@@ -1146,24 +1147,14 @@ fn entry_kind_of(metadata: &std::fs::Metadata) -> FileEntryKind {
         FileEntryKind::Directory
     } else if file_type.is_file() {
         FileEntryKind::RegularFile
+    } else if file_type.is_socket() {
+        FileEntryKind::Socket
+    } else if file_type.is_fifo() {
+        FileEntryKind::Fifo
+    } else if file_type.is_block_device() || file_type.is_char_device() {
+        FileEntryKind::Device
     } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileTypeExt;
-            if file_type.is_socket() {
-                FileEntryKind::Socket
-            } else if file_type.is_fifo() {
-                FileEntryKind::Fifo
-            } else if file_type.is_block_device() || file_type.is_char_device() {
-                FileEntryKind::Device
-            } else {
-                FileEntryKind::Other
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            FileEntryKind::Other
-        }
+        FileEntryKind::Other
     }
 }
 
@@ -2447,9 +2438,6 @@ fn contain_link_target_names(
     raw_link_target: &RawLinkTarget,
     has_drive_roots: bool,
 ) -> Option<Vec<String>> {
-    if raw_link_target.kind == RawLinkTargetKind::Unc {
-        return None;
-    }
     let answer_names: Vec<String> = match raw_link_target.kind {
         RawLinkTargetKind::Unc => return None,
         RawLinkTargetKind::Relative => relative_contained_names(

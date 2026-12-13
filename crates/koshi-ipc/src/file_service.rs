@@ -20,10 +20,11 @@
 //! `FolderListed` closes one folder. `ListingEnd` closes the answer.
 //! Every folder in the answer is complete. A subtree answer carries the
 //! requested folder whole, then whole subfolders nearest first, up to
-//! the subtree entry cap in total. A listing whose folder reading
-//! fails ends the stream there: no `FolderListed` for that folder and
-//! no `ListingEnd` follow. The viewer reads that ending as a failed
-//! call.
+//! the subtree entry cap in total. A listing whose requested folder
+//! fails to read ends the stream there: no `FolderListed` for that
+//! folder and no `ListingEnd` follow. The viewer reads that ending as a
+//! failed call. A subfolder that fails to open or read is absent from
+//! the answer, and the answer still ends with `ListingEnd`.
 //!
 //! A byte range answer is a head record, the raw bytes, and a trailer
 //! record. The head names the byte count. A file that shrinks during
@@ -231,8 +232,10 @@ pub enum FileEntryKind {
 pub struct FileServiceAttributes {
     /// The entry's kind.
     pub entry_kind: FileEntryKind,
-    /// The entry's length in bytes. Zero for a socket, a FIFO, a device
-    /// and every other kind that is not a file or a folder.
+    /// The entry's length in bytes, as the serving machine stores it for
+    /// the entry itself. A symbolic link carries its own length, never
+    /// its target's. Zero for a socket, a FIFO, a device and every other
+    /// kind.
     pub file_length_bytes: u64,
     /// The entry's version, as the serving side made it. The viewer
     /// stores it and compares it for equality only.
