@@ -298,6 +298,20 @@ fn list_roots_on_windows_gives_one_root_per_present_drive() {
     assert!(!root_path_name_lists.contains(&Vec::<String>::new()));
 }
 
+#[cfg(windows)]
+#[test]
+fn listing_a_drive_root_opens_the_uppercase_drive_and_reads_its_entries() {
+    let test_directory = TempDir::new().expect("the directory opens");
+    let drive = path_names_of(test_directory.path(), &[])[0].clone();
+    let (names, mut entries) =
+        open_folder_listing(&[drive.to_ascii_lowercase()]).expect("the drive opens");
+    assert_eq!(names, vec![drive]);
+    entries
+        .next()
+        .expect("the drive contains the test folder")
+        .expect("the first entry reads");
+}
+
 fn make_listing_fixture() -> (TempDir, PathBuf) {
     let test_directory = TempDir::new().expect("the test directory makes");
     let folder_path = test_directory.path().join("folder");
@@ -1560,28 +1574,87 @@ impl Iterator for ErrAfterOneEntry {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn a_known_file_reads_through_a_search_only_parent() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(windows)]
+    use std::process::Command;
     let test_directory = TempDir::new().expect("the directory opens");
     let parent = test_directory.path().join("private");
     std::fs::create_dir(&parent).expect("the parent opens");
     write_file(&parent.join("notes.txt"), b"notes");
     let parent_names = path_names_of(&parent, &[]);
     let file_names = path_names_of(&parent, &["notes.txt"]);
+    #[cfg(unix)]
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o111))
         .expect("only search is permitted");
+    #[cfg(windows)]
+    assert!(Command::new("icacls.exe")
+        .arg(&parent)
+        .args(["/deny", "*S-1-1-0:(RD)"])
+        .output()
+        .expect("the folder denies listing")
+        .status
+        .success());
+    let local_bytes = std::fs::read(parent.join("notes.txt"));
+    let local_listing = std::fs::read_dir(&parent);
     let server = create_call_server();
-    let (_, file_bytes, _) = exchange_range(&server, &file_names, 0, 5);
+    let (range_head, file_bytes, _) = exchange_range(&server, &file_names, 0, 5);
     let listing = exchange_listing(&server, &parent_names);
+    #[cfg(unix)]
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
         .expect("the parent permissions reset");
-    assert_eq!(file_bytes, b"notes");
+    #[cfg(windows)]
+    assert!(Command::new("icacls.exe")
+        .arg(&parent)
+        .args(["/remove:d", "*S-1-1-0"])
+        .output()
+        .expect("the parent permissions reset")
+        .status
+        .success());
+    assert_eq!(local_bytes.expect("the known file reads"), b"notes");
+    assert_eq!(
+        local_listing.expect_err("listing is denied").kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(file_bytes, b"notes", "{range_head:?}");
     assert_eq!(
         listing.expect_err("the parent cannot be listed"),
         FileServiceRefusal::PermissionDenied
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn both_hard_link_names_read_through_a_search_only_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let test_directory = TempDir::new().expect("the directory opens");
+    let parent = test_directory.path();
+    write_file(&parent.join("notes.txt"), b"notes");
+    std::fs::hard_link(parent.join("notes.txt"), parent.join("NOTES.TXT"))
+        .expect("both spellings name the same file");
+    write_file(&parent.join("a"), b"one");
+    std::fs::hard_link(parent.join("a"), parent.join("A"))
+        .expect("both single letters name the same file");
+    let single_letter_names = path_names_of(parent, &["a"]);
+    let server = create_call_server();
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o111))
+        .expect("only search is permitted");
+    let lower = exchange_range(&server, &path_names_of(parent, &["notes.txt"]), 0, 5);
+    let upper = exchange_range(&server, &path_names_of(parent, &["NOTES.TXT"]), 0, 5);
+    let mixed = read_entry_attributes(&path_names_of(parent, &["Notes.txt"]));
+    let ambiguous = read_entry_attributes(&single_letter_names);
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+        .expect("the parent permissions reset");
+    assert_eq!(lower.1, b"notes", "{:?}", lower.0);
+    assert_eq!(upper.1, b"notes", "{:?}", upper.0);
+    assert_eq!(mixed, Err(FileServiceRefusal::NotFound));
+    assert_eq!(ambiguous, Err(FileServiceRefusal::PermissionDenied));
+    let (stored_name, _) =
+        read_entry_attributes(&single_letter_names).expect("the listing proves the name");
+    assert_eq!(stored_name, "a");
 }
 
 #[test]

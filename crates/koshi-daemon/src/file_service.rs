@@ -28,6 +28,8 @@ use koshi_ipc::file_service::{
     MAX_SUBTREE_ENTRY_COUNT,
 };
 use koshi_ipc::forward_stream::{CallStreamHandler, StreamSocket};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES};
 
 /// How long the call record read waits for the whole record: 2 seconds.
 const CALL_RECORD_READ_TIMEOUT_DURATION: Duration = Duration::from_secs(2);
@@ -341,9 +343,8 @@ fn open_child_folder_unix(
     Ok(unsafe { File::from_raw_fd(opened_descriptor) })
 }
 
-/// Open one child folder relative to `parent_folder`, following no
-/// link. A name whose attributes carry the reparse point attribute
-/// answers `NotFolder`.
+/// Open a child folder for listing without following links.
+/// A link or a non-folder answers `NotFolder`.
 fn open_child_folder(parent_folder: &File, entry_name: &str) -> Result<File, FileServiceRefusal> {
     #[cfg(unix)]
     {
@@ -351,7 +352,11 @@ fn open_child_folder(parent_folder: &File, entry_name: &str) -> Result<File, Fil
     }
     #[cfg(windows)]
     {
-        open_child_folder_windows(parent_folder, entry_name)
+        open_child_folder_windows(
+            parent_folder,
+            entry_name,
+            FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+        )
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -517,14 +522,15 @@ fn stored_name_bytes_from_reply(attribute_buffer: &[u8]) -> Result<Vec<u8>, File
     Ok(stored_name_bytes)
 }
 
-/// Confirm that `requested_name` in `parent_folder` is the stored
-/// name, on a Unix disk that is not macOS. A case-probed look reaches
-/// the same entry on a folder that ignores case, and a directory scan
-/// of the held handle for the exact name decides.
+/// Check the stored name without following links. If the alternate
+/// spelling names the same file with multiple links, compare individual
+/// letters. When the lookups cannot establish case sensitivity, check
+/// the exact name in the held directory.
 ///
 /// # Errors
 /// [`FileServiceRefusal::NotFound`] when no entry stands under the
-/// exact stored name.
+/// exact stored name. [`FileServiceRefusal::PermissionDenied`] when
+/// the name requires a directory check and the parent denies listing.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn check_stored_name_unix(
     parent_folder: &File,
@@ -536,12 +542,37 @@ fn check_stored_name_unix(
     if probe_name == requested_name {
         return Ok(());
     }
-    let probe_stat = match stat_at(parent_folder, &probe_name) {
-        Ok(probe_stat) => probe_stat,
-        Err(_) => return Ok(()),
+    let can_distinguish_case = |alternate_name: &str| match stat_at(parent_folder, alternate_name) {
+        Ok(alternate_stat) => {
+            alternate_stat.st_dev != requested_stat.st_dev
+                || alternate_stat.st_ino != requested_stat.st_ino
+        }
+        Err(FileServiceRefusal::NotFound) => true,
+        Err(_) => false,
     };
-    if probe_stat.st_dev != requested_stat.st_dev || probe_stat.st_ino != requested_stat.st_ino {
+    if can_distinguish_case(&probe_name) {
         return Ok(());
+    }
+    if requested_stat.st_nlink > 1
+        && requested_stat.st_mode & libc::S_IFMT != libc::S_IFDIR
+        && requested_name.is_ascii()
+    {
+        // Each lookup switches the case of one more ASCII letter.
+        let mut alternate_name = requested_name.to_string();
+        for (letter_index, letter) in requested_name.bytes().enumerate() {
+            if !letter.is_ascii_alphabetic() {
+                continue;
+            }
+            let alternate_letter = &mut alternate_name[letter_index..=letter_index];
+            if letter.is_ascii_lowercase() {
+                alternate_letter.make_ascii_uppercase();
+            } else {
+                alternate_letter.make_ascii_lowercase();
+            }
+            if alternate_name != probe_name && can_distinguish_case(&alternate_name) {
+                return Ok(());
+            }
+        }
     }
     let held_folder_path = format!("/proc/self/fd/{}", parent_folder.as_raw_fd());
     let folder_entries = std::fs::read_dir(&held_folder_path).map_err(map_io_error_to_refusal)?;
@@ -598,14 +629,17 @@ fn stat_at(parent_folder: &File, entry_name: &str) -> Result<libc::stat, FileSer
 
 /// Open a drive root folder in verbatim form. Windows only.
 #[cfg(windows)]
-fn open_drive_root_folder(drive_letter: char) -> Result<File, FileServiceRefusal> {
+fn open_drive_root_folder(
+    drive_letter: char,
+    desired_access: u32,
+) -> Result<File, FileServiceRefusal> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     let root_path = PathBuf::from(format!("\\\\?\\{drive_letter}:\\"));
     std::fs::OpenOptions::new()
-        .read(true)
+        .access_mode(desired_access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(root_path)
@@ -621,7 +655,7 @@ fn resolve_entry_path_windows(
     let Some(drive_letter) = drive_letter else {
         return Err(FileServiceRefusal::InvalidName);
     };
-    let root_folder = open_drive_root_folder(drive_letter)?;
+    let root_folder = open_drive_root_folder(drive_letter, FILE_READ_ATTRIBUTES)?;
     let mut stored_path_names = vec![drive_letter.to_string()];
     if path_names.len() == 1 {
         let entry_handle = root_folder.try_clone().map_err(map_io_error_to_refusal)?;
@@ -636,17 +670,14 @@ fn resolve_entry_path_windows(
     let final_name = &final_path_names[0];
     let mut current_folder = root_folder;
     for middle_name in middle_path_names {
-        let child_folder = open_child_folder_windows(&current_folder, middle_name)?;
+        let child_folder =
+            open_child_folder_windows(&current_folder, middle_name, FILE_READ_ATTRIBUTES)?;
         check_stored_name_of_handle(&child_folder, middle_name)?;
         current_folder = child_folder;
         stored_path_names.push(middle_name.clone());
     }
-    let entry_handle = open_relative_to_folder(
-        &current_folder,
-        final_name,
-        false,
-        FILE_READ_ATTRIBUTES_FOR_PATH_WALK,
-    )?;
+    let entry_handle =
+        open_relative_to_folder(&current_folder, final_name, false, FILE_READ_ATTRIBUTES)?;
     check_stored_name_of_handle(&entry_handle, final_name)?;
     stored_path_names.push(final_name.clone());
     Ok(ResolvedEntryPath {
@@ -657,26 +688,16 @@ fn resolve_entry_path_windows(
     })
 }
 
-/// The desired access for opening one entry on the walk. Windows only.
-#[cfg(windows)]
-const FILE_READ_ATTRIBUTES_FOR_PATH_WALK: u32 = 128;
-
-/// Open one child folder relative to `parent_folder`. A name whose
-/// attributes carry the reparse point attribute answers `NotFolder`.
-/// Windows only.
+/// Open a child folder with `desired_access` relative to `parent_folder`.
+/// A reparse point answers `NotFolder`. Windows only.
 #[cfg(windows)]
 fn open_child_folder_windows(
     parent_folder: &File,
     entry_name: &str,
+    desired_access: u32,
 ) -> Result<File, FileServiceRefusal> {
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-    let opened_folder = open_relative_to_folder(
-        parent_folder,
-        entry_name,
-        true,
-        FILE_READ_ATTRIBUTES_FOR_PATH_WALK
-            | windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY,
-    )?;
+    let opened_folder = open_relative_to_folder(parent_folder, entry_name, true, desired_access)?;
     let basic_info = get_file_basic_info(&opened_folder).map_err(map_io_error_to_refusal)?;
     if basic_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(FileServiceRefusal::NotFolder);
@@ -1667,6 +1688,17 @@ fn serve_list_folder_call(
 fn open_folder_listing(
     path_names: &[String],
 ) -> Result<(Vec<String>, FolderEntryIterator), FileServiceRefusal> {
+    #[cfg(windows)]
+    if path_names.len() == 1 {
+        let drive_letter =
+            validate_path_names(path_names, true)?.ok_or(FileServiceRefusal::InvalidName)?;
+        let root =
+            open_drive_root_folder(drive_letter, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)?;
+        return Ok((
+            vec![drive_letter.to_string()],
+            FolderEntryIterator::Windows(WindowsFolderEntries::open(root)?),
+        ));
+    }
     let resolved = resolve_entry_path(path_names)?;
     if stat_entry(&resolved)?.entry_kind != FileEntryKind::Directory {
         return Err(FileServiceRefusal::NotFolder);
