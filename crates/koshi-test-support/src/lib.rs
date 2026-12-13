@@ -2,7 +2,8 @@
 //!
 //! The crate provides event-sequence assertions, an in-memory PTY
 //! (pseudo-terminal) backend, layout checks, seeded terminal output, a
-//! rate-bounded byte pump, a runtime-directory fixture, and on Unix a wait for
+//! rate-bounded byte pump, a runtime-directory fixture, framed TCP link halves,
+//! and on Unix a wait for
 //! a child process to exit and the lock on the process-wide `SIGPIPE`
 //! disposition.
 
@@ -48,6 +49,12 @@ pub mod output_workloads;
 /// one test at a time.
 #[cfg(unix)]
 pub mod signal_disposition;
+
+/// Framed link halves over one end of a TCP stream.
+///
+/// [`tcp_link::build_tcp_link_halves`] wraps clones of one stream end, so a
+/// test attaches a stream engine to a loopback pair.
+pub mod tcp_link;
 
 /// Rate-bounded byte pump for tests that need a slow link.
 ///

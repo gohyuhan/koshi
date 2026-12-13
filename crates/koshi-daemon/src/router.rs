@@ -175,9 +175,9 @@ use crate::forward_service::{
 #[cfg(unix)]
 use crate::process;
 use crate::remote_listener::{
-    self, AdmissionAsk, BoundRemoteListener, ForwardAdmission, ForwardRefusal, LocateRefusal,
-    LocatedSession, RemoteConnectionAdmission, RemoteLocatePurpose, RemoteSessionOpening,
-    TransferAdmission, TransferRefusal,
+    self, AdmissionAsk, BoundRemoteListener, FileServiceAdmission, FileServiceAdmissionRefusal,
+    ForwardAdmission, ForwardRefusal, LocateRefusal, LocatedSession, RemoteConnectionAdmission,
+    RemoteLocatePurpose, RemoteSessionOpening, TransferAdmission, TransferRefusal,
 };
 #[cfg(unix)]
 use crate::runtime_file_keeper::RuntimeFileKeeper;
@@ -313,9 +313,9 @@ struct RouterSessions {
     /// [`RouterEvent::ChildProcessReaped`] arrives.
     #[cfg(unix)]
     inherited_child_process_ids: BTreeSet<u32>,
-    /// The children of this process that no thread waits on, because the
-    /// waiting thread could not start. [`reap_unwaited_children`] reaps each
-    /// one once it has exited.
+    /// The children of this process that no thread waits on. The
+    /// waiting thread failed to start for each one.
+    /// [`reap_unwaited_children`] reaps each one once it has exited.
     #[cfg(unix)]
     unwaited_child_process_ids: BTreeSet<u32>,
 }
@@ -759,6 +759,11 @@ enum RemoteConnectionRole {
         /// The hash carried before that one, when it stands.
         previous_resume_token_hash: Option<String>,
     },
+    /// A file service connection: calls to this machine's files, by grant.
+    FileService {
+        /// The stream engine serving the connection.
+        file_service_engine: ForwardStreamEngine,
+    },
     /// A transfer connection waiting for one of its grant's places.
     WaitingForTransferPlace {
         /// The number of the attach whose ticket opened it, or `None` for a
@@ -802,7 +807,8 @@ impl RemoteConnectionRole {
             } => *ticket_attach_connection_id,
             RemoteConnectionRole::Admitted
             | RemoteConnectionRole::Attached(_)
-            | RemoteConnectionRole::Forward { .. } => None,
+            | RemoteConnectionRole::Forward { .. }
+            | RemoteConnectionRole::FileService { .. } => None,
         }
     }
 }
@@ -864,6 +870,12 @@ impl RemoteState {
             .retain(|remote_connection| {
                 if !token_hashes.contains(&remote_connection.token_hash) {
                     return true;
+                }
+                if let RemoteConnectionRole::FileService {
+                    file_service_engine,
+                } = &remote_connection.connection_role
+                {
+                    file_service_engine.close_all();
                 }
                 koshi_ipc::tls::shut_down_tcp_stream(&remote_connection.tcp_stream);
                 false
@@ -1157,28 +1169,14 @@ impl RemoteState {
         }
         let (grant_token_hash, granted_identity, grant_expires_at) = match &forward_credential {
             ForwardCredential::GrantSecret(connection_token) => {
-                let Ok(token_store) =
-                    require_token_store_path(token_store_path).and_then(load_token_store)
-                else {
+                let Some(granted) = admit_whole_machine_grant_secret(
+                    token_store_path,
+                    connection_token,
+                    &self.token_use_writer,
+                ) else {
                     return Err(ForwardRefusal::NotAdmitted);
                 };
-                let used_at = SystemTime::now();
-                let Some(admitted_grant) = token_store.find_token_grant(connection_token, used_at)
-                else {
-                    return Err(ForwardRefusal::NotAdmitted);
-                };
-                if admitted_grant.token_scope != TokenScope::HostWide {
-                    return Err(ForwardRefusal::NotAdmitted);
-                }
-                let grant_token_hash = hash_connection_token(connection_token);
-                if let Some(token_use_writer) = &self.token_use_writer {
-                    token_use_writer.record_token_use(grant_token_hash.clone(), used_at);
-                }
-                (
-                    grant_token_hash,
-                    sanitize_client_label(&admitted_grant.granted_identity),
-                    admitted_grant.grant_expires_at,
-                )
+                granted
             }
             ForwardCredential::TransferTicket(transfer_ticket) => {
                 let mut matched_attach: Option<&AdmittedRemoteConnection> = None;
@@ -1328,6 +1326,114 @@ impl RemoteState {
         })
     }
 
+    /// Admit a file service connection under a whole-machine grant.
+    ///
+    /// A standing file service connection of the same grant ends: the
+    /// socket of the standing connection shuts down, and its registration
+    /// leaves the list. The new connection registers under the grant's
+    /// token hash with a fresh engine. The connection holds no transfer
+    /// place.
+    ///
+    /// [`FileServiceAdmissionRefusal::NotAdmitted`] when the secret
+    /// reaches no whole-machine grant, and when the router holds
+    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`] connections; that count is read
+    /// before the secret.
+    fn admit_file_service_connection(
+        &mut self,
+        token_store_path: Option<&Path>,
+        connection_token: ConnectionToken,
+        remote_connection_stream: TcpStream,
+    ) -> Result<FileServiceAdmission, FileServiceAdmissionRefusal> {
+        if self.admitted_remote_connections.len() >= MAX_LIVE_REMOTE_CONNECTION_COUNT {
+            if self
+                .full_capacity_warning
+                .record_warning_if_due(Instant::now())
+            {
+                tracing::warn!(
+                    "{MAX_LIVE_REMOTE_CONNECTION_COUNT} remote connections are already admitted; \
+                     refusing the ones that arrive until some of them end"
+                );
+            }
+            return Err(FileServiceAdmissionRefusal::NotAdmitted);
+        }
+        let Some((grant_token_hash, granted_identity, grant_expires_at)) =
+            admit_whole_machine_grant_secret(
+                token_store_path,
+                &connection_token,
+                &self.token_use_writer,
+            )
+        else {
+            return Err(FileServiceAdmissionRefusal::NotAdmitted);
+        };
+        let standing_connection_ids: Vec<u64> = self
+            .admitted_remote_connections
+            .iter()
+            .filter(|remote_connection| {
+                remote_connection.token_hash == grant_token_hash
+                    && matches!(
+                        remote_connection.connection_role,
+                        RemoteConnectionRole::FileService { .. }
+                    )
+            })
+            .map(|remote_connection| remote_connection.remote_connection_id)
+            .collect();
+        for standing_connection_id in standing_connection_ids {
+            if let Some(connection_index) =
+                self.admitted_remote_connections
+                    .iter()
+                    .position(|remote_connection| {
+                        remote_connection.remote_connection_id == standing_connection_id
+                    })
+            {
+                let standing_connection = self.admitted_remote_connections.remove(connection_index);
+                if let RemoteConnectionRole::FileService {
+                    file_service_engine,
+                } = &standing_connection.connection_role
+                {
+                    file_service_engine.close_all();
+                }
+                koshi_ipc::tls::shut_down_tcp_stream(&standing_connection.tcp_stream);
+            }
+        }
+        let call_server = crate::file_service::create_call_server();
+        let file_service_engine = match ForwardStreamEngine::try_new_file_service(
+            ForwardStreamRole::Router,
+            Some(crate::file_service::call_stream_handler_for(&call_server)),
+        ) {
+            Ok(file_service_engine) => file_service_engine,
+            Err(engine_error) => {
+                tracing::warn!(
+                    %engine_error,
+                    "a file service connection engine could not be created; the connection is refused"
+                );
+                return Err(FileServiceAdmissionRefusal::NotAdmitted);
+            }
+        };
+        let Some(claimed_link_generation) = file_service_engine.claim_link_generation() else {
+            file_service_engine.close_all();
+            return Err(FileServiceAdmissionRefusal::NotAdmitted);
+        };
+        let remote_connection_id = self.next_remote_connection_id;
+        self.next_remote_connection_id += 1;
+        self.admitted_remote_connections
+            .push(AdmittedRemoteConnection {
+                token_hash: grant_token_hash,
+                tcp_stream: remote_connection_stream,
+                remote_connection_id,
+                granted_identity,
+                has_whole_machine_grant: true,
+                grant_expires_at,
+                connection_role: RemoteConnectionRole::FileService {
+                    file_service_engine: file_service_engine.clone(),
+                },
+            });
+        Ok(FileServiceAdmission {
+            remote_connection_id,
+            file_service_engine,
+            claimed_link_generation,
+        })
+    }
+
     /// Hold or end the engine of the forward connection numbered
     /// `remote_connection_id`, which the listener reported ended.
     ///
@@ -1396,6 +1502,18 @@ impl RemoteState {
                 matches!(
                     remote_connection.connection_role,
                     RemoteConnectionRole::Forward { .. }
+                )
+            })
+    }
+
+    /// Whether a live file service connection stands registered.
+    fn has_live_file_service_connection(&self) -> bool {
+        self.admitted_remote_connections
+            .iter()
+            .any(|remote_connection| {
+                matches!(
+                    remote_connection.connection_role,
+                    RemoteConnectionRole::FileService { .. }
                 )
             })
     }
@@ -2228,7 +2346,9 @@ struct BuiltRouterResumeForRestart {
 /// Pause and export every live and away forward connection of
 /// `remote_state` into one resume record that the router process
 /// `reader_process_id` reads, on the dispatcher thread that owns the
-/// registries. The pause ends each connection's link. This process stands
+/// registries. Every file service connection ends first: its engine
+/// closes and its socket shuts down. The pause ends each forward
+/// connection's link. This process stands
 /// in the record as its writer. A live connection's TLS link shuts after
 /// its pause. A connection whose export fails is closed and dropped with a
 /// warning, and its records leave with it; every other connection stands
@@ -2271,6 +2391,17 @@ fn build_router_resume_for_restart(
     // Accepting stands paused from here to the exec or the resume below:
     // every listener source and pending connection sits in its shared
     // listener state.
+    // Every file service connection ends here: its engine closes and its
+    // socket shuts down. The restarted router carries none of them.
+    for admitted_connection in &remote_state.admitted_remote_connections {
+        if let RemoteConnectionRole::FileService {
+            file_service_engine,
+        } = &admitted_connection.connection_role
+        {
+            file_service_engine.close_all();
+            koshi_ipc::tls::shut_down_tcp_stream(&admitted_connection.tcp_stream);
+        }
+    }
     let mut targets: Vec<ResumeConnectionTarget> = Vec::new();
     for admitted_connection in &remote_state.admitted_remote_connections {
         if let RemoteConnectionRole::Forward {
@@ -2684,6 +2815,7 @@ fn run_dispatch_loop(
             && next_away_wake_at.is_none()
             && next_record_wake_at.is_none()
             && !remote_state.has_live_forward_connection()
+            && !remote_state.has_live_file_service_connection()
         {
             match router_events_receiver.recv_timeout(idle_timeout) {
                 Err(RecvTimeoutError::Timeout) => {
@@ -3095,6 +3227,21 @@ fn serve_remote_admission(
                 remote_connection_stream,
             ));
         }
+        AdmissionAsk::AdmitFileService {
+            connection_token,
+            remote_connection_stream,
+            response_sender,
+        } => {
+            if router_sessions.is_restart_pending {
+                let _ = response_sender.send(Err(FileServiceAdmissionRefusal::RouterRestarting));
+                return;
+            }
+            let _ = response_sender.send(remote_state.admit_file_service_connection(
+                token_store_path,
+                connection_token,
+                remote_connection_stream,
+            ));
+        }
         AdmissionAsk::RegisterForward {
             grant_token_hash,
             carrier_engine,
@@ -3168,6 +3315,36 @@ fn serve_remote_admission(
 /// which stamps the record's last-used time off this thread
 /// ([`TokenUseWriter::record_token_use`]). A store that cannot be read admits
 /// nothing.
+/// What a grant secret reaches, when it reaches a whole-machine grant:
+/// the hash of its token, the label of its identity, and when the grant
+/// stops working on its own. The use of the secret is recorded.
+///
+/// The store is read and not written. `None` when the store cannot be
+/// read, the secret reaches nothing, or the grant is not whole-machine.
+fn admit_whole_machine_grant_secret(
+    token_store_path: Option<&Path>,
+    connection_token: &ConnectionToken,
+    token_use_writer: &Option<TokenUseWriter>,
+) -> Option<(String, String, Option<SystemTime>)> {
+    let token_store = require_token_store_path(token_store_path)
+        .and_then(load_token_store)
+        .ok()?;
+    let used_at = SystemTime::now();
+    let admitted_grant = token_store.find_token_grant(connection_token, used_at)?;
+    if admitted_grant.token_scope != TokenScope::HostWide {
+        return None;
+    }
+    let grant_token_hash = hash_connection_token(connection_token);
+    if let Some(token_use_writer) = token_use_writer {
+        token_use_writer.record_token_use(grant_token_hash.clone(), used_at);
+    }
+    Some((
+        grant_token_hash,
+        sanitize_client_label(&admitted_grant.granted_identity),
+        admitted_grant.grant_expires_at,
+    ))
+}
+
 fn admit_remote_token(
     token_store_path: Option<&Path>,
     remote_state: &mut RemoteState,

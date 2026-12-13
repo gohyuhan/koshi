@@ -239,7 +239,7 @@ fn a_connect_error_classifies_by_its_kind() {
 }
 
 /// How long engine tests wait for a state that threads settle into.
-const ENGINE_TEST_WAIT_DURATION: Duration = Duration::from_secs(15);
+pub(crate) const ENGINE_TEST_WAIT_DURATION: Duration = Duration::from_secs(15);
 
 /// One TCP half with deadlines, for the framed link halves.
 struct TcpHalf {

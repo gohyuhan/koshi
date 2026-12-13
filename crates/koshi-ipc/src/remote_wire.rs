@@ -34,6 +34,15 @@
 //! `crate::forward_stream`. One refusal sentence answers a credential the
 //! server does not admit, as it answers a Hello.
 //!
+//! A client opens a file service connection with
+//! [`FileServiceHello`](crate::remote_wire::RemoteClientFrame::FileServiceHello)
+//! in place of the Hello. It names the remote protocol versions and the
+//! secret of a whole-machine grant. The server answers
+//! [`FileServiceAdmitted`](crate::remote_wire::RemoteServerFrame::FileServiceAdmitted)
+//! with the settled remote protocol version. The bytes after that answer are
+//! the stream frames of `crate::forward_stream`. A dropped link ends the
+//! connection and every call on it. The client dials again and asks again.
+//!
 //! Once an [`Attach`](crate::remote_wire::RemoteClientFrame::Attach) or an
 //! [`OpenTransfer`](crate::remote_wire::RemoteClientFrame::OpenTransfer) is
 //! admitted, the server opens the session and sends one
@@ -235,6 +244,19 @@ pub enum RemoteClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         forward_return: Option<ForwardReturn>,
     },
+    /// Opens a file service connection: names the remote protocol versions
+    /// the client speaks and the secret of a whole-machine grant. Sent in
+    /// place of a [`Hello`](Self::Hello), before any other frame. The server
+    /// answers [`FileServiceAdmitted`](RemoteServerFrame::FileServiceAdmitted),
+    /// and the connection then carries stream frames only.
+    FileServiceHello {
+        /// The lowest remote protocol version the client speaks.
+        minimum_remote_version: u32,
+        /// The highest remote protocol version the client speaks.
+        maximum_remote_version: u32,
+        /// The secret of a whole-machine grant of a saved server.
+        connection_token: ConnectionToken,
+    },
     /// Open a transfer connection to one session, with no attach and no
     /// ticket: the connection a script's `koshi download --remote` and
     /// `koshi upload --remote` move files over.
@@ -384,6 +406,14 @@ pub enum RemoteServerFrame {
         /// the wire when `None`; absent, it reads as `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resumed_streams: Option<StreamResume>,
+    },
+    /// Answers [`RemoteClientFrame::FileServiceHello`]: the file service
+    /// connection is open, and the stream frames of `crate::forward_stream`
+    /// follow.
+    FileServiceAdmitted {
+        /// The remote protocol version both ends settled on: the highest they
+        /// both speak.
+        remote_protocol_version: u32,
     },
     /// Sent once to a transfer connection that arrived while its grant already
     /// held [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] transfer connections,

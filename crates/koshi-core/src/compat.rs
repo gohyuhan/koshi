@@ -166,6 +166,11 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 ///   remote protocol version, a new resume token, and, when the router took
 ///   a returning connection back, the router's stream resume in the same
 ///   shape, with the highest viewer stream id it has seen.
+/// - `FileServiceHello` opens a file service connection: it names the
+///   remote protocol versions and the secret of a whole-machine grant.
+/// - `FileServiceAdmitted` answers a `FileServiceHello`: it carries the
+///   settled remote protocol version. The stream frames of a file service
+///   connection follow it.
 /// - A stream open the other side has not answered stays across a dropped
 ///   link. A return opens it when the other side lists it as open, and
 ///   sends its open again when its id is above the highest id the other

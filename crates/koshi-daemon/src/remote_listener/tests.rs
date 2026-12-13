@@ -1581,6 +1581,12 @@ mod admission_answers {
                     } => {
                         let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
                     }
+                    AdmissionAsk::AdmitFileService {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender
+                            .send(Err(super::FileServiceAdmissionRefusal::NotAdmitted));
+                    }
                     AdmissionAsk::RegisterForward {
                         response_sender, ..
                     } => {
@@ -1841,6 +1847,12 @@ mod admission_answers {
             while let Ok(RouterEvent::Admission(admission_ask)) = dispatcher_events_receiver.recv()
             {
                 match admission_ask {
+                    AdmissionAsk::AdmitFileService {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender
+                            .send(Err(super::FileServiceAdmissionRefusal::NotAdmitted));
+                    }
                     AdmissionAsk::AdmitForward {
                         forward_return,
                         remote_connection_stream,
@@ -2876,6 +2888,12 @@ mod bridge_round_trip {
                         response_sender, ..
                     } => {
                         let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
+                    }
+                    AdmissionAsk::AdmitFileService {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender
+                            .send(Err(super::FileServiceAdmissionRefusal::NotAdmitted));
                     }
                     AdmissionAsk::RegisterForward {
                         response_sender, ..
@@ -4268,4 +4286,101 @@ fn the_remote_server_offers_the_hybrid_post_quantum_key_exchange_alone() {
         offered_key_exchange_groups,
         [rustls::NamedGroup::X25519MLKEM768]
     );
+}
+
+#[test]
+fn ending_a_file_service_connection_ends_its_running_call_handler_and_reports_the_end() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use koshi_ipc::forward_stream::{
+        split_stream_socket, CallStreamHandler, ForwardStreamRole, StreamSocket,
+    };
+    use koshi_test_support::tcp_link::build_tcp_link_halves;
+
+    let wait_duration = Duration::from_secs(15);
+    let handler_started_count = Arc::new(AtomicUsize::new(0));
+    let handler_ended_count = Arc::new(AtomicUsize::new(0));
+    let started_for_handler = Arc::clone(&handler_started_count);
+    let ended_for_handler = Arc::clone(&handler_ended_count);
+    let call_handler: CallStreamHandler = Arc::new(move |mut stream_socket: StreamSocket| {
+        started_for_handler.fetch_add(1, Ordering::SeqCst);
+        let mut read_bytes = [0u8; 64];
+        while let Ok(read_byte_count) = stream_socket.read(&mut read_bytes) {
+            if read_byte_count == 0 {
+                break;
+            }
+        }
+        ended_for_handler.fetch_add(1, Ordering::SeqCst);
+    });
+    let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
+        .expect("the viewer engine is created");
+    let router_engine =
+        ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Router, Some(call_handler))
+            .expect("the router engine is created");
+    let link_listener = TcpListener::bind("127.0.0.1:0").expect("bind the link listener");
+    let viewer_link_stream = TcpStream::connect(
+        link_listener
+            .local_addr()
+            .expect("the link listener address"),
+    )
+    .expect("connect the link");
+    let (router_link_stream, _) = link_listener.accept().expect("accept the link");
+    for (engine, link_stream) in [
+        (&viewer_engine, &viewer_link_stream),
+        (&router_engine, &router_link_stream),
+    ] {
+        let claimed_link_generation = engine
+            .claim_link_generation()
+            .expect("the engine claims a link generation");
+        let (frame_reader, frame_writer) = build_tcp_link_halves(link_stream);
+        engine
+            .attach_link(claimed_link_generation, frame_reader, frame_writer)
+            .expect("the link attaches");
+    }
+
+    let call_listener = TcpListener::bind("127.0.0.1:0").expect("bind the call listener");
+    let mut client_stream = TcpStream::connect(
+        call_listener
+            .local_addr()
+            .expect("the call listener address"),
+    )
+    .expect("connect the call end");
+    let (engine_call_stream, _) = call_listener.accept().expect("accept the call end");
+    let split_call_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_call_stream))
+        .expect("the call socket splits");
+    viewer_engine
+        .open_call_stream(split_call_socket)
+        .expect("the call stream opens");
+    client_stream.write_all(b"x").expect("the call byte writes");
+    let start_deadline = Instant::now() + wait_duration;
+    while handler_started_count.load(Ordering::SeqCst) != 1 {
+        assert!(
+            Instant::now() < start_deadline,
+            "the call handler never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let (dispatcher_events_sender, dispatcher_events_receiver) = mpsc::channel::<RouterEvent>();
+    end_file_service_connection(&router_engine, &dispatcher_events_sender, 7);
+
+    let end_deadline = Instant::now() + wait_duration;
+    while handler_ended_count.load(Ordering::SeqCst) != 1 {
+        assert!(
+            Instant::now() < end_deadline,
+            "the call handler never ended"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    match dispatcher_events_receiver
+        .recv_timeout(wait_duration)
+        .expect("the end is reported")
+    {
+        RouterEvent::Admission(AdmissionAsk::RemoveConnection {
+            remote_connection_id,
+        }) => assert_eq!(remote_connection_id, 7),
+        _ => panic!("the reported event is not the connection removal"),
+    }
+    viewer_engine.close_all();
 }
