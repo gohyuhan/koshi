@@ -201,6 +201,17 @@ pub(crate) enum AdmissionAsk {
         /// Where the answer goes.
         response_sender: Sender<Result<ForwardAdmission, ForwardRefusal>>,
     },
+    /// What a presented file service secret reaches. A secret that reaches
+    /// a whole-machine grant registers this connection with the router as
+    /// a file service connection of that grant.
+    AdmitFileService {
+        /// The secret the caller presented.
+        connection_token: ConnectionToken,
+        /// The connection's socket. A revoke shuts it.
+        remote_connection_stream: TcpStream,
+        /// Where the answer goes.
+        response_sender: Sender<Result<FileServiceAdmission, FileServiceAdmissionRefusal>>,
+    },
     /// A forward connection ended. The listener hands its engine to the
     /// router, which holds it away when `should_keep_away` holds.
     ForwardConnectionEnded {
@@ -322,6 +333,33 @@ pub(crate) struct ForwardAdmission {
     /// Whether the admitted grant reaches the whole machine. Admission
     /// requires it, so this stands `true` on every admission.
     pub(crate) has_whole_machine_grant: bool,
+}
+
+/// What a presented file service secret reached.
+pub(crate) struct FileServiceAdmission {
+    /// The number this connection is registered under.
+    pub(crate) remote_connection_id: u64,
+    /// The stream engine to serve, fresh on every admission.
+    pub(crate) file_service_engine: ForwardStreamEngine,
+    /// The link generation this admission claimed on
+    /// `file_service_engine`. Only this generation attaches.
+    pub(crate) claimed_link_generation: u64,
+    /// The call server serving this connection's calls. The listener
+    /// closes it when the link ends.
+    pub(crate) call_server: Arc<crate::file_service::FileServiceCallServer>,
+}
+
+/// Why the dispatcher refused a file service secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileServiceAdmissionRefusal {
+    /// The secret reaches no whole-machine grant, or the router holds
+    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
+    /// connections. The caller gets [`REMOTE_REFUSED`], as for a secret the
+    /// router does not admit.
+    NotAdmitted,
+    /// The router has decided to restart into a new build. The caller gets
+    /// [`ROUTER_RESTARTING_MESSAGE`].
+    RouterRestarting,
 }
 
 /// Why the dispatcher refused a forward credential.
@@ -896,6 +934,26 @@ fn serve_remote_connection(
             );
             return;
         }
+        RemoteClientFrameRead::Frame(RemoteClientFrame::FileServiceHello {
+            minimum_remote_version,
+            maximum_remote_version,
+            connection_token,
+        }) => {
+            serve_file_service_hello(
+                reader,
+                writer,
+                control_stream,
+                FileServiceHelloOpening {
+                    remote_protocol_versions: (minimum_remote_version, maximum_remote_version),
+                    connection_token,
+                    admission_deadline,
+                },
+                dispatcher_events_sender,
+                admission_slot,
+                counted_attempt,
+            );
+            return;
+        }
         RemoteClientFrameRead::PreviousReleaseHello {
             minimum_remote_version,
             maximum_remote_version,
@@ -1365,6 +1423,128 @@ fn serve_forward_hello(
     report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
 }
 
+/// What a [`RemoteClientFrame::FileServiceHello`] named, and when its
+/// admission window ends.
+struct FileServiceHelloOpening {
+    /// The remote protocol range the caller speaks, as `(minimum, maximum)`.
+    remote_protocol_versions: (u32, u32),
+    /// The secret the caller presented.
+    connection_token: ConnectionToken,
+    /// When the admission window of this connection ends.
+    admission_deadline: Instant,
+}
+
+/// Serve a connection that opened with a
+/// [`RemoteClientFrame::FileServiceHello`]: check its remote protocol
+/// range, admit its secret, answer `FileServiceAdmitted`, and serve the
+/// stream engine until the link ends.
+///
+/// A range that does not overlap gets the refusal naming both ranges. A
+/// secret that reaches no whole-machine grant gets the refusal an unknown
+/// secret gets: the same sentence, [`REMOTE_REFUSED`], and the settled
+/// version. A secret that arrives while the router is about to restart
+/// gets [`ROUTER_RESTARTING_MESSAGE`].
+///
+/// A dropped link ends the connection. No engine goes back to the
+/// dispatcher.
+fn serve_file_service_hello(
+    mut reader: TlsReader,
+    mut writer: TlsWriter,
+    control_stream: TcpStream,
+    file_service_hello_opening: FileServiceHelloOpening,
+    dispatcher_events_sender: &Sender<RouterEvent>,
+    admission_slot: AdmissionSlot,
+    counted_attempt: CountedAttempt,
+) {
+    let FileServiceHelloOpening {
+        remote_protocol_versions: (minimum_remote_version, maximum_remote_version),
+        connection_token,
+        admission_deadline,
+    } = file_service_hello_opening;
+    let Some(agreed_remote_protocol_version) = compute_agreed_protocol_version(
+        minimum_remote_version,
+        maximum_remote_version,
+        MIN_REMOTE_PROTOCOL_VERSION,
+        REMOTE_PROTOCOL_VERSION,
+    ) else {
+        send_version_refusal(
+            &mut writer,
+            minimum_remote_version,
+            maximum_remote_version,
+            admission_deadline,
+        );
+        return;
+    };
+    let Ok(registered_stream) = control_stream.try_clone() else {
+        return;
+    };
+    let admission_response = ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
+        AdmissionAsk::AdmitFileService {
+            connection_token,
+            remote_connection_stream: registered_stream,
+            response_sender,
+        }
+    });
+    let file_service_admission = match admission_response {
+        Some(Ok(file_service_admission)) => file_service_admission,
+        Some(Err(FileServiceAdmissionRefusal::RouterRestarting)) => {
+            send_refusal_message(
+                &mut writer,
+                ROUTER_RESTARTING_MESSAGE,
+                None,
+                compute_refusal_deadline(admission_deadline),
+            );
+            return;
+        }
+        Some(Err(FileServiceAdmissionRefusal::NotAdmitted)) | None => {
+            send_refusal_message(
+                &mut writer,
+                REMOTE_REFUSED,
+                Some(agreed_remote_protocol_version),
+                compute_refusal_deadline(admission_deadline),
+            );
+            return;
+        }
+    };
+    drop(admission_slot);
+    counted_attempt.remove_attempt();
+
+    reader.set_deadline(None);
+    writer.set_deadline(None);
+    reader.set_idle_timeout(Some(ADMITTED_FRAME_TIMEOUT_DURATION));
+    writer.set_idle_timeout(Some(ADMITTED_FRAME_TIMEOUT_DURATION));
+    let FileServiceAdmission {
+        remote_connection_id,
+        file_service_engine,
+        claimed_link_generation,
+        call_server,
+    } = file_service_admission;
+    if send_remote_frame(
+        &mut writer,
+        &RemoteServerFrame::FileServiceAdmitted {
+            remote_protocol_version: agreed_remote_protocol_version,
+        },
+    )
+    .is_err()
+    {
+        call_server.close();
+        report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
+        return;
+    }
+    let (frame_reader, frame_writer) =
+        koshi_ipc::transport::build_frame_halves(Box::new(reader), Box::new(writer));
+    let Some(link_generation) =
+        file_service_engine.attach_link(claimed_link_generation, frame_reader, frame_writer)
+    else {
+        call_server.close();
+        report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
+        return;
+    };
+    file_service_engine.wait_for_link_drop(link_generation);
+    call_server.close();
+    report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
+}
+
 /// Tell the dispatcher that one forward connection ended, with its engine.
 fn report_forward_connection_ended(
     dispatcher_events_sender: &Sender<RouterEvent>,
@@ -1618,7 +1798,8 @@ fn process_admitted_remote_frames(
             ),
             RemoteClientFrame::Hello { .. }
             | RemoteClientFrame::TransferHello { .. }
-            | RemoteClientFrame::ForwardHello { .. } => {
+            | RemoteClientFrame::ForwardHello { .. }
+            | RemoteClientFrame::FileServiceHello { .. } => {
                 send_refusal(writer);
                 return AdmittedFramesEnd::Refused;
             }

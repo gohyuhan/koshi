@@ -1316,6 +1316,11 @@ fn validate_remote_server_answer(
         RemoteServerFrame::ForwardAdmitted { .. } => Err(DialError::Refused(CliError::Runtime {
             detail: format_unexpected_remote_answer(server_address, "ForwardAdmitted"),
         })),
+        RemoteServerFrame::FileServiceAdmitted { .. } => {
+            Err(DialError::Refused(CliError::Runtime {
+                detail: format_unexpected_remote_answer(server_address, "FileServiceAdmitted"),
+            }))
+        }
     }
 }
 
@@ -1615,6 +1620,11 @@ pub fn list_remote_sessions(
         RemoteServerFrame::ForwardAdmitted { .. } => {
             Err(DialError::Refused(CliError::IpcUnavailable {
                 detail: format_unexpected_remote_answer("the server", "ForwardAdmitted"),
+            }))
+        }
+        RemoteServerFrame::FileServiceAdmitted { .. } => {
+            Err(DialError::Refused(CliError::IpcUnavailable {
+                detail: format_unexpected_remote_answer("the server", "FileServiceAdmitted"),
             }))
         }
     }

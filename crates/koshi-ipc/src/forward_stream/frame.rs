@@ -52,6 +52,14 @@ pub enum ForwardControlFrame {
         /// The forward record the stream belongs to.
         forward_id: u64,
     },
+    /// Opens one call stream of a file service connection. Sent by the
+    /// viewer side. The receiving side hands the stream to its call
+    /// handler, and sends `StreamOpened` when the handler stands.
+    OpenCallStream {
+        /// The stream identifier the opening side chose. Never reused
+        /// on one connection.
+        stream_id: u32,
+    },
     /// The side that connects the end connected it. Sent by the side
     /// that received the open.
     StreamOpened {

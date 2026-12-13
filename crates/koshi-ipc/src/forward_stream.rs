@@ -25,10 +25,11 @@ pub mod stream_socket;
 
 pub use connect::connect_forward_end;
 pub use engine::{
-    split_stream_socket, CarriedForwardConnection, CarriedForwardStream, CarriedHeldForward,
-    CarriedStreamOpenState, ExportCarriedConnectionError, ForwardControlAnswer,
-    ForwardControlAskRequest, ForwardLinkEndReason, ForwardStreamEngine, ForwardStreamRole,
-    ImportedCarriedConnection, PrepareResumeError, SplitStreamSocket, StreamOpenRefusal,
+    split_stream_socket, CallStreamHandler, CarriedForwardConnection, CarriedForwardStream,
+    CarriedHeldForward, CarriedStreamOpenState, ConnectStreamEndFunction,
+    ExportCarriedConnectionError, ForwardControlAnswer, ForwardControlAskRequest,
+    ForwardLinkEndReason, ForwardStreamEngine, ForwardStreamRole, ImportedCarriedConnection,
+    PrepareResumeError, SplitStreamSocket, StreamOpenRefusal, StreamService,
 };
 pub use frame::{
     build_forward_data_frame_head, classify_connect_error, decode_forward_data_frame,

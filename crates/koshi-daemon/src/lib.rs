@@ -34,6 +34,10 @@ pub mod pty_supervisor;
 /// end a stream connects to.
 pub(crate) mod forward_service;
 
+/// The call server of a file service connection: the read calls this
+/// machine's router serves on call streams.
+pub(crate) mod file_service;
+
 /// The TLS port this machine serves remote clients on: the router opens it,
 /// admits a caller by the secret it presents, and carries that caller's bytes
 /// to and from one session server.

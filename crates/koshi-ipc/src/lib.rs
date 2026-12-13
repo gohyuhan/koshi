@@ -29,6 +29,9 @@ pub mod endpoint;
 pub mod error;
 /// The events an attached client receives after the attach reply.
 pub mod event;
+/// The file service connection: its wire shapes, its call records, and
+/// the viewer side that dials it and makes its calls.
+pub mod file_service;
 /// The stream frames of a forward connection, and the shape of one stream.
 pub mod forward_listen;
 pub mod forward_stream;

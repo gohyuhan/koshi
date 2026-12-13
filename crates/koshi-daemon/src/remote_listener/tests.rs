@@ -1581,6 +1581,12 @@ mod admission_answers {
                     } => {
                         let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
                     }
+                    AdmissionAsk::AdmitFileService {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender
+                            .send(Err(super::FileServiceAdmissionRefusal::NotAdmitted));
+                    }
                     AdmissionAsk::RegisterForward {
                         response_sender, ..
                     } => {
@@ -1841,6 +1847,12 @@ mod admission_answers {
             while let Ok(RouterEvent::Admission(admission_ask)) = dispatcher_events_receiver.recv()
             {
                 match admission_ask {
+                    AdmissionAsk::AdmitFileService {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender
+                            .send(Err(super::FileServiceAdmissionRefusal::NotAdmitted));
+                    }
                     AdmissionAsk::AdmitForward {
                         forward_return,
                         remote_connection_stream,
@@ -2876,6 +2888,12 @@ mod bridge_round_trip {
                         response_sender, ..
                     } => {
                         let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
+                    }
+                    AdmissionAsk::AdmitFileService {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender
+                            .send(Err(super::FileServiceAdmissionRefusal::NotAdmitted));
                     }
                     AdmissionAsk::RegisterForward {
                         response_sender, ..
