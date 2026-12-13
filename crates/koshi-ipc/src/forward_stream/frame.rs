@@ -194,6 +194,9 @@ pub enum StreamRefusal {
     /// The connection already holds
     /// [`MAX_STREAM_COUNT_PER_CONNECTION`] streams.
     StreamLimitReached,
+    /// The connection already holds the running-call count of open
+    /// call streams.
+    TooManyRunningCalls,
     /// Any other connect error.
     ConnectFailed,
 }

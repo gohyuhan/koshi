@@ -2,21 +2,19 @@
 //! validation, and the engine kind dispatch.
 
 use std::io::{self, Cursor, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long engine tests wait for a state that threads settle into.
-const ENGINE_TEST_WAIT_DURATION: Duration = Duration::from_secs(15);
-
 use super::*;
+use crate::forward_stream::tests::{build_link_halves, build_tcp_pair, ENGINE_TEST_WAIT_DURATION};
 use crate::forward_stream::{
     classify_connect_error, split_stream_socket, CallStreamHandler, ForwardConnectEnd,
     ForwardControlAskRequest, ForwardControlFrame, ForwardDirection, ForwardListenEnd,
     ForwardStreamEngine, ForwardStreamRole, StreamRefusal, StreamSocket,
 };
-use crate::transport::{build_frame_halves, Deadlined, ReceivedFrame};
+use crate::transport::ReceivedFrame;
 
 fn name_list(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| name.to_string()).collect()
@@ -149,68 +147,12 @@ fn validate_path_names_refuses_each_windows_invalid_name() {
     );
 }
 
-/// A connected TCP pair on the loopback interface.
-fn build_tcp_pair() -> (TcpStream, TcpStream) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the loopback listener");
-    let listener_address = listener.local_addr().expect("the listener address");
-    let client_stream = TcpStream::connect(listener_address).expect("connect the pair");
-    let (server_stream, _) = listener.accept().expect("accept the pair");
-    (client_stream, server_stream)
-}
-
-/// One TCP half with deadlines, for the framed link halves.
-struct TcpHalf {
-    stream: TcpStream,
-}
-
-impl Read for TcpHalf {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stream.read(buffer)
-    }
-}
-
-impl Write for TcpHalf {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.stream.write(buffer)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
-    }
-}
-
-impl Deadlined for TcpHalf {
-    fn set_deadline(&mut self, deadline: Option<Instant>) {
-        let timeout_duration = deadline.map(|deadline| {
-            deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1))
-        });
-        let _ = self.stream.set_read_timeout(timeout_duration);
-        let _ = self.stream.set_write_timeout(timeout_duration);
-    }
-
-    fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
-        let _ = self.stream.set_read_timeout(idle_timeout);
-        let _ = self.stream.set_write_timeout(idle_timeout);
-    }
-}
-
 /// Claim and attach `engine` on one end of a TCP pair.
 fn claim_and_attach(engine: &ForwardStreamEngine, stream: &TcpStream) {
     let claimed_link_generation = engine
         .claim_link_generation()
         .expect("the engine claims a link generation");
-    let reader_stream = stream.try_clone().expect("clone the link reader end");
-    let writer_stream = stream.try_clone().expect("clone the link writer end");
-    let (frame_reader, frame_writer) = build_frame_halves(
-        Box::new(TcpHalf {
-            stream: reader_stream,
-        }),
-        Box::new(TcpHalf {
-            stream: writer_stream,
-        }),
-    );
+    let (frame_reader, frame_writer) = build_link_halves(stream);
     engine
         .attach_link(claimed_link_generation, frame_reader, frame_writer)
         .expect("the link attaches");
@@ -365,8 +307,7 @@ fn an_open_stream_frame_to_a_file_service_engine_is_refused_with_unknown_forward
     .expect("the router engine is created");
     let (raw_peer_stream, router_link_stream) = build_tcp_pair();
     claim_and_attach(&router_engine, &router_link_stream);
-    let (mut raw_reader, mut raw_writer) =
-        crate::forward_stream::tests::build_link_halves(&raw_peer_stream);
+    let (mut raw_reader, mut raw_writer) = build_link_halves(&raw_peer_stream);
     raw_reader.set_idle_timeout(Some(ENGINE_TEST_WAIT_DURATION));
     raw_writer
         .send(&ForwardControlFrame::OpenStream {
@@ -394,8 +335,7 @@ fn an_open_call_stream_frame_to_a_forward_engine_is_refused_with_unknown_forward
             .expect("the router engine is created");
     let (raw_peer_stream, router_link_stream) = build_tcp_pair();
     claim_and_attach(&router_engine, &router_link_stream);
-    let (mut raw_reader, mut raw_writer) =
-        crate::forward_stream::tests::build_link_halves(&raw_peer_stream);
+    let (mut raw_reader, mut raw_writer) = build_link_halves(&raw_peer_stream);
     raw_reader.set_idle_timeout(Some(ENGINE_TEST_WAIT_DURATION));
     raw_writer
         .send(&ForwardControlFrame::OpenCallStream { stream_id: 1 })
@@ -446,13 +386,11 @@ fn an_open_call_stream_frame_to_a_viewer_engine_ends_the_link_as_a_violation() {
     let claimed_link_generation = viewer_engine
         .claim_link_generation()
         .expect("the engine claims a link generation");
-    let (frame_reader, frame_writer) =
-        crate::forward_stream::tests::build_link_halves(&viewer_link_stream);
+    let (frame_reader, frame_writer) = build_link_halves(&viewer_link_stream);
     viewer_engine
         .attach_link(claimed_link_generation, frame_reader, frame_writer)
         .expect("the link attaches");
-    let (_raw_reader, mut raw_writer) =
-        crate::forward_stream::tests::build_link_halves(&raw_peer_stream);
+    let (_raw_reader, mut raw_writer) = build_link_halves(&raw_peer_stream);
     raw_writer
         .send(&ForwardControlFrame::OpenCallStream { stream_id: 2 })
         .expect("the raw open sends");
@@ -460,5 +398,157 @@ fn an_open_call_stream_frame_to_a_viewer_engine_ends_the_link_as_a_violation() {
     assert_eq!(
         viewer_engine.get_link_end_reason(),
         Some(crate::forward_stream::ForwardLinkEndReason::ProtocolViolation)
+    );
+}
+
+#[test]
+fn the_17th_open_call_stream_is_refused_too_many_running_calls() {
+    let (viewer_engine, _router_engine, served_call_count) = build_kind_pair(true);
+    let mut client_streams: Vec<TcpStream> = Vec::new();
+    let mut open_stream_ids: Vec<u32> = Vec::new();
+    for _ in 0..16 {
+        let (client_stream, engine_link_stream) = build_tcp_pair();
+        client_stream
+            .set_read_timeout(Some(ENGINE_TEST_WAIT_DURATION))
+            .expect("the client read timeout sets");
+        let split_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_link_stream))
+            .expect("the socket splits");
+        open_stream_ids.push(
+            viewer_engine
+                .open_call_stream(split_socket)
+                .expect("the call opens"),
+        );
+        client_streams.push(client_stream);
+    }
+    assert_eq!(open_stream_ids[0], 1);
+    assert_eq!(open_stream_ids[15], 31);
+    let deadline = Instant::now() + ENGINE_TEST_WAIT_DURATION;
+    while served_call_count.load(Ordering::SeqCst) != 16 {
+        assert!(Instant::now() < deadline, "the handlers never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let (mut refused_client_stream, refused_engine_link_stream) = build_tcp_pair();
+    refused_client_stream
+        .set_read_timeout(Some(ENGINE_TEST_WAIT_DURATION))
+        .expect("the client read timeout sets");
+    let split_socket =
+        split_stream_socket(StreamSocket::from_tcp_stream(refused_engine_link_stream))
+            .expect("the socket splits");
+    let refused_stream_id = viewer_engine
+        .open_call_stream(split_socket)
+        .expect("the 17th open queues");
+    assert_eq!(refused_stream_id, 33);
+    let refusal_deadline = Instant::now() + ENGINE_TEST_WAIT_DURATION;
+    let recorded_refusal = loop {
+        if let Some(refusal) = viewer_engine.take_stream_refusal(refused_stream_id) {
+            break refusal;
+        }
+        assert!(
+            Instant::now() < refusal_deadline,
+            "the refusal never landed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(recorded_refusal, StreamRefusal::TooManyRunningCalls);
+    let mut end_buffer = [0u8; 1];
+    assert_eq!(
+        refused_client_stream
+            .read(&mut end_buffer)
+            .expect("the refused socket ends"),
+        0
+    );
+    assert_eq!(served_call_count.load(Ordering::SeqCst), 16);
+}
+
+#[test]
+fn a_freed_call_stream_lets_the_next_open_through() {
+    let (viewer_engine, _router_engine, served_call_count) = build_kind_pair(true);
+    let mut client_streams: Vec<TcpStream> = Vec::new();
+    for _ in 0..16 {
+        let (client_stream, engine_link_stream) = build_tcp_pair();
+        let split_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_link_stream))
+            .expect("the socket splits");
+        viewer_engine
+            .open_call_stream(split_socket)
+            .expect("the call opens");
+        client_streams.push(client_stream);
+    }
+    let deadline = Instant::now() + ENGINE_TEST_WAIT_DURATION;
+    while served_call_count.load(Ordering::SeqCst) != 16 {
+        assert!(Instant::now() < deadline, "the handlers never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(client_streams.remove(0));
+    let open_deadline = Instant::now() + ENGINE_TEST_WAIT_DURATION;
+    loop {
+        let (client_stream, engine_link_stream) = build_tcp_pair();
+        let split_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_link_stream))
+            .expect("the socket splits");
+        let _opened_stream_id = viewer_engine
+            .open_call_stream(split_socket)
+            .expect("the open queues");
+        client_streams.push(client_stream);
+        if served_call_count.load(Ordering::SeqCst) == 17 {
+            break;
+        }
+        assert!(Instant::now() < open_deadline, "no freed place ever opened");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(served_call_count.load(Ordering::SeqCst), 17);
+}
+
+#[test]
+fn closing_a_file_service_engine_ends_its_call_handlers() {
+    let handler_exited_count = Arc::new(AtomicUsize::new(0));
+    let handler_started = Arc::new(AtomicUsize::new(0));
+    let exited_for_handler = Arc::clone(&handler_exited_count);
+    let started_for_handler = Arc::clone(&handler_started);
+    let handler: CallStreamHandler = Arc::new(move |mut stream_socket: StreamSocket| {
+        started_for_handler.fetch_add(1, Ordering::SeqCst);
+        let mut buffer = [0u8; 8192];
+        loop {
+            match stream_socket.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        exited_for_handler.fetch_add(1, Ordering::SeqCst);
+    });
+    let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
+        .expect("the viewer engine is created");
+    let router_engine =
+        ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Router, Some(handler))
+            .expect("the router engine is created");
+    let (viewer_link_stream, router_link_stream) = build_tcp_pair();
+    claim_and_attach(&viewer_engine, &viewer_link_stream);
+    claim_and_attach(&router_engine, &router_link_stream);
+
+    let (mut client_stream, engine_link_stream) = build_tcp_pair();
+    client_stream
+        .set_read_timeout(Some(ENGINE_TEST_WAIT_DURATION))
+        .expect("the client read timeout sets");
+    let split_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_link_stream))
+        .expect("the socket splits");
+    viewer_engine
+        .open_call_stream(split_socket)
+        .expect("the call opens");
+    client_stream.write_all(b"x").expect("the byte writes");
+    let start_deadline = Instant::now() + ENGINE_TEST_WAIT_DURATION;
+    while handler_started.load(Ordering::SeqCst) != 1 {
+        assert!(Instant::now() < start_deadline, "the handler never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    router_engine.close_all();
+    let exit_deadline = Instant::now() + ENGINE_TEST_WAIT_DURATION;
+    while handler_exited_count.load(Ordering::SeqCst) != 1 {
+        assert!(Instant::now() < exit_deadline, "the handler never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    viewer_engine.close_all();
+    let mut end_buffer = [0u8; 1];
+    assert_eq!(
+        client_stream.read(&mut end_buffer).expect("the end reads"),
+        0
     );
 }

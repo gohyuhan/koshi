@@ -40,6 +40,9 @@ use common::{
     RunningRouter, RunningSessions, WAIT_DURATION,
 };
 
+/// How long one client-side call read waits for its answer: 10 seconds.
+const CLIENT_CALL_READ_TIMEOUT_DURATION: Duration = Duration::from_secs(10);
+
 /// How a file service dial ended without an answer.
 #[derive(Debug)]
 enum FileServiceDialError {
@@ -74,6 +77,7 @@ impl std::error::Error for FileServiceDialError {}
 enum FileServiceCallError {
     Refused(FileServiceRefusal),
     ConnectionEnded,
+    CallTimedOut,
     StreamLimitReached,
     TornRead {
         head_file_version: String,
@@ -90,6 +94,9 @@ impl std::fmt::Display for FileServiceCallError {
             FileServiceCallError::Refused(refusal) => write!(formatter, "{refusal:?}"),
             FileServiceCallError::ConnectionEnded => {
                 write!(formatter, "the file service connection ended")
+            }
+            FileServiceCallError::CallTimedOut => {
+                write!(formatter, "the call read timed out")
             }
             FileServiceCallError::StreamLimitReached => {
                 write!(
@@ -126,7 +133,7 @@ struct FileRangeAnswer {
 /// [`MAX_RUNNING_CALL_COUNT`] calls hold a slot. A call over that count
 /// waits here. A close wakes every waiter.
 struct RunningCallSlots {
-    state: Mutex<RunningCallSlotState>,
+    running_call_state: Mutex<RunningCallSlotState>,
     changed: Condvar,
 }
 
@@ -142,7 +149,7 @@ struct RunningCallSlotGuard {
 impl RunningCallSlots {
     fn new() -> RunningCallSlots {
         RunningCallSlots {
-            state: Mutex::new(RunningCallSlotState {
+            running_call_state: Mutex::new(RunningCallSlotState {
                 running_call_count: 0,
                 is_closed: false,
             }),
@@ -151,47 +158,48 @@ impl RunningCallSlots {
     }
 
     fn acquire(self: &Arc<RunningCallSlots>) -> Option<RunningCallSlotGuard> {
-        let mut state = self
-            .state
+        let mut running_call_state = self
+            .running_call_state
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner());
         loop {
-            if state.is_closed {
+            if running_call_state.is_closed {
                 return None;
             }
-            if state.running_call_count < MAX_RUNNING_CALL_COUNT {
-                state.running_call_count += 1;
+            if running_call_state.running_call_count < MAX_RUNNING_CALL_COUNT {
+                running_call_state.running_call_count += 1;
                 return Some(RunningCallSlotGuard {
                     slots: Arc::clone(self),
                 });
             }
-            state = self
+            running_call_state = self
                 .changed
-                .wait(state)
+                .wait(running_call_state)
                 .unwrap_or_else(|poison_error| poison_error.into_inner());
         }
     }
 
     fn close(&self) {
-        let mut state = self
-            .state
+        let mut running_call_state = self
+            .running_call_state
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner());
-        state.is_closed = true;
-        drop(state);
+        running_call_state.is_closed = true;
+        drop(running_call_state);
         self.changed.notify_all();
     }
 }
 
 impl Drop for RunningCallSlotGuard {
     fn drop(&mut self) {
-        let mut state = self
+        let mut running_call_state = self
             .slots
-            .state
+            .running_call_state
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner());
-        state.running_call_count = state.running_call_count.saturating_sub(1);
-        drop(state);
+        running_call_state.running_call_count =
+            running_call_state.running_call_count.saturating_sub(1);
+        drop(running_call_state);
         self.slots.changed.notify_one();
     }
 }
@@ -201,6 +209,7 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
     #[cfg(unix)]
     {
         let (first_end, second_end) = std::os::unix::net::UnixStream::pair()?;
+        second_end.set_read_timeout(Some(CLIENT_CALL_READ_TIMEOUT_DURATION))?;
         Ok((
             StreamSocket::from_unix_stream(first_end),
             StreamSocket::from_unix_stream(second_end),
@@ -211,6 +220,7 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let listener_address = listener.local_addr()?;
         let client_end = std::net::TcpStream::connect(listener_address)?;
+        client_end.set_read_timeout(Some(CLIENT_CALL_READ_TIMEOUT_DURATION))?;
         let write_end_address = client_end.local_addr()?;
         let server_end = loop {
             let (accepted_stream, peer_address) = listener.accept()?;
@@ -250,8 +260,8 @@ struct CallStreamSocket {
 }
 
 impl Read for CallStreamSocket {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.socket.read(buffer)
+    fn read(&mut self, read_buffer: &mut [u8]) -> io::Result<usize> {
+        self.socket.read(read_buffer)
     }
 }
 
@@ -497,6 +507,7 @@ fn unexpected_answer_error(answer: &FileServiceAnswer) -> FileServiceCallError {
 fn call_read_error(read_error: &io::Error) -> FileServiceCallError {
     match read_error.kind() {
         io::ErrorKind::UnexpectedEof => FileServiceCallError::ConnectionEnded,
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => FileServiceCallError::CallTimedOut,
         io::ErrorKind::InvalidData => FileServiceCallError::MalformedAnswer {
             error_detail: read_error.to_string(),
         },
@@ -567,6 +578,23 @@ fn dial(
 
 /// The path names of `path` from its root.
 fn path_names_of(path: &Path) -> Vec<String> {
+    let (parent_path, final_name) = match (path.parent(), path.file_name()) {
+        (Some(parent_path), Some(final_name)) => (
+            parent_path.to_path_buf(),
+            Some(final_name.to_string_lossy().into_owned()),
+        ),
+        _ => (path.to_path_buf(), None),
+    };
+    let canonical_parent_path = std::fs::canonicalize(&parent_path).unwrap_or(parent_path);
+    let mut path_names = component_names_of(&canonical_parent_path);
+    if let Some(final_name) = final_name {
+        path_names.push(final_name);
+    }
+    path_names
+}
+
+/// The stored names of `path`'s components, from a canonical path.
+fn component_names_of(path: &Path) -> Vec<String> {
     let mut path_names: Vec<String> = Vec::new();
     for component in path.components() {
         match component {
@@ -584,7 +612,9 @@ fn path_names_of(path: &Path) -> Vec<String> {
             }
             Component::RootDir | Component::CurDir => {}
             Component::ParentDir => path_names.push("..".to_string()),
-            Component::Normal(name) => path_names.push(name.to_string_lossy().into_owned()),
+            Component::Normal(name) => {
+                path_names.push(name.to_string_lossy().into_owned());
+            }
         }
     }
     path_names
@@ -600,6 +630,9 @@ fn wait_until_call_ends(connection: &FileServiceConnection, file_names: &[String
     loop {
         match connection.read_entry_attributes(file_names) {
             Err(FileServiceCallError::ConnectionEnded) => return,
+            Err(call_timed_out @ FileServiceCallError::CallTimedOut) => {
+                panic!("the call timed out: {call_timed_out:?}")
+            }
             Ok(_) => {
                 assert!(Instant::now() < deadline, "the connection never ended");
                 std::thread::sleep(Duration::from_millis(25));
@@ -804,7 +837,7 @@ struct GateWriter {
 }
 
 impl Write for GateWriter {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, write_buffer: &[u8]) -> io::Result<usize> {
         if !self.has_entered {
             self.has_entered = true;
             self.entered_count.fetch_add(1, Ordering::SeqCst);
@@ -819,8 +852,8 @@ impl Write for GateWriter {
             }
         }
         self.total_byte_count
-            .fetch_add(buffer.len(), Ordering::SeqCst);
-        Ok(buffer.len())
+            .fetch_add(write_buffer.len(), Ordering::SeqCst);
+        Ok(write_buffer.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {

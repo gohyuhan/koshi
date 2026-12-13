@@ -3,6 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -232,6 +233,21 @@ impl StreamSocket {
             StreamSocket::Tcp(stream) => stream.set_nonblocking(is_non_blocking),
             #[cfg(unix)]
             StreamSocket::Unix(stream) => stream.set_nonblocking(is_non_blocking),
+            #[cfg(windows)]
+            StreamSocket::NamedPipe(_) => Ok(()),
+        }
+    }
+
+    /// Set the read timeout of this socket. A named pipe has no such
+    /// timeout here; the call does nothing there.
+    ///
+    /// # Errors
+    /// The OS failure of setting the timeout.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            StreamSocket::Tcp(stream) => stream.set_read_timeout(timeout),
+            #[cfg(unix)]
+            StreamSocket::Unix(stream) => stream.set_read_timeout(timeout),
             #[cfg(windows)]
             StreamSocket::NamedPipe(_) => Ok(()),
         }

@@ -46,7 +46,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 /// How many calls of one file service connection run at once: 16. A
-/// call made over that count is refused at once by the serving side.
+/// call runs from its stream open until the serving side has written its
+/// whole answer. A call made over that count is refused at once by the
+/// serving side.
 pub const MAX_RUNNING_CALL_COUNT: u32 = 16;
 
 /// How many entries one subtree answer holds at most: 10 000. The
@@ -60,6 +62,12 @@ pub const MAX_FOLDER_ENTRIES_PER_RECORD: usize = 1024;
 
 /// The most payload bytes one call record holds: 16 MiB.
 pub const MAX_FILE_SERVICE_RECORD_BYTE_COUNT: u32 = 16 * 1024 * 1024;
+
+/// The most payload bytes one call (request) record holds: 32 KiB. A
+/// call holds one path. A path holds at most 4096 bytes of names, and
+/// JSON escaping grows each byte to at most 6 bytes: 24 KiB, inside
+/// this cap with room to spare.
+pub const MAX_CALL_RECORD_BYTE_COUNT: u32 = 32 * 1024;
 
 /// How long a folder counts as listed for the subtree rule of a listing:
 /// 1 second.
@@ -120,12 +128,17 @@ pub enum FileServiceAnswer {
         attributes: FileServiceAttributes,
     },
     /// One record of a `ListFolder` answer: at most
-    /// [`MAX_FOLDER_ENTRIES_PER_RECORD`] entries of one folder.
+    /// [`MAX_FOLDER_ENTRIES_PER_RECORD`] entries of one folder, with
+    /// the names the wire cannot carry beside them.
     FolderEntries {
         /// The folder the entries belong to: names from a root.
         folder_path_names: Vec<String>,
         /// The entries, in the folder's read order.
         entries: Vec<FileServiceEntry>,
+        /// The names in this folder the wire cannot carry, in lossy
+        /// UTF-8, in read order. Each such name stands in exactly one
+        /// record of its folder.
+        unrepresentable_entry_names: Vec<String>,
     },
     /// Closes one folder of a `ListFolder` answer. Every folder in the
     /// answer gets one `FolderListed` after its entries.
@@ -134,9 +147,6 @@ pub enum FileServiceAnswer {
         folder_path_names: Vec<String>,
         /// Whether a change watch stands on the folder.
         has_change_watch: bool,
-        /// The names in this folder the wire cannot carry, in lossy
-        /// UTF-8, in read order. Each such name stands here once.
-        unrepresentable_entry_names: Vec<String>,
     },
     /// Closes a `ListFolder` answer.
     ListingEnd,
@@ -156,9 +166,11 @@ pub enum FileServiceAnswer {
     },
     /// Answers `ReadLink`.
     LinkTarget {
-        /// The link target as names relative to the link's parent folder.
-        /// `None` when the target names no place inside the session
-        /// folder space.
+        /// The link target as names relative to the link's parent
+        /// folder. The names may hold `..` after a target name. The
+        /// viewer resolves such a name through further calls. `None`
+        /// when the target names no place inside the session folder
+        /// space.
         contained_link_target_names: Option<Vec<String>>,
     },
     /// Refuses the call.
@@ -278,10 +290,25 @@ pub fn write_file_service_record(
 pub fn read_file_service_record<Record: serde::de::DeserializeOwned>(
     reader: &mut impl Read,
 ) -> io::Result<Record> {
+    read_file_service_record_with_cap(reader, MAX_FILE_SERVICE_RECORD_BYTE_COUNT)
+}
+
+/// Read one file service record with a payload cap of
+/// `maximum_payload_byte_count` bytes.
+///
+/// # Errors
+/// `UnexpectedEof` when the input ends inside the length or the payload.
+/// `InvalidData` when the length is past the cap or the payload does
+/// not decode as `Record`. A length past the cap is refused before any
+/// buffer grows.
+pub fn read_file_service_record_with_cap<Record: serde::de::DeserializeOwned>(
+    reader: &mut impl Read,
+    maximum_payload_byte_count: u32,
+) -> io::Result<Record> {
     let mut length_bytes = [0u8; 4];
     reader.read_exact(&mut length_bytes)?;
     let payload_byte_count = u32::from_be_bytes(length_bytes);
-    if payload_byte_count > MAX_FILE_SERVICE_RECORD_BYTE_COUNT {
+    if payload_byte_count > maximum_payload_byte_count {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "the record length is past the record cap",

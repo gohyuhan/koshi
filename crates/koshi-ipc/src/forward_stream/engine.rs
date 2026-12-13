@@ -318,6 +318,10 @@ enum LinkState {
 /// Everything the engine threads share, under one lock.
 pub(super) struct StreamTable {
     pub(super) stream_by_id: BTreeMap<u32, StreamEntry>,
+    /// The refusal each refused outgoing stream id carries, for the
+    /// opener to take. The record holds at most 1024 entries: a new
+    /// record beyond that clears the map first.
+    stream_refusal_by_id: HashMap<u32, StreamRefusal>,
     pub(super) pending_control_frames: VecDeque<ForwardControlFrame>,
     link_state: LinkState,
     link_generation: u64,
@@ -712,6 +716,7 @@ impl ForwardStreamEngine {
                 wake_write_end,
                 table: Mutex::new(StreamTable {
                     stream_by_id: BTreeMap::new(),
+                    stream_refusal_by_id: HashMap::new(),
                     pending_control_frames: VecDeque::new(),
                     link_state: LinkState::NoLink,
                     link_generation: 0,
@@ -1026,6 +1031,15 @@ impl ForwardStreamEngine {
 
     /// Refuse a connecting stream: the stream leaves and the
     /// refusal queues.
+    /// Take the refusal one outgoing stream id carries, if the peer
+    /// refused it and the record still stands.
+    #[must_use]
+    pub fn take_stream_refusal(&self, stream_id: u32) -> Option<StreamRefusal> {
+        lock_stream_table(&self.shared_table)
+            .stream_refusal_by_id
+            .remove(&stream_id)
+    }
+
     pub fn refuse_stream(&self, stream_id: u32, stream_refusal: StreamRefusal) {
         let mut table = lock_stream_table(&self.shared_table);
         if table
@@ -3431,8 +3445,14 @@ fn apply_control_frame(
                 }
                 let refusal = if matches!(table.stream_service, StreamService::ForwardEnds(_)) {
                     Some(StreamRefusal::UnknownForward)
-                } else if table.stream_by_id.len() >= MAX_STREAM_COUNT_PER_CONNECTION {
-                    Some(StreamRefusal::StreamLimitReached)
+                } else if table
+                    .stream_by_id
+                    .values()
+                    .filter(|stream| !stream.outgoing.has_seen_end_of_input)
+                    .count()
+                    >= crate::file_service::MAX_RUNNING_CALL_COUNT as usize
+                {
+                    Some(StreamRefusal::TooManyRunningCalls)
                 } else {
                     None
                 };
@@ -3488,7 +3508,7 @@ fn apply_control_frame(
         }
         ForwardControlFrame::StreamRefused {
             stream_id,
-            stream_refusal: _,
+            stream_refusal,
         } => {
             let mut table = lock_stream_table(shared_table);
             if !is_link_generation_live_locked(&table, generation) {
@@ -3507,6 +3527,10 @@ fn apply_control_frame(
                     }
                 }
                 Some(StreamOpenState::PendingOpen) => {
+                    if table.stream_refusal_by_id.len() >= 1024 {
+                        table.stream_refusal_by_id.clear();
+                    }
+                    table.stream_refusal_by_id.insert(stream_id, stream_refusal);
                     forget_stream_locked(&mut table, stream_id);
                     drop(table);
                     shared_table.notify_engine_waiters();
@@ -3716,3 +3740,6 @@ fn apply_control_frame(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

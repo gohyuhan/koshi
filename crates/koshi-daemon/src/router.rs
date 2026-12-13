@@ -871,6 +871,12 @@ impl RemoteState {
                 if !token_hashes.contains(&remote_connection.token_hash) {
                     return true;
                 }
+                if let RemoteConnectionRole::FileService {
+                    file_service_engine,
+                } = &remote_connection.connection_role
+                {
+                    file_service_engine.close_all();
+                }
                 koshi_ipc::tls::shut_down_tcp_stream(&remote_connection.tcp_stream);
                 false
             });
@@ -1425,7 +1431,6 @@ impl RemoteState {
             remote_connection_id,
             file_service_engine,
             claimed_link_generation,
-            call_server,
         })
     }
 
@@ -2341,7 +2346,9 @@ struct BuiltRouterResumeForRestart {
 /// Pause and export every live and away forward connection of
 /// `remote_state` into one resume record that the router process
 /// `reader_process_id` reads, on the dispatcher thread that owns the
-/// registries. The pause ends each connection's link. This process stands
+/// registries. Every file service connection ends first: its engine
+/// closes and its socket shuts down. The pause ends each forward
+/// connection's link. This process stands
 /// in the record as its writer. A live connection's TLS link shuts after
 /// its pause. A connection whose export fails is closed and dropped with a
 /// warning, and its records leave with it; every other connection stands
@@ -2384,6 +2391,17 @@ fn build_router_resume_for_restart(
     // Accepting stands paused from here to the exec or the resume below:
     // every listener source and pending connection sits in its shared
     // listener state.
+    // Every file service connection ends here: its engine closes and its
+    // socket shuts down. The restarted router carries none of them.
+    for admitted_connection in &remote_state.admitted_remote_connections {
+        if let RemoteConnectionRole::FileService {
+            file_service_engine,
+        } = &admitted_connection.connection_role
+        {
+            file_service_engine.close_all();
+            koshi_ipc::tls::shut_down_tcp_stream(&admitted_connection.tcp_stream);
+        }
+    }
     let mut targets: Vec<ResumeConnectionTarget> = Vec::new();
     for admitted_connection in &remote_state.admitted_remote_connections {
         if let RemoteConnectionRole::Forward {

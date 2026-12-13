@@ -47,6 +47,7 @@ use koshi_test_support::fixtures::{
     spawn_session_listening_before_it_advertises, write_clipboard_tool_directory,
     write_koshi_0_1_0_window_endpoint_file, write_printing_program, NO_SUCH_PROCESS_ID,
 };
+use koshi_test_support::tcp_link::build_tcp_link_halves;
 
 #[test]
 fn unreadable_existing_certificate_is_kept_for_recovery() {
@@ -11903,59 +11904,6 @@ fn assert_stream_still_open(
         .read_exact(&mut read_buffer)
         .expect("the byte arrives");
     assert_eq!(&read_buffer, b"s");
-}
-
-/// One TCP link half for the carry test's raw frame peer.
-struct TcpLinkHalf {
-    stream: std::net::TcpStream,
-}
-
-impl std::io::Read for TcpLinkHalf {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.stream.read(buffer)
-    }
-}
-
-impl std::io::Write for TcpLinkHalf {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.stream.write(buffer)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.stream.flush()
-    }
-}
-
-impl koshi_ipc::transport::Deadlined for TcpLinkHalf {
-    fn set_deadline(&mut self, deadline: Option<Instant>) {
-        let timeout = deadline.map(|deadline| {
-            deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1))
-        });
-        let _ = self.stream.set_read_timeout(timeout);
-        let _ = self.stream.set_write_timeout(timeout);
-    }
-    fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
-        let _ = self.stream.set_read_timeout(idle_timeout);
-        let _ = self.stream.set_write_timeout(idle_timeout);
-    }
-}
-
-/// Framed halves over clones of `stream`.
-fn build_tcp_link_halves(
-    stream: &std::net::TcpStream,
-) -> (
-    koshi_ipc::transport::FrameReader,
-    koshi_ipc::transport::FrameWriter,
-) {
-    koshi_ipc::transport::build_frame_halves(
-        Box::new(TcpLinkHalf {
-            stream: stream.try_clone().expect("clone the reader half"),
-        }),
-        Box::new(TcpLinkHalf {
-            stream: stream.try_clone().expect("clone the writer half"),
-        }),
-    )
 }
 
 /// Duplicate every carried Unix descriptor in the record at `record_path`

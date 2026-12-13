@@ -99,37 +99,39 @@ fn exchange_listing(
             FileServiceAnswer::FolderEntries {
                 folder_path_names,
                 entries,
+                unrepresentable_entry_names,
             } => {
                 if let Some(last_folder) = listed_folders.last_mut() {
                     let last_folder: &mut ListedFolder = last_folder;
                     if last_folder.folder_path_names == folder_path_names {
                         last_folder.entries.extend(entries);
+                        last_folder
+                            .unrepresentable_entry_names
+                            .extend(unrepresentable_entry_names);
                         continue;
                     }
                 }
                 listed_folders.push(ListedFolder {
                     folder_path_names,
                     entries,
-                    unrepresentable_entry_names: Vec::new(),
+                    unrepresentable_entry_names,
                     has_change_watch: false,
                 });
             }
             FileServiceAnswer::FolderListed {
                 folder_path_names,
                 has_change_watch,
-                unrepresentable_entry_names,
             } => {
                 if let Some(last_folder) = listed_folders.last_mut() {
                     if last_folder.folder_path_names == folder_path_names {
                         last_folder.has_change_watch = has_change_watch;
-                        last_folder.unrepresentable_entry_names = unrepresentable_entry_names;
                         continue;
                     }
                 }
                 listed_folders.push(ListedFolder {
                     folder_path_names,
                     entries: Vec::new(),
-                    unrepresentable_entry_names,
+                    unrepresentable_entry_names: Vec::new(),
                     has_change_watch,
                 });
             }
@@ -179,6 +181,26 @@ fn exchange_range(
 
 /// The path names of `path` from its root, plus `extra_names`.
 fn path_names_of(path: &Path, extra_names: &[&str]) -> Vec<String> {
+    let (parent_path, final_name) = match (path.parent(), path.file_name()) {
+        (Some(parent_path), Some(final_name)) => (
+            parent_path.to_path_buf(),
+            Some(final_name.to_string_lossy().into_owned()),
+        ),
+        _ => (path.to_path_buf(), None),
+    };
+    let canonical_parent_path = std::fs::canonicalize(&parent_path).unwrap_or(parent_path);
+    let mut path_names = component_names_of(&canonical_parent_path);
+    if let Some(final_name) = final_name {
+        path_names.push(final_name);
+    }
+    for extra_name in extra_names {
+        path_names.push(extra_name.to_string());
+    }
+    path_names
+}
+
+/// The stored names of `path`'s components, from a canonical path.
+fn component_names_of(path: &Path) -> Vec<String> {
     let mut path_names: Vec<String> = Vec::new();
     for component in path.components() {
         match component {
@@ -200,9 +222,6 @@ fn path_names_of(path: &Path, extra_names: &[&str]) -> Vec<String> {
                 path_names.push(name.to_string_lossy().into_owned());
             }
         }
-    }
-    for extra_name in extra_names {
-        path_names.push(extra_name.to_string());
     }
     path_names
 }
@@ -241,16 +260,6 @@ fn make_fifo(path: &Path) {
     // SAFETY: `path_cstring` holds the path bytes with a trailing NUL.
     let make_result = unsafe { libc::mkfifo(path_cstring.as_ptr(), 0o600) };
     assert_eq!(make_result, 0, "the fifo makes");
-}
-
-#[test]
-fn a_closed_call_server_takes_no_slot() {
-    let server = create_call_server();
-    server.close();
-    assert!(matches!(
-        server.running_call_slots.try_acquire(),
-        TryAcquireOutcome::Closed
-    ));
 }
 
 #[cfg(unix)]
@@ -765,15 +774,19 @@ fn open_verified_answers_changed_when_the_path_becomes_a_symlink_after_the_lstat
     write_file(&other_file_path, b"other content");
     let (_, stood_attributes) =
         read_entry_attributes(&path_names_of(&stood_file_path, &[])).expect("the attributes read");
-    let named_identity_key = identity_key_of_entry(
-        &stood_file_path,
-        &std::fs::symlink_metadata(&stood_file_path).expect("the metadata reads"),
-    )
-    .expect("the identity key reads");
+    let resolved_before_swap =
+        resolve_entry_path(&path_names_of(&stood_file_path, &[])).expect("the path resolves");
+    let named_identity_key = stat_entry(&resolved_before_swap)
+        .expect("the stat reads")
+        .identity_key;
     let _ = stood_attributes;
     std::fs::remove_file(&stood_file_path).expect("the stood file leaves");
     make_symlink(&other_file_path, &stood_file_path);
-    let open_result = open_verified_regular_file(&stood_file_path, &named_identity_key);
+    let open_result = open_verified_regular_file_at(
+        &resolved_before_swap.parent_folder,
+        "stood.txt",
+        &named_identity_key,
+    );
     assert!(
         matches!(open_result, Err(FileServiceRefusal::Changed)),
         "the open result is {open_result:?}"
@@ -787,13 +800,17 @@ fn open_verified_answers_changed_when_the_path_becomes_another_regular_file_afte
     write_file(&stood_file_path, b"stood");
     let other_file_path = test_directory.path().join("other.txt");
     write_file(&other_file_path, b"other content, longer");
-    let named_identity_key = identity_key_of_entry(
-        &stood_file_path,
-        &std::fs::symlink_metadata(&stood_file_path).expect("the metadata reads"),
-    )
-    .expect("the identity key reads");
+    let resolved_before_swap =
+        resolve_entry_path(&path_names_of(&stood_file_path, &[])).expect("the path resolves");
+    let named_identity_key = stat_entry(&resolved_before_swap)
+        .expect("the stat reads")
+        .identity_key;
     std::fs::rename(&other_file_path, &stood_file_path).expect("the other file replaces");
-    let open_result = open_verified_regular_file(&stood_file_path, &named_identity_key);
+    let open_result = open_verified_regular_file_at(
+        &resolved_before_swap.parent_folder,
+        "stood.txt",
+        &named_identity_key,
+    );
     assert!(
         matches!(open_result, Err(FileServiceRefusal::Changed)),
         "the open result is {open_result:?}"
@@ -806,14 +823,18 @@ fn open_verified_answers_changed_when_the_path_becomes_a_fifo_after_the_lstat() 
     let test_directory = TempDir::new().expect("the test directory makes");
     let stood_file_path = test_directory.path().join("stood.txt");
     write_file(&stood_file_path, b"stood");
-    let named_identity_key = identity_key_of_entry(
-        &stood_file_path,
-        &std::fs::symlink_metadata(&stood_file_path).expect("the metadata reads"),
-    )
-    .expect("the identity key reads");
+    let resolved_before_swap =
+        resolve_entry_path(&path_names_of(&stood_file_path, &[])).expect("the path resolves");
+    let named_identity_key = stat_entry(&resolved_before_swap)
+        .expect("the stat reads")
+        .identity_key;
     std::fs::remove_file(&stood_file_path).expect("the stood file leaves");
     make_fifo(&stood_file_path);
-    let open_result = open_verified_regular_file(&stood_file_path, &named_identity_key);
+    let open_result = open_verified_regular_file_at(
+        &resolved_before_swap.parent_folder,
+        "stood.txt",
+        &named_identity_key,
+    );
     assert!(
         matches!(open_result, Err(FileServiceRefusal::Changed)),
         "the open result is {open_result:?}"
@@ -944,7 +965,9 @@ fn read_link_with_an_absolute_target_answers_relative_contained_names() {
     let test_directory = TempDir::new().expect("the test directory makes");
     let subfolder_path = test_directory.path().join("sub");
     std::fs::create_dir(&subfolder_path).expect("the subfolder makes");
-    let target_path = test_directory.path().join("other.txt");
+    let canonical_directory =
+        std::fs::canonicalize(test_directory.path()).expect("the directory canonicalizes");
+    let target_path = canonical_directory.join("other.txt");
     write_file(&target_path, b"other");
     let link_path = subfolder_path.join("abslink");
     make_symlink(&target_path, &link_path);
@@ -1296,39 +1319,8 @@ fn list_folder_reports_entries_it_cannot_stat_as_unrepresentable() {
 }
 
 #[test]
-fn a_call_over_the_running_limit_is_refused_too_many_running_calls() {
+fn a_call_record_past_the_call_cap_ends_the_stream_with_no_answer() {
     let server = create_call_server();
-    let mut held_slot_guards: Vec<RunningCallSlotGuard> = Vec::new();
-    for _ in 0..MAX_RUNNING_CALL_COUNT {
-        match server.running_call_slots.try_acquire() {
-            TryAcquireOutcome::Acquired(slot_guard) => held_slot_guards.push(slot_guard),
-            _ => panic!("a slot stands free"),
-        }
-    }
-    let refused_answer = exchange_call(&server, &FileServiceCall::ListRoots);
-    assert_eq!(
-        refused_answer,
-        FileServiceAnswer::Refused {
-            refusal: FileServiceRefusal::TooManyRunningCalls
-        }
-    );
-
-    drop(held_slot_guards.remove(0));
-    let answered = exchange_call(&server, &FileServiceCall::ListRoots);
-    assert_eq!(
-        answered,
-        FileServiceAnswer::Roots {
-            root_path_name_lists: list_root_path_name_lists()
-        }
-    );
-
-    drop(held_slot_guards);
-}
-
-#[test]
-fn a_call_on_a_closed_call_server_ends_without_an_answer() {
-    let server = create_call_server();
-    server.close();
     let (mut client_end, server_end) = connected_pair();
     let served_server = Arc::clone(&server);
     let (done_sender, done_receiver) = mpsc::channel();
@@ -1336,15 +1328,34 @@ fn a_call_on_a_closed_call_server_ends_without_an_answer() {
         serve_one_call(&served_server, server_end);
         let _ = done_sender.send(());
     });
-    // The closed server may end the stream before this write lands.
-    let _ = write_file_service_record(&mut client_end, &FileServiceCall::ListRoots);
-    let _ = client_end.shutdown_write();
+    let oversized_length_bytes =
+        (koshi_ipc::file_service::MAX_CALL_RECORD_BYTE_COUNT + 1).to_be_bytes();
+    client_end
+        .write_all(&oversized_length_bytes)
+        .expect("the length prefix writes");
     done_receiver
         .recv_timeout(Duration::from_secs(10))
-        .expect("the call ends");
+        .expect("the call ends at the cap");
+    let mut end_buffer = [0u8; 1];
+    assert_eq!(client_end.read(&mut end_buffer).expect("the end reads"), 0);
+}
+
+#[test]
+fn a_stalled_call_record_ends_at_the_read_deadline() {
+    let server = create_call_server();
+    let (mut client_end, server_end) = connected_pair();
+    let served_server = Arc::clone(&server);
+    let (done_sender, done_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        serve_one_call(&served_server, server_end);
+        let _ = done_sender.send(());
+    });
     client_end
-        .set_non_blocking(false)
-        .expect("the client end goes blocking");
+        .write_all(&[0u8, 0u8])
+        .expect("the partial length writes");
+    done_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the stalled call ends at the deadline");
     let mut end_buffer = [0u8; 1];
     assert_eq!(client_end.read(&mut end_buffer).expect("the end reads"), 0);
 }
@@ -1385,18 +1396,42 @@ fn contained_link_target_climbs_to_a_parent_folder() {
 }
 
 #[test]
-fn contained_link_target_clamps_a_climb_above_the_root() {
+fn contained_link_target_is_none_when_it_climbs_past_the_root() {
     assert_eq!(
         contain_link_target_names(
             &name_list(&["linkparent"]),
             &relative_target(&["..", "..", "x"]),
             false,
         ),
-        Some(name_list(&["..", "x"]))
+        None
     );
     assert_eq!(
         contain_link_target_names(&name_list(&[]), &relative_target(&[".."]), false),
-        Some(name_list(&[]))
+        None
+    );
+}
+
+#[test]
+fn contained_link_target_keeps_a_dotdot_after_a_target_name() {
+    assert_eq!(
+        contain_link_target_names(
+            &name_list(&[]),
+            &relative_target(&["missing", "..", "notes.txt"]),
+            false,
+        ),
+        Some(name_list(&["missing", "..", "notes.txt"]))
+    );
+}
+
+#[test]
+fn contained_link_target_keeps_an_inner_dotdot_in_an_absolute_target() {
+    let raw_target = RawLinkTarget {
+        names: name_list(&["x", "a", "..", "b"]),
+        kind: RawLinkTargetKind::AbsoluteFromRoot,
+    };
+    assert_eq!(
+        contain_link_target_names(&name_list(&["home", "user"]), &raw_target, false),
+        Some(name_list(&["..", "..", "x", "a", "..", "b"]))
     );
 }
 
@@ -1460,12 +1495,6 @@ fn raw_link_target_of_strips_the_ntfs_prefix() {
     assert_eq!(raw_target.names, ["x", "y"]);
 }
 
-#[test]
-fn contained_folders_from_exchange_helpers_stay_available() {
-    let folder_set: HashSet<String> = HashSet::from(["folder".to_string()]);
-    assert!(folder_set.contains("folder"));
-}
-
 /// An iterator that yields one entry, then an error forever.
 struct ErrAfterOneEntry {
     poll_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -1498,13 +1527,34 @@ impl Iterator for ErrAfterOneEntry {
     }
 }
 
+/// Open the folder at `folder_path` as a `File`. On Windows the open
+/// carries `FILE_FLAG_BACKUP_SEMANTICS`.
+fn open_folder_for_test(folder_path: &Path) -> File {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder_path)
+            .expect("the folder opens")
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(folder_path).expect("the folder opens")
+    }
+}
+
 #[test]
 fn an_iterator_error_ends_the_listing_with_no_listing_end() {
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let folder_file = open_folder_for_test(test_directory.path());
     let (mut client_end, mut server_end) = connected_pair();
     let poll_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let thread_poll_count = Arc::clone(&poll_count);
     let (done_sender, done_receiver) = mpsc::channel();
     std::thread::spawn(move || {
+        let folder_file = folder_file;
         let entry_iterator = ErrAfterOneEntry {
             poll_count: thread_poll_count,
             step: 0,
@@ -1514,8 +1564,9 @@ fn an_iterator_error_ends_the_listing_with_no_listing_end() {
         let stream_result = stream_folder_entries(
             &mut server_end,
             &folder_path_names,
-            Path::new("/folder"),
+            &folder_file,
             entry_iterator,
+            true,
             &mut answered_entry_count,
         );
         let _ = done_sender.send(matches!(stream_result, Err(StreamFolderError::StreamEnded)));
@@ -1583,8 +1634,8 @@ fn a_long_windows_path_resolves_in_verbatim_form() {
     target_path_names.extend(deep_names);
     target_path_names.push("deep.txt".to_string());
     assert!(target_path_names.join("\\").len() > 300);
-    let resolved = resolve_stored_path(&target_path_names).expect("the long path resolves");
-    assert!(resolved.path.to_string_lossy().starts_with("\\\\?\\"));
+    let resolved = resolve_entry_path(&target_path_names).expect("the long path resolves");
+    assert_eq!(resolved.entry_name.as_deref(), Some("deep.txt"));
     let (entry_name, attributes) =
         read_entry_attributes(&target_path_names).expect("the deep file reads");
     assert_eq!(entry_name, "deep.txt");
@@ -1600,8 +1651,9 @@ fn a_windows_enumeration_never_yields_dot_entries() {
     write_file(&folder_path.join("a.txt"), b"a");
     write_file(&folder_path.join("b.txt"), b"b");
     std::fs::create_dir(folder_path.join("sub")).expect("the subfolder makes");
+    let folder_file = open_folder_for_test(&folder_path);
     let mut enumeration =
-        WindowsFolderEntries::open(&folder_path).expect("the folder enumeration opens");
+        WindowsFolderEntries::open(folder_file).expect("the folder enumeration opens");
     let mut entry_names: Vec<String> = Vec::new();
     while let Some(entry_outcome) = enumeration.next_entry() {
         match entry_outcome.expect("the entry reads") {
@@ -1613,4 +1665,292 @@ fn a_windows_enumeration_never_yields_dot_entries() {
     }
     entry_names.sort_unstable();
     assert_eq!(entry_names, ["a.txt", "b.txt", "sub"]);
+}
+
+#[test]
+fn version_and_length_of_an_opened_entry_come_from_one_read() {
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let file_path = test_directory.path().join("data.bin");
+    write_file(&file_path, b"0123456789");
+    let opened_file = std::fs::File::open(&file_path).expect("the file opens");
+    let opened_metadata = opened_file.metadata().expect("the metadata reads");
+    let truncating_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file_path)
+        .expect("the file opens for writing");
+    truncating_file.set_len(4).expect("the length sets");
+    let (version, length) = version_and_length_of_opened_entry(&opened_file, &opened_metadata)
+        .expect("the version and length read");
+    #[cfg(unix)]
+    assert_eq!(length, 10);
+    #[cfg(windows)]
+    assert_eq!(length, 4);
+    assert!(
+        version.ends_with(&format!(":{length}")),
+        "the version is {version} with length {length}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_with_more_than_one_chunk_of_non_text_names_lists_completely() {
+    use std::os::unix::ffi::OsStringExt;
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let mut expected_unrepresentable_names: Vec<String> = Vec::new();
+    for name_index in 0..1100 {
+        let invalid_name_bytes = {
+            let mut bytes = vec![0xff];
+            bytes.extend_from_slice(format!("{name_index:04}").as_bytes());
+            bytes
+        };
+        let invalid_name_path = test_directory
+            .path()
+            .join(std::ffi::OsString::from_vec(invalid_name_bytes.clone()));
+        // A disk that stores names as UTF-8 refuses the invalid name
+        // at creation. No fixture stands on such a disk.
+        match std::fs::write(&invalid_name_path, b"hidden") {
+            Ok(()) => {}
+            Err(create_error) if create_error.raw_os_error() == Some(92) => return,
+            Err(create_error) => panic!("the invalid name writes: {create_error:?}"),
+        }
+        expected_unrepresentable_names
+            .push(String::from_utf8_lossy(&invalid_name_bytes).into_owned());
+    }
+    let server = create_call_server();
+    let listed_folders = exchange_listing(&server, &path_names_of(test_directory.path(), &[]))
+        .expect("the listing answers");
+    assert_eq!(listed_folders.len(), 1);
+    assert!(listed_folders[0].entries.is_empty());
+    let listed_unrepresentable_set: HashSet<&String> = listed_folders[0]
+        .unrepresentable_entry_names
+        .iter()
+        .collect();
+    let expected_unrepresentable_set: HashSet<&String> =
+        expected_unrepresentable_names.iter().collect();
+    assert_eq!(listed_unrepresentable_set, expected_unrepresentable_set);
+    assert_eq!(listed_folders[0].unrepresentable_entry_names.len(), 1100);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_text_names_count_toward_the_subtree_cap() {
+    use std::os::unix::ffi::OsStringExt;
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let work_path = test_directory.path().join("work");
+    let project_path = work_path.join("proj");
+    let subfolder_path = project_path.join("sub");
+    std::fs::create_dir_all(&subfolder_path).expect("the folders make");
+    for file_index in 0..9995 {
+        write_file(&project_path.join(format!("f{file_index:05}.txt")), b"x");
+    }
+    for name_index in 0..5 {
+        let invalid_name_bytes = {
+            let mut bytes = vec![0xff];
+            bytes.extend_from_slice(format!("{name_index}").as_bytes());
+            bytes
+        };
+        let invalid_name_path =
+            subfolder_path.join(std::ffi::OsString::from_vec(invalid_name_bytes));
+        match std::fs::write(&invalid_name_path, b"hidden") {
+            Ok(()) => {}
+            Err(create_error) if create_error.raw_os_error() == Some(92) => return,
+            Err(create_error) => panic!("the invalid name writes: {create_error:?}"),
+        }
+    }
+    let server = create_call_server();
+    let _parent_folders =
+        exchange_listing(&server, &path_names_of(&work_path, &[])).expect("the parent lists");
+    let listed_folders =
+        exchange_listing(&server, &path_names_of(&project_path, &[])).expect("the listing answers");
+    assert_eq!(listed_folders.len(), 1);
+    assert_eq!(listed_folders[0].entries.len(), 9996);
+    assert!(listed_folders[0].unrepresentable_entry_names.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_middle_of_a_path_answers_not_folder_for_every_call() {
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let real_folder = test_directory.path().join("real");
+    std::fs::create_dir(&real_folder).expect("the real folder makes");
+    write_file(&real_folder.join("notes.txt"), b"notes");
+    let alias_path = test_directory.path().join("alias");
+    make_symlink(&real_folder, &alias_path);
+    let server = create_call_server();
+    let through_alias_names = path_names_of(&alias_path, &["notes.txt"]);
+
+    let attributes_answer = exchange_call(
+        &server,
+        &FileServiceCall::ReadAttributes {
+            path_names: through_alias_names.clone(),
+        },
+    );
+    assert_eq!(
+        attributes_answer,
+        FileServiceAnswer::Refused {
+            refusal: FileServiceRefusal::NotFolder
+        }
+    );
+    let listing_result = exchange_listing(&server, &through_alias_names);
+    assert_eq!(
+        listing_result.expect_err("the listing is refused"),
+        FileServiceRefusal::NotFolder
+    );
+    let (range_head, range_bytes, _) = exchange_range(&server, &through_alias_names, 0, 4);
+    assert_eq!(
+        range_head,
+        FileServiceAnswer::Refused {
+            refusal: FileServiceRefusal::NotFolder
+        }
+    );
+    assert!(range_bytes.is_empty());
+    let link_answer = exchange_call(
+        &server,
+        &FileServiceCall::ReadLink {
+            path_names: through_alias_names,
+        },
+    );
+    assert_eq!(
+        link_answer,
+        FileServiceAnswer::Refused {
+            refusal: FileServiceRefusal::NotFolder
+        }
+    );
+
+    let (alias_name, alias_attributes) =
+        read_entry_attributes(&path_names_of(&alias_path, &[])).expect("the alias attributes read");
+    assert_eq!(alias_name, "alias");
+    assert_eq!(alias_attributes.entry_kind, FileEntryKind::SymbolicLink);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_link_in_the_middle_of_a_path_answers_not_folder_for_every_call() {
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let real_folder = test_directory.path().join("real");
+    std::fs::create_dir(&real_folder).expect("the real folder makes");
+    write_file(&real_folder.join("notes.txt"), b"notes");
+    let alias_path = test_directory.path().join("alias");
+    std::os::windows::fs::symlink_dir(&real_folder, &alias_path).expect("the symlink makes");
+    let server = create_call_server();
+    let through_alias_names = path_names_of(&alias_path, &["notes.txt"]);
+
+    let attributes_answer = exchange_call(
+        &server,
+        &FileServiceCall::ReadAttributes {
+            path_names: through_alias_names.clone(),
+        },
+    );
+    assert_eq!(
+        attributes_answer,
+        FileServiceAnswer::Refused {
+            refusal: FileServiceRefusal::NotFolder
+        }
+    );
+    let listing_result = exchange_listing(&server, &through_alias_names);
+    assert_eq!(
+        listing_result.expect_err("the listing is refused"),
+        FileServiceRefusal::NotFolder
+    );
+    let (range_head, range_bytes, _) = exchange_range(&server, &through_alias_names, 0, 4);
+    assert_eq!(
+        range_head,
+        FileServiceAnswer::Refused {
+            refusal: FileServiceRefusal::NotFolder
+        }
+    );
+    assert!(range_bytes.is_empty());
+    let link_answer = exchange_call(
+        &server,
+        &FileServiceCall::ReadLink {
+            path_names: through_alias_names,
+        },
+    );
+    assert_eq!(
+        link_answer,
+        FileServiceAnswer::Refused {
+            refusal: FileServiceRefusal::NotFolder
+        }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_replaced_by_a_link_after_its_parent_opened_is_not_followed() {
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let parent_folder = test_directory.path().join("parent");
+    let subfolder_path = parent_folder.join("sub");
+    std::fs::create_dir_all(&subfolder_path).expect("the folders make");
+    write_file(&subfolder_path.join("file.txt"), b"inside");
+    let resolved_parent =
+        resolve_entry_path(&path_names_of(&parent_folder, &[])).expect("the parent resolves");
+    let held_parent_folder =
+        open_child_folder(&resolved_parent.parent_folder, "parent").expect("the parent opens");
+    let elsewhere_folder = test_directory.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere_folder).expect("the elsewhere folder makes");
+    write_file(&elsewhere_folder.join("file.txt"), b"elsewhere");
+    std::fs::remove_dir_all(&subfolder_path).expect("the subfolder leaves");
+    make_symlink(&elsewhere_folder, &subfolder_path);
+    let open_result = open_child_folder(&held_parent_folder, "sub");
+    assert_eq!(open_result.map(|_| ()), Err(FileServiceRefusal::NotFolder));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_folder_replaced_by_a_link_after_its_parent_opened_is_not_followed() {
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let parent_folder = test_directory.path().join("parent");
+    let subfolder_path = parent_folder.join("sub");
+    std::fs::create_dir_all(&subfolder_path).expect("the folders make");
+    write_file(&subfolder_path.join("file.txt"), b"inside");
+    let resolved_parent =
+        resolve_entry_path(&path_names_of(&parent_folder, &[])).expect("the parent resolves");
+    let held_parent_folder =
+        open_child_folder(&resolved_parent.parent_folder, "parent").expect("the parent opens");
+    let elsewhere_folder = test_directory.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere_folder).expect("the elsewhere folder makes");
+    write_file(&elsewhere_folder.join("file.txt"), b"elsewhere");
+    std::fs::remove_dir_all(&subfolder_path).expect("the subfolder leaves");
+    std::os::windows::fs::symlink_dir(&elsewhere_folder, &subfolder_path)
+        .expect("the symlink makes");
+    let open_result = open_child_folder(&held_parent_folder, "sub");
+    assert_eq!(open_result.map(|_| ()), Err(FileServiceRefusal::NotFolder));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_short_windows_path_name_resolves_to_the_stored_long_name() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let file_path = test_directory.path().join("file.txt");
+    write_file(&file_path, b"x");
+    let mut long_path_wide_characters: Vec<u16> = file_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut short_path_buffer = vec![0u16; 1024];
+    // SAFETY: the input wide string is NUL-terminated and outlives the
+    // call. The output buffer is writable storage of the size given.
+    let short_path_length = unsafe {
+        GetShortPathNameW(
+            long_path_wide_characters.as_ptr(),
+            short_path_buffer.as_mut_ptr(),
+            short_path_buffer.len() as u32,
+        )
+    };
+    assert!(short_path_length > 0 && (short_path_length as usize) < short_path_buffer.len());
+    let _ = &mut long_path_wide_characters;
+    let short_path = PathBuf::from(std::ffi::OsString::from_wide(
+        &short_path_buffer[..short_path_length as usize],
+    ));
+    let short_path_names = path_names_of(&short_path, &[]);
+    assert!(short_path_names
+        .iter()
+        .all(|path_name| !path_name.contains('~')));
+    let (entry_name, attributes) =
+        read_entry_attributes(&short_path_names).expect("the short path reads");
+    assert_eq!(entry_name, "file.txt");
+    assert_eq!(attributes.entry_kind, FileEntryKind::RegularFile);
 }

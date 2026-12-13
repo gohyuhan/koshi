@@ -344,9 +344,6 @@ pub(crate) struct FileServiceAdmission {
     /// The link generation this admission claimed on
     /// `file_service_engine`. Only this generation attaches.
     pub(crate) claimed_link_generation: u64,
-    /// The call server serving this connection's calls. The listener
-    /// closes it when the link ends.
-    pub(crate) call_server: Arc<crate::file_service::FileServiceCallServer>,
 }
 
 /// Why the dispatcher refused a file service secret.
@@ -1517,7 +1514,6 @@ fn serve_file_service_hello(
         remote_connection_id,
         file_service_engine,
         claimed_link_generation,
-        call_server,
     } = file_service_admission;
     if send_remote_frame(
         &mut writer,
@@ -1527,8 +1523,11 @@ fn serve_file_service_hello(
     )
     .is_err()
     {
-        call_server.close();
-        report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
+        end_file_service_connection(
+            &file_service_engine,
+            dispatcher_events_sender,
+            remote_connection_id,
+        );
         return;
     }
     let (frame_reader, frame_writer) =
@@ -1536,12 +1535,30 @@ fn serve_file_service_hello(
     let Some(link_generation) =
         file_service_engine.attach_link(claimed_link_generation, frame_reader, frame_writer)
     else {
-        call_server.close();
-        report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
+        end_file_service_connection(
+            &file_service_engine,
+            dispatcher_events_sender,
+            remote_connection_id,
+        );
         return;
     };
     file_service_engine.wait_for_link_drop(link_generation);
-    call_server.close();
+    end_file_service_connection(
+        &file_service_engine,
+        dispatcher_events_sender,
+        remote_connection_id,
+    );
+}
+
+/// End one file service connection: close its engine, which closes every
+/// call stream socket so each running call handler returns, then report the
+/// end to the dispatcher.
+fn end_file_service_connection(
+    file_service_engine: &ForwardStreamEngine,
+    dispatcher_events_sender: &Sender<RouterEvent>,
+    remote_connection_id: u64,
+) {
+    file_service_engine.close_all();
     report_remote_connection_ended(dispatcher_events_sender, remote_connection_id);
 }
 
