@@ -57,7 +57,7 @@ pub const MAX_RUNNING_CALL_COUNT: u32 = 16;
 /// in what is left of this count.
 pub const MAX_SUBTREE_ENTRY_COUNT: usize = 10_000;
 
-/// How many entries one `FolderEntries` record holds at most: 1024.
+/// A `FolderEntries` record holds at most 1024 names across both lists.
 pub const MAX_FOLDER_ENTRIES_PER_RECORD: usize = 1024;
 
 /// The most payload bytes one call record holds: 16 MiB.
@@ -128,8 +128,8 @@ pub enum FileServiceAnswer {
         attributes: FileServiceAttributes,
     },
     /// One record of a `ListFolder` answer: at most
-    /// [`MAX_FOLDER_ENTRIES_PER_RECORD`] entries of one folder, with
-    /// the names the wire cannot carry beside them.
+    /// [`MAX_FOLDER_ENTRIES_PER_RECORD`] names of one folder across
+    /// both lists.
     FolderEntries {
         /// The folder the entries belong to: names from a root.
         folder_path_names: Vec<String>,
@@ -198,9 +198,6 @@ pub enum FileServiceRefusal {
     Changed,
     /// The serving account may not do the call.
     PermissionDenied,
-    /// [`MAX_RUNNING_CALL_COUNT`] calls already run on this connection.
-    /// The stream ends with this refusal. Nothing waits.
-    TooManyRunningCalls,
     /// The serving machine's file system failed the call for a reason no
     /// other variant names.
     IoError {

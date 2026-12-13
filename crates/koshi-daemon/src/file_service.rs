@@ -10,7 +10,7 @@
 //!
 //! The stream engine holds at most
 //! [`MAX_RUNNING_CALL_COUNT`](koshi_ipc::file_service::MAX_RUNNING_CALL_COUNT)
-//! open call streams on one connection. An open over that count is
+//! calls still answering on one connection. An open over that count is
 //! refused at once. The handler reads the call record under its own
 //! byte cap and read deadline.
 
@@ -98,6 +98,24 @@ pub(crate) fn call_stream_handler_for(server: &Arc<FileServiceCallServer>) -> Ca
     })
 }
 
+/// The length and payload of one call share a single deadline.
+struct CallRecordReader<'a> {
+    stream_socket: &'a mut StreamSocket,
+    read_deadline: Instant,
+}
+
+impl Read for CallRecordReader<'_> {
+    fn read(&mut self, call_bytes: &mut [u8]) -> io::Result<usize> {
+        let remaining_duration = self.read_deadline.saturating_duration_since(Instant::now());
+        if remaining_duration.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream_socket
+            .set_read_timeout(Some(remaining_duration))?;
+        self.stream_socket.read(call_bytes)
+    }
+}
+
 /// Serve one call stream. The call record reads under
 /// [`MAX_CALL_RECORD_BYTE_COUNT`] and
 /// [`CALL_RECORD_READ_TIMEOUT_DURATION`]. A record past the cap or past
@@ -105,16 +123,18 @@ pub(crate) fn call_stream_handler_for(server: &Arc<FileServiceCallServer>) -> Ca
 /// write half down. The stream engine refuses an open over the
 /// running-call count before any handler thread starts.
 pub(crate) fn serve_one_call(server: &Arc<FileServiceCallServer>, mut stream_socket: StreamSocket) {
-    let _ = stream_socket.set_read_timeout(Some(CALL_RECORD_READ_TIMEOUT_DURATION));
-    let call =
-        match read_file_service_record_with_cap(&mut stream_socket, MAX_CALL_RECORD_BYTE_COUNT) {
-            Ok(call) => call,
-            Err(_) => {
-                let _ = stream_socket.shutdown_write();
-                return;
-            }
-        };
-    let _ = stream_socket.set_read_timeout(None);
+    let mut call_reader = CallRecordReader {
+        stream_socket: &mut stream_socket,
+        read_deadline: Instant::now() + CALL_RECORD_READ_TIMEOUT_DURATION,
+    };
+    let call = match read_file_service_record_with_cap(&mut call_reader, MAX_CALL_RECORD_BYTE_COUNT)
+    {
+        Ok(call) if Instant::now() < call_reader.read_deadline => call,
+        _ => {
+            let _ = stream_socket.shutdown_write();
+            return;
+        }
+    };
     if let Err(refusal) = dispatch_call(server, &call, &mut stream_socket) {
         let _ =
             write_file_service_record(&mut stream_socket, &FileServiceAnswer::Refused { refusal });
@@ -213,7 +233,7 @@ struct ResolvedEntryPath {
     entry_name: Option<String>,
     /// The final entry, opened relative to its parent. Windows only.
     #[cfg(windows)]
-    entry_handle: Option<File>,
+    entry_handle: File,
 }
 
 /// Resolve `path_names` through held folder handles, confirming at
@@ -269,13 +289,24 @@ fn is_root_path_names(path_names: &[String]) -> bool {
     path_names.is_empty() || (has_drive_roots() && path_names.len() == 1)
 }
 
-/// Open the root folder itself. Unix only.
+/// Open a parent for path traversal without requesting its listing.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const FOLDER_SEARCH_ACCESS: libc::c_int = libc::O_PATH;
+#[cfg(target_os = "macos")]
+const FOLDER_SEARCH_ACCESS: libc::c_int = libc::O_SEARCH;
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+const FOLDER_SEARCH_ACCESS: libc::c_int = libc::O_RDONLY;
+
+/// Open the root for traversal or for listing the root itself.
 #[cfg(unix)]
-fn open_root_folder() -> Result<File, FileServiceRefusal> {
+fn open_root_folder(access_flags: libc::c_int) -> Result<File, FileServiceRefusal> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(access_flags | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open("/")
         .map_err(map_io_error_to_refusal)
 }
@@ -287,6 +318,7 @@ fn open_root_folder() -> Result<File, FileServiceRefusal> {
 fn open_child_folder_unix(
     parent_folder: &File,
     entry_name: &str,
+    access_flags: libc::c_int,
 ) -> Result<File, FileServiceRefusal> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let entry_name_c_string =
@@ -297,7 +329,7 @@ fn open_child_folder_unix(
         libc::openat(
             parent_folder.as_raw_fd(),
             entry_name_c_string.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            access_flags | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0,
         )
     };
@@ -315,7 +347,7 @@ fn open_child_folder_unix(
 fn open_child_folder(parent_folder: &File, entry_name: &str) -> Result<File, FileServiceRefusal> {
     #[cfg(unix)]
     {
-        open_child_folder_unix(parent_folder, entry_name)
+        open_child_folder_unix(parent_folder, entry_name, libc::O_RDONLY)
     }
     #[cfg(windows)]
     {
@@ -349,7 +381,12 @@ fn refuse_for_open_error(open_error: &io::Error) -> FileServiceRefusal {
 /// Walk `path_names` from a held root handle. Unix only.
 #[cfg(unix)]
 fn resolve_entry_path_unix(path_names: &[String]) -> Result<ResolvedEntryPath, FileServiceRefusal> {
-    let root_folder = open_root_folder()?;
+    let root_access = if path_names.is_empty() {
+        libc::O_RDONLY
+    } else {
+        FOLDER_SEARCH_ACCESS
+    };
+    let root_folder = open_root_folder(root_access)?;
     if path_names.is_empty() {
         return Ok(ResolvedEntryPath {
             parent_folder: root_folder,
@@ -363,7 +400,8 @@ fn resolve_entry_path_unix(path_names: &[String]) -> Result<ResolvedEntryPath, F
     let mut stored_path_names: Vec<String> = Vec::new();
     for middle_name in middle_path_names {
         check_stored_name_unix(&current_folder, middle_name)?;
-        current_folder = open_child_folder_unix(&current_folder, middle_name)?;
+        current_folder =
+            open_child_folder_unix(&current_folder, middle_name, FOLDER_SEARCH_ACCESS)?;
         stored_path_names.push(middle_name.clone());
     }
     check_stored_name_unix(&current_folder, final_name)?;
@@ -591,7 +629,7 @@ fn resolve_entry_path_windows(
             parent_folder: root_folder,
             stored_path_names,
             entry_name: None,
-            entry_handle: Some(entry_handle),
+            entry_handle,
         });
     }
     let (middle_path_names, final_path_names) = path_names[1..].split_at(path_names.len() - 2);
@@ -615,7 +653,7 @@ fn resolve_entry_path_windows(
         parent_folder: current_folder,
         stored_path_names,
         entry_name: Some(final_name.clone()),
-        entry_handle: Some(entry_handle),
+        entry_handle,
     })
 }
 
@@ -755,26 +793,38 @@ fn check_stored_name_of_handle(
     requested_name: &str,
 ) -> Result<(), FileServiceRefusal> {
     use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
     use windows_sys::Win32::Storage::FileSystem::{FileNameInfo, GetFileInformationByHandleEx};
     let mut name_info_bytes = vec![0u8; 4096];
-    // SAFETY: the handle is open for as long as `opened_file` lives,
-    // and `name_info_bytes` is writable storage of the size given.
-    let is_name_read = unsafe {
-        GetFileInformationByHandleEx(
-            opened_file.as_raw_handle(),
-            FileNameInfo,
-            name_info_bytes.as_mut_ptr().cast(),
-            name_info_bytes.len() as u32,
-        )
-    };
-    if is_name_read == 0 {
-        return Err(map_io_error_to_refusal(io::Error::last_os_error()));
-    }
-    let name_length_bytes = u32::from_ne_bytes(name_info_bytes[0..4].try_into().map_err(|_| {
-        FileServiceRefusal::IoError {
-            error_detail: "the name info reply is malformed".to_string(),
+    let name_length_bytes = loop {
+        // SAFETY: the handle is open for as long as `opened_file` lives,
+        // and `name_info_bytes` is writable storage of the size given.
+        let is_name_read = unsafe {
+            GetFileInformationByHandleEx(
+                opened_file.as_raw_handle(),
+                FileNameInfo,
+                name_info_bytes.as_mut_ptr().cast(),
+                name_info_bytes.len() as u32,
+            )
+        };
+
+        let name_length_bytes = u32::from_ne_bytes(
+            name_info_bytes[..4]
+                .try_into()
+                .expect("the buffer holds a length"),
+        ) as usize;
+        if is_name_read != 0 {
+            break name_length_bytes;
         }
-    })?) as usize;
+        let name_error = io::Error::last_os_error();
+        if name_error.raw_os_error() != Some(ERROR_MORE_DATA as i32)
+            || name_length_bytes > u16::MAX as usize
+            || name_length_bytes + 4 <= name_info_bytes.len()
+        {
+            return Err(map_io_error_to_refusal(name_error));
+        }
+        name_info_bytes.resize(4 + name_length_bytes, 0);
+    };
     let name_wide_bytes =
         name_info_bytes
             .get(4..4 + name_length_bytes)
@@ -905,11 +955,7 @@ fn stat_entry(resolved: &ResolvedEntryPath) -> Result<EntryStat, FileServiceRefu
     }
     #[cfg(windows)]
     {
-        let entry_file = match &resolved.entry_handle {
-            Some(entry_handle) => entry_handle,
-            None => &resolved.parent_folder,
-        };
-        windows_entry_stat_of_file(entry_file)
+        windows_entry_stat_of_file(&resolved.entry_handle)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1186,35 +1232,6 @@ enum FolderEntryIterator {
     Unsupported,
 }
 
-/// Open the entry iterator of `folder_file`, a held folder handle.
-///
-/// # Errors
-/// The mapped refusal of the open failure.
-fn open_folder_entry_iterator(
-    folder_file: &File,
-) -> Result<FolderEntryIterator, FileServiceRefusal> {
-    #[cfg(unix)]
-    {
-        Ok(FolderEntryIterator::Unix(UnixFolderEntries::open(
-            folder_file,
-        )?))
-    }
-    #[cfg(windows)]
-    {
-        let duplicated_folder = folder_file.try_clone().map_err(map_io_error_to_refusal)?;
-        Ok(FolderEntryIterator::Windows(WindowsFolderEntries::open(
-            duplicated_folder,
-        )?))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = folder_file;
-        Err(FileServiceRefusal::IoError {
-            error_detail: "no folder listing on this platform".to_string(),
-        })
-    }
-}
-
 impl Iterator for FolderEntryIterator {
     type Item = Result<FolderEntryOutcome, FileServiceRefusal>;
 
@@ -1240,14 +1257,13 @@ struct UnixFolderEntries {
 
 #[cfg(unix)]
 impl UnixFolderEntries {
-    /// Open the stream on a duplicate of `folder_file`.
+    /// Take ownership of the folder and open its directory stream.
     ///
     /// # Errors
-    /// The mapped refusal of the duplicate or stream open failure.
-    fn open(folder_file: &File) -> Result<UnixFolderEntries, FileServiceRefusal> {
+    /// The mapped refusal of the stream open failure.
+    fn open(folder_file: File) -> Result<UnixFolderEntries, FileServiceRefusal> {
         use std::os::fd::IntoRawFd;
-        let duplicated_folder = folder_file.try_clone().map_err(map_io_error_to_refusal)?;
-        let folder_descriptor = duplicated_folder.into_raw_fd();
+        let folder_descriptor = folder_file.into_raw_fd();
         // SAFETY: `folder_descriptor` is a new owned descriptor on a
         // folder. The stream takes its ownership.
         let dir_stream = unsafe { libc::fdopendir(folder_descriptor) };
@@ -1585,124 +1601,60 @@ fn serve_list_folder_call(
     path_names: &[String],
     stream_socket: &mut StreamSocket,
 ) -> ListServeOutcome {
-    let resolved = match resolve_entry_path(path_names) {
-        Ok(resolved) => resolved,
+    let (folder_path_names, entry_iterator) = match open_folder_listing(path_names) {
+        Ok(listing) => listing,
         Err(refusal) => return ListServeOutcome::Refused(refusal),
     };
-    let entry_stat = match stat_entry(&resolved) {
-        Ok(entry_stat) => entry_stat,
-        Err(refusal) => return ListServeOutcome::Refused(refusal),
-    };
-    if entry_stat.entry_kind != FileEntryKind::Directory {
-        return ListServeOutcome::Refused(FileServiceRefusal::NotFolder);
-    }
-    let folder_file = match &resolved.entry_name {
-        Some(entry_name) => match open_child_folder(&resolved.parent_folder, entry_name) {
-            Ok(folder_file) => folder_file,
-            Err(refusal) => return ListServeOutcome::Refused(refusal),
-        },
-        None => match resolved.parent_folder.try_clone() {
-            Ok(cloned_folder) => cloned_folder,
-            Err(clone_error) => {
-                return ListServeOutcome::Refused(map_io_error_to_refusal(clone_error));
-            }
-        },
-    };
-    let folder_path_names = resolved.stored_path_names.clone();
     server.prune_listings();
     let should_include_subtree = !is_root_path_names(&folder_path_names)
         && server.was_listed_recently(&parent_path_names(&folder_path_names));
-    let mut answered_entry_count: usize = 0;
-    let requested_subfolders = match stream_one_folder(
+    let mut folders_to_list = VecDeque::new();
+    let mut remaining_entry_count = MAX_SUBTREE_ENTRY_COUNT;
+    if stream_folder_entries(
         stream_socket,
         &folder_path_names,
-        &folder_file,
-        should_include_subtree,
-        &mut answered_entry_count,
-    ) {
-        Ok(subfolder_paths) => subfolder_paths,
-        Err(StreamFolderError::StreamEnded) => return ListServeOutcome::StreamEnded,
-        Err(StreamFolderError::Refused(refusal)) => {
-            return ListServeOutcome::Refused(refusal);
-        }
-    };
+        entry_iterator,
+        should_include_subtree.then_some(&mut folders_to_list),
+        &mut remaining_entry_count,
+    )
+    .is_err()
+    {
+        return ListServeOutcome::StreamEnded;
+    }
     server.record_listings(std::slice::from_ref(&folder_path_names));
-    if should_include_subtree {
-        let mut folders_to_list: VecDeque<(Vec<String>, File)> = VecDeque::new();
-        let mut folders_seen: HashSet<Vec<String>> = HashSet::new();
-        for subfolder_path in requested_subfolders {
-            if folders_seen.insert(subfolder_path.0.clone()) {
-                folders_to_list.push_back(subfolder_path);
-            }
+
+    let mut folders_seen = HashSet::new();
+    while remaining_entry_count > 0 {
+        let Some(subfolder_names) = folders_to_list.pop_front() else {
+            break;
+        };
+        if !folders_seen.insert(subfolder_names.clone()) {
+            continue;
         }
-        folders_seen.insert(folder_path_names.clone());
-        while let Some((subfolder_path_names, subfolder_file)) = folders_to_list.pop_front() {
-            let remaining_entry_count =
-                MAX_SUBTREE_ENTRY_COUNT.saturating_sub(answered_entry_count);
-            if remaining_entry_count == 0 {
-                break;
-            }
-            let collected = match collect_one_folder(
-                &subfolder_path_names,
-                &subfolder_file,
-                remaining_entry_count,
-            ) {
-                Ok(collected) => collected,
-                Err(_) => continue,
-            };
-            let Some(collected_folder) = collected else {
-                continue;
-            };
-            let CollectedFolder {
-                entries: subfolder_entries,
-                unrepresentable_entry_names: unrepresentable_names,
-                subfolder_path_name_lists: sub_subfolders,
-            } = collected_folder;
-            let subfolder_entry_count = subfolder_entries.len() + unrepresentable_names.len();
-            let widest_chunk_count = subfolder_entries.len().max(unrepresentable_names.len());
-            for chunk_start_byte_index in
-                (0..widest_chunk_count).step_by(MAX_FOLDER_ENTRIES_PER_RECORD)
-            {
-                let entries_chunk_end = (chunk_start_byte_index + MAX_FOLDER_ENTRIES_PER_RECORD)
-                    .min(subfolder_entries.len());
-                let unrepresentable_chunk_end = (chunk_start_byte_index
-                    + MAX_FOLDER_ENTRIES_PER_RECORD)
-                    .min(unrepresentable_names.len());
-                if write_answer(
-                    stream_socket,
-                    &FileServiceAnswer::FolderEntries {
-                        folder_path_names: subfolder_path_names.clone(),
-                        entries: subfolder_entries[chunk_start_byte_index..entries_chunk_end]
-                            .to_vec(),
-                        unrepresentable_entry_names: unrepresentable_names
-                            [chunk_start_byte_index..unrepresentable_chunk_end]
-                            .to_vec(),
-                    },
-                )
-                .is_err()
-                {
-                    return ListServeOutcome::StreamEnded;
-                }
-            }
-            if write_answer(
-                stream_socket,
-                &FileServiceAnswer::FolderListed {
-                    folder_path_names: subfolder_path_names.clone(),
-                    has_change_watch: false,
-                },
-            )
-            .is_err()
-            {
-                return ListServeOutcome::StreamEnded;
-            }
-            answered_entry_count += subfolder_entry_count;
-            server.record_listings(std::slice::from_ref(&subfolder_path_names));
-            for sub_subfolder_path in sub_subfolders {
-                if folders_seen.insert(sub_subfolder_path.0.clone()) {
-                    folders_to_list.push_back(sub_subfolder_path);
-                }
-            }
+        let Ok((stored_names, subfolder_entries)) = open_folder_listing(&subfolder_names) else {
+            continue;
+        };
+        let collected = subfolder_entries
+            .take(remaining_entry_count + 1)
+            .collect::<Result<Vec<_>, _>>();
+        let Ok(entries) = collected else {
+            continue;
+        };
+        if entries.len() > remaining_entry_count {
+            continue;
         }
+        if stream_folder_entries(
+            stream_socket,
+            &stored_names,
+            entries.into_iter().map(Ok),
+            Some(&mut folders_to_list),
+            &mut remaining_entry_count,
+        )
+        .is_err()
+        {
+            return ListServeOutcome::StreamEnded;
+        }
+        server.record_listings(std::slice::from_ref(&stored_names));
     }
     match write_answer(stream_socket, &FileServiceAnswer::ListingEnd) {
         Ok(()) => ListServeOutcome::Answered,
@@ -1710,119 +1662,80 @@ fn serve_list_folder_call(
     }
 }
 
-/// How streaming one folder ended before its `FolderListed` record.
-enum StreamFolderError {
-    /// The folder could not be opened. No record stands written.
-    Refused(FileServiceRefusal),
-    /// The stream ends here: a write failed, or the entry iterator
-    /// failed. No `FolderListed` and no `ListingEnd` follow. The
-    /// viewer reads the ending as a failed call.
-    StreamEnded,
+/// Open one folder through its stored names without following links.
+/// A non-directory answers `NotFolder`.
+fn open_folder_listing(
+    path_names: &[String],
+) -> Result<(Vec<String>, FolderEntryIterator), FileServiceRefusal> {
+    let resolved = resolve_entry_path(path_names)?;
+    if stat_entry(&resolved)?.entry_kind != FileEntryKind::Directory {
+        return Err(FileServiceRefusal::NotFolder);
+    }
+    let folder_file = match &resolved.entry_name {
+        Some(entry_name) => open_child_folder(&resolved.parent_folder, entry_name)?,
+        None => resolved.parent_folder,
+    };
+    #[cfg(unix)]
+    let entry_iterator = FolderEntryIterator::Unix(UnixFolderEntries::open(folder_file)?);
+    #[cfg(windows)]
+    let entry_iterator = FolderEntryIterator::Windows(WindowsFolderEntries::open(folder_file)?);
+    #[cfg(not(any(unix, windows)))]
+    let entry_iterator = FolderEntryIterator::Unsupported;
+    Ok((resolved.stored_path_names, entry_iterator))
 }
 
-/// Stream the requested folder: its entries in read order, chunked at
-/// the record cap, then its `FolderListed` record. Returns the stored
-/// paths of its subfolders in read order.
-fn stream_one_folder(
-    stream_socket: &mut StreamSocket,
-    folder_path_names: &[String],
-    folder_file: &File,
-    collects_subfolders: bool,
-    answered_entry_count: &mut usize,
-) -> Result<Vec<(Vec<String>, File)>, StreamFolderError> {
-    let entry_iterator =
-        open_folder_entry_iterator(folder_file).map_err(StreamFolderError::Refused)?;
-    stream_folder_entries(
-        stream_socket,
-        folder_path_names,
-        folder_file,
-        entry_iterator,
-        collects_subfolders,
-        answered_entry_count,
-    )
-}
-
-/// Stream one folder's entries from `entry_iterator`. An iterator
-/// error ends the stream at once: entries already written stand, the
-/// open chunk is dropped, and no `FolderListed` follows.
+/// Write at most 1024 names per record, then `FolderListed`. Each name
+/// uses one place in the subtree budget. The requested folder continues
+/// after the budget reaches zero. An iterator or write error ends the stream.
 fn stream_folder_entries(
     stream_socket: &mut StreamSocket,
     folder_path_names: &[String],
-    folder_file: &File,
     entry_iterator: impl Iterator<Item = Result<FolderEntryOutcome, FileServiceRefusal>>,
-    collects_subfolders: bool,
-    answered_entry_count: &mut usize,
-) -> Result<Vec<(Vec<String>, File)>, StreamFolderError> {
-    let mut entries_chunk: Vec<FileServiceEntry> = Vec::new();
-    let mut unrepresentable_chunk: Vec<String> = Vec::new();
-    let mut subfolder_paths: Vec<(Vec<String>, File)> = Vec::new();
+    mut folders_to_list: Option<&mut VecDeque<Vec<String>>>,
+    remaining_entry_count: &mut usize,
+) -> Result<(), FileServiceRefusal> {
+    let mut entries = Vec::new();
+    let mut unrepresentable_entry_names = Vec::new();
     for entry_outcome in entry_iterator {
-        let folder_entry_outcome = match entry_outcome {
-            Ok(folder_entry_outcome) => folder_entry_outcome,
-            Err(_) => return Err(StreamFolderError::StreamEnded),
-        };
-        match folder_entry_outcome {
+        *remaining_entry_count = remaining_entry_count.saturating_sub(1);
+        if *remaining_entry_count == 0 {
+            folders_to_list = None;
+        }
+        match entry_outcome? {
             FolderEntryOutcome::Entry(folder_entry) => {
-                if collects_subfolders
-                    && folder_entry.attributes.entry_kind == FileEntryKind::Directory
+                if let (FileEntryKind::Directory, Some(pending_folders)) =
+                    (&folder_entry.attributes.entry_kind, &mut folders_to_list)
                 {
-                    if let Ok(subfolder_file) =
-                        open_child_folder(folder_file, &folder_entry.entry_name)
-                    {
-                        let mut subfolder_path_names = folder_path_names.to_vec();
-                        subfolder_path_names.push(folder_entry.entry_name.clone());
-                        subfolder_paths.push((subfolder_path_names, subfolder_file));
-                    }
+                    let mut subfolder_names = folder_path_names.to_vec();
+                    subfolder_names.push(folder_entry.entry_name.clone());
+                    pending_folders.push_back(subfolder_names);
                 }
-                entries_chunk.push(folder_entry);
-                *answered_entry_count += 1;
-                if entries_chunk.len() >= MAX_FOLDER_ENTRIES_PER_RECORD
-                    || unrepresentable_chunk.len() >= MAX_FOLDER_ENTRIES_PER_RECORD
-                {
-                    let full_entries_chunk = std::mem::take(&mut entries_chunk);
-                    let full_unrepresentable_chunk = std::mem::take(&mut unrepresentable_chunk);
-                    write_answer(
-                        stream_socket,
-                        &FileServiceAnswer::FolderEntries {
-                            folder_path_names: folder_path_names.to_vec(),
-                            entries: full_entries_chunk,
-                            unrepresentable_entry_names: full_unrepresentable_chunk,
-                        },
-                    )
-                    .map_err(|_| StreamFolderError::StreamEnded)?;
-                }
+                entries.push(folder_entry);
             }
-            FolderEntryOutcome::Unrepresentable(unrepresentable_name) => {
-                unrepresentable_chunk.push(unrepresentable_name);
-                *answered_entry_count += 1;
-                if entries_chunk.len() >= MAX_FOLDER_ENTRIES_PER_RECORD
-                    || unrepresentable_chunk.len() >= MAX_FOLDER_ENTRIES_PER_RECORD
-                {
-                    let full_entries_chunk = std::mem::take(&mut entries_chunk);
-                    let full_unrepresentable_chunk = std::mem::take(&mut unrepresentable_chunk);
-                    write_answer(
-                        stream_socket,
-                        &FileServiceAnswer::FolderEntries {
-                            folder_path_names: folder_path_names.to_vec(),
-                            entries: full_entries_chunk,
-                            unrepresentable_entry_names: full_unrepresentable_chunk,
-                        },
-                    )
-                    .map_err(|_| StreamFolderError::StreamEnded)?;
-                }
+            FolderEntryOutcome::Unrepresentable(entry_name) => {
+                unrepresentable_entry_names.push(entry_name);
             }
         }
+        if entries.len() + unrepresentable_entry_names.len() == MAX_FOLDER_ENTRIES_PER_RECORD {
+            write_answer(
+                stream_socket,
+                &FileServiceAnswer::FolderEntries {
+                    folder_path_names: folder_path_names.to_vec(),
+                    entries: std::mem::take(&mut entries),
+                    unrepresentable_entry_names: std::mem::take(&mut unrepresentable_entry_names),
+                },
+            )?;
+        }
     }
-    if !entries_chunk.is_empty() || !unrepresentable_chunk.is_empty() {
+    if !entries.is_empty() || !unrepresentable_entry_names.is_empty() {
         write_answer(
             stream_socket,
             &FileServiceAnswer::FolderEntries {
                 folder_path_names: folder_path_names.to_vec(),
-                entries: entries_chunk,
-                unrepresentable_entry_names: unrepresentable_chunk,
+                entries,
+                unrepresentable_entry_names,
             },
-        )
-        .map_err(|_| StreamFolderError::StreamEnded)?;
+        )?;
     }
     write_answer(
         stream_socket,
@@ -1831,63 +1744,6 @@ fn stream_folder_entries(
             has_change_watch: false,
         },
     )
-    .map_err(|_| StreamFolderError::StreamEnded)?;
-    Ok(subfolder_paths)
-}
-
-/// One subfolder read whole for a subtree answer.
-struct CollectedFolder {
-    /// The folder's entries, in read order.
-    entries: Vec<FileServiceEntry>,
-    /// The names the wire cannot carry, in read order.
-    unrepresentable_entry_names: Vec<String>,
-    /// The stored paths of the folder's subfolders, in read order.
-    subfolder_path_name_lists: Vec<(Vec<String>, File)>,
-}
-
-/// Read one subfolder whole, holding at most `entry_limit` entries.
-/// Returns `None` when the folder holds more than the limit or cannot
-/// be read whole.
-fn collect_one_folder(
-    folder_path_names: &[String],
-    folder_file: &File,
-    entry_limit: usize,
-) -> Result<Option<CollectedFolder>, FileServiceRefusal> {
-    let mut entry_iterator = open_folder_entry_iterator(folder_file)?;
-    let mut folder_entries: Vec<FileServiceEntry> = Vec::new();
-    let mut unrepresentable_entry_names: Vec<String> = Vec::new();
-    let mut subfolder_path_name_lists: Vec<(Vec<String>, File)> = Vec::new();
-    for entry_outcome in &mut entry_iterator {
-        match entry_outcome {
-            Ok(FolderEntryOutcome::Entry(folder_entry)) => {
-                if folder_entry.attributes.entry_kind == FileEntryKind::Directory {
-                    if let Ok(subfolder_file) =
-                        open_child_folder(folder_file, &folder_entry.entry_name)
-                    {
-                        let mut subfolder_path_names = folder_path_names.to_vec();
-                        subfolder_path_names.push(folder_entry.entry_name.clone());
-                        subfolder_path_name_lists.push((subfolder_path_names, subfolder_file));
-                    }
-                }
-                folder_entries.push(folder_entry);
-                if folder_entries.len() + unrepresentable_entry_names.len() > entry_limit {
-                    return Ok(None);
-                }
-            }
-            Ok(FolderEntryOutcome::Unrepresentable(unrepresentable_name)) => {
-                unrepresentable_entry_names.push(unrepresentable_name);
-                if folder_entries.len() + unrepresentable_entry_names.len() > entry_limit {
-                    return Ok(None);
-                }
-            }
-            Err(_) => return Ok(None),
-        }
-    }
-    Ok(Some(CollectedFolder {
-        entries: folder_entries,
-        unrepresentable_entry_names,
-        subfolder_path_name_lists,
-    }))
 }
 
 /// How one byte range call ended on the serving side.
@@ -2083,8 +1939,7 @@ fn read_link_target_names(
     if entry_stat.entry_kind != FileEntryKind::SymbolicLink {
         return Err(FileServiceRefusal::NotLink);
     }
-    let raw_target_path = read_link_target_of_entry(&resolved)?;
-    let Some(raw_link_target) = raw_link_target_of(&raw_target_path) else {
+    let Some(raw_link_target) = read_link_target_of_entry(&resolved)? else {
         return Ok(None);
     };
     let link_parent_path_names = parent_path_names(&resolved.stored_path_names);
@@ -2095,20 +1950,17 @@ fn read_link_target_names(
     ))
 }
 
-/// The raw target path of the resolved link entry.
-fn read_link_target_of_entry(resolved: &ResolvedEntryPath) -> Result<PathBuf, FileServiceRefusal> {
+/// Read the link target. A target outside the supported namespace returns `None`.
+fn read_link_target_of_entry(
+    resolved: &ResolvedEntryPath,
+) -> Result<Option<RawLinkTarget>, FileServiceRefusal> {
     #[cfg(unix)]
     {
-        read_link_target_unix(resolved)
+        Ok(raw_link_target_of(&read_link_target_unix(resolved)?))
     }
     #[cfg(windows)]
     {
-        let entry_handle = resolved
-            .entry_handle
-            .as_ref()
-            .ok_or(FileServiceRefusal::NotLink)?;
-        let target_text = read_reparse_target_of_entry(entry_handle)?;
-        Ok(PathBuf::from(target_text))
+        read_reparse_target_of_entry(&resolved.entry_handle)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2158,15 +2010,14 @@ fn read_link_target_unix(resolved: &ResolvedEntryPath) -> Result<PathBuf, FileSe
     }
 }
 
-/// The print name of the reparse point an open Windows entry holds,
-/// through `FSCTL_GET_REPARSE_POINT`. Windows only.
+/// Read the link's substitute name and its relative flag from the open entry.
 #[cfg(windows)]
-fn read_reparse_target_of_entry(opened_file: &File) -> Result<String, FileServiceRefusal> {
+fn read_reparse_target_of_entry(
+    opened_file: &File,
+) -> Result<Option<RawLinkTarget>, FileServiceRefusal> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
     use windows_sys::Win32::System::IO::DeviceIoControl;
-    const SYMLINK_REPARSE_TAG: u32 = 0xA000_000C;
-    const MOUNT_POINT_REPARSE_TAG: u32 = 0xA000_0003;
     let mut reparse_bytes = vec![0u8; 16 * 1024];
     let mut bytes_returned: u32 = 0;
     // SAFETY: the handle is open for as long as `opened_file` lives.
@@ -2186,45 +2037,73 @@ fn read_reparse_target_of_entry(opened_file: &File) -> Result<String, FileServic
     if is_read == 0 {
         return Err(map_io_error_to_refusal(io::Error::last_os_error()));
     }
-    let returned_bytes = &reparse_bytes[..(bytes_returned as usize).min(reparse_bytes.len())];
-    let read_u32 = |byte_index: usize| -> u32 {
-        u32::from_ne_bytes(
-            returned_bytes
-                .get(byte_index..byte_index + 4)
-                .and_then(|slice| slice.try_into().ok())
-                .unwrap_or([0; 4]),
-        )
+
+    parse_reparse_target(&reparse_bytes[..bytes_returned as usize])
+}
+
+/// Decode a Windows symbolic link or junction. An absolute target outside
+/// the drive namespace has no contained name. Invalid offsets, lengths or
+/// flags return an I/O error.
+#[cfg(windows)]
+fn parse_reparse_target(reparse_bytes: &[u8]) -> Result<Option<RawLinkTarget>, FileServiceRefusal> {
+    const SYMLINK_REPARSE_TAG: u32 = 0xA000_000C;
+    const MOUNT_POINT_REPARSE_TAG: u32 = 0xA000_0003;
+    const SYMLINK_FLAG_RELATIVE: u32 = 1;
+    let malformed_reply = || FileServiceRefusal::IoError {
+        error_detail: "the reparse reply is malformed".to_string(),
     };
-    let read_u16 = |byte_index: usize| -> u16 {
-        u16::from_ne_bytes(
-            returned_bytes
-                .get(byte_index..byte_index + 2)
-                .and_then(|slice| slice.try_into().ok())
-                .unwrap_or([0; 2]),
-        )
+    if reparse_bytes.len() < 16 {
+        return Err(malformed_reply());
+    }
+    let read_u16 = |byte_index: usize| {
+        u16::from_le_bytes([reparse_bytes[byte_index], reparse_bytes[byte_index + 1]]) as usize
     };
-    let (print_name_offset, print_name_length, path_buffer_start) = match read_u32(0) {
-        SYMLINK_REPARSE_TAG => (read_u16(12) as usize, read_u16(14) as usize, 20usize),
-        MOUNT_POINT_REPARSE_TAG => (read_u16(12) as usize, read_u16(14) as usize, 16usize),
-        _ => {
-            return Err(FileServiceRefusal::IoError {
-                error_detail: "the entry is not a link reparse point".to_string(),
-            });
+    let tag = u32::from_le_bytes(
+        reparse_bytes[..4]
+            .try_into()
+            .map_err(|_| malformed_reply())?,
+    );
+    let declared_length = 8 + read_u16(4);
+    let (path_start, is_relative) = match tag {
+        SYMLINK_REPARSE_TAG if reparse_bytes.len() >= 20 => {
+            let flags = u32::from_le_bytes(
+                reparse_bytes[16..20]
+                    .try_into()
+                    .map_err(|_| malformed_reply())?,
+            );
+            match flags {
+                0 => (20, false),
+                SYMLINK_FLAG_RELATIVE => (20, true),
+                _ => return Err(malformed_reply()),
+            }
         }
+        MOUNT_POINT_REPARSE_TAG => (16, false),
+        _ => return Err(malformed_reply()),
     };
-    let print_name_start = path_buffer_start + print_name_offset;
-    let print_name_bytes = returned_bytes
-        .get(print_name_start..print_name_start + print_name_length)
-        .ok_or(FileServiceRefusal::IoError {
-            error_detail: "the reparse reply is malformed".to_string(),
-        })?;
-    let print_name_wide_characters: Vec<u16> = print_name_bytes
+    let name_offset = read_u16(8);
+    let name_length = read_u16(10);
+    if !name_offset.is_multiple_of(2) || name_length == 0 || !name_length.is_multiple_of(2) {
+        return Err(malformed_reply());
+    }
+    let name_bytes = reparse_bytes
+        .get(path_start..declared_length)
+        .and_then(|paths| paths.get(name_offset..name_offset + name_length))
+        .ok_or_else(malformed_reply)?;
+    let name_units: Vec<u16> = name_bytes
         .chunks_exact(2)
-        .map(|character_bytes| u16::from_ne_bytes([character_bytes[0], character_bytes[1]]))
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
         .collect();
-    String::from_utf16(&print_name_wide_characters).map_err(|_| FileServiceRefusal::IoError {
-        error_detail: "the link target is not valid UTF-16".to_string(),
-    })
+    let target_name = String::from_utf16(&name_units).map_err(|_| malformed_reply())?;
+    if target_name.contains('\0') {
+        return Err(malformed_reply());
+    }
+    let Some(target) = raw_link_target_of(Path::new(&target_name)) else {
+        return Ok(None);
+    };
+    if is_relative != matches!(target.kind, RawLinkTargetKind::Relative) {
+        return Err(malformed_reply());
+    }
+    Ok(Some(target))
 }
 
 /// Open `entry_name` in `parent_folder` as a regular file, without
@@ -2461,12 +2340,14 @@ fn unix_raw_link_target_of(target_path: &Path) -> Option<RawLinkTarget> {
 #[cfg(windows)]
 fn windows_raw_link_target_of(target_path: &Path) -> Option<RawLinkTarget> {
     use std::path::Component;
-    let target_text = target_path.to_string_lossy();
-    let stripped_path;
-    let effective_path: &Path = match target_text.strip_prefix("\\??\\") {
-        Some(without_prefix) => {
-            stripped_path = PathBuf::from(without_prefix);
-            &stripped_path
+    let target_text = target_path.to_str()?;
+    let effective_path = match target_text.strip_prefix("\\??\\") {
+        Some(drive_path) => {
+            let drive_path = Path::new(drive_path);
+            if !drive_path.is_absolute() {
+                return None;
+            }
+            drive_path
         }
         None => target_path,
     };
@@ -2502,7 +2383,8 @@ fn windows_raw_link_target_of(target_path: &Path) -> Option<RawLinkTarget> {
         }
     }
     let kind = match drive_letter {
-        Some(drive_letter) => RawLinkTargetKind::AbsoluteFromDrive { drive_letter },
+        Some(drive_letter) if has_root_dir => RawLinkTargetKind::AbsoluteFromDrive { drive_letter },
+        Some(_) => return None,
         None if has_root_dir => RawLinkTargetKind::RootRelativeToLinkDrive,
         None => RawLinkTargetKind::Relative,
     };

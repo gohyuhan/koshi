@@ -402,7 +402,86 @@ fn an_open_call_stream_frame_to_a_viewer_engine_ends_the_link_as_a_violation() {
 }
 
 #[test]
+fn a_dropped_link_closes_a_viewer_file_service_engine_and_ends_its_running_call() {
+    let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
+        .expect("the viewer engine is created");
+    let (raw_peer_stream, viewer_link_stream) = build_tcp_pair();
+    let claimed_link_generation = viewer_engine
+        .claim_link_generation()
+        .expect("the engine claims a link generation");
+    let (frame_reader, frame_writer) = build_link_halves(&viewer_link_stream);
+    viewer_engine
+        .attach_link(claimed_link_generation, frame_reader, frame_writer)
+        .expect("the link attaches");
+    let (mut client_stream, engine_end_stream) = build_tcp_pair();
+    client_stream
+        .set_read_timeout(Some(ENGINE_TEST_WAIT_DURATION))
+        .expect("the client read timeout sets");
+    let split_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_end_stream))
+        .expect("the socket splits");
+    viewer_engine
+        .open_call_stream(split_socket)
+        .expect("the call opens");
+
+    raw_peer_stream
+        .shutdown(Shutdown::Both)
+        .expect("the raw peer shuts down");
+    viewer_engine.wait_for_link_drop(claimed_link_generation);
+
+    let mut answer_bytes: Vec<u8> = Vec::new();
+    let read_byte_count = client_stream
+        .read_to_end(&mut answer_bytes)
+        .expect("the call stream ends with end of input");
+    assert_eq!(read_byte_count, 0);
+    assert_eq!(
+        viewer_engine.get_link_end_reason(),
+        Some(crate::forward_stream::ForwardLinkEndReason::Dropped)
+    );
+    let (_second_client_stream, second_engine_end_stream) = build_tcp_pair();
+    let second_split_socket =
+        split_stream_socket(StreamSocket::from_tcp_stream(second_engine_end_stream))
+            .expect("the socket splits");
+    assert!(matches!(
+        viewer_engine.open_call_stream(second_split_socket),
+        Err(crate::forward_stream::StreamOpenRefusal::EngineClosed { .. })
+    ));
+}
+
+#[test]
 fn the_17th_open_call_stream_is_refused_too_many_running_calls() {
+    let router_engine = ForwardStreamEngine::try_new_file_service(
+        ForwardStreamRole::Router,
+        Some(counting_call_handler(Arc::new(AtomicUsize::new(0)))),
+    )
+    .expect("the router engine is created");
+    let (raw_peer_stream, router_link_stream) = build_tcp_pair();
+    claim_and_attach(&router_engine, &router_link_stream);
+    let (mut raw_reader, mut raw_writer) = build_link_halves(&raw_peer_stream);
+    raw_reader.set_idle_timeout(Some(ENGINE_TEST_WAIT_DURATION));
+    for stream_id in (1..=33).step_by(2) {
+        raw_writer
+            .send(&ForwardControlFrame::OpenCallStream { stream_id })
+            .expect("the open sends");
+        let expected_frame = if stream_id == 33 {
+            ForwardControlFrame::StreamRefused {
+                stream_id,
+                stream_refusal: StreamRefusal::TooManyRunningCalls,
+            }
+        } else {
+            ForwardControlFrame::StreamOpened { stream_id }
+        };
+        assert_eq!(
+            raw_reader
+                .recv_message_or_binary::<ForwardControlFrame>()
+                .expect("the answer arrives"),
+            ReceivedFrame::Message(expected_frame)
+        );
+    }
+    router_engine.close_all();
+}
+
+#[test]
+fn the_refused_call_socket_ends_without_starting_another_handler() {
     let (viewer_engine, _router_engine, served_call_count) = build_kind_pair(true);
     let mut client_streams: Vec<TcpStream> = Vec::new();
     let mut open_stream_ids: Vec<u32> = Vec::new();
@@ -439,18 +518,6 @@ fn the_17th_open_call_stream_is_refused_too_many_running_calls() {
         .open_call_stream(split_socket)
         .expect("the 17th open queues");
     assert_eq!(refused_stream_id, 33);
-    let refusal_deadline = Instant::now() + ENGINE_TEST_WAIT_DURATION;
-    let recorded_refusal = loop {
-        if let Some(refusal) = viewer_engine.take_stream_refusal(refused_stream_id) {
-            break refusal;
-        }
-        assert!(
-            Instant::now() < refusal_deadline,
-            "the refusal never landed"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    assert_eq!(recorded_refusal, StreamRefusal::TooManyRunningCalls);
     let mut end_buffer = [0u8; 1];
     assert_eq!(
         refused_client_stream

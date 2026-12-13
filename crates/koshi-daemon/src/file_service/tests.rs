@@ -101,6 +101,10 @@ fn exchange_listing(
                 entries,
                 unrepresentable_entry_names,
             } => {
+                assert!(
+                    entries.len() + unrepresentable_entry_names.len()
+                        <= MAX_FOLDER_ENTRIES_PER_RECORD
+                );
                 if let Some(last_folder) = listed_folders.last_mut() {
                     let last_folder: &mut ListedFolder = last_folder;
                     if last_folder.folder_path_names == folder_path_names {
@@ -1341,6 +1345,35 @@ fn a_call_record_past_the_call_cap_ends_the_stream_with_no_answer() {
 }
 
 #[test]
+fn partial_progress_never_renews_the_call_record_deadline() {
+    let (mut client_end, mut server_end) = connected_pair();
+    client_end
+        .write_all(&[0, 0, 0, 1, 42])
+        .expect("the call writes");
+    let read_deadline = Instant::now() + CALL_RECORD_READ_TIMEOUT_DURATION;
+    let mut call_reader = CallRecordReader {
+        stream_socket: &mut server_end,
+        read_deadline,
+    };
+    let mut length_bytes = [0; 4];
+    call_reader
+        .read_exact(&mut length_bytes)
+        .expect("the length reads");
+    assert_eq!(length_bytes, [0, 0, 0, 1]);
+    assert_eq!(call_reader.read_deadline, read_deadline);
+    call_reader.read_deadline = Instant::now();
+    let mut payload_byte = [0];
+    let read_error = call_reader
+        .read(&mut payload_byte)
+        .expect_err("the payload is past the deadline");
+    assert_eq!(read_error.kind(), io::ErrorKind::TimedOut);
+    server_end
+        .read_exact(&mut payload_byte)
+        .expect("the payload remains unread");
+    assert_eq!(payload_byte, [42]);
+}
+
+#[test]
 fn a_stalled_call_record_ends_at_the_read_deadline() {
     let server = create_call_server();
     let (mut client_end, server_end) = connected_pair();
@@ -1527,54 +1560,211 @@ impl Iterator for ErrAfterOneEntry {
     }
 }
 
-/// Open the folder at `folder_path` as a `File`. On Windows the open
-/// carries `FILE_FLAG_BACKUP_SEMANTICS`.
-fn open_folder_for_test(folder_path: &Path) -> File {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
-            .open(folder_path)
-            .expect("the folder opens")
+#[cfg(unix)]
+#[test]
+fn a_known_file_reads_through_a_search_only_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let test_directory = TempDir::new().expect("the directory opens");
+    let parent = test_directory.path().join("private");
+    std::fs::create_dir(&parent).expect("the parent opens");
+    write_file(&parent.join("notes.txt"), b"notes");
+    let parent_names = path_names_of(&parent, &[]);
+    let file_names = path_names_of(&parent, &["notes.txt"]);
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o111))
+        .expect("only search is permitted");
+    let server = create_call_server();
+    let (_, file_bytes, _) = exchange_range(&server, &file_names, 0, 5);
+    let listing = exchange_listing(&server, &parent_names);
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+        .expect("the parent permissions reset");
+    assert_eq!(file_bytes, b"notes");
+    assert_eq!(
+        listing.expect_err("the parent cannot be listed"),
+        FileServiceRefusal::PermissionDenied
+    );
+}
+
+#[test]
+fn a_prefetched_folder_with_1025_files_answers_every_name_once() {
+    let test_directory = TempDir::new().expect("the directory opens");
+    let project = test_directory.path().join("project");
+    let child = project.join("child");
+    std::fs::create_dir_all(&child).expect("the folders open");
+    let expected_names: Vec<String> = (0..1025)
+        .map(|file_index| format!("f{file_index:04}"))
+        .collect();
+    for file_name in &expected_names {
+        write_file(&child.join(file_name), b"x");
     }
-    #[cfg(not(windows))]
-    {
-        File::open(folder_path).expect("the folder opens")
-    }
+    let server = create_call_server();
+    exchange_listing(&server, &path_names_of(test_directory.path(), &[]))
+        .expect("the parent lists");
+    let folders =
+        exchange_listing(&server, &path_names_of(&project, &[])).expect("the project lists");
+    assert_eq!(folders.len(), 2);
+    assert_eq!(folders[1].folder_path_names, path_names_of(&child, &[]));
+    let mut actual_names: Vec<_> = folders[1]
+        .entries
+        .iter()
+        .map(|entry| entry.entry_name.clone())
+        .collect();
+    actual_names.sort_unstable();
+    assert_eq!(actual_names, expected_names);
+    assert!(folders[1].unrepresentable_entry_names.is_empty());
+}
+
+#[test]
+fn mixed_names_share_one_record_limit_and_one_subtree_budget() {
+    let (mut client_end, mut server_end) = connected_pair();
+    let writer = std::thread::spawn(move || {
+        let folder_names = vec!["folder".to_string()];
+        let entries = (0..1025).map(|name_index| {
+            if name_index == 1 {
+                return Ok(FolderEntryOutcome::Entry(FileServiceEntry {
+                    entry_name: "child".to_string(),
+                    attributes: FileServiceAttributes {
+                        entry_kind: FileEntryKind::Directory,
+                        file_length_bytes: 0,
+                        file_version: "v1".to_string(),
+                        unix_mode: 0o755,
+                        modified_time_unix_ns: 0,
+                    },
+                }));
+            }
+            Ok(FolderEntryOutcome::Unrepresentable(format!(
+                "name{name_index}"
+            )))
+        });
+        let mut remaining_entry_count = 1026;
+        let mut pending_folders = VecDeque::new();
+        stream_folder_entries(
+            &mut server_end,
+            &folder_names,
+            entries,
+            Some(&mut pending_folders),
+            &mut remaining_entry_count,
+        )
+        .expect("the folder streams");
+        assert_eq!(remaining_entry_count, 1);
+        assert_eq!(
+            pending_folders,
+            [vec!["folder".to_string(), "child".to_string()]]
+        );
+    });
+    let mut read_record = || {
+        read_file_service_record::<FileServiceAnswer>(&mut client_end).expect("the record reads")
+    };
+    let FileServiceAnswer::FolderEntries {
+        folder_path_names,
+        entries,
+        unrepresentable_entry_names,
+    } = read_record()
+    else {
+        panic!("expected the full record");
+    };
+    assert_eq!(folder_path_names, ["folder"]);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.entry_name.as_str())
+            .collect::<Vec<_>>(),
+        ["child"]
+    );
+    let expected_names: Vec<_> = (0..1024)
+        .filter(|name_index| *name_index != 1)
+        .map(|name_index| format!("name{name_index}"))
+        .collect();
+    assert_eq!(unrepresentable_entry_names, expected_names);
+    assert_eq!(
+        read_record(),
+        FileServiceAnswer::FolderEntries {
+            folder_path_names: vec!["folder".to_string()],
+            entries: Vec::new(),
+            unrepresentable_entry_names: vec!["name1024".to_string()],
+        }
+    );
+    assert_eq!(
+        read_record(),
+        FileServiceAnswer::FolderListed {
+            folder_path_names: vec!["folder".to_string()],
+            has_change_watch: false,
+        }
+    );
+    writer.join().expect("the writer exits");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_junction_uses_its_substitute_name_with_an_empty_print_name() {
+    let mut junction = vec![3, 0, 0, 0xa0, 30, 0, 0, 0, 0, 0, 22, 0, 0, 0, 0, 0];
+    junction.extend(r"\??\C:\real".encode_utf16().flat_map(u16::to_le_bytes));
+    assert_eq!(
+        parse_reparse_target(&junction),
+        Ok(Some(RawLinkTarget {
+            kind: RawLinkTargetKind::AbsoluteFromDrive { drive_letter: 'C' },
+            names: vec!["real".to_string()],
+        }))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_relative_link_uses_its_flag_and_validates_the_substitute_range() {
+    let mut link = vec![
+        12, 0, 0, 0xa0, 22, 0, 0, 0, 2, 0, 8, 0, 0, 0, 2, 0, 1, 0, 0, 0,
+    ];
+    link.extend("xreal".encode_utf16().flat_map(u16::to_le_bytes));
+    assert_eq!(
+        parse_reparse_target(&link),
+        Ok(Some(RawLinkTarget {
+            kind: RawLinkTargetKind::Relative,
+            names: vec!["real".to_string()],
+        }))
+    );
+    let malformed = Err(FileServiceRefusal::IoError {
+        error_detail: "the reparse reply is malformed".to_string(),
+    });
+    link[16] = 0;
+    assert_eq!(parse_reparse_target(&link), malformed);
+    link[16] = 1;
+    link[10] = 9;
+    assert_eq!(parse_reparse_target(&link), malformed);
+    link[10] = 10;
+    assert_eq!(parse_reparse_target(&link), malformed);
+    assert_eq!(parse_reparse_target(&link[..12]), malformed);
 }
 
 #[test]
 fn an_iterator_error_ends_the_listing_with_no_listing_end() {
-    let test_directory = TempDir::new().expect("the test directory makes");
-    let folder_file = open_folder_for_test(test_directory.path());
     let (mut client_end, mut server_end) = connected_pair();
     let poll_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let thread_poll_count = Arc::clone(&poll_count);
     let (done_sender, done_receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let folder_file = folder_file;
         let entry_iterator = ErrAfterOneEntry {
             poll_count: thread_poll_count,
             step: 0,
         };
         let folder_path_names = vec!["folder".to_string()];
-        let mut answered_entry_count = 0usize;
+        let mut remaining_entry_count = MAX_SUBTREE_ENTRY_COUNT;
         let stream_result = stream_folder_entries(
             &mut server_end,
             &folder_path_names,
-            &folder_file,
             entry_iterator,
-            true,
-            &mut answered_entry_count,
+            None,
+            &mut remaining_entry_count,
         );
-        let _ = done_sender.send(matches!(stream_result, Err(StreamFolderError::StreamEnded)));
+        let _ = done_sender.send(stream_result);
     });
-    let is_stream_ended = done_receiver
+    let stream_result = done_receiver
         .recv_timeout(Duration::from_secs(10))
         .expect("the listing ends at the iterator error");
-    assert!(is_stream_ended);
+    assert_eq!(
+        stream_result,
+        Err(FileServiceRefusal::IoError {
+            error_detail: "boom".to_string()
+        })
+    );
     assert_eq!(
         poll_count.load(std::sync::atomic::Ordering::SeqCst),
         2,
@@ -1622,7 +1812,7 @@ fn a_long_windows_path_resolves_in_verbatim_form() {
     let test_directory = TempDir::new().expect("the test directory makes");
     let mut deep_path = test_directory.path().to_path_buf();
     let mut deep_names: Vec<String> = Vec::new();
-    for folder_index in 0..12 {
+    for folder_index in 0..72 {
         let folder_name = format!("folder_number_{folder_index:02}_with_a_long_name");
         deep_path.push(&folder_name);
         deep_names.push(folder_name);
@@ -1633,7 +1823,7 @@ fn a_long_windows_path_resolves_in_verbatim_form() {
     let mut target_path_names = path_names_of(test_directory.path(), &[]);
     target_path_names.extend(deep_names);
     target_path_names.push("deep.txt".to_string());
-    assert!(target_path_names.join("\\").len() > 300);
+    assert!(target_path_names.join("\\").encode_utf16().count() > 2100);
     let resolved = resolve_entry_path(&target_path_names).expect("the long path resolves");
     assert_eq!(resolved.entry_name.as_deref(), Some("deep.txt"));
     let (entry_name, attributes) =
@@ -1651,11 +1841,10 @@ fn a_windows_enumeration_never_yields_dot_entries() {
     write_file(&folder_path.join("a.txt"), b"a");
     write_file(&folder_path.join("b.txt"), b"b");
     std::fs::create_dir(folder_path.join("sub")).expect("the subfolder makes");
-    let folder_file = open_folder_for_test(&folder_path);
-    let mut enumeration =
-        WindowsFolderEntries::open(folder_file).expect("the folder enumeration opens");
+    let (_, enumeration) =
+        open_folder_listing(&path_names_of(&folder_path, &[])).expect("the folder opens");
     let mut entry_names: Vec<String> = Vec::new();
-    while let Some(entry_outcome) = enumeration.next_entry() {
+    for entry_outcome in enumeration {
         match entry_outcome.expect("the entry reads") {
             FolderEntryOutcome::Entry(folder_entry) => {
                 entry_names.push(folder_entry.entry_name);

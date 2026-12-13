@@ -318,10 +318,6 @@ enum LinkState {
 /// Everything the engine threads share, under one lock.
 pub(super) struct StreamTable {
     pub(super) stream_by_id: BTreeMap<u32, StreamEntry>,
-    /// The refusal each refused outgoing stream id carries, for the
-    /// opener to take. The record holds at most 1024 entries: a new
-    /// record beyond that clears the map first.
-    stream_refusal_by_id: HashMap<u32, StreamRefusal>,
     pub(super) pending_control_frames: VecDeque<ForwardControlFrame>,
     link_state: LinkState,
     link_generation: u64,
@@ -661,13 +657,40 @@ fn end_link_locked(table: &mut StreamTable, generation: u64, end_reason: Forward
     table.change_count += 1;
 }
 
+/// End the link of `generation`. A file service engine whose live link
+/// ends also closes, as `close_all` does, and keeps the end reason.
 fn end_link(shared_table: &SharedStreamTable, generation: u64, end_reason: ForwardLinkEndReason) {
     {
         let mut table = lock_stream_table(shared_table);
+        let was_link_live = is_link_generation_live_locked(&table, generation);
         end_link_locked(&mut table, generation, end_reason);
+        if was_link_live && table.stream_service.is_file_service() {
+            close_engine_locked(&mut table);
+        }
     }
     shared_table.notify_link_writer();
     shared_table.notify_engine_waiters();
+}
+
+/// Close every stream and forget every held record and handler. The link
+/// state becomes `Closed`. Returns whether this call closed the engine:
+/// `false` when it stood closed.
+fn close_engine_locked(table: &mut StreamTable) -> bool {
+    if table.is_closed {
+        return false;
+    }
+    table.is_closed = true;
+    table.link_state = LinkState::Closed;
+    table.held_forward_by_id.clear();
+    table.pending_registration_by_id.clear();
+    table.forward_control_handler = None;
+    table.forward_record_ended_handler = None;
+    table.change_count += 1;
+    table.connect_queue.clear();
+    while let Some((&stream_id, _)) = table.stream_by_id.first_key_value() {
+        forget_stream_locked(table, stream_id);
+    }
+    true
 }
 
 impl ForwardStreamEngine {
@@ -716,7 +739,6 @@ impl ForwardStreamEngine {
                 wake_write_end,
                 table: Mutex::new(StreamTable {
                     stream_by_id: BTreeMap::new(),
-                    stream_refusal_by_id: HashMap::new(),
                     pending_control_frames: VecDeque::new(),
                     link_state: LinkState::NoLink,
                     link_generation: 0,
@@ -1031,15 +1053,6 @@ impl ForwardStreamEngine {
 
     /// Refuse a connecting stream: the stream leaves and the
     /// refusal queues.
-    /// Take the refusal one outgoing stream id carries, if the peer
-    /// refused it and the record still stands.
-    #[must_use]
-    pub fn take_stream_refusal(&self, stream_id: u32) -> Option<StreamRefusal> {
-        lock_stream_table(&self.shared_table)
-            .stream_refusal_by_id
-            .remove(&stream_id)
-    }
-
     pub fn refuse_stream(&self, stream_id: u32, stream_refusal: StreamRefusal) {
         let mut table = lock_stream_table(&self.shared_table);
         if table
@@ -1505,21 +1518,10 @@ impl ForwardStreamEngine {
     pub fn close_all(&self) {
         {
             let mut table = lock_stream_table(&self.shared_table);
-            if table.is_closed {
+            if !close_engine_locked(&mut table) {
                 return;
             }
-            table.is_closed = true;
-            table.link_state = LinkState::Closed;
             table.link_end_reason = Some(ForwardLinkEndReason::Closed);
-            table.held_forward_by_id.clear();
-            table.pending_registration_by_id.clear();
-            table.forward_control_handler = None;
-            table.forward_record_ended_handler = None;
-            table.change_count += 1;
-            let stream_ids: Vec<u32> = table.stream_by_id.keys().copied().collect();
-            for stream_id in stream_ids {
-                forget_stream_locked(&mut table, stream_id);
-            }
         }
         self.shared_table.notify_link_writer();
         self.shared_table.notify_engine_waiters();
@@ -3445,6 +3447,8 @@ fn apply_control_frame(
                 }
                 let refusal = if matches!(table.stream_service, StreamService::ForwardEnds(_)) {
                     Some(StreamRefusal::UnknownForward)
+                } else if table.stream_by_id.len() >= MAX_STREAM_COUNT_PER_CONNECTION {
+                    Some(StreamRefusal::StreamLimitReached)
                 } else if table
                     .stream_by_id
                     .values()
@@ -3506,10 +3510,7 @@ fn apply_control_frame(
                 Some(_) => ControlApplyOutcome::ProtocolViolation,
             }
         }
-        ForwardControlFrame::StreamRefused {
-            stream_id,
-            stream_refusal,
-        } => {
+        ForwardControlFrame::StreamRefused { stream_id, .. } => {
             let mut table = lock_stream_table(shared_table);
             if !is_link_generation_live_locked(&table, generation) {
                 return ControlApplyOutcome::Applied;
@@ -3527,10 +3528,6 @@ fn apply_control_frame(
                     }
                 }
                 Some(StreamOpenState::PendingOpen) => {
-                    if table.stream_refusal_by_id.len() >= 1024 {
-                        table.stream_refusal_by_id.clear();
-                    }
-                    table.stream_refusal_by_id.insert(stream_id, stream_refusal);
                     forget_stream_locked(&mut table, stream_id);
                     drop(table);
                     shared_table.notify_engine_waiters();
