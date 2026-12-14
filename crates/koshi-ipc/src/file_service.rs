@@ -48,7 +48,9 @@
 //! A watch stream opens with `OpenWatchStream`, carries
 //! [`FileServiceWatchRecord`](crate::file_service::FileServiceWatchRecord) records from the serving side only,
 //! and ends with the connection. A folder gets a watch only from a
-//! listing made while the watch stream stands.
+//! listing made while the watch stream stands. The watch stands before
+//! the listing reads the folder, so an `EntryChanged` record for a
+//! listed folder can arrive before that folder's `FolderListed` record.
 
 use std::io::{self, Read, Write};
 use std::time::Duration;
@@ -115,7 +117,10 @@ pub enum FileServiceCall {
         path_names: Vec<String>,
     },
     /// Write one regular file. The raw bytes of each range follow
-    /// this record on the same call stream, in range order.
+    /// this record on the same call stream, in range order. Every
+    /// refusal and every stream end leaves the old bytes. A router stop
+    /// during the commit leaves the old bytes or the new bytes after the
+    /// next router start.
     WriteSessionFile {
         /// The file's path: names from a root.
         path_names: Vec<String>,
@@ -144,7 +149,7 @@ pub enum FileServiceCall {
         /// What the link points at.
         link_target: CreatedLinkTarget,
     },
-    /// Delete one entry and its version.
+    /// Delete one entry that still stands at `deleted_version`.
     Delete {
         /// The entry's path: names from a root.
         path_names: Vec<String>,
@@ -152,6 +157,13 @@ pub enum FileServiceCall {
         deleted_version: String,
     },
     /// Rename one entry. `replaced_version` is `None` for no replace.
+    ///
+    /// If the file system holds no rename that refuses a standing
+    /// destination, a no-replace rename of a file makes a hard link at
+    /// the destination name, then removes the source name. A folder is
+    /// renamed after a look finds no entry at the destination name: an
+    /// empty folder that another program makes there in between is
+    /// replaced.
     Rename {
         /// The entry's path: names from a root.
         from_path_names: Vec<String>,
@@ -300,6 +312,14 @@ pub enum FileServiceRefusal {
     NotEmpty,
     /// The source and the destination stand on different devices.
     CrossDevice,
+    /// The file system cannot do the `Rename`. Either it holds no rename
+    /// that refuses a standing destination and refuses the hard link the
+    /// rename falls back to, or the source name still holds the entry
+    /// after the rename. The source name stays after a rename that changes
+    /// only the case on FAT32 or exFAT under Windows, such as `readme.md`
+    /// to `README.md`, and after a rename onto another hard link of the
+    /// same file.
+    RenameUnsupportedByFileSystem,
     /// The entry cannot be written.
     NotWritable {
         /// Why the entry cannot be written.
@@ -357,7 +377,9 @@ pub enum FileServiceWatchRecord {
         /// The watched folder: names from a root.
         folder_path_names: Vec<String>,
     },
-    /// The router lost the changes on every watch of this connection.
+    /// Every watch of this connection ended with changes lost: the
+    /// connection's change queue overflowed, or the router's system
+    /// watcher reported an error or a rescan.
     WatchesLost,
 }
 

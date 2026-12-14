@@ -119,11 +119,13 @@ jobs:
         run: sudo -E env "PATH=$PATH" cargo test -p koshi --test other_user_access --all-features --locked
 
       # The full-disk write test needs a small volume and root (admin on
-      # Windows, where the runner already runs elevated).
-      - name: Full disk write
+      # Windows, where the runner already runs elevated). On Windows the
+      # FAT32 volume test also runs here.
+      - name: Full disk write and FAT32 volume
+        shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cargo test -p koshi-daemon --all-features --locked -- --ignored full_disk
+            cargo test -p koshi-daemon --all-features --locked -- --ignored full_disk virtual_disk
           else
             sudo -E env "PATH=$PATH" cargo test -p koshi-daemon --all-features --locked -- --ignored full_disk
           fi

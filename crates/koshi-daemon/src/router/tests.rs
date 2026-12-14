@@ -1719,7 +1719,9 @@ fn build_no_remote_state() -> RemoteState {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::with_watch_limit(0),
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
         file_service_write_context: crate::file_service::write::create_write_context(
             None,
             mpsc::channel().0,
@@ -7875,7 +7877,8 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
             next_remote_connection_id: 0,
             full_capacity_warning: WarningRateLimiter::new(),
             token_use_writer: None,
-            file_service_watch_registry: crate::file_service::watch::with_watch_limit(0),
+            file_service_watch_registry:
+                crate::file_service::watch::create_watch_registry_with_limit(0),
             file_service_write_context: crate::file_service::write::create_write_context(
                 None,
                 mpsc::channel().0,
@@ -8621,7 +8624,8 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
             next_remote_connection_id: 0,
             full_capacity_warning: WarningRateLimiter::new(),
             token_use_writer: None,
-            file_service_watch_registry: crate::file_service::watch::with_watch_limit(0),
+            file_service_watch_registry:
+                crate::file_service::watch::create_watch_registry_with_limit(0),
             file_service_write_context: crate::file_service::write::create_write_context(
                 None,
                 mpsc::channel().0,
@@ -9291,7 +9295,9 @@ fn switching_remote_access_on_while_this_router_serves_answers_with_the_served_c
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::with_watch_limit(0),
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
         file_service_write_context: crate::file_service::write::create_write_context(
             None,
             mpsc::channel().0,
@@ -9362,7 +9368,9 @@ fn the_start_up_open_takes_no_port_until_the_operator_has_said_yes() {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::with_watch_limit(0),
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
         file_service_write_context: crate::file_service::write::create_write_context(
             None,
             mpsc::channel().0,
@@ -9410,7 +9418,9 @@ fn the_start_up_open_takes_the_port_again_once_the_answer_is_written_down() {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::with_watch_limit(0),
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
         file_service_write_context: crate::file_service::write::create_write_context(
             None,
             mpsc::channel().0,
@@ -9472,7 +9482,9 @@ fn an_address_that_cannot_be_taken_writes_no_record_of_the_answer() {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::with_watch_limit(0),
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
         file_service_write_context: crate::file_service::write::create_write_context(
             None,
             mpsc::channel().0,
@@ -9528,7 +9540,9 @@ fn a_certificate_that_cannot_be_read_refuses_the_switch_on_and_names_the_address
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::with_watch_limit(0),
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
         file_service_write_context: crate::file_service::write::create_write_context(
             None,
             mpsc::channel().0,
@@ -9574,7 +9588,9 @@ fn taking_the_address_writes_the_record_and_serves_on_it() {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::with_watch_limit(0),
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
         file_service_write_context: crate::file_service::write::create_write_context(
             None,
             mpsc::channel().0,
@@ -9642,7 +9658,9 @@ fn the_status_separates_the_answer_given_from_the_port_being_open() {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::with_watch_limit(0),
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
         file_service_write_context: crate::file_service::write::create_write_context(
             None,
             mpsc::channel().0,
@@ -9685,7 +9703,9 @@ fn the_status_names_the_served_certificate_the_connection_count_and_the_config_f
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::with_watch_limit(0),
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
         file_service_write_context: crate::file_service::write::create_write_context(
             None,
             mpsc::channel().0,

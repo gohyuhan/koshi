@@ -708,6 +708,7 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
         FileServiceRefusal::Exists,
         FileServiceRefusal::NotEmpty,
         FileServiceRefusal::CrossDevice,
+        FileServiceRefusal::RenameUnsupportedByFileSystem,
         FileServiceRefusal::NotWritable {
             reason: NotWritableReason::NoWriteAccess,
         },

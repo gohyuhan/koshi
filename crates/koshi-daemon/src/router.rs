@@ -1661,6 +1661,7 @@ pub fn run_router(
     config_migration_error: Option<&CliError>,
     original_soft_open_file_limit: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(target_os = "macos"))]
     let _ = original_soft_open_file_limit;
     let _ = initialize_tracing(koshi_link::config::build_logging_parameters(
         app_config_layer.as_ref(),
@@ -1703,7 +1704,7 @@ pub fn run_router(
         &resolve_router_resume_record_path(runtime_directory),
     );
     let write_journal = koshi_paths::resolve_state_directory()
-        .and_then(|state_directory| match crate::file_service::write_journal::WriteJournal::open_write_journal(&state_directory) {
+        .and_then(|state_directory| match crate::file_service::write_journal::WriteJournal::open_write_journal(&state_directory, runtime_directory) {
             Ok(write_journal) => {
                 let replay_counts = write_journal.replay_write_journal();
                 if replay_counts.restored_write_count > 0
@@ -2052,6 +2053,9 @@ pub fn run_router(
     let _ = std::fs::remove_file(&program_file_path);
     let _ = std::fs::remove_file(&endpoint_path);
     delete_socket_file(&router_socket_address);
+    if let Some(write_journal) = &remote_state.file_service_write_context.write_journal {
+        write_journal.release_journal_lock();
+    }
     drop(lock_file);
     #[cfg(windows)]
     if let Some(resume_wait) = windows_resume_wait.take() {

@@ -1,11 +1,18 @@
-//! File service writes and name changes: the commit gate, the write
-//! journal context, folder-relative change operations, and the
-//! serving of `WriteSessionFile` and the five name-change calls.
+//! File service writes and name changes: the commit gate, change
+//! folders, and the serving of `WriteSessionFile`, `CreateFile`,
+//! `CreateFolder`, `CreateLink`, `Delete` and `Rename`.
+//!
+//! Every change call checks its whole path with
+//! [`validate_path_names`] before any lookup, opens the parent folder
+//! without following a link, and names the entry by its stored name.
+//! A call that changes an existing entry looks at it, takes a commit
+//! permit on its identity, and looks again: an entry with another
+//! identity or another version answers [`FileServiceRefusal::Changed`].
 
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -22,9 +29,9 @@ mod tests;
 
 /// How one write or name-change call ended on the serving side.
 pub(crate) enum CallServeOutcome {
-    /// The answer record stands described by the carried answer.
+    /// The carried answer goes to the viewer.
     Answered(FileServiceAnswer),
-    /// The call was refused before its answer.
+    /// The carried refusal goes to the viewer.
     Refused(FileServiceRefusal),
     /// The stream ends here with no answer.
     StreamEnded,
@@ -161,13 +168,42 @@ pub(crate) fn create_write_context(
     })
 }
 
-/// One held folder for change operations, with its stored names.
+/// One held folder for change operations.
 pub(crate) struct ChangeFolder {
     pub(crate) folder: File,
 }
 
-/// Open the folder at `folder_path_names` for change operations,
-/// following no link at any level, the folder itself included.
+/// The entry one change call names: its held parent folder and its
+/// stored name.
+pub(crate) struct ChangeTarget {
+    pub(crate) change_folder: ChangeFolder,
+    pub(crate) entry_name: String,
+}
+
+/// Check every name of `path_names`, then open its parent folder.
+///
+/// # Errors
+/// [`FileServiceRefusal::InvalidName`] for an invalid name or a root,
+/// and every refusal of [`open_change_folder`].
+pub(crate) fn resolve_change_target(
+    path_names: &[String],
+) -> Result<ChangeTarget, FileServiceRefusal> {
+    validate_path_names(path_names, has_drive_roots())?;
+    if is_root_path_names(path_names) {
+        return Err(FileServiceRefusal::InvalidName);
+    }
+    let Some(entry_name) = path_names.last() else {
+        return Err(FileServiceRefusal::InvalidName);
+    };
+    Ok(ChangeTarget {
+        change_folder: open_change_folder(&parent_path_names(path_names))?,
+        entry_name: entry_name.clone(),
+    })
+}
+
+/// Open the folder at `folder_path_names` for change operations with
+/// search access, following no link at any level, the folder itself
+/// included.
 pub(crate) fn open_change_folder(
     folder_path_names: &[String],
 ) -> Result<ChangeFolder, FileServiceRefusal> {
@@ -184,7 +220,8 @@ pub(crate) fn open_change_folder(
         .clone()
         .ok_or(FileServiceRefusal::NotFolder)?;
     #[cfg(unix)]
-    let folder = open_child_folder_unix(&resolved.parent_folder, &entry_name, libc::O_RDONLY)?;
+    let folder =
+        open_child_folder_unix(&resolved.parent_folder, &entry_name, FOLDER_SEARCH_ACCESS)?;
     #[cfg(windows)]
     let folder = open_child_folder_windows(
         &resolved.parent_folder,
@@ -193,7 +230,7 @@ pub(crate) fn open_change_folder(
     )?;
     #[cfg(not(any(unix, windows)))]
     let folder = {
-        let _ = &resolved;
+        let _ = (&resolved, &entry_name);
         return Err(FileServiceRefusal::IoError {
             error_detail: "no folder open on this platform".to_string(),
         });
@@ -207,7 +244,7 @@ fn open_root_change_folder(
 ) -> Result<ChangeFolder, FileServiceRefusal> {
     let _ = folder_path_names;
     Ok(ChangeFolder {
-        folder: open_root_folder(libc::O_RDONLY)?,
+        folder: open_root_folder(FOLDER_SEARCH_ACCESS)?,
     })
 }
 
@@ -264,6 +301,36 @@ pub(crate) fn find_entry_in_change_folder(
     }
 }
 
+/// Look at the entry `entry_name` again. Answers its stat when it
+/// still holds `identity_key` and, when `expected_version` is given,
+/// that version.
+///
+/// # Errors
+/// [`FileServiceRefusal::Changed`] for a missing entry, another
+/// identity or another version, and every other refusal of
+/// [`find_entry_in_change_folder`].
+pub(crate) fn verify_entry_unchanged(
+    change_folder: &ChangeFolder,
+    entry_name: &str,
+    identity_key: &str,
+    expected_version: Option<&str>,
+) -> Result<EntryStat, FileServiceRefusal> {
+    let entry_stat = match find_entry_in_change_folder(change_folder, entry_name) {
+        Ok(entry_stat) => entry_stat,
+        Err(FileServiceRefusal::NotFound) => return Err(FileServiceRefusal::Changed),
+        Err(refusal) => return Err(refusal),
+    };
+    if entry_stat.identity_key != identity_key {
+        return Err(FileServiceRefusal::Changed);
+    }
+    if let Some(expected_version) = expected_version {
+        if entry_stat.file_version != expected_version {
+            return Err(FileServiceRefusal::Changed);
+        }
+    }
+    Ok(entry_stat)
+}
+
 /// Map one Unix change failure to its refusal.
 #[cfg(unix)]
 pub(crate) fn map_unix_change_error(change_error: &io::Error) -> FileServiceRefusal {
@@ -279,13 +346,8 @@ pub(crate) fn map_unix_change_error(change_error: &io::Error) -> FileServiceRefu
         Some(libc::ENAMETOOLONG) => FileServiceRefusal::InvalidName,
         Some(libc::EXDEV) => FileServiceRefusal::CrossDevice,
         Some(libc::EACCES | libc::EPERM) => FileServiceRefusal::PermissionDenied,
-        Some(libc::ENOENT) | Some(libc::ENOTDIR) => {
-            if change_error.raw_os_error() == Some(libc::ENOTDIR) {
-                FileServiceRefusal::NotFolder
-            } else {
-                FileServiceRefusal::NotFound
-            }
-        }
+        Some(libc::ENOTDIR) => FileServiceRefusal::NotFolder,
+        Some(libc::ENOENT) => FileServiceRefusal::NotFound,
         _ => FileServiceRefusal::IoError {
             error_detail: change_error.to_string(),
         },
@@ -293,74 +355,76 @@ pub(crate) fn map_unix_change_error(change_error: &io::Error) -> FileServiceRefu
 }
 
 /// Map one write failure to its refusal.
-#[allow(clippy::needless_return)]
 pub(crate) fn map_write_io_error(write_error: &io::Error) -> FileServiceRefusal {
     #[cfg(unix)]
-    {
-        return match write_error.raw_os_error() {
-            Some(libc::ENOSPC | libc::EDQUOT) => FileServiceRefusal::NotWritable {
-                reason: NotWritableReason::NoSpace,
-            },
-            Some(libc::EROFS) => FileServiceRefusal::NotWritable {
-                reason: NotWritableReason::ReadOnlyFileSystem,
-            },
-            Some(libc::ETXTBSY) => FileServiceRefusal::NotWritable {
-                reason: NotWritableReason::HeldOpenByAnotherProgram,
-            },
-            Some(libc::EACCES | libc::EPERM) => FileServiceRefusal::NotWritable {
-                reason: NotWritableReason::NoWriteAccess,
-            },
-            _ => map_io_error_to_refusal(io::Error::from(write_error.kind())),
-        };
-    }
+    let not_writable_reason = match write_error.raw_os_error() {
+        Some(libc::ENOSPC | libc::EDQUOT) => Some(NotWritableReason::NoSpace),
+        Some(libc::EROFS) => Some(NotWritableReason::ReadOnlyFileSystem),
+        Some(libc::ETXTBSY) => Some(NotWritableReason::HeldOpenByAnotherProgram),
+        Some(libc::EACCES | libc::EPERM) => Some(NotWritableReason::NoWriteAccess),
+        _ => None,
+    };
     #[cfg(windows)]
-    {
-        return match write_error.raw_os_error() {
-            Some(112) => FileServiceRefusal::NotWritable {
-                reason: NotWritableReason::NoSpace,
-            },
-            Some(5) => FileServiceRefusal::NotWritable {
-                reason: NotWritableReason::NoWriteAccess,
-            },
-            Some(32 | 33) => FileServiceRefusal::NotWritable {
-                reason: NotWritableReason::HeldOpenByAnotherProgram,
-            },
-            _ => map_io_error_to_refusal(io::Error::from(write_error.kind())),
-        };
-    }
+    let not_writable_reason = match write_error.raw_os_error() {
+        Some(112) => Some(NotWritableReason::NoSpace),
+        Some(5) => Some(NotWritableReason::NoWriteAccess),
+        Some(32 | 33) => Some(NotWritableReason::HeldOpenByAnotherProgram),
+        _ => None,
+    };
     #[cfg(not(any(unix, windows)))]
-    {
-        map_io_error_to_refusal(io::Error::from(write_error.kind()))
+    let not_writable_reason: Option<NotWritableReason> = None;
+    match not_writable_reason {
+        Some(reason) => FileServiceRefusal::NotWritable { reason },
+        None => map_io_error_to_refusal(io::Error::from(write_error.kind())),
     }
 }
 
-fn is_no_space_error(io_error: &io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        matches!(io_error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
+/// Copy `byte_count` bytes from `source_file` at
+/// `source_start_byte_count` to `output_file` at
+/// `output_start_byte_count`.
+///
+/// # Errors
+/// The first seek, read or write failure, and
+/// [`io::ErrorKind::UnexpectedEof`] when the source ends first.
+pub(crate) fn copy_file_bytes(
+    source_file: &mut File,
+    source_start_byte_count: u64,
+    byte_count: u64,
+    output_file: &mut File,
+    output_start_byte_count: u64,
+) -> io::Result<()> {
+    source_file.seek(SeekFrom::Start(source_start_byte_count))?;
+    output_file.seek(SeekFrom::Start(output_start_byte_count))?;
+    let mut remaining_byte_count = byte_count;
+    let mut transfer_buffer = vec![0u8; 64 * 1024];
+    while remaining_byte_count > 0 {
+        let wanted_byte_count = transfer_buffer
+            .len()
+            .min(usize::try_from(remaining_byte_count).unwrap_or(usize::MAX));
+        let read_byte_count = source_file.read(&mut transfer_buffer[..wanted_byte_count])?;
+        if read_byte_count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the source ended inside a range",
+            ));
+        }
+        output_file.write_all(&transfer_buffer[..read_byte_count])?;
+        remaining_byte_count -= read_byte_count as u64;
     }
-    #[cfg(windows)]
-    {
-        io_error.raw_os_error() == Some(112)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = io_error;
-        false
-    }
+    Ok(())
 }
 
-/// Fill `output_file` from `old_file` bytes in the gaps and staging
-/// range bytes at their offsets, then set its length.
+/// Fill `output_file` with the new file: staging range bytes at their
+/// offsets, the old file's bytes in the gaps, zero bytes past the old
+/// length, then set its length to `file_length_bytes`.
 fn write_filled_content(
     old_file: &mut File,
     old_file_length_bytes: u64,
-    staging_file: &File,
+    staging_file: &mut File,
     written_ranges: &[WrittenRange],
     file_length_bytes: u64,
     output_file: &mut File,
 ) -> io::Result<()> {
-    let mut staging_reader = staging_file.try_clone()?;
     let mut staging_offset_byte_count: u64 = 0;
     let mut cursor_byte_count: u64 = 0;
     for written_range in written_ranges {
@@ -371,8 +435,8 @@ fn write_filled_content(
             cursor_byte_count,
             written_range.start_offset_byte_count,
         )?;
-        copy_range_bytes_at_offset(
-            &mut staging_reader,
+        copy_file_bytes(
+            staging_file,
             staging_offset_byte_count,
             written_range.byte_count,
             output_file,
@@ -391,6 +455,8 @@ fn write_filled_content(
     output_file.set_len(file_length_bytes)
 }
 
+/// Write the bytes from `gap_start_byte_count` to `gap_end_byte_count`:
+/// the old file's bytes below its length, and zero bytes past it.
 fn fill_gap_bytes(
     old_file: &mut File,
     old_file_length_bytes: u64,
@@ -398,85 +464,29 @@ fn fill_gap_bytes(
     gap_start_byte_count: u64,
     gap_end_byte_count: u64,
 ) -> io::Result<()> {
-    if gap_end_byte_count <= gap_start_byte_count {
-        return Ok(());
-    }
     let copied_old_end_byte_count = gap_end_byte_count.min(old_file_length_bytes);
     if copied_old_end_byte_count > gap_start_byte_count {
-        copy_range_bytes(
+        copy_file_bytes(
             old_file,
             gap_start_byte_count,
             copied_old_end_byte_count - gap_start_byte_count,
             output_file,
+            gap_start_byte_count,
         )?;
     }
     let zero_start_byte_count = gap_start_byte_count.max(old_file_length_bytes);
-    if gap_end_byte_count > zero_start_byte_count {
-        output_file.seek(SeekFrom::Start(zero_start_byte_count))?;
-        let mut remaining_byte_count = gap_end_byte_count - zero_start_byte_count;
-        let zero_bytes = [0u8; 8192];
-        while remaining_byte_count > 0 {
-            let chunk_byte_count =
-                usize::try_from(remaining_byte_count.min(zero_bytes.len() as u64))
-                    .unwrap_or(zero_bytes.len());
-            output_file.write_all(&zero_bytes[..chunk_byte_count])?;
-            remaining_byte_count -= chunk_byte_count as u64;
-        }
+    if gap_end_byte_count <= zero_start_byte_count {
+        return Ok(());
     }
-    Ok(())
-}
-
-fn copy_range_bytes(
-    source_file: &mut File,
-    source_start_byte_count: u64,
-    byte_count: u64,
-    output_file: &mut File,
-) -> io::Result<()> {
-    source_file.seek(SeekFrom::Start(source_start_byte_count))?;
-    output_file.seek(SeekFrom::Start(source_start_byte_count))?;
-    let mut remaining_byte_count = byte_count;
-    let mut transfer_buffer = [0u8; 64 * 1024];
+    output_file.seek(SeekFrom::Start(zero_start_byte_count))?;
+    let zero_bytes = vec![0u8; 64 * 1024];
+    let mut remaining_byte_count = gap_end_byte_count - zero_start_byte_count;
     while remaining_byte_count > 0 {
-        let wanted_byte_count =
-            usize::try_from(remaining_byte_count.min(transfer_buffer.len() as u64))
-                .unwrap_or(transfer_buffer.len());
-        let read_byte_count = source_file.read(&mut transfer_buffer[..wanted_byte_count])?;
-        if read_byte_count == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the source ended inside a range",
-            ));
-        }
-        output_file.write_all(&transfer_buffer[..read_byte_count])?;
-        remaining_byte_count -= read_byte_count as u64;
-    }
-    Ok(())
-}
-
-fn copy_range_bytes_at_offset(
-    source_file: &mut File,
-    source_start_byte_count: u64,
-    byte_count: u64,
-    output_file: &mut File,
-    output_start_byte_count: u64,
-) -> io::Result<()> {
-    source_file.seek(SeekFrom::Start(source_start_byte_count))?;
-    output_file.seek(SeekFrom::Start(output_start_byte_count))?;
-    let mut remaining_byte_count = byte_count;
-    let mut transfer_buffer = [0u8; 64 * 1024];
-    while remaining_byte_count > 0 {
-        let wanted_byte_count =
-            usize::try_from(remaining_byte_count.min(transfer_buffer.len() as u64))
-                .unwrap_or(transfer_buffer.len());
-        let read_byte_count = source_file.read(&mut transfer_buffer[..wanted_byte_count])?;
-        if read_byte_count == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the source ended inside a range",
-            ));
-        }
-        output_file.write_all(&transfer_buffer[..read_byte_count])?;
-        remaining_byte_count -= read_byte_count as u64;
+        let chunk_byte_count = zero_bytes
+            .len()
+            .min(usize::try_from(remaining_byte_count).unwrap_or(usize::MAX));
+        output_file.write_all(&zero_bytes[..chunk_byte_count])?;
+        remaining_byte_count -= chunk_byte_count as u64;
     }
     Ok(())
 }
@@ -498,11 +508,11 @@ fn receive_range_bytes(
         return ReceiveOutcome::StreamEnded;
     }
     let mut remaining_byte_count = total_byte_count;
-    let mut transfer_buffer = [0u8; 64 * 1024];
+    let mut transfer_buffer = vec![0u8; 64 * 1024];
     while remaining_byte_count > 0 {
-        let wanted_byte_count =
-            usize::try_from(remaining_byte_count.min(transfer_buffer.len() as u64))
-                .unwrap_or(transfer_buffer.len());
+        let wanted_byte_count = transfer_buffer
+            .len()
+            .min(usize::try_from(remaining_byte_count).unwrap_or(usize::MAX));
         match stream_socket.read(&mut transfer_buffer[..wanted_byte_count]) {
             Ok(0) => return ReceiveOutcome::StreamEnded,
             Ok(read_byte_count) => {
@@ -520,31 +530,23 @@ fn receive_range_bytes(
     ReceiveOutcome::Complete
 }
 
-fn refused_outcome(
-    refusal: FileServiceRefusal,
-    staging_path: Option<&PathBuf>,
-) -> WriteCallOutcome {
-    if let Some(staging_path) = staging_path {
-        let _ = std::fs::remove_file(staging_path);
-    }
+fn refused_write(refusal: FileServiceRefusal) -> WriteCallOutcome {
     WriteCallOutcome {
         outcome: CallServeOutcome::Refused(refusal),
         backup_path_to_delete_after_answer: None,
     }
 }
 
-fn stream_ended_outcome(staging_path: Option<&PathBuf>) -> WriteCallOutcome {
-    if let Some(staging_path) = staging_path {
-        let _ = std::fs::remove_file(staging_path);
-    }
+fn saved_write(new_version: String, backup_path: Option<PathBuf>) -> WriteCallOutcome {
     WriteCallOutcome {
-        outcome: CallServeOutcome::StreamEnded,
-        backup_path_to_delete_after_answer: None,
+        outcome: CallServeOutcome::Answered(FileServiceAnswer::Saved { new_version }),
+        backup_path_to_delete_after_answer: backup_path,
     }
 }
 
-/// Serve one `WriteSessionFile` call. The old file stays whole on
-/// every refusal and on every stream end before the commit.
+/// Serve one `WriteSessionFile` call. The old file stays whole on every
+/// refusal and on every stream end. The staging file is deleted before
+/// the call returns.
 pub(crate) fn serve_write_session_file_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
@@ -555,194 +557,192 @@ pub(crate) fn serve_write_session_file_call(
 ) -> WriteCallOutcome {
     let total_byte_count = match validate_written_ranges(written_ranges, file_length_bytes) {
         Ok(total_byte_count) => total_byte_count,
-        Err(refusal) => return refused_outcome(refusal, None),
+        Err(refusal) => return refused_write(refusal),
     };
     let Some(write_journal) = &write_context.write_journal else {
-        return refused_outcome(
-            FileServiceRefusal::IoError {
-                error_detail: "the write journal folder is not available".to_string(),
-            },
-            None,
-        );
+        return refused_write(FileServiceRefusal::IoError {
+            error_detail: "the write journal folder is not available".to_string(),
+        });
     };
-    if is_root_path_names(path_names) {
-        return refused_outcome(FileServiceRefusal::NotRegularFile, None);
-    }
-    let parent_names = parent_path_names(path_names);
-    let change_folder = match open_change_folder(&parent_names) {
-        Ok(change_folder) => change_folder,
-        Err(refusal) => return refused_outcome(refusal, None),
+    let change_target = match resolve_change_target(path_names) {
+        Ok(change_target) => change_target,
+        Err(refusal) => return refused_write(refusal),
     };
-    let Some(entry_name) = path_names.last().cloned() else {
-        return refused_outcome(FileServiceRefusal::NotRegularFile, None);
-    };
-    let entry_stat = match find_entry_in_change_folder(&change_folder, &entry_name) {
+    let entry_stat = match find_entry_in_change_folder(
+        &change_target.change_folder,
+        &change_target.entry_name,
+    ) {
         Ok(entry_stat) => entry_stat,
-        Err(refusal) => return refused_outcome(refusal, None),
+        Err(refusal) => return refused_write(refusal),
     };
     if entry_stat.entry_kind != FileEntryKind::RegularFile {
-        return refused_outcome(FileServiceRefusal::NotRegularFile, None);
+        return refused_write(FileServiceRefusal::NotRegularFile);
     }
-    let old_file_length_bytes = entry_stat.file_length_bytes;
-    let identity_key = entry_stat.identity_key.clone();
-    let (mut opened_file, opened_metadata) = match open_verified_regular_file_at(
-        &change_folder.folder,
-        &entry_name,
-        &identity_key,
+    if entry_stat.file_version != base_version {
+        return refused_write(FileServiceRefusal::Changed);
+    }
+    let (opened_file, _opened_metadata) = match open_verified_regular_file_at(
+        &change_target.change_folder.folder,
+        &change_target.entry_name,
+        &entry_stat.identity_key,
         FileOpenAccess::ReadWrite,
     ) {
         Ok(opened) => opened,
-        Err(refusal) => return refused_outcome(refusal, None),
+        Err(refusal) => return refused_write(refusal),
     };
-    let (opened_version, _) =
-        match version_and_length_of_opened_entry(&opened_file, &opened_metadata) {
-            Ok(version_and_length) => version_and_length,
-            Err(refusal) => return refused_outcome(refusal, None),
-        };
-    if opened_version != base_version {
-        return refused_outcome(FileServiceRefusal::Changed, None);
-    }
     let write_id = match write_journal.create_write_id() {
         Ok(write_id) => write_id,
         Err(id_error) => {
-            return refused_outcome(
-                FileServiceRefusal::IoError {
-                    error_detail: id_error.to_string(),
-                },
-                None,
-            )
+            return refused_write(FileServiceRefusal::IoError {
+                error_detail: id_error.to_string(),
+            })
         }
     };
     let staging_path = write_journal.resolve_staging_path(&write_id);
+    let staged_write = StagedWrite {
+        write_id,
+        staging_path,
+        written_ranges,
+        old_file_length_bytes: entry_stat.file_length_bytes,
+        file_length_bytes,
+    };
+    let write_outcome = receive_and_commit_staged_write(
+        write_context,
+        write_journal,
+        &change_target,
+        path_names,
+        &entry_stat.identity_key,
+        base_version,
+        &staged_write,
+        total_byte_count,
+        opened_file,
+        stream_socket,
+    );
+    let _ = std::fs::remove_file(&staged_write.staging_path);
+    write_outcome
+}
+
+/// The staged bytes of one write and the shape of the new file.
+struct StagedWrite<'call> {
+    write_id: String,
+    staging_path: PathBuf,
+    written_ranges: &'call [WrittenRange],
+    old_file_length_bytes: u64,
+    file_length_bytes: u64,
+}
+
+/// Receive the range bytes into the staging file, take the commit
+/// permit, look at the target again, and commit by replace or in
+/// place.
+#[allow(clippy::too_many_arguments)]
+fn receive_and_commit_staged_write(
+    write_context: &FileServiceWriteContext,
+    write_journal: &WriteJournal,
+    change_target: &ChangeTarget,
+    path_names: &[String],
+    identity_key: &str,
+    base_version: &str,
+    staged_write: &StagedWrite<'_>,
+    total_byte_count: u64,
+    mut opened_file: File,
+    stream_socket: &mut StreamSocket,
+) -> WriteCallOutcome {
     let mut staging_file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&staging_path)
+        .open(&staged_write.staging_path)
     {
         Ok(staging_file) => staging_file,
-        Err(create_error) => {
-            return refused_outcome(map_write_io_error(&create_error), Some(&staging_path))
-        }
+        Err(create_error) => return refused_write(map_write_io_error(&create_error)),
     };
     match receive_range_bytes(stream_socket, &mut staging_file, total_byte_count) {
         ReceiveOutcome::Complete => {}
-        ReceiveOutcome::StreamEnded => return stream_ended_outcome(Some(&staging_path)),
+        ReceiveOutcome::StreamEnded => {
+            return WriteCallOutcome {
+                outcome: CallServeOutcome::StreamEnded,
+                backup_path_to_delete_after_answer: None,
+            }
+        }
         ReceiveOutcome::Failed(receive_error) => {
-            if is_no_space_error(&receive_error) {
-                return refused_outcome(
-                    FileServiceRefusal::NotWritable {
-                        reason: NotWritableReason::NoSpace,
-                    },
-                    Some(&staging_path),
-                );
-            }
-            return refused_outcome(map_write_io_error(&receive_error), Some(&staging_path));
+            return refused_write(map_write_io_error(&receive_error))
         }
     }
-    let Some(commit_permit) = write_context
-        .commit_gate
-        .start_commit(std::slice::from_ref(&identity_key))
-    else {
-        return stream_ended_outcome(Some(&staging_path));
-    };
-    let _commit_permit = commit_permit;
-    let current_version = match file_version_of_opened_file(&opened_file) {
-        Ok(version) => version,
-        Err(refusal) => return refused_outcome(refusal, Some(&staging_path)),
-    };
-    if current_version != base_version {
-        return refused_outcome(FileServiceRefusal::Changed, Some(&staging_path));
-    }
-    let current_entry_stat = match find_entry_in_change_folder(&change_folder, &entry_name) {
-        Ok(entry_stat) => entry_stat,
-        Err(refusal) => {
-            let refusal = if refusal == FileServiceRefusal::NotFound {
-                FileServiceRefusal::Changed
-            } else {
-                refusal
-            };
-            return refused_outcome(refusal, Some(&staging_path));
-        }
-    };
-    if current_entry_stat.identity_key != identity_key {
-        return refused_outcome(FileServiceRefusal::Changed, Some(&staging_path));
-    }
-    let has_multiple_links = file_has_multiple_links(&opened_file);
     drop(staging_file);
-    if !has_multiple_links {
-        let replace_outcome = try_replace_commit(
+    let Some(_commit_permit) = write_context
+        .commit_gate
+        .start_commit(&[identity_key.to_string()])
+    else {
+        return WriteCallOutcome {
+            outcome: CallServeOutcome::StreamEnded,
+            backup_path_to_delete_after_answer: None,
+        };
+    };
+    if let Err(refusal) = verify_entry_unchanged(
+        &change_target.change_folder,
+        &change_target.entry_name,
+        identity_key,
+        Some(base_version),
+    ) {
+        return refused_write(refusal);
+    }
+    let link_count = match count_file_links(&opened_file) {
+        Ok(link_count) => link_count,
+        Err(refusal) => return refused_write(refusal),
+    };
+    if link_count == 1 {
+        match try_replace_commit(
             write_journal,
-            &change_folder,
+            change_target,
             path_names,
-            &entry_name,
-            &identity_key,
+            identity_key,
             base_version,
-            old_file_length_bytes,
-            &staging_path,
-            &write_id,
-            written_ranges,
-            file_length_bytes,
+            staged_write,
             opened_file,
-        );
-        match replace_outcome {
-            ReplaceOutcome::Replaced(new_version) => {
-                let _ = std::fs::remove_file(&staging_path);
-                return WriteCallOutcome {
-                    outcome: CallServeOutcome::Answered(FileServiceAnswer::Saved { new_version }),
-                    backup_path_to_delete_after_answer: None,
-                };
-            }
-            ReplaceOutcome::Refused(refusal) => {
-                return refused_outcome(refusal, Some(&staging_path));
-            }
-            ReplaceOutcome::FallBackToInPlace(reopened_file) => {
-                opened_file = reopened_file;
-            }
+        ) {
+            ReplaceOutcome::Replaced(new_version) => return saved_write(new_version, None),
+            ReplaceOutcome::Refused(refusal) => return refused_write(refusal),
+            ReplaceOutcome::FallBackToInPlace(reopened_file) => opened_file = reopened_file,
         }
     }
     match commit_in_place(
         write_journal,
-        &change_folder,
         path_names,
-        &entry_name,
-        &identity_key,
-        old_file_length_bytes,
-        &staging_path,
-        &write_id,
-        written_ranges,
-        file_length_bytes,
+        identity_key,
+        staged_write,
         &mut opened_file,
     ) {
-        Ok((new_version, backup_path)) => {
-            let _ = std::fs::remove_file(&staging_path);
-            WriteCallOutcome {
-                outcome: CallServeOutcome::Answered(FileServiceAnswer::Saved { new_version }),
-                backup_path_to_delete_after_answer: Some(backup_path),
-            }
-        }
-        Err(refusal) => refused_outcome(refusal, Some(&staging_path)),
+        Ok((new_version, backup_path)) => saved_write(new_version, Some(backup_path)),
+        Err(refusal) => refused_write(refusal),
     }
 }
 
 enum ReplaceOutcome {
+    /// The new file stands at the name. Carries its version.
     Replaced(String),
+    /// The write ends with the carried refusal. The old file stands.
     Refused(FileServiceRefusal),
     /// The caller writes in place on the carried handle. On Windows
     /// the carried handle is a fresh no-follow open of the target.
     FallBackToInPlace(File),
 }
 
+/// The number of names the open file holds.
+///
+/// # Errors
+/// The mapped refusal of a failed stat.
 #[cfg(unix)]
-fn file_has_multiple_links(opened_file: &File) -> bool {
+fn count_file_links(opened_file: &File) -> Result<u64, FileServiceRefusal> {
     use std::os::unix::fs::MetadataExt;
-    match opened_file.metadata() {
-        Ok(metadata) => metadata.nlink() > 1,
-        Err(_) => false,
-    }
+    let metadata = opened_file.metadata().map_err(map_io_error_to_refusal)?;
+    Ok(metadata.nlink())
 }
 
+/// The number of names the open file holds.
+///
+/// # Errors
+/// The mapped refusal of a failed stat.
 #[cfg(windows)]
-fn file_has_multiple_links(opened_file: &File) -> bool {
+fn count_file_links(opened_file: &File) -> Result<u64, FileServiceRefusal> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
@@ -758,34 +758,96 @@ fn file_has_multiple_links(opened_file: &File) -> bool {
             std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
         )
     };
-    is_read != 0 && standard_info.NumberOfLinks > 1
+    if is_read == 0 {
+        return Err(map_io_error_to_refusal(io::Error::last_os_error()));
+    }
+    Ok(u64::from(standard_info.NumberOfLinks))
 }
 
+/// The number of names the open file holds.
+///
+/// # Errors
+/// [`FileServiceRefusal::IoError`] on this platform.
 #[cfg(not(any(unix, windows)))]
-fn file_has_multiple_links(_opened_file: &File) -> bool {
-    false
+fn count_file_links(_opened_file: &File) -> Result<u64, FileServiceRefusal> {
+    Err(FileServiceRefusal::IoError {
+        error_detail: "no link count on this platform".to_string(),
+    })
 }
 
+/// Remove the temporary entry of an abandoned replace. The journal
+/// record goes only once the temporary entry is gone, so that the next
+/// router start removes a temporary entry this call could not.
+fn abandon_temporary_entry(
+    write_journal: &WriteJournal,
+    write_id: &str,
+    change_folder: &ChangeFolder,
+    temporary_entry_name: &str,
+) {
+    if remove_entry_in_change_folder(change_folder, temporary_entry_name).is_ok() {
+        let _ = write_journal.delete_write_record(write_id);
+    }
+}
+
+/// Open the change folder again with read access, for a folder sync.
+/// `None` when the folder cannot be opened for reading.
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
+fn open_folder_for_sync(change_folder: &ChangeFolder) -> Option<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: the folder handle is open and the name is a NUL-ended
+    // literal.
+    let folder_descriptor = unsafe {
+        libc::openat(
+            change_folder.folder.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if folder_descriptor < 0 {
+        return None;
+    }
+    // SAFETY: the descriptor is a new owned descriptor.
+    Some(unsafe { File::from_raw_fd(folder_descriptor) })
+}
+
+/// Commit one write by writing the whole new file under a temporary
+/// name beside the target and renaming it over the target.
+///
+/// The temporary entry is `.<name>.koshi-save-<write id>`, mode 0600
+/// at creation, then the target's mode, group and extended attributes.
+/// The commit writes the journal record first, syncs the new file,
+/// looks at the target again, renames, then syncs the folder.
+///
+/// Falls back to in place when the folder cannot be opened for a sync,
+/// the record or the temporary entry cannot be made, the owner differs,
+/// or the metadata copy, the content copy or the rename fails.
+#[cfg(unix)]
 fn try_replace_commit(
     write_journal: &WriteJournal,
-    change_folder: &ChangeFolder,
-    target_path_names: &[String],
-    entry_name: &str,
+    change_target: &ChangeTarget,
+    path_names: &[String],
     identity_key: &str,
     base_version: &str,
-    old_file_length_bytes: u64,
-    staging_path: &std::path::Path,
-    write_id: &str,
-    written_ranges: &[WrittenRange],
-    file_length_bytes: u64,
+    staged_write: &StagedWrite<'_>,
     mut opened_file: File,
 ) -> ReplaceOutcome {
     use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
+    let change_folder = &change_target.change_folder;
+    let entry_name = change_target.entry_name.as_str();
+    let write_id = staged_write.write_id.as_str();
+    let Some(folder_sync_file) = open_folder_for_sync(change_folder) else {
+        return ReplaceOutcome::FallBackToInPlace(opened_file);
+    };
     let temporary_entry_name = format!(".{entry_name}.koshi-save-{write_id}");
+    let (Some(temporary_c_string), Some(entry_c_string)) = (
+        c_string_for_entry_name(&temporary_entry_name),
+        c_string_for_entry_name(entry_name),
+    ) else {
+        return ReplaceOutcome::FallBackToInPlace(opened_file);
+    };
     let record_step = JournaledWriteStep::Replacing {
-        target_path_names: target_path_names.to_vec(),
+        target_path_names: path_names.to_vec(),
         temporary_entry_name: temporary_entry_name.clone(),
         replaced_backup_entry_name: None,
     };
@@ -795,13 +857,6 @@ fn try_replace_commit(
     {
         return ReplaceOutcome::FallBackToInPlace(opened_file);
     }
-    let temporary_c_string = match c_string_for_entry_name(&temporary_entry_name) {
-        Some(c_string) => c_string,
-        None => {
-            let _ = write_journal.delete_write_record(write_id);
-            return ReplaceOutcome::FallBackToInPlace(opened_file);
-        }
-    };
     // SAFETY: the folder handle is open, the name bytes end at the
     // string NUL, and the mode argument applies to the creation.
     let temporary_descriptor = unsafe {
@@ -809,91 +864,59 @@ fn try_replace_commit(
             change_folder.folder.as_raw_fd(),
             temporary_c_string.as_ptr(),
             libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
+            0o600 as libc::c_uint,
         )
     };
     if temporary_descriptor < 0 {
         let create_error = io::Error::last_os_error();
         let _ = write_journal.delete_write_record(write_id);
-        return match create_error.raw_os_error() {
-            Some(libc::EACCES | libc::EPERM | libc::ENAMETOOLONG) => {
-                ReplaceOutcome::FallBackToInPlace(opened_file)
-            }
-            Some(libc::EROFS) => ReplaceOutcome::Refused(FileServiceRefusal::NotWritable {
+        if create_error.raw_os_error() == Some(libc::EROFS) {
+            return ReplaceOutcome::Refused(FileServiceRefusal::NotWritable {
                 reason: NotWritableReason::ReadOnlyFileSystem,
-            }),
-            Some(libc::ENOSPC | libc::EDQUOT) => {
-                ReplaceOutcome::Refused(FileServiceRefusal::NotWritable {
-                    reason: NotWritableReason::NoSpace,
-                })
-            }
-            _ => ReplaceOutcome::FallBackToInPlace(opened_file),
-        };
+            });
+        }
+        return ReplaceOutcome::FallBackToInPlace(opened_file);
     }
     // SAFETY: the descriptor is a new owned descriptor.
     let mut temporary_file = unsafe { File::from_raw_fd(temporary_descriptor) };
-    macro_rules! abandon_replace {
-        () => {{
-            remove_entry_in_change_folder(change_folder, &temporary_entry_name);
-            let _ = write_journal.delete_write_record(write_id);
-            return ReplaceOutcome::FallBackToInPlace(opened_file);
-        }};
-    }
-    use std::os::unix::fs::MetadataExt;
-    let target_metadata = match opened_file.metadata() {
-        Ok(metadata) => metadata,
-        Err(_) => {
-            abandon_replace!()
+    let build_result = (|| -> io::Result<bool> {
+        let target_metadata = opened_file.metadata()?;
+        if temporary_file.metadata()?.uid() != target_metadata.uid() {
+            return Ok(false);
         }
-    };
-    let temporary_metadata = match temporary_file.metadata() {
-        Ok(metadata) => metadata,
-        Err(_) => {
-            abandon_replace!()
-        }
-    };
-    if temporary_metadata.uid() != target_metadata.uid() {
-        abandon_replace!();
+        copy_target_metadata_unix(&opened_file, &mut temporary_file, &target_metadata)?;
+        let mut staging_file = File::open(&staged_write.staging_path)?;
+        write_filled_content(
+            &mut opened_file,
+            staged_write.old_file_length_bytes,
+            &mut staging_file,
+            staged_write.written_ranges,
+            staged_write.file_length_bytes,
+            &mut temporary_file,
+        )?;
+        temporary_file.sync_all()?;
+        Ok(true)
+    })();
+    if !matches!(build_result, Ok(true)) {
+        abandon_temporary_entry(
+            write_journal,
+            write_id,
+            change_folder,
+            &temporary_entry_name,
+        );
+        return ReplaceOutcome::FallBackToInPlace(opened_file);
     }
-    if copy_target_metadata_unix(&opened_file, &mut temporary_file, &target_metadata).is_err() {
-        abandon_replace!();
-    }
-    let staging_file = match File::open(staging_path) {
-        Ok(staging_file) => staging_file,
-        Err(_) => {
-            abandon_replace!()
-        }
-    };
-    if write_filled_content(
-        &mut opened_file,
-        old_file_length_bytes,
-        &staging_file,
-        written_ranges,
-        file_length_bytes,
-        &mut temporary_file,
-    )
-    .is_err()
+    if let Err(refusal) =
+        verify_entry_unchanged(change_folder, entry_name, identity_key, Some(base_version))
     {
-        abandon_replace!();
+        abandon_temporary_entry(
+            write_journal,
+            write_id,
+            change_folder,
+            &temporary_entry_name,
+        );
+        return ReplaceOutcome::Refused(refusal);
     }
-    if temporary_file.sync_all().is_err() {
-        abandon_replace!();
-    }
-    let current_stat = match find_entry_in_change_folder(change_folder, entry_name) {
-        Ok(entry_stat) => entry_stat,
-        Err(_) => {
-            abandon_replace!()
-        }
-    };
-    if current_stat.identity_key != identity_key || current_stat.file_version != base_version {
-        abandon_replace!();
-    }
-    let entry_c_string = match c_string_for_entry_name(entry_name) {
-        Some(c_string) => c_string,
-        None => {
-            abandon_replace!()
-        }
-    };
     // SAFETY: the folder handle is open and both names end at a NUL.
     let rename_result = unsafe {
         libc::renameat(
@@ -904,20 +927,22 @@ fn try_replace_commit(
         )
     };
     if rename_result != 0 {
-        abandon_replace!();
+        abandon_temporary_entry(
+            write_journal,
+            write_id,
+            change_folder,
+            &temporary_entry_name,
+        );
+        return ReplaceOutcome::FallBackToInPlace(opened_file);
     }
-    let _ = change_folder.folder.sync_all();
-    let new_version = match file_version_of_opened_file(&temporary_file) {
-        Ok(new_version) => new_version,
-        Err(_) => {
-            let _ = write_journal.delete_write_record(write_id);
-            return ReplaceOutcome::Refused(FileServiceRefusal::IoError {
-                error_detail: "the replaced file version cannot be read".to_string(),
-            });
-        }
-    };
+    if let Err(sync_error) = folder_sync_file.sync_all() {
+        tracing::warn!(%sync_error, "the folder of a replaced file did not sync");
+    }
     let _ = write_journal.delete_write_record(write_id);
-    ReplaceOutcome::Replaced(new_version)
+    match file_version_of_opened_file(&temporary_file) {
+        Ok(new_version) => ReplaceOutcome::Replaced(new_version),
+        Err(refusal) => ReplaceOutcome::Refused(refusal),
+    }
 }
 
 #[cfg(all(unix, target_os = "linux"))]
@@ -947,12 +972,14 @@ fn copy_target_metadata_unix(
             return Err(io::Error::last_os_error());
         }
     }
-    let list_buffer_size =
-        unsafe { libc::flistxattr(temporary_file.as_raw_fd(), std::ptr::null_mut(), 0) };
+    // SAFETY: the target handle is open. A null buffer of size 0 asks
+    // for the size of the name list only.
     let target_list_size =
         unsafe { libc::flistxattr(target_file.as_raw_fd(), std::ptr::null_mut(), 0) };
     if target_list_size > 0 {
         let mut name_bytes = vec![0u8; target_list_size as usize];
+        // SAFETY: the target handle is open and the buffer is writable
+        // storage of the given size.
         let listed_count = unsafe {
             libc::flistxattr(
                 target_file.as_raw_fd(),
@@ -970,6 +997,8 @@ fn copy_target_metadata_unix(
             }
             let name_c_string = std::ffi::CString::new(name_chunk)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            // SAFETY: the target handle is open, the name ends at a NUL,
+            // and a null buffer of size 0 asks for the value size only.
             let value_size = unsafe {
                 libc::fgetxattr(
                     target_file.as_raw_fd(),
@@ -982,6 +1011,8 @@ fn copy_target_metadata_unix(
                 continue;
             }
             let mut value_bytes = vec![0u8; value_size as usize];
+            // SAFETY: the target handle is open, the name ends at a NUL,
+            // and the buffer is writable storage of the given size.
             let read_size = unsafe {
                 libc::fgetxattr(
                     target_file.as_raw_fd(),
@@ -1009,7 +1040,6 @@ fn copy_target_metadata_unix(
             }
         }
     }
-    let _ = list_buffer_size;
     Ok(())
 }
 
@@ -1060,36 +1090,44 @@ fn copy_target_metadata_unix(
     Ok(())
 }
 
-/// Remove one entry by name from a change folder. A missing entry
-/// is an error the caller reads from the returned error.
-pub(crate) fn remove_entry_in_change_folder(change_folder: &ChangeFolder, entry_name: &str) {
+/// Remove one non-folder entry by name from a change folder.
+///
+/// # Errors
+/// The refusal of the failed removal.
+pub(crate) fn remove_entry_in_change_folder(
+    change_folder: &ChangeFolder,
+    entry_name: &str,
+) -> Result<(), FileServiceRefusal> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
-        if let Some(entry_c_string) = c_string_for_entry_name(entry_name) {
-            // SAFETY: the folder handle is open and the name ends at a NUL.
-            unsafe {
-                libc::unlinkat(change_folder.folder.as_raw_fd(), entry_c_string.as_ptr(), 0);
-            }
+        let entry_c_string =
+            c_string_for_entry_name(entry_name).ok_or(FileServiceRefusal::InvalidName)?;
+        // SAFETY: the folder handle is open and the name ends at a NUL.
+        let unlink_result =
+            unsafe { libc::unlinkat(change_folder.folder.as_raw_fd(), entry_c_string.as_ptr(), 0) };
+        if unlink_result != 0 {
+            return Err(map_unix_change_error(&io::Error::last_os_error()));
         }
+        Ok(())
     }
     #[cfg(windows)]
     {
-        if windows_posix_delete_entry(&change_folder.folder, entry_name).is_err() {
-            let _ = std::fs::remove_file(entry_name);
-        }
+        windows_delete_entry(&change_folder.folder, entry_name)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (change_folder, entry_name);
+        Err(FileServiceRefusal::IoError {
+            error_detail: "no entry removal on this platform".to_string(),
+        })
     }
 }
 
+/// Delete one entry by name with POSIX semantics: the name goes at
+/// once, even while another handle holds the entry open.
 #[cfg(windows)]
-fn windows_posix_delete_entry(
-    parent_folder: &File,
-    entry_name: &str,
-) -> Result<(), FileServiceRefusal> {
+fn windows_delete_entry(parent_folder: &File, entry_name: &str) -> Result<(), FileServiceRefusal> {
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
     let opened_file = open_relative_to_folder(
         parent_folder,
@@ -1097,68 +1135,85 @@ fn windows_posix_delete_entry(
         false,
         DELETE | FILE_READ_ATTRIBUTES,
     )?;
-    set_posix_delete_on_opened_file(&opened_file)
+    mark_opened_file_for_delete(&opened_file)
+        .map_err(|delete_error| map_windows_delete_error(&delete_error))
 }
 
+/// Map one failed Windows delete to its refusal. Error 145
+/// (`ERROR_DIR_NOT_EMPTY`) answers `NotEmpty`.
 #[cfg(windows)]
-fn set_posix_delete_on_opened_file(opened_file: &File) -> Result<(), FileServiceRefusal> {
+fn map_windows_delete_error(delete_error: &io::Error) -> FileServiceRefusal {
+    match delete_error.raw_os_error() {
+        Some(145) => FileServiceRefusal::NotEmpty,
+        Some(5) => FileServiceRefusal::PermissionDenied,
+        Some(32 | 33) => FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::HeldOpenByAnotherProgram,
+        },
+        _ => FileServiceRefusal::IoError {
+            error_detail: delete_error.to_string(),
+        },
+    }
+}
+
+/// Mark the entry an open handle holds for delete. The mark is a POSIX
+/// delete through `FileDispositionInfoEx`: the name goes at once. If the
+/// file system holds no `FileDispositionInfoEx`, such as FAT32 and
+/// exFAT, the mark is a plain delete through `FileDispositionInfo`: the
+/// name goes when the last handle on the entry closes.
+///
+/// # Errors
+/// The operating system error of `SetFileInformationByHandle`.
+#[cfg(windows)]
+fn mark_opened_file_for_delete(opened_file: &File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfoEx, SetFileInformationByHandle, FILE_DISPOSITION_FLAG_DELETE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
+        FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+        FILE_DISPOSITION_INFO_EX,
     };
-    let disposition_info = FILE_DISPOSITION_INFO_EX {
+    let posix_disposition_info = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
     // SAFETY: the handle is open and the info block has the given size.
-    let set_result = unsafe {
+    let posix_set_result = unsafe {
         SetFileInformationByHandle(
             opened_file.as_raw_handle(),
             FileDispositionInfoEx,
-            (&raw const disposition_info).cast(),
+            (&raw const posix_disposition_info).cast(),
             std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
         )
     };
-    if set_result == 0 {
-        return Err(FileServiceRefusal::IoError {
-            error_detail: io::Error::last_os_error().to_string(),
-        });
+    if posix_set_result != 0 {
+        return Ok(());
+    }
+    let posix_error = io::Error::last_os_error();
+    if !is_information_class_unsupported(&posix_error) {
+        return Err(posix_error);
+    }
+    let plain_disposition_info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: the handle is open and the info block has the given size.
+    let plain_set_result = unsafe {
+        SetFileInformationByHandle(
+            opened_file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const plain_disposition_info).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if plain_set_result == 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-#[cfg(windows)]
-fn windows_final_path_of_file(opened_file: &File) -> Result<String, FileServiceRefusal> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
-    };
-    let mut path_buffer = vec![0u16; 1024];
-    loop {
-        // SAFETY: the handle is open and the buffer is writable storage.
-        let written_count = unsafe {
-            GetFinalPathNameByHandleW(
-                opened_file.as_raw_handle(),
-                path_buffer.as_mut_ptr(),
-                path_buffer.len() as u32,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
-            )
-        };
-        if written_count == 0 {
-            return Err(FileServiceRefusal::IoError {
-                error_detail: io::Error::last_os_error().to_string(),
-            });
-        }
-        if (written_count as usize) < path_buffer.len() {
-            path_buffer.truncate(written_count as usize);
-            return String::from_utf16(&path_buffer).map_err(|_| FileServiceRefusal::IoError {
-                error_detail: "the final path is malformed".to_string(),
-            });
-        }
-        path_buffer.resize(written_count as usize + 2, 0);
-    }
-}
-
+/// Rename the entry `source_file` holds to `destination_name` inside
+/// `destination_folder` through `FileRenameInformationEx` with POSIX
+/// semantics. If the file system holds no such rename, such as FAT32
+/// and exFAT, `FileRenameInformation` runs. `replace_if_exists`
+/// replaces a standing destination.
+///
+/// # Errors
+/// The NTSTATUS of the failed rename.
 #[cfg(windows)]
 fn windows_rename_relative(
     destination_folder: &File,
@@ -1168,8 +1223,12 @@ fn windows_rename_relative(
 ) -> Result<(), i32> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Wdk::Storage::FileSystem::{
-        FileRenameInformationEx, NtSetInformationFile, FILE_RENAME_INFORMATION,
-        FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
+        FileRenameInformation, FileRenameInformationEx, NtSetInformationFile,
+        FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
+    };
+    use windows_sys::Win32::Foundation::{
+        STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
+        STATUS_NOT_SUPPORTED,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     let destination_wide_characters: Vec<u16> = destination_name.encode_utf16().collect();
@@ -1185,13 +1244,6 @@ fn windows_rename_relative(
             information_words.len() * 8,
         )
     };
-    let flags: u32 = FILE_RENAME_POSIX_SEMANTICS
-        | if replace_if_exists {
-            FILE_RENAME_REPLACE_IF_EXISTS
-        } else {
-            0
-        };
-    information_bytes[0..4].copy_from_slice(&flags.to_ne_bytes());
     let root_offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, RootDirectory);
     information_bytes[root_offset..root_offset + 8]
         .copy_from_slice(&(destination_folder.as_raw_handle() as usize).to_ne_bytes());
@@ -1203,9 +1255,16 @@ fn windows_rename_relative(
         information_bytes[name_offset + character_index * 2..name_offset + character_index * 2 + 2]
             .copy_from_slice(&wide_character.to_ne_bytes());
     }
+    let posix_flags: u32 = FILE_RENAME_POSIX_SEMANTICS
+        | if replace_if_exists {
+            FILE_RENAME_REPLACE_IF_EXISTS
+        } else {
+            0
+        };
+    information_bytes[0..4].copy_from_slice(&posix_flags.to_ne_bytes());
     let mut io_status_block = IO_STATUS_BLOCK::default();
     // SAFETY: the source handle is open, and the info block holds the header and the name.
-    let set_status = unsafe {
+    let posix_status = unsafe {
         NtSetInformationFile(
             source_file.as_raw_handle(),
             &raw mut io_status_block,
@@ -1214,11 +1273,33 @@ fn windows_rename_relative(
             FileRenameInformationEx,
         )
     };
-    if set_status < 0 {
-        Err(set_status)
-    } else {
-        Ok(())
+    if posix_status >= 0 {
+        return Ok(());
     }
+    if !matches!(
+        posix_status,
+        STATUS_INVALID_PARAMETER
+            | STATUS_NOT_SUPPORTED
+            | STATUS_INVALID_INFO_CLASS
+            | STATUS_INVALID_DEVICE_REQUEST
+    ) {
+        return Err(posix_status);
+    }
+    information_bytes[0..4].copy_from_slice(&u32::from(replace_if_exists).to_ne_bytes());
+    // SAFETY: the source handle is open, and the info block holds the header and the name.
+    let plain_status = unsafe {
+        NtSetInformationFile(
+            source_file.as_raw_handle(),
+            &raw mut io_status_block,
+            information_words.as_ptr().cast(),
+            (information_words.len() * 8) as u32,
+            FileRenameInformation,
+        )
+    };
+    if plain_status < 0 {
+        return Err(plain_status);
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1292,15 +1373,33 @@ fn read_windows_owner(opened_file: &File) -> Option<WindowsOwner> {
     Some(owner)
 }
 
+/// Rename `from_name` to `to_name` inside one folder, with no replace.
+///
+/// # Errors
+/// The NTSTATUS of the failed open or rename.
 #[cfg(windows)]
-fn reopen_target_for_in_place(
-    change_folder: &ChangeFolder,
-    entry_name: &str,
-    identity_key: &str,
-) -> ReplaceOutcome {
+pub(crate) fn rename_entry_in_change_folder_windows(
+    parent_folder: &File,
+    from_name: &str,
+    to_name: &str,
+) -> Result<(), i32> {
+    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+    let source_file = open_relative_with_disposition(
+        parent_folder,
+        from_name,
+        false,
+        DELETE | FILE_READ_ATTRIBUTES,
+        FILE_OPEN,
+    )?;
+    windows_rename_relative(parent_folder, &source_file, to_name, false)
+}
+
+#[cfg(windows)]
+fn reopen_target_for_in_place(change_target: &ChangeTarget, identity_key: &str) -> ReplaceOutcome {
     match open_verified_regular_file_at(
-        &change_folder.folder,
-        entry_name,
+        &change_target.change_folder.folder,
+        &change_target.entry_name,
         identity_key,
         FileOpenAccess::ReadWrite,
     ) {
@@ -1309,30 +1408,35 @@ fn reopen_target_for_in_place(
     }
 }
 
+/// Commit one write by writing the whole new file under a temporary
+/// name beside the target and swapping it in with `ReplaceFileW`,
+/// which keeps the target's identity, attributes and named streams and
+/// moves the old file to `.<name>.koshi-replaced-<write id>`.
+///
+/// Falls back to in place when the record or the temporary entry
+/// cannot be made, the owner differs, the content copy fails, or
+/// `ReplaceFileW` answers a sharing or access error.
 #[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
 fn try_replace_commit(
     write_journal: &WriteJournal,
-    change_folder: &ChangeFolder,
-    target_path_names: &[String],
-    entry_name: &str,
+    change_target: &ChangeTarget,
+    path_names: &[String],
     identity_key: &str,
     base_version: &str,
-    old_file_length_bytes: u64,
-    staging_path: &std::path::Path,
-    write_id: &str,
-    written_ranges: &[WrittenRange],
-    file_length_bytes: u64,
+    staged_write: &StagedWrite<'_>,
     mut opened_file: File,
 ) -> ReplaceOutcome {
     use windows_sys::Wdk::Storage::FileSystem::FILE_CREATE;
     use windows_sys::Win32::Storage::FileSystem::{
         ReplaceFileW, DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
     };
+    let change_folder = &change_target.change_folder;
+    let entry_name = change_target.entry_name.as_str();
+    let write_id = staged_write.write_id.as_str();
     let temporary_entry_name = format!(".{entry_name}.koshi-save-{write_id}");
     let backup_entry_name = format!(".{entry_name}.koshi-replaced-{write_id}");
     let record_step = JournaledWriteStep::Replacing {
-        target_path_names: target_path_names.to_vec(),
+        target_path_names: path_names.to_vec(),
         temporary_entry_name: temporary_entry_name.clone(),
         replaced_backup_entry_name: Some(backup_entry_name.clone()),
     };
@@ -1355,67 +1459,65 @@ fn try_replace_commit(
             return ReplaceOutcome::FallBackToInPlace(opened_file);
         }
     };
-    if !windows_owner_sids_equal(&opened_file, &temporary_file) {
-        let _ = windows_posix_delete_entry(&change_folder.folder, &temporary_entry_name);
-        let _ = write_journal.delete_write_record(write_id);
-        return ReplaceOutcome::FallBackToInPlace(opened_file);
-    }
-    let staging_file = match File::open(staging_path) {
-        Ok(staging_file) => staging_file,
-        Err(_) => {
-            let _ = windows_posix_delete_entry(&change_folder.folder, &temporary_entry_name);
-            let _ = write_journal.delete_write_record(write_id);
-            return ReplaceOutcome::FallBackToInPlace(opened_file);
+    let build_result = (|| -> io::Result<bool> {
+        if !windows_owner_sids_equal(&opened_file, &temporary_file) {
+            return Ok(false);
         }
-    };
-    if write_filled_content(
-        &mut opened_file,
-        old_file_length_bytes,
-        &staging_file,
-        written_ranges,
-        file_length_bytes,
-        &mut temporary_file,
-    )
-    .is_err()
-        || temporary_file.sync_all().is_err()
-    {
-        let _ = windows_posix_delete_entry(&change_folder.folder, &temporary_entry_name);
-        let _ = write_journal.delete_write_record(write_id);
+        let mut staging_file = File::open(&staged_write.staging_path)?;
+        write_filled_content(
+            &mut opened_file,
+            staged_write.old_file_length_bytes,
+            &mut staging_file,
+            staged_write.written_ranges,
+            staged_write.file_length_bytes,
+            &mut temporary_file,
+        )?;
+        temporary_file.sync_all()?;
+        Ok(true)
+    })();
+    drop(temporary_file);
+    if !matches!(build_result, Ok(true)) {
+        abandon_temporary_entry(
+            write_journal,
+            write_id,
+            change_folder,
+            &temporary_entry_name,
+        );
         return ReplaceOutcome::FallBackToInPlace(opened_file);
     }
-    drop(temporary_file);
     drop(opened_file);
-    let target_still_current = open_relative_to_folder(
-        &change_folder.folder,
-        entry_name,
-        false,
-        windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES,
-    )
-    .and_then(|current_file| windows_entry_stat_of_file(&current_file))
-    .map(|current_stat| {
-        current_stat.identity_key == identity_key && current_stat.file_version == base_version
-    })
-    .unwrap_or(false);
-    if !target_still_current {
-        let _ = windows_posix_delete_entry(&change_folder.folder, &temporary_entry_name);
-        let _ = write_journal.delete_write_record(write_id);
-        return ReplaceOutcome::Refused(FileServiceRefusal::Changed);
+    if let Err(refusal) =
+        verify_entry_unchanged(change_folder, entry_name, identity_key, Some(base_version))
+    {
+        abandon_temporary_entry(
+            write_journal,
+            write_id,
+            change_folder,
+            &temporary_entry_name,
+        );
+        return ReplaceOutcome::Refused(refusal);
     }
     let folder_final_path = match windows_final_path_of_file(&change_folder.folder) {
         Ok(final_path) => final_path.trim_end_matches('\\').to_string(),
         Err(_) => {
-            let _ = windows_posix_delete_entry(&change_folder.folder, &temporary_entry_name);
-            let _ = write_journal.delete_write_record(write_id);
-            return reopen_target_for_in_place(change_folder, entry_name, identity_key);
+            abandon_temporary_entry(
+                write_journal,
+                write_id,
+                change_folder,
+                &temporary_entry_name,
+            );
+            return reopen_target_for_in_place(change_target, identity_key);
         }
     };
-    let target_full_path = format!("{folder_final_path}\\{entry_name}");
-    let temporary_full_path = format!("{folder_final_path}\\{temporary_entry_name}");
-    let backup_full_path = format!("{folder_final_path}\\{backup_entry_name}");
-    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).collect() };
-    let target_wide = wide(&target_full_path);
-    let temporary_wide = wide(&temporary_full_path);
-    let backup_wide = wide(&backup_full_path);
+    let wide_path = |entry_name: &str| -> Vec<u16> {
+        format!("{folder_final_path}\\{entry_name}")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let target_wide = wide_path(entry_name);
+    let temporary_wide = wide_path(&temporary_entry_name);
+    let backup_wide = wide_path(&backup_entry_name);
     // SAFETY: each wide string ends at a NUL inside its vector.
     let replace_result = unsafe {
         ReplaceFileW(
@@ -1428,34 +1530,31 @@ fn try_replace_commit(
         )
     };
     if replace_result != 0 {
-        let _ = windows_posix_delete_entry(&change_folder.folder, &backup_entry_name);
-        let new_version = match read_entry_attributes(target_path_names) {
-            Ok((_name, attributes)) => attributes.file_version,
-            Err(_) => {
-                let _ = write_journal.delete_write_record(write_id);
-                return ReplaceOutcome::Refused(FileServiceRefusal::IoError {
-                    error_detail: "the replaced file version cannot be read".to_string(),
-                });
-            }
+        if windows_delete_entry(&change_folder.folder, &backup_entry_name).is_ok() {
+            let _ = write_journal.delete_write_record(write_id);
+        }
+        return match find_entry_in_change_folder(change_folder, entry_name) {
+            Ok(entry_stat) => ReplaceOutcome::Replaced(entry_stat.file_version),
+            Err(refusal) => ReplaceOutcome::Refused(refusal),
         };
-        let _ = write_journal.delete_write_record(write_id);
-        return ReplaceOutcome::Replaced(new_version);
     }
     let replace_error = io::Error::last_os_error();
     match replace_error.raw_os_error() {
-        Some(32 | 1175) => {
-            let _ = windows_posix_delete_entry(&change_folder.folder, &temporary_entry_name);
-            let _ = write_journal.delete_write_record(write_id);
-            reopen_target_for_in_place(change_folder, entry_name, identity_key)
+        // A sharing violation (32), access denied (5), or the replaced
+        // file not deletable (1175): both names stand as before.
+        Some(5 | 32 | 1175) => {
+            abandon_temporary_entry(
+                write_journal,
+                write_id,
+                change_folder,
+                &temporary_entry_name,
+            );
+            reopen_target_for_in_place(change_target, identity_key)
         }
-        Some(1176) => {
-            let _ = windows_posix_delete_entry(&change_folder.folder, &temporary_entry_name);
-            ReplaceOutcome::Refused(FileServiceRefusal::IoError {
-                error_detail: replace_error.to_string(),
-            })
-        }
+        // The old file stands under the backup name and the target name
+        // is free (1177): the backup goes back to the target name.
         Some(1177) => {
-            let _ = windows_posix_delete_entry(&change_folder.folder, &temporary_entry_name);
+            let _ = windows_delete_entry(&change_folder.folder, &temporary_entry_name);
             if rename_entry_in_change_folder_windows(
                 &change_folder.folder,
                 &backup_entry_name,
@@ -1470,20 +1569,23 @@ fn try_replace_commit(
             })
         }
         Some(112) => {
-            let _ = windows_posix_delete_entry(&change_folder.folder, &temporary_entry_name);
-            let _ = write_journal.delete_write_record(write_id);
+            abandon_temporary_entry(
+                write_journal,
+                write_id,
+                change_folder,
+                &temporary_entry_name,
+            );
             ReplaceOutcome::Refused(FileServiceRefusal::NotWritable {
                 reason: NotWritableReason::NoSpace,
             })
         }
-        Some(5) => {
-            let _ = windows_posix_delete_entry(&change_folder.folder, &temporary_entry_name);
-            let _ = write_journal.delete_write_record(write_id);
-            reopen_target_for_in_place(change_folder, entry_name, identity_key)
-        }
         _ => {
-            let _ = windows_posix_delete_entry(&change_folder.folder, &temporary_entry_name);
-            let _ = write_journal.delete_write_record(write_id);
+            abandon_temporary_entry(
+                write_journal,
+                write_id,
+                change_folder,
+                &temporary_entry_name,
+            );
             ReplaceOutcome::Refused(FileServiceRefusal::IoError {
                 error_detail: replace_error.to_string(),
             })
@@ -1491,44 +1593,23 @@ fn try_replace_commit(
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn rename_entry_in_change_folder_windows(
-    parent_folder: &File,
-    from_name: &str,
-    to_name: &str,
-) -> Result<(), i32> {
-    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
-    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
-    let source_file = open_relative_with_disposition(
-        parent_folder,
-        from_name,
-        false,
-        DELETE | FILE_READ_ATTRIBUTES,
-        FILE_OPEN,
-    )?;
-    windows_rename_relative(parent_folder, &source_file, to_name, false)
-}
-
+/// Every platform but Unix and Windows writes in place.
 #[cfg(not(any(unix, windows)))]
-#[allow(clippy::too_many_arguments)]
 fn try_replace_commit(
     _write_journal: &WriteJournal,
-    _change_folder: &ChangeFolder,
-    _target_path_names: &[String],
-    _entry_name: &str,
+    _change_target: &ChangeTarget,
+    _path_names: &[String],
     _identity_key: &str,
     _base_version: &str,
-    _old_file_length_bytes: u64,
-    _staging_path: &std::path::Path,
-    _write_id: &str,
-    _written_ranges: &[WrittenRange],
-    _file_length_bytes: u64,
+    _staged_write: &StagedWrite<'_>,
     opened_file: File,
 ) -> ReplaceOutcome {
     ReplaceOutcome::FallBackToInPlace(opened_file)
 }
 
-fn target_volume_free_bytes(change_folder: &ChangeFolder, target_file: &File) -> Option<u64> {
+/// The free bytes of the volume that holds `target_file`, or `None`
+/// when the volume cannot be asked.
+fn find_free_bytes_of_file_volume(target_file: &File) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -1539,53 +1620,38 @@ fn target_volume_free_bytes(change_folder: &ChangeFolder, target_file: &File) ->
         if stat_result != 0 {
             return None;
         }
-        let _ = change_folder;
         (volume_stats.f_bavail as u64).checked_mul(volume_stats.f_frsize as u64)
     }
     #[cfg(windows)]
     {
-        let _ = target_file;
-        let folder_path = windows_final_path_of_file(&change_folder.folder).ok()?;
-        fs4::available_space(&folder_path).ok()
+        let file_final_path = windows_final_path_of_file(target_file).ok()?;
+        fs4::available_space(Path::new(&file_final_path)).ok()
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (change_folder, target_file);
+        let _ = target_file;
         None
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn commit_in_place(
-    write_journal: &WriteJournal,
-    change_folder: &ChangeFolder,
-    target_path_names: &[String],
-    entry_name: &str,
-    identity_key: &str,
-    old_file_length_bytes: u64,
-    staging_path: &std::path::Path,
-    write_id: &str,
+/// The ranges of the old file an in-place write overwrites or cuts:
+/// each written range below the old length, then the cut tail when the
+/// file shrinks. Example: old length 10, written range (4, 8), new
+/// length 12 gives the one range (4, 6).
+fn list_backed_up_ranges(
     written_ranges: &[WrittenRange],
+    old_file_length_bytes: u64,
     file_length_bytes: u64,
-    target_file: &mut File,
-) -> Result<(String, PathBuf), FileServiceRefusal> {
-    if let Some(free_byte_count) = target_volume_free_bytes(change_folder, target_file) {
-        if free_byte_count < file_length_bytes {
-            return Err(FileServiceRefusal::NotWritable {
-                reason: NotWritableReason::NoSpace,
-            });
-        }
-    }
+) -> Vec<WrittenRange> {
     let mut backed_up_ranges: Vec<WrittenRange> = Vec::new();
     for written_range in written_ranges {
-        let clipped_end = written_range
-            .start_offset_byte_count
-            .saturating_add(written_range.byte_count)
+        let backed_up_end_byte_count = (written_range.start_offset_byte_count
+            + written_range.byte_count)
             .min(old_file_length_bytes);
-        if clipped_end > written_range.start_offset_byte_count {
+        if backed_up_end_byte_count > written_range.start_offset_byte_count {
             backed_up_ranges.push(WrittenRange {
                 start_offset_byte_count: written_range.start_offset_byte_count,
-                byte_count: clipped_end - written_range.start_offset_byte_count,
+                byte_count: backed_up_end_byte_count - written_range.start_offset_byte_count,
             });
         }
     }
@@ -1595,7 +1661,107 @@ fn commit_in_place(
             byte_count: old_file_length_bytes - file_length_bytes,
         });
     }
-    let backed_up_byte_count: u64 = backed_up_ranges.iter().map(|range| range.byte_count).sum();
+    backed_up_ranges
+}
+
+/// Write the backup file: the bytes of each backed-up range, one after
+/// another in range order from offset 0, then sync it.
+fn write_backup_file(
+    target_file: &mut File,
+    backed_up_ranges: &[WrittenRange],
+    backup_path: &Path,
+) -> io::Result<()> {
+    let mut backup_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(backup_path)?;
+    let mut backup_offset_byte_count: u64 = 0;
+    for backed_up_range in backed_up_ranges {
+        copy_file_bytes(
+            target_file,
+            backed_up_range.start_offset_byte_count,
+            backed_up_range.byte_count,
+            &mut backup_file,
+            backup_offset_byte_count,
+        )?;
+        backup_offset_byte_count += backed_up_range.byte_count;
+    }
+    backup_file.sync_all()
+}
+
+/// Put the backed-up bytes back into `target_file` at their offsets,
+/// set its length to `old_file_length_bytes`, and sync it. The backup
+/// holds the ranges one after another from offset 0.
+///
+/// # Errors
+/// The first open, copy, length or sync failure.
+pub(crate) fn restore_backed_up_bytes(
+    target_file: &mut File,
+    old_file_length_bytes: u64,
+    backup_path: &Path,
+    backed_up_ranges: &[WrittenRange],
+) -> io::Result<()> {
+    let mut backup_file = File::open(backup_path)?;
+    let mut backup_offset_byte_count: u64 = 0;
+    for backed_up_range in backed_up_ranges {
+        copy_file_bytes(
+            &mut backup_file,
+            backup_offset_byte_count,
+            backed_up_range.byte_count,
+            target_file,
+            backed_up_range.start_offset_byte_count,
+        )?;
+        backup_offset_byte_count += backed_up_range.byte_count;
+    }
+    target_file.set_len(old_file_length_bytes)?;
+    target_file.sync_all()
+}
+
+/// Commit one write in place on `target_file`.
+///
+/// 1. Refuses `NoSpace` when the target volume holds fewer free bytes
+///    than the growth, or the journal volume fewer than the backup.
+/// 2. Writes the backup file and syncs it.
+/// 3. Writes the journal record.
+/// 4. Writes the ranges, sets the length, and syncs the target.
+/// 5. Deletes the journal record.
+///
+/// A failure in step 4 or 5 puts the backed-up bytes back. When that
+/// restore finishes, the record and the backup go and the call answers
+/// the failure. When it fails, both stay for the next router start and
+/// the call answers [`FileServiceRefusal::IoError`].
+///
+/// Returns the new version and the backup path, which the caller
+/// deletes after the answer.
+fn commit_in_place(
+    write_journal: &WriteJournal,
+    path_names: &[String],
+    identity_key: &str,
+    staged_write: &StagedWrite<'_>,
+    target_file: &mut File,
+) -> Result<(String, PathBuf), FileServiceRefusal> {
+    let old_file_length_bytes = staged_write.old_file_length_bytes;
+    let growth_byte_count = staged_write
+        .file_length_bytes
+        .saturating_sub(old_file_length_bytes);
+    if growth_byte_count > 0 {
+        if let Some(free_byte_count) = find_free_bytes_of_file_volume(target_file) {
+            if free_byte_count < growth_byte_count {
+                return Err(FileServiceRefusal::NotWritable {
+                    reason: NotWritableReason::NoSpace,
+                });
+            }
+        }
+    }
+    let backed_up_ranges = list_backed_up_ranges(
+        staged_write.written_ranges,
+        old_file_length_bytes,
+        staged_write.file_length_bytes,
+    );
+    let backed_up_byte_count: u64 = backed_up_ranges
+        .iter()
+        .map(|backed_up_range| backed_up_range.byte_count)
+        .sum();
     if let Ok(journal_free_byte_count) = fs4::available_space(write_journal.journal_folder()) {
         if journal_free_byte_count < backed_up_byte_count {
             return Err(FileServiceRefusal::NotWritable {
@@ -1603,36 +1769,15 @@ fn commit_in_place(
             });
         }
     }
+    let write_id = staged_write.write_id.as_str();
     let backup_path = write_journal.resolve_backup_path(write_id);
-    let backup_file_name = backup_path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    {
-        let backup_result = (|| -> io::Result<()> {
-            let mut backup_file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&backup_path)?;
-            for backed_up_range in &backed_up_ranges {
-                copy_range_bytes(
-                    target_file,
-                    backed_up_range.start_offset_byte_count,
-                    backed_up_range.byte_count,
-                    &mut backup_file,
-                )?;
-            }
-            backup_file.sync_all()
-        })();
-        if let Err(backup_error) = backup_result {
-            let _ = std::fs::remove_file(&backup_path);
-            return Err(map_write_io_error(&backup_error));
-        }
+    if let Err(backup_error) = write_backup_file(target_file, &backed_up_ranges, &backup_path) {
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(map_write_io_error(&backup_error));
     }
     let record_step = JournaledWriteStep::WritingInPlace {
-        target_path_names: target_path_names.to_vec(),
+        target_path_names: path_names.to_vec(),
         target_identity_key: identity_key.to_string(),
-        backup_file_name: backup_file_name.clone(),
         old_file_length_bytes,
         backed_up_ranges: backed_up_ranges.clone(),
     };
@@ -1642,58 +1787,67 @@ fn commit_in_place(
             error_detail: record_error.to_string(),
         });
     }
-    let staging_file = match File::open(staging_path) {
-        Ok(staging_file) => staging_file,
-        Err(open_error) => {
-            restore_backup_bytes(
-                target_file,
-                old_file_length_bytes,
-                &backup_path,
-                &backed_up_ranges,
-            );
-            let _ = write_journal.delete_write_record(write_id);
-            let _ = std::fs::remove_file(&backup_path);
-            return Err(map_write_io_error(&open_error));
-        }
-    };
-    let write_result = apply_in_place_ranges(
-        target_file,
-        &staging_file,
-        written_ranges,
-        file_length_bytes,
-    );
-    if let Err(write_error) = write_result {
-        restore_backup_bytes(
+    let roll_back = |target_file: &mut File, failure_refusal: FileServiceRefusal| {
+        match restore_backed_up_bytes(
             target_file,
             old_file_length_bytes,
             &backup_path,
             &backed_up_ranges,
-        );
-        let _ = write_journal.delete_write_record(write_id);
-        let _ = std::fs::remove_file(&backup_path);
-        return Err(map_write_io_error(&write_error));
+        ) {
+            Ok(()) => {
+                if write_journal.delete_write_record(write_id).is_ok() {
+                    let _ = std::fs::remove_file(&backup_path);
+                }
+                failure_refusal
+            }
+            Err(restore_error) => {
+                tracing::warn!(%restore_error, "an in-place write could not put the old bytes back");
+                FileServiceRefusal::IoError {
+                    error_detail: format!(
+                        "the old bytes could not be put back ({restore_error}); the next router start puts them back"
+                    ),
+                }
+            }
+        }
+    };
+    let write_result = File::open(&staged_write.staging_path).and_then(|mut staging_file| {
+        apply_in_place_ranges(
+            target_file,
+            &mut staging_file,
+            staged_write.written_ranges,
+            staged_write.file_length_bytes,
+        )
+    });
+    if let Err(write_error) = write_result {
+        return Err(roll_back(target_file, map_write_io_error(&write_error)));
     }
-    let new_version = file_version_of_opened_file(target_file)?;
-    write_journal
-        .delete_write_record(write_id)
-        .map_err(|record_error| FileServiceRefusal::IoError {
-            error_detail: record_error.to_string(),
-        })?;
-    let _ = (change_folder, entry_name);
+    let new_version = match file_version_of_opened_file(target_file) {
+        Ok(new_version) => new_version,
+        Err(refusal) => return Err(roll_back(target_file, refusal)),
+    };
+    if let Err(record_error) = write_journal.delete_write_record(write_id) {
+        return Err(roll_back(
+            target_file,
+            FileServiceRefusal::IoError {
+                error_detail: record_error.to_string(),
+            },
+        ));
+    }
     Ok((new_version, backup_path))
 }
 
+/// Write each staging range at its offset in `target_file`, set its
+/// length, and sync it.
 fn apply_in_place_ranges(
     target_file: &mut File,
-    staging_file: &File,
+    staging_file: &mut File,
     written_ranges: &[WrittenRange],
     file_length_bytes: u64,
 ) -> io::Result<()> {
-    let mut staging_reader = staging_file.try_clone()?;
     let mut staging_offset_byte_count: u64 = 0;
     for written_range in written_ranges {
-        copy_range_bytes_at_offset(
-            &mut staging_reader,
+        copy_file_bytes(
+            staging_file,
             staging_offset_byte_count,
             written_range.byte_count,
             target_file,
@@ -1703,57 +1857,6 @@ fn apply_in_place_ranges(
     }
     target_file.set_len(file_length_bytes)?;
     target_file.sync_all()
-}
-
-fn restore_backup_bytes(
-    target_file: &mut File,
-    old_file_length_bytes: u64,
-    backup_path: &std::path::Path,
-    backed_up_ranges: &[WrittenRange],
-) {
-    let mut backup_file = match File::open(backup_path) {
-        Ok(backup_file) => backup_file,
-        Err(_) => return,
-    };
-    let mut backup_offset_byte_count: u64 = 0;
-    for backed_up_range in backed_up_ranges {
-        let _ = copy_backup_range_at_offset(
-            &mut backup_file,
-            backup_offset_byte_count,
-            backed_up_range,
-            target_file,
-        );
-        backup_offset_byte_count += backed_up_range.byte_count;
-    }
-    let _ = target_file.set_len(old_file_length_bytes);
-    let _ = target_file.sync_all();
-}
-
-fn copy_backup_range_at_offset(
-    backup_file: &mut File,
-    backup_offset_byte_count: u64,
-    backed_up_range: &WrittenRange,
-    target_file: &mut File,
-) -> io::Result<()> {
-    backup_file.seek(SeekFrom::Start(backup_offset_byte_count))?;
-    target_file.seek(SeekFrom::Start(backed_up_range.start_offset_byte_count))?;
-    let mut remaining_byte_count = backed_up_range.byte_count;
-    let mut transfer_buffer = [0u8; 64 * 1024];
-    while remaining_byte_count > 0 {
-        let wanted_byte_count =
-            usize::try_from(remaining_byte_count.min(transfer_buffer.len() as u64))
-                .unwrap_or(transfer_buffer.len());
-        let read_byte_count = backup_file.read(&mut transfer_buffer[..wanted_byte_count])?;
-        if read_byte_count == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the backup ended inside a range",
-            ));
-        }
-        target_file.write_all(&transfer_buffer[..read_byte_count])?;
-        remaining_byte_count -= read_byte_count as u64;
-    }
-    Ok(())
 }
 
 fn attributes_answer_for_path(path_names: &[String]) -> CallServeOutcome {
@@ -1766,11 +1869,24 @@ fn attributes_answer_for_path(path_names: &[String]) -> CallServeOutcome {
     }
 }
 
-fn take_commit_permit<'gate>(
-    write_context: &'gate FileServiceCommitGate,
-    identity_keys: &[String],
-) -> Option<CommitPermit<'gate>> {
-    write_context.start_commit(identity_keys)
+/// Serve one call that creates an entry: resolve the target, take a
+/// commit permit, create the entry, and answer its attributes.
+fn serve_create_entry_call(
+    write_context: &FileServiceWriteContext,
+    path_names: &[String],
+    create_entry: impl FnOnce(&ChangeTarget) -> Result<(), FileServiceRefusal>,
+) -> CallServeOutcome {
+    let change_target = match resolve_change_target(path_names) {
+        Ok(change_target) => change_target,
+        Err(refusal) => return CallServeOutcome::Refused(refusal),
+    };
+    let Some(_commit_permit) = write_context.commit_gate.start_commit(&[]) else {
+        return CallServeOutcome::StreamEnded;
+    };
+    match create_entry(&change_target) {
+        Ok(()) => attributes_answer_for_path(path_names),
+        Err(refusal) => CallServeOutcome::Refused(refusal),
+    }
 }
 
 /// Serve one `CreateFile` call.
@@ -1778,23 +1894,9 @@ pub(crate) fn serve_create_file_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
 ) -> CallServeOutcome {
-    if is_root_path_names(path_names) {
-        return CallServeOutcome::Refused(FileServiceRefusal::InvalidName);
-    }
-    let Some(entry_name) = path_names.last().cloned() else {
-        return CallServeOutcome::Refused(FileServiceRefusal::InvalidName);
-    };
-    let change_folder = match open_change_folder(&parent_path_names(path_names)) {
-        Ok(change_folder) => change_folder,
-        Err(refusal) => return CallServeOutcome::Refused(refusal),
-    };
-    let Some(_permit) = take_commit_permit(&write_context.commit_gate, &[]) else {
-        return CallServeOutcome::StreamEnded;
-    };
-    match create_file_in_change_folder(&change_folder, &entry_name) {
-        Ok(()) => attributes_answer_for_path(path_names),
-        Err(refusal) => CallServeOutcome::Refused(refusal),
-    }
+    serve_create_entry_call(write_context, path_names, |change_target| {
+        create_file_in_change_folder(&change_target.change_folder, &change_target.entry_name)
+    })
 }
 
 /// Serve one `CreateFolder` call.
@@ -1802,23 +1904,33 @@ pub(crate) fn serve_create_folder_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
 ) -> CallServeOutcome {
-    if is_root_path_names(path_names) {
-        return CallServeOutcome::Refused(FileServiceRefusal::InvalidName);
+    serve_create_entry_call(write_context, path_names, |change_target| {
+        create_folder_in_change_folder(&change_target.change_folder, &change_target.entry_name)
+    })
+}
+
+/// Serve one `CreateLink` call.
+pub(crate) fn serve_create_link_call(
+    write_context: &FileServiceWriteContext,
+    path_names: &[String],
+    link_target: &CreatedLinkTarget,
+) -> CallServeOutcome {
+    if let Err(refusal) = validate_path_names(path_names, has_drive_roots()) {
+        return CallServeOutcome::Refused(refusal);
     }
-    let Some(entry_name) = path_names.last().cloned() else {
-        return CallServeOutcome::Refused(FileServiceRefusal::InvalidName);
-    };
-    let change_folder = match open_change_folder(&parent_path_names(path_names)) {
-        Ok(change_folder) => change_folder,
-        Err(refusal) => return CallServeOutcome::Refused(refusal),
-    };
-    let Some(_permit) = take_commit_permit(&write_context.commit_gate, &[]) else {
-        return CallServeOutcome::StreamEnded;
-    };
-    match create_folder_in_change_folder(&change_folder, &entry_name) {
-        Ok(()) => attributes_answer_for_path(path_names),
-        Err(refusal) => CallServeOutcome::Refused(refusal),
-    }
+    let (target_text, resolved_absolute_names) =
+        match resolve_link_target_text(&parent_path_names(path_names), link_target) {
+            Ok(resolved) => resolved,
+            Err(refusal) => return CallServeOutcome::Refused(refusal),
+        };
+    serve_create_entry_call(write_context, path_names, |change_target| {
+        create_link_in_change_folder(
+            &change_target.change_folder,
+            &change_target.entry_name,
+            &target_text,
+            resolved_absolute_names.as_deref(),
+        )
+    })
 }
 
 #[cfg(unix)]
@@ -2022,45 +2134,6 @@ fn validate_link_target_name(target_name: &str) -> Result<(), FileServiceRefusal
     Ok(())
 }
 
-/// Serve one `CreateLink` call.
-pub(crate) fn serve_create_link_call(
-    write_context: &FileServiceWriteContext,
-    path_names: &[String],
-    link_target: &CreatedLinkTarget,
-) -> CallServeOutcome {
-    if is_root_path_names(path_names) {
-        return CallServeOutcome::Refused(FileServiceRefusal::InvalidName);
-    }
-    if let Err(refusal) = validate_path_names(path_names, has_drive_roots()) {
-        return CallServeOutcome::Refused(refusal);
-    }
-    let Some(entry_name) = path_names.last().cloned() else {
-        return CallServeOutcome::Refused(FileServiceRefusal::InvalidName);
-    };
-    let parent_names = parent_path_names(path_names);
-    let (target_text, resolved_absolute_names) =
-        match resolve_link_target_text(&parent_names, link_target) {
-            Ok(resolved) => resolved,
-            Err(refusal) => return CallServeOutcome::Refused(refusal),
-        };
-    let change_folder = match open_change_folder(&parent_names) {
-        Ok(change_folder) => change_folder,
-        Err(refusal) => return CallServeOutcome::Refused(refusal),
-    };
-    let Some(_permit) = take_commit_permit(&write_context.commit_gate, &[]) else {
-        return CallServeOutcome::StreamEnded;
-    };
-    match create_link_in_change_folder(
-        &change_folder,
-        &entry_name,
-        &target_text,
-        resolved_absolute_names.as_deref(),
-    ) {
-        Ok(()) => attributes_answer_for_path(path_names),
-        Err(refusal) => CallServeOutcome::Refused(refusal),
-    }
-}
-
 #[cfg(unix)]
 fn create_link_in_change_folder(
     change_folder: &ChangeFolder,
@@ -2153,51 +2226,57 @@ fn create_link_in_change_folder(
     })
 }
 
-/// Serve one `Delete` call.
+/// Serve one `Delete` call. The entry goes only while it still holds
+/// the identity and the version `deleted_version` names, looked at
+/// after the commit permit.
 pub(crate) fn serve_delete_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
     deleted_version: &str,
 ) -> CallServeOutcome {
-    if is_root_path_names(path_names) {
-        return CallServeOutcome::Refused(FileServiceRefusal::InvalidName);
-    }
-    let Some(entry_name) = path_names.last().cloned() else {
-        return CallServeOutcome::Refused(FileServiceRefusal::InvalidName);
-    };
-    let change_folder = match open_change_folder(&parent_path_names(path_names)) {
-        Ok(change_folder) => change_folder,
+    let change_target = match resolve_change_target(path_names) {
+        Ok(change_target) => change_target,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
-    let entry_stat = match find_entry_in_change_folder(&change_folder, &entry_name) {
+    let entry_stat = match find_entry_in_change_folder(
+        &change_target.change_folder,
+        &change_target.entry_name,
+    ) {
         Ok(entry_stat) => entry_stat,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
     if entry_stat.file_version != deleted_version {
         return CallServeOutcome::Refused(FileServiceRefusal::Changed);
     }
-    let Some(_permit) = take_commit_permit(
-        &write_context.commit_gate,
-        std::slice::from_ref(&entry_stat.identity_key),
-    ) else {
+    let Some(_commit_permit) = write_context
+        .commit_gate
+        .start_commit(std::slice::from_ref(&entry_stat.identity_key))
+    else {
         return CallServeOutcome::StreamEnded;
     };
-    match delete_entry_in_change_folder(&change_folder, &entry_name, entry_stat.entry_kind) {
+    match delete_verified_entry(&change_target, &entry_stat.identity_key, deleted_version) {
         Ok(()) => CallServeOutcome::Answered(FileServiceAnswer::Deleted),
         Err(refusal) => CallServeOutcome::Refused(refusal),
     }
 }
 
+/// Look at the entry again, then delete it by name.
 #[cfg(unix)]
-fn delete_entry_in_change_folder(
-    change_folder: &ChangeFolder,
-    entry_name: &str,
-    entry_kind: FileEntryKind,
+fn delete_verified_entry(
+    change_target: &ChangeTarget,
+    identity_key: &str,
+    deleted_version: &str,
 ) -> Result<(), FileServiceRefusal> {
     use std::os::fd::AsRawFd;
-    let entry_c_string =
-        c_string_for_entry_name(entry_name).ok_or(FileServiceRefusal::InvalidName)?;
-    let flags = if entry_kind == FileEntryKind::Directory {
+    let entry_stat = verify_entry_unchanged(
+        &change_target.change_folder,
+        &change_target.entry_name,
+        identity_key,
+        Some(deleted_version),
+    )?;
+    let entry_c_string = c_string_for_entry_name(&change_target.entry_name)
+        .ok_or(FileServiceRefusal::InvalidName)?;
+    let unlink_flags = if entry_stat.entry_kind == FileEntryKind::Directory {
         libc::AT_REMOVEDIR
     } else {
         0
@@ -2205,17 +2284,14 @@ fn delete_entry_in_change_folder(
     // SAFETY: the folder handle is open and the name ends at a NUL.
     let unlink_result = unsafe {
         libc::unlinkat(
-            change_folder.folder.as_raw_fd(),
+            change_target.change_folder.folder.as_raw_fd(),
             entry_c_string.as_ptr(),
-            flags,
+            unlink_flags,
         )
     };
     if unlink_result != 0 {
         let unlink_error = io::Error::last_os_error();
-        if matches!(
-            unlink_error.raw_os_error(),
-            Some(libc::ENOTEMPTY | libc::EEXIST)
-        ) {
+        if unlink_error.raw_os_error() == Some(libc::EEXIST) {
             return Err(FileServiceRefusal::NotEmpty);
         }
         return Err(map_unix_change_error(&unlink_error));
@@ -2223,72 +2299,80 @@ fn delete_entry_in_change_folder(
     Ok(())
 }
 
+/// Open the entry by name, check the open handle's stored name,
+/// identity and version, then mark that handle for POSIX delete.
 #[cfg(windows)]
-fn delete_entry_in_change_folder(
-    change_folder: &ChangeFolder,
-    entry_name: &str,
-    _entry_kind: FileEntryKind,
+fn delete_verified_entry(
+    change_target: &ChangeTarget,
+    identity_key: &str,
+    deleted_version: &str,
 ) -> Result<(), FileServiceRefusal> {
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
-    let opened_file = open_relative_to_folder(
-        &change_folder.folder,
-        entry_name,
+    let opened_entry = match open_relative_to_folder(
+        &change_target.change_folder.folder,
+        &change_target.entry_name,
         false,
         DELETE | FILE_READ_ATTRIBUTES,
-    )?;
-    if let Err(refusal) = set_posix_delete_on_opened_file(&opened_file) {
-        if matches!(refusal, FileServiceRefusal::IoError { .. }) {
-            let raw_error = io::Error::last_os_error().raw_os_error();
-            if raw_error == Some(145) {
-                return Err(FileServiceRefusal::NotEmpty);
-            }
-        }
-        return Err(refusal);
+    ) {
+        Ok(opened_entry) => opened_entry,
+        Err(FileServiceRefusal::NotFound) => return Err(FileServiceRefusal::Changed),
+        Err(refusal) => return Err(refusal),
+    };
+    check_stored_name_of_handle(&opened_entry, &change_target.entry_name)?;
+    let entry_stat = windows_entry_stat_of_file(&opened_entry)?;
+    if entry_stat.identity_key != identity_key || entry_stat.file_version != deleted_version {
+        return Err(FileServiceRefusal::Changed);
     }
-    drop(opened_file);
-    Ok(())
+    mark_opened_file_for_delete(&opened_entry)
+        .map_err(|delete_error| map_windows_delete_error(&delete_error))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn delete_entry_in_change_folder(
-    _change_folder: &ChangeFolder,
-    _entry_name: &str,
-    _entry_kind: FileEntryKind,
+fn delete_verified_entry(
+    _change_target: &ChangeTarget,
+    _identity_key: &str,
+    _deleted_version: &str,
 ) -> Result<(), FileServiceRefusal> {
     Err(FileServiceRefusal::IoError {
         error_detail: "no delete on this platform".to_string(),
     })
 }
 
-/// Serve one `Rename` call.
+/// Serve one `Rename` call. With `replaced_version`, the destination
+/// must stand at that version and is replaced; without it, a standing
+/// destination answers `Exists`, unless it is the source itself under
+/// another case. Both entries are looked at again after the commit
+/// permit. If the source name still holds the source entry after the
+/// rename, the call answers `RenameUnsupportedByFileSystem`.
 pub(crate) fn serve_rename_call(
     write_context: &FileServiceWriteContext,
     from_path_names: &[String],
     to_path_names: &[String],
     replaced_version: Option<&str>,
 ) -> CallServeOutcome {
-    if is_root_path_names(from_path_names) || is_root_path_names(to_path_names) {
-        return CallServeOutcome::Refused(FileServiceRefusal::InvalidName);
-    }
-    let Some(from_entry_name) = from_path_names.last().cloned() else {
-        return CallServeOutcome::Refused(FileServiceRefusal::InvalidName);
-    };
-    let Some(to_entry_name) = to_path_names.last().cloned() else {
-        return CallServeOutcome::Refused(FileServiceRefusal::InvalidName);
-    };
-    let source_folder = match open_change_folder(&parent_path_names(from_path_names)) {
-        Ok(change_folder) => change_folder,
+    let source_target = match resolve_change_target(from_path_names) {
+        Ok(change_target) => change_target,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
-    let destination_folder = match open_change_folder(&parent_path_names(to_path_names)) {
-        Ok(change_folder) => change_folder,
+    let destination_target = match resolve_change_target(to_path_names) {
+        Ok(change_target) => change_target,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
-    let source_stat = match find_entry_in_change_folder(&source_folder, &from_entry_name) {
+    let source_stat = match find_entry_in_change_folder(
+        &source_target.change_folder,
+        &source_target.entry_name,
+    ) {
         Ok(entry_stat) => entry_stat,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
-    let destination_stat = find_entry_in_change_folder(&destination_folder, &to_entry_name).ok();
+    let destination_stat = match find_entry_in_change_folder(
+        &destination_target.change_folder,
+        &destination_target.entry_name,
+    ) {
+        Ok(entry_stat) => Some(entry_stat),
+        Err(FileServiceRefusal::NotFound) => None,
+        Err(refusal) => return CallServeOutcome::Refused(refusal),
+    };
     let mut permit_identity_keys = vec![source_stat.identity_key.clone()];
     if let Some(expected_replaced_version) = replaced_version {
         let Some(destination_stat) = &destination_stat else {
@@ -2299,54 +2383,159 @@ pub(crate) fn serve_rename_call(
         }
         permit_identity_keys.push(destination_stat.identity_key.clone());
     }
-    let Some(_permit) = take_commit_permit(&write_context.commit_gate, &permit_identity_keys)
+    let Some(_commit_permit) = write_context
+        .commit_gate
+        .start_commit(&permit_identity_keys)
     else {
         return CallServeOutcome::StreamEnded;
     };
-    match rename_entry(
-        &source_folder,
-        &from_entry_name,
-        &destination_folder,
-        &to_entry_name,
-        replaced_version.is_some(),
-        destination_stat.as_ref(),
+    if let Err(refusal) = verify_entry_unchanged(
+        &source_target.change_folder,
+        &source_target.entry_name,
         &source_stat.identity_key,
+        None,
     ) {
-        Ok(()) => attributes_answer_for_path(to_path_names),
-        Err(refusal) => CallServeOutcome::Refused(refusal),
+        return CallServeOutcome::Refused(refusal);
+    }
+    if let (Some(expected_replaced_version), Some(destination_stat)) =
+        (replaced_version, &destination_stat)
+    {
+        if let Err(refusal) = verify_entry_unchanged(
+            &destination_target.change_folder,
+            &destination_target.entry_name,
+            &destination_stat.identity_key,
+            Some(expected_replaced_version),
+        ) {
+            return CallServeOutcome::Refused(refusal);
+        }
+    }
+    let rename_request = RenameRequest {
+        source_target: &source_target,
+        destination_target: &destination_target,
+        #[cfg(unix)]
+        from_path_names,
+        #[cfg(unix)]
+        to_path_names,
+        source_stat: &source_stat,
+        allow_replace: replaced_version.is_some(),
+    };
+    if let Err(refusal) = rename_entry(&rename_request, write_context.write_journal.as_ref()) {
+        return CallServeOutcome::Refused(refusal);
+    }
+    let is_source_name_standing = verify_entry_unchanged(
+        &source_target.change_folder,
+        &source_target.entry_name,
+        &source_stat.identity_key,
+        None,
+    )
+    .is_ok();
+    if is_source_name_standing && from_path_names != to_path_names {
+        return CallServeOutcome::Refused(FileServiceRefusal::RenameUnsupportedByFileSystem);
+    }
+    attributes_answer_for_path(to_path_names)
+}
+
+/// One `Rename` call after its checks: both held targets, their path
+/// names, the source stat, and whether a standing destination is
+/// replaced.
+struct RenameRequest<'call> {
+    source_target: &'call ChangeTarget,
+    destination_target: &'call ChangeTarget,
+    #[cfg(unix)]
+    from_path_names: &'call [String],
+    #[cfg(unix)]
+    to_path_names: &'call [String],
+    source_stat: &'call EntryStat,
+    allow_replace: bool,
+}
+
+/// Rename the source entry to the destination name.
+///
+/// With `allow_replace`, one `renameat` replaces a standing destination.
+/// Without it:
+/// 1. A rename call that refuses a standing destination runs: `renameat2`
+///    with `RENAME_NOREPLACE` on Linux, `renameatx_np` with
+///    `RENAME_EXCL` on macOS.
+/// 2. If the file system holds no such call, a folder goes through
+///    [`rename_folder_after_free_check`], and any other entry through
+///    [`rename_by_link`].
+/// 3. A standing destination goes to [`rename_onto_the_source_entry`].
+#[cfg(unix)]
+fn rename_entry(
+    rename_request: &RenameRequest<'_>,
+    write_journal: Option<&WriteJournal>,
+) -> Result<(), FileServiceRefusal> {
+    let source_folder = &rename_request.source_target.change_folder;
+    let destination_folder = &rename_request.destination_target.change_folder;
+    let from_c_string = c_string_for_entry_name(&rename_request.source_target.entry_name)
+        .ok_or(FileServiceRefusal::InvalidName)?;
+    let to_c_string = c_string_for_entry_name(&rename_request.destination_target.entry_name)
+        .ok_or(FileServiceRefusal::InvalidName)?;
+    if rename_request.allow_replace {
+        return rename_at(
+            source_folder,
+            &from_c_string,
+            destination_folder,
+            &to_c_string,
+        )
+        .map_err(|rename_error| map_unix_change_error(&rename_error));
+    }
+    match rename_without_replace_at(
+        source_folder,
+        &from_c_string,
+        destination_folder,
+        &to_c_string,
+    ) {
+        Some(Ok(())) => Ok(()),
+        Some(Err(rename_error)) if rename_error.raw_os_error() == Some(libc::EEXIST) => {
+            rename_onto_the_source_entry(rename_request, &from_c_string, &to_c_string)
+        }
+        Some(Err(rename_error)) => Err(map_unix_change_error(&rename_error)),
+        None if rename_request.source_stat.entry_kind == FileEntryKind::Directory => {
+            rename_folder_after_free_check(rename_request, &from_c_string, &to_c_string)
+        }
+        None => rename_by_link(rename_request, &from_c_string, &to_c_string, write_journal),
     }
 }
 
+/// Run one plain `renameat`, which replaces a standing destination.
 #[cfg(unix)]
-fn rename_entry(
+fn rename_at(
     source_folder: &ChangeFolder,
-    from_entry_name: &str,
+    from_c_string: &std::ffi::CStr,
     destination_folder: &ChangeFolder,
-    to_entry_name: &str,
-    allow_replace: bool,
-    destination_stat: Option<&EntryStat>,
-    source_identity_key: &str,
-) -> Result<(), FileServiceRefusal> {
+    to_c_string: &std::ffi::CStr,
+) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let from_c_string =
-        c_string_for_entry_name(from_entry_name).ok_or(FileServiceRefusal::InvalidName)?;
-    let to_c_string =
-        c_string_for_entry_name(to_entry_name).ok_or(FileServiceRefusal::InvalidName)?;
-    if allow_replace {
-        // SAFETY: both folder handles are open and both names end at a NUL.
-        let rename_result = unsafe {
-            libc::renameat(
-                source_folder.folder.as_raw_fd(),
-                from_c_string.as_ptr(),
-                destination_folder.folder.as_raw_fd(),
-                to_c_string.as_ptr(),
-            )
-        };
-        if rename_result != 0 {
-            return Err(map_unix_change_error(&io::Error::last_os_error()));
-        }
-        return Ok(());
+    // SAFETY: both folder handles are open and both names end at a NUL.
+    let rename_result = unsafe {
+        libc::renameat(
+            source_folder.folder.as_raw_fd(),
+            from_c_string.as_ptr(),
+            destination_folder.folder.as_raw_fd(),
+            to_c_string.as_ptr(),
+        )
+    };
+    if rename_result != 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+/// Rename with one system call that answers `EEXIST` for a standing
+/// destination: `renameat2` with `RENAME_NOREPLACE` on Linux,
+/// `renameatx_np` with `RENAME_EXCL` on macOS. `None` when the file
+/// system holds no such call: `EINVAL` on Linux, `ENOTSUP` on macOS.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_without_replace_at(
+    source_folder: &ChangeFolder,
+    from_c_string: &std::ffi::CStr,
+    destination_folder: &ChangeFolder,
+    to_c_string: &std::ffi::CStr,
+) -> Option<io::Result<()>> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    let unsupported_error_number = libc::EINVAL;
     #[cfg(target_os = "linux")]
     // SAFETY: both folder handles are open and both names end at a NUL.
     let rename_result = unsafe {
@@ -2359,6 +2548,8 @@ fn rename_entry(
         )
     };
     #[cfg(target_os = "macos")]
+    let unsupported_error_number = libc::ENOTSUP;
+    #[cfg(target_os = "macos")]
     // SAFETY: both folder handles are open and both names end at a NUL.
     let rename_result = unsafe {
         libc::renameatx_np(
@@ -2369,103 +2560,239 @@ fn rename_entry(
             libc::RENAME_EXCL,
         )
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let rename_result = {
-        // SAFETY: both folder handles are open and both names end at a NUL.
-        unsafe {
-            libc::renameat(
-                source_folder.folder.as_raw_fd(),
-                from_c_string.as_ptr(),
-                destination_folder.folder.as_raw_fd(),
-                to_c_string.as_ptr(),
-            )
-        }
-    };
     if rename_result == 0 {
-        return Ok(());
+        return Some(Ok(()));
     }
     let rename_error = io::Error::last_os_error();
-    if matches!(rename_error.raw_os_error(), Some(libc::EEXIST)) {
-        let is_case_only_rename = destination_stat
-            .map(|stat| stat.identity_key == source_identity_key)
-            .unwrap_or(false);
-        if is_case_only_rename {
-            // SAFETY: both folder handles are open and both names end at a NUL.
-            let plain_result = unsafe {
-                libc::renameat(
-                    source_folder.folder.as_raw_fd(),
-                    from_c_string.as_ptr(),
-                    destination_folder.folder.as_raw_fd(),
-                    to_c_string.as_ptr(),
-                )
-            };
-            if plain_result == 0 {
-                return Ok(());
-            }
-            return Err(map_unix_change_error(&io::Error::last_os_error()));
-        }
-        return Err(FileServiceRefusal::Exists);
+    if rename_error.raw_os_error() == Some(unsupported_error_number) {
+        return None;
     }
-    Err(map_unix_change_error(&rename_error))
+    Some(Err(rename_error))
 }
 
+/// Answers `None`: this platform holds no rename call that refuses a
+/// standing destination.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn rename_without_replace_at(
+    _source_folder: &ChangeFolder,
+    _from_c_string: &std::ffi::CStr,
+    _destination_folder: &ChangeFolder,
+    _to_c_string: &std::ffi::CStr,
+) -> Option<io::Result<()>> {
+    None
+}
+
+/// Answer a no-replace rename whose destination name stands. If that
+/// name holds the source entry itself, such as the same file under
+/// another case, one plain `renameat` runs. Any other entry, or a name
+/// that no longer stats, answers `Exists`.
+#[cfg(unix)]
+fn rename_onto_the_source_entry(
+    rename_request: &RenameRequest<'_>,
+    from_c_string: &std::ffi::CStr,
+    to_c_string: &std::ffi::CStr,
+) -> Result<(), FileServiceRefusal> {
+    let destination_folder = &rename_request.destination_target.change_folder;
+    let Ok(standing_stat_block) = stat_at(
+        &destination_folder.folder,
+        &rename_request.destination_target.entry_name,
+    ) else {
+        return Err(FileServiceRefusal::Exists);
+    };
+    let standing_stat = entry_stat_from_unix_stat(&standing_stat_block);
+    if standing_stat.identity_key != rename_request.source_stat.identity_key {
+        return Err(FileServiceRefusal::Exists);
+    }
+    rename_at(
+        &rename_request.source_target.change_folder,
+        from_c_string,
+        destination_folder,
+        to_c_string,
+    )
+    .map_err(|rename_error| map_unix_change_error(&rename_error))
+}
+
+/// Rename a folder with one plain `renameat` after `fstatat` finds no
+/// entry at the destination name. A standing name goes to
+/// [`rename_onto_the_source_entry`]. An empty folder that another
+/// program makes at the destination name between the look and the
+/// rename is replaced. A file there answers `NotFolder`, and a folder
+/// with entries answers `NotEmpty`.
+#[cfg(unix)]
+fn rename_folder_after_free_check(
+    rename_request: &RenameRequest<'_>,
+    from_c_string: &std::ffi::CStr,
+    to_c_string: &std::ffi::CStr,
+) -> Result<(), FileServiceRefusal> {
+    let destination_folder = &rename_request.destination_target.change_folder;
+    match stat_at(
+        &destination_folder.folder,
+        &rename_request.destination_target.entry_name,
+    ) {
+        Ok(_) => return rename_onto_the_source_entry(rename_request, from_c_string, to_c_string),
+        Err(FileServiceRefusal::NotFound) => {}
+        Err(refusal) => return Err(refusal),
+    }
+    rename_at(
+        &rename_request.source_target.change_folder,
+        from_c_string,
+        destination_folder,
+        to_c_string,
+    )
+    .map_err(|rename_error| map_unix_change_error(&rename_error))
+}
+
+/// Rename a non-folder entry with no replace:
+/// 1. Record a `RenamingByLink` journal step with both path names and
+///    the source identity.
+/// 2. `linkat` the source entry to the destination name. A standing
+///    name goes to [`rename_onto_the_source_entry`]. `EPERM`,
+///    `ENOTSUP` or `EOPNOTSUPP` answers `RenameUnsupportedByFileSystem`.
+/// 3. `unlinkat` the source name. If that fails, the destination name
+///    is removed again when it still holds the source entry.
+/// 4. Delete the journal record, unless both names still stand.
+///
+/// # Errors
+/// `IoError` when the router holds no write journal or the record
+/// cannot be written, and the refusals of the steps above.
+#[cfg(unix)]
+fn rename_by_link(
+    rename_request: &RenameRequest<'_>,
+    from_c_string: &std::ffi::CStr,
+    to_c_string: &std::ffi::CStr,
+    write_journal: Option<&WriteJournal>,
+) -> Result<(), FileServiceRefusal> {
+    use std::os::fd::AsRawFd;
+    let Some(write_journal) = write_journal else {
+        return Err(FileServiceRefusal::IoError {
+            error_detail: "the write journal folder is not available".to_string(),
+        });
+    };
+    let write_id =
+        write_journal
+            .create_write_id()
+            .map_err(|random_error| FileServiceRefusal::IoError {
+                error_detail: random_error.to_string(),
+            })?;
+    let record_step = JournaledWriteStep::RenamingByLink {
+        from_path_names: rename_request.from_path_names.to_vec(),
+        to_path_names: rename_request.to_path_names.to_vec(),
+        source_identity_key: rename_request.source_stat.identity_key.clone(),
+    };
+    write_journal
+        .record_write_step(&write_id, &record_step)
+        .map_err(|record_error| map_write_io_error(&record_error))?;
+    let source_folder = &rename_request.source_target.change_folder;
+    let destination_folder = &rename_request.destination_target.change_folder;
+    // SAFETY: both folder handles are open and both names end at a NUL.
+    let link_result = unsafe {
+        libc::linkat(
+            source_folder.folder.as_raw_fd(),
+            from_c_string.as_ptr(),
+            destination_folder.folder.as_raw_fd(),
+            to_c_string.as_ptr(),
+            0,
+        )
+    };
+    if link_result != 0 {
+        let link_error = io::Error::last_os_error();
+        let _ = write_journal.delete_write_record(&write_id);
+        return match link_error.raw_os_error() {
+            Some(libc::EEXIST) => {
+                rename_onto_the_source_entry(rename_request, from_c_string, to_c_string)
+            }
+            Some(error_number)
+                if error_number == libc::EPERM
+                    || error_number == libc::ENOTSUP
+                    || error_number == libc::EOPNOTSUPP =>
+            {
+                Err(FileServiceRefusal::RenameUnsupportedByFileSystem)
+            }
+            _ => Err(map_unix_change_error(&link_error)),
+        };
+    }
+    // SAFETY: the folder handle is open and the name ends at a NUL.
+    let unlink_result =
+        unsafe { libc::unlinkat(source_folder.folder.as_raw_fd(), from_c_string.as_ptr(), 0) };
+    if unlink_result == 0 {
+        let _ = write_journal.delete_write_record(&write_id);
+        return Ok(());
+    }
+    let unlink_error = io::Error::last_os_error();
+    let is_link_removed = verify_entry_unchanged(
+        destination_folder,
+        &rename_request.destination_target.entry_name,
+        &rename_request.source_stat.identity_key,
+        None,
+    )
+    .is_ok()
+        && remove_entry_in_change_folder(
+            destination_folder,
+            &rename_request.destination_target.entry_name,
+        )
+        .is_ok();
+    if is_link_removed {
+        let _ = write_journal.delete_write_record(&write_id);
+    }
+    Err(map_unix_change_error(&unlink_error))
+}
+
+/// Rename the source entry to the destination name with
+/// `FileRenameInformationEx`. A no-replace rename onto a name that
+/// holds the source entry itself, such as the same file under another
+/// case, runs once more with replace.
 #[cfg(windows)]
 fn rename_entry(
-    source_folder: &ChangeFolder,
-    from_entry_name: &str,
-    destination_folder: &ChangeFolder,
-    to_entry_name: &str,
-    allow_replace: bool,
-    destination_stat: Option<&EntryStat>,
-    source_identity_key: &str,
+    rename_request: &RenameRequest<'_>,
+    _write_journal: Option<&WriteJournal>,
 ) -> Result<(), FileServiceRefusal> {
     use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    let destination_folder = &rename_request.destination_target.change_folder.folder;
+    let destination_entry_name = &rename_request.destination_target.entry_name;
     let source_file = open_relative_to_folder(
-        &source_folder.folder,
-        from_entry_name,
+        &rename_request.source_target.change_folder.folder,
+        &rename_request.source_target.entry_name,
         false,
         FILE_READ_ATTRIBUTES | windows_sys::Win32::Storage::FileSystem::DELETE,
     )?;
     let rename_status = windows_rename_relative(
-        &destination_folder.folder,
+        destination_folder,
         &source_file,
-        to_entry_name,
-        allow_replace,
+        destination_entry_name,
+        rename_request.allow_replace,
     );
-    match rename_status {
-        Ok(()) => Ok(()),
-        Err(status) => {
-            let refusal = map_open_status_to_refusal(status);
-            if refusal == FileServiceRefusal::Exists && !allow_replace {
-                let is_case_only_rename = destination_stat
-                    .map(|stat| stat.identity_key == source_identity_key)
-                    .unwrap_or(false);
-                if is_case_only_rename {
-                    match windows_rename_relative(
-                        &destination_folder.folder,
-                        &source_file,
-                        to_entry_name,
-                        true,
-                    ) {
-                        Ok(()) => return Ok(()),
-                        Err(retry_status) => return Err(map_open_status_to_refusal(retry_status)),
-                    }
-                }
-            }
-            Err(refusal)
-        }
+    let Err(status) = rename_status else {
+        return Ok(());
+    };
+    let refusal = map_open_status_to_refusal(status);
+    if refusal != FileServiceRefusal::Exists || rename_request.allow_replace {
+        return Err(refusal);
     }
+    let is_source_entry_standing = open_relative_to_folder(
+        destination_folder,
+        destination_entry_name,
+        false,
+        FILE_READ_ATTRIBUTES,
+    )
+    .and_then(|standing_file| windows_entry_stat_of_file(&standing_file))
+    .map(|standing_stat| standing_stat.identity_key == rename_request.source_stat.identity_key)
+    .unwrap_or(false);
+    if !is_source_entry_standing {
+        return Err(refusal);
+    }
+    windows_rename_relative(
+        destination_folder,
+        &source_file,
+        destination_entry_name,
+        true,
+    )
+    .map_err(map_open_status_to_refusal)
 }
 
 #[cfg(not(any(unix, windows)))]
 fn rename_entry(
-    _source_folder: &ChangeFolder,
-    _from_entry_name: &str,
-    _destination_folder: &ChangeFolder,
-    _to_entry_name: &str,
-    _allow_replace: bool,
-    _destination_stat: Option<&EntryStat>,
-    _source_identity_key: &str,
+    _rename_request: &RenameRequest<'_>,
+    _write_journal: Option<&WriteJournal>,
 ) -> Result<(), FileServiceRefusal> {
     Err(FileServiceRefusal::IoError {
         error_detail: "no rename on this platform".to_string(),

@@ -19,7 +19,7 @@ use koshi_ipc::file_service::{
 
 /// One call server for tests, with no write journal and no watches.
 fn create_test_call_server() -> Arc<FileServiceCallServer> {
-    let watch_registry = watch::with_watch_limit(0);
+    let watch_registry = watch::create_watch_registry_with_limit(0);
     let (commits_ended_sender, _commits_ended_receiver) = mpsc::channel();
     let write_context = write::create_write_context(None, commits_ended_sender);
     let mut server = create_call_server(&watch_registry, &write_context);
@@ -85,15 +85,15 @@ fn exchange_call(server: &Arc<FileServiceCallServer>, call: &FileServiceCall) ->
 
 /// One folder of a listing answer, as the records carried it.
 #[derive(Debug)]
-struct ListedFolder {
+pub(super) struct ListedFolder {
     folder_path_names: Vec<String>,
-    entries: Vec<FileServiceEntry>,
+    pub(super) entries: Vec<FileServiceEntry>,
     unrepresentable_entry_names: Vec<String>,
     change_watch_number: Option<u64>,
 }
 
 /// Make one listing call and read its whole record sequence.
-fn exchange_listing(
+pub(super) fn exchange_listing(
     server: &Arc<FileServiceCallServer>,
     path_names: &[String],
 ) -> Result<Vec<ListedFolder>, FileServiceRefusal> {
@@ -315,9 +315,10 @@ fn list_roots_on_windows_gives_one_root_per_present_drive() {
 fn listing_a_drive_root_opens_the_uppercase_drive_and_reads_its_entries() {
     let test_directory = TempDir::new().expect("the directory opens");
     let drive = path_names_of(test_directory.path(), &[])[0].clone();
-    let (names, mut entries, _folder_file) =
-        open_folder_listing(&[drive.to_ascii_lowercase()]).expect("the drive opens");
+    let (names, drive_folder) =
+        open_listed_folder(&[drive.to_ascii_lowercase()]).expect("the drive opens");
     assert_eq!(names, vec![drive]);
+    let mut entries = read_folder_entries(drive_folder).expect("the drive reads");
     entries
         .next()
         .expect("the drive contains the test folder")
@@ -1923,8 +1924,9 @@ fn a_windows_enumeration_never_yields_dot_entries() {
     write_file(&folder_path.join("a.txt"), b"a");
     write_file(&folder_path.join("b.txt"), b"b");
     std::fs::create_dir(folder_path.join("sub")).expect("the subfolder makes");
-    let (_, enumeration, _folder_file) =
-        open_folder_listing(&path_names_of(&folder_path, &[])).expect("the folder opens");
+    let (_, listed_folder) =
+        open_listed_folder(&path_names_of(&folder_path, &[])).expect("the folder opens");
+    let enumeration = read_folder_entries(listed_folder).expect("the folder reads");
     let mut entry_names: Vec<String> = Vec::new();
     for entry_outcome in enumeration {
         match entry_outcome.expect("the entry reads") {

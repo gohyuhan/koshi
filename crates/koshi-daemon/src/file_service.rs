@@ -943,7 +943,10 @@ fn open_relative_to_folder(
 }
 
 /// Confirm that the entry `opened_file` holds carries the stored name
-/// `requested_name` as its last component. Windows only.
+/// `requested_name` as its last component. Windows only. The name comes
+/// from `FileNameInfo`. If that name differs, such as the short name
+/// `NOTES.TXT` that FAT32 answers after `ReplaceFileW`, the last
+/// component of [`windows_final_path_of_file`] decides.
 ///
 /// # Errors
 /// [`FileServiceRefusal::NotFound`] on a case-only match.
@@ -999,9 +1002,49 @@ fn check_stored_name_of_handle(
         String::from_utf16(&name_wide_characters).map_err(|_| FileServiceRefusal::IoError {
             error_detail: "the name info reply is malformed".to_string(),
         })?;
-    match full_stored_path.rsplit('\\').next() {
+    if full_stored_path.rsplit('\\').next() == Some(requested_name) {
+        return Ok(());
+    }
+    let normalized_path = windows_final_path_of_file(opened_file)?;
+    match normalized_path.rsplit('\\').next() {
         Some(stored_name) if stored_name == requested_name => Ok(()),
         _ => Err(FileServiceRefusal::NotFound),
+    }
+}
+
+/// The normalized final path of the entry an open Windows file holds,
+/// from `GetFinalPathNameByHandleW` with `FILE_NAME_NORMALIZED` and
+/// `VOLUME_NAME_DOS`: `\\?\Y:\p\notes.txt`. Each component is the
+/// stored long name in its stored case.
+#[cfg(windows)]
+fn windows_final_path_of_file(opened_file: &File) -> Result<String, FileServiceRefusal> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+    };
+    let mut path_buffer = vec![0u16; 1024];
+    loop {
+        // SAFETY: the handle is open and the buffer is writable storage.
+        let written_count = unsafe {
+            GetFinalPathNameByHandleW(
+                opened_file.as_raw_handle(),
+                path_buffer.as_mut_ptr(),
+                path_buffer.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        };
+        if written_count == 0 {
+            return Err(FileServiceRefusal::IoError {
+                error_detail: io::Error::last_os_error().to_string(),
+            });
+        }
+        if (written_count as usize) < path_buffer.len() {
+            path_buffer.truncate(written_count as usize);
+            return String::from_utf16(&path_buffer).map_err(|_| FileServiceRefusal::IoError {
+                error_detail: "the final path is malformed".to_string(),
+            });
+        }
+        path_buffer.resize(written_count as usize + 2, 0);
     }
 }
 
@@ -1026,15 +1069,53 @@ fn table_bytes(bytes: &[u8], start_byte_index: usize, length: usize) -> &[u8] {
     }
 }
 
-/// The volume serial number and file id of the entry an open Windows
-/// file holds.
+/// The volume serial number and the 16-byte file id of one entry.
 #[cfg(windows)]
-fn get_file_id_info(
-    opened_file: &File,
-) -> io::Result<windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO> {
+struct WindowsFileIdentity {
+    volume_serial_number: u64,
+    file_id_bytes: [u8; 16],
+}
+
+#[cfg(windows)]
+impl WindowsFileIdentity {
+    /// The file id as 32 lowercase hex characters, byte by byte.
+    fn format_file_id_hex(&self) -> String {
+        self.file_id_bytes
+            .iter()
+            .map(|identifier_byte| format!("{identifier_byte:02x}"))
+            .collect()
+    }
+}
+
+/// The 16 file id bytes of a 64-bit file id: its 8 little-endian bytes,
+/// then 8 zero bytes. NTFS gives the same 16 bytes from `FileIdInfo`.
+#[cfg(windows)]
+fn widen_windows_file_id(file_id: u64) -> [u8; 16] {
+    let mut file_id_bytes = [0u8; 16];
+    file_id_bytes[..8].copy_from_slice(&file_id.to_le_bytes());
+    file_id_bytes
+}
+
+/// Whether one failed `GetFileInformationByHandleEx` call names an
+/// information class that the file system does not hold: error 1
+/// (`ERROR_INVALID_FUNCTION`), 50 (`ERROR_NOT_SUPPORTED`) or 87
+/// (`ERROR_INVALID_PARAMETER`). FAT32 and exFAT answer 87 for
+/// `FileIdInfo` and `FileIdExtdDirectoryInfo`.
+#[cfg(windows)]
+fn is_information_class_unsupported(information_error: &io::Error) -> bool {
+    matches!(information_error.raw_os_error(), Some(1 | 50 | 87))
+}
+
+/// Read the identity of the entry an open Windows file holds. It comes
+/// from `FileIdInfo`. If the file system holds no `FileIdInfo`, it
+/// comes from `GetFileInformationByHandle`: the 32-bit volume serial
+/// number and the 64-bit file index through [`widen_windows_file_id`].
+#[cfg(windows)]
+fn read_windows_file_identity(opened_file: &File) -> io::Result<WindowsFileIdentity> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
     };
     let mut id_info = FILE_ID_INFO::default();
     // SAFETY: the handle is open for as long as `opened_file` lives,
@@ -1047,10 +1128,30 @@ fn get_file_id_info(
             std::mem::size_of::<FILE_ID_INFO>() as u32,
         )
     };
-    if is_id_read == 0 {
+    if is_id_read != 0 {
+        return Ok(WindowsFileIdentity {
+            volume_serial_number: id_info.VolumeSerialNumber,
+            file_id_bytes: id_info.FileId.Identifier,
+        });
+    }
+    let id_error = io::Error::last_os_error();
+    if !is_information_class_unsupported(&id_error) {
+        return Err(id_error);
+    }
+    let mut by_handle_info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open for as long as `opened_file` lives,
+    // and `by_handle_info` is writable storage of the size given.
+    let is_info_read =
+        unsafe { GetFileInformationByHandle(opened_file.as_raw_handle(), &raw mut by_handle_info) };
+    if is_info_read == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(id_info)
+    let file_index =
+        (u64::from(by_handle_info.nFileIndexHigh) << 32) | u64::from(by_handle_info.nFileIndexLow);
+    Ok(WindowsFileIdentity {
+        volume_serial_number: u64::from(by_handle_info.dwVolumeSerialNumber),
+        file_id_bytes: widen_windows_file_id(file_index),
+    })
 }
 
 /// The file basic information of the entry an open Windows file holds.
@@ -1237,7 +1338,7 @@ fn windows_entry_stat_of_file(opened_file: &File) -> Result<EntryStat, FileServi
     if is_info_read == 0 {
         return Err(map_io_error_to_refusal(io::Error::last_os_error()));
     }
-    let id_info = get_file_id_info(opened_file).map_err(map_io_error_to_refusal)?;
+    let file_identity = read_windows_file_identity(opened_file).map_err(map_io_error_to_refusal)?;
     let basic_info = get_file_basic_info(opened_file).map_err(map_io_error_to_refusal)?;
     let file_attributes = by_handle_info.dwFileAttributes;
     let entry_kind = if file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -1251,12 +1352,7 @@ fn windows_entry_stat_of_file(opened_file: &File) -> Result<EntryStat, FileServi
     };
     let file_length_bytes =
         ((u64::from(by_handle_info.nFileSizeHigh)) << 32) | u64::from(by_handle_info.nFileSizeLow);
-    let file_id_hex: String = id_info
-        .FileId
-        .Identifier
-        .iter()
-        .map(|identifier_byte| format!("{identifier_byte:02x}"))
-        .collect();
+    let file_id_hex = file_identity.format_file_id_hex();
     let modified_time_unix_ns = file_time_ticks_to_unix_ns(basic_info.LastWriteTime);
     Ok(EntryStat {
         entry_kind,
@@ -1269,9 +1365,9 @@ fn windows_entry_stat_of_file(opened_file: &File) -> Result<EntryStat, FileServi
         modified_time_unix_ns,
         file_version: format!(
             "windows:{}:{file_id_hex}:{}:{}:{file_length_bytes}",
-            id_info.VolumeSerialNumber, basic_info.LastWriteTime, basic_info.ChangeTime
+            file_identity.volume_serial_number, basic_info.LastWriteTime, basic_info.ChangeTime
         ),
-        identity_key: format!("{}:{file_id_hex}", id_info.VolumeSerialNumber),
+        identity_key: format!("{}:{file_id_hex}", file_identity.volume_serial_number),
     })
 }
 
@@ -1525,13 +1621,27 @@ fn clear_readdir_errno() {
     }
 }
 
+/// The directory information class a Windows folder enumeration reads.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsDirectoryInfoClass {
+    /// `FileIdExtdDirectoryInfo`, with 16-byte file ids.
+    IdExtd,
+    /// `FileIdBothDirectoryInfo`, with 64-bit file ids, for a file
+    /// system that holds no `FileIdExtdDirectoryInfo`, such as FAT32 and
+    /// exFAT.
+    IdBoth,
+}
+
 /// The Windows folder entry iterator. Entries come from
-/// `GetFileInformationByHandleEx` with `FileIdExtdDirectoryInfo` on the
-/// folder handle, one buffer at a time.
+/// `GetFileInformationByHandleEx` on the folder handle, one buffer at a
+/// time: `FileIdExtdDirectoryInfo`, or `FileIdBothDirectoryInfo` when
+/// the first read finds that class unsupported.
 #[cfg(windows)]
 struct WindowsFolderEntries {
     folder_file: File,
     volume_serial_number: u64,
+    directory_info_class: WindowsDirectoryInfoClass,
     directory_info_bytes: Vec<u8>,
     next_entry_byte_index: usize,
     is_finished: bool,
@@ -1544,12 +1654,13 @@ impl WindowsFolderEntries {
     /// # Errors
     /// The mapped refusal of the volume serial read failure.
     fn open(folder_file: File) -> Result<WindowsFolderEntries, FileServiceRefusal> {
-        let volume_serial_number = get_file_id_info(&folder_file)
+        let volume_serial_number = read_windows_file_identity(&folder_file)
             .map_err(map_io_error_to_refusal)?
-            .VolumeSerialNumber;
+            .volume_serial_number;
         Ok(WindowsFolderEntries {
             folder_file,
             volume_serial_number,
+            directory_info_class: WindowsDirectoryInfoClass::IdExtd,
             directory_info_bytes: Vec::new(),
             next_entry_byte_index: 0,
             is_finished: false,
@@ -1587,19 +1698,24 @@ impl WindowsFolderEntries {
     fn refill_buffer(&mut self) -> Result<bool, FileServiceRefusal> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            FileIdExtdDirectoryInfo, GetFileInformationByHandleEx,
+            FileIdBothDirectoryInfo, FileIdExtdDirectoryInfo, GetFileInformationByHandleEx,
         };
-        if self.directory_info_bytes.is_empty() {
+        let is_first_read = self.directory_info_bytes.is_empty();
+        if is_first_read {
             self.directory_info_bytes.resize(64 * 1024, 0);
         }
         loop {
+            let information_class = match self.directory_info_class {
+                WindowsDirectoryInfoClass::IdExtd => FileIdExtdDirectoryInfo,
+                WindowsDirectoryInfoClass::IdBoth => FileIdBothDirectoryInfo,
+            };
             // SAFETY: the folder handle is open for as long as
             // `folder_file` lives. The buffer is writable storage of
             // the size given.
             let read_result = unsafe {
                 GetFileInformationByHandleEx(
                     self.folder_file.as_raw_handle(),
-                    FileIdExtdDirectoryInfo,
+                    information_class,
                     self.directory_info_bytes.as_mut_ptr().cast(),
                     self.directory_info_bytes.len() as u32,
                 )
@@ -1622,6 +1738,12 @@ impl WindowsFolderEntries {
                     self.directory_info_bytes
                         .resize(self.directory_info_bytes.len() * 2, 0);
                 }
+                _ if is_first_read
+                    && self.directory_info_class == WindowsDirectoryInfoClass::IdExtd
+                    && is_information_class_unsupported(&read_error) =>
+                {
+                    self.directory_info_class = WindowsDirectoryInfoClass::IdBoth;
+                }
                 _ => return Err(map_io_error_to_refusal(read_error)),
             }
         }
@@ -1629,19 +1751,28 @@ impl WindowsFolderEntries {
 
     /// Parse the entry at the current offset and advance past it.
     fn parse_entry_at_offset(&mut self) -> Result<FolderEntryOutcome, FileServiceRefusal> {
-        // `FILE_ID_EXTD_DIR_INFO` layout, in bytes: NextEntryOffset 0,
-        // FileIndex 4, CreationTime 8, LastAccessTime 16,
-        // LastWriteTime 24, ChangeTime 32, EndOfFile 40,
-        // AllocationSize 48, FileAttributes 56, FileNameLength 60,
-        // EaSize 64, ReparsePointTag 68, FileId 72..88, FileName 88.
-        const NEXT_ENTRY_OFFSET_BYTE_INDEX: usize = 0;
-        const LAST_WRITE_TIME_BYTE_INDEX: usize = 24;
-        const CHANGE_TIME_BYTE_INDEX: usize = 32;
-        const END_OF_FILE_BYTE_INDEX: usize = 40;
-        const FILE_ATTRIBUTES_BYTE_INDEX: usize = 56;
-        const FILE_NAME_LENGTH_BYTE_INDEX: usize = 60;
-        const FILE_ID_BYTE_INDEX: usize = 72;
-        const FILE_NAME_BYTE_INDEX: usize = 88;
+        use std::mem::offset_of;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO,
+        };
+        const NEXT_ENTRY_OFFSET_BYTE_INDEX: usize =
+            offset_of!(FILE_ID_EXTD_DIR_INFO, NextEntryOffset);
+        const LAST_WRITE_TIME_BYTE_INDEX: usize = offset_of!(FILE_ID_EXTD_DIR_INFO, LastWriteTime);
+        const CHANGE_TIME_BYTE_INDEX: usize = offset_of!(FILE_ID_EXTD_DIR_INFO, ChangeTime);
+        const END_OF_FILE_BYTE_INDEX: usize = offset_of!(FILE_ID_EXTD_DIR_INFO, EndOfFile);
+        const FILE_ATTRIBUTES_BYTE_INDEX: usize = offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes);
+        const FILE_NAME_LENGTH_BYTE_INDEX: usize =
+            offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength);
+        let (file_id_byte_index, file_name_byte_index) = match self.directory_info_class {
+            WindowsDirectoryInfoClass::IdExtd => (
+                offset_of!(FILE_ID_EXTD_DIR_INFO, FileId),
+                offset_of!(FILE_ID_EXTD_DIR_INFO, FileName),
+            ),
+            WindowsDirectoryInfoClass::IdBoth => (
+                offset_of!(FILE_ID_BOTH_DIR_INFO, FileId),
+                offset_of!(FILE_ID_BOTH_DIR_INFO, FileName),
+            ),
+        };
         let entry_bytes = &self.directory_info_bytes[self.next_entry_byte_index..];
         let read_u32 = |byte_index: usize| -> u32 {
             u32::from_ne_bytes(
@@ -1663,13 +1794,24 @@ impl WindowsFolderEntries {
         let file_length_bytes = read_i64(END_OF_FILE_BYTE_INDEX).max(0) as u64;
         let last_write_time = read_i64(LAST_WRITE_TIME_BYTE_INDEX);
         let change_time = read_i64(CHANGE_TIME_BYTE_INDEX);
-        let file_id_bytes = table_bytes(entry_bytes, FILE_ID_BYTE_INDEX, 16);
-        let file_id_hex: String = file_id_bytes
-            .iter()
-            .map(|identifier_byte| format!("{identifier_byte:02x}"))
-            .collect();
+        let file_identity = WindowsFileIdentity {
+            volume_serial_number: self.volume_serial_number,
+            file_id_bytes: match self.directory_info_class {
+                WindowsDirectoryInfoClass::IdExtd => {
+                    table_bytes(entry_bytes, file_id_byte_index, 16)
+                        .try_into()
+                        .unwrap_or([0; 16])
+                }
+                WindowsDirectoryInfoClass::IdBoth => widen_windows_file_id(u64::from_ne_bytes(
+                    table_bytes(entry_bytes, file_id_byte_index, 8)
+                        .try_into()
+                        .unwrap_or([0; 8]),
+                )),
+            },
+        };
+        let file_id_hex = file_identity.format_file_id_hex();
         let name_wide_characters: Vec<u16> =
-            table_bytes(entry_bytes, FILE_NAME_BYTE_INDEX, file_name_length)
+            table_bytes(entry_bytes, file_name_byte_index, file_name_length)
                 .chunks_exact(2)
                 .map(|character_bytes| u16::from_ne_bytes([character_bytes[0], character_bytes[1]]))
                 .collect();
@@ -1695,7 +1837,7 @@ impl WindowsFolderEntries {
         };
         let file_version = format!(
             "windows:{}:{file_id_hex}:{last_write_time}:{change_time}:{file_length_bytes}",
-            self.volume_serial_number
+            file_identity.volume_serial_number
         );
         let raw_mode = if file_attributes & 0x1 != 0 {
             0o444
@@ -1752,14 +1894,31 @@ fn serve_list_folder_call(
     path_names: &[String],
     stream_socket: &mut StreamSocket,
 ) -> ListServeOutcome {
-    let (folder_path_names, entry_iterator, requested_folder_file) =
-        match open_folder_listing(path_names) {
-            Ok(listing) => listing,
-            Err(refusal) => return ListServeOutcome::Refused(refusal),
-        };
+    let (folder_path_names, folder_file) = match open_listed_folder(path_names) {
+        Ok(listed_folder) => listed_folder,
+        Err(refusal) => return ListServeOutcome::Refused(refusal),
+    };
     server.prune_listings();
     let should_include_subtree = !is_root_path_names(&folder_path_names)
         && server.was_listed_recently(&parent_path_names(&folder_path_names));
+    let watch_registry = &server.watch_registry;
+    let listing_start_sequence = watch_registry.take_listing_start_sequence();
+    let requested_watch_number = watch_registry
+        .add_folder_watches(
+            server,
+            &[(folder_path_names.clone(), &folder_file)],
+            listing_start_sequence,
+        )
+        .first()
+        .copied()
+        .flatten();
+    let entry_iterator = match read_folder_entries(folder_file) {
+        Ok(entry_iterator) => entry_iterator,
+        Err(refusal) => {
+            watch_registry.remove_folder_watch(server, &folder_path_names);
+            return ListServeOutcome::Refused(refusal);
+        }
+    };
     let mut folders_to_list = VecDeque::new();
     let mut remaining_entry_count = MAX_SUBTREE_ENTRY_COUNT;
     if stream_folder_entries(
@@ -1770,107 +1929,73 @@ fn serve_list_folder_call(
         &mut remaining_entry_count,
     )
     .is_err()
+        || write_folder_listed(stream_socket, &folder_path_names, requested_watch_number).is_err()
     {
         return ListServeOutcome::StreamEnded;
     }
     server.record_listings(std::slice::from_ref(&folder_path_names));
-
-    struct CollectedSubfolder {
-        folder_path_names: Vec<String>,
-        folder_file: File,
-        outcomes: Vec<Result<FolderEntryOutcome, FileServiceRefusal>>,
-    }
-    let mut collected_subfolders: Vec<CollectedSubfolder> = Vec::new();
     let mut folders_seen = HashSet::new();
-    let mut skipped_subfolder_names: Vec<Vec<String>> = Vec::new();
-    while remaining_entry_count > 0 {
-        let Some(subfolder_names) = folders_to_list.pop_front() else {
-            break;
-        };
-        if !folders_seen.insert(subfolder_names.clone()) {
-            continue;
-        }
-        let Ok((stored_names, subfolder_entries, subfolder_file)) =
-            open_folder_listing(&subfolder_names)
-        else {
-            skipped_subfolder_names.push(subfolder_names);
-            continue;
-        };
-        let collected = subfolder_entries
-            .take(remaining_entry_count + 1)
-            .collect::<Result<Vec<_>, _>>();
-        let Ok(entries) = collected else {
-            skipped_subfolder_names.push(stored_names);
-            continue;
-        };
-        if entries.len() > remaining_entry_count {
-            skipped_subfolder_names.push(stored_names);
-            continue;
-        }
-        remaining_entry_count -= entries.len();
-        for entry_outcome in &entries {
-            if let FolderEntryOutcome::Entry(folder_entry) = entry_outcome {
-                if folder_entry.attributes.entry_kind == FileEntryKind::Directory {
-                    let mut child_names = stored_names.clone();
-                    child_names.push(folder_entry.entry_name.clone());
-                    folders_to_list.push_back(child_names);
-                }
+    while remaining_entry_count > 0 && !folders_to_list.is_empty() {
+        let mut opened_folders: Vec<(Vec<String>, File)> = Vec::new();
+        while opened_folders.len() < watch::MAX_WATCH_INSTALL_BATCH_FOLDER_COUNT {
+            let Some(subfolder_names) = folders_to_list.pop_front() else {
+                break;
+            };
+            if !folders_seen.insert(subfolder_names.clone()) {
+                continue;
+            }
+            if let Ok(opened_folder) = open_listed_folder(&subfolder_names) {
+                opened_folders.push(opened_folder);
             }
         }
-        collected_subfolders.push(CollectedSubfolder {
-            folder_path_names: stored_names,
-            folder_file: subfolder_file,
-            outcomes: entries.into_iter().map(Ok).collect(),
-        });
-    }
-    for skipped_names in &skipped_subfolder_names {
-        server
-            .watch_registry
-            .remove_folder_watch(server, skipped_names);
-    }
-    let listing_start_sequence = server.watch_registry.take_listing_start_sequence();
-    let mut watch_folders: Vec<(Vec<String>, File)> =
-        Vec::with_capacity(collected_subfolders.len() + 1);
-    watch_folders.push((folder_path_names.clone(), requested_folder_file));
-    for collected in &collected_subfolders {
-        let folder_clone = match collected.folder_file.try_clone() {
-            Ok(folder_clone) => folder_clone,
-            Err(_) => continue,
+        let batch_watch_numbers = {
+            let batch_folders: Vec<(Vec<String>, &File)> = opened_folders
+                .iter()
+                .map(|(stored_names, subfolder_file)| (stored_names.clone(), subfolder_file))
+                .collect();
+            watch_registry.add_folder_watches(server, &batch_folders, listing_start_sequence)
         };
-        watch_folders.push((collected.folder_path_names.clone(), folder_clone));
-    }
-    let watch_numbers =
-        server
-            .watch_registry
-            .add_folder_watches(server, watch_folders, listing_start_sequence);
-    let requested_watch_number = watch_numbers.first().cloned().flatten();
-    if write_folder_listed(stream_socket, &folder_path_names, requested_watch_number).is_err() {
-        return ListServeOutcome::StreamEnded;
-    }
-    for (subfolder_index, collected) in collected_subfolders.into_iter().enumerate() {
-        let mut ignored_remaining = usize::MAX;
-        if stream_folder_entries(
-            stream_socket,
-            &collected.folder_path_names,
-            collected.outcomes.into_iter(),
-            None,
-            &mut ignored_remaining,
-        )
-        .is_err()
+        for ((stored_names, subfolder_file), subfolder_watch_number) in
+            opened_folders.into_iter().zip(batch_watch_numbers)
         {
-            return ListServeOutcome::StreamEnded;
+            let collected_entries = read_folder_entries(subfolder_file).map(|subfolder_entries| {
+                subfolder_entries
+                    .take(remaining_entry_count + 1)
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            let entries = match collected_entries {
+                Ok(Ok(entries)) if entries.len() <= remaining_entry_count => entries,
+                _ => {
+                    watch_registry.remove_folder_watch(server, &stored_names);
+                    continue;
+                }
+            };
+            remaining_entry_count -= entries.len();
+            for entry_outcome in &entries {
+                if let FolderEntryOutcome::Entry(folder_entry) = entry_outcome {
+                    if folder_entry.attributes.entry_kind == FileEntryKind::Directory {
+                        let mut child_names = stored_names.clone();
+                        child_names.push(folder_entry.entry_name.clone());
+                        folders_to_list.push_back(child_names);
+                    }
+                }
+            }
+            let mut unbudgeted_entry_count = usize::MAX;
+            if stream_folder_entries(
+                stream_socket,
+                &stored_names,
+                entries.into_iter().map(Ok),
+                None,
+                &mut unbudgeted_entry_count,
+            )
+            .is_err()
+                || write_folder_listed(stream_socket, &stored_names, subfolder_watch_number)
+                    .is_err()
+            {
+                return ListServeOutcome::StreamEnded;
+            }
+            server.record_listings(std::slice::from_ref(&stored_names));
         }
-        let subfolder_watch_number = watch_numbers.get(subfolder_index + 1).cloned().flatten();
-        if write_folder_listed(
-            stream_socket,
-            &collected.folder_path_names,
-            subfolder_watch_number,
-        )
-        .is_err()
-        {
-            return ListServeOutcome::StreamEnded;
-        }
-        server.record_listings(std::slice::from_ref(&collected.folder_path_names));
     }
     match write_answer(stream_socket, &FileServiceAnswer::ListingEnd) {
         Ok(()) => ListServeOutcome::Answered,
@@ -1893,23 +2018,17 @@ fn write_folder_listed(
     )
 }
 
-/// Open one folder through its stored names without following links.
-/// A non-directory answers `NotFolder`.
-fn open_folder_listing(
-    path_names: &[String],
-) -> Result<(Vec<String>, FolderEntryIterator, File), FileServiceRefusal> {
+/// Open one folder for listing through its stored names, following no
+/// link. Answers its stored names and its handle. A non-directory
+/// answers `NotFolder`.
+fn open_listed_folder(path_names: &[String]) -> Result<(Vec<String>, File), FileServiceRefusal> {
     #[cfg(windows)]
     if path_names.len() == 1 {
         let drive_letter =
             validate_path_names(path_names, true)?.ok_or(FileServiceRefusal::InvalidName)?;
         let root =
             open_drive_root_folder(drive_letter, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)?;
-        let root_clone = root.try_clone().map_err(map_io_error_to_refusal)?;
-        return Ok((
-            vec![drive_letter.to_string()],
-            FolderEntryIterator::Windows(WindowsFolderEntries::open(root)?),
-            root_clone,
-        ));
+        return Ok((vec![drive_letter.to_string()], root));
     }
     let resolved = resolve_entry_path(path_names)?;
     if stat_entry(&resolved)?.entry_kind != FileEntryKind::Directory {
@@ -1919,18 +2038,28 @@ fn open_folder_listing(
         Some(entry_name) => open_child_folder(&resolved.parent_folder, entry_name)?,
         None => resolved.parent_folder,
     };
-    let folder_file_clone = folder_file.try_clone().map_err(map_io_error_to_refusal)?;
+    Ok((resolved.stored_path_names, folder_file))
+}
+
+/// Start reading the entries of one open folder.
+fn read_folder_entries(folder_file: File) -> Result<FolderEntryIterator, FileServiceRefusal> {
     #[cfg(unix)]
-    let entry_iterator = FolderEntryIterator::Unix(UnixFolderEntries::open(folder_file)?);
+    {
+        Ok(FolderEntryIterator::Unix(UnixFolderEntries::open(
+            folder_file,
+        )?))
+    }
     #[cfg(windows)]
-    let entry_iterator = FolderEntryIterator::Windows(WindowsFolderEntries::open(folder_file)?);
+    {
+        Ok(FolderEntryIterator::Windows(WindowsFolderEntries::open(
+            folder_file,
+        )?))
+    }
     #[cfg(not(any(unix, windows)))]
-    let entry_iterator = FolderEntryIterator::Unsupported;
-    Ok((
-        resolved.stored_path_names,
-        entry_iterator,
-        folder_file_clone,
-    ))
+    {
+        let _ = folder_file;
+        Ok(FolderEntryIterator::Unsupported)
+    }
 }
 
 /// Write at most 1024 names per record, then `FolderListed`. Each name

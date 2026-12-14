@@ -1523,14 +1523,16 @@ fn a_listing_with_a_watch_stream_carries_a_watch_number_and_a_created_file_arriv
 }
 
 #[test]
-fn a_router_start_restores_a_half_written_file() {
+fn a_router_start_restores_a_half_written_file_from_an_abandoned_journal_folder() {
     let server_home_directory = build_short_test_directory();
     let runtime_directory = resolve_runtime_directory_under_home(server_home_directory.path());
     let state_directory = resolve_log_directory_under_home(server_home_directory.path())
         .parent()
         .expect("the state directory stands")
         .to_path_buf();
-    let journal_folder = state_directory.join("file-service-writes");
+    let journal_folder = state_directory
+        .join("file-service-writes")
+        .join("0000000000000000");
     std::fs::create_dir_all(&journal_folder).expect("the journal folder makes");
     let file_path = server_home_directory.path().join("notes.txt");
     write_file(&file_path, b"WXYZefghijZZZZ");
@@ -1539,7 +1541,7 @@ fn a_router_start_restores_a_half_written_file() {
     std::fs::write(journal_folder.join(format!("{write_id}.backup")), b"abcd")
         .expect("the backup writes");
     let record_text = format!(
-        "{{\"journal_format\":1,\"write_step\":{{\"WritingInPlace\":{{\"target_path_names\":{},\"target_identity_key\":{},\"backup_file_name\":\"{write_id}.backup\",\"old_file_length_bytes\":10,\"backed_up_ranges\":[{{\"start_offset_byte_count\":0,\"byte_count\":4}}]}}}}}}",
+        "{{\"journal_format\":1,\"write_step\":{{\"WritingInPlace\":{{\"target_path_names\":{},\"target_identity_key\":{},\"old_file_length_bytes\":10,\"backed_up_ranges\":[{{\"start_offset_byte_count\":0,\"byte_count\":4}}]}}}}}}",
         serde_json::to_string(&path_names_of(&file_path)).expect("the names encode"),
         serde_json::to_string(&identity_key).expect("the identity encodes"),
     );

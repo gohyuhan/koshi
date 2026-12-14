@@ -3915,3 +3915,49 @@ fn an_import_refuses_a_descriptor_that_is_not_a_stream_socket() {
     }
     let _ = pipe_read_descriptor.as_raw_fd();
 }
+
+#[test]
+fn closing_the_halves_after_the_peer_shut_its_write_side_ends_a_blocked_write() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("the listener binds");
+    let peer_stream =
+        TcpStream::connect(listener.local_addr().expect("the address")).expect("the peer connects");
+    let (served_stream, _) = listener.accept().expect("the listener accepts");
+    let (mut reader_socket, mut writer_socket, halves_closer) =
+        StreamSocket::from_tcp_stream(served_stream)
+            .split_into_halves()
+            .expect("the socket splits");
+    let written_byte_count = Arc::new(AtomicU64::new(0));
+    let writer_byte_count = Arc::clone(&written_byte_count);
+    let (write_ended_sender, write_ended_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let chunk_bytes = [b'x'; 4096];
+        while let Ok(chunk_byte_count) = writer_socket.write(&chunk_bytes) {
+            writer_byte_count.fetch_add(chunk_byte_count as u64, Ordering::SeqCst);
+        }
+        let _ = write_ended_sender.send(());
+    });
+    // The writer stands blocked once its byte count holds still for 500 ms.
+    let mut previous_byte_count = u64::MAX;
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let current_byte_count = written_byte_count.load(Ordering::SeqCst);
+        if current_byte_count == previous_byte_count && current_byte_count > 0 {
+            break;
+        }
+        previous_byte_count = current_byte_count;
+    }
+    peer_stream
+        .shutdown(Shutdown::Write)
+        .expect("the peer shuts its write side");
+    let mut read_bytes = [0u8; 16];
+    assert_eq!(
+        reader_socket.read(&mut read_bytes).expect("the read ends"),
+        0
+    );
+    halves_closer.close();
+    assert_eq!(
+        write_ended_receiver.recv_timeout(Duration::from_secs(10)),
+        Ok(())
+    );
+    drop(peer_stream);
+}
