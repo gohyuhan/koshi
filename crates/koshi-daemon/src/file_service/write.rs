@@ -107,6 +107,18 @@ impl FileServiceCommitGate {
     /// Close the gate to new commits. Running commits finish.
     pub(crate) fn close_to_new_commits(&self) {
         lock_commit_gate(&self.gate_state).is_closed_to_new_commits = true;
+        self.target_released.notify_all();
+    }
+
+    /// Refuse new permits and wait until the last permit drops.
+    pub(crate) fn close_and_wait_for_commits(&self) {
+        self.close_to_new_commits();
+        let _drained_gate = self
+            .target_released
+            .wait_while(lock_commit_gate(&self.gate_state), |gate_state| {
+                gate_state.running_commit_count != 0
+            })
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
     }
 
     /// Open the gate to new commits again.
@@ -147,10 +159,9 @@ impl Drop for CommitPermit<'_> {
 pub(crate) struct FileServiceWriteContext {
     pub(crate) write_journal: Option<WriteJournal>,
     pub(crate) commit_gate: FileServiceCommitGate,
-    /// One unfinished restore per held entry: the hold key beside
-    /// the gate, mapping to the journal record path that holds the
-    /// backup.
-    restore_holds: Mutex<HashMap<String, PathBuf>>,
+    /// The pending records for each file identity, including records
+    /// from other journal folders.
+    restore_holds: Mutex<HashMap<String, Vec<PathBuf>>>,
 }
 
 impl FileServiceWriteContext {
@@ -160,15 +171,22 @@ impl FileServiceWriteContext {
         self.restore_holds
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner())
-            .insert(hold_key, record_path);
+            .entry(hold_key)
+            .or_default()
+            .push(record_path);
     }
 
-    fn restore_hold_record_path(&self, hold_key: &str) -> Option<PathBuf> {
-        self.restore_holds
+    fn find_restore_holds(&self, entry_stat: &EntryStat) -> Option<(String, Vec<PathBuf>)> {
+        let holds = self
+            .restore_holds
             .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner())
-            .get(hold_key)
-            .cloned()
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        if holds.is_empty() {
+            return None;
+        }
+        let hold_key = RecordedFileIdentity::from_entry_stat(entry_stat).restore_hold_key();
+        let paths = holds.get(&hold_key)?;
+        Some((hold_key, paths.clone()))
     }
 
     fn clear_restore_hold(&self, hold_key: &str) {
@@ -177,79 +195,43 @@ impl FileServiceWriteContext {
             .unwrap_or_else(|poison_error| poison_error.into_inner())
             .remove(hold_key);
     }
-}
 
-/// Why a held restore did not let a call go on.
-enum HeldRestoreError {
-    /// The commit gate is closed to new commits.
-    CommitGateClosed,
-    /// The call answers this refusal.
-    Refused(FileServiceRefusal),
-}
-
-impl HeldRestoreError {
-    /// The call outcome of this error: `StreamEnded` for a closed
-    /// gate, the refusal otherwise.
-    fn into_call_serve_outcome(self) -> CallServeOutcome {
-        match self {
-            HeldRestoreError::CommitGateClosed => CallServeOutcome::StreamEnded,
-            HeldRestoreError::Refused(refusal) => CallServeOutcome::Refused(refusal),
-        }
-    }
-}
-
-/// Replay the held restore of `entry_stat`, when one stands, under
-/// one commit permit on the entry identity. Answers the entry stat
-/// after a restore, or `None` with no hold or a discarded record.
-///
-/// # Errors
-/// [`HeldRestoreError::CommitGateClosed`] when the commit gate is
-/// closed. [`HeldRestoreError::Refused`] with
-/// `NotWritable{RestorePending}` when the held record cannot replay,
-/// and with the refusal of a failed re-look at the entry after a
-/// restore.
-fn replay_restore_hold_if_held(
-    write_context: &FileServiceWriteContext,
-    change_target: &ChangeTarget,
-    entry_stat: &EntryStat,
-) -> Result<Option<EntryStat>, HeldRestoreError> {
-    let hold_key = RecordedFileIdentity::from_entry_stat(entry_stat).restore_hold_key();
-    if write_context.restore_hold_record_path(&hold_key).is_none() {
-        return Ok(None);
-    }
-    let Some(write_journal) = &write_context.write_journal else {
-        return Err(HeldRestoreError::Refused(FileServiceRefusal::NotWritable {
-            reason: NotWritableReason::RestorePending,
-        }));
-    };
-    let Some(_commit_permit) = write_context
-        .commit_gate
-        .start_commit(std::slice::from_ref(&entry_stat.identity_key))
-    else {
-        return Err(HeldRestoreError::CommitGateClosed);
-    };
-    let Some(record_path) = write_context.restore_hold_record_path(&hold_key) else {
-        return Ok(None);
-    };
-    match write_journal.replay_record_file(&record_path) {
-        ReplayOutcome::Deferred => {
-            Err(HeldRestoreError::Refused(FileServiceRefusal::NotWritable {
+    /// Take the permit for the affected entries, then replay their holds.
+    /// The caller checks the names and required versions under this permit.
+    ///
+    /// # Errors
+    /// A closed gate ends the stream. An unfinished restore refuses the
+    /// change with `RestorePending`.
+    fn start_entry_commit(
+        &self,
+        entries: &[&EntryStat],
+    ) -> Result<CommitPermit<'_>, CallServeOutcome> {
+        let identity_keys: Vec<String> = entries
+            .iter()
+            .map(|entry_stat| entry_stat.identity_key.clone())
+            .collect();
+        let permit = self
+            .commit_gate
+            .start_commit(&identity_keys)
+            .ok_or(CallServeOutcome::StreamEnded)?;
+        for entry_stat in entries {
+            let Some((hold_key, record_paths)) = self.find_restore_holds(entry_stat) else {
+                continue;
+            };
+            let restore_pending = CallServeOutcome::Refused(FileServiceRefusal::NotWritable {
                 reason: NotWritableReason::RestorePending,
-            }))
+            });
+            let Some(journal) = &self.write_journal else {
+                return Err(restore_pending);
+            };
+            for record_path in record_paths {
+                if journal.replay_record_file(&record_path) == ReplayOutcome::Deferred {
+                    return Err(restore_pending);
+                }
+            }
+            self.clear_restore_hold(&hold_key);
         }
-        ReplayOutcome::Restored => {
-            write_context.clear_restore_hold(&hold_key);
-            let restored_stat = find_entry_in_change_folder(
-                &change_target.change_folder,
-                &change_target.entry_name,
-            )
-            .map_err(HeldRestoreError::Refused)?;
-            Ok(Some(restored_stat))
-        }
-        ReplayOutcome::Discarded => {
-            write_context.clear_restore_hold(&hold_key);
-            Ok(None)
-        }
+        Ok(permit)
     }
 }
 
@@ -258,16 +240,15 @@ pub(crate) fn create_write_context(
     write_journal: Option<WriteJournal>,
     commits_ended_sender: Sender<crate::router::RouterEvent>,
 ) -> Arc<FileServiceWriteContext> {
-    let restore_holds: HashMap<String, PathBuf> = write_journal
-        .as_ref()
-        .map(|journal| {
-            journal
-                .deferred_restore_holds()
-                .into_iter()
-                .map(|deferred_hold| (deferred_hold.hold_key, deferred_hold.record_path))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut restore_holds: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    if let Some(journal) = &write_journal {
+        for hold in journal.deferred_restore_holds() {
+            restore_holds
+                .entry(hold.hold_key)
+                .or_default()
+                .push(hold.record_path);
+        }
+    }
     Arc::new(FileServiceWriteContext {
         write_journal,
         restore_holds: Mutex::new(restore_holds),
@@ -582,9 +563,10 @@ fn saved_write(new_version: String) -> WriteCallOutcome {
     }
 }
 
-/// Serve one `WriteSessionFile` call. The old file stays whole on every
-/// refusal and on every stream end. A staging file that no journal
-/// record names is deleted after the answer.
+/// Serve one `WriteSessionFile` call. An incomplete upload leaves the
+/// target unchanged. If a commit and its rollback both fail, the journal
+/// keeps the backup and holds the file for replay. The caller removes
+/// unreferenced staging files after the answer.
 pub(crate) fn serve_write_session_file_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
@@ -616,18 +598,25 @@ pub(crate) fn serve_write_session_file_call(
     if entry_stat.entry_kind != FileEntryKind::RegularFile {
         return refused_write(FileServiceRefusal::NotRegularFile);
     }
-    match replay_restore_hold_if_held(write_context, &change_target, &entry_stat) {
-        Ok(Some(restored_stat)) => {
-            entry_stat = restored_stat;
-        }
-        Ok(None) => {}
-        Err(HeldRestoreError::CommitGateClosed) => {
-            return WriteCallOutcome {
-                outcome: CallServeOutcome::StreamEnded,
-                staging_path_to_delete_after_answer: None,
+    if write_context.find_restore_holds(&entry_stat).is_some() {
+        let _permit = match write_context.start_entry_commit(&[&entry_stat]) {
+            Ok(permit) => permit,
+            Err(outcome) => {
+                return WriteCallOutcome {
+                    outcome,
+                    staging_path_to_delete_after_answer: None,
+                }
             }
-        }
-        Err(HeldRestoreError::Refused(refusal)) => return refused_write(refusal),
+        };
+        entry_stat = match verify_entry_unchanged(
+            &change_target.change_folder,
+            &change_target.entry_name,
+            &entry_stat.identity_key,
+            Some(base_version),
+        ) {
+            Ok(restored_stat) => restored_stat,
+            Err(refusal) => return refused_write(refusal),
+        };
     }
     if entry_stat.file_version != base_version {
         return refused_write(FileServiceRefusal::Changed);
@@ -671,7 +660,7 @@ pub(crate) fn serve_write_session_file_call(
         &staged_write,
         stream_socket,
     );
-    if !write_journal.has_write_record(&staged_write.write_id) {
+    if write_journal.can_delete_staging_file(&staged_write.write_id) {
         write_outcome.staging_path_to_delete_after_answer = Some(staged_write.staging_path);
     }
     write_outcome
@@ -726,14 +715,14 @@ fn receive_and_commit_staged_write(
         }
     }
     drop(staging_file);
-    let Some(_commit_permit) = write_context
-        .commit_gate
-        .start_commit(&[identity_key.to_string()])
-    else {
-        return WriteCallOutcome {
-            outcome: CallServeOutcome::StreamEnded,
-            staging_path_to_delete_after_answer: None,
-        };
+    let _commit_permit = match write_context.start_entry_commit(&[entry_stat]) {
+        Ok(permit) => permit,
+        Err(outcome) => {
+            return WriteCallOutcome {
+                outcome,
+                staging_path_to_delete_after_answer: None,
+            }
+        }
     };
     let (mut opened_file, _commit_metadata) = match open_verified_regular_file_for_commit_at(
         &change_target.change_folder.folder,
@@ -766,7 +755,15 @@ fn receive_and_commit_staged_write(
         &mut opened_file,
     ) {
         Ok(prepared_commit) => prepared_commit,
-        Err(refusal) => return refused_write(refusal),
+        Err(refusal) => {
+            if !write_journal.can_delete_staging_file(&staged_write.write_id) {
+                write_context.add_restore_hold(
+                    RecordedFileIdentity::from_entry_stat(entry_stat).restore_hold_key(),
+                    staged_write.staging_path.with_extension("journal"),
+                );
+            }
+            return refused_write(refusal);
+        }
     };
     match apply_prepared_commit(
         write_context,
@@ -1025,7 +1022,7 @@ fn find_free_bytes_of_file_volume(target_file: &File) -> Option<u64> {
 /// each written range below the old length, then the cut tail when the
 /// file shrinks. Example: old length 10, written range (4, 8), new
 /// length 12 gives the one range (4, 6).
-fn list_backed_up_ranges(
+pub(super) fn list_backed_up_ranges(
     written_ranges: &[WrittenRange],
     old_file_length_bytes: u64,
     file_length_bytes: u64,
@@ -1076,25 +1073,39 @@ fn write_backup_into_staging_file(
     staging_file.sync_all()
 }
 
-/// Put the backed-up bytes back into `target_file` at their offsets,
-/// set its length to `old_file_length_bytes`, and sync it. The staging
-/// file holds the backed-up ranges one after another from
-/// `backup_start_offset_byte_count`.
-///
-/// # Errors
-/// The first open, copy, length or sync failure.
-pub(crate) fn restore_backed_up_bytes(
-    target_file: &mut File,
-    old_file_length_bytes: u64,
+/// Open a staging file that holds the upload and every backup range.
+pub(super) fn open_verified_staging_file(
     staging_path: &Path,
     backup_start_offset_byte_count: u64,
     backed_up_ranges: &[WrittenRange],
+) -> io::Result<File> {
+    let staging_file = File::open(staging_path)?;
+    let expected_length = backed_up_ranges
+        .iter()
+        .try_fold(backup_start_offset_byte_count, |offset, range| {
+            offset.checked_add(range.byte_count)
+        });
+    if expected_length != Some(staging_file.metadata()?.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the staging file length does not match the recorded ranges",
+        ));
+    }
+    Ok(staging_file)
+}
+
+/// Restore the old bytes and length from the verified staging file and sync the target.
+pub(super) fn restore_backed_up_bytes(
+    target_file: &mut File,
+    old_file_length_bytes: u64,
+    staging_file: &mut File,
+    backup_start_offset_byte_count: u64,
+    backed_up_ranges: &[WrittenRange],
 ) -> io::Result<()> {
-    let mut staging_file = File::open(staging_path)?;
     let mut backup_offset_byte_count = backup_start_offset_byte_count;
     for backed_up_range in backed_up_ranges {
         copy_file_bytes(
-            &mut staging_file,
+            staging_file,
             backup_offset_byte_count,
             backed_up_range.byte_count,
             target_file,
@@ -1198,11 +1209,11 @@ fn prepare_in_place_commit(
 /// 2. Writes the ranges, sets the length, and syncs the target.
 /// 3. Deletes the journal record.
 ///
-/// A failure in step 2 or 3 puts the backed-up bytes back. When that
-/// restore finishes, the record goes and the call answers the
-/// failure. When it fails, the record and the staging file stay, the
-/// target holds a restore hold, and the call answers an `IoError`
-/// refusal.
+/// A failure in step 2 or 3 with the record still present starts a
+/// rollback. A sync error after removal leaves the synced target intact
+/// and answers `IoError`. A successful rollback removes the record
+/// and returns the original refusal. A failed rollback keeps the record
+/// and the staging file, holds the target, and answers `IoError`.
 ///
 /// Returns the new version.
 #[allow(clippy::too_many_arguments)]
@@ -1221,14 +1232,23 @@ fn apply_prepared_commit(
         target_identity,
     } = prepared_commit;
     let write_id = staged_write.write_id.as_str();
-    let discard_prepared = |write_journal: &WriteJournal| {
-        let _ = write_journal.delete_write_record(write_id);
+    let hold_record = || {
+        write_context.add_restore_hold(
+            target_identity.restore_hold_key(),
+            staged_write.staging_path.with_extension("journal"),
+        );
+    };
+    let discard_prepared = || {
+        if let Err(delete_error) = write_journal.delete_write_record(write_id) {
+            tracing::warn!(%delete_error, "the write record could not be retired");
+            hold_record();
+        }
     };
     let has_held_version_match = file_version_of_opened_file(target_file)
         .map(|held_version| held_version == base_version)
         .unwrap_or(false);
     if !has_held_version_match {
-        discard_prepared(write_journal);
+        discard_prepared();
         return Err(FileServiceRefusal::Changed);
     }
     let current_entry_stat = match find_entry_in_change_folder(
@@ -1237,50 +1257,52 @@ fn apply_prepared_commit(
     ) {
         Ok(current_entry_stat) => current_entry_stat,
         Err(_) => {
-            discard_prepared(write_journal);
+            discard_prepared();
             return Err(FileServiceRefusal::Changed);
         }
     };
     if current_entry_stat.file_version != base_version {
-        discard_prepared(write_journal);
+        discard_prepared();
         return Err(FileServiceRefusal::Changed);
     }
-    let roll_back = |target_file: &mut File, failure_refusal: FileServiceRefusal| {
+    let mut staging_file = open_verified_staging_file(
+        &staged_write.staging_path,
+        staged_write.staged_byte_count,
+        &backed_up_ranges,
+    )
+    .map_err(|staging_error| {
+        discard_prepared();
+        map_write_io_error(&staging_error)
+    })?;
+    let write_result = apply_in_place_ranges(
+        target_file,
+        &mut staging_file,
+        staged_write.written_ranges,
+        staged_write.file_length_bytes,
+    );
+    let mut roll_back = |target_file: &mut File, failure_refusal: FileServiceRefusal| {
         match restore_backed_up_bytes(
             target_file,
             old_file_length_bytes,
-            &staged_write.staging_path,
+            &mut staging_file,
             staged_write.staged_byte_count,
             &backed_up_ranges,
         ) {
             Ok(()) => {
-                let _ = write_journal.delete_write_record(write_id);
+                discard_prepared();
                 failure_refusal
             }
             Err(restore_error) => {
                 tracing::warn!(%restore_error, "an in-place write could not put the old bytes back");
-                write_context.add_restore_hold(
-                    target_identity.restore_hold_key(),
-                    write_journal
-                        .journal_folder()
-                        .join(format!("{write_id}.journal")),
-                );
+                hold_record();
                 FileServiceRefusal::IoError {
                     error_detail: format!(
-                        "the old bytes could not be put back ({restore_error}); the next router start puts them back"
+                        "the old bytes could not be put back ({restore_error}); a restore is pending"
                     ),
                 }
             }
         }
     };
-    let write_result = File::open(&staged_write.staging_path).and_then(|mut staging_file| {
-        apply_in_place_ranges(
-            target_file,
-            &mut staging_file,
-            staged_write.written_ranges,
-            staged_write.file_length_bytes,
-        )
-    });
     if let Err(write_error) = write_result {
         return Err(roll_back(target_file, map_write_io_error(&write_error)));
     }
@@ -1289,12 +1311,14 @@ fn apply_prepared_commit(
         Err(refusal) => return Err(roll_back(target_file, refusal)),
     };
     if let Err(record_error) = write_journal.delete_write_record(write_id) {
-        return Err(roll_back(
-            target_file,
-            FileServiceRefusal::IoError {
-                error_detail: record_error.to_string(),
-            },
-        ));
+        let refusal = FileServiceRefusal::IoError {
+            error_detail: record_error.to_string(),
+        };
+        if write_journal.can_delete_staging_file(write_id) {
+            // A directory sync can fail after the record is gone.
+            return Err(refusal);
+        }
+        return Err(roll_back(target_file, refusal));
     }
     Ok(new_version)
 }
@@ -1701,28 +1725,16 @@ pub(crate) fn serve_delete_call(
         Ok(change_target) => change_target,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
-    let mut entry_stat = match find_entry_in_change_folder(
+    let entry_stat = match find_entry_in_change_folder(
         &change_target.change_folder,
         &change_target.entry_name,
     ) {
         Ok(entry_stat) => entry_stat,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
-    match replay_restore_hold_if_held(write_context, &change_target, &entry_stat) {
-        Ok(Some(restored_stat)) => {
-            entry_stat = restored_stat;
-        }
-        Ok(None) => {}
-        Err(held_restore_error) => return held_restore_error.into_call_serve_outcome(),
-    }
-    if entry_stat.file_version != deleted_version {
-        return CallServeOutcome::Refused(FileServiceRefusal::Changed);
-    }
-    let Some(_commit_permit) = write_context
-        .commit_gate
-        .start_commit(std::slice::from_ref(&entry_stat.identity_key))
-    else {
-        return CallServeOutcome::StreamEnded;
+    let _commit_permit = match write_context.start_entry_commit(&[&entry_stat]) {
+        Ok(permit) => permit,
+        Err(outcome) => return outcome,
     };
     match delete_verified_entry(&change_target, &entry_stat.identity_key, deleted_version) {
         Ok(()) => CallServeOutcome::Answered(FileServiceAnswer::Deleted),
@@ -1828,19 +1840,14 @@ pub(crate) fn serve_rename_call(
         Ok(change_target) => change_target,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
-    let mut source_stat = match find_entry_in_change_folder(
+    let source_stat = match find_entry_in_change_folder(
         &source_target.change_folder,
         &source_target.entry_name,
     ) {
         Ok(entry_stat) => entry_stat,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
-    match replay_restore_hold_if_held(write_context, &source_target, &source_stat) {
-        Ok(Some(restored_stat)) => source_stat = restored_stat,
-        Ok(None) => {}
-        Err(held_restore_error) => return held_restore_error.into_call_serve_outcome(),
-    }
-    let mut destination_stat = match find_entry_in_change_folder(
+    let destination_stat = match find_entry_in_change_folder(
         &destination_target.change_folder,
         &destination_target.entry_name,
     ) {
@@ -1848,34 +1855,16 @@ pub(crate) fn serve_rename_call(
         Err(FileServiceRefusal::NotFound) => None,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
-    if let Some(standing_destination_stat) = &destination_stat {
-        match replay_restore_hold_if_held(
-            write_context,
-            &destination_target,
-            standing_destination_stat,
-        ) {
-            Ok(Some(restored_stat)) => {
-                destination_stat = Some(restored_stat);
-            }
-            Ok(None) => {}
-            Err(held_restore_error) => return held_restore_error.into_call_serve_outcome(),
-        }
+    if replaced_version.is_some() && destination_stat.is_none() {
+        return CallServeOutcome::Refused(FileServiceRefusal::NotFound);
     }
-    let mut permit_identity_keys = vec![source_stat.identity_key.clone()];
-    if let Some(expected_replaced_version) = replaced_version {
-        let Some(destination_stat) = &destination_stat else {
-            return CallServeOutcome::Refused(FileServiceRefusal::NotFound);
-        };
-        if destination_stat.file_version != expected_replaced_version {
-            return CallServeOutcome::Refused(FileServiceRefusal::Changed);
-        }
-        permit_identity_keys.push(destination_stat.identity_key.clone());
-    }
-    let Some(_commit_permit) = write_context
-        .commit_gate
-        .start_commit(&permit_identity_keys)
-    else {
-        return CallServeOutcome::StreamEnded;
+    let permit = match &destination_stat {
+        Some(destination) => write_context.start_entry_commit(&[&source_stat, destination]),
+        None => write_context.start_entry_commit(&[&source_stat]),
+    };
+    let _commit_permit = match permit {
+        Ok(permit) => permit,
+        Err(outcome) => return outcome,
     };
     if let Err(refusal) = verify_entry_unchanged(
         &source_target.change_folder,

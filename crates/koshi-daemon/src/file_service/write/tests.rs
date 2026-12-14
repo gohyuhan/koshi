@@ -953,6 +953,37 @@ fn create_held_restore_fixture() -> HeldRestoreFixture {
 }
 
 #[test]
+fn a_save_checks_for_a_restore_that_started_during_its_upload() {
+    let fixture = create_held_restore_fixture();
+    let path_names = path_names_of(&fixture.file_path, &[]);
+    let change_folder =
+        open_change_folder(&parent_path_names(&path_names)).expect("the folder opens");
+    let entry_stat =
+        find_entry_in_change_folder(&change_folder, "notes.txt").expect("the entry stats");
+    let hold_key = RecordedFileIdentity::from_entry_stat(&entry_stat).restore_hold_key();
+    let write_context = &fixture.test_server.server.write_context;
+    let permit = write_context
+        .commit_gate
+        .start_commit(&[entry_stat.identity_key])
+        .expect("the first save holds the file");
+    write_context.clear_restore_hold(&hold_key);
+    let server = Arc::clone(&fixture.test_server.server);
+    let call = write_call(&path_names, &fixture.half_written_version, 12, &[(0, 4)]);
+    let upload = std::thread::spawn(move || exchange_call_with_bytes(&server, &call, b"QRST"));
+    wait_for_staging_byte_count(&fixture.test_server, 4);
+    write_context.add_restore_hold(hold_key, fixture.record_path.clone());
+    drop(permit);
+    assert_eq!(
+        upload.join().expect("the upload ends"),
+        refused_answer(FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::RestorePending
+        })
+    );
+    assert_eq!(std::fs::read(&fixture.file_path).unwrap(), b"WXYZefghijZZ");
+    assert_eq!(std::fs::read(&fixture.staging_path).unwrap(), b"WXYZZZ");
+}
+
+#[test]
 fn a_failed_restore_holds_the_file_until_its_record_replays() {
     let fixture = create_held_restore_fixture();
     let path_names = path_names_of(&fixture.file_path, &[]);
@@ -996,6 +1027,64 @@ fn a_failed_restore_holds_the_file_until_its_record_replays() {
         std::fs::read(&fixture.file_path).expect("the file reads"),
         b"QRSTefghij"
     );
+}
+
+#[test]
+fn a_second_record_for_the_same_file_does_not_replace_a_pending_restore() {
+    let fixture = create_held_restore_fixture();
+    let path_names = path_names_of(&fixture.file_path, &[]);
+    let change_folder =
+        open_change_folder(&parent_path_names(&path_names)).expect("the folder opens");
+    let entry_stat =
+        find_entry_in_change_folder(&change_folder, "notes.txt").expect("the entry stats");
+    let write_context = &fixture.test_server.server.write_context;
+    write_context.add_restore_hold(
+        RecordedFileIdentity::from_entry_stat(&entry_stat).restore_hold_key(),
+        fixture.record_path.with_file_name("retired.journal"),
+    );
+    let answer = exchange_call(
+        &fixture.test_server.server,
+        &FileServiceCall::Delete {
+            path_names,
+            deleted_version: fixture.half_written_version,
+        },
+    );
+    assert_eq!(
+        answer,
+        refused_answer(FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::RestorePending
+        })
+    );
+    assert_eq!(std::fs::read(fixture.file_path).unwrap(), b"WXYZefghijZZ");
+}
+
+#[test]
+fn a_rename_refuses_a_pending_restore_at_either_name() {
+    let fixture = create_held_restore_fixture();
+    let other_path = fixture.file_path.with_file_name("other.txt");
+    std::fs::write(&other_path, b"other").unwrap();
+    for (source_path, destination_path) in [
+        (&fixture.file_path, &other_path),
+        (&other_path, &fixture.file_path),
+    ] {
+        let destination_names = path_names_of(destination_path, &[]);
+        let answer = exchange_call(
+            &fixture.test_server.server,
+            &FileServiceCall::Rename {
+                from_path_names: path_names_of(source_path, &[]),
+                replaced_version: Some(version_of(&destination_names)),
+                to_path_names: destination_names,
+            },
+        );
+        assert_eq!(
+            answer,
+            refused_answer(FileServiceRefusal::NotWritable {
+                reason: NotWritableReason::RestorePending
+            })
+        );
+        assert_eq!(std::fs::read(&fixture.file_path).unwrap(), b"WXYZefghijZZ");
+        assert_eq!(std::fs::read(&other_path).unwrap(), b"other");
+    }
 }
 
 #[test]
@@ -1770,8 +1859,16 @@ fn a_backup_holds_only_the_overwritten_old_bytes_and_puts_them_back() {
         b"WXefghghij"
     );
     std::fs::write(&file_path, b"abcdWX").expect("the in-place write lands");
-    restore_backed_up_bytes(&mut target_file, 10, &staging_path, 2, &backed_up_ranges)
-        .expect("the old bytes go back");
+    let mut staging_file = open_verified_staging_file(&staging_path, 2, &backed_up_ranges)
+        .expect("the complete staging file opens");
+    restore_backed_up_bytes(
+        &mut target_file,
+        10,
+        &mut staging_file,
+        2,
+        &backed_up_ranges,
+    )
+    .expect("the old bytes go back");
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"abcdefghij"
@@ -1821,6 +1918,15 @@ fn list_names_ending_with(folder_path: &Path, name_endings: &[&str]) -> Vec<Stri
 
 #[test]
 fn a_change_between_backup_and_write_answers_changed_and_writes_nothing() {
+    check_refused_prepared_commit(false);
+}
+
+#[test]
+fn a_short_backup_refuses_the_prepared_commit_before_the_first_target_write() {
+    check_refused_prepared_commit(true);
+}
+
+fn check_refused_prepared_commit(is_backup_short: bool) {
     let test_server = create_write_test_server();
     let write_journal = test_server
         .server
@@ -1854,7 +1960,16 @@ fn a_change_between_backup_and_write_answers_changed_and_writes_nothing() {
         &mut opened_file,
     )
     .expect("the commit prepares");
-    std::fs::write(&file_path, b"ABCDEFGHIJKL").expect("the other writer writes");
+    let (expected_refusal, expected_bytes): (FileServiceRefusal, &[u8]) = if is_backup_short {
+        std::fs::write(&staged_write.staging_path, b"WXYZab").expect("the backup shortens");
+        let refusal = FileServiceRefusal::IoError {
+            error_detail: io::Error::from(io::ErrorKind::InvalidData).to_string(),
+        };
+        (refusal, b"abcdefghij")
+    } else {
+        std::fs::write(&file_path, b"ABCDEFGHIJKL").expect("the other writer writes");
+        (FileServiceRefusal::Changed, b"ABCDEFGHIJKL")
+    };
     let apply_result = apply_prepared_commit(
         &test_server.server.write_context,
         write_journal,
@@ -1864,10 +1979,10 @@ fn a_change_between_backup_and_write_answers_changed_and_writes_nothing() {
         &mut opened_file,
         prepared_commit,
     );
-    assert_eq!(apply_result.map(|_| ()), Err(FileServiceRefusal::Changed));
+    assert_eq!(apply_result, Err(expected_refusal));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
-        b"ABCDEFGHIJKL"
+        expected_bytes
     );
     assert_eq!(
         list_names_ending_with(directory.path(), &[""]),

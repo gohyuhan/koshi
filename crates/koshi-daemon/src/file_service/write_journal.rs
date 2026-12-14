@@ -20,12 +20,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use fs4::{FileExt, TryLockError};
-use koshi_ipc::file_service::{FileServiceRefusal, WrittenRange};
+use koshi_ipc::file_service::{validate_written_ranges, FileServiceRefusal, WrittenRange};
 use serde::{Deserialize, Serialize};
 
 use super::write::{
-    find_entry_in_change_folder, open_change_folder, remove_entry_in_change_folder,
-    restore_backed_up_bytes,
+    find_entry_in_change_folder, open_change_folder, open_verified_staging_file,
+    remove_entry_in_change_folder, restore_backed_up_bytes,
 };
 use super::*;
 
@@ -294,9 +294,9 @@ impl WriteJournal {
         delete_record_file(&self.journal_folder, write_id)
     }
 
-    /// Whether the record of one write id stands in this journal.
-    pub(crate) fn has_write_record(&self, write_id: &str) -> bool {
-        resolve_record_path(&self.journal_folder, write_id).exists()
+    /// Only a confirmed absence permits removal of the staging file.
+    pub(crate) fn can_delete_staging_file(&self, write_id: &str) -> bool {
+        can_delete_staging_file(&self.journal_folder, write_id)
     }
 
     /// Replay this router's journal folder, then every other journal
@@ -335,8 +335,14 @@ impl WriteJournal {
                 Ok(()) => {
                     let (other_counts, other_holds) = replay_journal_folder(&other_journal_folder);
                     counts.add_counts(other_counts);
-                    for other_hold in other_holds {
-                        deferred_holds.push(self.take_deferred_record(other_hold));
+                    for mut hold in other_holds {
+                        match self.take_deferred_record(&hold.record_path) {
+                            Ok(record_path) => hold.record_path = record_path,
+                            Err(move_error) => tracing::warn!(
+                                %move_error, "the deferred record stays in its original journal"
+                            ),
+                        }
+                        deferred_holds.push(hold);
                     }
                 }
                 Err(TryLockError::WouldBlock) => {}
@@ -352,51 +358,41 @@ impl WriteJournal {
         counts
     }
 
-    /// Move one deferred record of another journal folder into this
-    /// journal's folder: its staging file first, then the
-    /// record. Answers the hold at its new path. A failed move puts
-    /// back every file it moved and answers the hold unchanged.
-    fn take_deferred_record(&self, deferred_hold: DeferredRestoreHold) -> DeferredRestoreHold {
-        let Some(write_id) = deferred_hold
-            .record_path
-            .file_name()
+    /// Transfer one record while both journals are locked. Until the
+    /// record moves, the source owns the backup. After the move, the
+    /// destination owns it. Each folder can sweep its own orphan files.
+    fn take_deferred_record(&self, source_record: &Path) -> io::Result<PathBuf> {
+        let source_folder = source_record.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let write_id = source_record
+            .file_stem()
             .and_then(|file_name| file_name.to_str())
-            .and_then(|file_name| file_name.strip_suffix(".journal"))
-            .map(str::to_string)
-        else {
-            return deferred_hold;
-        };
-        let Some(other_journal_folder) = deferred_hold.record_path.parent() else {
-            return deferred_hold;
-        };
-        let mut moved_file_names: Vec<String> = Vec::new();
-        for file_name in [format!("{write_id}.staging"), format!("{write_id}.journal")] {
-            let from_path = other_journal_folder.join(&file_name);
-            let to_path = self.journal_folder.join(&file_name);
-            if !from_path.exists() {
-                continue;
-            }
-            if to_path.exists() || std::fs::rename(&from_path, &to_path).is_err() {
-                for moved_file_name in &moved_file_names {
-                    let _ = std::fs::rename(
-                        self.journal_folder.join(moved_file_name),
-                        other_journal_folder.join(moved_file_name),
-                    );
-                }
-                tracing::warn!("a deferred write journal record could not move into this router's journal folder");
-                return deferred_hold;
-            }
-            moved_file_names.push(file_name);
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let destination_record = resolve_record_path(&self.journal_folder, write_id);
+        if destination_record.try_exists()? {
+            return Err(io::ErrorKind::AlreadyExists.into());
         }
-        #[cfg(unix)]
+        let source_staging = source_record.with_extension("staging");
+        let destination_staging = self.resolve_staging_path(write_id);
+        let has_staging = source_staging.try_exists()?;
+        if has_staging {
+            publish_staging_file(&source_staging, &destination_staging)?;
+        }
+        if let Err(move_error) = std::fs::rename(source_record, &destination_record) {
+            if has_staging {
+                delete_staging_file_of_record(&self.journal_folder, write_id);
+            }
+            return Err(move_error);
+        }
+        match sync_journal_folder(&self.journal_folder)
+            .and_then(|()| sync_journal_folder(source_folder))
         {
-            let _ = File::open(&self.journal_folder).and_then(|folder_file| folder_file.sync_all());
-            let _ = File::open(other_journal_folder).and_then(|folder_file| folder_file.sync_all());
+            Ok(()) if has_staging => delete_staging_file_of_record(source_folder, write_id),
+            Ok(()) => {}
+            Err(sync_error) => tracing::warn!(
+                %sync_error, "the journal transfer keeps both staging names"
+            ),
         }
-        DeferredRestoreHold {
-            hold_key: deferred_hold.hold_key,
-            record_path: resolve_record_path(&self.journal_folder, &write_id),
-        }
+        Ok(destination_record)
     }
 
     /// The holds the last replay of this journal left.
@@ -422,24 +418,64 @@ impl WriteJournal {
         else {
             return ReplayOutcome::Deferred;
         };
-        if !record_path.exists() {
+        // A failed transfer leaves the record in a separate journal.
+        let _source_lock = if journal_folder_path != self.journal_folder {
+            let Ok(lock_file) = open_journal_lock_file(journal_folder_path) else {
+                return ReplayOutcome::Deferred;
+            };
+            if FileExt::try_lock(&lock_file).is_err() {
+                return ReplayOutcome::Deferred;
+            }
+            Some(lock_file)
+        } else {
+            None
+        };
+        if matches!(record_path.try_exists(), Ok(false)) {
             return ReplayOutcome::Discarded;
         }
         let Some(record) = read_journal_record(record_path) else {
             return ReplayOutcome::Deferred;
         };
-        let replay_outcome = replay_record_step(&record.write_step, journal_folder_path, write_id);
-        if matches!(
-            replay_outcome,
-            ReplayOutcome::Restored | ReplayOutcome::Discarded
-        ) && delete_record_file(journal_folder_path, write_id).is_ok()
-        {
-            delete_staging_file_of_record(journal_folder_path, write_id);
-        } else if matches!(replay_outcome, ReplayOutcome::Deferred) {
-            return ReplayOutcome::Deferred;
-        }
-        replay_outcome
+        replay_record_step(&record.write_step, journal_folder_path, write_id)
     }
+}
+
+/// Add a second name for the synced staging file. On a file system
+/// without hard links, write and sync an exclusive copy instead.
+/// The source stays intact on every error.
+fn publish_staging_file(source: &Path, destination: &Path) -> io::Result<()> {
+    let destination_folder = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let publish = match std::fs::hard_link(source, destination) {
+        Ok(()) => Ok(()),
+        Err(link_error) if link_error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(link_error);
+        }
+        Err(_) => {
+            let mut original = File::open(source)?;
+            let mut copy = File::create_new(destination)?;
+            io::copy(&mut original, &mut copy).and_then(|_| copy.sync_all())
+        }
+    };
+    if let Err(publish_error) = publish.and_then(|()| sync_journal_folder(destination_folder)) {
+        let _ = std::fs::remove_file(destination);
+        return Err(publish_error);
+    }
+    Ok(())
+}
+
+fn sync_journal_folder(journal_folder: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(journal_folder)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = journal_folder;
+    Ok(())
+}
+
+fn can_delete_staging_file(journal_folder: &Path, write_id: &str) -> bool {
+    matches!(
+        resolve_record_path(journal_folder, write_id).try_exists(),
+        Ok(false)
+    )
 }
 
 fn resolve_record_path(journal_folder: &Path, write_id: &str) -> PathBuf {
@@ -457,11 +493,7 @@ fn delete_record_file(journal_folder: &Path, write_id: &str) -> io::Result<()> {
         Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => {}
         Err(remove_error) => return Err(remove_error),
     }
-    #[cfg(unix)]
-    {
-        File::open(journal_folder)?.sync_all()?;
-    }
-    Ok(())
+    sync_journal_folder(journal_folder)
 }
 
 /// Read one journal record file as the current format. `None` for a
@@ -471,6 +503,35 @@ fn read_journal_record(record_path: &Path) -> Option<WriteJournalRecord> {
     let record: WriteJournalRecord = serde_json::from_slice(&record_bytes).ok()?;
     if record.journal_format != WRITE_JOURNAL_FORMAT_VERSION {
         return None;
+    }
+    match &record.write_step {
+        JournaledWriteStep::WritingInPlace {
+            target_path_names,
+            old_file_length_bytes,
+            file_length_bytes,
+            written_ranges,
+            backed_up_ranges,
+            ..
+        } => {
+            validate_path_names(target_path_names, has_drive_roots()).ok()?;
+            validate_written_ranges(written_ranges, *file_length_bytes).ok()?;
+            let expected_ranges = write::list_backed_up_ranges(
+                written_ranges,
+                *old_file_length_bytes,
+                *file_length_bytes,
+            );
+            if *backed_up_ranges != expected_ranges {
+                return None;
+            }
+        }
+        JournaledWriteStep::RenamingByLink {
+            from_path_names,
+            to_path_names,
+            ..
+        } => {
+            validate_path_names(from_path_names, has_drive_roots()).ok()?;
+            validate_path_names(to_path_names, has_drive_roots()).ok()?;
+        }
     }
     Some(record)
 }
@@ -482,7 +543,7 @@ fn replay_record_step(
     journal_folder: &Path,
     write_id: &str,
 ) -> ReplayOutcome {
-    match write_step {
+    let outcome = match write_step {
         JournaledWriteStep::WritingInPlace {
             target_path_names,
             target_identity,
@@ -510,7 +571,16 @@ fn replay_record_step(
             to_path_names,
             source_identity,
         } => replay_renaming_by_link_record(from_path_names, to_path_names, source_identity),
+    };
+    if outcome == ReplayOutcome::Deferred {
+        return outcome;
     }
+    if let Err(delete_error) = delete_record_file(journal_folder, write_id) {
+        tracing::warn!(%delete_error, "the replayed write record could not be retired");
+        return ReplayOutcome::Deferred;
+    }
+    delete_staging_file_of_record(journal_folder, write_id);
+    outcome
 }
 
 /// Replay every record of one journal folder, then delete every
@@ -551,11 +621,7 @@ fn replay_journal_folder(
                     hold_key: hold_key_of_record(&record.write_step),
                     record_path: record_path.clone(),
                 });
-                continue;
             }
-        }
-        if delete_record_file(journal_folder, write_id).is_ok() {
-            delete_staging_file_of_record(journal_folder, write_id);
         }
     }
     delete_orphaned_write_files(journal_folder);
@@ -572,7 +638,7 @@ fn delete_orphaned_write_files(journal_folder: &Path) {
         let is_orphaned = if entry_file_name.starts_with(".tmp") {
             true
         } else if let Some(write_id) = write_id_of_file {
-            !resolve_record_path(journal_folder, write_id).exists()
+            can_delete_staging_file(journal_folder, write_id)
         } else {
             false
         };
@@ -667,20 +733,31 @@ fn replay_writing_in_place_record(in_place_record: &InPlaceRecord<'_>) -> Replay
     {
         return ReplayOutcome::Discarded;
     }
-    if !in_place_record.staging_path.exists() {
-        tracing::warn!("a write journal record has no staging file; the target stays as it is");
-        return ReplayOutcome::Discarded;
-    }
-    let mut target_file = match open_verified_regular_file_at(
+    let mut staging_file = match open_verified_staging_file(
+        &in_place_record.staging_path,
+        in_place_record.backup_start_offset_byte_count,
+        in_place_record.backed_up_ranges,
+    ) {
+        Ok(staging_file) => staging_file,
+        Err(open_error) if open_error.kind() == io::ErrorKind::NotFound => {
+            tracing::warn!("a write journal record has no staging file; the target stays as it is");
+            return ReplayOutcome::Discarded;
+        }
+        Err(_) => return ReplayOutcome::Deferred,
+    };
+    let mut target_file = match open_verified_regular_file_for_commit_at(
         &change_folder.folder,
         entry_name,
         &entry_stat.identity_key,
-        FileOpenAccess::ReadWrite,
     ) {
         Ok((target_file, _metadata)) => target_file,
         Err(_) => return ReplayOutcome::Deferred,
     };
-    match is_target_holding_old_or_written_bytes(&mut target_file, in_place_record) {
+    match is_target_holding_old_or_written_bytes(
+        &mut target_file,
+        &mut staging_file,
+        in_place_record,
+    ) {
         Ok(true) => {}
         Ok(false) => {
             tracing::warn!("a write journal target holds bytes this write did not write; the target stays as it is");
@@ -691,7 +768,7 @@ fn replay_writing_in_place_record(in_place_record: &InPlaceRecord<'_>) -> Replay
     match restore_backed_up_bytes(
         &mut target_file,
         in_place_record.old_file_length_bytes,
-        &in_place_record.staging_path,
+        &mut staging_file,
         in_place_record.backup_start_offset_byte_count,
         in_place_record.backed_up_ranges,
     ) {
@@ -726,6 +803,7 @@ struct ComparedRun {
 /// The first failed read of the target or the staging file.
 fn is_target_holding_old_or_written_bytes(
     target_file: &mut File,
+    staging_file: &mut File,
     in_place_record: &InPlaceRecord<'_>,
 ) -> io::Result<bool> {
     let current_length_bytes = target_file.metadata()?.len();
@@ -739,7 +817,6 @@ fn is_target_holding_old_or_written_bytes(
         return Ok(false);
     }
     let compared_runs = list_compared_runs(in_place_record, current_length_bytes);
-    let mut staging_file = File::open(&in_place_record.staging_path)?;
     for compared_run in &compared_runs {
         let mut compared_byte_count: u64 = 0;
         while compared_byte_count < compared_run.byte_count {
@@ -752,7 +829,7 @@ fn is_target_holding_old_or_written_bytes(
             )?;
             let backup_bytes = match compared_run.backup_offset_byte_count {
                 Some(backup_offset_byte_count) => Some(read_bytes_at(
-                    &mut staging_file,
+                    staging_file,
                     backup_offset_byte_count + compared_byte_count,
                     chunk_byte_count,
                 )?),
@@ -760,7 +837,7 @@ fn is_target_holding_old_or_written_bytes(
             };
             let staging_bytes = match compared_run.staging_offset_byte_count {
                 Some(staging_offset_byte_count) => Some(read_bytes_at(
-                    &mut staging_file,
+                    staging_file,
                     staging_offset_byte_count + compared_byte_count,
                     chunk_byte_count,
                 )?),
@@ -795,26 +872,6 @@ fn list_compared_runs(
     in_place_record: &InPlaceRecord<'_>,
     current_length_bytes: u64,
 ) -> Vec<ComparedRun> {
-    let mut staging_offset_by_range_index: Vec<u64> = Vec::new();
-    let mut staging_offset_byte_count: u64 = 0;
-    for written_range in in_place_record.written_ranges {
-        staging_offset_by_range_index.push(staging_offset_byte_count);
-        staging_offset_byte_count += written_range.byte_count;
-    }
-    let find_staging_offset = |target_offset_byte_count: u64| -> Option<u64> {
-        in_place_record
-            .written_ranges
-            .iter()
-            .zip(&staging_offset_by_range_index)
-            .find(|(written_range, _staging_offset)| {
-                target_offset_byte_count >= written_range.start_offset_byte_count
-                    && target_offset_byte_count
-                        < written_range.start_offset_byte_count + written_range.byte_count
-            })
-            .map(|(written_range, staging_offset)| {
-                staging_offset + (target_offset_byte_count - written_range.start_offset_byte_count)
-            })
-    };
     let mut compared_runs: Vec<ComparedRun> = Vec::new();
     let mut backup_offset_byte_count = in_place_record.backup_start_offset_byte_count;
     for backed_up_range in in_place_record.backed_up_ranges {
@@ -826,15 +883,21 @@ fn list_compared_runs(
                 start_offset_byte_count: backed_up_range.start_offset_byte_count,
                 byte_count: run_end_byte_count - backed_up_range.start_offset_byte_count,
                 backup_offset_byte_count: Some(backup_offset_byte_count),
-                staging_offset_byte_count: find_staging_offset(
-                    backed_up_range.start_offset_byte_count,
-                ),
+                // The packed ranges share offsets up to the cut tail.
+                staging_offset_byte_count: (backed_up_range.start_offset_byte_count
+                    < in_place_record.file_length_bytes)
+                    .then_some(
+                        backup_offset_byte_count - in_place_record.backup_start_offset_byte_count,
+                    ),
             });
         }
         backup_offset_byte_count += backed_up_range.byte_count;
     }
     let mut growth_offset_byte_count = in_place_record.old_file_length_bytes;
+    let mut staged_byte_count = 0;
     for written_range in in_place_record.written_ranges {
+        let range_offset_in_staging = staged_byte_count;
+        staged_byte_count += written_range.byte_count;
         let written_end_byte_count =
             written_range.start_offset_byte_count + written_range.byte_count;
         if written_end_byte_count <= growth_offset_byte_count
@@ -860,7 +923,10 @@ fn list_compared_runs(
                 start_offset_byte_count: written_start_byte_count,
                 byte_count: written_run_end_byte_count - written_start_byte_count,
                 backup_offset_byte_count: None,
-                staging_offset_byte_count: find_staging_offset(written_start_byte_count),
+                staging_offset_byte_count: Some(
+                    range_offset_in_staging
+                        + (written_start_byte_count - written_range.start_offset_byte_count),
+                ),
             });
         }
         growth_offset_byte_count = written_end_byte_count;

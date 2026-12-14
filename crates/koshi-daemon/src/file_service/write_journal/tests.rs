@@ -146,6 +146,110 @@ fn an_in_place_record_restores_the_old_bytes_when_shrinking() {
 }
 
 #[test]
+fn replay_leaves_a_shortened_file_untouched_until_the_entire_tail_is_available() {
+    let directory = TempDir::new().unwrap();
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"aXYd").unwrap();
+    let journal = open_test_journal(directory.path());
+    let write_id = journal.create_write_id().unwrap();
+    let staging_path = journal.resolve_staging_path(&write_id);
+    std::fs::write(&staging_path, b"XYbcef").unwrap();
+    let step = writing_in_place_step(
+        &path_names_of(&file_path, &[]),
+        "stale-base-version",
+        InPlaceShape {
+            old_file_length_bytes: 10,
+            file_length_bytes: 4,
+            written_ranges: vec![range_at(1, 2)],
+            backed_up_ranges: vec![range_at(1, 2), range_at(4, 6)],
+        },
+    );
+    journal.record_write_step(&write_id, &step).unwrap();
+    assert_eq!(journal.replay_write_journal().deferred_record_count, 1);
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"aXYd");
+    std::fs::write(&staging_path, b"XYbcefghij").unwrap();
+    assert_eq!(journal.replay_write_journal().restored_write_count, 1);
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"abcdefghij");
+}
+
+#[test]
+fn replay_defers_a_staging_length_overflow_before_comparing_target_bytes() {
+    let directory = TempDir::new().unwrap();
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"abcdefghij").unwrap();
+    let journal = open_test_journal(directory.path());
+    let write_id = journal.create_write_id().unwrap();
+    let staging_path = journal.resolve_staging_path(&write_id);
+    std::fs::write(&staging_path, b"WXYZ").unwrap();
+    let step = writing_in_place_step(
+        &path_names_of(&file_path, &[]),
+        "stale-base-version",
+        InPlaceShape {
+            old_file_length_bytes: 10,
+            file_length_bytes: u64::MAX,
+            written_ranges: vec![range_at(0, u64::MAX)],
+            backed_up_ranges: vec![range_at(0, 10)],
+        },
+    );
+    journal.record_write_step(&write_id, &step).unwrap();
+    assert_eq!(journal.replay_write_journal().deferred_record_count, 1);
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"abcdefghij");
+    assert_eq!(std::fs::read(&staging_path).unwrap(), b"WXYZ");
+}
+
+#[test]
+fn replay_checks_packed_ranges_across_the_old_end_and_a_gap() {
+    let directory = TempDir::new().unwrap();
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"aXcdYZ1\0\0Q").unwrap();
+    let journal = open_test_journal(directory.path());
+    let write_id = journal.create_write_id().unwrap();
+    std::fs::write(journal.resolve_staging_path(&write_id), b"XYZ1Qbef").unwrap();
+    let step = writing_in_place_step(
+        &path_names_of(&file_path, &[]),
+        "stale-base-version",
+        InPlaceShape {
+            old_file_length_bytes: 6,
+            file_length_bytes: 10,
+            written_ranges: vec![range_at(1, 1), range_at(4, 3), range_at(9, 1)],
+            backed_up_ranges: vec![range_at(1, 1), range_at(4, 2)],
+        },
+    );
+    journal.record_write_step(&write_id, &step).unwrap();
+    assert_eq!(journal.replay_write_journal().restored_write_count, 1);
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"abcdef");
+}
+
+#[test]
+fn replay_rejects_overflowing_ranges_and_mismatched_backups_before_touching_the_target() {
+    let directory = TempDir::new().unwrap();
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"WXYZefghij").unwrap();
+    let journal = open_test_journal(directory.path());
+    for written_range in [range_at(u64::MAX, 2), range_at(2, 4)] {
+        let write_id = journal.create_write_id().unwrap();
+        std::fs::write(journal.resolve_staging_path(&write_id), b"WXYZabcd").unwrap();
+        let step = writing_in_place_step(
+            &path_names_of(&file_path, &[]),
+            "stale-base-version",
+            InPlaceShape {
+                written_ranges: vec![written_range],
+                ..same_length_shape_writing_first_four_bytes()
+            },
+        );
+        journal.record_write_step(&write_id, &step).unwrap();
+    }
+    assert_eq!(
+        journal.replay_write_journal(),
+        WriteJournalReplayCounts {
+            kept_unreadable_record_count: 2,
+            ..Default::default()
+        }
+    );
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"WXYZefghij");
+}
+
+#[test]
 fn replay_discards_a_record_whose_file_was_replaced() {
     let state_directory = TempDir::new().expect("the state makes");
     let directory = TempDir::new().expect("the directory makes");
@@ -691,6 +795,85 @@ fn a_deferred_record_of_an_abandoned_journal_moves_into_the_replaying_journal_fo
     );
     assert!(!moved_record_path.exists());
     assert!(!second_journal.resolve_staging_path(&write_id).exists());
+}
+
+#[test]
+fn replay_recovers_an_interrupted_transfer_on_either_side_of_the_record_move() {
+    for has_moved_record in [false, true] {
+        let state_directory = TempDir::new().unwrap();
+        let file_path = state_directory.path().join("notes.txt");
+        std::fs::write(&file_path, b"WXYZefghij").unwrap();
+        let source = open_test_journal(state_directory.path());
+        let destination = WriteJournal::open_write_journal(
+            state_directory.path(),
+            &state_directory.path().join("second"),
+        )
+        .unwrap();
+        let write_id = record_first_four_bytes_write(&source, &file_path, b"WXYZabcd");
+        let source_staging = source.resolve_staging_path(&write_id);
+        let destination_staging = destination.resolve_staging_path(&write_id);
+        publish_staging_file(&source_staging, &destination_staging).unwrap();
+        if has_moved_record {
+            std::fs::rename(
+                resolve_record_path(source.journal_folder(), &write_id),
+                resolve_record_path(destination.journal_folder(), &write_id),
+            )
+            .unwrap();
+        }
+        drop(source);
+        drop(destination);
+        let restarted = open_test_journal(state_directory.path());
+        assert_eq!(
+            restarted.replay_write_journal(),
+            WriteJournalReplayCounts {
+                restored_write_count: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"abcdefghij");
+        assert!(!source_staging.exists());
+        assert!(!destination_staging.exists());
+        assert_eq!(
+            restarted.replay_write_journal(),
+            WriteJournalReplayCounts::default()
+        );
+    }
+}
+
+#[test]
+fn a_transfer_conflict_keeps_both_journals_and_respects_the_source_lock() {
+    let state_directory = TempDir::new().unwrap();
+    let file_path = state_directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"WXYZefghij").unwrap();
+    let source = open_test_journal(state_directory.path());
+    let destination = WriteJournal::open_write_journal(
+        state_directory.path(),
+        &state_directory.path().join("second"),
+    )
+    .unwrap();
+    let write_id = record_first_four_bytes_write(&source, &file_path, b"WXYZabcd");
+    let record_path = resolve_record_path(source.journal_folder(), &write_id);
+    let destination_staging = destination.resolve_staging_path(&write_id);
+    std::fs::write(&destination_staging, b"another save").unwrap();
+    assert_eq!(
+        destination
+            .take_deferred_record(&record_path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read(destination_staging).unwrap(), b"another save");
+    assert_eq!(
+        destination.replay_record_file(&record_path),
+        ReplayOutcome::Deferred
+    );
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"WXYZefghij");
+    drop(source);
+    assert_eq!(
+        destination.replay_record_file(&record_path),
+        ReplayOutcome::Restored
+    );
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"abcdefghij");
 }
 
 #[test]

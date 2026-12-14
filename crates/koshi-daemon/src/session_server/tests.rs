@@ -3237,6 +3237,30 @@ fn a_pane_that_cannot_be_taken_back_leaves_every_other_pane_taken_back() {
 #[cfg(unix)]
 #[test]
 fn a_pane_whose_terminal_name_changed_is_refused_and_its_master_closes() {
+    // The child checks the closed descriptor in its own descriptor table.
+    let child = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            "session_server::tests::check_refused_terminal_master_in_isolation",
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .output()
+        .expect("the isolated check starts");
+    assert_eq!(
+        child.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&child.stderr).trim_end(), "closed");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "runs in a separate process with its own descriptor table"]
+fn check_refused_terminal_master_in_isolation() {
     // The number names a live pseudoterminal master of another pane. The kind
     // check accepts it; the recorded name refuses it.
     let pty_backend = Arc::new(PortablePtyBackend::with_pty_sink(Arc::new(
@@ -3277,6 +3301,7 @@ fn a_pane_whose_terminal_name_changed_is_refused_and_its_master_closes() {
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::EBADF)
     );
+    eprintln!("closed");
 }
 
 #[cfg(unix)]

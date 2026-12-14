@@ -445,14 +445,13 @@ pub const FORWARD_PORT_LOCK_FORMAT: Surface = Surface {
 /// The write journal file: `<write id>.journal` in
 /// `file-service-writes/<owner key>` under the per-user state folder,
 /// mode 0600. The owner key is the FNV-1a 64-bit hash of the router's
-/// runtime folder path, as 16 lowercase hex digits. One record stands
-/// per running write commit. It names the target as names from a root,
-/// its file number and birth time, its base version, and the backup
-/// `<write id>.backup`. The folder
-/// holds `journal.lock`, which its router holds locked. The next router
-/// start leaves each target with its old bytes or its new bytes and
-/// deletes the record. A router also replays every folder whose lock no
-/// router holds.
+/// runtime folder path, as 16 lowercase hex digits. An in-place write
+/// records the target path, identity, base version, lengths and ranges.
+/// `<write id>.staging` holds the uploaded bytes followed by the old
+/// bytes in range order. A rename by link records both paths and the
+/// source identity. The router holds `journal.lock` in its folder.
+/// At startup it also replays other folders it can lock. Unreadable
+/// records and unfinished restores stay on disk.
 ///
 /// No release before this one carries this file.
 pub const FILE_SERVICE_WRITE_JOURNAL_FORMAT: Surface = Surface {

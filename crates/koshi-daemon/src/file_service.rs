@@ -1,5 +1,5 @@
 //! The call server of a file service connection: one handler thread per
-//! call stream, serving the read calls of `koshi_ipc::file_service`.
+//! call stream, serving the calls of `koshi_ipc::file_service`.
 //!
 //! Each call writes one record and ends its write direction. The handler
 //! reads that record, dispatches on it, writes the answer records, and
@@ -2393,9 +2393,10 @@ fn read_folder_entries(folder_file: File) -> Result<FolderEntryIterator, FileSer
     }
 }
 
-/// Write at most 1024 names per record, then `FolderListed`. Each name
-/// uses one place in the subtree budget. The requested folder continues
-/// after the budget reaches zero. An iterator or write error ends the stream.
+/// Write at most 1024 names per record. The caller ends the listing
+/// with `FolderListed`. Each name uses one place in the subtree budget.
+/// The requested folder continues after the budget reaches zero.
+/// An iterator or write error ends the stream.
 fn stream_folder_entries(
     stream_socket: &mut StreamSocket,
     folder_path_names: &[String],

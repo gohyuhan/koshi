@@ -2765,7 +2765,7 @@ fn serve_router_connection(
 /// session no thread watches. It then answers every waiting request that can
 /// be answered, and waits for the next event:
 ///
-/// - While no session is listed and no request waits, it waits
+/// - While no session is listed, no request waits, and no restart is due, it waits
 ///   `idle_timeout`. A window that passes with no connection open in
 ///   `router_request_gate` closes the gate and ends the loop with
 ///   [`RouterExit::Idle`]. A window that passes with a connection open starts
@@ -2779,6 +2779,8 @@ fn serve_router_connection(
 ///   waits for the next event.
 ///
 /// A reap that fails ends the loop with [`RouterExit::ChildReaperFailed`].
+/// On either idle exit or reap failure the loop closes the file service
+/// commit gate and waits for all admitted changes to finish.
 ///
 /// Each event goes through [`serve_router_event`]. Once
 /// [`RouterSessions::is_restart_pending`] holds, no request waits, and no
@@ -2809,13 +2811,13 @@ fn run_dispatch_loop(
     remote_state: &mut RemoteState,
 ) -> RouterExit {
     let mut next_liveness_check_at = Instant::now() + liveness_check_interval;
-    loop {
+    let router_exit = loop {
         if Instant::now() >= next_liveness_check_at {
             #[cfg(unix)]
             if let Err(child_reap_error) =
                 reap_unwaited_children(&mut router_sessions.unwaited_child_process_ids)
             {
-                return RouterExit::ChildReaperFailed(child_reap_error);
+                break RouterExit::ChildReaperFailed(child_reap_error);
             }
             start_unwatched_session_probes(
                 runtime_directory,
@@ -2881,7 +2883,8 @@ fn run_dispatch_loop(
         .into_iter()
         .flatten()
         .min();
-        let received_event = if router_sessions.session_registry.is_empty()
+        let received_event = if !router_sessions.is_restart_pending
+            && router_sessions.session_registry.is_empty()
             && !has_waiting_request
             && next_away_wake_at.is_none()
             && next_record_wake_at.is_none()
@@ -2908,7 +2911,7 @@ fn run_dispatch_loop(
             router_events_receiver.recv().ok()
         };
         let Some(router_event) = received_event else {
-            return RouterExit::Idle;
+            break RouterExit::Idle;
         };
         serve_router_event(
             runtime_directory,
@@ -2920,7 +2923,12 @@ fn run_dispatch_loop(
             router_events_sender,
             router_event,
         );
-    }
+    };
+    remote_state
+        .file_service_write_context
+        .commit_gate
+        .close_and_wait_for_commits();
+    router_exit
 }
 
 /// Serve one event.

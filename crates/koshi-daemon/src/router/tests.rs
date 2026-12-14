@@ -12443,13 +12443,31 @@ fn the_commit_gate_closes_on_a_due_restart_and_opens_again_after_a_failed_one() 
 }
 
 #[test]
-fn the_dispatch_loop_waits_for_a_running_file_service_commit_before_it_restarts() {
+fn the_dispatch_loop_waits_for_commits_before_restart() {
+    check_dispatch_exit_with_running_commit(RouterExit::Restart);
+}
+
+#[test]
+fn the_dispatch_loop_waits_for_commits_before_idle_exit() {
+    check_dispatch_exit_with_running_commit(RouterExit::Idle);
+}
+
+fn check_dispatch_exit_with_running_commit(expected_exit: RouterExit) {
     let runtime_directory = build_test_runtime_directory();
     let (router_events_sender, router_events_receiver) = mpsc::channel();
     let held_runtime_directory = runtime_directory.path().to_path_buf();
     let loop_sender = router_events_sender.clone();
     let write_context = crate::file_service::write::create_write_context(None, loop_sender.clone());
     let held_write_context = Arc::clone(&write_context);
+    let held_permit = held_write_context
+        .commit_gate
+        .start_commit(&["1:2".to_string()])
+        .expect("the held permit takes");
+    if expected_exit == RouterExit::Restart {
+        router_events_sender
+            .send(RouterEvent::RestartDue)
+            .expect("the restart queues");
+    }
     let loop_thread = std::thread::spawn(move || {
         let mut remote_state = build_no_remote_state();
         remote_state.file_service_write_context = Arc::clone(&write_context);
@@ -12462,21 +12480,12 @@ fn the_dispatch_loop_waits_for_a_running_file_service_commit_before_it_restarts(
             &loop_sender,
             &router_events_receiver,
             &RouterRequestGate::default(),
-            TEST_IDLE_EXIT_DURATION,
+            Duration::ZERO,
             TEST_LIVENESS_CHECK_INTERVAL_DURATION,
             &mut router_sessions,
             &mut remote_state,
         )
     });
-    let held_permit = held_write_context
-        .commit_gate
-        .start_commit(&["1:2".to_string()])
-        .expect("the held permit takes");
-    router_events_sender
-        .send(RouterEvent::RestartDue)
-        .expect("the restart queues");
-    // The gate closes on the due restart, so a fresh commit is refused,
-    // and the loop still runs while the held permit stands.
     let close_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let probe_permit = held_write_context
@@ -12493,10 +12502,10 @@ fn the_dispatch_loop_waits_for_a_running_file_service_commit_before_it_restarts(
     }
     assert!(
         !loop_thread.is_finished(),
-        "the loop restarted with a commit running"
+        "the loop exited with a commit running"
     );
     drop(held_permit);
-    assert_eq!(join_dispatch_loop_thread(loop_thread), RouterExit::Restart);
+    assert_eq!(join_dispatch_loop_thread(loop_thread), expected_exit);
 }
 
 #[cfg(target_os = "macos")]
