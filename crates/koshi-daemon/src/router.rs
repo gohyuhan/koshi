@@ -710,6 +710,8 @@ pub(crate) enum RouterEvent {
     /// connection, or the program file the router started from holds another
     /// koshi version.
     RestartDue,
+    /// The last running file service commit ended while the gate is closed.
+    FileServiceCommitsEnded,
     /// A question from a remote connection the listener is holding.
     Admission(AdmissionAsk),
 }
@@ -850,6 +852,10 @@ struct RemoteState {
     forward_registry: ForwardConnectionRegistry,
     /// The forward records this router holds.
     forward_records: ForwardRecordRegistry,
+    /// The router-wide file service watch registry.
+    file_service_watch_registry: Arc<crate::file_service::watch::FileServiceWatchRegistry>,
+    /// The router-wide file service write context.
+    file_service_write_context: Arc<crate::file_service::write::FileServiceWriteContext>,
 }
 
 impl RemoteState {
@@ -1395,7 +1401,10 @@ impl RemoteState {
                 koshi_ipc::tls::shut_down_tcp_stream(&standing_connection.tcp_stream);
             }
         }
-        let call_server = crate::file_service::create_call_server();
+        let call_server = crate::file_service::create_call_server(
+            &self.file_service_watch_registry,
+            &self.file_service_write_context,
+        );
         let file_service_engine = match ForwardStreamEngine::try_new_file_service(
             ForwardStreamRole::Router,
             Some(crate::file_service::call_stream_handler_for(&call_server)),
@@ -1650,7 +1659,10 @@ pub fn run_router(
     app_config_layer: Option<PartialKoshiConfig>,
     should_wait_for_lock: bool,
     config_migration_error: Option<&CliError>,
+    original_soft_open_file_limit: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = original_soft_open_file_limit;
     let _ = initialize_tracing(koshi_link::config::build_logging_parameters(
         app_config_layer.as_ref(),
         LogFileOwner::Router,
@@ -1691,6 +1703,32 @@ pub fn run_router(
     let router_resume_read = resume_record::read_router_resume_record(
         &resolve_router_resume_record_path(runtime_directory),
     );
+    let write_journal = koshi_paths::resolve_state_directory()
+        .and_then(|state_directory| match crate::file_service::write_journal::WriteJournal::open_write_journal(&state_directory, runtime_directory) {
+            Ok(write_journal) => {
+                let replay_counts = write_journal.replay_write_journal();
+                if replay_counts.restored_write_count > 0
+                    || replay_counts.discarded_record_count > 0
+                    || replay_counts.kept_unreadable_record_count > 0
+                    || replay_counts.deferred_record_count > 0
+                {
+                    tracing::info!(
+                        restored_write_count = replay_counts.restored_write_count,
+                        discarded_record_count = replay_counts.discarded_record_count,
+                        kept_unreadable_record_count = replay_counts.kept_unreadable_record_count,
+                        deferred_record_count = replay_counts.deferred_record_count,
+                        "the file service write journal replayed"
+                    );
+                } else {
+                    tracing::debug!("the file service write journal replayed with no records");
+                }
+                Some(write_journal)
+            }
+            Err(journal_error) => {
+                tracing::warn!(%journal_error, "the file service write journal folder is not available");
+                None
+            }
+        });
     if let Some(config_migration_error) = config_migration_error {
         tracing::warn!(
             %config_migration_error,
@@ -1849,6 +1887,15 @@ pub fn run_router(
         token_use_writer: token_store_path.clone().and_then(TokenUseWriter::start),
         forward_registry,
         forward_records,
+        file_service_watch_registry: {
+            #[cfg(target_os = "macos")]
+            remember_original_soft_open_file_limit(original_soft_open_file_limit);
+            crate::file_service::watch::create_watch_registry()
+        },
+        file_service_write_context: crate::file_service::write::create_write_context(
+            write_journal,
+            router_events_sender.clone(),
+        ),
     };
     open_remote_listener(&mut remote_state, &executable_watch, &router_events_sender);
 
@@ -1979,6 +2026,10 @@ pub fn run_router(
                 remote_state.token_use_writer =
                     token_store_path.clone().and_then(TokenUseWriter::start);
                 router_request_gate.reopen_intake();
+                remote_state
+                    .file_service_write_context
+                    .commit_gate
+                    .open_to_new_commits();
                 executable_watch.schedule_restart_retry();
             }
         }
@@ -2002,6 +2053,9 @@ pub fn run_router(
     let _ = std::fs::remove_file(&program_file_path);
     let _ = std::fs::remove_file(&endpoint_path);
     delete_socket_file(&router_socket_address);
+    if let Some(write_journal) = &remote_state.file_service_write_context.write_journal {
+        write_journal.release_journal_lock();
+    }
     drop(lock_file);
     #[cfg(windows)]
     if let Some(resume_wait) = windows_resume_wait.take() {
@@ -2183,12 +2237,18 @@ fn load_or_create_certificate(
 /// the same process id.
 #[cfg(unix)]
 fn restart_by_exec(executable_path: &Path, runtime_directory: &Path) -> std::io::Error {
-    koshi_link::process::exec_and_keep_ignoring_sigpipe(
-        std::process::Command::new(executable_path)
-            .arg(ROUTER_SUBCOMMAND)
-            .arg(RUNTIME_DIRECTORY_FLAG)
-            .arg(runtime_directory),
-    )
+    let mut restart_command = std::process::Command::new(executable_path);
+    restart_command
+        .arg(ROUTER_SUBCOMMAND)
+        .arg(RUNTIME_DIRECTORY_FLAG)
+        .arg(runtime_directory);
+    #[cfg(target_os = "macos")]
+    if let Some(original_soft_limit) = original_soft_open_file_limit_value() {
+        restart_command
+            .arg("--original-soft-nofile")
+            .arg(original_soft_limit.to_string());
+    }
+    koshi_link::process::exec_and_keep_ignoring_sigpipe(&mut restart_command)
 }
 
 /// Start the binary at `executable_path` as a new router over the same runtime directory,
@@ -2201,14 +2261,18 @@ fn hand_over_router_to_next_process(
     executable_path: &Path,
     runtime_directory: &Path,
 ) -> std::io::Result<std::process::Child> {
-    koshi_host::detached_process::configure_detached_process(&mut std::process::Command::new(
-        executable_path,
-    ))
-    .arg(ROUTER_SUBCOMMAND)
-    .arg(RUNTIME_DIRECTORY_FLAG)
-    .arg(runtime_directory)
-    .arg(WAIT_FOR_LOCK_FLAG)
-    .spawn()
+    let mut next_router_command = std::process::Command::new(executable_path);
+    #[cfg(target_os = "macos")]
+    let next_router_original_limit = original_soft_open_file_limit_value();
+    #[cfg(not(target_os = "macos"))]
+    let next_router_original_limit = None;
+    configure_child_open_file_limit(&mut next_router_command, next_router_original_limit);
+    koshi_host::detached_process::configure_detached_process(&mut next_router_command)
+        .arg(ROUTER_SUBCOMMAND)
+        .arg(RUNTIME_DIRECTORY_FLAG)
+        .arg(runtime_directory)
+        .arg(WAIT_FOR_LOCK_FLAG)
+        .spawn()
 }
 
 /// Where the router resume record lives: `router.resume` directly inside
@@ -2701,7 +2765,7 @@ fn serve_router_connection(
 /// session no thread watches. It then answers every waiting request that can
 /// be answered, and waits for the next event:
 ///
-/// - While no session is listed and no request waits, it waits
+/// - While no session is listed, no request waits, and no restart is due, it waits
 ///   `idle_timeout`. A window that passes with no connection open in
 ///   `router_request_gate` closes the gate and ends the loop with
 ///   [`RouterExit::Idle`]. A window that passes with a connection open starts
@@ -2715,9 +2779,12 @@ fn serve_router_connection(
 ///   waits for the next event.
 ///
 /// A reap that fails ends the loop with [`RouterExit::ChildReaperFailed`].
+/// On either idle exit or reap failure the loop closes the file service
+/// commit gate and waits for all admitted changes to finish.
 ///
 /// Each event goes through [`serve_router_event`]. Once
-/// [`RouterSessions::is_restart_pending`] holds and no request waits,
+/// [`RouterSessions::is_restart_pending`] holds, no request waits, and no
+/// file service commit runs,
 /// `router_request_gate` refuses every request read from then on, each event
 /// already queued is served, and the loop ends with [`RouterExit::Restart`]:
 /// the caller restarts this router into the program file `executable_watch`
@@ -2744,13 +2811,13 @@ fn run_dispatch_loop(
     remote_state: &mut RemoteState,
 ) -> RouterExit {
     let mut next_liveness_check_at = Instant::now() + liveness_check_interval;
-    loop {
+    let router_exit = loop {
         if Instant::now() >= next_liveness_check_at {
             #[cfg(unix)]
             if let Err(child_reap_error) =
                 reap_unwaited_children(&mut router_sessions.unwaited_child_process_ids)
             {
-                return RouterExit::ChildReaperFailed(child_reap_error);
+                break RouterExit::ChildReaperFailed(child_reap_error);
             }
             start_unwatched_session_probes(
                 runtime_directory,
@@ -2774,7 +2841,13 @@ fn run_dispatch_loop(
             turn_started_at,
         );
         let has_waiting_request = router_sessions.has_waiting_request();
-        if router_sessions.is_restart_pending && !has_waiting_request {
+        if router_sessions.is_restart_pending
+            && !has_waiting_request
+            && !remote_state
+                .file_service_write_context
+                .commit_gate
+                .has_running_commit()
+        {
             router_request_gate.start_refusing_requests();
             while let Ok(router_event) = router_events_receiver.try_recv() {
                 serve_router_event(
@@ -2810,7 +2883,8 @@ fn run_dispatch_loop(
         .into_iter()
         .flatten()
         .min();
-        let received_event = if router_sessions.session_registry.is_empty()
+        let received_event = if !router_sessions.is_restart_pending
+            && router_sessions.session_registry.is_empty()
             && !has_waiting_request
             && next_away_wake_at.is_none()
             && next_record_wake_at.is_none()
@@ -2837,7 +2911,7 @@ fn run_dispatch_loop(
             router_events_receiver.recv().ok()
         };
         let Some(router_event) = received_event else {
-            return RouterExit::Idle;
+            break RouterExit::Idle;
         };
         serve_router_event(
             runtime_directory,
@@ -2849,7 +2923,12 @@ fn run_dispatch_loop(
             router_events_sender,
             router_event,
         );
-    }
+    };
+    remote_state
+        .file_service_write_context
+        .commit_gate
+        .close_and_wait_for_commits();
+    router_exit
 }
 
 /// Serve one event.
@@ -2968,7 +3047,14 @@ fn serve_router_event(
             session_id,
             ready_report,
         ),
-        RouterEvent::RestartDue => router_sessions.is_restart_pending = true,
+        RouterEvent::RestartDue => {
+            router_sessions.is_restart_pending = true;
+            remote_state
+                .file_service_write_context
+                .commit_gate
+                .close_to_new_commits();
+        }
+        RouterEvent::FileServiceCommitsEnded => {}
         RouterEvent::Admission(admission_question) => {
             serve_remote_admission(
                 runtime_directory,
@@ -5712,6 +5798,74 @@ fn delete_orphan_resume_files(runtime_directory: &Path) {
     }
 }
 
+/// The soft open-file limit this router held before it raised its own
+/// on macOS, restored into every child process it starts.
+#[cfg(target_os = "macos")]
+static ORIGINAL_SOFT_OPEN_FILE_LIMIT: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// Remember the soft open-file limit from before the raise. A value
+/// an exec restart handed over stands in place of the raise read.
+#[cfg(target_os = "macos")]
+fn remember_original_soft_open_file_limit(handed_over_limit: Option<u64>) {
+    let original_limit = match handed_over_limit {
+        Some(handed_over_limit) => {
+            let _raised_limit = crate::file_service::watch::raise_open_file_soft_limit();
+            Some(handed_over_limit)
+        }
+        None => {
+            crate::file_service::watch::raise_open_file_soft_limit().map(|limits| limits.rlim_cur)
+        }
+    };
+    *ORIGINAL_SOFT_OPEN_FILE_LIMIT
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner()) = original_limit;
+}
+
+/// The remembered soft open-file limit from before the raise.
+#[cfg(target_os = "macos")]
+fn original_soft_open_file_limit_value() -> Option<u64> {
+    *ORIGINAL_SOFT_OPEN_FILE_LIMIT
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner())
+}
+
+/// Restore the remembered soft open-file limit in a child process
+/// about to spawn, through a `pre_exec` hook. On every other
+/// platform the command stands unchanged.
+fn configure_child_open_file_limit(
+    command: &mut std::process::Command,
+    original_soft_limit: Option<u64>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(original_soft_limit) = original_soft_limit {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: the hook runs in the child between fork and exec.
+            // It reads only its captured value and calls setrlimit.
+            unsafe {
+                command.pre_exec(move || {
+                    let mut limits = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    limits.rlim_cur = original_soft_limit;
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (command, original_soft_limit);
+    }
+}
+
 /// Build the command that starts one session server: its identity on the
 /// command line, its output piped back for the ready report, and the
 /// directory its first shell opens in.
@@ -5746,6 +5900,11 @@ fn build_session_server_command(
     if let Some(working_directory) = working_directory {
         session_server_command.current_dir(working_directory);
     }
+    #[cfg(target_os = "macos")]
+    let session_server_original_limit = original_soft_open_file_limit_value();
+    #[cfg(not(target_os = "macos"))]
+    let session_server_original_limit = None;
+    configure_child_open_file_limit(&mut session_server_command, session_server_original_limit);
     session_server_command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -171,35 +171,49 @@ fn connect_tcp_end_for_test(
 }
 
 /// An echo handler for call streams: every chunk read is written back,
-/// and end of input ends the write half.
+/// and end of input ends the write half. The handler spawns its
+/// serving thread and returns at once.
 fn echo_call_handler() -> CallStreamHandler {
-    Arc::new(|mut stream_socket: StreamSocket| {
-        let mut buffer = [0u8; 8192];
-        loop {
-            match stream_socket.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(read_byte_count) => {
-                    if stream_socket.write_all(&buffer[..read_byte_count]).is_err() {
-                        break;
+    Arc::new(|stream_socket: StreamSocket, _stream_kind| {
+        let spawn_result = std::thread::Builder::new()
+            .name("koshi-test-echo-call".to_string())
+            .spawn(move || {
+                let mut stream_socket = stream_socket;
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match stream_socket.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read_byte_count) => {
+                            if stream_socket.write_all(&buffer[..read_byte_count]).is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        let _ = stream_socket.shutdown_write();
+                let _ = stream_socket.shutdown_write();
+            });
+        spawn_result.is_ok()
     })
 }
 
-/// A call handler that only counts the calls it served.
+/// A call handler that only counts the calls it served. The handler
+/// spawns its serving thread and returns at once.
 fn counting_call_handler(counter: Arc<AtomicUsize>) -> CallStreamHandler {
-    Arc::new(move |mut stream_socket: StreamSocket| {
+    Arc::new(move |stream_socket: StreamSocket, _stream_kind| {
         counter.fetch_add(1, Ordering::SeqCst);
-        let mut buffer = [0u8; 8192];
-        loop {
-            match stream_socket.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
+        let spawn_result = std::thread::Builder::new()
+            .name("koshi-test-counting-call".to_string())
+            .spawn(move || {
+                let mut stream_socket = stream_socket;
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match stream_socket.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            });
+        spawn_result.is_ok()
     })
 }
 
@@ -571,16 +585,23 @@ fn closing_a_file_service_engine_ends_its_call_handlers() {
     let handler_started = Arc::new(AtomicUsize::new(0));
     let exited_for_handler = Arc::clone(&handler_exited_count);
     let started_for_handler = Arc::clone(&handler_started);
-    let handler: CallStreamHandler = Arc::new(move |mut stream_socket: StreamSocket| {
+    let handler: CallStreamHandler = Arc::new(move |stream_socket: StreamSocket, _stream_kind| {
         started_for_handler.fetch_add(1, Ordering::SeqCst);
-        let mut buffer = [0u8; 8192];
-        loop {
-            match stream_socket.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-        exited_for_handler.fetch_add(1, Ordering::SeqCst);
+        let exited_in_thread = Arc::clone(&exited_for_handler);
+        let spawn_result = std::thread::Builder::new()
+            .name("koshi-test-closing-call".to_string())
+            .spawn(move || {
+                let mut stream_socket = stream_socket;
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match stream_socket.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                exited_in_thread.fetch_add(1, Ordering::SeqCst);
+            });
+        spawn_result.is_ok()
     });
     let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
         .expect("the viewer engine is created");
@@ -618,4 +639,450 @@ fn closing_a_file_service_engine_ends_its_call_handlers() {
         client_stream.read(&mut end_buffer).expect("the end reads"),
         0
     );
+}
+
+#[test]
+fn write_and_name_change_calls_round_trip_with_exact_values() {
+    let calls = vec![
+        FileServiceCall::WriteSessionFile {
+            path_names: name_list(&["home", "user", "f.txt"]),
+            base_version: "v1".into(),
+            file_length_bytes: 12,
+            written_ranges: vec![
+                WrittenRange {
+                    start_offset_byte_count: 0,
+                    byte_count: 4,
+                },
+                WrittenRange {
+                    start_offset_byte_count: 10,
+                    byte_count: 2,
+                },
+            ],
+        },
+        FileServiceCall::CreateFile {
+            path_names: name_list(&["a.txt"]),
+        },
+        FileServiceCall::CreateFolder {
+            path_names: name_list(&["dir"]),
+        },
+        FileServiceCall::CreateLink {
+            path_names: name_list(&["link"]),
+            link_target: CreatedLinkTarget::Relative {
+                target_names: name_list(&["..", "a.txt"]),
+            },
+        },
+        FileServiceCall::CreateLink {
+            path_names: name_list(&["link2"]),
+            link_target: CreatedLinkTarget::SessionMachinePath {
+                path_names: name_list(&["home", "user", "a.txt"]),
+            },
+        },
+        FileServiceCall::Delete {
+            path_names: name_list(&["a.txt"]),
+            deleted_version: "v9".into(),
+        },
+        FileServiceCall::Rename {
+            from_path_names: name_list(&["a.txt"]),
+            to_path_names: name_list(&["b.txt"]),
+            replaced_version: None,
+        },
+        FileServiceCall::Rename {
+            from_path_names: name_list(&["a.txt"]),
+            to_path_names: name_list(&["b.txt"]),
+            replaced_version: Some("v2".into()),
+        },
+    ];
+    for call in calls {
+        let mut bytes: Vec<u8> = Vec::new();
+        write_file_service_record(&mut bytes, &call).expect("write");
+        let back: FileServiceCall =
+            read_file_service_record(&mut Cursor::new(bytes)).expect("read");
+        assert_eq!(back, call);
+    }
+}
+
+#[test]
+fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
+    let answers = vec![
+        FileServiceAnswer::Saved {
+            new_version: "v2".into(),
+        },
+        FileServiceAnswer::Deleted,
+        FileServiceAnswer::FolderListed {
+            folder_path_names: name_list(&["home"]),
+            change_watch_number: Some(7),
+        },
+        FileServiceAnswer::FolderListed {
+            folder_path_names: name_list(&["home"]),
+            change_watch_number: None,
+        },
+    ];
+    for answer in answers {
+        let mut bytes: Vec<u8> = Vec::new();
+        write_file_service_record(&mut bytes, &answer).expect("write");
+        let back: FileServiceAnswer =
+            read_file_service_record(&mut Cursor::new(bytes)).expect("read");
+        assert_eq!(back, answer);
+    }
+    let refusals = vec![
+        FileServiceRefusal::Exists,
+        FileServiceRefusal::NotEmpty,
+        FileServiceRefusal::CrossDevice,
+        FileServiceRefusal::RenameUnsupportedByFileSystem,
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::NoWriteAccess,
+        },
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::ReadOnlyFileSystem,
+        },
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::NoSpace,
+        },
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::HeldOpenByAnotherProgram,
+        },
+        FileServiceRefusal::InvalidWrittenRanges,
+        FileServiceRefusal::LinkTargetNotContained,
+    ];
+    for refusal in refusals {
+        let answer = FileServiceAnswer::Refused { refusal };
+        let mut bytes: Vec<u8> = Vec::new();
+        write_file_service_record(&mut bytes, &answer).expect("write");
+        let back: FileServiceAnswer =
+            read_file_service_record(&mut Cursor::new(bytes)).expect("read");
+        assert_eq!(back, answer);
+    }
+    let attributes = FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes: 3,
+        file_version: "v1".into(),
+        unix_mode: 0o644,
+        modified_time_unix_ns: 0,
+    };
+    let records = vec![
+        FileServiceWatchRecord::EntryChanged {
+            watch_number: 7,
+            folder_path_names: name_list(&["home"]),
+            entry_name: "a.txt".into(),
+            change_kind: EntryChangeKind::Created,
+            attributes: Some(attributes.clone()),
+        },
+        FileServiceWatchRecord::EntryChanged {
+            watch_number: 7,
+            folder_path_names: name_list(&["home"]),
+            entry_name: "a.txt".into(),
+            change_kind: EntryChangeKind::Removed,
+            attributes: None,
+        },
+        FileServiceWatchRecord::WatchEnded {
+            watch_number: 7,
+            folder_path_names: name_list(&["home"]),
+        },
+        FileServiceWatchRecord::WatchesLost,
+    ];
+    for record in records {
+        let mut bytes: Vec<u8> = Vec::new();
+        write_file_service_record(&mut bytes, &record).expect("write");
+        let back: FileServiceWatchRecord =
+            read_file_service_record(&mut Cursor::new(bytes)).expect("read");
+        assert_eq!(back, record);
+    }
+    for kind in [
+        EntryChangeKind::Created,
+        EntryChangeKind::ContentChanged,
+        EntryChangeKind::AttributesChanged,
+        EntryChangeKind::Removed,
+        EntryChangeKind::Renamed,
+    ] {
+        let record = FileServiceWatchRecord::EntryChanged {
+            watch_number: 1,
+            folder_path_names: vec![],
+            entry_name: "x".into(),
+            change_kind: kind,
+            attributes: None,
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        write_file_service_record(&mut bytes, &record).expect("write");
+        let back: FileServiceWatchRecord =
+            read_file_service_record(&mut Cursor::new(bytes)).expect("read");
+        assert_eq!(back, record);
+    }
+}
+
+#[test]
+fn validate_written_ranges_table() {
+    let range = |start: u64, count: u64| WrittenRange {
+        start_offset_byte_count: start,
+        byte_count: count,
+    };
+    assert_eq!(validate_written_ranges(&[], 12), Ok(0));
+    assert_eq!(
+        validate_written_ranges(&[range(0, 4), range(10, 2)], 12),
+        Ok(6)
+    );
+    assert_eq!(
+        validate_written_ranges(&[range(0, 4), range(3, 1)], 12),
+        Err(FileServiceRefusal::InvalidWrittenRanges)
+    );
+    assert_eq!(
+        validate_written_ranges(&[range(5, 1), range(0, 1)], 12),
+        Err(FileServiceRefusal::InvalidWrittenRanges)
+    );
+    assert_eq!(
+        validate_written_ranges(&[range(0, 0)], 12),
+        Err(FileServiceRefusal::InvalidWrittenRanges)
+    );
+    assert_eq!(
+        validate_written_ranges(&[range(10, 3)], 12),
+        Err(FileServiceRefusal::InvalidWrittenRanges)
+    );
+    assert_eq!(
+        validate_written_ranges(&[range(u64::MAX, 2)], u64::MAX),
+        Err(FileServiceRefusal::InvalidWrittenRanges)
+    );
+}
+
+fn recording_call_handler(
+    kinds: Arc<std::sync::Mutex<Vec<FileServiceStreamKind>>>,
+) -> CallStreamHandler {
+    Arc::new(move |stream_socket: StreamSocket, stream_kind| {
+        kinds.lock().expect("kinds lock").push(stream_kind);
+        let spawn_result = std::thread::Builder::new()
+            .name("koshi-test-recording-call".to_string())
+            .spawn(move || {
+                let mut stream_socket = stream_socket;
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match stream_socket.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read_byte_count) => {
+                            if stream_kind == FileServiceStreamKind::Watch {
+                                break;
+                            }
+                            if stream_socket.write_all(&buffer[..read_byte_count]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = stream_socket.shutdown_write();
+            });
+        spawn_result.is_ok()
+    })
+}
+
+#[test]
+fn a_watch_stream_opens_while_sixteen_calls_run_and_the_handler_gets_the_watch_kind() {
+    let kinds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let router_engine = ForwardStreamEngine::try_new_file_service(
+        ForwardStreamRole::Router,
+        Some(recording_call_handler(Arc::clone(&kinds))),
+    )
+    .expect("router engine");
+    let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
+        .expect("viewer engine");
+    let (viewer_link, router_link) = build_tcp_pair();
+    claim_and_attach(&viewer_engine, &viewer_link);
+    claim_and_attach(&router_engine, &router_link);
+    let mut clients = Vec::new();
+    for _ in 0..16 {
+        let (client, engine_end) = build_tcp_pair();
+        client
+            .set_read_timeout(Some(ENGINE_TEST_WAIT_DURATION))
+            .expect("timeout");
+        let split = split_stream_socket(StreamSocket::from_tcp_stream(engine_end)).expect("split");
+        viewer_engine.open_call_stream(split).expect("call opens");
+        clients.push(client);
+    }
+    let (watch_client, watch_engine_end) = build_tcp_pair();
+    watch_client
+        .set_read_timeout(Some(ENGINE_TEST_WAIT_DURATION))
+        .expect("timeout");
+    let split =
+        split_stream_socket(StreamSocket::from_tcp_stream(watch_engine_end)).expect("split");
+    viewer_engine
+        .open_watch_stream(split)
+        .expect("watch opens while 16 calls run");
+    let deadline = Instant::now() + ENGINE_TEST_WAIT_DURATION;
+    while kinds.lock().expect("kinds").len() < 17 {
+        assert!(Instant::now() < deadline, "handlers never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let recorded = kinds.lock().expect("kinds").clone();
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|kind| **kind == FileServiceStreamKind::Call)
+            .count(),
+        16
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|kind| **kind == FileServiceStreamKind::Watch)
+            .count(),
+        1
+    );
+    viewer_engine.close_all();
+    router_engine.close_all();
+}
+
+#[test]
+fn a_second_watch_stream_open_is_refused_watch_stream_stands() {
+    let router_engine = ForwardStreamEngine::try_new_file_service(
+        ForwardStreamRole::Router,
+        Some(counting_call_handler(Arc::new(AtomicUsize::new(0)))),
+    )
+    .expect("router engine");
+    let (raw_peer, router_link) = build_tcp_pair();
+    claim_and_attach(&router_engine, &router_link);
+    let (mut raw_reader, mut raw_writer) = build_link_halves(&raw_peer);
+    raw_reader.set_idle_timeout(Some(ENGINE_TEST_WAIT_DURATION));
+    raw_writer
+        .send(&ForwardControlFrame::OpenWatchStream { stream_id: 1 })
+        .expect("open 1");
+    assert_eq!(
+        raw_reader
+            .recv_message_or_binary::<ForwardControlFrame>()
+            .expect("answer"),
+        ReceivedFrame::Message(ForwardControlFrame::StreamOpened { stream_id: 1 })
+    );
+    raw_writer
+        .send(&ForwardControlFrame::OpenWatchStream { stream_id: 3 })
+        .expect("open 2");
+    assert_eq!(
+        raw_reader
+            .recv_message_or_binary::<ForwardControlFrame>()
+            .expect("answer"),
+        ReceivedFrame::Message(ForwardControlFrame::StreamRefused {
+            stream_id: 3,
+            stream_refusal: StreamRefusal::WatchStreamStands
+        })
+    );
+    assert!(router_engine.is_link_live());
+    router_engine.close_all();
+}
+
+#[test]
+fn the_seventeenth_call_is_still_refused_with_a_watch_stream_standing() {
+    let router_engine = ForwardStreamEngine::try_new_file_service(
+        ForwardStreamRole::Router,
+        Some(counting_call_handler(Arc::new(AtomicUsize::new(0)))),
+    )
+    .expect("router engine");
+    let (raw_peer, router_link) = build_tcp_pair();
+    claim_and_attach(&router_engine, &router_link);
+    let (mut raw_reader, mut raw_writer) = build_link_halves(&raw_peer);
+    raw_reader.set_idle_timeout(Some(ENGINE_TEST_WAIT_DURATION));
+    raw_writer
+        .send(&ForwardControlFrame::OpenWatchStream { stream_id: 1 })
+        .expect("watch");
+    assert_eq!(
+        raw_reader
+            .recv_message_or_binary::<ForwardControlFrame>()
+            .expect("answer"),
+        ReceivedFrame::Message(ForwardControlFrame::StreamOpened { stream_id: 1 })
+    );
+    for stream_id in (3..=35).step_by(2) {
+        raw_writer
+            .send(&ForwardControlFrame::OpenCallStream { stream_id })
+            .expect("call");
+        let expected = if stream_id == 35 {
+            ForwardControlFrame::StreamRefused {
+                stream_id,
+                stream_refusal: StreamRefusal::TooManyRunningCalls,
+            }
+        } else {
+            ForwardControlFrame::StreamOpened { stream_id }
+        };
+        assert_eq!(
+            raw_reader
+                .recv_message_or_binary::<ForwardControlFrame>()
+                .expect("answer"),
+            ReceivedFrame::Message(expected)
+        );
+    }
+    router_engine.close_all();
+}
+
+#[test]
+fn a_watch_stream_open_to_a_viewer_engine_ends_the_link_as_a_violation() {
+    let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
+        .expect("viewer engine");
+    let (raw_peer, viewer_link) = build_tcp_pair();
+    let generation = viewer_engine.claim_link_generation().expect("claim");
+    let (frame_reader, frame_writer) = build_link_halves(&viewer_link);
+    viewer_engine
+        .attach_link(generation, frame_reader, frame_writer)
+        .expect("attach");
+    let (_raw_reader, mut raw_writer) = build_link_halves(&raw_peer);
+    raw_writer
+        .send(&ForwardControlFrame::OpenWatchStream { stream_id: 2 })
+        .expect("send");
+    viewer_engine.wait_for_link_drop(generation);
+    assert_eq!(
+        viewer_engine.get_link_end_reason(),
+        Some(crate::forward_stream::ForwardLinkEndReason::ProtocolViolation)
+    );
+}
+
+#[test]
+fn after_both_sides_end_a_watch_stream_a_new_one_opens() {
+    let kinds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let router_engine = ForwardStreamEngine::try_new_file_service(
+        ForwardStreamRole::Router,
+        Some(recording_call_handler(Arc::clone(&kinds))),
+    )
+    .expect("router engine");
+    let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
+        .expect("viewer engine");
+    let (viewer_link, router_link) = build_tcp_pair();
+    claim_and_attach(&viewer_engine, &viewer_link);
+    claim_and_attach(&router_engine, &router_link);
+    for _round in 0..2 {
+        let (mut client, engine_end) = build_tcp_pair();
+        client
+            .set_read_timeout(Some(ENGINE_TEST_WAIT_DURATION))
+            .expect("timeout");
+        let split = split_stream_socket(StreamSocket::from_tcp_stream(engine_end)).expect("split");
+        viewer_engine.open_watch_stream(split).expect("watch opens");
+        client.shutdown(Shutdown::Write).expect("client ends write");
+        let mut byte = [0u8; 1];
+        assert_eq!(client.read(&mut byte).expect("end reads"), 0);
+    }
+    viewer_engine.close_all();
+    router_engine.close_all();
+}
+
+#[test]
+fn a_watch_stream_counts_toward_the_stream_cap() {
+    let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
+        .expect("viewer engine");
+    let (raw_peer, viewer_link) = build_tcp_pair();
+    let generation = viewer_engine.claim_link_generation().expect("claim");
+    let (frame_reader, frame_writer) = build_link_halves(&viewer_link);
+    viewer_engine
+        .attach_link(generation, frame_reader, frame_writer)
+        .expect("attach");
+    let (_raw_reader, _raw_writer) = build_link_halves(&raw_peer);
+    let mut clients = Vec::new();
+    let (watch_client, watch_end) = build_tcp_pair();
+    clients.push(watch_client);
+    let split = split_stream_socket(StreamSocket::from_tcp_stream(watch_end)).expect("split");
+    viewer_engine.open_watch_stream(split).expect("watch opens");
+    for _ in 0..255 {
+        let (client, engine_end) = build_tcp_pair();
+        clients.push(client);
+        let split = split_stream_socket(StreamSocket::from_tcp_stream(engine_end)).expect("split");
+        viewer_engine
+            .open_call_stream(split)
+            .expect("call opens to the cap");
+    }
+    let (_client, engine_end) = build_tcp_pair();
+    let split = split_stream_socket(StreamSocket::from_tcp_stream(engine_end)).expect("split");
+    assert!(matches!(
+        viewer_engine.open_call_stream(split),
+        Err(crate::forward_stream::StreamOpenRefusal::StreamLimitReached)
+    ));
+    viewer_engine.close_all();
 }

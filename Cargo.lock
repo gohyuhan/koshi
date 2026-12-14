@@ -1181,6 +1181,7 @@ version = "0.7.0"
 dependencies = [
  "clap",
  "fs4",
+ "getrandom 0.4.3",
  "koshi",
  "koshi-config",
  "koshi-core",
@@ -1196,6 +1197,7 @@ dependencies = [
  "koshi-terminal",
  "koshi-test-support",
  "libc",
+ "notify",
  "rcgen",
  "rustls",
  "serde",

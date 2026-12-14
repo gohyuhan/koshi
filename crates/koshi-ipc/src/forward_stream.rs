@@ -41,7 +41,8 @@ pub use frame::{
     MAX_STREAM_COUNT_PER_CONNECTION, STREAM_RECEIVE_WINDOW_BYTE_COUNT,
 };
 pub use stream_socket::{
-    carried_socket_from_stream_socket, close_carried_socket, CarriedSocket, StreamSocket,
+    carried_socket_from_stream_socket, close_carried_socket, CarriedSocket, StreamHalvesCloser,
+    StreamSocket,
 };
 #[cfg(unix)]
 pub use stream_socket::{set_descriptor_close_on_exec, CarriedSocketKind};

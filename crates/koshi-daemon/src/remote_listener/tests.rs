@@ -4303,16 +4303,24 @@ fn ending_a_file_service_connection_ends_its_running_call_handler_and_reports_th
     let handler_ended_count = Arc::new(AtomicUsize::new(0));
     let started_for_handler = Arc::clone(&handler_started_count);
     let ended_for_handler = Arc::clone(&handler_ended_count);
-    let call_handler: CallStreamHandler = Arc::new(move |mut stream_socket: StreamSocket| {
-        started_for_handler.fetch_add(1, Ordering::SeqCst);
-        let mut read_bytes = [0u8; 64];
-        while let Ok(read_byte_count) = stream_socket.read(&mut read_bytes) {
-            if read_byte_count == 0 {
-                break;
-            }
-        }
-        ended_for_handler.fetch_add(1, Ordering::SeqCst);
-    });
+    let call_handler: CallStreamHandler =
+        Arc::new(move |stream_socket: StreamSocket, _stream_kind| {
+            started_for_handler.fetch_add(1, Ordering::SeqCst);
+            let ended_in_thread = Arc::clone(&ended_for_handler);
+            let spawn_result = std::thread::Builder::new()
+                .name("koshi-test-remote-call".to_string())
+                .spawn(move || {
+                    let mut stream_socket = stream_socket;
+                    let mut read_bytes = [0u8; 64];
+                    while let Ok(read_byte_count) = stream_socket.read(&mut read_bytes) {
+                        if read_byte_count == 0 {
+                            break;
+                        }
+                    }
+                    ended_in_thread.fetch_add(1, Ordering::SeqCst);
+                });
+            spawn_result.is_ok()
+        });
     let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
         .expect("the viewer engine is created");
     let router_engine =

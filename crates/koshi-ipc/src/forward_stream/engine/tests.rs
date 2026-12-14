@@ -1,5 +1,6 @@
 //! Tests for how a file service engine counts running calls when the
-//! viewer opens one more call stream.
+//! viewer opens one more call stream, and refuses a call stream its
+//! handler does not take.
 
 use super::*;
 
@@ -8,7 +9,7 @@ fn build_router_engine_with_calls(
     stream_count: u32,
     has_answer_ended: bool,
 ) -> ForwardStreamEngine {
-    let call_handler: CallStreamHandler = Arc::new(|_stream_socket| {});
+    let call_handler: CallStreamHandler = Arc::new(|_stream_socket, _stream_kind| true);
     let router_engine =
         ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Router, Some(call_handler))
             .expect("the router engine is created");
@@ -103,5 +104,58 @@ fn a_call_stream_still_answering_holds_its_running_call_place() {
     assert!(!lock_stream_table(&router_engine.shared_table)
         .stream_by_id
         .contains_key(&33));
+    router_engine.close_all();
+}
+
+#[test]
+fn a_call_stream_its_handler_refuses_is_refused_and_never_opened() {
+    let (handler_call_sender, handler_call_receiver) = std::sync::mpsc::channel();
+    let handler_call_sender = std::sync::Mutex::new(handler_call_sender);
+    let call_handler: CallStreamHandler = Arc::new(move |_stream_socket, stream_kind| {
+        let _ = handler_call_sender
+            .lock()
+            .expect("the handler sender lock")
+            .send(stream_kind);
+        false
+    });
+    let router_engine =
+        ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Router, Some(call_handler))
+            .expect("the router engine is created");
+    lock_stream_table(&router_engine.shared_table).link_state = LinkState::Live(1);
+    assert!(matches!(
+        apply_control_frame(
+            &router_engine.shared_table,
+            1,
+            ForwardControlFrame::OpenCallStream { stream_id: 1 },
+        ),
+        ControlApplyOutcome::Applied
+    ));
+    assert_eq!(
+        handler_call_receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the connect worker calls the handler"),
+        FileServiceStreamKind::Call
+    );
+    let refusal_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while list_refusals_of(&router_engine, 1).is_empty()
+        && std::time::Instant::now() < refusal_deadline
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        list_refusals_of(&router_engine, 1),
+        vec![StreamRefusal::ConnectFailed]
+    );
+    let opened_frame_count = lock_stream_table(&router_engine.shared_table)
+        .pending_control_frames
+        .iter()
+        .filter(|control_frame| {
+            matches!(
+                control_frame,
+                ForwardControlFrame::StreamOpened { stream_id: 1 }
+            )
+        })
+        .count();
+    assert_eq!(opened_frame_count, 0);
     router_engine.close_all();
 }

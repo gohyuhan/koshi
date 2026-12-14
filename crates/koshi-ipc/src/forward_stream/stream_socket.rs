@@ -125,17 +125,49 @@ pub(crate) enum StreamSocketCloser {
     },
 }
 
+/// The closer of the two halves [`StreamSocket::split_into_halves`]
+/// makes: closing it ends a read and a write blocked on either half.
+#[derive(Debug)]
+pub struct StreamHalvesCloser(StreamSocketCloser);
+
+impl StreamHalvesCloser {
+    /// End a read and a write that run on either half.
+    pub fn close(&self) {
+        self.0.close();
+    }
+}
+
 impl StreamSocketCloser {
     /// End every socket step that runs on the reader and writer sockets.
+    /// A socket shuts its write direction, then its read direction, with
+    /// one call each: a write blocked on a full socket ends even after
+    /// the peer shut its own write direction. On Windows a TCP socket then
+    /// cancels every send and receive that waits on it.
     pub(crate) fn close(&self) {
         match self {
             StreamSocketCloser::Socket(socket) => match socket {
                 StreamSocket::Tcp(stream) => {
-                    let _ = stream.shutdown(Shutdown::Both);
+                    let _ = stream.shutdown(Shutdown::Write);
+                    let _ = stream.shutdown(Shutdown::Read);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::io::AsRawSocket;
+                        // SAFETY: the socket handle stays open while `stream`
+                        // lives. A null overlapped pointer names every send
+                        // and receive that waits on the socket, from any
+                        // thread. Each one ends with error 10004.
+                        unsafe {
+                            windows_sys::Win32::System::IO::CancelIoEx(
+                                stream.as_raw_socket() as windows_sys::Win32::Foundation::HANDLE,
+                                std::ptr::null(),
+                            );
+                        }
+                    }
                 }
                 #[cfg(unix)]
                 StreamSocket::Unix(stream) => {
-                    let _ = stream.shutdown(Shutdown::Both);
+                    let _ = stream.shutdown(Shutdown::Write);
+                    let _ = stream.shutdown(Shutdown::Read);
                 }
                 #[cfg(windows)]
                 StreamSocket::NamedPipe(_) => {}
@@ -171,6 +203,20 @@ impl StreamSocket {
     #[must_use]
     pub fn from_named_pipe_stream(stream: interprocess::local_socket::Stream) -> StreamSocket {
         StreamSocket::NamedPipe(NamedPipeSocket::from_pipe_stream(stream))
+    }
+
+    /// Split the socket into a reader half, a writer half, and the
+    /// closer that ends a read or a write blocked on either half.
+    ///
+    /// # Errors
+    /// The duplication failure the operating system reports.
+    pub fn split_into_halves(self) -> io::Result<(StreamSocket, StreamSocket, StreamHalvesCloser)> {
+        let (reader_socket, writer_socket, socket_closer) = self.split_for_workers()?;
+        Ok((
+            reader_socket,
+            writer_socket,
+            StreamHalvesCloser(socket_closer),
+        ))
     }
 
     /// Split the socket for its reader and writer workers: a reader

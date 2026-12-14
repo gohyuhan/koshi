@@ -1,5 +1,5 @@
 //! The call server of a file service connection: one handler thread per
-//! call stream, serving the read calls of `koshi_ipc::file_service`.
+//! call stream, serving the calls of `koshi_ipc::file_service`.
 //!
 //! Each call writes one record and ends its write direction. The handler
 //! reads that record, dispatches on it, writes the answer records, and
@@ -24,12 +24,18 @@ use std::time::{Duration, Instant};
 use koshi_ipc::file_service::{
     read_file_service_record_with_cap, validate_path_names, write_file_service_record,
     FileEntryKind, FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
-    FileServiceRefusal, MAX_CALL_RECORD_BYTE_COUNT, MAX_FOLDER_ENTRIES_PER_RECORD,
-    MAX_SUBTREE_ENTRY_COUNT,
+    FileServiceRefusal, FileServiceStreamKind, MAX_CALL_RECORD_BYTE_COUNT,
+    MAX_FOLDER_ENTRIES_PER_RECORD, MAX_SUBTREE_ENTRY_COUNT,
 };
+
+pub(crate) mod watch;
+pub(crate) mod write;
+pub(crate) mod write_journal;
 use koshi_ipc::forward_stream::{CallStreamHandler, StreamSocket};
 #[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
+};
 
 /// How long the call record read waits for the whole record: 2 seconds.
 const CALL_RECORD_READ_TIMEOUT_DURATION: Duration = Duration::from_secs(2);
@@ -41,6 +47,14 @@ const CALL_RECORD_READ_TIMEOUT_DURATION: Duration = Duration::from_secs(2);
 pub(crate) struct FileServiceCallServer {
     /// When each folder name list was last listed on this connection.
     last_listed_folder_times: Mutex<HashMap<Vec<String>, Instant>>,
+    /// How long a listed folder counts for the subtree rule.
+    subtree_listing_window_duration: Duration,
+    /// The router-wide watch registry.
+    pub(crate) watch_registry: Arc<watch::FileServiceWatchRegistry>,
+    /// The watch connection of this call server, when its watch stream stands.
+    pub(crate) connection_watch_slot: Mutex<Option<Arc<watch::ConnectionWatches>>>,
+    /// The write context of the router.
+    pub(crate) write_context: Arc<write::FileServiceWriteContext>,
 }
 
 impl FileServiceCallServer {
@@ -51,9 +65,7 @@ impl FileServiceCallServer {
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner());
         match last_listed_times.get(folder_path_names) {
-            Some(listed_at) => {
-                listed_at.elapsed() < koshi_ipc::file_service::LAST_LISTED_PARENT_WINDOW_DURATION
-            }
+            Some(listed_at) => listed_at.elapsed() < self.subtree_listing_window_duration,
             None => false,
         }
     }
@@ -66,8 +78,7 @@ impl FileServiceCallServer {
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner());
         last_listed_times.retain(|_, listed_at| {
-            now.duration_since(*listed_at)
-                < koshi_ipc::file_service::LAST_LISTED_PARENT_WINDOW_DURATION
+            now.duration_since(*listed_at) < self.subtree_listing_window_duration
         });
     }
 
@@ -86,18 +97,40 @@ impl FileServiceCallServer {
 }
 
 /// One call server for one file service connection.
-pub(crate) fn create_call_server() -> Arc<FileServiceCallServer> {
+pub(crate) fn create_call_server(
+    watch_registry: &Arc<watch::FileServiceWatchRegistry>,
+    write_context: &Arc<write::FileServiceWriteContext>,
+) -> Arc<FileServiceCallServer> {
     Arc::new(FileServiceCallServer {
         last_listed_folder_times: Mutex::new(HashMap::new()),
+        subtree_listing_window_duration:
+            koshi_ipc::file_service::LAST_LISTED_PARENT_WINDOW_DURATION,
+        watch_registry: Arc::clone(watch_registry),
+        connection_watch_slot: Mutex::new(None),
+        write_context: Arc::clone(write_context),
     })
 }
 
-/// The engine handler that serves the call streams of `server`.
+/// The engine handler that serves the call streams of `server`. The
+/// handler returns promptly: a watch stream registers its
+/// connection here, then spawns its serving thread, and a call
+/// stream spawns its serving thread here.
 pub(crate) fn call_stream_handler_for(server: &Arc<FileServiceCallServer>) -> CallStreamHandler {
     let served_server = Arc::clone(server);
-    Arc::new(move |stream_socket: StreamSocket| {
-        serve_one_call(&served_server, stream_socket);
-    })
+    Arc::new(
+        move |stream_socket: StreamSocket, stream_kind| match stream_kind {
+            FileServiceStreamKind::Call => {
+                let call_server = Arc::clone(&served_server);
+                std::thread::Builder::new()
+                    .name("koshi-file-service-call".to_string())
+                    .spawn(move || serve_one_call(&call_server, stream_socket))
+                    .is_ok()
+            }
+            FileServiceStreamKind::Watch => {
+                watch::spawn_watch_stream_serving(&served_server, stream_socket).is_some()
+            }
+        },
+    )
 }
 
 /// The length and payload of one call share a single deadline.
@@ -122,8 +155,11 @@ impl Read for CallRecordReader<'_> {
 /// [`MAX_CALL_RECORD_BYTE_COUNT`] and
 /// [`CALL_RECORD_READ_TIMEOUT_DURATION`]. A record past the cap or past
 /// the deadline ends the stream with no answer. Every exit shuts the
-/// write half down. The stream engine refuses an open over the
-/// running-call count before any handler thread starts.
+/// write half down. After the answer, the stream reads and drops
+/// incoming bytes until the client ends its write direction: at most
+/// the range byte count the call announces, each read under
+/// [`CALL_RECORD_READ_TIMEOUT_DURATION`]. The stream engine refuses an
+/// open over the running-call count before any handler thread starts.
 pub(crate) fn serve_one_call(server: &Arc<FileServiceCallServer>, mut stream_socket: StreamSocket) {
     let mut call_reader = CallRecordReader {
         stream_socket: &mut stream_socket,
@@ -142,6 +178,51 @@ pub(crate) fn serve_one_call(server: &Arc<FileServiceCallServer>, mut stream_soc
             write_file_service_record(&mut stream_socket, &FileServiceAnswer::Refused { refusal });
     }
     let _ = stream_socket.shutdown_write();
+    drain_unread_call_bytes(
+        &mut stream_socket,
+        compute_announced_range_byte_count(&call),
+    );
+}
+
+/// The range byte count one call announces after its record: the sum
+/// of the written range lengths of a `WriteSessionFile` call, 0 for
+/// every other call.
+fn compute_announced_range_byte_count(call: &FileServiceCall) -> u64 {
+    match call {
+        FileServiceCall::WriteSessionFile { written_ranges, .. } => written_ranges
+            .iter()
+            .fold(0, |byte_count: u64, written_range| {
+                byte_count.saturating_add(written_range.byte_count)
+            }),
+        _ => 0,
+    }
+}
+
+/// Read and drop incoming bytes until the client ends its write
+/// direction, a read fails or waits past
+/// [`CALL_RECORD_READ_TIMEOUT_DURATION`], or more than
+/// `announced_byte_count` bytes arrive. Reads nothing when
+/// `announced_byte_count` is 0.
+fn drain_unread_call_bytes(stream_socket: &mut StreamSocket, announced_byte_count: u64) {
+    if announced_byte_count == 0 {
+        return;
+    }
+    if stream_socket
+        .set_read_timeout(Some(CALL_RECORD_READ_TIMEOUT_DURATION))
+        .is_err()
+    {
+        return;
+    }
+    let mut dropped_bytes = vec![0u8; 64 * 1024];
+    let mut dropped_byte_count: u64 = 0;
+    while dropped_byte_count <= announced_byte_count {
+        match stream_socket.read(&mut dropped_bytes) {
+            Ok(0) => return,
+            Ok(read_byte_count) => dropped_byte_count += read_byte_count as u64,
+            Err(read_error) if read_error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 /// Dispatch one call. `Ok` means the answer records stand written.
@@ -195,6 +276,79 @@ fn dispatch_call(
                 },
             )
         }
+        FileServiceCall::WriteSessionFile {
+            path_names,
+            base_version,
+            file_length_bytes,
+            written_ranges,
+        } => {
+            let write_outcome = write::serve_write_session_file_call(
+                &server.write_context,
+                path_names,
+                base_version,
+                *file_length_bytes,
+                written_ranges,
+                stream_socket,
+            );
+            let write_result = match write_outcome.outcome {
+                write::CallServeOutcome::Answered(answer) => write_answer(stream_socket, &answer),
+                write::CallServeOutcome::Refused(refusal) => {
+                    write_answer(stream_socket, &FileServiceAnswer::Refused { refusal })
+                }
+                write::CallServeOutcome::StreamEnded => Ok(()),
+            };
+            if let Some(staging_path) = &write_outcome.staging_path_to_delete_after_answer {
+                let _ = std::fs::remove_file(staging_path);
+            }
+            write_result
+        }
+        FileServiceCall::CreateFile { path_names } => serve_name_change_outcome(
+            write::serve_create_file_call(&server.write_context, path_names),
+            stream_socket,
+        ),
+        FileServiceCall::CreateFolder { path_names } => serve_name_change_outcome(
+            write::serve_create_folder_call(&server.write_context, path_names),
+            stream_socket,
+        ),
+        FileServiceCall::CreateLink {
+            path_names,
+            link_target,
+        } => serve_name_change_outcome(
+            write::serve_create_link_call(&server.write_context, path_names, link_target),
+            stream_socket,
+        ),
+        FileServiceCall::Delete {
+            path_names,
+            deleted_version,
+        } => serve_name_change_outcome(
+            write::serve_delete_call(&server.write_context, path_names, deleted_version),
+            stream_socket,
+        ),
+        FileServiceCall::Rename {
+            from_path_names,
+            to_path_names,
+            replaced_version,
+        } => serve_name_change_outcome(
+            write::serve_rename_call(
+                &server.write_context,
+                from_path_names,
+                to_path_names,
+                replaced_version.as_deref(),
+            ),
+            stream_socket,
+        ),
+    }
+}
+
+/// Write the answer of one name-change call outcome.
+fn serve_name_change_outcome(
+    outcome: write::CallServeOutcome,
+    stream_socket: &mut StreamSocket,
+) -> Result<(), FileServiceRefusal> {
+    match outcome {
+        write::CallServeOutcome::Answered(answer) => write_answer(stream_socket, &answer),
+        write::CallServeOutcome::Refused(refusal) => Err(refusal),
+        write::CallServeOutcome::StreamEnded => Ok(()),
     }
 }
 
@@ -544,8 +698,8 @@ fn check_stored_name_unix(
     }
     let can_distinguish_case = |alternate_name: &str| match stat_at(parent_folder, alternate_name) {
         Ok(alternate_stat) => {
-            alternate_stat.st_dev != requested_stat.st_dev
-                || alternate_stat.st_ino != requested_stat.st_ino
+            alternate_stat.device_number != requested_stat.device_number
+                || alternate_stat.file_number != requested_stat.file_number
         }
         Err(FileServiceRefusal::NotFound) => true,
         Err(_) => false,
@@ -553,8 +707,8 @@ fn check_stored_name_unix(
     if can_distinguish_case(&probe_name) {
         return Ok(());
     }
-    if requested_stat.st_nlink > 1
-        && requested_stat.st_mode & libc::S_IFMT != libc::S_IFDIR
+    if requested_stat.link_count > 1
+        && requested_stat.mode & libc::S_IFMT != libc::S_IFDIR
         && requested_name.is_ascii()
     {
         // Each lookup switches the case of one more ASCII letter.
@@ -598,33 +752,184 @@ fn case_probe_name(name: &str) -> String {
     }
 }
 
-/// `fstatat` one name in a held folder, without following links.
-/// Unix only.
+/// One entry stat read on Unix: the device number, the file number,
+/// the mode, the link count, the length, the modified and changed
+/// times, and the birth time where the file system reports one.
+#[cfg(unix)]
+struct UnixEntryStat {
+    device_number: u64,
+    file_number: u64,
+    mode: libc::mode_t,
+    #[cfg_attr(all(unix, target_os = "macos"), allow(dead_code))]
+    link_count: u64,
+    file_length_bytes: u64,
+    modified_seconds: i64,
+    modified_nanoseconds: i64,
+    changed_seconds: i64,
+    changed_nanoseconds: i64,
+    birth_time: Option<(i64, u32)>,
+}
+
+/// One entry stat from one `libc::stat`.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn unix_entry_stat_from_stat(entry_stat: &libc::stat) -> UnixEntryStat {
+    #[cfg(target_vendor = "apple")]
+    let birth_time = birth_time_from_seconds_and_nanoseconds(
+        entry_stat.st_birthtime,
+        entry_stat.st_birthtime_nsec as u32,
+    );
+    #[cfg(not(target_vendor = "apple"))]
+    let birth_time = None;
+    UnixEntryStat {
+        device_number: entry_stat.st_dev as u64,
+        file_number: entry_stat.st_ino,
+        mode: entry_stat.st_mode,
+        link_count: entry_stat.st_nlink as u64,
+        file_length_bytes: entry_stat.st_size.max(0) as u64,
+        modified_seconds: entry_stat.st_mtime,
+        modified_nanoseconds: entry_stat.st_mtime_nsec,
+        changed_seconds: entry_stat.st_ctime,
+        changed_nanoseconds: entry_stat.st_ctime_nsec,
+        birth_time,
+    }
+}
+
+/// `statx` one name in a held folder, without following links.
+/// `ENOSYS` and `EPERM` answer the `fstatat` stat with no birth time.
+/// Linux only.
 ///
 /// # Errors
-/// [`FileServiceRefusal::NotFound`] when the name stands in no entry.
-#[cfg(all(unix, not(target_os = "macos")))]
-fn stat_at(parent_folder: &File, entry_name: &str) -> Result<libc::stat, FileServiceRefusal> {
-    use std::os::fd::AsRawFd;
-    let entry_name_c_string =
-        c_string_for_entry_name(entry_name).ok_or(FileServiceRefusal::InvalidName)?;
+/// The first failed call.
+#[cfg(target_os = "linux")]
+fn statx_unix_entry_stat(
+    folder_descriptor: libc::c_int,
+    entry_name_pointer: *const libc::c_char,
+    statx_flags: libc::c_int,
+) -> io::Result<UnixEntryStat> {
+    // SAFETY: an all-zero `statx` is a valid empty result buffer.
+    let mut statx_result = unsafe { std::mem::zeroed::<libc::statx>() };
+    // SAFETY: the folder descriptor is open, the name bytes end at a
+    // NUL, and the result block is writable storage of the size the
+    // call fills.
+    let statx_result_code = unsafe {
+        libc::statx(
+            folder_descriptor,
+            entry_name_pointer,
+            statx_flags,
+            libc::STATX_BASIC_STATS | libc::STATX_BTIME,
+            &mut statx_result,
+        )
+    };
+    if statx_result_code != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let device_number = libc::makedev(statx_result.stx_dev_major, statx_result.stx_dev_minor);
+    let birth_time = if statx_result.stx_mask & libc::STATX_BTIME != 0 {
+        birth_time_from_seconds_and_nanoseconds(
+            statx_result.stx_btime.tv_sec,
+            statx_result.stx_btime.tv_nsec as u32,
+        )
+    } else {
+        None
+    };
+    Ok(UnixEntryStat {
+        device_number: device_number as u64,
+        file_number: statx_result.stx_ino,
+        mode: libc::mode_t::from(statx_result.stx_mode),
+        link_count: u64::from(statx_result.stx_nlink),
+        file_length_bytes: statx_result.stx_size,
+        modified_seconds: statx_result.stx_mtime.tv_sec,
+        modified_nanoseconds: statx_result.stx_mtime.tv_nsec as i64,
+        changed_seconds: statx_result.stx_ctime.tv_sec,
+        changed_nanoseconds: statx_result.stx_ctime.tv_nsec as i64,
+        birth_time,
+    })
+}
+
+/// Whether one failed `statx` call names a kernel or a policy with no
+/// `statx`. Linux only.
+#[cfg(target_os = "linux")]
+fn is_statx_unavailable(statx_error: &io::Error) -> bool {
+    matches!(
+        statx_error.raw_os_error(),
+        Some(error_number) if error_number == libc::ENOSYS || error_number == libc::EPERM
+    )
+}
+
+/// Stat one name in a held folder, without following links. Unix only.
+///
+/// # Errors
+/// The first failed call.
+#[cfg(unix)]
+fn stat_at_name_pointer(
+    folder_descriptor: libc::c_int,
+    entry_name_pointer: *const libc::c_char,
+) -> io::Result<UnixEntryStat> {
+    #[cfg(target_os = "linux")]
+    match statx_unix_entry_stat(
+        folder_descriptor,
+        entry_name_pointer,
+        libc::AT_SYMLINK_NOFOLLOW,
+    ) {
+        Ok(entry_stat) => return Ok(entry_stat),
+        Err(statx_error) if is_statx_unavailable(&statx_error) => {}
+        Err(statx_error) => return Err(statx_error),
+    }
     // SAFETY: an all-zero `stat` is a valid empty result buffer.
-    let mut entry_stat = unsafe { std::mem::zeroed::<libc::stat>() };
-    // SAFETY: `parent_folder` is an open folder handle. The name bytes
-    // end at the string's NUL. `entry_stat` is writable storage of the
-    // size the call fills.
+    let mut entry_stat_block = unsafe { std::mem::zeroed::<libc::stat>() };
+    // SAFETY: the folder descriptor is open, the name bytes end at a
+    // NUL, and the result block is writable storage of the size the
+    // call fills.
     let stat_result = unsafe {
         libc::fstatat(
-            parent_folder.as_raw_fd(),
-            entry_name_c_string.as_ptr(),
-            &mut entry_stat,
+            folder_descriptor,
+            entry_name_pointer,
+            &mut entry_stat_block,
             libc::AT_SYMLINK_NOFOLLOW,
         )
     };
     if stat_result != 0 {
-        return Err(map_io_error_to_refusal(io::Error::last_os_error()));
+        return Err(io::Error::last_os_error());
     }
-    Ok(entry_stat)
+    Ok(unix_entry_stat_from_stat(&entry_stat_block))
+}
+
+/// Stat the entry one held folder itself names. Unix only.
+///
+/// # Errors
+/// The first failed call.
+#[cfg(unix)]
+fn stat_held_folder(folder_descriptor: libc::c_int) -> io::Result<UnixEntryStat> {
+    #[cfg(target_os = "linux")]
+    match statx_unix_entry_stat(folder_descriptor, c"".as_ptr(), libc::AT_EMPTY_PATH) {
+        Ok(entry_stat) => return Ok(entry_stat),
+        Err(statx_error) if is_statx_unavailable(&statx_error) => {}
+        Err(statx_error) => return Err(statx_error),
+    }
+    // SAFETY: an all-zero `stat` is a valid empty result buffer.
+    let mut entry_stat_block = unsafe { std::mem::zeroed::<libc::stat>() };
+    // SAFETY: the folder descriptor is open and the result block is
+    // writable storage of the size the call fills.
+    let stat_result = unsafe { libc::fstat(folder_descriptor, &mut entry_stat_block) };
+    if stat_result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unix_entry_stat_from_stat(&entry_stat_block))
+}
+
+/// Stat one name in a held folder, without following links.
+/// Unix only.
+///
+/// # Errors
+/// [`FileServiceRefusal::NotFound`] when the name stands in no entry.
+#[cfg(unix)]
+fn stat_at(parent_folder: &File, entry_name: &str) -> Result<UnixEntryStat, FileServiceRefusal> {
+    use std::os::fd::AsRawFd;
+    let entry_name_c_string =
+        c_string_for_entry_name(entry_name).ok_or(FileServiceRefusal::InvalidName)?;
+    stat_at_name_pointer(parent_folder.as_raw_fd(), entry_name_c_string.as_ptr())
+        .map_err(map_io_error_to_refusal)
 }
 
 /// Open a drive root folder in verbatim form. Windows only.
@@ -705,40 +1010,93 @@ fn open_child_folder_windows(
     Ok(opened_folder)
 }
 
-/// Open `entry_name` relative to `parent_folder` with `NtCreateFile`,
-/// following no link. With `requires_folder`, only a folder opens;
-/// without it, an entry of any kind opens. Windows only.
+/// Map one NTSTATUS from a relative open to its refusal. Windows only.
+#[cfg(windows)]
+fn map_open_status_to_refusal(create_status: i32) -> FileServiceRefusal {
+    use windows_sys::Win32::Foundation::{
+        STATUS_ACCESS_DENIED, STATUS_LOCK_NOT_GRANTED, STATUS_NOT_A_DIRECTORY,
+        STATUS_NOT_SAME_DEVICE, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID,
+        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SHARING_VIOLATION,
+    };
+    match create_status {
+        status
+            if status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND =>
+        {
+            FileServiceRefusal::NotFound
+        }
+        status if status == STATUS_ACCESS_DENIED => FileServiceRefusal::PermissionDenied,
+        status if status == STATUS_NOT_A_DIRECTORY => FileServiceRefusal::NotFolder,
+        status if status == STATUS_OBJECT_NAME_COLLISION => FileServiceRefusal::Exists,
+        status if status == STATUS_OBJECT_NAME_INVALID => FileServiceRefusal::InvalidName,
+        status if status == STATUS_SHARING_VIOLATION || status == STATUS_LOCK_NOT_GRANTED => {
+            FileServiceRefusal::NotWritable {
+                reason: koshi_ipc::file_service::NotWritableReason::HeldOpenByAnotherProgram,
+            }
+        }
+        status if status == STATUS_NOT_SAME_DEVICE => FileServiceRefusal::CrossDevice,
+        _ => FileServiceRefusal::IoError {
+            error_detail: format!("NTSTATUS {create_status:#010x}"),
+        },
+    }
+}
+
+/// Open `entry_name` relative to `parent_folder` with `NtCreateFile`
+/// at one disposition, following no link. With `should_require_folder`,
+/// only a folder opens; without it, an entry of any kind opens.
+/// Windows only.
 ///
 /// # Errors
-/// [`FileServiceRefusal::NotFound`] for a missing name,
-/// [`FileServiceRefusal::NotFolder`] when a folder open meets a
-/// non-folder, [`FileServiceRefusal::PermissionDenied`] on access
-/// refused, and [`FileServiceRefusal::IoError`] otherwise.
+/// The NTSTATUS of the failed open.
 #[cfg(windows)]
-fn open_relative_to_folder(
+fn open_relative_with_disposition(
     parent_folder: &File,
     entry_name: &str,
-    requires_folder: bool,
+    should_require_folder: bool,
     desired_access: u32,
-) -> Result<File, FileServiceRefusal> {
+    create_disposition: u32,
+) -> Result<File, i32> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    open_relative_with_disposition_and_share_mode(
+        parent_folder,
+        entry_name,
+        should_require_folder,
+        desired_access,
+        create_disposition,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
+/// Open `entry_name` relative to `parent_folder` with `NtCreateFile`
+/// at one disposition and one share mode, following no link.
+/// Windows only.
+///
+/// # Errors
+/// The NTSTATUS of the failed open.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn open_relative_with_disposition_and_share_mode(
+    parent_folder: &File,
+    entry_name: &str,
+    should_require_folder: bool,
+    desired_access: u32,
+    create_disposition: u32,
+    share_mode: u32,
+) -> Result<File, i32> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
-        NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-        FILE_SYNCHRONOUS_IO_NONALERT,
+        NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
     };
     use windows_sys::Win32::Foundation::{
-        HANDLE, OBJ_CASE_INSENSITIVE, STATUS_ACCESS_DENIED, STATUS_NOT_A_DIRECTORY,
-        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, UNICODE_STRING,
+        HANDLE, OBJ_CASE_INSENSITIVE, STATUS_OBJECT_NAME_INVALID, UNICODE_STRING,
     };
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
     use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     let mut entry_name_wide_characters: Vec<u16> = entry_name.encode_utf16().collect();
     if entry_name_wide_characters.len() > 32767 {
-        return Err(FileServiceRefusal::InvalidName);
+        return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let unicode_entry_name = UNICODE_STRING {
         Length: (entry_name_wide_characters.len() * 2) as u16,
@@ -757,7 +1115,7 @@ fn open_relative_to_folder(
     let mut io_status_block = IO_STATUS_BLOCK::default();
     let create_options = FILE_OPEN_REPARSE_POINT
         | FILE_SYNCHRONOUS_IO_NONALERT
-        | if requires_folder {
+        | if should_require_folder {
             FILE_DIRECTORY_FILE
         } else {
             0
@@ -774,27 +1132,15 @@ fn open_relative_to_folder(
             &raw mut io_status_block,
             std::ptr::null(),
             0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
+            share_mode,
+            create_disposition,
             create_options,
             std::ptr::null(),
             0,
         )
     };
     if create_status < 0 {
-        return Err(match create_status {
-            status
-                if status == STATUS_OBJECT_NAME_NOT_FOUND
-                    || status == STATUS_OBJECT_PATH_NOT_FOUND =>
-            {
-                FileServiceRefusal::NotFound
-            }
-            status if status == STATUS_ACCESS_DENIED => FileServiceRefusal::PermissionDenied,
-            status if status == STATUS_NOT_A_DIRECTORY => FileServiceRefusal::NotFolder,
-            _ => FileServiceRefusal::IoError {
-                error_detail: format!("NTSTATUS {create_status:#010x}"),
-            },
-        });
+        return Err(create_status);
     }
     // SAFETY: a negative status opened no handle. A zero or positive
     // status handed back this handle, owned now by the returned file.
@@ -803,8 +1149,64 @@ fn open_relative_to_folder(
     }))
 }
 
+/// Open `entry_name` relative to `parent_folder` with `NtCreateFile`,
+/// following no link. With `should_require_folder`, only a folder opens;
+/// without it, an entry of any kind opens. Windows only.
+///
+/// # Errors
+/// [`FileServiceRefusal::NotFound`] for a missing name,
+/// [`FileServiceRefusal::NotFolder`] when a folder open meets a
+/// non-folder, [`FileServiceRefusal::PermissionDenied`] on access
+/// refused, and [`FileServiceRefusal::IoError`] otherwise.
+#[cfg(windows)]
+fn open_relative_to_folder(
+    parent_folder: &File,
+    entry_name: &str,
+    should_require_folder: bool,
+    desired_access: u32,
+) -> Result<File, FileServiceRefusal> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    open_relative_to_folder_with_share_mode(
+        parent_folder,
+        entry_name,
+        should_require_folder,
+        desired_access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
+/// Open `entry_name` relative to `parent_folder` at one share mode,
+/// following no link. Windows only.
+///
+/// # Errors
+/// The refusals of [`open_relative_to_folder`].
+#[cfg(windows)]
+fn open_relative_to_folder_with_share_mode(
+    parent_folder: &File,
+    entry_name: &str,
+    should_require_folder: bool,
+    desired_access: u32,
+    share_mode: u32,
+) -> Result<File, FileServiceRefusal> {
+    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+    open_relative_with_disposition_and_share_mode(
+        parent_folder,
+        entry_name,
+        should_require_folder,
+        desired_access,
+        FILE_OPEN,
+        share_mode,
+    )
+    .map_err(map_open_status_to_refusal)
+}
+
 /// Confirm that the entry `opened_file` holds carries the stored name
-/// `requested_name` as its last component. Windows only.
+/// `requested_name` as its last component. Windows only. The name comes
+/// from `FileNameInfo`. If that name differs, such as a short name
+/// on FAT32, the last
+/// component of [`windows_final_path_of_file`] decides.
 ///
 /// # Errors
 /// [`FileServiceRefusal::NotFound`] on a case-only match.
@@ -860,9 +1262,49 @@ fn check_stored_name_of_handle(
         String::from_utf16(&name_wide_characters).map_err(|_| FileServiceRefusal::IoError {
             error_detail: "the name info reply is malformed".to_string(),
         })?;
-    match full_stored_path.rsplit('\\').next() {
+    if full_stored_path.rsplit('\\').next() == Some(requested_name) {
+        return Ok(());
+    }
+    let normalized_path = windows_final_path_of_file(opened_file)?;
+    match normalized_path.rsplit('\\').next() {
         Some(stored_name) if stored_name == requested_name => Ok(()),
         _ => Err(FileServiceRefusal::NotFound),
+    }
+}
+
+/// The normalized final path of the entry an open Windows file holds,
+/// from `GetFinalPathNameByHandleW` with `FILE_NAME_NORMALIZED` and
+/// `VOLUME_NAME_DOS`: `\\?\Y:\p\notes.txt`. Each component is the
+/// stored long name in its stored case.
+#[cfg(windows)]
+fn windows_final_path_of_file(opened_file: &File) -> Result<String, FileServiceRefusal> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+    };
+    let mut path_buffer = vec![0u16; 1024];
+    loop {
+        // SAFETY: the handle is open and the buffer is writable storage.
+        let written_count = unsafe {
+            GetFinalPathNameByHandleW(
+                opened_file.as_raw_handle(),
+                path_buffer.as_mut_ptr(),
+                path_buffer.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        };
+        if written_count == 0 {
+            return Err(FileServiceRefusal::IoError {
+                error_detail: io::Error::last_os_error().to_string(),
+            });
+        }
+        if (written_count as usize) < path_buffer.len() {
+            path_buffer.truncate(written_count as usize);
+            return String::from_utf16(&path_buffer).map_err(|_| FileServiceRefusal::IoError {
+                error_detail: "the final path is malformed".to_string(),
+            });
+        }
+        path_buffer.resize(written_count as usize + 2, 0);
     }
 }
 
@@ -887,15 +1329,53 @@ fn table_bytes(bytes: &[u8], start_byte_index: usize, length: usize) -> &[u8] {
     }
 }
 
-/// The volume serial number and file id of the entry an open Windows
-/// file holds.
+/// The volume serial number and the 16-byte file id of one entry.
 #[cfg(windows)]
-fn get_file_id_info(
-    opened_file: &File,
-) -> io::Result<windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO> {
+struct WindowsFileIdentity {
+    volume_serial_number: u64,
+    file_id_bytes: [u8; 16],
+}
+
+#[cfg(windows)]
+impl WindowsFileIdentity {
+    /// The file id as 32 lowercase hex characters, byte by byte.
+    fn format_file_id_hex(&self) -> String {
+        self.file_id_bytes
+            .iter()
+            .map(|identifier_byte| format!("{identifier_byte:02x}"))
+            .collect()
+    }
+}
+
+/// The 16 file id bytes of a 64-bit file id: its 8 little-endian bytes,
+/// then 8 zero bytes. NTFS gives the same 16 bytes from `FileIdInfo`.
+#[cfg(windows)]
+fn widen_windows_file_id(file_id: u64) -> [u8; 16] {
+    let mut file_id_bytes = [0u8; 16];
+    file_id_bytes[..8].copy_from_slice(&file_id.to_le_bytes());
+    file_id_bytes
+}
+
+/// Whether one failed `GetFileInformationByHandleEx` call names an
+/// information class that the file system does not hold: error 1
+/// (`ERROR_INVALID_FUNCTION`), 50 (`ERROR_NOT_SUPPORTED`) or 87
+/// (`ERROR_INVALID_PARAMETER`). FAT32 and exFAT answer 87 for
+/// `FileIdInfo` and `FileIdExtdDirectoryInfo`.
+#[cfg(windows)]
+fn is_information_class_unsupported(information_error: &io::Error) -> bool {
+    matches!(information_error.raw_os_error(), Some(1 | 50 | 87))
+}
+
+/// Read the identity of the entry an open Windows file holds. It comes
+/// from `FileIdInfo`. If the file system holds no `FileIdInfo`, it
+/// comes from `GetFileInformationByHandle`: the 32-bit volume serial
+/// number and the 64-bit file index through [`widen_windows_file_id`].
+#[cfg(windows)]
+fn read_windows_file_identity(opened_file: &File) -> io::Result<WindowsFileIdentity> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
     };
     let mut id_info = FILE_ID_INFO::default();
     // SAFETY: the handle is open for as long as `opened_file` lives,
@@ -908,10 +1388,30 @@ fn get_file_id_info(
             std::mem::size_of::<FILE_ID_INFO>() as u32,
         )
     };
-    if is_id_read == 0 {
+    if is_id_read != 0 {
+        return Ok(WindowsFileIdentity {
+            volume_serial_number: id_info.VolumeSerialNumber,
+            file_id_bytes: id_info.FileId.Identifier,
+        });
+    }
+    let id_error = io::Error::last_os_error();
+    if !is_information_class_unsupported(&id_error) {
+        return Err(id_error);
+    }
+    let mut by_handle_info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open for as long as `opened_file` lives,
+    // and `by_handle_info` is writable storage of the size given.
+    let is_info_read =
+        unsafe { GetFileInformationByHandle(opened_file.as_raw_handle(), &raw mut by_handle_info) };
+    if is_info_read == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(id_info)
+    let file_index =
+        (u64::from(by_handle_info.nFileIndexHigh) << 32) | u64::from(by_handle_info.nFileIndexLow);
+    Ok(WindowsFileIdentity {
+        volume_serial_number: u64::from(by_handle_info.dwVolumeSerialNumber),
+        file_id_bytes: widen_windows_file_id(file_index),
+    })
 }
 
 /// The file basic information of the entry an open Windows file holds.
@@ -942,13 +1442,16 @@ fn get_file_basic_info(
 
 /// One entry's stat: kind, length, mode, modified time, version and
 /// identity key, from one look at the entry.
-struct EntryStat {
+pub(crate) struct EntryStat {
     entry_kind: FileEntryKind,
     file_length_bytes: u64,
     unix_mode: u32,
     modified_time_unix_ns: u64,
     file_version: String,
     identity_key: String,
+    volume_number: String,
+    file_number: String,
+    birth_time: Option<(i64, u32)>,
 }
 
 impl EntryStat {
@@ -991,55 +1494,19 @@ fn stat_entry(resolved: &ResolvedEntryPath) -> Result<EntryStat, FileServiceRefu
 #[cfg(unix)]
 fn stat_entry_unix(resolved: &ResolvedEntryPath) -> Result<EntryStat, FileServiceRefusal> {
     use std::os::fd::AsRawFd;
-    // SAFETY: an all-zero `stat` is a valid empty result buffer.
-    let mut entry_stat_block = unsafe { std::mem::zeroed::<libc::stat>() };
-    // SAFETY: `parent_folder` is an open folder handle. The name bytes
-    // end at the string's NUL. `entry_stat_block` is writable storage
-    // of the size the calls fill.
-    let stat_result = match &resolved.entry_name {
-        Some(entry_name) => {
-            let entry_name_c_string =
-                c_string_for_entry_name(entry_name).ok_or(FileServiceRefusal::InvalidName)?;
-            // SAFETY: the folder handle is open, the name bytes end at
-            // the string's NUL, and `entry_stat_block` is writable
-            // storage of the size the call fills.
-            unsafe {
-                libc::fstatat(
-                    resolved.parent_folder.as_raw_fd(),
-                    entry_name_c_string.as_ptr(),
-                    &mut entry_stat_block,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            }
+    let unix_entry_stat = match &resolved.entry_name {
+        Some(entry_name) => stat_at(&resolved.parent_folder, entry_name)?,
+        None => {
+            stat_held_folder(resolved.parent_folder.as_raw_fd()).map_err(map_io_error_to_refusal)?
         }
-        // SAFETY: the folder handle is open, and `entry_stat_block`
-        // is writable storage of the size the call fills.
-        None => unsafe { libc::fstat(resolved.parent_folder.as_raw_fd(), &mut entry_stat_block) },
     };
-    if stat_result != 0 {
-        return Err(map_io_error_to_refusal(io::Error::last_os_error()));
-    }
-    Ok(entry_stat_from_unix_stat(&entry_stat_block))
+    Ok(entry_stat_from_unix_stat(&unix_entry_stat))
 }
 
-/// The four stat times of one Unix stat: modified seconds and
-/// nanoseconds, changed seconds and nanoseconds.
-/// The four stat times of one Unix stat: modified seconds and
-/// nanoseconds, changed seconds and nanoseconds.
+/// One entry stat from one Unix stat.
 #[cfg(unix)]
-fn unix_stat_times(entry_stat: &libc::stat) -> (i64, i64, i64, i64) {
-    (
-        entry_stat.st_mtime,
-        entry_stat.st_mtime_nsec,
-        entry_stat.st_ctime,
-        entry_stat.st_ctime_nsec,
-    )
-}
-
-/// One entry stat from one Unix `stat`.
-#[cfg(unix)]
-fn entry_stat_from_unix_stat(entry_stat: &libc::stat) -> EntryStat {
-    let entry_kind = match entry_stat.st_mode & libc::S_IFMT {
+fn entry_stat_from_unix_stat(unix_entry_stat: &UnixEntryStat) -> EntryStat {
+    let entry_kind = match unix_entry_stat.mode & libc::S_IFMT {
         libc::S_IFREG => FileEntryKind::RegularFile,
         libc::S_IFDIR => FileEntryKind::Directory,
         libc::S_IFLNK => FileEntryKind::SymbolicLink,
@@ -1048,23 +1515,96 @@ fn entry_stat_from_unix_stat(entry_stat: &libc::stat) -> EntryStat {
         libc::S_IFBLK | libc::S_IFCHR => FileEntryKind::Device,
         _ => FileEntryKind::Other,
     };
-    let (modified_seconds, modified_nanoseconds, changed_seconds, changed_nanoseconds) =
-        unix_stat_times(entry_stat);
-    let file_length_bytes = entry_stat.st_size.max(0) as u64;
-    // `st_mode` is `u16` on macOS and `u32` on Linux.
+    let file_length_bytes = unix_entry_stat.file_length_bytes;
+    // `mode_t` is `u16` on macOS and `u32` on Linux.
     #[allow(clippy::useless_conversion)]
-    let unix_mode = u32::from(entry_stat.st_mode) & 0o7777;
+    let unix_mode = u32::from(unix_entry_stat.mode) & 0o7777;
+    let birth_time_text = format_birth_time(unix_entry_stat.birth_time);
     EntryStat {
         entry_kind,
         file_length_bytes,
         unix_mode,
-        modified_time_unix_ns: unix_time_to_nanoseconds(modified_seconds, modified_nanoseconds),
-        file_version: format!(
-            "unix:{}:{}:{modified_seconds}:{modified_nanoseconds}:{changed_seconds}:{changed_nanoseconds}:{file_length_bytes}",
-            entry_stat.st_dev, entry_stat.st_ino
+        modified_time_unix_ns: unix_time_to_nanoseconds(
+            unix_entry_stat.modified_seconds,
+            unix_entry_stat.modified_nanoseconds,
         ),
-        identity_key: format!("{}:{}", entry_stat.st_dev, entry_stat.st_ino),
+        file_version: format!(
+            "unix:{}:{}:{birth_time_text}:{}:{}:{}:{}:{file_length_bytes}",
+            unix_entry_stat.device_number,
+            unix_entry_stat.file_number,
+            unix_entry_stat.modified_seconds,
+            unix_entry_stat.modified_nanoseconds,
+            unix_entry_stat.changed_seconds,
+            unix_entry_stat.changed_nanoseconds
+        ),
+        identity_key: format!(
+            "{}:{}:{birth_time_text}",
+            unix_entry_stat.device_number, unix_entry_stat.file_number
+        ),
+        volume_number: unix_entry_stat.device_number.to_string(),
+        file_number: unix_entry_stat.file_number.to_string(),
+        birth_time: unix_entry_stat.birth_time,
     }
+}
+
+/// One birth time from raw epoch seconds and nanoseconds. A raw
+/// `(0, 0)` pair reads as no birth time.
+#[cfg(any(unix, windows))]
+fn birth_time_from_seconds_and_nanoseconds(
+    birth_seconds: i64,
+    birth_nanoseconds: u32,
+) -> Option<(i64, u32)> {
+    if birth_seconds == 0 && birth_nanoseconds == 0 {
+        None
+    } else {
+        Some((birth_seconds, birth_nanoseconds))
+    }
+}
+
+/// One birth time as `<seconds>.<nanoseconds>`, or `-` with none.
+fn format_birth_time(birth_time: Option<(i64, u32)>) -> String {
+    match birth_time {
+        Some((birth_seconds, birth_nanoseconds)) => {
+            format!("{birth_seconds}.{birth_nanoseconds}")
+        }
+        None => "-".to_string(),
+    }
+}
+
+/// The birth time of one metadata read. `None` where the file system
+/// reports no birth time.
+#[cfg(unix)]
+fn birth_time_of_metadata(metadata: &std::fs::Metadata) -> Option<(i64, u32)> {
+    let created_time = metadata.created().ok()?;
+    let (birth_seconds, birth_nanoseconds) =
+        match created_time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(elapsed_duration) => (
+                elapsed_duration.as_secs() as i64,
+                elapsed_duration.subsec_nanos(),
+            ),
+            Err(before_epoch_error) => {
+                let before_duration = before_epoch_error.duration();
+                if before_duration.subsec_nanos() == 0 {
+                    (-(before_duration.as_secs() as i64), 0)
+                } else {
+                    (
+                        -(before_duration.as_secs() as i64) - 1,
+                        1_000_000_000 - before_duration.subsec_nanos(),
+                    )
+                }
+            }
+        };
+    birth_time_from_seconds_and_nanoseconds(birth_seconds, birth_nanoseconds)
+}
+
+/// One file version with its volume field removed. Two versions of
+/// one entry compare equal here across a device number change.
+pub(crate) fn file_version_without_volume(file_version: &str) -> String {
+    let mut version_fields: Vec<&str> = file_version.split(':').collect();
+    if version_fields.len() > 1 {
+        version_fields.remove(1);
+    }
+    version_fields.join(":")
 }
 
 /// Seconds and nanoseconds since the epoch as one nanosecond count.
@@ -1098,7 +1638,7 @@ fn windows_entry_stat_of_file(opened_file: &File) -> Result<EntryStat, FileServi
     if is_info_read == 0 {
         return Err(map_io_error_to_refusal(io::Error::last_os_error()));
     }
-    let id_info = get_file_id_info(opened_file).map_err(map_io_error_to_refusal)?;
+    let file_identity = read_windows_file_identity(opened_file).map_err(map_io_error_to_refusal)?;
     let basic_info = get_file_basic_info(opened_file).map_err(map_io_error_to_refusal)?;
     let file_attributes = by_handle_info.dwFileAttributes;
     let entry_kind = if file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -1112,13 +1652,10 @@ fn windows_entry_stat_of_file(opened_file: &File) -> Result<EntryStat, FileServi
     };
     let file_length_bytes =
         ((u64::from(by_handle_info.nFileSizeHigh)) << 32) | u64::from(by_handle_info.nFileSizeLow);
-    let file_id_hex: String = id_info
-        .FileId
-        .Identifier
-        .iter()
-        .map(|identifier_byte| format!("{identifier_byte:02x}"))
-        .collect();
+    let file_id_hex = file_identity.format_file_id_hex();
     let modified_time_unix_ns = file_time_ticks_to_unix_ns(basic_info.LastWriteTime);
+    let birth_time = file_time_ticks_to_birth_time(basic_info.CreationTime);
+    let birth_time_text = format_birth_time(birth_time);
     Ok(EntryStat {
         entry_kind,
         file_length_bytes,
@@ -1129,10 +1666,16 @@ fn windows_entry_stat_of_file(opened_file: &File) -> Result<EntryStat, FileServi
         },
         modified_time_unix_ns,
         file_version: format!(
-            "windows:{}:{file_id_hex}:{}:{}:{file_length_bytes}",
-            id_info.VolumeSerialNumber, basic_info.LastWriteTime, basic_info.ChangeTime
+            "windows:{}:{file_id_hex}:{birth_time_text}:{}:{}:{file_length_bytes}",
+            file_identity.volume_serial_number, basic_info.LastWriteTime, basic_info.ChangeTime
         ),
-        identity_key: format!("{}:{file_id_hex}", id_info.VolumeSerialNumber),
+        identity_key: format!(
+            "{}:{file_id_hex}:{birth_time_text}",
+            file_identity.volume_serial_number
+        ),
+        volume_number: file_identity.volume_serial_number.to_string(),
+        file_number: file_id_hex,
+        birth_time,
     })
 }
 
@@ -1188,8 +1731,9 @@ fn answered_unix_mode(entry_kind: FileEntryKind, raw_mode: u32) -> u32 {
 #[cfg(unix)]
 fn format_file_version_of_metadata(metadata: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt;
+    let birth_time_text = format_birth_time(birth_time_of_metadata(metadata));
     format!(
-        "unix:{}:{}:{}:{}:{}:{}:{}",
+        "unix:{}:{}:{birth_time_text}:{}:{}:{}:{}:{}",
         metadata.dev(),
         metadata.ino(),
         metadata.mtime(),
@@ -1204,7 +1748,8 @@ fn format_file_version_of_metadata(metadata: &std::fs::Metadata) -> String {
 #[cfg(unix)]
 fn identity_key_of_metadata(metadata: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt;
-    format!("{}:{}", metadata.dev(), metadata.ino())
+    let birth_time_text = format_birth_time(birth_time_of_metadata(metadata));
+    format!("{}:{}:{birth_time_text}", metadata.dev(), metadata.ino())
 }
 
 /// The stored name of the entry at `path_names`, and its attributes.
@@ -1225,6 +1770,7 @@ fn read_entry_attributes(
 }
 
 /// One outcome of reading one folder entry.
+#[derive(Debug)]
 enum FolderEntryOutcome {
     /// One entry, with its attributes.
     Entry(FileServiceEntry),
@@ -1317,29 +1863,21 @@ impl UnixFolderEntries {
             }
             // SAFETY: `dir_stream` is the stream of the held folder.
             let folder_descriptor = unsafe { libc::dirfd(self.dir_stream) };
-            // SAFETY: an all-zero `stat` is a valid empty result buffer.
-            let mut entry_stat_block = unsafe { std::mem::zeroed::<libc::stat>() };
             // SAFETY: `folder_descriptor` is the held folder. The name
             // bytes end at the NUL inside the entry the stream holds.
-            // `entry_stat_block` is writable storage of the size the
-            // call fills.
-            let stat_result = unsafe {
-                libc::fstatat(
-                    folder_descriptor,
-                    (*dir_entry_pointer).d_name.as_ptr(),
-                    &mut entry_stat_block,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            };
-            if stat_result != 0 {
-                let stat_error = io::Error::last_os_error();
-                if stat_error.kind() == io::ErrorKind::NotFound {
-                    continue;
+            let entry_name_pointer = unsafe { (*dir_entry_pointer).d_name.as_ptr() };
+            let unix_entry_stat = stat_at_name_pointer(folder_descriptor, entry_name_pointer);
+            let unix_entry_stat = match unix_entry_stat {
+                Ok(unix_entry_stat) => unix_entry_stat,
+                Err(stat_error) => {
+                    if stat_error.kind() == io::ErrorKind::NotFound {
+                        continue;
+                    }
+                    return Some(Ok(FolderEntryOutcome::Unrepresentable(
+                        String::from_utf8_lossy(&entry_name_bytes).into_owned(),
+                    )));
                 }
-                return Some(Ok(FolderEntryOutcome::Unrepresentable(
-                    String::from_utf8_lossy(&entry_name_bytes).into_owned(),
-                )));
-            }
+            };
             let entry_name = match String::from_utf8(entry_name_bytes.clone()) {
                 Ok(entry_name) => entry_name,
                 Err(_) => {
@@ -1348,7 +1886,7 @@ impl UnixFolderEntries {
                     )));
                 }
             };
-            let entry_stat = entry_stat_from_unix_stat(&entry_stat_block);
+            let entry_stat = entry_stat_from_unix_stat(&unix_entry_stat);
             return Some(Ok(FolderEntryOutcome::Entry(FileServiceEntry {
                 entry_name,
                 attributes: entry_stat.attributes(),
@@ -1386,13 +1924,27 @@ fn clear_readdir_errno() {
     }
 }
 
+/// The directory information class a Windows folder enumeration reads.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsDirectoryInfoClass {
+    /// `FileIdExtdDirectoryInfo`, with 16-byte file ids.
+    IdExtd,
+    /// `FileIdBothDirectoryInfo`, with 64-bit file ids, for a file
+    /// system that holds no `FileIdExtdDirectoryInfo`, such as FAT32 and
+    /// exFAT.
+    IdBoth,
+}
+
 /// The Windows folder entry iterator. Entries come from
-/// `GetFileInformationByHandleEx` with `FileIdExtdDirectoryInfo` on the
-/// folder handle, one buffer at a time.
+/// `GetFileInformationByHandleEx` on the folder handle, one buffer at a
+/// time: `FileIdExtdDirectoryInfo`, or `FileIdBothDirectoryInfo` when
+/// the first read finds that class unsupported.
 #[cfg(windows)]
 struct WindowsFolderEntries {
     folder_file: File,
     volume_serial_number: u64,
+    directory_info_class: WindowsDirectoryInfoClass,
     directory_info_bytes: Vec<u8>,
     next_entry_byte_index: usize,
     is_finished: bool,
@@ -1405,12 +1957,13 @@ impl WindowsFolderEntries {
     /// # Errors
     /// The mapped refusal of the volume serial read failure.
     fn open(folder_file: File) -> Result<WindowsFolderEntries, FileServiceRefusal> {
-        let volume_serial_number = get_file_id_info(&folder_file)
+        let volume_serial_number = read_windows_file_identity(&folder_file)
             .map_err(map_io_error_to_refusal)?
-            .VolumeSerialNumber;
+            .volume_serial_number;
         Ok(WindowsFolderEntries {
             folder_file,
             volume_serial_number,
+            directory_info_class: WindowsDirectoryInfoClass::IdExtd,
             directory_info_bytes: Vec::new(),
             next_entry_byte_index: 0,
             is_finished: false,
@@ -1448,19 +2001,24 @@ impl WindowsFolderEntries {
     fn refill_buffer(&mut self) -> Result<bool, FileServiceRefusal> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            FileIdExtdDirectoryInfo, GetFileInformationByHandleEx,
+            FileIdBothDirectoryInfo, FileIdExtdDirectoryInfo, GetFileInformationByHandleEx,
         };
-        if self.directory_info_bytes.is_empty() {
+        let is_first_read = self.directory_info_bytes.is_empty();
+        if is_first_read {
             self.directory_info_bytes.resize(64 * 1024, 0);
         }
         loop {
+            let information_class = match self.directory_info_class {
+                WindowsDirectoryInfoClass::IdExtd => FileIdExtdDirectoryInfo,
+                WindowsDirectoryInfoClass::IdBoth => FileIdBothDirectoryInfo,
+            };
             // SAFETY: the folder handle is open for as long as
             // `folder_file` lives. The buffer is writable storage of
             // the size given.
             let read_result = unsafe {
                 GetFileInformationByHandleEx(
                     self.folder_file.as_raw_handle(),
-                    FileIdExtdDirectoryInfo,
+                    information_class,
                     self.directory_info_bytes.as_mut_ptr().cast(),
                     self.directory_info_bytes.len() as u32,
                 )
@@ -1483,6 +2041,12 @@ impl WindowsFolderEntries {
                     self.directory_info_bytes
                         .resize(self.directory_info_bytes.len() * 2, 0);
                 }
+                _ if is_first_read
+                    && self.directory_info_class == WindowsDirectoryInfoClass::IdExtd
+                    && is_information_class_unsupported(&read_error) =>
+                {
+                    self.directory_info_class = WindowsDirectoryInfoClass::IdBoth;
+                }
                 _ => return Err(map_io_error_to_refusal(read_error)),
             }
         }
@@ -1490,19 +2054,35 @@ impl WindowsFolderEntries {
 
     /// Parse the entry at the current offset and advance past it.
     fn parse_entry_at_offset(&mut self) -> Result<FolderEntryOutcome, FileServiceRefusal> {
-        // `FILE_ID_EXTD_DIR_INFO` layout, in bytes: NextEntryOffset 0,
-        // FileIndex 4, CreationTime 8, LastAccessTime 16,
-        // LastWriteTime 24, ChangeTime 32, EndOfFile 40,
-        // AllocationSize 48, FileAttributes 56, FileNameLength 60,
-        // EaSize 64, ReparsePointTag 68, FileId 72..88, FileName 88.
-        const NEXT_ENTRY_OFFSET_BYTE_INDEX: usize = 0;
-        const LAST_WRITE_TIME_BYTE_INDEX: usize = 24;
-        const CHANGE_TIME_BYTE_INDEX: usize = 32;
-        const END_OF_FILE_BYTE_INDEX: usize = 40;
-        const FILE_ATTRIBUTES_BYTE_INDEX: usize = 56;
-        const FILE_NAME_LENGTH_BYTE_INDEX: usize = 60;
-        const FILE_ID_BYTE_INDEX: usize = 72;
-        const FILE_NAME_BYTE_INDEX: usize = 88;
+        use std::mem::offset_of;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO,
+        };
+        const NEXT_ENTRY_OFFSET_BYTE_INDEX: usize =
+            offset_of!(FILE_ID_EXTD_DIR_INFO, NextEntryOffset);
+        const CREATION_TIME_EXTD_BYTE_INDEX: usize =
+            offset_of!(FILE_ID_EXTD_DIR_INFO, CreationTime);
+        const CREATION_TIME_BOTH_BYTE_INDEX: usize =
+            offset_of!(FILE_ID_BOTH_DIR_INFO, CreationTime);
+        const LAST_WRITE_TIME_BYTE_INDEX: usize = offset_of!(FILE_ID_EXTD_DIR_INFO, LastWriteTime);
+        const CHANGE_TIME_BYTE_INDEX: usize = offset_of!(FILE_ID_EXTD_DIR_INFO, ChangeTime);
+        const END_OF_FILE_BYTE_INDEX: usize = offset_of!(FILE_ID_EXTD_DIR_INFO, EndOfFile);
+        const FILE_ATTRIBUTES_BYTE_INDEX: usize = offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes);
+        const FILE_NAME_LENGTH_BYTE_INDEX: usize =
+            offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength);
+        let (file_id_byte_index, file_name_byte_index, creation_time_byte_index) =
+            match self.directory_info_class {
+                WindowsDirectoryInfoClass::IdExtd => (
+                    offset_of!(FILE_ID_EXTD_DIR_INFO, FileId),
+                    offset_of!(FILE_ID_EXTD_DIR_INFO, FileName),
+                    CREATION_TIME_EXTD_BYTE_INDEX,
+                ),
+                WindowsDirectoryInfoClass::IdBoth => (
+                    offset_of!(FILE_ID_BOTH_DIR_INFO, FileId),
+                    offset_of!(FILE_ID_BOTH_DIR_INFO, FileName),
+                    CREATION_TIME_BOTH_BYTE_INDEX,
+                ),
+            };
         let entry_bytes = &self.directory_info_bytes[self.next_entry_byte_index..];
         let read_u32 = |byte_index: usize| -> u32 {
             u32::from_ne_bytes(
@@ -1522,15 +2102,27 @@ impl WindowsFolderEntries {
         let file_attributes = read_u32(FILE_ATTRIBUTES_BYTE_INDEX);
         let file_name_length = read_u32(FILE_NAME_LENGTH_BYTE_INDEX) as usize;
         let file_length_bytes = read_i64(END_OF_FILE_BYTE_INDEX).max(0) as u64;
+        let creation_time = read_i64(creation_time_byte_index);
         let last_write_time = read_i64(LAST_WRITE_TIME_BYTE_INDEX);
         let change_time = read_i64(CHANGE_TIME_BYTE_INDEX);
-        let file_id_bytes = table_bytes(entry_bytes, FILE_ID_BYTE_INDEX, 16);
-        let file_id_hex: String = file_id_bytes
-            .iter()
-            .map(|identifier_byte| format!("{identifier_byte:02x}"))
-            .collect();
+        let file_identity = WindowsFileIdentity {
+            volume_serial_number: self.volume_serial_number,
+            file_id_bytes: match self.directory_info_class {
+                WindowsDirectoryInfoClass::IdExtd => {
+                    table_bytes(entry_bytes, file_id_byte_index, 16)
+                        .try_into()
+                        .unwrap_or([0; 16])
+                }
+                WindowsDirectoryInfoClass::IdBoth => widen_windows_file_id(u64::from_ne_bytes(
+                    table_bytes(entry_bytes, file_id_byte_index, 8)
+                        .try_into()
+                        .unwrap_or([0; 8]),
+                )),
+            },
+        };
+        let file_id_hex = file_identity.format_file_id_hex();
         let name_wide_characters: Vec<u16> =
-            table_bytes(entry_bytes, FILE_NAME_BYTE_INDEX, file_name_length)
+            table_bytes(entry_bytes, file_name_byte_index, file_name_length)
                 .chunks_exact(2)
                 .map(|character_bytes| u16::from_ne_bytes([character_bytes[0], character_bytes[1]]))
                 .collect();
@@ -1554,9 +2146,10 @@ impl WindowsFolderEntries {
         } else {
             FileEntryKind::RegularFile
         };
+        let birth_time_text = format_birth_time(file_time_ticks_to_birth_time(creation_time));
         let file_version = format!(
-            "windows:{}:{file_id_hex}:{last_write_time}:{change_time}:{file_length_bytes}",
-            self.volume_serial_number
+            "windows:{}:{file_id_hex}:{birth_time_text}:{last_write_time}:{change_time}:{file_length_bytes}",
+            file_identity.volume_serial_number
         );
         let raw_mode = if file_attributes & 0x1 != 0 {
             0o444
@@ -1574,6 +2167,21 @@ impl WindowsFolderEntries {
             },
         }))
     }
+}
+
+/// One FILETIME tick count as Unix epoch seconds and nanoseconds.
+/// A zero tick count answers `None`. Windows only.
+#[cfg(windows)]
+fn file_time_ticks_to_birth_time(file_time_ticks: i64) -> Option<(i64, u32)> {
+    if file_time_ticks == 0 {
+        return None;
+    }
+    const UNIX_EPOCH_IN_FILE_TIME_TICKS: i64 = 116_444_736_000_000_000;
+    let unix_time_ticks = file_time_ticks - UNIX_EPOCH_IN_FILE_TIME_TICKS;
+    birth_time_from_seconds_and_nanoseconds(
+        unix_time_ticks.div_euclid(10_000_000),
+        unix_time_ticks.rem_euclid(10_000_000) as u32 * 100,
+    )
 }
 
 /// One FILETIME tick count (100-nanosecond intervals since 1601) as
@@ -1613,13 +2221,31 @@ fn serve_list_folder_call(
     path_names: &[String],
     stream_socket: &mut StreamSocket,
 ) -> ListServeOutcome {
-    let (folder_path_names, entry_iterator) = match open_folder_listing(path_names) {
-        Ok(listing) => listing,
+    let (folder_path_names, folder_file) = match open_listed_folder(path_names) {
+        Ok(listed_folder) => listed_folder,
         Err(refusal) => return ListServeOutcome::Refused(refusal),
     };
     server.prune_listings();
     let should_include_subtree = !is_root_path_names(&folder_path_names)
         && server.was_listed_recently(&parent_path_names(&folder_path_names));
+    let watch_registry = &server.watch_registry;
+    let listing_start_sequence = watch_registry.take_listing_start_sequence();
+    let requested_watch_number = watch_registry
+        .add_folder_watches(
+            server,
+            &[(folder_path_names.clone(), &folder_file)],
+            listing_start_sequence,
+        )
+        .first()
+        .copied()
+        .flatten();
+    let entry_iterator = match read_folder_entries(folder_file) {
+        Ok(entry_iterator) => entry_iterator,
+        Err(refusal) => {
+            watch_registry.remove_folder_watch(server, &folder_path_names, requested_watch_number);
+            return ListServeOutcome::Refused(refusal);
+        }
+    };
     let mut folders_to_list = VecDeque::new();
     let mut remaining_entry_count = MAX_SUBTREE_ENTRY_COUNT;
     if stream_folder_entries(
@@ -1630,43 +2256,77 @@ fn serve_list_folder_call(
         &mut remaining_entry_count,
     )
     .is_err()
+        || write_folder_listed(stream_socket, &folder_path_names, requested_watch_number).is_err()
     {
         return ListServeOutcome::StreamEnded;
     }
     server.record_listings(std::slice::from_ref(&folder_path_names));
-
     let mut folders_seen = HashSet::new();
-    while remaining_entry_count > 0 {
-        let Some(subfolder_names) = folders_to_list.pop_front() else {
-            break;
-        };
-        if !folders_seen.insert(subfolder_names.clone()) {
-            continue;
+    while remaining_entry_count > 0 && !folders_to_list.is_empty() {
+        let mut opened_folders: Vec<(Vec<String>, File)> = Vec::new();
+        while opened_folders.len() < watch::MAX_WATCH_INSTALL_BATCH_FOLDER_COUNT {
+            let Some(subfolder_names) = folders_to_list.pop_front() else {
+                break;
+            };
+            if !folders_seen.insert(subfolder_names.clone()) {
+                continue;
+            }
+            if let Ok(opened_folder) = open_listed_folder(&subfolder_names) {
+                opened_folders.push(opened_folder);
+            }
         }
-        let Ok((stored_names, subfolder_entries)) = open_folder_listing(&subfolder_names) else {
-            continue;
+        let batch_watch_numbers = {
+            let batch_folders: Vec<(Vec<String>, &File)> = opened_folders
+                .iter()
+                .map(|(stored_names, subfolder_file)| (stored_names.clone(), subfolder_file))
+                .collect();
+            watch_registry.add_folder_watches(server, &batch_folders, listing_start_sequence)
         };
-        let collected = subfolder_entries
-            .take(remaining_entry_count + 1)
-            .collect::<Result<Vec<_>, _>>();
-        let Ok(entries) = collected else {
-            continue;
-        };
-        if entries.len() > remaining_entry_count {
-            continue;
-        }
-        if stream_folder_entries(
-            stream_socket,
-            &stored_names,
-            entries.into_iter().map(Ok),
-            Some(&mut folders_to_list),
-            &mut remaining_entry_count,
-        )
-        .is_err()
+        for ((stored_names, subfolder_file), subfolder_watch_number) in
+            opened_folders.into_iter().zip(batch_watch_numbers)
         {
-            return ListServeOutcome::StreamEnded;
+            let collected_entries = read_folder_entries(subfolder_file).map(|subfolder_entries| {
+                subfolder_entries
+                    .take(remaining_entry_count + 1)
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            let entries = match collected_entries {
+                Ok(Ok(entries)) if entries.len() <= remaining_entry_count => entries,
+                _ => {
+                    watch_registry.remove_folder_watch(
+                        server,
+                        &stored_names,
+                        subfolder_watch_number,
+                    );
+                    continue;
+                }
+            };
+            remaining_entry_count -= entries.len();
+            for entry_outcome in &entries {
+                if let FolderEntryOutcome::Entry(folder_entry) = entry_outcome {
+                    if folder_entry.attributes.entry_kind == FileEntryKind::Directory {
+                        let mut child_names = stored_names.clone();
+                        child_names.push(folder_entry.entry_name.clone());
+                        folders_to_list.push_back(child_names);
+                    }
+                }
+            }
+            let mut unbudgeted_entry_count = usize::MAX;
+            if stream_folder_entries(
+                stream_socket,
+                &stored_names,
+                entries.into_iter().map(Ok),
+                None,
+                &mut unbudgeted_entry_count,
+            )
+            .is_err()
+                || write_folder_listed(stream_socket, &stored_names, subfolder_watch_number)
+                    .is_err()
+            {
+                return ListServeOutcome::StreamEnded;
+            }
+            server.record_listings(std::slice::from_ref(&stored_names));
         }
-        server.record_listings(std::slice::from_ref(&stored_names));
     }
     match write_answer(stream_socket, &FileServiceAnswer::ListingEnd) {
         Ok(()) => ListServeOutcome::Answered,
@@ -1674,21 +2334,32 @@ fn serve_list_folder_call(
     }
 }
 
-/// Open one folder through its stored names without following links.
-/// A non-directory answers `NotFolder`.
-fn open_folder_listing(
-    path_names: &[String],
-) -> Result<(Vec<String>, FolderEntryIterator), FileServiceRefusal> {
+/// Write the `FolderListed` record that closes one folder listing.
+fn write_folder_listed(
+    stream_socket: &mut StreamSocket,
+    folder_path_names: &[String],
+    change_watch_number: Option<u64>,
+) -> Result<(), FileServiceRefusal> {
+    write_answer(
+        stream_socket,
+        &FileServiceAnswer::FolderListed {
+            folder_path_names: folder_path_names.to_vec(),
+            change_watch_number,
+        },
+    )
+}
+
+/// Open one folder for listing through its stored names, following no
+/// link. Answers its stored names and its handle. A non-directory
+/// answers `NotFolder`.
+fn open_listed_folder(path_names: &[String]) -> Result<(Vec<String>, File), FileServiceRefusal> {
     #[cfg(windows)]
     if path_names.len() == 1 {
         let drive_letter =
             validate_path_names(path_names, true)?.ok_or(FileServiceRefusal::InvalidName)?;
         let root =
             open_drive_root_folder(drive_letter, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)?;
-        return Ok((
-            vec![drive_letter.to_string()],
-            FolderEntryIterator::Windows(WindowsFolderEntries::open(root)?),
-        ));
+        return Ok((vec![drive_letter.to_string()], root));
     }
     let resolved = resolve_entry_path(path_names)?;
     if stat_entry(&resolved)?.entry_kind != FileEntryKind::Directory {
@@ -1698,18 +2369,34 @@ fn open_folder_listing(
         Some(entry_name) => open_child_folder(&resolved.parent_folder, entry_name)?,
         None => resolved.parent_folder,
     };
-    #[cfg(unix)]
-    let entry_iterator = FolderEntryIterator::Unix(UnixFolderEntries::open(folder_file)?);
-    #[cfg(windows)]
-    let entry_iterator = FolderEntryIterator::Windows(WindowsFolderEntries::open(folder_file)?);
-    #[cfg(not(any(unix, windows)))]
-    let entry_iterator = FolderEntryIterator::Unsupported;
-    Ok((resolved.stored_path_names, entry_iterator))
+    Ok((resolved.stored_path_names, folder_file))
 }
 
-/// Write at most 1024 names per record, then `FolderListed`. Each name
-/// uses one place in the subtree budget. The requested folder continues
-/// after the budget reaches zero. An iterator or write error ends the stream.
+/// Start reading the entries of one open folder.
+fn read_folder_entries(folder_file: File) -> Result<FolderEntryIterator, FileServiceRefusal> {
+    #[cfg(unix)]
+    {
+        Ok(FolderEntryIterator::Unix(UnixFolderEntries::open(
+            folder_file,
+        )?))
+    }
+    #[cfg(windows)]
+    {
+        Ok(FolderEntryIterator::Windows(WindowsFolderEntries::open(
+            folder_file,
+        )?))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = folder_file;
+        Ok(FolderEntryIterator::Unsupported)
+    }
+}
+
+/// Write at most 1024 names per record. The caller ends the listing
+/// with `FolderListed`. Each name uses one place in the subtree budget.
+/// The requested folder continues after the budget reaches zero.
+/// An iterator or write error ends the stream.
 fn stream_folder_entries(
     stream_socket: &mut StreamSocket,
     folder_path_names: &[String],
@@ -1760,13 +2447,7 @@ fn stream_folder_entries(
             },
         )?;
     }
-    write_answer(
-        stream_socket,
-        &FileServiceAnswer::FolderListed {
-            folder_path_names: folder_path_names.to_vec(),
-            has_change_watch: false,
-        },
-    )
+    Ok(())
 }
 
 /// How one byte range call ended on the serving side.
@@ -1806,6 +2487,7 @@ fn serve_read_range_call(
         &resolved.parent_folder,
         entry_name,
         &entry_stat.identity_key,
+        FileOpenAccess::Read,
     ) {
         Ok(opened) => opened,
         Err(refusal) => return RangeServeOutcome::Refused(refusal),
@@ -2129,6 +2811,15 @@ fn parse_reparse_target(reparse_bytes: &[u8]) -> Result<Option<RawLinkTarget>, F
     Ok(Some(target))
 }
 
+/// The access one verified regular file open asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileOpenAccess {
+    /// Read access.
+    Read,
+    /// Read and write access.
+    ReadWrite,
+}
+
 /// Open `entry_name` in `parent_folder` as a regular file, without
 /// following a link at the name, and verify the opened file is the
 /// entry `expected_identity_key` named. Returns the file and the
@@ -2141,18 +2832,34 @@ fn open_verified_regular_file_at(
     parent_folder: &File,
     entry_name: &str,
     expected_identity_key: &str,
+    file_open_access: FileOpenAccess,
 ) -> Result<(File, std::fs::Metadata), FileServiceRefusal> {
     #[cfg(unix)]
     {
-        unix_open_verified_regular_file_at(parent_folder, entry_name, expected_identity_key)
+        unix_open_verified_regular_file_at(
+            parent_folder,
+            entry_name,
+            expected_identity_key,
+            file_open_access,
+        )
     }
     #[cfg(windows)]
     {
-        windows_open_verified_regular_file_at(parent_folder, entry_name, expected_identity_key)
+        windows_open_verified_regular_file_at(
+            parent_folder,
+            entry_name,
+            expected_identity_key,
+            file_open_access,
+        )
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (parent_folder, entry_name, expected_identity_key);
+        let _ = (
+            parent_folder,
+            entry_name,
+            expected_identity_key,
+            file_open_access,
+        );
         Err(FileServiceRefusal::IoError {
             error_detail: "no file open on this platform".to_string(),
         })
@@ -2167,6 +2874,7 @@ fn unix_open_verified_regular_file_at(
     parent_folder: &File,
     entry_name: &str,
     expected_identity_key: &str,
+    file_open_access: FileOpenAccess,
 ) -> Result<(File, std::fs::Metadata), FileServiceRefusal> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let entry_name_c_string =
@@ -2175,7 +2883,15 @@ fn unix_open_verified_regular_file_at(
     let open_flags =
         libc::O_PATH | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
-    let open_flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let open_flags = libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_NOCTTY
+        | libc::O_CLOEXEC
+        | if file_open_access == FileOpenAccess::ReadWrite {
+            libc::O_RDWR
+        } else {
+            libc::O_RDONLY
+        };
     // SAFETY: `parent_folder` is an open folder handle. The name bytes
     // end at the string's NUL.
     let opened_descriptor = unsafe {
@@ -2187,7 +2903,10 @@ fn unix_open_verified_regular_file_at(
         )
     };
     if opened_descriptor < 0 {
-        return Err(map_unix_open_error(io::Error::last_os_error()));
+        return Err(map_unix_open_error_for_access(
+            io::Error::last_os_error(),
+            file_open_access,
+        ));
     }
     // SAFETY: `opened_descriptor` is a new owned descriptor from the
     // open call above.
@@ -2206,7 +2925,11 @@ fn unix_open_verified_regular_file_at(
         // Opens the `/proc/self/fd` link of the `O_PATH` descriptor,
         // which names the file that descriptor holds. The identity check
         // after the open compares that file with the expected identity.
-        let reading_file = std::fs::File::open(&proc_fd_path).map_err(map_unix_open_error)?;
+        let reading_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(file_open_access == FileOpenAccess::ReadWrite)
+            .open(&proc_fd_path)
+            .map_err(|open_error| map_unix_open_error_for_access(open_error, file_open_access))?;
         let reading_metadata = reading_file.metadata().map_err(map_io_error_to_refusal)?;
         if identity_key_of_metadata(&reading_metadata) != expected_identity_key
             || entry_kind_of(&reading_metadata) != FileEntryKind::RegularFile
@@ -2221,14 +2944,78 @@ fn unix_open_verified_regular_file_at(
     }
 }
 
-/// Map one Unix open failure to its refusal.
+/// Map one Unix open failure for one open access to its refusal.
 #[cfg(unix)]
-fn map_unix_open_error(open_error: io::Error) -> FileServiceRefusal {
+fn map_unix_open_error_for_access(
+    open_error: io::Error,
+    file_open_access: FileOpenAccess,
+) -> FileServiceRefusal {
+    if file_open_access == FileOpenAccess::ReadWrite {
+        return match open_error.raw_os_error() {
+            Some(libc::EACCES | libc::EPERM) => FileServiceRefusal::NotWritable {
+                reason: koshi_ipc::file_service::NotWritableReason::NoWriteAccess,
+            },
+            Some(libc::EROFS) => FileServiceRefusal::NotWritable {
+                reason: koshi_ipc::file_service::NotWritableReason::ReadOnlyFileSystem,
+            },
+            Some(libc::ETXTBSY) => FileServiceRefusal::NotWritable {
+                reason: koshi_ipc::file_service::NotWritableReason::HeldOpenByAnotherProgram,
+            },
+            Some(libc::ELOOP) => FileServiceRefusal::Changed,
+            Some(libc::ENOENT) => FileServiceRefusal::NotFound,
+            _ => map_io_error_to_refusal(open_error),
+        };
+    }
     match open_error.raw_os_error() {
         Some(libc::ELOOP) => FileServiceRefusal::Changed,
         Some(libc::ENOENT) => FileServiceRefusal::NotFound,
         Some(libc::EACCES | libc::EPERM) => FileServiceRefusal::PermissionDenied,
         _ => map_io_error_to_refusal(open_error),
+    }
+}
+
+/// Open `entry_name` in `parent_folder` for one write commit,
+/// without following a link at the name, and verify the opened file
+/// is the entry `expected_identity_key` named. On Windows the open
+/// carries share mode `FILE_SHARE_READ | FILE_SHARE_DELETE`: no
+/// other program writes the entry while this handle stands.
+///
+/// # Errors
+/// [`FileServiceRefusal::NotWritable`] with
+/// `HeldOpenByAnotherProgram` on Windows when another program holds
+/// the entry open for writing, and the errors of
+/// `open_verified_regular_file_at` otherwise.
+pub(crate) fn open_verified_regular_file_for_commit_at(
+    parent_folder: &File,
+    entry_name: &str,
+    expected_identity_key: &str,
+) -> Result<(File, std::fs::Metadata), FileServiceRefusal> {
+    #[cfg(unix)]
+    {
+        unix_open_verified_regular_file_at(
+            parent_folder,
+            entry_name,
+            expected_identity_key,
+            FileOpenAccess::ReadWrite,
+        )
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        windows_open_verified_regular_file_at_with_share_mode(
+            parent_folder,
+            entry_name,
+            expected_identity_key,
+            FileOpenAccess::ReadWrite,
+            Some(FILE_SHARE_READ | FILE_SHARE_DELETE),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (parent_folder, entry_name, expected_identity_key);
+        Err(FileServiceRefusal::IoError {
+            error_detail: "no file open on this platform".to_string(),
+        })
     }
 }
 
@@ -2240,9 +3027,56 @@ fn windows_open_verified_regular_file_at(
     parent_folder: &File,
     entry_name: &str,
     expected_identity_key: &str,
+    file_open_access: FileOpenAccess,
 ) -> Result<(File, std::fs::Metadata), FileServiceRefusal> {
-    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
-    let opened_file = open_relative_to_folder(parent_folder, entry_name, false, FILE_GENERIC_READ)?;
+    windows_open_verified_regular_file_at_with_share_mode(
+        parent_folder,
+        entry_name,
+        expected_identity_key,
+        file_open_access,
+        None,
+    )
+}
+
+/// The Windows no-follow relative open at one share mode. `None`
+/// shares read, write and delete.
+#[cfg(windows)]
+fn windows_open_verified_regular_file_at_with_share_mode(
+    parent_folder: &File,
+    entry_name: &str,
+    expected_identity_key: &str,
+    file_open_access: FileOpenAccess,
+    share_mode: Option<u32>,
+) -> Result<(File, std::fs::Metadata), FileServiceRefusal> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, READ_CONTROL,
+    };
+    let desired_access = if file_open_access == FileOpenAccess::ReadWrite {
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | READ_CONTROL
+    } else {
+        FILE_GENERIC_READ
+    };
+    let effective_share_mode =
+        share_mode.unwrap_or(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    let opened_file = open_relative_to_folder_with_share_mode(
+        parent_folder,
+        entry_name,
+        false,
+        desired_access,
+        effective_share_mode,
+    )
+    .map_err(|refusal| {
+        if file_open_access == FileOpenAccess::ReadWrite
+            && refusal == FileServiceRefusal::PermissionDenied
+        {
+            FileServiceRefusal::NotWritable {
+                reason: koshi_ipc::file_service::NotWritableReason::NoWriteAccess,
+            }
+        } else {
+            refusal
+        }
+    })?;
     let opened_stat = windows_entry_stat_of_file(&opened_file)?;
     if opened_stat.identity_key != expected_identity_key
         || opened_stat.entry_kind != FileEntryKind::RegularFile

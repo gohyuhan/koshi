@@ -1578,6 +1578,10 @@ fn the_startup_leaves_out_a_shared_advert_nothing_listens_behind() {
 /// The idle window the dispatcher tests run under: 50 ms.
 const TEST_IDLE_EXIT_DURATION: Duration = Duration::from_millis(50);
 
+/// The idle window of a test that dials a remote listener: 30 s. The
+/// loop thread is dropped, not joined, after the dial.
+const TEST_REMOTE_DIAL_IDLE_EXIT_DURATION: Duration = Duration::from_secs(30);
+
 /// The probe interval the dispatcher tests run under: 50 ms.
 const TEST_LIVENESS_CHECK_INTERVAL_DURATION: Duration = Duration::from_millis(50);
 
@@ -1719,6 +1723,13 @@ fn build_no_remote_state() -> RemoteState {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
+        file_service_write_context: crate::file_service::write::create_write_context(
+            None,
+            mpsc::channel().0,
+        ),
     }
 }
 
@@ -7870,6 +7881,12 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
             next_remote_connection_id: 0,
             full_capacity_warning: WarningRateLimiter::new(),
             token_use_writer: None,
+            file_service_watch_registry:
+                crate::file_service::watch::create_watch_registry_with_limit(0),
+            file_service_write_context: crate::file_service::write::create_write_context(
+                None,
+                mpsc::channel().0,
+            ),
         };
         run_dispatch_loop(
             &held_runtime_directory,
@@ -8611,6 +8628,12 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
             next_remote_connection_id: 0,
             full_capacity_warning: WarningRateLimiter::new(),
             token_use_writer: None,
+            file_service_watch_registry:
+                crate::file_service::watch::create_watch_registry_with_limit(0),
+            file_service_write_context: crate::file_service::write::create_write_context(
+                None,
+                mpsc::channel().0,
+            ),
         };
         run_dispatch_loop(
             &held_runtime_directory,
@@ -8620,7 +8643,7 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
             &router_events_sender,
             &router_events_receiver,
             &RouterRequestGate::default(),
-            TEST_IDLE_EXIT_DURATION,
+            TEST_REMOTE_DIAL_IDLE_EXIT_DURATION,
             TEST_LIVENESS_CHECK_INTERVAL_DURATION,
             &mut RouterSessions::from_session_registry(session_registry),
             &mut remote_state,
@@ -9276,6 +9299,13 @@ fn switching_remote_access_on_while_this_router_serves_answers_with_the_served_c
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
+        file_service_write_context: crate::file_service::write::create_write_context(
+            None,
+            mpsc::channel().0,
+        ),
     };
 
     let enable_result = enable_remote_access(
@@ -9342,6 +9372,13 @@ fn the_start_up_open_takes_no_port_until_the_operator_has_said_yes() {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
+        file_service_write_context: crate::file_service::write::create_write_context(
+            None,
+            mpsc::channel().0,
+        ),
     };
 
     open_remote_listener(
@@ -9385,6 +9422,13 @@ fn the_start_up_open_takes_the_port_again_once_the_answer_is_written_down() {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
+        file_service_write_context: crate::file_service::write::create_write_context(
+            None,
+            mpsc::channel().0,
+        ),
     };
 
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
@@ -9442,6 +9486,13 @@ fn an_address_that_cannot_be_taken_writes_no_record_of_the_answer() {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
+        file_service_write_context: crate::file_service::write::create_write_context(
+            None,
+            mpsc::channel().0,
+        ),
     };
 
     let bind_error =
@@ -9493,6 +9544,13 @@ fn a_certificate_that_cannot_be_read_refuses_the_switch_on_and_names_the_address
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
+        file_service_write_context: crate::file_service::write::create_write_context(
+            None,
+            mpsc::channel().0,
+        ),
     };
 
     let enable_result = enable_remote_access(
@@ -9534,6 +9592,13 @@ fn taking_the_address_writes_the_record_and_serves_on_it() {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
+        file_service_write_context: crate::file_service::write::create_write_context(
+            None,
+            mpsc::channel().0,
+        ),
     };
 
     let enable_result = enable_remote_on_a_free_port(&mut remote_state, &router_events_sender);
@@ -9597,6 +9662,13 @@ fn the_status_separates_the_answer_given_from_the_port_being_open() {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
+        file_service_write_context: crate::file_service::write::create_write_context(
+            None,
+            mpsc::channel().0,
+        ),
     };
 
     let RouterResult::RemoteStatus {
@@ -9635,6 +9707,13 @@ fn the_status_names_the_served_certificate_the_connection_count_and_the_config_f
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
+            0,
+        ),
+        file_service_write_context: crate::file_service::write::create_write_context(
+            None,
+            mpsc::channel().0,
+        ),
     };
     let _served_streams: Vec<TcpStream> = (0..3u64)
         .map(|remote_connection_id| {
@@ -12334,4 +12413,130 @@ fn the_previous_router_opens_only_while_its_start_time_matches() {
         })
         .is_none()
     );
+}
+
+#[test]
+fn the_commit_gate_closes_on_a_due_restart_and_opens_again_after_a_failed_one() {
+    let (commits_ended_sender, commits_ended_receiver) = mpsc::channel();
+    let write_context =
+        crate::file_service::write::create_write_context(None, commits_ended_sender);
+    let first_permit = write_context
+        .commit_gate
+        .start_commit(&["1:2".to_string()])
+        .expect("the first permit takes");
+    write_context.commit_gate.close_to_new_commits();
+    assert!(write_context
+        .commit_gate
+        .start_commit(&["3:4".to_string()])
+        .is_none());
+    drop(first_permit);
+    assert!(matches!(
+        commits_ended_receiver.try_recv(),
+        Ok(RouterEvent::FileServiceCommitsEnded)
+    ));
+    write_context.commit_gate.open_to_new_commits();
+    let second_permit = write_context
+        .commit_gate
+        .start_commit(&["3:4".to_string()])
+        .expect("the permit takes after the gate opens again");
+    drop(second_permit);
+}
+
+#[test]
+fn the_dispatch_loop_waits_for_commits_before_restart() {
+    check_dispatch_exit_with_running_commit(RouterExit::Restart);
+}
+
+#[test]
+fn the_dispatch_loop_waits_for_commits_before_idle_exit() {
+    check_dispatch_exit_with_running_commit(RouterExit::Idle);
+}
+
+fn check_dispatch_exit_with_running_commit(expected_exit: RouterExit) {
+    let runtime_directory = build_test_runtime_directory();
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    let held_runtime_directory = runtime_directory.path().to_path_buf();
+    let loop_sender = router_events_sender.clone();
+    let write_context = crate::file_service::write::create_write_context(None, loop_sender.clone());
+    let held_write_context = Arc::clone(&write_context);
+    let held_permit = held_write_context
+        .commit_gate
+        .start_commit(&["1:2".to_string()])
+        .expect("the held permit takes");
+    if expected_exit == RouterExit::Restart {
+        router_events_sender
+            .send(RouterEvent::RestartDue)
+            .expect("the restart queues");
+    }
+    let loop_thread = std::thread::spawn(move || {
+        let mut remote_state = build_no_remote_state();
+        remote_state.file_service_write_context = Arc::clone(&write_context);
+        let mut router_sessions = RouterSessions::from_session_registry(SessionRegistry::new());
+        run_dispatch_loop(
+            &held_runtime_directory,
+            None,
+            &build_test_executable_watch(),
+            None,
+            &loop_sender,
+            &router_events_receiver,
+            &RouterRequestGate::default(),
+            Duration::ZERO,
+            TEST_LIVENESS_CHECK_INTERVAL_DURATION,
+            &mut router_sessions,
+            &mut remote_state,
+        )
+    });
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let probe_permit = held_write_context
+            .commit_gate
+            .start_commit(&["9:9".to_string()]);
+        match probe_permit {
+            None => break,
+            Some(probe_permit) => {
+                drop(probe_permit);
+                assert!(Instant::now() < close_deadline, "the gate never closed");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    assert!(
+        !loop_thread.is_finished(),
+        "the loop exited with a commit running"
+    );
+    drop(held_permit);
+    assert_eq!(join_dispatch_loop_thread(loop_thread), expected_exit);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_child_process_gets_the_original_soft_open_file_limit_back() {
+    let mut limits_before = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the limit storage is writable and sized for the call.
+    let getrlimit_result = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits_before) };
+    assert_eq!(getrlimit_result, 0);
+    let original_soft_limit = limits_before.rlim_cur;
+    let raised_soft_limit = original_soft_limit + 1;
+    if raised_soft_limit > limits_before.rlim_max {
+        return;
+    }
+    let raised_limits = libc::rlimit {
+        rlim_cur: raised_soft_limit,
+        rlim_max: limits_before.rlim_max,
+    };
+    // SAFETY: the raised limit stays at or below the hard limit.
+    let raise_result = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised_limits) };
+    assert_eq!(raise_result, 0);
+    let mut ulimit_command = std::process::Command::new("/bin/sh");
+    ulimit_command.args(["-c", "ulimit -n"]);
+    configure_child_open_file_limit(&mut ulimit_command, Some(original_soft_limit));
+    let ulimit_output = ulimit_command.output().expect("the ulimit command runs");
+    // SAFETY: the restored limit matches the limit held before the raise.
+    let restore_result = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits_before) };
+    assert_eq!(restore_result, 0);
+    let reported_limit_text = String::from_utf8(ulimit_output.stdout).expect("the output is text");
+    assert_eq!(reported_limit_text.trim(), original_soft_limit.to_string());
 }
