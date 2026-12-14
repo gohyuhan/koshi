@@ -116,11 +116,14 @@ pub enum FileServiceCall {
         /// The link's path: names from a root.
         path_names: Vec<String>,
     },
-    /// Write one regular file. The raw bytes of each range follow
-    /// this record on the same call stream, in range order. Every
-    /// refusal and every stream end leaves the old bytes. A router stop
-    /// during the commit leaves the old bytes or the new bytes after the
-    /// next router start.
+    /// Write one regular file in place. The raw bytes of each range
+    /// follow this record on the same call stream, in range order.
+    /// The save keeps the file identity, its hard links and its access
+    /// rules. Other readers can see the file part-written during the
+    /// save. A router stop during the commit leaves a part-written
+    /// file, and the next router start puts the old bytes back. Every
+    /// refusal and every stream end before the commit leaves the old
+    /// bytes.
     WriteSessionFile {
         /// The file's path: names from a root.
         path_names: Vec<String>,
@@ -351,6 +354,9 @@ pub enum NotWritableReason {
     NoSpace,
     /// Another program holds the entry open against the write.
     HeldOpenByAnotherProgram,
+    /// The router holds an unfinished restore of an earlier save to
+    /// this entry.
+    RestorePending,
 }
 
 /// One record of a watch stream.

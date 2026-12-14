@@ -1536,14 +1536,21 @@ fn a_router_start_restores_a_half_written_file_from_an_abandoned_journal_folder(
     std::fs::create_dir_all(&journal_folder).expect("the journal folder makes");
     let file_path = server_home_directory.path().join("notes.txt");
     write_file(&file_path, b"WXYZefghijZZZZ");
-    let identity_key = read_file_identity_key(&file_path);
+    let (file_number, birth_time) = read_file_number_and_birth_time(&file_path);
     let write_id = "0123456789abcdef";
     std::fs::write(journal_folder.join(format!("{write_id}.backup")), b"abcd")
         .expect("the backup writes");
+    let birth_time_text = match birth_time {
+        Some((birth_seconds, birth_nanoseconds)) => {
+            format!("[{birth_seconds},{birth_nanoseconds}]")
+        }
+        None => "null".to_string(),
+    };
     let record_text = format!(
-        "{{\"journal_format\":1,\"write_step\":{{\"WritingInPlace\":{{\"target_path_names\":{},\"target_identity_key\":{},\"old_file_length_bytes\":10,\"backed_up_ranges\":[{{\"start_offset_byte_count\":0,\"byte_count\":4}}]}}}}}}",
+        "{{\"journal_format\":1,\"write_step\":{{\"WritingInPlace\":{{\"target_path_names\":{},\"target_file_number\":{},\"target_birth_time\":{},\"base_version\":\"stale-base-version\",\"old_file_length_bytes\":10,\"backed_up_ranges\":[{{\"start_offset_byte_count\":0,\"byte_count\":4}}]}}}}}}",
         serde_json::to_string(&path_names_of(&file_path)).expect("the names encode"),
-        serde_json::to_string(&identity_key).expect("the identity encodes"),
+        serde_json::to_string(&file_number).expect("the file number encodes"),
+        birth_time_text,
     );
     std::fs::write(
         journal_folder.join(format!("{write_id}.journal")),
@@ -1567,23 +1574,34 @@ fn a_router_start_restores_a_half_written_file_from_an_abandoned_journal_folder(
     assert!(!journal_folder.join(format!("{write_id}.journal")).exists());
 }
 
-/// The identity key that the session machine's router gives the file at
-/// `file_path`: `<device>:<inode>` on Unix.
+/// The file number and birth time of the file at `file_path` on Unix.
+/// The birth time is `None` where the file system reports none.
 #[cfg(unix)]
-fn read_file_identity_key(file_path: &Path) -> String {
+fn read_file_number_and_birth_time(file_path: &Path) -> (String, Option<(i64, u32)>) {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(file_path).expect("the metadata reads");
-    format!("{}:{}", metadata.dev(), metadata.ino())
+    let birth_time = metadata.created().ok().and_then(|created_time| {
+        created_time
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|elapsed_duration| {
+                (
+                    elapsed_duration.as_secs() as i64,
+                    elapsed_duration.subsec_nanos(),
+                )
+            })
+    });
+    (metadata.ino().to_string(), birth_time)
 }
 
-/// The identity key that the session machine's router gives the file at
-/// `file_path`: `<volume serial>:<file id as 32 lowercase hex digits>` on
-/// Windows.
+/// The file number and birth time of the file at `file_path` on
+/// Windows: the file id as 32 lowercase hex digits, and the creation
+/// time as Unix epoch seconds and nanoseconds.
 #[cfg(windows)]
-fn read_file_identity_key(file_path: &Path) -> String {
+fn read_file_number_and_birth_time(file_path: &Path) -> (String, Option<(i64, u32)>) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
     };
     let opened_file = std::fs::File::open(file_path).expect("the file opens");
     let mut id_info = FILE_ID_INFO::default();
@@ -1604,5 +1622,26 @@ fn read_file_identity_key(file_path: &Path) -> String {
         .iter()
         .map(|identifier_byte| format!("{identifier_byte:02x}"))
         .collect();
-    format!("{}:{file_id_hex}", id_info.VolumeSerialNumber)
+    let mut basic_info = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is open for as long as `opened_file` lives, and
+    // `basic_info` is writable storage of the size given.
+    let is_basic_read = unsafe {
+        GetFileInformationByHandleEx(
+            opened_file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut basic_info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    assert_ne!(is_basic_read, 0, "the basic info reads");
+    let birth_time = if basic_info.CreationTime == 0 {
+        None
+    } else {
+        let unix_time_ticks = basic_info.CreationTime - 116_444_736_000_000_000;
+        Some((
+            unix_time_ticks.div_euclid(10_000_000),
+            unix_time_ticks.rem_euclid(10_000_000) as u32 * 100,
+        ))
+    };
+    (file_id_hex, birth_time)
 }

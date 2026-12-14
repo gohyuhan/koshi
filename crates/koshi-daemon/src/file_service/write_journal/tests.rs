@@ -8,79 +8,48 @@ use super::super::write::{find_entry_in_change_folder, open_change_folder};
 use super::*;
 use crate::file_service::tests::path_names_of;
 
-fn identity_of(path_names: &[String]) -> String {
+fn stat_of(path_names: &[String]) -> EntryStat {
     let parent_names = super::super::parent_path_names(path_names);
     let change_folder = open_change_folder(&parent_names).expect("the folder opens");
     let entry_name = path_names.last().expect("the entry name");
-    find_entry_in_change_folder(&change_folder, entry_name)
-        .expect("the entry stats")
-        .identity_key
+    find_entry_in_change_folder(&change_folder, entry_name).expect("the entry stats")
+}
+
+/// One in-place record for the entry at `path_names`.
+fn writing_in_place_step(
+    path_names: &[String],
+    base_version: &str,
+    old_file_length_bytes: u64,
+    backed_up_ranges: Vec<WrittenRange>,
+) -> JournaledWriteStep {
+    let target_stat = stat_of(path_names);
+    JournaledWriteStep::WritingInPlace {
+        target_path_names: path_names.to_vec(),
+        target_file_number: target_stat.file_number.clone(),
+        target_birth_time: target_stat.birth_time,
+        base_version: base_version.to_string(),
+        old_file_length_bytes,
+        backed_up_ranges,
+    }
+}
+
+/// One rename-by-link record between the two paths.
+fn renaming_by_link_step(
+    from_path_names: &[String],
+    to_path_names: &[String],
+) -> JournaledWriteStep {
+    let source_stat = stat_of(from_path_names);
+    JournaledWriteStep::RenamingByLink {
+        from_path_names: from_path_names.to_vec(),
+        to_path_names: to_path_names.to_vec(),
+        source_file_number: source_stat.file_number.clone(),
+        source_birth_time: source_stat.birth_time,
+    }
 }
 
 fn open_test_journal(state_directory: &Path) -> WriteJournal {
     WriteJournal::open_write_journal(state_directory, &state_directory.join("run"))
         .expect("the journal opens")
-}
-
-#[test]
-fn a_replacing_record_removes_a_leftover_temporary_file_and_keeps_the_target_whole() {
-    let state_directory = TempDir::new().expect("the state makes");
-    let directory = TempDir::new().expect("the directory makes");
-    let file_path = directory.path().join("notes.txt");
-    std::fs::write(&file_path, b"old-bytes").expect("the fixture writes");
-    let temporary_path = directory
-        .path()
-        .join(".notes.txt.koshi-save-0123456789abcdef");
-    std::fs::write(&temporary_path, b"partial").expect("the temporary writes");
-    let journal = open_test_journal(state_directory.path());
-    let write_id = journal.create_write_id().expect("the id makes");
-    journal
-        .record_write_step(
-            &write_id,
-            &JournaledWriteStep::Replacing {
-                target_path_names: path_names_of(&file_path, &[]),
-                temporary_entry_name: ".notes.txt.koshi-save-0123456789abcdef".to_string(),
-                replaced_backup_entry_name: None,
-            },
-        )
-        .expect("the record writes");
-    let counts = journal.replay_write_journal();
-    assert_eq!(counts.restored_write_count, 1);
-    assert_eq!(counts.discarded_record_count, 0);
-    assert_eq!(counts.kept_unreadable_record_count, 0);
-    assert!(!temporary_path.exists());
-    assert_eq!(
-        std::fs::read(&file_path).expect("the file reads"),
-        b"old-bytes"
-    );
-    assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
-}
-
-#[test]
-fn a_replacing_record_with_no_temporary_file_only_deletes_the_record() {
-    let state_directory = TempDir::new().expect("the state makes");
-    let directory = TempDir::new().expect("the directory makes");
-    let file_path = directory.path().join("notes.txt");
-    std::fs::write(&file_path, b"new-bytes").expect("the fixture writes");
-    let journal = open_test_journal(state_directory.path());
-    let write_id = journal.create_write_id().expect("the id makes");
-    journal
-        .record_write_step(
-            &write_id,
-            &JournaledWriteStep::Replacing {
-                target_path_names: path_names_of(&file_path, &[]),
-                temporary_entry_name: ".notes.txt.koshi-save-0123456789abcdef".to_string(),
-                replaced_backup_entry_name: None,
-            },
-        )
-        .expect("the record writes");
-    let counts = journal.replay_write_journal();
-    assert_eq!(counts.restored_write_count, 1);
-    assert_eq!(
-        std::fs::read(&file_path).expect("the file reads"),
-        b"new-bytes"
-    );
-    assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
 }
 
 #[test]
@@ -96,15 +65,15 @@ fn an_in_place_record_restores_the_old_bytes_and_the_old_length_when_growing() {
     journal
         .record_write_step(
             &write_id,
-            &JournaledWriteStep::WritingInPlace {
-                target_path_names: path_names_of(&file_path, &[]),
-                target_identity_key: identity_of(&path_names_of(&file_path, &[])),
-                old_file_length_bytes: 10,
-                backed_up_ranges: vec![WrittenRange {
+            &writing_in_place_step(
+                &path_names_of(&file_path, &[]),
+                "stale-base-version",
+                10,
+                vec![WrittenRange {
                     start_offset_byte_count: 0,
                     byte_count: 4,
                 }],
-            },
+            ),
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -130,15 +99,15 @@ fn an_in_place_record_restores_the_old_bytes_when_shrinking() {
     journal
         .record_write_step(
             &write_id,
-            &JournaledWriteStep::WritingInPlace {
-                target_path_names: path_names_of(&file_path, &[]),
-                target_identity_key: identity_of(&path_names_of(&file_path, &[])),
-                old_file_length_bytes: 10,
-                backed_up_ranges: vec![WrittenRange {
+            &writing_in_place_step(
+                &path_names_of(&file_path, &[]),
+                "stale-base-version",
+                10,
+                vec![WrittenRange {
                     start_offset_byte_count: 4,
                     byte_count: 6,
                 }],
-            },
+            ),
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -150,8 +119,7 @@ fn an_in_place_record_restores_the_old_bytes_when_shrinking() {
 }
 
 #[test]
-fn an_in_place_record_with_another_identity_leaves_the_target_untouched_and_deletes_record_and_backup(
-) {
+fn replay_discards_a_record_whose_file_was_replaced() {
     let state_directory = TempDir::new().expect("the state makes");
     let directory = TempDir::new().expect("the directory makes");
     let file_path = directory.path().join("notes.txt");
@@ -165,7 +133,9 @@ fn an_in_place_record_with_another_identity_leaves_the_target_untouched_and_dele
             &write_id,
             &JournaledWriteStep::WritingInPlace {
                 target_path_names: path_names_of(&file_path, &[]),
-                target_identity_key: "0:0".to_string(),
+                target_file_number: "0".to_string(),
+                target_birth_time: None,
+                base_version: "stale-base-version".to_string(),
                 old_file_length_bytes: 10,
                 backed_up_ranges: vec![WrittenRange {
                     start_offset_byte_count: 0,
@@ -221,7 +191,9 @@ fn a_record_reads_back_equal_and_writes_mode_0600_on_unix() {
             "user".to_string(),
             "notes.txt".to_string(),
         ],
-        target_identity_key: "1:2".to_string(),
+        target_file_number: "2".to_string(),
+        target_birth_time: Some((3, 4)),
+        base_version: "unix:1:2:-:0:0:0:0:10".to_string(),
         old_file_length_bytes: 10,
         backed_up_ranges: vec![WrittenRange {
             start_offset_byte_count: 0,
@@ -247,37 +219,6 @@ fn a_record_reads_back_equal_and_writes_mode_0600_on_unix() {
     }
 }
 
-#[cfg(windows)]
-#[test]
-fn a_replacing_record_on_windows_restores_the_backup_when_the_target_is_missing() {
-    let state_directory = TempDir::new().expect("the state makes");
-    let directory = TempDir::new().expect("the directory makes");
-    let file_path = directory.path().join("notes.txt");
-    let backup_path = directory
-        .path()
-        .join(".notes.txt.koshi-replaced-0123456789abcdef");
-    std::fs::write(&backup_path, b"old-bytes").expect("the backup writes");
-    let journal = open_test_journal(state_directory.path());
-    let write_id = journal.create_write_id().expect("the id makes");
-    journal
-        .record_write_step(
-            &write_id,
-            &JournaledWriteStep::Replacing {
-                target_path_names: path_names_of(&file_path, &[]),
-                temporary_entry_name: ".notes.txt.koshi-save-0123456789abcdef".to_string(),
-                replaced_backup_entry_name: Some(
-                    ".notes.txt.koshi-replaced-0123456789abcdef".to_string(),
-                ),
-            },
-        )
-        .expect("the record writes");
-    let _counts = journal.replay_write_journal();
-    assert_eq!(
-        std::fs::read(&file_path).expect("the file reads"),
-        b"old-bytes"
-    );
-}
-
 #[test]
 fn a_record_with_a_missing_target_folder_is_deferred_then_restored_when_the_folder_returns() {
     let state_directory = TempDir::new().expect("the state makes");
@@ -293,15 +234,15 @@ fn a_record_with_a_missing_target_folder_is_deferred_then_restored_when_the_fold
     journal
         .record_write_step(
             &write_id,
-            &JournaledWriteStep::WritingInPlace {
-                target_path_names: path_names_of(&file_path, &[]),
-                target_identity_key: identity_of(&path_names_of(&file_path, &[])),
-                old_file_length_bytes: 10,
-                backed_up_ranges: vec![WrittenRange {
+            &writing_in_place_step(
+                &path_names_of(&file_path, &[]),
+                "stale-base-version",
+                10,
+                vec![WrittenRange {
                     start_offset_byte_count: 0,
                     byte_count: 4,
                 }],
-            },
+            ),
         )
         .expect("the record writes");
     let away_folder = directory.path().join("sub-away");
@@ -321,44 +262,6 @@ fn a_record_with_a_missing_target_folder_is_deferred_then_restored_when_the_fold
     );
     assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
     assert!(!backup_path.exists());
-}
-
-#[test]
-fn a_replacing_record_with_a_missing_folder_is_deferred_then_removes_the_temp_file() {
-    let state_directory = TempDir::new().expect("the state makes");
-    let directory = TempDir::new().expect("the directory makes");
-    let subfolder = directory.path().join("sub");
-    std::fs::create_dir(&subfolder).expect("the subfolder makes");
-    let file_path = subfolder.join("notes.txt");
-    std::fs::write(&file_path, b"old-bytes").expect("the fixture writes");
-    let temporary_path = subfolder.join(".notes.txt.koshi-save-0123456789abcdef");
-    std::fs::write(&temporary_path, b"partial").expect("the temporary writes");
-    let journal = open_test_journal(state_directory.path());
-    let write_id = journal.create_write_id().expect("the id makes");
-    journal
-        .record_write_step(
-            &write_id,
-            &JournaledWriteStep::Replacing {
-                target_path_names: path_names_of(&file_path, &[]),
-                temporary_entry_name: ".notes.txt.koshi-save-0123456789abcdef".to_string(),
-                replaced_backup_entry_name: None,
-            },
-        )
-        .expect("the record writes");
-    let away_folder = directory.path().join("sub-away");
-    std::fs::rename(&subfolder, &away_folder).expect("the subfolder moves away");
-    let first_counts = journal.replay_write_journal();
-    assert_eq!(first_counts.deferred_record_count, 1);
-    assert!(resolve_record_path(journal.journal_folder(), &write_id).exists());
-    std::fs::rename(&away_folder, &subfolder).expect("the subfolder returns");
-    let second_counts = journal.replay_write_journal();
-    assert_eq!(second_counts.restored_write_count, 1);
-    assert!(!temporary_path.exists());
-    assert_eq!(
-        std::fs::read(&file_path).expect("the file reads"),
-        b"old-bytes"
-    );
-    assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
 }
 
 #[test]
@@ -400,11 +303,7 @@ fn a_journal_held_by_a_running_router_is_not_replayed_and_an_abandoned_one_is() 
     let state_directory = TempDir::new().expect("the state makes");
     let directory = TempDir::new().expect("the directory makes");
     let file_path = directory.path().join("notes.txt");
-    std::fs::write(&file_path, b"old-bytes").expect("the fixture writes");
-    let temporary_path = directory
-        .path()
-        .join(".notes.txt.koshi-save-0123456789abcdef");
-    std::fs::write(&temporary_path, b"partial").expect("the temporary writes");
+    std::fs::write(&file_path, b"WXYZefghij").expect("the fixture writes");
     let first_journal = WriteJournal::open_write_journal(
         state_directory.path(),
         &state_directory.path().join("run-first"),
@@ -420,28 +319,37 @@ fn a_journal_held_by_a_running_router_is_not_replayed_and_an_abandoned_one_is() 
         second_journal.journal_folder()
     );
     let write_id = first_journal.create_write_id().expect("the id makes");
+    let backup_path = first_journal.resolve_backup_path(&write_id);
+    std::fs::write(&backup_path, b"abcd").expect("the backup writes");
     first_journal
         .record_write_step(
             &write_id,
-            &JournaledWriteStep::Replacing {
-                target_path_names: path_names_of(&file_path, &[]),
-                temporary_entry_name: ".notes.txt.koshi-save-0123456789abcdef".to_string(),
-                replaced_backup_entry_name: None,
-            },
+            &writing_in_place_step(
+                &path_names_of(&file_path, &[]),
+                "stale-base-version",
+                10,
+                vec![WrittenRange {
+                    start_offset_byte_count: 0,
+                    byte_count: 4,
+                }],
+            ),
         )
         .expect("the record writes");
     let held_counts = second_journal.replay_write_journal();
     assert_eq!(held_counts, WriteJournalReplayCounts::default());
-    assert!(temporary_path.exists());
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"WXYZefghij"
+    );
     let first_record_path = resolve_record_path(first_journal.journal_folder(), &write_id);
     drop(first_journal);
     let abandoned_counts = second_journal.replay_write_journal();
     assert_eq!(abandoned_counts.restored_write_count, 1);
-    assert!(!temporary_path.exists());
+    assert!(!backup_path.exists());
     assert!(!first_record_path.exists());
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
-        b"old-bytes"
+        b"abcdefghij"
     );
 }
 
@@ -478,11 +386,10 @@ fn a_renaming_by_link_record_with_both_names_on_the_source_removes_the_source_na
     journal
         .record_write_step(
             &write_id,
-            &JournaledWriteStep::RenamingByLink {
-                from_path_names: path_names_of(&from_path, &[]),
-                to_path_names: path_names_of(&to_path, &[]),
-                source_identity_key: identity_of(&path_names_of(&from_path, &[])),
-            },
+            &renaming_by_link_step(
+                &path_names_of(&from_path, &[]),
+                &path_names_of(&to_path, &[]),
+            ),
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -509,11 +416,10 @@ fn a_renaming_by_link_record_with_another_file_at_the_destination_changes_nothin
     journal
         .record_write_step(
             &write_id,
-            &JournaledWriteStep::RenamingByLink {
-                from_path_names: path_names_of(&from_path, &[]),
-                to_path_names: path_names_of(&to_path, &[]),
-                source_identity_key: identity_of(&path_names_of(&from_path, &[])),
-            },
+            &renaming_by_link_step(
+                &path_names_of(&from_path, &[]),
+                &path_names_of(&to_path, &[]),
+            ),
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -527,5 +433,41 @@ fn a_renaming_by_link_record_with_another_file_at_the_destination_changes_nothin
         std::fs::read(&to_path).expect("the file reads"),
         b"final-bytes"
     );
+    assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
+}
+
+#[test]
+fn replay_drops_a_record_whose_file_never_changed() {
+    let state_directory = TempDir::new().expect("the state makes");
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"abcdefghij").expect("the fixture writes");
+    let journal = open_test_journal(state_directory.path());
+    let write_id = journal.create_write_id().expect("the id makes");
+    let backup_path = journal.resolve_backup_path(&write_id);
+    std::fs::write(&backup_path, b"abcd").expect("the backup writes");
+    let current_version = stat_of(&path_names_of(&file_path, &[])).file_version;
+    journal
+        .record_write_step(
+            &write_id,
+            &writing_in_place_step(
+                &path_names_of(&file_path, &[]),
+                &current_version,
+                10,
+                vec![WrittenRange {
+                    start_offset_byte_count: 0,
+                    byte_count: 4,
+                }],
+            ),
+        )
+        .expect("the record writes");
+    let counts = journal.replay_write_journal();
+    assert_eq!(counts.restored_write_count, 0);
+    assert_eq!(counts.discarded_record_count, 1);
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"abcdefghij"
+    );
+    assert!(!backup_path.exists());
     assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
 }

@@ -2227,3 +2227,77 @@ fn a_short_windows_path_name_resolves_to_the_stored_long_name() {
     assert_eq!(entry_name, "file.txt");
     assert_eq!(attributes.entry_kind, FileEntryKind::RegularFile);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_recreated_file_with_a_reused_file_number_has_a_new_identity() {
+    use std::os::unix::fs::MetadataExt;
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("notes.txt");
+    write_file(&file_path, b"x");
+    let path_names = path_names_of(&file_path, &[]);
+    let first_stat = stat_entry(&resolve_entry_path(&path_names).expect("the path resolves"))
+        .expect("the entry stats");
+    let first_file_number = std::fs::metadata(&file_path)
+        .expect("the metadata reads")
+        .ino();
+    for _recreate_index in 0..1000 {
+        std::fs::remove_file(&file_path).expect("the file removes");
+        write_file(&file_path, b"x");
+        let recreated_file_number = std::fs::metadata(&file_path)
+            .expect("the metadata reads")
+            .ino();
+        if recreated_file_number == first_file_number {
+            let recreated_stat =
+                stat_entry(&resolve_entry_path(&path_names).expect("the path resolves"))
+                    .expect("the entry stats");
+            if !recreated_stat.identity_key.ends_with(":-") {
+                assert_ne!(recreated_stat.identity_key, first_stat.identity_key);
+            }
+            return;
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_listing_version_equals_the_handle_version() {
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("notes.txt");
+    write_file(&file_path, b"x");
+    let (_stored_names, folder_file) =
+        open_listed_folder(&path_names_of(directory.path(), &[])).expect("the folder opens");
+    let mut folder_entries = read_folder_entries(folder_file).expect("the entries read");
+    let listed_version = loop {
+        match folder_entries.next() {
+            Some(Ok(FolderEntryOutcome::Entry(folder_entry)))
+                if folder_entry.entry_name == "notes.txt" =>
+            {
+                break folder_entry.attributes.file_version;
+            }
+            Some(Ok(_)) => continue,
+            other_outcome => panic!("the listing outcome is {other_outcome:?}"),
+        }
+    };
+    let (_entry_name, attributes) =
+        read_entry_attributes(&path_names_of(&file_path, &[])).expect("the attributes read");
+    assert_eq!(listed_version, attributes.file_version);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_listing_version_equals_the_handle_version() {
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("notes.txt");
+    write_file(&file_path, b"x");
+    let path_names = path_names_of(&file_path, &[]);
+    let change_target =
+        write::resolve_change_target(&path_names).expect("the change target resolves");
+    let listing_stat =
+        write::find_entry_in_change_folder(&change_target.change_folder, &change_target.entry_name)
+            .expect("the listing stat reads");
+    let opened_file = std::fs::File::open(&file_path).expect("the file opens");
+    let handle_version =
+        file_version_of_opened_file(&opened_file).expect("the handle version reads");
+    assert_eq!(listing_stat.file_version, handle_version);
+}

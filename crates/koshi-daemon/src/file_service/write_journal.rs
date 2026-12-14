@@ -17,6 +17,7 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use fs4::{FileExt, TryLockError};
 use koshi_ipc::file_service::{FileServiceRefusal, WrittenRange};
@@ -50,20 +51,15 @@ struct WriteJournalRecord {
 /// One journaled write step of a running commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum JournaledWriteStep {
-    /// A replace commit writes its temporary entry beside the target.
-    /// The backup name stands on Windows only: `ReplaceFileW` moves
-    /// the old file there.
-    Replacing {
-        target_path_names: Vec<String>,
-        temporary_entry_name: String,
-        replaced_backup_entry_name: Option<String>,
-    },
     /// An in-place commit writes into the target. `<id>.backup` holds
     /// the bytes of `backed_up_ranges`, one after another in range
-    /// order from offset 0.
+    /// order from offset 0. `base_version` is the target version at
+    /// the backup.
     WritingInPlace {
         target_path_names: Vec<String>,
-        target_identity_key: String,
+        target_file_number: String,
+        target_birth_time: Option<(i64, u32)>,
+        base_version: String,
         old_file_length_bytes: u64,
         backed_up_ranges: Vec<WrittenRange>,
     },
@@ -72,8 +68,46 @@ pub(crate) enum JournaledWriteStep {
     RenamingByLink {
         from_path_names: Vec<String>,
         to_path_names: Vec<String>,
-        source_identity_key: String,
+        source_file_number: String,
+        source_birth_time: Option<(i64, u32)>,
     },
+}
+
+/// The key one restore hold stands under: one file number and one
+/// birth time, `<file number>:<birth seconds>.<birth nanoseconds>`,
+/// or `<file number>:-` with no birth time.
+pub(crate) fn restore_hold_key(file_number: &str, birth_time: Option<(i64, u32)>) -> String {
+    match birth_time {
+        Some((birth_seconds, birth_nanoseconds)) => {
+            format!("{file_number}:{birth_seconds}.{birth_nanoseconds}")
+        }
+        None => format!("{file_number}:-"),
+    }
+}
+
+/// One record that a replay deferred, with the key its
+/// target holds under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeferredRestoreHold {
+    pub(crate) hold_key: String,
+    pub(crate) record_path: PathBuf,
+}
+
+/// The key one deferred record holds under, from its recorded file
+/// number and birth time.
+fn hold_key_of_record(write_step: &JournaledWriteStep) -> String {
+    match write_step {
+        JournaledWriteStep::WritingInPlace {
+            target_file_number,
+            target_birth_time,
+            ..
+        } => restore_hold_key(target_file_number, *target_birth_time),
+        JournaledWriteStep::RenamingByLink {
+            source_file_number,
+            source_birth_time,
+            ..
+        } => restore_hold_key(source_file_number, *source_birth_time),
+    }
 }
 
 /// The counts of one journal replay.
@@ -95,7 +129,7 @@ impl WriteJournalReplayCounts {
 }
 
 /// How one journal record replay ended.
-enum ReplayOutcome {
+pub(crate) enum ReplayOutcome {
     /// The restore or cleanup finished. The record goes, then the
     /// backup.
     Restored,
@@ -111,6 +145,7 @@ enum ReplayOutcome {
 pub(crate) struct WriteJournal {
     journal_folder: PathBuf,
     journal_lock_file: File,
+    deferred_restore_holds: Mutex<Vec<DeferredRestoreHold>>,
 }
 
 /// The owner key of one runtime directory: the 64-bit FNV-1a hash of
@@ -170,6 +205,7 @@ impl WriteJournal {
         Ok(WriteJournal {
             journal_folder,
             journal_lock_file,
+            deferred_restore_holds: Mutex::new(Vec::new()),
         })
     }
 
@@ -231,13 +267,22 @@ impl WriteJournal {
 
     /// Replay this router's journal folder, then every other journal
     /// folder whose lock this router can take. Unreadable records stay
-    /// on disk, and so does the backup of their write id.
+    /// on disk, and so does the backup of their write id. A record a
+    /// replay defers stands in [`Self::deferred_restore_holds`].
     pub(crate) fn replay_write_journal(&self) -> WriteJournalReplayCounts {
-        let mut counts = replay_journal_folder(&self.journal_folder);
+        let (mut counts, mut deferred_holds) = replay_journal_folder(&self.journal_folder);
         let Some(journals_folder) = self.journal_folder.parent() else {
+            *self
+                .deferred_restore_holds
+                .lock()
+                .unwrap_or_else(|poison_error| poison_error.into_inner()) = deferred_holds;
             return counts;
         };
         let Ok(journal_folder_entries) = std::fs::read_dir(journals_folder) else {
+            *self
+                .deferred_restore_holds
+                .lock()
+                .unwrap_or_else(|poison_error| poison_error.into_inner()) = deferred_holds;
             return counts;
         };
         for journal_folder_entry in journal_folder_entries.flatten() {
@@ -249,14 +294,60 @@ impl WriteJournal {
                 continue;
             };
             match FileExt::try_lock(&other_lock_file) {
-                Ok(()) => counts.add_counts(replay_journal_folder(&other_journal_folder)),
+                Ok(()) => {
+                    let (other_counts, other_holds) = replay_journal_folder(&other_journal_folder);
+                    counts.add_counts(other_counts);
+                    deferred_holds.extend(other_holds);
+                }
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(lock_error)) => {
                     tracing::warn!(%lock_error, "a write journal lock cannot be taken");
                 }
             }
         }
+        *self
+            .deferred_restore_holds
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner()) = deferred_holds;
         counts
+    }
+
+    /// The holds the last replay of this journal left.
+    pub(crate) fn deferred_restore_holds(&self) -> Vec<DeferredRestoreHold> {
+        self.deferred_restore_holds
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .clone()
+    }
+
+    /// Replay the record at `record_path`. A finished replay deletes
+    /// the record and its backup.
+    pub(crate) fn replay_record_file(&self, record_path: &Path) -> ReplayOutcome {
+        let Some(journal_folder_path) = record_path.parent() else {
+            return ReplayOutcome::Deferred;
+        };
+        let Some(write_id) = record_path
+            .file_name()
+            .and_then(|file_name| file_name.to_str())
+            .and_then(|file_name| file_name.strip_suffix(".journal"))
+        else {
+            return ReplayOutcome::Deferred;
+        };
+        let Some(record) = read_journal_record(record_path) else {
+            return ReplayOutcome::Deferred;
+        };
+        let backup_path = journal_folder_path.join(format!("{write_id}.backup"));
+        let replay_outcome = replay_record_step(&record.write_step, &backup_path);
+        if matches!(
+            replay_outcome,
+            ReplayOutcome::Restored | ReplayOutcome::Discarded
+        ) && delete_record_file(journal_folder_path, write_id).is_ok()
+        {
+            let _ = std::fs::remove_file(&backup_path);
+        } else if matches!(replay_outcome, ReplayOutcome::Deferred) {
+            return ReplayOutcome::Deferred;
+        }
+        replay_outcome
     }
 }
 
@@ -277,13 +368,77 @@ fn delete_record_file(journal_folder: &Path, write_id: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Read one journal record file as the current format. `None` for a
+/// missing, malformed or older-format record.
+fn read_journal_record(record_path: &Path) -> Option<WriteJournalRecord> {
+    let record_bytes = std::fs::read(record_path).ok()?;
+    let record: WriteJournalRecord = serde_json::from_slice(&record_bytes).ok()?;
+    if record.journal_format != WRITE_JOURNAL_FORMAT_VERSION {
+        return None;
+    }
+    Some(record)
+}
+
+/// Replay one recorded step.
+fn replay_record_step(write_step: &JournaledWriteStep, backup_path: &Path) -> ReplayOutcome {
+    match write_step {
+        JournaledWriteStep::WritingInPlace {
+            target_path_names,
+            target_file_number,
+            target_birth_time,
+            base_version,
+            old_file_length_bytes,
+            backed_up_ranges,
+        } => replay_writing_in_place_record(
+            target_path_names,
+            target_file_number,
+            *target_birth_time,
+            base_version,
+            backup_path,
+            *old_file_length_bytes,
+            backed_up_ranges,
+        ),
+        JournaledWriteStep::RenamingByLink {
+            from_path_names,
+            to_path_names,
+            source_file_number,
+            source_birth_time,
+        } => replay_renaming_by_link_record(
+            from_path_names,
+            to_path_names,
+            source_file_number,
+            *source_birth_time,
+        ),
+    }
+}
+
+/// Whether one entry stat stands on one recorded file number and,
+/// where the record holds one, one recorded birth time.
+fn entry_matches_recorded_identity(
+    entry_stat: &EntryStat,
+    recorded_file_number: &str,
+    recorded_birth_time: Option<(i64, u32)>,
+) -> bool {
+    if entry_stat.file_number != recorded_file_number {
+        return false;
+    }
+    match recorded_birth_time {
+        Some(recorded_birth_time) => entry_stat.birth_time == Some(recorded_birth_time),
+        None => true,
+    }
+}
+
 /// Replay every record of one journal folder, then delete every
 /// staging file, every atomic-write staging file (`.tmp` prefix), and
-/// every backup whose write id has no record file.
-fn replay_journal_folder(journal_folder: &Path) -> WriteJournalReplayCounts {
+/// every backup whose write id has no record file. Answers the
+/// counts and one hold per deferred record.
+fn replay_journal_folder(
+    journal_folder: &Path,
+) -> (WriteJournalReplayCounts, Vec<DeferredRestoreHold>) {
     let mut counts = WriteJournalReplayCounts::default();
+    let mut deferred_holds: Vec<DeferredRestoreHold> = Vec::new();
     let Ok(folder_entries) = std::fs::read_dir(journal_folder) else {
-        return counts;
+        return (counts, deferred_holds);
     };
     let mut record_write_ids: Vec<String> = folder_entries
         .flatten()
@@ -294,54 +449,24 @@ fn replay_journal_folder(journal_folder: &Path) -> WriteJournalReplayCounts {
         .collect();
     record_write_ids.sort();
     for write_id in &record_write_ids {
-        let record = std::fs::read(resolve_record_path(journal_folder, write_id))
-            .ok()
-            .and_then(|record_bytes| {
-                serde_json::from_slice::<WriteJournalRecord>(&record_bytes).ok()
-            })
-            .filter(|record| record.journal_format == WRITE_JOURNAL_FORMAT_VERSION);
-        let Some(record) = record else {
+        let record_path = resolve_record_path(journal_folder, write_id);
+        let Some(record) = read_journal_record(&record_path) else {
             counts.kept_unreadable_record_count += 1;
             tracing::warn!("a write journal record cannot be read as format 1");
             continue;
         };
         let backup_path = journal_folder.join(format!("{write_id}.backup"));
-        let replay_outcome = match &record.write_step {
-            JournaledWriteStep::Replacing {
-                target_path_names,
-                temporary_entry_name,
-                replaced_backup_entry_name,
-            } => replay_replacing_record(
-                target_path_names,
-                temporary_entry_name,
-                replaced_backup_entry_name.as_deref(),
-            ),
-            JournaledWriteStep::WritingInPlace {
-                target_path_names,
-                target_identity_key,
-                old_file_length_bytes,
-                backed_up_ranges,
-            } => replay_writing_in_place_record(
-                target_path_names,
-                target_identity_key,
-                &backup_path,
-                *old_file_length_bytes,
-                backed_up_ranges,
-            ),
-            JournaledWriteStep::RenamingByLink {
-                from_path_names,
-                to_path_names,
-                source_identity_key,
-            } => {
-                replay_renaming_by_link_record(from_path_names, to_path_names, source_identity_key)
-            }
-        };
+        let replay_outcome = replay_record_step(&record.write_step, &backup_path);
         match replay_outcome {
             ReplayOutcome::Restored => counts.restored_write_count += 1,
             ReplayOutcome::Discarded => counts.discarded_record_count += 1,
             ReplayOutcome::Deferred => {
                 counts.deferred_record_count += 1;
                 tracing::warn!("a write journal record is deferred to the next router start");
+                deferred_holds.push(DeferredRestoreHold {
+                    hold_key: hold_key_of_record(&record.write_step),
+                    record_path: record_path.clone(),
+                });
                 continue;
             }
         }
@@ -350,7 +475,7 @@ fn replay_journal_folder(journal_folder: &Path) -> WriteJournalReplayCounts {
         }
     }
     delete_orphaned_write_files(journal_folder);
-    counts
+    (counts, deferred_holds)
 }
 
 fn delete_orphaned_write_files(journal_folder: &Path) {
@@ -373,63 +498,14 @@ fn delete_orphaned_write_files(journal_folder: &Path) {
     }
 }
 
-/// Remove the temporary entry of a replace commit. On Windows, put the
-/// backup back under the target name when the target name is free, and
-/// remove the backup when the target stands.
-fn replay_replacing_record(
-    target_path_names: &[String],
-    temporary_entry_name: &str,
-    replaced_backup_entry_name: Option<&str>,
-) -> ReplayOutcome {
-    let Some(target_entry_name) = target_path_names.last() else {
-        return ReplayOutcome::Discarded;
-    };
-    let change_folder = match open_change_folder(&parent_path_names(target_path_names)) {
-        Ok(change_folder) => change_folder,
-        Err(_) => return ReplayOutcome::Deferred,
-    };
-    match remove_entry_in_change_folder(&change_folder, temporary_entry_name) {
-        Ok(()) | Err(FileServiceRefusal::NotFound) => {}
-        Err(_) => return ReplayOutcome::Deferred,
-    }
-    let Some(backup_entry_name) = replaced_backup_entry_name else {
-        return ReplayOutcome::Restored;
-    };
-    let target_stands = find_entry_in_change_folder(&change_folder, target_entry_name).is_ok();
-    let backup_stands = find_entry_in_change_folder(&change_folder, backup_entry_name).is_ok();
-    if !backup_stands {
-        return ReplayOutcome::Restored;
-    }
-    if target_stands {
-        return match remove_entry_in_change_folder(&change_folder, backup_entry_name) {
-            Ok(()) => ReplayOutcome::Restored,
-            Err(_) => ReplayOutcome::Deferred,
-        };
-    }
-    #[cfg(windows)]
-    {
-        match super::write::rename_entry_in_change_folder_windows(
-            &change_folder.folder,
-            backup_entry_name,
-            target_entry_name,
-        ) {
-            Ok(()) => ReplayOutcome::Restored,
-            Err(_) => ReplayOutcome::Deferred,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        ReplayOutcome::Deferred
-    }
-}
-
 /// Finish a rename by link: when both names still hold the source
 /// entry, remove the source name. A missing name or another entry at
 /// either name discards the record.
 fn replay_renaming_by_link_record(
     from_path_names: &[String],
     to_path_names: &[String],
-    source_identity_key: &str,
+    source_file_number: &str,
+    source_birth_time: Option<(i64, u32)>,
 ) -> ReplayOutcome {
     let (Some(from_entry_name), Some(to_entry_name)) =
         (from_path_names.last(), to_path_names.last())
@@ -450,7 +526,12 @@ fn replay_renaming_by_link_record(
         [(&from_folder, from_entry_name), (&to_folder, to_entry_name)]
     {
         match find_entry_in_change_folder(change_folder, entry_name) {
-            Ok(entry_stat) if entry_stat.identity_key == source_identity_key => {}
+            Ok(entry_stat)
+                if entry_matches_recorded_identity(
+                    &entry_stat,
+                    source_file_number,
+                    source_birth_time,
+                ) => {}
             Ok(_) | Err(FileServiceRefusal::NotFound) => return ReplayOutcome::Discarded,
             Err(_) => return ReplayOutcome::Deferred,
         }
@@ -461,11 +542,17 @@ fn replay_renaming_by_link_record(
     }
 }
 
-/// Put the backed-up bytes of an in-place commit back into the target,
-/// when the target still holds `target_identity_key`.
+/// Put the backed-up bytes of an in-place commit back into the
+/// target, when the target still holds the recorded file number
+/// and birth time. A target at the recorded base version, compared
+/// without its volume field, holds no written bytes: the record
+/// goes with its backup. Another entry at the target name discards
+/// the record.
 fn replay_writing_in_place_record(
     target_path_names: &[String],
-    target_identity_key: &str,
+    target_file_number: &str,
+    target_birth_time: Option<(i64, u32)>,
+    base_version: &str,
     backup_path: &Path,
     old_file_length_bytes: u64,
     backed_up_ranges: &[WrittenRange],
@@ -482,14 +569,19 @@ fn replay_writing_in_place_record(
         Err(FileServiceRefusal::NotFound) => return ReplayOutcome::Discarded,
         Err(_) => return ReplayOutcome::Deferred,
     };
-    if entry_stat.identity_key != target_identity_key {
+    if !entry_matches_recorded_identity(&entry_stat, target_file_number, target_birth_time) {
         tracing::warn!("a write journal target identity differs at replay");
+        return ReplayOutcome::Discarded;
+    }
+    if file_version_without_volume(&entry_stat.file_version)
+        == file_version_without_volume(base_version)
+    {
         return ReplayOutcome::Discarded;
     }
     let mut target_file = match open_verified_regular_file_at(
         &change_folder.folder,
         entry_name,
-        target_identity_key,
+        &entry_stat.identity_key,
         FileOpenAccess::ReadWrite,
     ) {
         Ok((target_file, _metadata)) => target_file,

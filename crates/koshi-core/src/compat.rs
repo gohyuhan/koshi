@@ -447,7 +447,8 @@ pub const FORWARD_PORT_LOCK_FORMAT: Surface = Surface {
 /// mode 0600. The owner key is the FNV-1a 64-bit hash of the router's
 /// runtime folder path, as 16 lowercase hex digits. One record stands
 /// per running write commit. It names the target as names from a root,
-/// and the temporary file or the backup `<write id>.backup`. The folder
+/// its file number and birth time, its base version, and the backup
+/// `<write id>.backup`. The folder
 /// holds `journal.lock`, which its router holds locked. The next router
 /// start leaves each target with its old bytes or its new bytes and
 /// deletes the record. A router also replays every folder whose lock no

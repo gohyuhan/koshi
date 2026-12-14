@@ -171,35 +171,49 @@ fn connect_tcp_end_for_test(
 }
 
 /// An echo handler for call streams: every chunk read is written back,
-/// and end of input ends the write half.
+/// and end of input ends the write half. The handler spawns its
+/// serving thread and returns at once.
 fn echo_call_handler() -> CallStreamHandler {
-    Arc::new(|mut stream_socket: StreamSocket, _stream_kind| {
-        let mut buffer = [0u8; 8192];
-        loop {
-            match stream_socket.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(read_byte_count) => {
-                    if stream_socket.write_all(&buffer[..read_byte_count]).is_err() {
-                        break;
+    Arc::new(|stream_socket: StreamSocket, _stream_kind| {
+        let spawn_result = std::thread::Builder::new()
+            .name("koshi-test-echo-call".to_string())
+            .spawn(move || {
+                let mut stream_socket = stream_socket;
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match stream_socket.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read_byte_count) => {
+                            if stream_socket.write_all(&buffer[..read_byte_count]).is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        let _ = stream_socket.shutdown_write();
+                let _ = stream_socket.shutdown_write();
+            });
+        spawn_result.is_ok()
     })
 }
 
-/// A call handler that only counts the calls it served.
+/// A call handler that only counts the calls it served. The handler
+/// spawns its serving thread and returns at once.
 fn counting_call_handler(counter: Arc<AtomicUsize>) -> CallStreamHandler {
-    Arc::new(move |mut stream_socket: StreamSocket, _stream_kind| {
+    Arc::new(move |stream_socket: StreamSocket, _stream_kind| {
         counter.fetch_add(1, Ordering::SeqCst);
-        let mut buffer = [0u8; 8192];
-        loop {
-            match stream_socket.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
+        let spawn_result = std::thread::Builder::new()
+            .name("koshi-test-counting-call".to_string())
+            .spawn(move || {
+                let mut stream_socket = stream_socket;
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match stream_socket.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            });
+        spawn_result.is_ok()
     })
 }
 
@@ -571,18 +585,24 @@ fn closing_a_file_service_engine_ends_its_call_handlers() {
     let handler_started = Arc::new(AtomicUsize::new(0));
     let exited_for_handler = Arc::clone(&handler_exited_count);
     let started_for_handler = Arc::clone(&handler_started);
-    let handler: CallStreamHandler =
-        Arc::new(move |mut stream_socket: StreamSocket, _stream_kind| {
-            started_for_handler.fetch_add(1, Ordering::SeqCst);
-            let mut buffer = [0u8; 8192];
-            loop {
-                match stream_socket.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+    let handler: CallStreamHandler = Arc::new(move |stream_socket: StreamSocket, _stream_kind| {
+        started_for_handler.fetch_add(1, Ordering::SeqCst);
+        let exited_in_thread = Arc::clone(&exited_for_handler);
+        let spawn_result = std::thread::Builder::new()
+            .name("koshi-test-closing-call".to_string())
+            .spawn(move || {
+                let mut stream_socket = stream_socket;
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match stream_socket.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
                 }
-            }
-            exited_for_handler.fetch_add(1, Ordering::SeqCst);
-        });
+                exited_in_thread.fetch_add(1, Ordering::SeqCst);
+            });
+        spawn_result.is_ok()
+    });
     let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
         .expect("the viewer engine is created");
     let router_engine =
@@ -825,23 +845,29 @@ fn validate_written_ranges_table() {
 fn recording_call_handler(
     kinds: Arc<std::sync::Mutex<Vec<FileServiceStreamKind>>>,
 ) -> CallStreamHandler {
-    Arc::new(move |mut stream_socket: StreamSocket, stream_kind| {
+    Arc::new(move |stream_socket: StreamSocket, stream_kind| {
         kinds.lock().expect("kinds lock").push(stream_kind);
-        let mut buffer = [0u8; 8192];
-        loop {
-            match stream_socket.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(read_byte_count) => {
-                    if stream_kind == FileServiceStreamKind::Watch {
-                        break;
-                    }
-                    if stream_socket.write_all(&buffer[..read_byte_count]).is_err() {
-                        break;
+        let spawn_result = std::thread::Builder::new()
+            .name("koshi-test-recording-call".to_string())
+            .spawn(move || {
+                let mut stream_socket = stream_socket;
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match stream_socket.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read_byte_count) => {
+                            if stream_kind == FileServiceStreamKind::Watch {
+                                break;
+                            }
+                            if stream_socket.write_all(&buffer[..read_byte_count]).is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        let _ = stream_socket.shutdown_write();
+                let _ = stream_socket.shutdown_write();
+            });
+        spawn_result.is_ok()
     })
 }
 

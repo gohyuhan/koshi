@@ -1578,6 +1578,10 @@ fn the_startup_leaves_out_a_shared_advert_nothing_listens_behind() {
 /// The idle window the dispatcher tests run under: 50 ms.
 const TEST_IDLE_EXIT_DURATION: Duration = Duration::from_millis(50);
 
+/// The idle window of a test that dials a remote listener: 30 s. The
+/// loop thread is dropped, not joined, after the dial.
+const TEST_REMOTE_DIAL_IDLE_EXIT_DURATION: Duration = Duration::from_secs(30);
+
 /// The probe interval the dispatcher tests run under: 50 ms.
 const TEST_LIVENESS_CHECK_INTERVAL_DURATION: Duration = Duration::from_millis(50);
 
@@ -8639,7 +8643,7 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
             &router_events_sender,
             &router_events_receiver,
             &RouterRequestGate::default(),
-            TEST_IDLE_EXIT_DURATION,
+            TEST_REMOTE_DIAL_IDLE_EXIT_DURATION,
             TEST_LIVENESS_CHECK_INTERVAL_DURATION,
             &mut RouterSessions::from_session_registry(session_registry),
             &mut remote_state,

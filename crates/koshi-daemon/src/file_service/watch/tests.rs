@@ -34,10 +34,8 @@ fn start_watch_stream(
     client_end
         .set_read_timeout(Some(Duration::from_secs(15)))
         .expect("the read timeout sets");
-    let served_server = Arc::clone(server);
-    let server_thread = std::thread::spawn(move || {
-        watch::serve_watch_stream(&served_server, server_end);
-    });
+    let server_thread =
+        watch::spawn_watch_stream_serving(server, server_end).expect("the serving thread spawns");
     // Give the serve thread a moment to place the connection in the slot.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -164,7 +162,7 @@ fn a_listed_folder_gets_a_watch_number_only_with_a_watch_stream_and_a_trusted_fi
     let server = create_watch_test_server(128);
     let (watch_client, watch_thread) = start_watch_stream(&server);
     let watch_number = list_folder_watch_number(&server, &folder_names);
-    assert!(watch_number.is_some());
+    assert_eq!(watch_number, Some(1));
     let _ = watch_client.shutdown_write();
     drop(watch_client);
     let _ = watch_thread.join();
@@ -398,18 +396,35 @@ fn a_full_change_queue_reads_lost() {
     assert_eq!(queue_state.queued_changes.len(), 0);
 }
 
+/// Put one registered connection's queue into the registry state,
+/// as its first subscription does.
+fn insert_connection_queue(
+    registry: &FileServiceWatchRegistry,
+    connection_watches: &ConnectionWatches,
+) {
+    let mut inner = registry.lock_inner();
+    assert!(FileServiceWatchRegistry::ensure_connection_queue_locked(
+        &mut inner.state,
+        connection_watches.connection_number,
+        &connection_watches.change_queue,
+    ));
+}
+
 #[test]
 fn a_rescan_event_and_an_error_mark_every_connection_lost() {
     let registry = watch::create_watch_registry_with_limit(4);
     let first_connection = registry.register_connection();
     let second_connection = registry.register_connection();
+    insert_connection_queue(&registry, &first_connection);
+    insert_connection_queue(&registry, &second_connection);
     let rescan_event =
         notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
-    registry.handle_notify_event(Ok(rescan_event));
+    registry.handle_raw_event(Ok(rescan_event));
     assert!(first_connection.change_queue.lock_queue().has_lost_changes);
     assert!(second_connection.change_queue.lock_queue().has_lost_changes);
     let error_connection = registry.register_connection();
-    registry.handle_notify_event(Err(notify::Error::generic("the watch failed")));
+    insert_connection_queue(&registry, &error_connection);
+    registry.handle_raw_event(Err(notify::Error::generic("the watch failed")));
     assert!(error_connection.change_queue.lock_queue().has_lost_changes);
 }
 
@@ -423,14 +438,14 @@ fn when_the_watch_stream_ends_every_watch_leaves_the_registry() {
     let _ = watch_client.shutdown_write();
     drop(watch_client);
     watch_thread.join().expect("the watch stream ends");
-    let registry_state = server
+    let inner = server
         .watch_registry
-        .registry_state
+        .inner
         .lock()
         .expect("the registry lock");
-    assert_eq!(registry_state.folder_watch_by_folder_names.len(), 0);
-    assert_eq!(registry_state.folder_names_by_watch_path.len(), 0);
-    assert_eq!(registry_state.change_queue_by_connection_number.len(), 0);
+    assert_eq!(inner.state.folder_watch_by_folder_names.len(), 0);
+    assert_eq!(inner.state.folder_names_by_watch_path.len(), 0);
+    assert_eq!(inner.state.change_queue_by_connection_number.len(), 0);
 }
 
 #[test]
@@ -587,9 +602,10 @@ fn two_connections_that_watch_one_folder_share_one_system_watch_with_two_numbers
     assert_ne!(first_number, second_number);
     assert_eq!(
         watch_registry
-            .registry_state
+            .inner
             .lock()
             .expect("the registry lock")
+            .state
             .folder_watch_by_folder_names
             .len(),
         1
@@ -614,9 +630,10 @@ fn two_connections_that_watch_one_folder_share_one_system_watch_with_two_numbers
     first_thread.join().expect("the first stream ends");
     assert_eq!(
         watch_registry
-            .registry_state
+            .inner
             .lock()
             .expect("the registry lock")
+            .state
             .folder_watch_by_folder_names
             .len(),
         1
@@ -626,11 +643,273 @@ fn two_connections_that_watch_one_folder_share_one_system_watch_with_two_numbers
     second_thread.join().expect("the second stream ends");
     assert_eq!(
         watch_registry
-            .registry_state
+            .inner
             .lock()
             .expect("the registry lock")
+            .state
             .folder_watch_by_folder_names
             .len(),
         0
+    );
+}
+
+#[test]
+fn a_parent_watch_sees_a_watched_child_folder_change() {
+    let directory = TempDir::new().expect("the directory makes");
+    let parent_path = directory.path().join("parent");
+    let child_path = parent_path.join("child");
+    std::fs::create_dir(&parent_path).expect("the parent makes");
+    std::fs::create_dir(&child_path).expect("the child makes");
+    let parent_names = path_names_of(&parent_path, &[]);
+    let child_names = path_names_of(&child_path, &[]);
+    let server = create_watch_test_server(128);
+    let (mut watch_client, watch_thread) = start_watch_stream(&server);
+    let parent_number =
+        list_folder_watch_number(&server, &parent_names).expect("the parent number");
+    let _child_number = list_folder_watch_number(&server, &child_names).expect("the child number");
+    std::fs::rename(&child_path, parent_path.join("moved")).expect("the child renames");
+    let record = read_watch_record_until(
+        &mut watch_client,
+        "the child folder change on the parent watch",
+        |record| matches!(record, FileServiceWatchRecord::EntryChanged { watch_number, entry_name, .. } if *watch_number == parent_number && entry_name == "child"),
+    );
+    match record {
+        FileServiceWatchRecord::EntryChanged {
+            watch_number: seen_number,
+            folder_path_names,
+            entry_name,
+            change_kind,
+            attributes: _,
+        } => {
+            assert_eq!(seen_number, parent_number);
+            assert_eq!(folder_path_names, parent_names);
+            assert_eq!(entry_name, "child");
+            #[cfg(target_os = "macos")]
+            let expected_change_kind = EntryChangeKind::Removed;
+            #[cfg(not(target_os = "macos"))]
+            let expected_change_kind = EntryChangeKind::Renamed;
+            assert_eq!(change_kind, expected_change_kind);
+        }
+        other_record => panic!("the record is {other_record:?}"),
+    }
+    let _ = watch_client.shutdown_write();
+    drop(watch_client);
+    let _ = watch_thread.join();
+}
+
+#[test]
+fn a_removed_watched_folder_ends_its_watch_and_tells_the_parent() {
+    let directory = TempDir::new().expect("the directory makes");
+    let parent_path = directory.path().join("parent");
+    let child_path = parent_path.join("child");
+    std::fs::create_dir(&parent_path).expect("the parent makes");
+    std::fs::create_dir(&child_path).expect("the child makes");
+    let parent_names = path_names_of(&parent_path, &[]);
+    let child_names = path_names_of(&child_path, &[]);
+    let server = create_watch_test_server(128);
+    let (mut watch_client, watch_thread) = start_watch_stream(&server);
+    let parent_number =
+        list_folder_watch_number(&server, &parent_names).expect("the parent number");
+    let child_number = list_folder_watch_number(&server, &child_names).expect("the child number");
+    std::fs::remove_dir(&child_path).expect("the child folder removes");
+    let parent_record = read_watch_record_until(
+        &mut watch_client,
+        "the removed child on the parent watch",
+        |record| matches!(record, FileServiceWatchRecord::EntryChanged { watch_number, entry_name, change_kind: EntryChangeKind::Removed, .. } if *watch_number == parent_number && entry_name == "child"),
+    );
+    match parent_record {
+        FileServiceWatchRecord::EntryChanged {
+            watch_number,
+            folder_path_names,
+            entry_name,
+            change_kind,
+            ..
+        } => {
+            assert_eq!(watch_number, parent_number);
+            assert_eq!(folder_path_names, parent_names);
+            assert_eq!(entry_name, "child");
+            assert_eq!(change_kind, EntryChangeKind::Removed);
+        }
+        other_record => panic!("the record is {other_record:?}"),
+    }
+    let ended_record = read_watch_record_until(
+        &mut watch_client,
+        "the ended child watch",
+        |record| matches!(record, FileServiceWatchRecord::WatchEnded { watch_number, .. } if *watch_number == child_number),
+    );
+    match ended_record {
+        FileServiceWatchRecord::WatchEnded {
+            watch_number,
+            folder_path_names,
+        } => {
+            assert_eq!(watch_number, child_number);
+            assert_eq!(folder_path_names, child_names);
+        }
+        other_record => panic!("the record is {other_record:?}"),
+    }
+    let _ = watch_client.shutdown_write();
+    drop(watch_client);
+    let _ = watch_thread.join();
+}
+
+#[test]
+fn an_ended_connection_gets_no_new_subscription() {
+    let watched_directory = TempDir::new().expect("the watched directory makes");
+    let watched_folder_names = path_names_of(watched_directory.path(), &[]);
+    let unwatched_directory = TempDir::new().expect("the unwatched directory makes");
+    let unwatched_folder_names = path_names_of(unwatched_directory.path(), &[]);
+    let server = create_watch_test_server(128);
+    let connection_watches = watch::register_watch_connection(&server);
+    assert_eq!(
+        list_folder_watch_number(&server, &watched_folder_names),
+        Some(1),
+        "a live connection gets a watch number"
+    );
+    server.watch_registry.end_connection(&connection_watches);
+    assert_eq!(
+        list_folder_watch_number(&server, &watched_folder_names),
+        None,
+        "an ended connection gets no number on a folder another listing watched"
+    );
+    assert_eq!(
+        list_folder_watch_number(&server, &unwatched_folder_names),
+        None,
+        "an ended connection installs no new folder watch"
+    );
+}
+
+#[test]
+fn a_watch_stream_registers_while_a_listing_holds_the_registry_lock() {
+    let server = create_watch_test_server(128);
+    let registry_lock_guard = server.watch_registry.lock_inner();
+    let (registration_sender, registration_receiver) = mpsc::channel();
+    let registering_server = Arc::clone(&server);
+    let registration_thread = std::thread::spawn(move || {
+        let connection_watches = watch::register_watch_connection(&registering_server);
+        registration_sender
+            .send(connection_watches.connection_number)
+            .expect("the registration number sends");
+    });
+    let connection_number = registration_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("registration returns while the registry lock is held");
+    assert_eq!(connection_number, 1);
+    drop(registry_lock_guard);
+    registration_thread
+        .join()
+        .expect("the registration thread ends");
+}
+
+#[test]
+fn unwatching_an_old_watch_keeps_a_newer_watch_of_the_same_folder() {
+    let directory = TempDir::new().expect("the directory makes");
+    let folder_names = path_names_of(directory.path(), &[]);
+    let watch_registry = watch::create_watch_registry_with_limit(128);
+    let (commits_ended_sender, _commits_ended_receiver) = mpsc::channel();
+    let write_context = create_write_context(None, commits_ended_sender);
+    let first_server = create_call_server(&watch_registry, &write_context);
+    let second_server = create_call_server(&watch_registry, &write_context);
+    let (first_client, first_thread) = start_watch_stream(&first_server);
+    let (mut second_client, second_thread) = start_watch_stream(&second_server);
+    let first_number =
+        list_folder_watch_number(&first_server, &folder_names).expect("the first number");
+    let second_number =
+        list_folder_watch_number(&second_server, &folder_names).expect("the second number");
+    watch_registry.remove_folder_watch(&first_server, &folder_names, Some(first_number));
+    assert_eq!(
+        watch_registry
+            .inner
+            .lock()
+            .expect("the registry lock")
+            .state
+            .folder_watch_by_folder_names
+            .len(),
+        1
+    );
+    std::fs::write(directory.path().join("kept.txt"), b"x").expect("the file writes");
+    let record = read_watch_record_until(
+        &mut second_client,
+        "the change on the newer watch",
+        |record| matches!(record, FileServiceWatchRecord::EntryChanged { entry_name, .. } if entry_name == "kept.txt"),
+    );
+    match record {
+        FileServiceWatchRecord::EntryChanged {
+            watch_number,
+            folder_path_names,
+            entry_name,
+            change_kind,
+            ..
+        } => {
+            assert_eq!(watch_number, second_number);
+            assert_eq!(folder_path_names, folder_names);
+            assert_eq!(entry_name, "kept.txt");
+            assert_eq!(change_kind, EntryChangeKind::Created);
+        }
+        other_record => panic!("the record is {other_record:?}"),
+    }
+    let _ = first_client.shutdown_write();
+    drop(first_client);
+    first_thread.join().expect("the first stream ends");
+    let _ = second_client.shutdown_write();
+    drop(second_client);
+    second_thread.join().expect("the second stream ends");
+}
+
+#[test]
+fn a_full_raw_event_queue_marks_every_connection_lost() {
+    let registry = watch::create_watch_registry_with_limit(4);
+    let connection = registry.register_connection();
+    let (raw_sender, _raw_receiver) =
+        std::sync::mpsc::sync_channel::<notify::Result<notify::Event>>(2);
+    let overflow_flag = std::sync::atomic::AtomicBool::new(false);
+    for _event_index in 0..3 {
+        enqueue_raw_event(
+            &raw_sender,
+            &overflow_flag,
+            Ok(notify::Event::new(notify::EventKind::Other)),
+        );
+    }
+    assert!(overflow_flag.load(std::sync::atomic::Ordering::SeqCst));
+    insert_connection_queue(&registry, &connection);
+    assert!(!connection.change_queue.lock_queue().has_lost_changes);
+    assert!(registry.handle_raw_event_queue_overflow(&overflow_flag));
+    assert!(connection.change_queue.lock_queue().has_lost_changes);
+}
+
+#[test]
+fn a_listing_right_after_the_watch_stream_opens_gets_a_watch_number() {
+    let directory = TempDir::new().expect("the directory makes");
+    let folder_names = path_names_of(directory.path(), &[]);
+    let server = create_watch_test_server(128);
+    use std::io::Read;
+    let (mut watch_client, server_end) = connected_pair();
+    watch_client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout sets");
+    let handler = super::super::call_stream_handler_for(&server);
+    let is_stream_served = handler(
+        server_end,
+        koshi_ipc::file_service::FileServiceStreamKind::Watch,
+    );
+    assert!(is_stream_served);
+    let watch_number = list_folder_watch_number(&server, &folder_names);
+    assert_eq!(watch_number, Some(1));
+    let _ = watch_client.shutdown_write();
+    let mut discard_buffer = [0u8; 64];
+    loop {
+        match watch_client.read(&mut discard_buffer) {
+            Ok(0) => break,
+            Ok(_read_byte_count) => {}
+            Err(read_error) => panic!("the watch stream reads to its end: {read_error}"),
+        }
+    }
+    assert_eq!(
+        server
+            .connection_watch_slot
+            .lock()
+            .expect("the slot lock")
+            .as_ref()
+            .map(|connection_watches| connection_watches.connection_number),
+        None
     );
 }

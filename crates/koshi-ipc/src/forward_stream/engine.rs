@@ -191,12 +191,16 @@ pub enum PrepareResumeError {
 /// engine's connect workers run.
 pub type ConnectStreamEndFunction = fn(&ForwardConnectEnd) -> Result<StreamSocket, StreamRefusal>;
 
-/// Serves one call stream on its own thread, over the socket end the
-/// engine's pair made for it. The handler receives the stream kind:
+/// Serves one call stream, over the socket end the engine's pair
+/// made for it. The handler receives the stream kind:
 /// [`FileServiceStreamKind::Call`] for a call stream and
 /// [`FileServiceStreamKind::Watch`] for the watch stream. Dropping
-/// the socket ends the stream.
-pub type CallStreamHandler = Arc<dyn Fn(StreamSocket, FileServiceStreamKind) + Send + Sync>;
+/// the socket ends the stream. The engine calls the handler on its
+/// connect worker before it queues `StreamOpened`. The handler
+/// returns promptly and spawns its own thread for long work. The
+/// handler answers `true` when it took the stream; `false` refuses
+/// the stream.
+pub type CallStreamHandler = Arc<dyn Fn(StreamSocket, FileServiceStreamKind) -> bool + Send + Sync>;
 
 /// What the streams a peer opens connect to on this machine. One field
 /// stands in the table from construction. No frame changes it.
@@ -2265,15 +2269,11 @@ fn run_connect_worker(shared_table: SharedStreamTable) {
             QueuedConnect::Call(Some(call_stream_handler), stream_kind) => {
                 let is_served = match create_stream_socket_pair() {
                     Ok((engine_end, handler_end)) => {
-                        let spawn_result = std::thread::Builder::new()
-                            .name("koshi-file-service-call".to_string())
-                            .spawn(move || call_stream_handler(handler_end, stream_kind));
-                        match spawn_result {
-                            Ok(_) => {
-                                engine.set_stream_socket(stream_id, engine_end);
-                                true
-                            }
-                            Err(_) => false,
+                        if call_stream_handler(handler_end, stream_kind) {
+                            engine.set_stream_socket(stream_id, engine_end);
+                            true
+                        } else {
+                            false
                         }
                     }
                     Err(_) => false,
