@@ -1,6 +1,6 @@
 //! Tests for the file service write journal and its replay.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
@@ -15,21 +15,48 @@ fn stat_of(path_names: &[String]) -> EntryStat {
     find_entry_in_change_folder(&change_folder, entry_name).expect("the entry stats")
 }
 
+/// The old and the new shape of one in-place commit in a test record.
+struct InPlaceShape {
+    old_file_length_bytes: u64,
+    file_length_bytes: u64,
+    written_ranges: Vec<WrittenRange>,
+    backed_up_ranges: Vec<WrittenRange>,
+}
+
 /// One in-place record for the entry at `path_names`.
 fn writing_in_place_step(
     path_names: &[String],
     base_version: &str,
-    old_file_length_bytes: u64,
-    backed_up_ranges: Vec<WrittenRange>,
+    in_place_shape: InPlaceShape,
 ) -> JournaledWriteStep {
     let target_stat = stat_of(path_names);
     JournaledWriteStep::WritingInPlace {
         target_path_names: path_names.to_vec(),
-        target_file_number: target_stat.file_number.clone(),
-        target_birth_time: target_stat.birth_time,
+        target_identity: RecordedFileIdentity::from_entry_stat(&target_stat),
         base_version: base_version.to_string(),
-        old_file_length_bytes,
-        backed_up_ranges,
+        old_file_length_bytes: in_place_shape.old_file_length_bytes,
+        file_length_bytes: in_place_shape.file_length_bytes,
+        written_ranges: in_place_shape.written_ranges,
+        backed_up_ranges: in_place_shape.backed_up_ranges,
+    }
+}
+
+/// A 10-byte file that keeps its length, written and backed up at
+/// (0, 4).
+fn same_length_shape_writing_first_four_bytes() -> InPlaceShape {
+    InPlaceShape {
+        old_file_length_bytes: 10,
+        file_length_bytes: 10,
+        written_ranges: vec![range_at(0, 4)],
+        backed_up_ranges: vec![range_at(0, 4)],
+    }
+}
+
+/// One range of `byte_count` bytes at `start_offset_byte_count`.
+fn range_at(start_offset_byte_count: u64, byte_count: u64) -> WrittenRange {
+    WrittenRange {
+        start_offset_byte_count,
+        byte_count,
     }
 }
 
@@ -42,8 +69,7 @@ fn renaming_by_link_step(
     JournaledWriteStep::RenamingByLink {
         from_path_names: from_path_names.to_vec(),
         to_path_names: to_path_names.to_vec(),
-        source_file_number: source_stat.file_number.clone(),
-        source_birth_time: source_stat.birth_time,
+        source_identity: RecordedFileIdentity::from_entry_stat(&source_stat),
     }
 }
 
@@ -60,19 +86,20 @@ fn an_in_place_record_restores_the_old_bytes_and_the_old_length_when_growing() {
     std::fs::write(&file_path, b"WXYZefghijZZZZ").expect("the half-written file writes");
     let journal = open_test_journal(state_directory.path());
     let write_id = journal.create_write_id().expect("the id makes");
-    let backup_path = journal.resolve_backup_path(&write_id);
-    std::fs::write(&backup_path, b"abcd").expect("the backup writes");
+    let staging_path = journal.resolve_staging_path(&write_id);
+    std::fs::write(&staging_path, b"WXYZZZZZabcd").expect("the staging writes");
     journal
         .record_write_step(
             &write_id,
             &writing_in_place_step(
                 &path_names_of(&file_path, &[]),
                 "stale-base-version",
-                10,
-                vec![WrittenRange {
-                    start_offset_byte_count: 0,
-                    byte_count: 4,
-                }],
+                InPlaceShape {
+                    old_file_length_bytes: 10,
+                    file_length_bytes: 14,
+                    written_ranges: vec![range_at(0, 4), range_at(10, 4)],
+                    backed_up_ranges: vec![range_at(0, 4)],
+                },
             ),
         )
         .expect("the record writes");
@@ -82,7 +109,7 @@ fn an_in_place_record_restores_the_old_bytes_and_the_old_length_when_growing() {
         std::fs::read(&file_path).expect("the file reads"),
         b"abcdefghij"
     );
-    assert!(!backup_path.exists());
+    assert!(!staging_path.exists());
     assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
 }
 
@@ -94,19 +121,19 @@ fn an_in_place_record_restores_the_old_bytes_when_shrinking() {
     std::fs::write(&file_path, b"abcd").expect("the half-written file writes");
     let journal = open_test_journal(state_directory.path());
     let write_id = journal.create_write_id().expect("the id makes");
-    let backup_path = journal.resolve_backup_path(&write_id);
-    std::fs::write(&backup_path, b"efghij").expect("the backup writes");
+    std::fs::write(journal.resolve_staging_path(&write_id), b"efghij").expect("the staging writes");
     journal
         .record_write_step(
             &write_id,
             &writing_in_place_step(
                 &path_names_of(&file_path, &[]),
                 "stale-base-version",
-                10,
-                vec![WrittenRange {
-                    start_offset_byte_count: 4,
-                    byte_count: 6,
-                }],
+                InPlaceShape {
+                    old_file_length_bytes: 10,
+                    file_length_bytes: 4,
+                    written_ranges: Vec::new(),
+                    backed_up_ranges: vec![range_at(4, 6)],
+                },
             ),
         )
         .expect("the record writes");
@@ -126,21 +153,23 @@ fn replay_discards_a_record_whose_file_was_replaced() {
     std::fs::write(&file_path, b"old-bytes!").expect("the fixture writes");
     let journal = open_test_journal(state_directory.path());
     let write_id = journal.create_write_id().expect("the id makes");
-    let backup_path = journal.resolve_backup_path(&write_id);
-    std::fs::write(&backup_path, b"old-").expect("the backup writes");
+    let staging_path = journal.resolve_staging_path(&write_id);
+    std::fs::write(&staging_path, b"WXYZold-").expect("the staging writes");
     journal
         .record_write_step(
             &write_id,
             &JournaledWriteStep::WritingInPlace {
                 target_path_names: path_names_of(&file_path, &[]),
-                target_file_number: "0".to_string(),
-                target_birth_time: None,
+                target_identity: RecordedFileIdentity {
+                    volume_number: "0".to_string(),
+                    file_number: "0".to_string(),
+                    birth_time: None,
+                },
                 base_version: "stale-base-version".to_string(),
                 old_file_length_bytes: 10,
-                backed_up_ranges: vec![WrittenRange {
-                    start_offset_byte_count: 0,
-                    byte_count: 4,
-                }],
+                file_length_bytes: 10,
+                written_ranges: vec![range_at(0, 4)],
+                backed_up_ranges: vec![range_at(0, 4)],
             },
         )
         .expect("the record writes");
@@ -151,21 +180,24 @@ fn replay_discards_a_record_whose_file_was_replaced() {
         std::fs::read(&file_path).expect("the file reads"),
         b"old-bytes!"
     );
-    assert!(!backup_path.exists());
+    assert!(!staging_path.exists());
     assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
 }
 
 #[test]
-fn replay_sweeps_staging_files_and_orphan_backups() {
+fn replay_sweeps_orphan_staging_files_and_atomic_write_leftovers() {
     let state_directory = TempDir::new().expect("the state makes");
     let journal = open_test_journal(state_directory.path());
     std::fs::write(journal.resolve_staging_path("aaaaaaaaaaaaaaaa"), b"x")
         .expect("the staging writes");
-    std::fs::write(journal.resolve_backup_path("bbbbbbbbbbbbbbbb"), b"x")
-        .expect("the backup writes");
+    std::fs::write(journal.journal_folder().join(".tmp-bbbbbbbbbbbbbbbb"), b"x")
+        .expect("the atomic-write leftover writes");
     let _counts = journal.replay_write_journal();
     assert!(!journal.resolve_staging_path("aaaaaaaaaaaaaaaa").exists());
-    assert!(!journal.resolve_backup_path("bbbbbbbbbbbbbbbb").exists());
+    assert!(!journal
+        .journal_folder()
+        .join(".tmp-bbbbbbbbbbbbbbbb")
+        .exists());
 }
 
 #[test]
@@ -191,14 +223,16 @@ fn a_record_reads_back_equal_and_writes_mode_0600_on_unix() {
             "user".to_string(),
             "notes.txt".to_string(),
         ],
-        target_file_number: "2".to_string(),
-        target_birth_time: Some((3, 4)),
+        target_identity: RecordedFileIdentity {
+            volume_number: "1".to_string(),
+            file_number: "2".to_string(),
+            birth_time: Some((3, 4)),
+        },
         base_version: "unix:1:2:-:0:0:0:0:10".to_string(),
         old_file_length_bytes: 10,
-        backed_up_ranges: vec![WrittenRange {
-            start_offset_byte_count: 0,
-            byte_count: 4,
-        }],
+        file_length_bytes: 10,
+        written_ranges: vec![range_at(0, 4)],
+        backed_up_ranges: vec![range_at(0, 4)],
     };
     journal
         .record_write_step(write_id, &step)
@@ -229,19 +263,15 @@ fn a_record_with_a_missing_target_folder_is_deferred_then_restored_when_the_fold
     std::fs::write(&file_path, b"WXYZefghij").expect("the half-written file writes");
     let journal = open_test_journal(state_directory.path());
     let write_id = journal.create_write_id().expect("the id makes");
-    let backup_path = journal.resolve_backup_path(&write_id);
-    std::fs::write(&backup_path, b"abcd").expect("the backup writes");
+    let staging_path = journal.resolve_staging_path(&write_id);
+    std::fs::write(&staging_path, b"WXYZabcd").expect("the staging writes");
     journal
         .record_write_step(
             &write_id,
             &writing_in_place_step(
                 &path_names_of(&file_path, &[]),
                 "stale-base-version",
-                10,
-                vec![WrittenRange {
-                    start_offset_byte_count: 0,
-                    byte_count: 4,
-                }],
+                same_length_shape_writing_first_four_bytes(),
             ),
         )
         .expect("the record writes");
@@ -251,7 +281,7 @@ fn a_record_with_a_missing_target_folder_is_deferred_then_restored_when_the_fold
     assert_eq!(first_counts.deferred_record_count, 1);
     assert_eq!(first_counts.restored_write_count, 0);
     assert!(resolve_record_path(journal.journal_folder(), &write_id).exists());
-    assert!(backup_path.exists());
+    assert!(staging_path.exists());
     std::fs::rename(&away_folder, &subfolder).expect("the subfolder returns");
     let second_counts = journal.replay_write_journal();
     assert_eq!(second_counts.restored_write_count, 1);
@@ -261,21 +291,21 @@ fn a_record_with_a_missing_target_folder_is_deferred_then_restored_when_the_fold
         b"abcdefghij"
     );
     assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
-    assert!(!backup_path.exists());
+    assert!(!staging_path.exists());
 }
 
 #[test]
-fn an_unreadable_record_keeps_the_backup_of_its_write_id() {
+fn an_unreadable_record_keeps_the_staging_file_of_its_write_id() {
     let state_directory = TempDir::new().expect("the state makes");
     let journal = open_test_journal(state_directory.path());
     let record_path = resolve_record_path(journal.journal_folder(), "eeeeeeeeeeeeeeee");
     std::fs::write(&record_path, b"not json").expect("the bad record writes");
-    let backup_path = journal.resolve_backup_path("eeeeeeeeeeeeeeee");
-    std::fs::write(&backup_path, b"old-bytes").expect("the backup writes");
+    let staging_path = journal.resolve_staging_path("eeeeeeeeeeeeeeee");
+    std::fs::write(&staging_path, b"old-bytes").expect("the staging writes");
     let counts = journal.replay_write_journal();
     assert_eq!(counts.kept_unreadable_record_count, 1);
     assert_eq!(
-        std::fs::read(&backup_path).expect("the backup reads"),
+        std::fs::read(&staging_path).expect("the staging reads"),
         b"old-bytes"
     );
 }
@@ -319,19 +349,15 @@ fn a_journal_held_by_a_running_router_is_not_replayed_and_an_abandoned_one_is() 
         second_journal.journal_folder()
     );
     let write_id = first_journal.create_write_id().expect("the id makes");
-    let backup_path = first_journal.resolve_backup_path(&write_id);
-    std::fs::write(&backup_path, b"abcd").expect("the backup writes");
+    let staging_path = first_journal.resolve_staging_path(&write_id);
+    std::fs::write(&staging_path, b"WXYZabcd").expect("the staging writes");
     first_journal
         .record_write_step(
             &write_id,
             &writing_in_place_step(
                 &path_names_of(&file_path, &[]),
                 "stale-base-version",
-                10,
-                vec![WrittenRange {
-                    start_offset_byte_count: 0,
-                    byte_count: 4,
-                }],
+                same_length_shape_writing_first_four_bytes(),
             ),
         )
         .expect("the record writes");
@@ -345,7 +371,7 @@ fn a_journal_held_by_a_running_router_is_not_replayed_and_an_abandoned_one_is() 
     drop(first_journal);
     let abandoned_counts = second_journal.replay_write_journal();
     assert_eq!(abandoned_counts.restored_write_count, 1);
-    assert!(!backup_path.exists());
+    assert!(!staging_path.exists());
     assert!(!first_record_path.exists());
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
@@ -444,8 +470,8 @@ fn replay_drops_a_record_whose_file_never_changed() {
     std::fs::write(&file_path, b"abcdefghij").expect("the fixture writes");
     let journal = open_test_journal(state_directory.path());
     let write_id = journal.create_write_id().expect("the id makes");
-    let backup_path = journal.resolve_backup_path(&write_id);
-    std::fs::write(&backup_path, b"abcd").expect("the backup writes");
+    let staging_path = journal.resolve_staging_path(&write_id);
+    std::fs::write(&staging_path, b"WXYZabcd").expect("the staging writes");
     let current_version = stat_of(&path_names_of(&file_path, &[])).file_version;
     journal
         .record_write_step(
@@ -453,11 +479,7 @@ fn replay_drops_a_record_whose_file_never_changed() {
             &writing_in_place_step(
                 &path_names_of(&file_path, &[]),
                 &current_version,
-                10,
-                vec![WrittenRange {
-                    start_offset_byte_count: 0,
-                    byte_count: 4,
-                }],
+                same_length_shape_writing_first_four_bytes(),
             ),
         )
         .expect("the record writes");
@@ -468,6 +490,216 @@ fn replay_drops_a_record_whose_file_never_changed() {
         std::fs::read(&file_path).expect("the file reads"),
         b"abcdefghij"
     );
-    assert!(!backup_path.exists());
+    assert!(!staging_path.exists());
     assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
+}
+
+/// Record one in-place write of the first four bytes of the 10-byte
+/// file at `file_path`, with `staging_bytes` as its staging file.
+fn record_first_four_bytes_write(
+    journal: &WriteJournal,
+    file_path: &Path,
+    staging_bytes: &[u8],
+) -> String {
+    let write_id = journal.create_write_id().expect("the id makes");
+    std::fs::write(journal.resolve_staging_path(&write_id), staging_bytes)
+        .expect("the staging writes");
+    journal
+        .record_write_step(
+            &write_id,
+            &writing_in_place_step(
+                &path_names_of(file_path, &[]),
+                "stale-base-version",
+                same_length_shape_writing_first_four_bytes(),
+            ),
+        )
+        .expect("the record writes");
+    write_id
+}
+
+#[test]
+fn replay_restores_a_target_holding_part_of_the_written_bytes() {
+    let state_directory = TempDir::new().expect("the state makes");
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"WXcdefghij").expect("the half-written file writes");
+    let journal = open_test_journal(state_directory.path());
+    let write_id = record_first_four_bytes_write(&journal, &file_path, b"WXYZabcd");
+    let counts = journal.replay_write_journal();
+    assert_eq!(counts.restored_write_count, 1);
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"abcdefghij"
+    );
+    assert!(!journal.resolve_staging_path(&write_id).exists());
+}
+
+#[test]
+fn replay_keeps_a_target_another_program_changed_inside_a_written_range() {
+    let state_directory = TempDir::new().expect("the state makes");
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"QQcdefghij").expect("the edited file writes");
+    let journal = open_test_journal(state_directory.path());
+    let write_id = record_first_four_bytes_write(&journal, &file_path, b"WXYZabcd");
+    let counts = journal.replay_write_journal();
+    assert_eq!(counts.restored_write_count, 0);
+    assert_eq!(counts.discarded_record_count, 1);
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"QQcdefghij"
+    );
+    assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
+    assert!(!journal.resolve_staging_path(&write_id).exists());
+}
+
+#[test]
+fn replay_keeps_a_target_whose_length_lies_outside_the_old_and_the_new_length() {
+    let state_directory = TempDir::new().expect("the state makes");
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"WXYZefghijKL").expect("the grown file writes");
+    let journal = open_test_journal(state_directory.path());
+    record_first_four_bytes_write(&journal, &file_path, b"WXYZabcd");
+    let counts = journal.replay_write_journal();
+    assert_eq!(counts.discarded_record_count, 1);
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"WXYZefghijKL"
+    );
+}
+
+#[test]
+fn replay_keeps_a_target_on_another_volume_when_the_record_has_no_birth_time() {
+    let state_directory = TempDir::new().expect("the state makes");
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"WXYZefghij").expect("the half-written file writes");
+    let path_names = path_names_of(&file_path, &[]);
+    let journal = open_test_journal(state_directory.path());
+    let write_id = journal.create_write_id().expect("the id makes");
+    std::fs::write(journal.resolve_staging_path(&write_id), b"WXYZabcd")
+        .expect("the staging writes");
+    let in_place_shape = same_length_shape_writing_first_four_bytes();
+    journal
+        .record_write_step(
+            &write_id,
+            &JournaledWriteStep::WritingInPlace {
+                target_path_names: path_names.clone(),
+                target_identity: RecordedFileIdentity {
+                    volume_number: "another-volume".to_string(),
+                    file_number: stat_of(&path_names).file_number,
+                    birth_time: None,
+                },
+                base_version: "stale-base-version".to_string(),
+                old_file_length_bytes: in_place_shape.old_file_length_bytes,
+                file_length_bytes: in_place_shape.file_length_bytes,
+                written_ranges: in_place_shape.written_ranges,
+                backed_up_ranges: in_place_shape.backed_up_ranges,
+            },
+        )
+        .expect("the record writes");
+    let counts = journal.replay_write_journal();
+    assert_eq!(counts.discarded_record_count, 1);
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"WXYZefghij"
+    );
+}
+
+#[test]
+fn replay_defers_a_record_whose_staging_file_lacks_the_old_bytes() {
+    let state_directory = TempDir::new().expect("the state makes");
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"WXYZefghij").expect("the half-written file writes");
+    let journal = open_test_journal(state_directory.path());
+    let write_id = record_first_four_bytes_write(&journal, &file_path, b"WXYZ");
+    let counts = journal.replay_write_journal();
+    assert_eq!(counts.deferred_record_count, 1);
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"WXYZefghij"
+    );
+    assert!(resolve_record_path(journal.journal_folder(), &write_id).exists());
+    assert!(journal.resolve_staging_path(&write_id).exists());
+}
+
+#[test]
+fn replay_discards_a_record_whose_staging_file_is_missing() {
+    let state_directory = TempDir::new().expect("the state makes");
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"WXYZefghij").expect("the half-written file writes");
+    let journal = open_test_journal(state_directory.path());
+    let write_id = record_first_four_bytes_write(&journal, &file_path, b"WXYZabcd");
+    std::fs::remove_file(journal.resolve_staging_path(&write_id)).expect("the staging goes");
+    let counts = journal.replay_write_journal();
+    assert_eq!(counts.discarded_record_count, 1);
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"WXYZefghij"
+    );
+}
+
+#[test]
+fn a_deferred_record_of_an_abandoned_journal_moves_into_the_replaying_journal_folder() {
+    let state_directory = TempDir::new().expect("the state makes");
+    let directory = TempDir::new().expect("the directory makes");
+    let subfolder = directory.path().join("sub");
+    std::fs::create_dir(&subfolder).expect("the subfolder makes");
+    let file_path = subfolder.join("notes.txt");
+    std::fs::write(&file_path, b"WXYZefghij").expect("the half-written file writes");
+    let first_journal = WriteJournal::open_write_journal(
+        state_directory.path(),
+        &state_directory.path().join("run-first"),
+    )
+    .expect("the first journal opens");
+    let write_id = record_first_four_bytes_write(&first_journal, &file_path, b"WXYZabcd");
+    let first_folder = first_journal.journal_folder().to_path_buf();
+    drop(first_journal);
+    let away_folder = directory.path().join("sub-away");
+    std::fs::rename(&subfolder, &away_folder).expect("the subfolder moves away");
+    let second_journal = WriteJournal::open_write_journal(
+        state_directory.path(),
+        &state_directory.path().join("run-second"),
+    )
+    .expect("the second journal opens");
+    let deferred_counts = second_journal.replay_write_journal();
+    assert_eq!(deferred_counts.deferred_record_count, 1);
+    let moved_record_path = resolve_record_path(second_journal.journal_folder(), &write_id);
+    assert_eq!(
+        second_journal
+            .deferred_restore_holds()
+            .into_iter()
+            .map(|deferred_hold| deferred_hold.record_path)
+            .collect::<Vec<PathBuf>>(),
+        vec![moved_record_path.clone()]
+    );
+    assert!(moved_record_path.exists());
+    assert!(second_journal.resolve_staging_path(&write_id).exists());
+    assert!(!resolve_record_path(&first_folder, &write_id).exists());
+    assert!(!first_folder.join(format!("{write_id}.staging")).exists());
+    std::fs::rename(&away_folder, &subfolder).expect("the subfolder returns");
+    assert_eq!(
+        second_journal.replay_record_file(&moved_record_path),
+        ReplayOutcome::Restored
+    );
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"abcdefghij"
+    );
+    assert!(!moved_record_path.exists());
+    assert!(!second_journal.resolve_staging_path(&write_id).exists());
+}
+
+#[test]
+fn replaying_a_record_that_no_longer_stands_answers_discarded() {
+    let state_directory = TempDir::new().expect("the state makes");
+    let journal = open_test_journal(state_directory.path());
+    let missing_record_path = resolve_record_path(journal.journal_folder(), "ffffffffffffffff");
+    assert_eq!(
+        journal.replay_record_file(&missing_record_path),
+        ReplayOutcome::Discarded
+    );
 }

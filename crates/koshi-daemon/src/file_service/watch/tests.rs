@@ -402,9 +402,9 @@ fn insert_connection_queue(
     registry: &FileServiceWatchRegistry,
     connection_watches: &ConnectionWatches,
 ) {
-    let mut inner = registry.lock_inner();
+    let mut locked_registry = registry.lock_registry();
     assert!(FileServiceWatchRegistry::ensure_connection_queue_locked(
-        &mut inner.state,
+        &mut locked_registry.registry_state,
         connection_watches.connection_number,
         &connection_watches.change_queue,
     ));
@@ -438,14 +438,32 @@ fn when_the_watch_stream_ends_every_watch_leaves_the_registry() {
     let _ = watch_client.shutdown_write();
     drop(watch_client);
     watch_thread.join().expect("the watch stream ends");
-    let inner = server
+    let locked_registry = server
         .watch_registry
-        .inner
+        .locked_registry
         .lock()
         .expect("the registry lock");
-    assert_eq!(inner.state.folder_watch_by_folder_names.len(), 0);
-    assert_eq!(inner.state.folder_names_by_watch_path.len(), 0);
-    assert_eq!(inner.state.change_queue_by_connection_number.len(), 0);
+    assert_eq!(
+        locked_registry
+            .registry_state
+            .folder_watch_by_folder_names
+            .len(),
+        0
+    );
+    assert_eq!(
+        locked_registry
+            .registry_state
+            .folder_names_by_watch_path
+            .len(),
+        0
+    );
+    assert_eq!(
+        locked_registry
+            .registry_state
+            .change_queue_by_connection_number
+            .len(),
+        0
+    );
 }
 
 #[test]
@@ -602,10 +620,10 @@ fn two_connections_that_watch_one_folder_share_one_system_watch_with_two_numbers
     assert_ne!(first_number, second_number);
     assert_eq!(
         watch_registry
-            .inner
+            .locked_registry
             .lock()
             .expect("the registry lock")
-            .state
+            .registry_state
             .folder_watch_by_folder_names
             .len(),
         1
@@ -630,10 +648,10 @@ fn two_connections_that_watch_one_folder_share_one_system_watch_with_two_numbers
     first_thread.join().expect("the first stream ends");
     assert_eq!(
         watch_registry
-            .inner
+            .locked_registry
             .lock()
             .expect("the registry lock")
-            .state
+            .registry_state
             .folder_watch_by_folder_names
             .len(),
         1
@@ -643,10 +661,10 @@ fn two_connections_that_watch_one_folder_share_one_system_watch_with_two_numbers
     second_thread.join().expect("the second stream ends");
     assert_eq!(
         watch_registry
-            .inner
+            .locked_registry
             .lock()
             .expect("the registry lock")
-            .state
+            .registry_state
             .folder_watch_by_folder_names
             .len(),
         0
@@ -781,7 +799,7 @@ fn an_ended_connection_gets_no_new_subscription() {
 #[test]
 fn a_watch_stream_registers_while_a_listing_holds_the_registry_lock() {
     let server = create_watch_test_server(128);
-    let registry_lock_guard = server.watch_registry.lock_inner();
+    let registry_lock_guard = server.watch_registry.lock_registry();
     let (registration_sender, registration_receiver) = mpsc::channel();
     let registering_server = Arc::clone(&server);
     let registration_thread = std::thread::spawn(move || {
@@ -818,10 +836,10 @@ fn unwatching_an_old_watch_keeps_a_newer_watch_of_the_same_folder() {
     watch_registry.remove_folder_watch(&first_server, &folder_names, Some(first_number));
     assert_eq!(
         watch_registry
-            .inner
+            .locked_registry
             .lock()
             .expect("the registry lock")
-            .state
+            .registry_state
             .folder_watch_by_folder_names
             .len(),
         1

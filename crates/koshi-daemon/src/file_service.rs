@@ -155,8 +155,11 @@ impl Read for CallRecordReader<'_> {
 /// [`MAX_CALL_RECORD_BYTE_COUNT`] and
 /// [`CALL_RECORD_READ_TIMEOUT_DURATION`]. A record past the cap or past
 /// the deadline ends the stream with no answer. Every exit shuts the
-/// write half down. The stream engine refuses an open over the
-/// running-call count before any handler thread starts.
+/// write half down. After the answer, the stream reads and drops
+/// incoming bytes until the client ends its write direction: at most
+/// the range byte count the call announces, each read under
+/// [`CALL_RECORD_READ_TIMEOUT_DURATION`]. The stream engine refuses an
+/// open over the running-call count before any handler thread starts.
 pub(crate) fn serve_one_call(server: &Arc<FileServiceCallServer>, mut stream_socket: StreamSocket) {
     let mut call_reader = CallRecordReader {
         stream_socket: &mut stream_socket,
@@ -175,6 +178,51 @@ pub(crate) fn serve_one_call(server: &Arc<FileServiceCallServer>, mut stream_soc
             write_file_service_record(&mut stream_socket, &FileServiceAnswer::Refused { refusal });
     }
     let _ = stream_socket.shutdown_write();
+    drain_unread_call_bytes(
+        &mut stream_socket,
+        compute_announced_range_byte_count(&call),
+    );
+}
+
+/// The range byte count one call announces after its record: the sum
+/// of the written range lengths of a `WriteSessionFile` call, 0 for
+/// every other call.
+fn compute_announced_range_byte_count(call: &FileServiceCall) -> u64 {
+    match call {
+        FileServiceCall::WriteSessionFile { written_ranges, .. } => written_ranges
+            .iter()
+            .fold(0, |byte_count: u64, written_range| {
+                byte_count.saturating_add(written_range.byte_count)
+            }),
+        _ => 0,
+    }
+}
+
+/// Read and drop incoming bytes until the client ends its write
+/// direction, a read fails or waits past
+/// [`CALL_RECORD_READ_TIMEOUT_DURATION`], or more than
+/// `announced_byte_count` bytes arrive. Reads nothing when
+/// `announced_byte_count` is 0.
+fn drain_unread_call_bytes(stream_socket: &mut StreamSocket, announced_byte_count: u64) {
+    if announced_byte_count == 0 {
+        return;
+    }
+    if stream_socket
+        .set_read_timeout(Some(CALL_RECORD_READ_TIMEOUT_DURATION))
+        .is_err()
+    {
+        return;
+    }
+    let mut dropped_bytes = vec![0u8; 64 * 1024];
+    let mut dropped_byte_count: u64 = 0;
+    while dropped_byte_count <= announced_byte_count {
+        match stream_socket.read(&mut dropped_bytes) {
+            Ok(0) => return,
+            Ok(read_byte_count) => dropped_byte_count += read_byte_count as u64,
+            Err(read_error) if read_error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 /// Dispatch one call. `Ok` means the answer records stand written.
@@ -242,17 +290,17 @@ fn dispatch_call(
                 written_ranges,
                 stream_socket,
             );
-            match write_outcome.outcome {
-                write::CallServeOutcome::Answered(answer) => {
-                    let write_result = write_answer(stream_socket, &answer);
-                    if let Some(backup_path) = &write_outcome.backup_path_to_delete_after_answer {
-                        let _ = std::fs::remove_file(backup_path);
-                    }
-                    write_result
+            let write_result = match write_outcome.outcome {
+                write::CallServeOutcome::Answered(answer) => write_answer(stream_socket, &answer),
+                write::CallServeOutcome::Refused(refusal) => {
+                    write_answer(stream_socket, &FileServiceAnswer::Refused { refusal })
                 }
-                write::CallServeOutcome::Refused(refusal) => Err(refusal),
                 write::CallServeOutcome::StreamEnded => Ok(()),
+            };
+            if let Some(staging_path) = &write_outcome.staging_path_to_delete_after_answer {
+                let _ = std::fs::remove_file(staging_path);
             }
+            write_result
         }
         FileServiceCall::CreateFile { path_names } => serve_name_change_outcome(
             write::serve_create_file_call(&server.write_context, path_names),
@@ -1401,6 +1449,7 @@ pub(crate) struct EntryStat {
     modified_time_unix_ns: u64,
     file_version: String,
     identity_key: String,
+    volume_number: String,
     file_number: String,
     birth_time: Option<(i64, u32)>,
 }
@@ -1492,6 +1541,7 @@ fn entry_stat_from_unix_stat(unix_entry_stat: &UnixEntryStat) -> EntryStat {
             "{}:{}:{birth_time_text}",
             unix_entry_stat.device_number, unix_entry_stat.file_number
         ),
+        volume_number: unix_entry_stat.device_number.to_string(),
         file_number: unix_entry_stat.file_number.to_string(),
         birth_time: unix_entry_stat.birth_time,
     }
@@ -1623,6 +1673,7 @@ fn windows_entry_stat_of_file(opened_file: &File) -> Result<EntryStat, FileServi
             "{}:{file_id_hex}:{birth_time_text}",
             file_identity.volume_serial_number
         ),
+        volume_number: file_identity.volume_serial_number.to_string(),
         file_number: file_id_hex,
         birth_time,
     })

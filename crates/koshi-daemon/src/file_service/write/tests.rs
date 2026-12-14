@@ -856,16 +856,27 @@ fn a_commit_permit_holder_makes_a_second_commit_on_the_same_identity_wait_then_a
     );
 }
 
-/// One held restore: a journal record whose backup file is missing,
-/// replayed once at start and deferred, with its hold seeded in the
-/// write context.
+/// One held restore: a journal record whose staging file holds no old
+/// bytes, replayed once at start and deferred, with its hold seeded in
+/// the write context.
 struct HeldRestoreFixture {
     test_server: WriteTestServer,
     _directory: TempDir,
     file_path: PathBuf,
-    backup_path: PathBuf,
+    staging_path: PathBuf,
     record_path: PathBuf,
     half_written_version: String,
+}
+
+/// Append the old bytes `abcd` of the backed-up range (0, 4) to the
+/// staging file of a held restore fixture.
+fn append_backup_to_staging_file(staging_path: &Path) {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(staging_path)
+        .and_then(|mut staging_file| staging_file.write_all(b"abcd"))
+        .expect("the backup writes");
 }
 
 fn create_held_restore_fixture() -> HeldRestoreFixture {
@@ -885,19 +896,32 @@ fn create_held_restore_fixture() -> HeldRestoreFixture {
         find_entry_in_change_folder(&change_folder, entry_name).expect("the entry stats");
     let half_written_version = entry_stat.file_version.clone();
     let write_id = write_journal.create_write_id().expect("the id makes");
-    let backup_path = write_journal.resolve_backup_path(&write_id);
+    let staging_path = write_journal.resolve_staging_path(&write_id);
     let record_path = write_journal
         .journal_folder()
         .join(format!("{write_id}.journal"));
+    std::fs::write(&staging_path, b"WXYZZZ").expect("the staging writes");
     write_journal
         .record_write_step(
             &write_id,
             &super::super::write_journal::JournaledWriteStep::WritingInPlace {
                 target_path_names: path_names.clone(),
-                target_file_number: entry_stat.file_number.clone(),
-                target_birth_time: entry_stat.birth_time,
+                target_identity: super::super::write_journal::RecordedFileIdentity::from_entry_stat(
+                    &entry_stat,
+                ),
                 base_version: "stale-base-version".to_string(),
                 old_file_length_bytes: 10,
+                file_length_bytes: 12,
+                written_ranges: vec![
+                    WrittenRange {
+                        start_offset_byte_count: 0,
+                        byte_count: 4,
+                    },
+                    WrittenRange {
+                        start_offset_byte_count: 10,
+                        byte_count: 2,
+                    },
+                ],
                 backed_up_ranges: vec![WrittenRange {
                     start_offset_byte_count: 0,
                     byte_count: 4,
@@ -922,7 +946,7 @@ fn create_held_restore_fixture() -> HeldRestoreFixture {
         },
         _directory: directory,
         file_path,
-        backup_path,
+        staging_path,
         record_path,
         half_written_version,
     }
@@ -947,7 +971,7 @@ fn a_failed_restore_holds_the_file_until_its_record_replays() {
         std::fs::read(&fixture.file_path).expect("the file reads"),
         b"WXYZefghijZZ"
     );
-    std::fs::write(&fixture.backup_path, b"abcd").expect("the backup writes");
+    append_backup_to_staging_file(&fixture.staging_path);
     let replayed_answer = exchange_call_with_bytes(
         &fixture.test_server.server,
         &write_call(&path_names, &fixture.half_written_version, 10, &[(0, 4)]),
@@ -959,7 +983,7 @@ fn a_failed_restore_holds_the_file_until_its_record_replays() {
         b"abcdefghij"
     );
     assert!(!fixture.record_path.exists());
-    assert!(!fixture.backup_path.exists());
+    assert!(!fixture.staging_path.exists());
     let restored_version = version_of(&path_names);
     let second_answer = exchange_call_with_bytes(
         &fixture.test_server.server,
@@ -1000,7 +1024,7 @@ fn a_delete_of_a_held_file_answers_restore_pending() {
 #[test]
 fn two_calls_on_a_held_file_replay_its_record_once() {
     let fixture = create_held_restore_fixture();
-    std::fs::write(&fixture.backup_path, b"abcd").expect("the backup writes");
+    append_backup_to_staging_file(&fixture.staging_path);
     let path_names = path_names_of(&fixture.file_path, &[]);
     let release_barrier = Arc::new(std::sync::Barrier::new(3));
     let mut call_threads = Vec::new();
@@ -1028,13 +1052,13 @@ fn two_calls_on_a_held_file_replay_its_record_once() {
         b"abcdefghij"
     );
     assert!(!fixture.record_path.exists());
-    assert!(!fixture.backup_path.exists());
+    assert!(!fixture.staging_path.exists());
 }
 
 #[test]
 fn a_held_file_replays_its_record_only_under_its_commit_permit() {
     let fixture = create_held_restore_fixture();
-    std::fs::write(&fixture.backup_path, b"abcd").expect("the backup writes");
+    append_backup_to_staging_file(&fixture.staging_path);
     let path_names = path_names_of(&fixture.file_path, &[]);
     let change_target = resolve_change_target(&path_names).expect("the target resolves");
     let entry_stat =
@@ -1121,7 +1145,7 @@ fn a_save_while_another_program_holds_the_file_for_writing_answers_held_open() {
         b"abcdefghij"
     );
     assert_eq!(
-        list_names_ending_with(write_journal.journal_folder(), &[".journal", ".backup"]),
+        list_names_ending_with(write_journal.journal_folder(), &[".journal"]),
         Vec::<String>::new()
     );
 }
@@ -1737,15 +1761,16 @@ fn a_backup_holds_only_the_overwritten_old_bytes_and_puts_them_back() {
         .write(true)
         .open(&file_path)
         .expect("the target opens");
-    let backup_path = directory.path().join("notes.backup");
-    write_backup_file(&mut target_file, &backed_up_ranges, &backup_path)
+    let staging_path = directory.path().join("notes.staging");
+    std::fs::write(&staging_path, b"WX").expect("the staging file writes");
+    write_backup_into_staging_file(&mut target_file, &backed_up_ranges, &staging_path, 2)
         .expect("the backup writes");
     assert_eq!(
-        std::fs::read(&backup_path).expect("the backup reads"),
-        b"efghghij"
+        std::fs::read(&staging_path).expect("the staging file reads"),
+        b"WXefghghij"
     );
     std::fs::write(&file_path, b"abcdWX").expect("the in-place write lands");
-    restore_backed_up_bytes(&mut target_file, 10, &backup_path, &backed_up_ranges)
+    restore_backed_up_bytes(&mut target_file, 10, &staging_path, 2, &backed_up_ranges)
         .expect("the old bytes go back");
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
@@ -1769,6 +1794,10 @@ fn create_staged_write<'call>(
         write_id,
         staging_path,
         written_ranges,
+        staged_byte_count: written_ranges
+            .iter()
+            .map(|written_range| written_range.byte_count)
+            .sum(),
         old_file_length_bytes: 10,
         file_length_bytes: 10,
     }
@@ -1845,13 +1874,13 @@ fn a_change_between_backup_and_write_answers_changed_and_writes_nothing() {
         vec!["notes.txt".to_string()]
     );
     assert_eq!(
-        list_names_ending_with(write_journal.journal_folder(), &[".journal", ".backup"]),
+        list_names_ending_with(write_journal.journal_folder(), &[".journal"]),
         Vec::<String>::new()
     );
 }
 
 #[test]
-fn an_in_place_commit_with_no_staging_file_keeps_the_old_bytes_and_no_journal_files() {
+fn an_in_place_commit_with_no_staging_file_refuses_before_any_write_or_record() {
     let test_server = create_write_test_server();
     let write_journal = test_server
         .server
@@ -1876,32 +1905,24 @@ fn an_in_place_commit_with_no_staging_file_keeps_the_old_bytes_and_no_journal_fi
         .write(true)
         .open(&file_path)
         .expect("the target opens");
-    let prepared_commit = prepare_in_place_commit(
+    let prepare_result = prepare_in_place_commit(
         write_journal,
         &path_names,
         &entry_stat,
         &entry_stat.file_version,
         &staged_write,
         &mut target_file,
-    )
-    .expect("the commit prepares");
-    let commit_refusal = apply_prepared_commit(
-        &test_server.server.write_context,
-        write_journal,
-        &change_target,
-        &entry_stat.file_version,
-        &staged_write,
-        &mut target_file,
-        prepared_commit,
-    )
-    .expect_err("the commit fails");
-    assert_eq!(commit_refusal, FileServiceRefusal::NotFound);
+    );
+    assert_eq!(
+        prepare_result.map(|_| ()),
+        Err(FileServiceRefusal::NotFound)
+    );
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"abcdefghij"
     );
     assert_eq!(
-        list_names_ending_with(write_journal.journal_folder(), &[".journal", ".backup"]),
+        list_names_ending_with(write_journal.journal_folder(), &[".journal"]),
         Vec::<String>::new()
     );
 }
@@ -2162,5 +2183,132 @@ fn a_rename_onto_another_hard_link_of_the_same_file_answers_unsupported_and_keep
     assert_eq!(
         std::fs::read(&to_path).expect("the file reads"),
         b"draft-bytes"
+    );
+}
+
+#[test]
+fn a_save_that_starts_while_another_save_of_the_same_file_receives_its_bytes_saves() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
+    let path_names = path_names_of(&file_path, &[]);
+    let base_version = version_of(&path_names);
+    let (mut first_client, first_server_end) = connected_pair();
+    first_client
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("the read timeout sets");
+    let first_served_server = Arc::clone(&test_server.server);
+    let first_server_thread = std::thread::spawn(move || {
+        serve_one_call(&first_served_server, first_server_end);
+    });
+    write_file_service_record(
+        &mut first_client,
+        &write_call(&path_names, &base_version, 10, &[(0, 4)]),
+    )
+    .expect("the first call record writes");
+    first_client
+        .write_all(b"WX")
+        .expect("the first half writes");
+    wait_for_staging_byte_count(&test_server, 2);
+    let second_answer = exchange_call_with_bytes(
+        &test_server.server,
+        &write_call(&path_names, &base_version, 10, &[(4, 2)]),
+        b"QR",
+    );
+    let second_version = version_of(&path_names);
+    assert_eq!(second_answer, saved_answer(&second_version));
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"abcdQRghij"
+    );
+    first_client
+        .write_all(b"YZ")
+        .expect("the second half writes");
+    let _ = first_client.shutdown_write();
+    let first_answer = read_file_service_record::<FileServiceAnswer>(&mut first_client).ok();
+    first_server_thread
+        .join()
+        .expect("the first call thread ends");
+    assert_eq!(first_answer, refused_answer(FileServiceRefusal::Changed));
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"abcdQRghij"
+    );
+}
+
+#[test]
+fn a_refused_write_reads_every_announced_byte_before_the_stream_ends() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
+    let path_names = path_names_of(&file_path, &[]);
+    let range_byte_count: u64 = 4 * 1024 * 1024;
+    let range_bytes = vec![b'W'; usize::try_from(range_byte_count).expect("the count fits")];
+    let answer = exchange_call_with_bytes(
+        &test_server.server,
+        &write_call(
+            &path_names,
+            "stale-base-version",
+            range_byte_count,
+            &[(0, range_byte_count)],
+        ),
+        &range_bytes,
+    );
+    assert_eq!(answer, refused_answer(FileServiceRefusal::Changed));
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"abcdefghij"
+    );
+}
+
+#[test]
+fn a_refused_write_whose_client_never_ends_its_write_direction_ends_after_the_read_timeout() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
+    let path_names = path_names_of(&file_path, &[]);
+    let (mut client_end, server_end) = connected_pair();
+    client_end
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("the read timeout sets");
+    let served_server = Arc::clone(&test_server.server);
+    let (served_sender, served_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        serve_one_call(&served_server, server_end);
+        let _ = served_sender.send(());
+    });
+    write_file_service_record(
+        &mut client_end,
+        &write_call(&path_names, "stale-base-version", 10, &[(0, 4)]),
+    )
+    .expect("the call record writes");
+    let answer = read_file_service_record::<FileServiceAnswer>(&mut client_end).ok();
+    assert_eq!(answer, refused_answer(FileServiceRefusal::Changed));
+    served_receiver
+        .recv_timeout(CALL_RECORD_READ_TIMEOUT_DURATION + Duration::from_secs(10))
+        .expect("the call ends after the read timeout");
+    drop(client_end);
+}
+
+#[test]
+fn a_saved_write_leaves_no_staging_file_and_no_record() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
+    let path_names = path_names_of(&file_path, &[]);
+    let base_version = version_of(&path_names);
+    let answer = exchange_call_with_bytes(
+        &test_server.server,
+        &write_call(&path_names, &base_version, 12, &[(0, 4), (10, 2)]),
+        b"WXYZKL",
+    );
+    assert_eq!(answer, saved_answer(&version_of(&path_names)));
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"WXYZefghijKL"
+    );
+    assert_eq!(
+        list_names_ending_with(&journal_folder_of(&test_server), &[".journal", ".staging"]),
+        Vec::<String>::new()
     );
 }

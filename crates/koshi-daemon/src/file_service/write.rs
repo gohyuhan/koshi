@@ -21,7 +21,7 @@ use koshi_ipc::file_service::{
     NotWritableReason, WrittenRange,
 };
 
-use super::write_journal::{restore_hold_key, JournaledWriteStep, ReplayOutcome, WriteJournal};
+use super::write_journal::{JournaledWriteStep, RecordedFileIdentity, ReplayOutcome, WriteJournal};
 use super::*;
 
 #[cfg(test)]
@@ -37,11 +37,11 @@ pub(crate) enum CallServeOutcome {
     StreamEnded,
 }
 
-/// The outcome of one `WriteSessionFile` call, with the backup file
-/// a successful in-place commit leaves for deletion after the answer.
+/// The outcome of one `WriteSessionFile` call, with the staging file
+/// that no journal record names, for deletion after the answer.
 pub(crate) struct WriteCallOutcome {
     pub(crate) outcome: CallServeOutcome,
-    pub(crate) backup_path_to_delete_after_answer: Option<PathBuf>,
+    pub(crate) staging_path_to_delete_after_answer: Option<PathBuf>,
 }
 
 /// The state of the commit gate.
@@ -155,7 +155,7 @@ pub(crate) struct FileServiceWriteContext {
 
 impl FileServiceWriteContext {
     /// Hold one unfinished restore. The map key is a restore hold
-    /// key from [`restore_hold_key`].
+    /// key from [`RecordedFileIdentity::restore_hold_key`].
     fn add_restore_hold(&self, hold_key: String, record_path: PathBuf) {
         self.restore_holds
             .lock()
@@ -213,7 +213,7 @@ fn replay_restore_hold_if_held(
     change_target: &ChangeTarget,
     entry_stat: &EntryStat,
 ) -> Result<Option<EntryStat>, HeldRestoreError> {
-    let hold_key = restore_hold_key(&entry_stat.file_number, entry_stat.birth_time);
+    let hold_key = RecordedFileIdentity::from_entry_stat(entry_stat).restore_hold_key();
     if write_context.restore_hold_record_path(&hold_key).is_none() {
         return Ok(None);
     }
@@ -571,20 +571,20 @@ fn receive_range_bytes(
 fn refused_write(refusal: FileServiceRefusal) -> WriteCallOutcome {
     WriteCallOutcome {
         outcome: CallServeOutcome::Refused(refusal),
-        backup_path_to_delete_after_answer: None,
+        staging_path_to_delete_after_answer: None,
     }
 }
 
-fn saved_write(new_version: String, backup_path: Option<PathBuf>) -> WriteCallOutcome {
+fn saved_write(new_version: String) -> WriteCallOutcome {
     WriteCallOutcome {
         outcome: CallServeOutcome::Answered(FileServiceAnswer::Saved { new_version }),
-        backup_path_to_delete_after_answer: backup_path,
+        staging_path_to_delete_after_answer: None,
     }
 }
 
 /// Serve one `WriteSessionFile` call. The old file stays whole on every
-/// refusal and on every stream end. The staging file is deleted before
-/// the call returns.
+/// refusal and on every stream end. A staging file that no journal
+/// record names is deleted after the answer.
 pub(crate) fn serve_write_session_file_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
@@ -624,7 +624,7 @@ pub(crate) fn serve_write_session_file_call(
         Err(HeldRestoreError::CommitGateClosed) => {
             return WriteCallOutcome {
                 outcome: CallServeOutcome::StreamEnded,
-                backup_path_to_delete_after_answer: None,
+                staging_path_to_delete_after_answer: None,
             }
         }
         Err(HeldRestoreError::Refused(refusal)) => return refused_write(refusal),
@@ -632,15 +632,18 @@ pub(crate) fn serve_write_session_file_call(
     if entry_stat.file_version != base_version {
         return refused_write(FileServiceRefusal::Changed);
     }
-    let (opened_file, _opened_metadata) = match open_verified_regular_file_at(
+    match open_verified_regular_file_at(
         &change_target.change_folder.folder,
         &change_target.entry_name,
         &entry_stat.identity_key,
         FileOpenAccess::ReadWrite,
     ) {
-        Ok(opened) => opened,
+        Ok(_opened) => {}
+        Err(FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::HeldOpenByAnotherProgram,
+        }) => {}
         Err(refusal) => return refused_write(refusal),
-    };
+    }
     let write_id = match write_journal.create_write_id() {
         Ok(write_id) => write_id,
         Err(id_error) => {
@@ -654,10 +657,11 @@ pub(crate) fn serve_write_session_file_call(
         write_id,
         staging_path,
         written_ranges,
+        staged_byte_count: total_byte_count,
         old_file_length_bytes: entry_stat.file_length_bytes,
         file_length_bytes,
     };
-    let write_outcome = receive_and_commit_staged_write(
+    let mut write_outcome = receive_and_commit_staged_write(
         write_context,
         write_journal,
         &change_target,
@@ -665,11 +669,11 @@ pub(crate) fn serve_write_session_file_call(
         &entry_stat,
         base_version,
         &staged_write,
-        total_byte_count,
-        opened_file,
         stream_socket,
     );
-    let _ = std::fs::remove_file(&staged_write.staging_path);
+    if !write_journal.has_write_record(&staged_write.write_id) {
+        write_outcome.staging_path_to_delete_after_answer = Some(staged_write.staging_path);
+    }
     write_outcome
 }
 
@@ -678,6 +682,7 @@ struct StagedWrite<'call> {
     write_id: String,
     staging_path: PathBuf,
     written_ranges: &'call [WrittenRange],
+    staged_byte_count: u64,
     old_file_length_bytes: u64,
     file_length_bytes: u64,
 }
@@ -693,8 +698,6 @@ fn receive_and_commit_staged_write(
     entry_stat: &EntryStat,
     base_version: &str,
     staged_write: &StagedWrite<'_>,
-    total_byte_count: u64,
-    opened_file: File,
     stream_socket: &mut StreamSocket,
 ) -> WriteCallOutcome {
     let identity_key = entry_stat.identity_key.as_str();
@@ -706,12 +709,16 @@ fn receive_and_commit_staged_write(
         Ok(staging_file) => staging_file,
         Err(create_error) => return refused_write(map_write_io_error(&create_error)),
     };
-    match receive_range_bytes(stream_socket, &mut staging_file, total_byte_count) {
+    match receive_range_bytes(
+        stream_socket,
+        &mut staging_file,
+        staged_write.staged_byte_count,
+    ) {
         ReceiveOutcome::Complete => {}
         ReceiveOutcome::StreamEnded => {
             return WriteCallOutcome {
                 outcome: CallServeOutcome::StreamEnded,
-                backup_path_to_delete_after_answer: None,
+                staging_path_to_delete_after_answer: None,
             }
         }
         ReceiveOutcome::Failed(receive_error) => {
@@ -725,10 +732,9 @@ fn receive_and_commit_staged_write(
     else {
         return WriteCallOutcome {
             outcome: CallServeOutcome::StreamEnded,
-            backup_path_to_delete_after_answer: None,
+            staging_path_to_delete_after_answer: None,
         };
     };
-    drop(opened_file);
     let (mut opened_file, _commit_metadata) = match open_verified_regular_file_for_commit_at(
         &change_target.change_folder.folder,
         &change_target.entry_name,
@@ -771,7 +777,7 @@ fn receive_and_commit_staged_write(
         &mut opened_file,
         prepared_commit,
     ) {
-        Ok((new_version, backup_path)) => saved_write(new_version, Some(backup_path)),
+        Ok(new_version) => saved_write(new_version),
         Err(refusal) => refused_write(refusal),
     }
 }
@@ -1045,48 +1051,50 @@ fn list_backed_up_ranges(
     backed_up_ranges
 }
 
-/// Write the backup file: the bytes of each backed-up range, one after
-/// another in range order from offset 0, then sync it.
-fn write_backup_file(
+/// Write the old bytes of each backed-up range of `target_file` into
+/// the staging file, one after another in range order from
+/// `backup_start_offset_byte_count`, then sync the staging file. The
+/// one sync covers the received bytes before that offset too.
+fn write_backup_into_staging_file(
     target_file: &mut File,
     backed_up_ranges: &[WrittenRange],
-    backup_path: &Path,
+    staging_path: &Path,
+    backup_start_offset_byte_count: u64,
 ) -> io::Result<()> {
-    let mut backup_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(backup_path)?;
-    let mut backup_offset_byte_count: u64 = 0;
+    let mut staging_file = std::fs::OpenOptions::new().write(true).open(staging_path)?;
+    let mut backup_offset_byte_count = backup_start_offset_byte_count;
     for backed_up_range in backed_up_ranges {
         copy_file_bytes(
             target_file,
             backed_up_range.start_offset_byte_count,
             backed_up_range.byte_count,
-            &mut backup_file,
+            &mut staging_file,
             backup_offset_byte_count,
         )?;
         backup_offset_byte_count += backed_up_range.byte_count;
     }
-    backup_file.sync_all()
+    staging_file.sync_all()
 }
 
 /// Put the backed-up bytes back into `target_file` at their offsets,
-/// set its length to `old_file_length_bytes`, and sync it. The backup
-/// holds the ranges one after another from offset 0.
+/// set its length to `old_file_length_bytes`, and sync it. The staging
+/// file holds the backed-up ranges one after another from
+/// `backup_start_offset_byte_count`.
 ///
 /// # Errors
 /// The first open, copy, length or sync failure.
 pub(crate) fn restore_backed_up_bytes(
     target_file: &mut File,
     old_file_length_bytes: u64,
-    backup_path: &Path,
+    staging_path: &Path,
+    backup_start_offset_byte_count: u64,
     backed_up_ranges: &[WrittenRange],
 ) -> io::Result<()> {
-    let mut backup_file = File::open(backup_path)?;
-    let mut backup_offset_byte_count: u64 = 0;
+    let mut staging_file = File::open(staging_path)?;
+    let mut backup_offset_byte_count = backup_start_offset_byte_count;
     for backed_up_range in backed_up_ranges {
         copy_file_bytes(
-            &mut backup_file,
+            &mut staging_file,
             backup_offset_byte_count,
             backed_up_range.byte_count,
             target_file,
@@ -1098,21 +1106,20 @@ pub(crate) fn restore_backed_up_bytes(
     target_file.sync_all()
 }
 
-/// One prepared in-place commit: the backup, its ranges, and the
-/// recorded identity of the target.
+/// One prepared in-place commit: the backed-up ranges, the old length,
+/// and the recorded identity of the target.
 struct PreparedInPlaceCommit {
-    backup_path: PathBuf,
     backed_up_ranges: Vec<WrittenRange>,
     old_file_length_bytes: u64,
-    target_file_number: String,
-    target_birth_time: Option<(i64, u32)>,
+    target_identity: RecordedFileIdentity,
 }
 
 /// Prepare one in-place commit on `target_file`.
 ///
 /// 1. Refuses `NoSpace` when the target volume holds fewer free bytes
 ///    than the growth, or the journal volume fewer than the backup.
-/// 2. Writes the backup file and syncs it.
+/// 2. Writes the old bytes of the backed-up ranges into the staging
+///    file after the received bytes, and syncs the staging file.
 /// 3. Writes the journal record and syncs it.
 fn prepare_in_place_commit(
     write_journal: &WriteJournal,
@@ -1152,31 +1159,33 @@ fn prepare_in_place_commit(
         }
     }
     let write_id = staged_write.write_id.as_str();
-    let backup_path = write_journal.resolve_backup_path(write_id);
-    if let Err(backup_error) = write_backup_file(target_file, &backed_up_ranges, &backup_path) {
-        let _ = std::fs::remove_file(&backup_path);
+    if let Err(backup_error) = write_backup_into_staging_file(
+        target_file,
+        &backed_up_ranges,
+        &staged_write.staging_path,
+        staged_write.staged_byte_count,
+    ) {
         return Err(map_write_io_error(&backup_error));
     }
+    let target_identity = RecordedFileIdentity::from_entry_stat(entry_stat);
     let record_step = JournaledWriteStep::WritingInPlace {
         target_path_names: path_names.to_vec(),
-        target_file_number: entry_stat.file_number.clone(),
-        target_birth_time: entry_stat.birth_time,
+        target_identity: target_identity.clone(),
         base_version: base_version.to_string(),
         old_file_length_bytes,
+        file_length_bytes: staged_write.file_length_bytes,
+        written_ranges: staged_write.written_ranges.to_vec(),
         backed_up_ranges: backed_up_ranges.clone(),
     };
     if let Err(record_error) = write_journal.record_write_step(write_id, &record_step) {
-        let _ = std::fs::remove_file(&backup_path);
         return Err(FileServiceRefusal::IoError {
             error_detail: record_error.to_string(),
         });
     }
     Ok(PreparedInPlaceCommit {
-        backup_path,
         backed_up_ranges,
         old_file_length_bytes,
-        target_file_number: entry_stat.file_number.clone(),
-        target_birth_time: entry_stat.birth_time,
+        target_identity,
     })
 }
 
@@ -1184,19 +1193,18 @@ fn prepare_in_place_commit(
 /// the caller opened for the commit.
 ///
 /// 1. Re-verifies `base_version` on the held target handle and on
-///    the name. A changed entry deletes the backup and the record
-///    and answers `Changed` with nothing written.
+///    the name. A changed entry deletes the record and answers
+///    `Changed` with nothing written.
 /// 2. Writes the ranges, sets the length, and syncs the target.
 /// 3. Deletes the journal record.
 ///
 /// A failure in step 2 or 3 puts the backed-up bytes back. When that
-/// restore finishes, the record and the backup go and the call
-/// answers the failure. When it fails, the record and the backup
-/// stay, the target holds a restore hold, and the call answers an
-/// `IoError` refusal.
+/// restore finishes, the record goes and the call answers the
+/// failure. When it fails, the record and the staging file stay, the
+/// target holds a restore hold, and the call answers an `IoError`
+/// refusal.
 ///
-/// Returns the new version and the backup path, which the caller
-/// deletes after the answer.
+/// Returns the new version.
 #[allow(clippy::too_many_arguments)]
 fn apply_prepared_commit(
     write_context: &FileServiceWriteContext,
@@ -1206,18 +1214,15 @@ fn apply_prepared_commit(
     staged_write: &StagedWrite<'_>,
     target_file: &mut File,
     prepared_commit: PreparedInPlaceCommit,
-) -> Result<(String, PathBuf), FileServiceRefusal> {
+) -> Result<String, FileServiceRefusal> {
     let PreparedInPlaceCommit {
-        backup_path,
         backed_up_ranges,
         old_file_length_bytes,
-        target_file_number,
-        target_birth_time,
+        target_identity,
     } = prepared_commit;
     let write_id = staged_write.write_id.as_str();
     let discard_prepared = |write_journal: &WriteJournal| {
         let _ = write_journal.delete_write_record(write_id);
-        let _ = std::fs::remove_file(&backup_path);
     };
     let has_held_version_match = file_version_of_opened_file(target_file)
         .map(|held_version| held_version == base_version)
@@ -1244,19 +1249,18 @@ fn apply_prepared_commit(
         match restore_backed_up_bytes(
             target_file,
             old_file_length_bytes,
-            &backup_path,
+            &staged_write.staging_path,
+            staged_write.staged_byte_count,
             &backed_up_ranges,
         ) {
             Ok(()) => {
-                if write_journal.delete_write_record(write_id).is_ok() {
-                    let _ = std::fs::remove_file(&backup_path);
-                }
+                let _ = write_journal.delete_write_record(write_id);
                 failure_refusal
             }
             Err(restore_error) => {
                 tracing::warn!(%restore_error, "an in-place write could not put the old bytes back");
                 write_context.add_restore_hold(
-                    restore_hold_key(&target_file_number, target_birth_time),
+                    target_identity.restore_hold_key(),
                     write_journal
                         .journal_folder()
                         .join(format!("{write_id}.journal")),
@@ -1292,7 +1296,7 @@ fn apply_prepared_commit(
             },
         ));
     }
-    Ok((new_version, backup_path))
+    Ok(new_version)
 }
 
 /// Write each staging range at its offset in `target_file`, set its
@@ -2162,8 +2166,7 @@ fn rename_by_link(
     let record_step = JournaledWriteStep::RenamingByLink {
         from_path_names: rename_request.from_path_names.to_vec(),
         to_path_names: rename_request.to_path_names.to_vec(),
-        source_file_number: rename_request.source_stat.file_number.clone(),
-        source_birth_time: rename_request.source_stat.birth_time,
+        source_identity: RecordedFileIdentity::from_entry_stat(rename_request.source_stat),
     };
     write_journal
         .record_write_step(&write_id, &record_step)

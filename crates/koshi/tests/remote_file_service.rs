@@ -1368,6 +1368,39 @@ fn a_touch_between_read_and_save_answers_changed_over_tls() {
 }
 
 #[test]
+fn an_early_refusal_of_a_large_write_answers_changed_over_tls() {
+    let mut test_session = start_file_service_test_session();
+    let granted_token = grant_token(&mut test_session.router_connection, TokenScope::HostWide);
+    let file_path = test_session.server_home_directory.path().join("notes.txt");
+    write_file(&file_path, b"abcdefghij");
+    let file_names = path_names_of(&file_path);
+    let connection = dial(&test_session, &granted_token).expect("the connection dials");
+    let range_byte_count: u64 = 8 * 1024 * 1024;
+    let range_bytes = vec![b'W'; usize::try_from(range_byte_count).expect("the count fits")];
+    let write_error = connection
+        .write_session_file(
+            &file_names,
+            "stale-base-version",
+            range_byte_count,
+            &[WrittenRange {
+                start_offset_byte_count: 0,
+                byte_count: range_byte_count,
+            }],
+            &range_bytes,
+        )
+        .expect_err("the stale write is refused");
+    assert_eq!(
+        write_error,
+        FileServiceCallError::Refused(FileServiceRefusal::Changed)
+    );
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"abcdefghij"
+    );
+    connection.close();
+}
+
+#[test]
 fn a_name_change_round_trip_over_tls() {
     let mut test_session = start_file_service_test_session();
     let granted_token = grant_token(&mut test_session.router_connection, TokenScope::HostWide);
@@ -1536,10 +1569,14 @@ fn a_router_start_restores_a_half_written_file_from_an_abandoned_journal_folder(
     std::fs::create_dir_all(&journal_folder).expect("the journal folder makes");
     let file_path = server_home_directory.path().join("notes.txt");
     write_file(&file_path, b"WXYZefghijZZZZ");
-    let (file_number, birth_time) = read_file_number_and_birth_time(&file_path);
+    let (volume_number, file_number, birth_time) =
+        read_volume_number_file_number_and_birth_time(&file_path);
     let write_id = "0123456789abcdef";
-    std::fs::write(journal_folder.join(format!("{write_id}.backup")), b"abcd")
-        .expect("the backup writes");
+    std::fs::write(
+        journal_folder.join(format!("{write_id}.staging")),
+        b"WXYZZZZZabcd",
+    )
+    .expect("the staging file writes");
     let birth_time_text = match birth_time {
         Some((birth_seconds, birth_nanoseconds)) => {
             format!("[{birth_seconds},{birth_nanoseconds}]")
@@ -1547,8 +1584,9 @@ fn a_router_start_restores_a_half_written_file_from_an_abandoned_journal_folder(
         None => "null".to_string(),
     };
     let record_text = format!(
-        "{{\"journal_format\":1,\"write_step\":{{\"WritingInPlace\":{{\"target_path_names\":{},\"target_file_number\":{},\"target_birth_time\":{},\"base_version\":\"stale-base-version\",\"old_file_length_bytes\":10,\"backed_up_ranges\":[{{\"start_offset_byte_count\":0,\"byte_count\":4}}]}}}}}}",
+        "{{\"journal_format\":1,\"write_step\":{{\"WritingInPlace\":{{\"target_path_names\":{},\"target_identity\":{{\"volume_number\":{},\"file_number\":{},\"birth_time\":{}}},\"base_version\":\"stale-base-version\",\"old_file_length_bytes\":10,\"file_length_bytes\":14,\"written_ranges\":[{{\"start_offset_byte_count\":0,\"byte_count\":4}},{{\"start_offset_byte_count\":10,\"byte_count\":4}}],\"backed_up_ranges\":[{{\"start_offset_byte_count\":0,\"byte_count\":4}}]}}}}}}",
         serde_json::to_string(&path_names_of(&file_path)).expect("the names encode"),
+        serde_json::to_string(&volume_number).expect("the volume number encodes"),
         serde_json::to_string(&file_number).expect("the file number encodes"),
         birth_time_text,
     );
@@ -1572,12 +1610,16 @@ fn a_router_start_restores_a_half_written_file_from_an_abandoned_journal_folder(
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(!journal_folder.join(format!("{write_id}.journal")).exists());
+    assert!(!journal_folder.join(format!("{write_id}.staging")).exists());
 }
 
-/// The file number and birth time of the file at `file_path` on Unix.
-/// The birth time is `None` where the file system reports none.
+/// The device number, file number and birth time of the file at
+/// `file_path` on Unix. The birth time is `None` where the file system
+/// reports none.
 #[cfg(unix)]
-fn read_file_number_and_birth_time(file_path: &Path) -> (String, Option<(i64, u32)>) {
+fn read_volume_number_file_number_and_birth_time(
+    file_path: &Path,
+) -> (String, String, Option<(i64, u32)>) {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(file_path).expect("the metadata reads");
     let birth_time = metadata.created().ok().and_then(|created_time| {
@@ -1591,14 +1633,21 @@ fn read_file_number_and_birth_time(file_path: &Path) -> (String, Option<(i64, u3
                 )
             })
     });
-    (metadata.ino().to_string(), birth_time)
+    (
+        metadata.dev().to_string(),
+        metadata.ino().to_string(),
+        birth_time,
+    )
 }
 
-/// The file number and birth time of the file at `file_path` on
-/// Windows: the file id as 32 lowercase hex digits, and the creation
-/// time as Unix epoch seconds and nanoseconds.
+/// The volume serial number, file number and birth time of the file at
+/// `file_path` on Windows: the serial number in decimal, the file id as
+/// 32 lowercase hex digits, and the creation time as Unix epoch seconds
+/// and nanoseconds.
 #[cfg(windows)]
-fn read_file_number_and_birth_time(file_path: &Path) -> (String, Option<(i64, u32)>) {
+fn read_volume_number_file_number_and_birth_time(
+    file_path: &Path,
+) -> (String, String, Option<(i64, u32)>) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
@@ -1643,5 +1692,9 @@ fn read_file_number_and_birth_time(file_path: &Path) -> (String, Option<(i64, u3
             unix_time_ticks.rem_euclid(10_000_000) as u32 * 100,
         ))
     };
-    (file_id_hex, birth_time)
+    (
+        id_info.VolumeSerialNumber.to_string(),
+        file_id_hex,
+        birth_time,
+    )
 }
