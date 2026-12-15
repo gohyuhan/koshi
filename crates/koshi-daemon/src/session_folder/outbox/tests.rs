@@ -115,3 +115,20 @@ fn outbox_finish_save_removes_entry_and_merges_new_write_into_same_entry() {
     assert_eq!(first_number, second_number);
     assert_eq!(outbox.list_entries().len(), 1);
 }
+
+#[test]
+fn outbox_discards_a_damaged_unreadable_entry() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let meta_file_path = temp_directory.path().join("1.meta");
+    let data_file_path = temp_directory.path().join("1.data");
+    std::fs::write(&meta_file_path, b"not json").expect("the damaged meta writes");
+    std::fs::write(&data_file_path, b"data").expect("the data writes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    assert!(!outbox.is_empty());
+    assert_eq!(outbox.list_entries().len(), 1);
+    outbox.remove_entry(1).expect("the damaged entry discards");
+    assert!(outbox.is_empty());
+    assert!(!meta_file_path.exists());
+    assert!(!data_file_path.exists());
+    assert!(matches!(outbox.remove_entry(1), Err(OutboxError::NotFound)));
+}

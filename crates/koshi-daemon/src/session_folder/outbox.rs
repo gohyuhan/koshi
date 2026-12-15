@@ -532,14 +532,32 @@ impl Outbox {
     }
 
     fn remove_entry_unlocked(&self, entry_number: u64) -> Result<(), OutboxError> {
-        let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
-        remove_file_if_present(&outbox_entry.meta_file_path)?;
-        remove_file_if_present(&outbox_entry.data_file_path)?;
-        sync_directory(&self.folder_path)?;
-        self.entries_by_number
+        if let Some(outbox_entry) = self.find_entry(entry_number) {
+            remove_file_if_present(&outbox_entry.meta_file_path)?;
+            remove_file_if_present(&outbox_entry.data_file_path)?;
+            sync_directory(&self.folder_path)?;
+            self.entries_by_number
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&entry_number);
+            return Ok(());
+        }
+        let is_unreadable_entry = self
+            .unreadable_entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .remove(&entry_number);
+            .iter()
+            .any(|summary| summary.entry_number == entry_number);
+        if !is_unreadable_entry {
+            return Err(OutboxError::NotFound);
+        }
+        remove_file_if_present(&self.folder_path.join(format!("{entry_number}.meta")))?;
+        remove_file_if_present(&self.folder_path.join(format!("{entry_number}.data")))?;
+        sync_directory(&self.folder_path)?;
+        self.unreadable_entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|summary| summary.entry_number != entry_number);
         Ok(())
     }
 

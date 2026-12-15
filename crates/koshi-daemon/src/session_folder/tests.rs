@@ -583,3 +583,55 @@ fn wire_ranges_clip_zero_ranges_to_old_length_and_omit_later_zeros() {
         .expect("the ranges build")
         .is_empty());
 }
+
+#[test]
+fn comparing_range_writer_streams_match_and_detects_a_changed_byte() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let data_file_path = temp_directory.path().join("log.data");
+    let byte_count = COMPARE_CHUNK_BYTE_COUNT * 2 + 7;
+    let local_bytes: Vec<u8> = (0..byte_count).map(|index| (index % 251) as u8).collect();
+    std::fs::write(&data_file_path, &local_bytes).expect("the log data writes");
+    let data_file = std::fs::File::open(&data_file_path).expect("the log data opens");
+    let snapshot = LogSnapshot {
+        file_length_bytes: 100 + byte_count as u64,
+        log_end_offset: byte_count as u64,
+        ranges: vec![SnapshotRange {
+            start_offset_byte_count: 100,
+            byte_count: byte_count as u64,
+            data_offset_in_log: Some(0),
+        }],
+    };
+    let dirty_range = &snapshot.ranges[0];
+    let mut matching_writer = ComparingRangeWriter {
+        snapshot: &snapshot,
+        data_file: &data_file,
+        dirty_range,
+        compared_byte_count: 0,
+        is_changed: false,
+        local_error: None,
+    };
+    for desk_chunk in local_bytes.chunks(COMPARE_CHUNK_BYTE_COUNT / 2) {
+        matching_writer
+            .write_all(desk_chunk)
+            .expect("the compare accepts the chunk");
+    }
+    assert!(!matching_writer.is_changed);
+    assert_eq!(matching_writer.compared_byte_count, byte_count as u64);
+
+    let mut changed_writer = ComparingRangeWriter {
+        snapshot: &snapshot,
+        data_file: &data_file,
+        dirty_range,
+        compared_byte_count: 0,
+        is_changed: false,
+        local_error: None,
+    };
+    let mut desk_bytes = local_bytes.clone();
+    desk_bytes[COMPARE_CHUNK_BYTE_COUNT + 3] ^= 0xff;
+    for desk_chunk in desk_bytes.chunks(COMPARE_CHUNK_BYTE_COUNT) {
+        changed_writer
+            .write_all(desk_chunk)
+            .expect("the compare drains the chunk");
+    }
+    assert!(changed_writer.is_changed);
+}

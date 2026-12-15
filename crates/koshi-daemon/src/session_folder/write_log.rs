@@ -731,7 +731,9 @@ impl WriteLog {
     /// A second handle to the log file for readers that hold a
     /// snapshot while the log appends.
     pub(crate) fn try_clone_data_file(&self) -> io::Result<File> {
-        self.data_file.try_clone()
+        std::fs::OpenOptions::new()
+            .read(true)
+            .open(&self.data_file_path)
     }
 
     #[cfg(test)]

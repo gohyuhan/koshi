@@ -217,3 +217,18 @@ fn write_log_failed_chunk_rolls_back_written_bytes_and_ranges() {
     assert!(snapshot.ranges.is_empty());
     assert_eq!(log.effective_file_length(0), 0);
 }
+
+#[test]
+fn write_log_clone_handle_starts_at_the_file_beginning() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let data_file_path = temp_directory.path().join("write-log.data");
+    let mut log = WriteLog::create(data_file_path).expect("the log creates");
+    log.append_write(0, b"abcd", temp_directory.path())
+        .expect("the write lands");
+    std::io::Seek::seek(&mut log.data_file, std::io::SeekFrom::End(0)).expect("the log seek lands");
+    let mut cloned_handle = log.try_clone_data_file().expect("the clone opens");
+    let mut first_byte = [0u8; 1];
+    std::io::Read::read_exact(&mut cloned_handle, &mut first_byte)
+        .expect("the clone reads the first log byte");
+    assert_eq!(first_byte[0], b'W');
+}

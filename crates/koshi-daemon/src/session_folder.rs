@@ -1204,23 +1204,21 @@ impl SessionFolder {
 
     /// Stop admission, interrupt calls, and drain readers before releasing the state folder.
     pub fn close(&self) {
+        if self.shared.is_closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.cancel_open_handles();
         let mut lease = self
             .state_lease
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
-        if self.shared.is_closed.load(Ordering::SeqCst) {
-            return;
-        }
-        self.stop_open_handles();
+        self.finish_stopping_handles();
         lease.take();
     }
 
-    /// Stop calls and background threads. The caller holds the state lease write guard.
-    fn stop_open_handles(&self) {
+    /// Stop admission and interrupt blocked calls before the lease write guard is taken.
+    fn cancel_open_handles(&self) {
         let mut slot = lock(&self.shared.connection_slot);
-        if self.shared.is_closed.swap(true, Ordering::SeqCst) {
-            return;
-        }
         let connection = match std::mem::replace(&mut *slot, ConnectionSlot::Idle) {
             ConnectionSlot::Live { connection, .. } => Some(connection),
             _ => None,
@@ -1232,9 +1230,13 @@ impl SessionFolder {
         if let Some(connection) = connection {
             connection.close();
         }
-        self.shared.join_watch_reader();
         self.shared.is_sender_closed.store(true, Ordering::SeqCst);
         self.shared.wake_outbox_sender();
+    }
+
+    /// Join background threads and compact the id file. The caller holds the state lease write guard.
+    fn finish_stopping_handles(&self) {
+        self.shared.join_watch_reader();
         if let Some(sender_handle) = lock(&self.shared.sender_thread_handle).take() {
             let _ = sender_handle.join();
         }
@@ -1530,6 +1532,9 @@ impl SessionFolder {
     /// [`SessionFolderError::StateFolder`] when the state folder
     /// cannot be cleaned.
     pub fn unmount(&self) -> Result<(), SessionFolderError> {
+        if !self.shared.is_closed.swap(true, Ordering::SeqCst) {
+            self.cancel_open_handles();
+        }
         let mut lease = self
             .state_lease
             .write()
@@ -1538,7 +1543,7 @@ impl SessionFolder {
             return Ok(());
         }
         self.shared.flush_spool_into_outbox()?;
-        self.stop_open_handles();
+        self.finish_stopping_handles();
         let result = self.shared.remove_mounted_state();
         lease.take();
         result
@@ -1555,6 +1560,9 @@ impl SessionFolder {
         if !lock(&self.shared.mount_lifetime).should_force_unmount_on_grant_end() {
             return Ok(false);
         }
+        if !self.shared.is_closed.swap(true, Ordering::SeqCst) {
+            self.cancel_open_handles();
+        }
         let mut lease = self
             .state_lease
             .write()
@@ -1563,7 +1571,7 @@ impl SessionFolder {
             return Ok(false);
         }
         self.shared.flush_spool_into_outbox()?;
-        self.stop_open_handles();
+        self.finish_stopping_handles();
         let result = self.shared.remove_mounted_state();
         lease.take();
         result?;
@@ -2610,8 +2618,8 @@ fn send_one_outbox_entry(
     }
 }
 
-/// One 1 MiB chunk of desk bytes read while comparing a rebased write.
-const DESK_COMPARE_CHUNK_BYTE_COUNT: u64 = 1024 * 1024;
+/// One chunk of local bytes compared while desk streams a range.
+const COMPARE_CHUNK_BYTE_COUNT: usize = 64 * 1024;
 
 /// How a rebased write's dirty bytes compare with desk's current file.
 enum ContentCompareOutcome {
@@ -2660,8 +2668,64 @@ fn build_send_wire_ranges(
     Ok(wire_ranges)
 }
 
+/// Compare desk's streamed range bytes with the local dirty range in
+/// bounded chunks without keeping the range in memory.
+struct ComparingRangeWriter<'a> {
+    snapshot: &'a LogSnapshot,
+    data_file: &'a std::fs::File,
+    dirty_range: &'a SnapshotRange,
+    compared_byte_count: u64,
+    is_changed: bool,
+    local_error: Option<io::Error>,
+}
+
+impl Write for ComparingRangeWriter<'_> {
+    fn write(&mut self, incoming_bytes: &[u8]) -> io::Result<usize> {
+        if self.is_changed || self.local_error.is_some() {
+            return Ok(incoming_bytes.len());
+        }
+        let mut incoming_offset = 0usize;
+        let mut local_bytes = [0u8; COMPARE_CHUNK_BYTE_COUNT];
+        while incoming_offset < incoming_bytes.len() {
+            let remaining_range_byte_count = self
+                .dirty_range
+                .byte_count
+                .saturating_sub(self.compared_byte_count);
+            if remaining_range_byte_count == 0 {
+                self.is_changed = true;
+                break;
+            }
+            let chunk_byte_count = (incoming_bytes.len() - incoming_offset)
+                .min(local_bytes.len())
+                .min(usize::try_from(remaining_range_byte_count).unwrap_or(usize::MAX));
+            if let Err(io_error) = self.snapshot.read_range_chunk(
+                self.data_file,
+                self.dirty_range,
+                self.compared_byte_count,
+                &mut local_bytes[..chunk_byte_count],
+            ) {
+                self.local_error = Some(io_error);
+                return Ok(incoming_bytes.len());
+            }
+            if incoming_bytes[incoming_offset..incoming_offset + chunk_byte_count]
+                != local_bytes[..chunk_byte_count]
+            {
+                self.is_changed = true;
+                break;
+            }
+            self.compared_byte_count += chunk_byte_count as u64;
+            incoming_offset += chunk_byte_count;
+        }
+        Ok(incoming_bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Compare every dirty byte of a write with desk's current file in
-/// bounded chunks.
+/// bounded chunks, reading each contiguous dirty range once.
 fn compare_rebased_write_content(
     shared: &Arc<SharedSessionFolder>,
     snapshot: &outbox::OutboxSnapshot,
@@ -2670,11 +2734,11 @@ fn compare_rebased_write_content(
     call_start: Instant,
 ) -> Result<ContentCompareOutcome, SessionFolderError> {
     let finished_write = &snapshot.finished_write;
-    let mut desk_range_bytes: Vec<u8> = Vec::new();
-    let mut local_range_bytes: Vec<u8> = Vec::new();
     for dirty_range in &finished_write.snapshot.ranges {
-        let mut compared_byte_count = 0u64;
-        while compared_byte_count < dirty_range.byte_count {
+        if dirty_range.byte_count == 0 {
+            continue;
+        }
+        loop {
             if shared.is_closed.load(Ordering::SeqCst) {
                 return Err(SessionFolderError::Unreachable);
             }
@@ -2684,39 +2748,39 @@ fn compare_rebased_write_content(
             if shared.is_past_deadline(call_start) {
                 return Err(SessionFolderError::Unreachable);
             }
-            let chunk_byte_count =
-                DESK_COMPARE_CHUNK_BYTE_COUNT.min(dirty_range.byte_count - compared_byte_count);
-            let range_offset = dirty_range
-                .start_offset_byte_count
-                .checked_add(compared_byte_count)
-                .ok_or_else(|| {
-                    SessionFolderError::StateFolder(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the outbox range offset overflows",
-                    ))
-                })?;
             let LiveConnection {
                 connection,
                 connection_generation,
             } = shared.ensure_live_connection(call_start)?;
             let started = lock(&shared.kept_entries).read_stamp();
-            desk_range_bytes.clear();
+            let mut range_writer = ComparingRangeWriter {
+                snapshot: &finished_write.snapshot,
+                data_file: &finished_write.data_file,
+                dirty_range,
+                compared_byte_count: 0,
+                is_changed: false,
+                local_error: None,
+            };
             let answer = connection.read_byte_range_until(
                 path_names,
-                range_offset,
-                chunk_byte_count,
-                &mut desk_range_bytes,
-                Some(call_start + UNREACHABLE_READ_WAIT_DURATION),
+                dirty_range.start_offset_byte_count,
+                dirty_range.byte_count,
+                &mut range_writer,
+                None,
             );
-            if !lock(&shared.kept_entries).can_apply(path_names, connection_generation, started) {
+            if let Some(local_error) = range_writer.local_error {
+                return Err(SessionFolderError::StateFolder(local_error));
+            }
+            let can_apply =
+                lock(&shared.kept_entries).can_apply(path_names, connection_generation, started);
+            if !can_apply {
                 continue;
             }
             match answer {
                 Ok(range_answer) => {
                     if range_answer.head_file_version != desk_attributes.file_version
                         || range_answer.trailer_file_version != desk_attributes.file_version
-                        || range_answer.byte_count_read != chunk_byte_count
-                        || desk_range_bytes.len() as u64 != chunk_byte_count
+                        || range_answer.byte_count_read != dirty_range.byte_count
                     {
                         return Ok(ContentCompareOutcome::ChangedOnDesk);
                     }
@@ -2733,26 +2797,11 @@ fn compare_rebased_write_content(
                     continue;
                 }
             }
-            let chunk_byte_count_usize = usize::try_from(chunk_byte_count).map_err(|_| {
-                SessionFolderError::StateFolder(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the outbox chunk is too large",
-                ))
-            })?;
-            local_range_bytes.resize(chunk_byte_count_usize, 0);
-            finished_write
-                .snapshot
-                .read_range_chunk(
-                    &finished_write.data_file,
-                    dirty_range,
-                    compared_byte_count,
-                    &mut local_range_bytes[..chunk_byte_count_usize],
-                )
-                .map_err(SessionFolderError::StateFolder)?;
-            if desk_range_bytes.as_slice() != &local_range_bytes[..chunk_byte_count_usize] {
+            if range_writer.is_changed || range_writer.compared_byte_count != dirty_range.byte_count
+            {
                 return Ok(ContentCompareOutcome::ChangedOnDesk);
             }
-            compared_byte_count += chunk_byte_count;
+            break;
         }
     }
     Ok(ContentCompareOutcome::SameContent)
