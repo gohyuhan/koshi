@@ -563,7 +563,15 @@ impl WriteLog {
         }
         new_file.sync_all()?;
         drop(new_file);
-        replace_log_file(&rewrite_path, &self.data_file_path)?;
+        let placeholder_file = OpenOptions::new().read(true).open(&rewrite_path)?;
+        drop(std::mem::replace(&mut self.data_file, placeholder_file));
+        if let Err(replace_error) = replace_log_file(&rewrite_path, &self.data_file_path) {
+            self.data_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.data_file_path)?;
+            return Err(replace_error);
+        }
         sync_parent_directory(&self.data_file_path)?;
         self.data_file = OpenOptions::new()
             .read(true)
