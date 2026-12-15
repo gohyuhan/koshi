@@ -20,7 +20,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use koshi_ipc::file_service::{FileEntryKind, FileServiceAttributes, FileServiceRefusal};
+use koshi_ipc::file_service::{
+    FileEntryKind, FileServiceAttributes, FileServiceEntry, FileServiceRefusal, WrittenRange,
+};
 use koshi_ipc::forward_stream::StreamSocket;
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_servers::SavedServer;
@@ -33,14 +35,55 @@ use crate::file_service::write_journal::compute_fnv1a_64_hex;
 
 pub(crate) mod id_table;
 pub(crate) mod kept_entries;
+pub(crate) mod local_store;
+pub(crate) mod mount_lifetime;
+pub(crate) mod outbox;
 pub(crate) mod range_cache;
+pub(crate) mod spool;
+pub(crate) mod write_log;
 
 #[cfg(test)]
 mod tests;
 
 use id_table::IdTable;
 use kept_entries::{KeptEntries, KeptEntryPlan, KeptListPlan};
+use koshi_config::types::DEFAULT_SESSION_FOLDER_IDLE_MINUTES;
+use local_store::{is_viewer_own_name, LocalStore, LocalStoreError};
+use mount_lifetime::SessionFolderMountLifetime;
+use outbox::{Outbox, OutboxError};
 use range_cache::{RangeCache, MAX_RANGE_CACHE_BYTE_COUNT, RANGE_CACHE_BLOCK_BYTE_COUNT};
+use spool::Spool;
+use write_log::WriteLogError;
+
+pub use outbox::{OutboxEntryState, OutboxEntrySummary};
+
+/// The answer a person gives to an outbox prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboxAnswer {
+    /// Send the entry to desk now.
+    Send,
+    /// Discard the entry and its bytes.
+    Discard,
+    /// Show the entry's stored details. The entry does not change.
+    Show,
+}
+
+/// One outbox entry shown to a person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownOutboxEntry {
+    /// The entry's path on desk.
+    pub path_names: Vec<String>,
+    /// The version of desk's file this edit started from.
+    pub base_version: String,
+    /// The resulting file length after the edit.
+    pub file_length_bytes: u64,
+    /// What the entry waits for.
+    pub state: OutboxEntryState,
+    /// The changed ranges in offset order.
+    pub written_ranges: Vec<WrittenRange>,
+    /// The bytes for the ranges in offset order.
+    pub range_bytes: Vec<u8>,
+}
 
 /// The entry id of the session folder's root.
 pub const ROOT_ENTRY_ID: u64 = id_table::ROOT_ENTRY_ID;
@@ -106,6 +149,14 @@ pub enum SessionFolderError {
         /// What the answer held instead.
         error_detail: String,
     },
+    /// The viewer's disk holds no space for the spool or the local store.
+    NoSpaceOnViewerDisk,
+    /// The outbox holds no entry with that number.
+    OutboxEntryNotFound,
+    /// A local store file with that path already exists.
+    LocalFileExists,
+    /// The local store holds no file with that path.
+    LocalFileNotFound,
 }
 
 impl fmt::Display for SessionFolderError {
@@ -139,6 +190,18 @@ impl fmt::Display for SessionFolderError {
                     formatter,
                     "the file service answer did not decode: {error_detail}"
                 )
+            }
+            SessionFolderError::NoSpaceOnViewerDisk => {
+                write!(formatter, "the viewer's disk has no space")
+            }
+            SessionFolderError::OutboxEntryNotFound => {
+                write!(formatter, "the outbox holds no such entry")
+            }
+            SessionFolderError::LocalFileExists => {
+                write!(formatter, "the local file already exists")
+            }
+            SessionFolderError::LocalFileNotFound => {
+                write!(formatter, "the local file does not exist")
             }
         }
     }
@@ -212,6 +275,15 @@ struct SharedSessionFolder {
     root_kind: Mutex<Option<RootKind>>,
     watch_reader_handle: Mutex<Option<JoinHandle<()>>>,
     is_closed: AtomicBool,
+    state_folder_path: PathBuf,
+    spool: Spool,
+    outbox: Outbox,
+    local_store: LocalStore,
+    sender_is_closed: AtomicBool,
+    sender_wake: Mutex<()>,
+    sender_wake_changed: Condvar,
+    sender_thread_handle: Mutex<Option<JoinHandle<()>>>,
+    mount_lifetime: Mutex<SessionFolderMountLifetime>,
 }
 
 /// Lock a mutex, recovering the value from a poisoned lock.
@@ -322,6 +394,293 @@ impl SharedSessionFolder {
         let handle = lock(&self.watch_reader_handle).take();
         if let Some(handle) = handle {
             let _ = handle.join();
+        }
+    }
+
+    /// Wake the outbox sender so it looks at the outbox now.
+    fn wake_outbox_sender(&self) {
+        let _wake_guard = lock(&self.sender_wake);
+        self.sender_wake_changed.notify_all();
+    }
+
+    /// Move every spooled write into the outbox, asking the person
+    /// before it sends.
+    fn flush_spool_into_outbox(&self) -> Result<(), SessionFolderError> {
+        for finished_write in self.spool.take_all_finished() {
+            self.outbox
+                .merge_finished_write(finished_write, OutboxEntryState::NeedsChoice)
+                .map_err(outbox_error_to_session)?;
+        }
+        Ok(())
+    }
+
+    /// Delete the cache, the id table, the spool and the local store.
+    fn remove_mounted_state(&self) -> Result<(), SessionFolderError> {
+        self.local_store.clear();
+        match std::fs::remove_file(&self.ids_file_path) {
+            Ok(()) => {}
+            Err(io_error) if io_error.kind() == io::ErrorKind::NotFound => {}
+            Err(io_error) => return Err(SessionFolderError::StateFolder(io_error)),
+        }
+        for folder_name in ["cache", "spool", "local-store"] {
+            let folder_path = self.state_folder_path.join(folder_name);
+            match std::fs::remove_dir_all(&folder_path) {
+                Ok(()) => {}
+                Err(io_error) if io_error.kind() == io::ErrorKind::NotFound => {}
+                Err(io_error) => return Err(SessionFolderError::StateFolder(io_error)),
+            }
+        }
+        lock(&self.mount_lifetime).note_unmounted();
+        Ok(())
+    }
+    /// The latched grant refusal, when the slot holds one. A
+    /// latched refusal answers every call at once and serves no
+    /// kept state.
+    fn grant_refusal_error(&self) -> Option<SessionFolderError> {
+        let connection_slot = lock(&self.connection_slot);
+        match &*connection_slot {
+            ConnectionSlot::GrantRefused { message } => Some(SessionFolderError::GrantRefused {
+                message: message.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether the call that started at `call_start` spent its
+    /// wait window.
+    fn is_past_deadline(&self, call_start: Instant) -> bool {
+        call_start.elapsed() >= UNREACHABLE_READ_WAIT_DURATION
+    }
+
+    /// The still-unspent part of the wait window of a call that
+    /// started at `call_start`.
+    fn remaining_wait(&self, call_start: Instant) -> Duration {
+        UNREACHABLE_READ_WAIT_DURATION
+            .checked_sub(call_start.elapsed())
+            .unwrap_or(Duration::ZERO)
+    }
+
+    /// Map one failed call onto a terminal error, or end its
+    /// connection and return `None` to retry the call. Only a
+    /// connection that ended while its engine link stands dead
+    /// ends the connection; a timed-out or stream-limited call
+    /// fails alone and the connection stands.
+    fn handle_call_error(
+        &self,
+        call_error: FileServiceCallError,
+        connection_generation: u64,
+        connection: &FileServiceConnection,
+    ) -> Option<SessionFolderError> {
+        match classify_call_failure(call_error, connection.get_engine().is_link_live()) {
+            CallFailure::FailCall(session_error) => Some(session_error),
+            CallFailure::EndConnection => {
+                self.mark_connection_ended(connection_generation, "call ended");
+                None
+            }
+        }
+    }
+
+    /// The root kind learned on the first dial, when learned.
+    fn root_kind_snapshot(&self) -> Option<RootKind> {
+        lock(&self.root_kind).clone()
+    }
+
+    /// Whether the learned machine kind names drive roots.
+    fn is_drive_root_kind(&self) -> bool {
+        matches!(self.root_kind_snapshot(), Some(RootKind::DriveRoots))
+    }
+
+    fn learn_root_kind(
+        &self,
+        connection: &FileServiceConnection,
+        deadline: Instant,
+    ) -> Result<(), FileServiceCallError> {
+        let roots = connection.list_root_path_name_lists_until(deadline)?;
+        let kind = if roots.len() == 1 && roots[0].is_empty() {
+            RootKind::OneRoot
+        } else {
+            RootKind::DriveRoots
+        };
+        *lock(&self.root_kind) = Some(kind);
+        Ok(())
+    }
+
+    /// Ensure one live connection for a call that started at
+    /// `call_start`.
+    fn ensure_live_connection(
+        self: &Arc<Self>,
+        call_start: Instant,
+    ) -> Result<LiveConnection, SessionFolderError> {
+        let deadline = call_start + UNREACHABLE_READ_WAIT_DURATION;
+        let mut slot = lock(&self.connection_slot);
+        loop {
+            if self.is_closed.load(Ordering::SeqCst) {
+                return Err(SessionFolderError::Unreachable);
+            }
+            if let ConnectionSlot::GrantRefused { message } = &*slot {
+                return Err(SessionFolderError::GrantRefused {
+                    message: message.clone(),
+                });
+            }
+            match &*slot {
+                ConnectionSlot::Live {
+                    connection,
+                    connection_generation,
+                } => {
+                    return Ok(LiveConnection {
+                        connection: Arc::clone(connection),
+                        connection_generation: *connection_generation,
+                    })
+                }
+                ConnectionSlot::GrantRefused { .. } => unreachable!(),
+                ConnectionSlot::Idle => {
+                    if Instant::now() >= deadline {
+                        return Err(SessionFolderError::Unreachable);
+                    }
+                    *slot = ConnectionSlot::Dialing;
+                    drop(slot);
+                    return self.dial_as_dialer(call_start, deadline);
+                }
+                ConnectionSlot::Dialing => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(SessionFolderError::Unreachable);
+                    }
+                    slot = self
+                        .connection_slot_changed
+                        .wait_timeout(slot, remaining)
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .0;
+                }
+            }
+        }
+    }
+
+    /// Return the slot from `Dialing` to `Idle` and wake waiters.
+    fn set_slot_idle(&self) {
+        *lock(&self.connection_slot) = ConnectionSlot::Idle;
+        self.connection_slot_changed.notify_all();
+    }
+
+    /// Dial one connection for the caller that holds `Dialing`:
+    /// dial, learn roots, open the watch, publish `Live`, with
+    /// backoff inside the call's wait window.
+    fn dial_as_dialer(
+        self: &Arc<Self>,
+        call_start: Instant,
+        deadline: Instant,
+    ) -> Result<LiveConnection, SessionFolderError> {
+        let mut backoff_seconds: u64 = 1;
+        loop {
+            let dial_outcome = dial_file_service_connection_until(
+                &self.server_address,
+                &self.expected_certificate_fingerprint,
+                &self.connection_token,
+                deadline,
+            );
+            let admitted_connection = match dial_outcome {
+                Ok(connection) => {
+                    let admitted_connection = Arc::new(connection);
+                    match self.learn_root_kind(&admitted_connection, deadline) {
+                        Ok(()) => Some(admitted_connection),
+                        Err(root_kind_error) => {
+                            admitted_connection.close();
+                            if let RootKindFailure::EndDial(session_error) =
+                                classify_root_kind_failure(&root_kind_error)
+                            {
+                                self.set_slot_idle();
+                                return Err(session_error);
+                            }
+                            None
+                        }
+                    }
+                }
+                Err(FileServiceDialError::Refused { message }) => {
+                    *lock(&self.connection_slot) = ConnectionSlot::GrantRefused {
+                        message: message.clone(),
+                    };
+                    self.connection_slot_changed.notify_all();
+                    tracing::info!("the file service dial was refused");
+                    return Err(SessionFolderError::GrantRefused { message });
+                }
+                Err(_) => None,
+            };
+            let Some(admitted_connection) = admitted_connection else {
+                if self.is_closed.load(Ordering::SeqCst) || self.is_past_deadline(call_start) {
+                    self.set_slot_idle();
+                    return Err(SessionFolderError::Unreachable);
+                }
+                let sleep_duration =
+                    Duration::from_secs(backoff_seconds).min(self.remaining_wait(call_start));
+                drop(
+                    self.connection_slot_changed
+                        .wait_timeout_while(lock(&self.connection_slot), sleep_duration, |_| {
+                            !self.is_closed.load(Ordering::SeqCst)
+                        })
+                        .unwrap_or_else(|poison| poison.into_inner()),
+                );
+                backoff_seconds = (backoff_seconds * 2).min(8);
+                if self.is_closed.load(Ordering::SeqCst) || self.is_past_deadline(call_start) {
+                    self.set_slot_idle();
+                    return Err(SessionFolderError::Unreachable);
+                }
+                continue;
+            };
+            // The reader and the published connection share one generation.
+            let connection_generation = {
+                let mut generation_counter = lock(&self.connection_generation_counter);
+                *generation_counter += 1;
+                *generation_counter
+            };
+            self.join_watch_reader();
+            let watch = admitted_connection.open_watch_stream();
+            let mut connection_slot = lock(&self.connection_slot);
+            if self.is_closed.load(Ordering::SeqCst) || self.is_past_deadline(call_start) {
+                *connection_slot = ConnectionSlot::Idle;
+                drop(connection_slot);
+                self.connection_slot_changed.notify_all();
+                admitted_connection.close();
+                return Err(SessionFolderError::Unreachable);
+            }
+            lock(&self.kept_entries).set_current_connection_generation(connection_generation);
+            match watch {
+                Ok(watch_socket) => {
+                    let reader_shared: Arc<SharedSessionFolder> = Arc::clone(self);
+                    let reader_connection = Arc::clone(&admitted_connection);
+                    match std::thread::Builder::new()
+                        .name("koshi-session-folder-watch".to_string())
+                        .spawn(move || {
+                            run_watch_reader(
+                                reader_shared,
+                                reader_connection,
+                                watch_socket,
+                                connection_generation,
+                            );
+                        }) {
+                        Ok(reader_handle) => {
+                            *lock(&self.watch_reader_handle) = Some(reader_handle);
+                        }
+                        Err(spawn_error) => {
+                            lock(&self.kept_entries).end_watch_stream();
+                            tracing::warn!("the watch reader thread did not start: {spawn_error}");
+                        }
+                    }
+                }
+                Err(_) => {
+                    lock(&self.kept_entries).end_watch_stream();
+                }
+            }
+            *connection_slot = ConnectionSlot::Live {
+                connection: Arc::clone(&admitted_connection),
+                connection_generation,
+            };
+            drop(connection_slot);
+            self.connection_slot_changed.notify_all();
+            tracing::info!("the file service connection dialed");
+            return Ok(LiveConnection {
+                connection: admitted_connection,
+                connection_generation,
+            });
         }
     }
 }
@@ -468,6 +827,48 @@ impl SessionFolder {
         state_directory: &Path,
         saved_server: &SavedServer,
     ) -> Result<SessionFolder, SessionFolderError> {
+        Self::open_with_mode(
+            state_directory,
+            saved_server,
+            false,
+            DEFAULT_SESSION_FOLDER_IDLE_MINUTES,
+        )
+    }
+
+    /// Open with the idle minutes that come before an idle unmount.
+    pub fn open_with_idle_minutes(
+        state_directory: &Path,
+        saved_server: &SavedServer,
+        session_folder_idle_minutes: u32,
+    ) -> Result<SessionFolder, SessionFolderError> {
+        Self::open_with_mode(
+            state_directory,
+            saved_server,
+            false,
+            session_folder_idle_minutes,
+        )
+    }
+
+    /// Open the folder after a router restart: the spool and every
+    /// outbox entry keep their state and bytes from the running router.
+    pub fn open_resumed(
+        state_directory: &Path,
+        saved_server: &SavedServer,
+    ) -> Result<SessionFolder, SessionFolderError> {
+        Self::open_with_mode(
+            state_directory,
+            saved_server,
+            true,
+            DEFAULT_SESSION_FOLDER_IDLE_MINUTES,
+        )
+    }
+
+    fn open_with_mode(
+        state_directory: &Path,
+        saved_server: &SavedServer,
+        is_resumed: bool,
+        session_folder_idle_minutes: u32,
+    ) -> Result<SessionFolder, SessionFolderError> {
         let Some(certificate_fingerprint) = saved_server.certificate_fingerprint.as_deref() else {
             return Err(SessionFolderError::NoCertificateFingerprint);
         };
@@ -512,27 +913,61 @@ impl SessionFolder {
         let range_cache =
             RangeCache::open(&state_folder_path.join("cache"), MAX_RANGE_CACHE_BYTE_COUNT)
                 .map_err(SessionFolderError::StateFolder)?;
+        let spool = Spool::open(&state_folder_path.join("spool"))
+            .map_err(SessionFolderError::StateFolder)?;
+        let outbox = Outbox::open(&state_folder_path.join("outbox"))
+            .map_err(SessionFolderError::StateFolder)?;
+        let local_store = LocalStore::open(&state_folder_path.join("local-store"))
+            .map_err(SessionFolderError::StateFolder)?;
+        if !is_resumed {
+            for finished_write in spool.take_all_finished() {
+                outbox
+                    .merge_finished_write(finished_write, OutboxEntryState::NeedsChoice)
+                    .map_err(outbox_error_to_session)?;
+            }
+            outbox
+                .mark_waiting_as_needing_choice()
+                .map_err(outbox_error_to_session)?;
+        }
+        let shared = Arc::new(SharedSessionFolder {
+            server_address: saved_server.server_address.clone(),
+            expected_certificate_fingerprint: certificate_fingerprint.to_string(),
+            connection_token: saved_server.connection_token.clone(),
+            connection_slot: Mutex::new(ConnectionSlot::Idle),
+            connection_slot_changed: Condvar::new(),
+            connection_generation_counter: Mutex::new(0),
+            kept_entries: Mutex::new(KeptEntries::new()),
+            id_table: Mutex::new(id_table),
+            id_append_lock: Mutex::new(Some(ids_append_file)),
+            ids_file_path,
+            id_state_error: Mutex::new(None),
+            range_cache,
+            in_flight_range_fetches: Mutex::new(HashSet::new()),
+            in_flight_range_fetches_changed: Condvar::new(),
+            root_kind: Mutex::new(None),
+            watch_reader_handle: Mutex::new(None),
+            is_closed: AtomicBool::new(false),
+            state_folder_path: state_folder_path.clone(),
+            spool,
+            outbox,
+            local_store,
+            sender_is_closed: AtomicBool::new(false),
+            sender_wake: Mutex::new(()),
+            sender_wake_changed: Condvar::new(),
+            sender_thread_handle: Mutex::new(None),
+            mount_lifetime: Mutex::new(SessionFolderMountLifetime::new(
+                session_folder_idle_minutes,
+            )),
+        });
+        let sender_shared = Arc::clone(&shared);
+        let sender_handle = std::thread::Builder::new()
+            .name("koshi-session-folder-outbox".to_string())
+            .spawn(move || run_outbox_sender(sender_shared))
+            .map_err(SessionFolderError::StateFolder)?;
+        *lock(&shared.sender_thread_handle) = Some(sender_handle);
         Ok(SessionFolder {
             state_lease: std::sync::RwLock::new(Some(lease)),
-            shared: Arc::new(SharedSessionFolder {
-                server_address: saved_server.server_address.clone(),
-                expected_certificate_fingerprint: certificate_fingerprint.to_string(),
-                connection_token: saved_server.connection_token.clone(),
-                connection_slot: Mutex::new(ConnectionSlot::Idle),
-                connection_slot_changed: Condvar::new(),
-                connection_generation_counter: Mutex::new(0),
-                kept_entries: Mutex::new(KeptEntries::new()),
-                id_table: Mutex::new(id_table),
-                id_append_lock: Mutex::new(Some(ids_append_file)),
-                ids_file_path,
-                id_state_error: Mutex::new(None),
-                range_cache,
-                in_flight_range_fetches: Mutex::new(HashSet::new()),
-                in_flight_range_fetches_changed: Condvar::new(),
-                root_kind: Mutex::new(None),
-                watch_reader_handle: Mutex::new(None),
-                is_closed: AtomicBool::new(false),
-            }),
+            shared,
         })
     }
 
@@ -594,36 +1029,39 @@ impl SessionFolder {
     /// the refused and connection errors of the module rules.
     pub fn list_folder(&self, folder_entry_id: u64) -> Result<FolderListing, SessionFolderError> {
         let _lease = self.begin_call()?;
-        if let Some(grant_refusal) = self.grant_refusal_error() {
+        if let Some(grant_refusal) = self.shared.grant_refusal_error() {
             return Err(grant_refusal);
         }
         let call_start = Instant::now();
         let folder_path_names = self.resolve_entry_path_names(folder_entry_id)?;
         loop {
-            if self.is_past_deadline(call_start) {
+            if self.shared.is_past_deadline(call_start) {
                 return Err(SessionFolderError::Unreachable);
             }
-            if folder_entry_id == ROOT_ENTRY_ID && self.is_drive_root_kind() {
+            if folder_entry_id == ROOT_ENTRY_ID && self.shared.is_drive_root_kind() {
                 return self.drive_root_listing(call_start);
             }
             let plan = lock(&self.shared.kept_entries).plan_list_folder(&folder_path_names);
             if let KeptListPlan::Answered(known_listing) = plan {
-                return Ok(FolderListing {
-                    entries: known_listing.entries,
-                    unrepresentable_entry_names: known_listing.unrepresentable_entry_names,
-                });
+                return Ok(self.present_listing(
+                    &folder_path_names,
+                    FolderListing {
+                        entries: known_listing.entries,
+                        unrepresentable_entry_names: known_listing.unrepresentable_entry_names,
+                    },
+                ));
             }
             let LiveConnection {
                 connection,
                 connection_generation,
-            } = self.ensure_live_connection(call_start)?;
-            if folder_entry_id == ROOT_ENTRY_ID && self.is_drive_root_kind() {
+            } = self.shared.ensure_live_connection(call_start)?;
+            if folder_entry_id == ROOT_ENTRY_ID && self.shared.is_drive_root_kind() {
                 return self.drive_root_listing(call_start);
             }
             let started = lock(&self.shared.kept_entries).read_stamp();
             let answer = connection.list_folder_until(
                 &folder_path_names,
-                self.is_drive_root_kind(),
+                self.shared.is_drive_root_kind(),
                 call_start + UNREACHABLE_READ_WAIT_DURATION,
             );
             let mut kept = lock(&self.shared.kept_entries);
@@ -639,10 +1077,14 @@ impl SessionFolder {
                     }
                     kept.store_listing_answer(&listed_folders, connection_generation, started);
                     let requested_folder = listed_folders.remove(0);
-                    return Ok(FolderListing {
-                        entries: requested_folder.entries,
-                        unrepresentable_entry_names: requested_folder.unrepresentable_entry_names,
-                    });
+                    return Ok(self.present_listing(
+                        &folder_path_names,
+                        FolderListing {
+                            entries: requested_folder.entries,
+                            unrepresentable_entry_names: requested_folder
+                                .unrepresentable_entry_names,
+                        },
+                    ));
                 }
                 Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
                     kept.remove_entry(&folder_path_names);
@@ -650,9 +1092,11 @@ impl SessionFolder {
                 }
                 Err(call_error) => {
                     drop(kept);
-                    if let Some(session_error) =
-                        self.handle_call_error(call_error, connection_generation, &connection)
-                    {
+                    if let Some(session_error) = self.shared.handle_call_error(
+                        call_error,
+                        connection_generation,
+                        &connection,
+                    ) {
                         return Err(session_error);
                     }
                 }
@@ -700,22 +1144,22 @@ impl SessionFolder {
     /// the refused and connection errors of the module rules.
     pub fn read_link(&self, entry_id: u64) -> Result<Option<Vec<String>>, SessionFolderError> {
         let _lease = self.begin_call()?;
-        if let Some(grant_refusal) = self.grant_refusal_error() {
+        if let Some(grant_refusal) = self.shared.grant_refusal_error() {
             return Err(grant_refusal);
         }
         let call_start = Instant::now();
         let path_names = self.resolve_entry_path_names(entry_id)?;
-        if entry_id == ROOT_ENTRY_ID && self.is_drive_root_kind() {
+        if entry_id == ROOT_ENTRY_ID && self.shared.is_drive_root_kind() {
             return Err(SessionFolderError::Refused(FileServiceRefusal::NotLink));
         }
         loop {
-            if self.is_past_deadline(call_start) {
+            if self.shared.is_past_deadline(call_start) {
                 return Err(SessionFolderError::Unreachable);
             }
             let LiveConnection {
                 connection,
                 connection_generation,
-            } = self.ensure_live_connection(call_start)?;
+            } = self.shared.ensure_live_connection(call_start)?;
             match connection.read_link_target_names_until(
                 &path_names,
                 call_start + UNREACHABLE_READ_WAIT_DURATION,
@@ -725,9 +1169,11 @@ impl SessionFolder {
                     return Err(SessionFolderError::Refused(FileServiceRefusal::NotFound));
                 }
                 Err(call_error) => {
-                    if let Some(session_error) =
-                        self.handle_call_error(call_error, connection_generation, &connection)
-                    {
+                    if let Some(session_error) = self.shared.handle_call_error(
+                        call_error,
+                        connection_generation,
+                        &connection,
+                    ) {
                         return Err(session_error);
                     }
                 }
@@ -757,6 +1203,11 @@ impl SessionFolder {
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
         self.shared.join_watch_reader();
+        self.shared.sender_is_closed.store(true, Ordering::SeqCst);
+        self.shared.wake_outbox_sender();
+        if let Some(sender_handle) = lock(&self.shared.sender_thread_handle).take() {
+            let _ = sender_handle.join();
+        }
         lock(&self.shared.id_append_lock).take();
         if lock(&self.shared.id_state_error).is_some() {
             tracing::warn!("the session folder ids remain untouched after a failed restore");
@@ -770,6 +1221,337 @@ impl SessionFolder {
             tracing::warn!("the session folder ids did not compact: {write_error}");
         }
         lease.take();
+    }
+    /// Append app bytes to the spool of the file `entry_id` names.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::StaleEntryId`] for an unknown id,
+    /// [`SessionFolderError::NoSpaceOnViewerDisk`] when the spool
+    /// cannot grow, and the refused and connection errors of the
+    /// module rules.
+    pub fn write_file_range(
+        &self,
+        entry_id: u64,
+        start_offset_byte_count: u64,
+        bytes: &[u8],
+    ) -> Result<(), SessionFolderError> {
+        let _lease = self.begin_call()?;
+        let mut path_names = self.resolve_entry_path_names(entry_id)?;
+        if self.shared.local_store.lookup(&path_names).is_some() {
+            return self
+                .shared
+                .local_store
+                .write(&path_names, start_offset_byte_count, bytes)
+                .map_err(local_store_error_to_session);
+        }
+        let call_start = Instant::now();
+        let (stored_name, attributes) = self.read_path_attributes(&path_names, call_start)?;
+        if attributes.entry_kind != FileEntryKind::RegularFile {
+            return Err(SessionFolderError::Refused(
+                FileServiceRefusal::NotRegularFile,
+            ));
+        }
+        if let Some(last_name) = path_names.last_mut() {
+            *last_name = stored_name;
+        }
+        let (base_version, base_file_length_bytes) = match self.shared.spool.describe(&path_names) {
+            Some(description) => (description.base_version, description.base_file_length_bytes),
+            None => (
+                attributes.file_version.clone(),
+                attributes.file_length_bytes,
+            ),
+        };
+        self.shared
+            .spool
+            .write(
+                &path_names,
+                &base_version,
+                base_file_length_bytes,
+                start_offset_byte_count,
+                bytes,
+            )
+            .map_err(write_log_error_to_session)
+    }
+
+    /// Set the spooled length of the file `entry_id` names.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::StaleEntryId`] for an unknown id,
+    /// [`SessionFolderError::NoSpaceOnViewerDisk`] when the spool
+    /// cannot grow, and the refused and connection errors of the
+    /// module rules.
+    pub fn truncate_file(
+        &self,
+        entry_id: u64,
+        new_length_bytes: u64,
+    ) -> Result<(), SessionFolderError> {
+        let _lease = self.begin_call()?;
+        let mut path_names = self.resolve_entry_path_names(entry_id)?;
+        if self.shared.local_store.lookup(&path_names).is_some() {
+            return self
+                .shared
+                .local_store
+                .truncate(&path_names, new_length_bytes)
+                .map_err(local_store_error_to_session);
+        }
+        let call_start = Instant::now();
+        let (stored_name, attributes) = self.read_path_attributes(&path_names, call_start)?;
+        if attributes.entry_kind != FileEntryKind::RegularFile {
+            return Err(SessionFolderError::Refused(
+                FileServiceRefusal::NotRegularFile,
+            ));
+        }
+        if let Some(last_name) = path_names.last_mut() {
+            *last_name = stored_name;
+        }
+        let (base_version, base_file_length_bytes) = match self.shared.spool.describe(&path_names) {
+            Some(description) => (description.base_version, description.base_file_length_bytes),
+            None => (
+                attributes.file_version.clone(),
+                attributes.file_length_bytes,
+            ),
+        };
+        self.shared
+            .spool
+            .truncate(
+                &path_names,
+                &base_version,
+                base_file_length_bytes,
+                new_length_bytes,
+            )
+            .map_err(write_log_error_to_session)
+    }
+
+    /// Finish the app's write to `entry_id`: move the spooled bytes
+    /// into the outbox and start the send.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::StaleEntryId`] for an unknown id and
+    /// [`SessionFolderError::StateFolder`] when the outbox or spool
+    /// cannot hold the write.
+    pub fn sync_file(&self, entry_id: u64) -> Result<(), SessionFolderError> {
+        let _lease = self.begin_call()?;
+        let path_names = self.resolve_entry_path_names(entry_id)?;
+        if self.shared.local_store.lookup(&path_names).is_some() {
+            return Ok(());
+        }
+        let Some(snapshot_result) = self.shared.spool.snapshot(&path_names) else {
+            return Ok(());
+        };
+        let (finished_write, _) = snapshot_result.map_err(SessionFolderError::StateFolder)?;
+        if finished_write.written_ranges.is_empty()
+            && finished_write.file_length_bytes == finished_write.base_file_length_bytes
+        {
+            self.shared.spool.clear(&path_names);
+            return Ok(());
+        }
+        self.shared
+            .outbox
+            .merge_finished_write(finished_write, OutboxEntryState::WaitingToSend)
+            .map_err(outbox_error_to_session)?;
+        self.shared.spool.clear(&path_names);
+        self.shared.wake_outbox_sender();
+        Ok(())
+    }
+
+    /// Create an empty regular file in row `parent_entry_id`.
+    /// Viewer-own names such as `.DS_Store` are created in the
+    /// local store.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::StaleEntryId`] for an unknown parent,
+    /// [`SessionFolderError::Refused`] for a name or a refusal desk
+    /// answers, and the connection errors of the module rules.
+    pub fn create_file(
+        &self,
+        parent_entry_id: u64,
+        entry_name: &str,
+    ) -> Result<FoundEntry, SessionFolderError> {
+        let _lease = self.begin_call()?;
+        let mut path_names = self.resolve_entry_path_names(parent_entry_id)?;
+        path_names.push(entry_name.to_string());
+        koshi_ipc::file_service::validate_path_names(&path_names, false)
+            .map_err(SessionFolderError::Refused)?;
+        if is_viewer_own_name(entry_name) {
+            if self.shared.local_store.lookup(&path_names).is_some() {
+                return Err(SessionFolderError::Refused(FileServiceRefusal::Exists));
+            }
+            let attributes = self
+                .shared
+                .local_store
+                .create(&path_names, 0o644)
+                .map_err(local_store_error_to_session)?;
+            let entry_id = self.assign_entry_id(parent_entry_id, entry_name)?;
+            return Ok(FoundEntry {
+                entry_id,
+                attributes: self.present_attributes(&path_names, attributes),
+            });
+        }
+        let call_start = Instant::now();
+        loop {
+            if let Some(grant_refusal) = self.shared.grant_refusal_error() {
+                return Err(grant_refusal);
+            }
+            if self.shared.is_past_deadline(call_start) {
+                return Err(SessionFolderError::Unreachable);
+            }
+            let LiveConnection {
+                connection,
+                connection_generation,
+            } = self.shared.ensure_live_connection(call_start)?;
+            let started = lock(&self.shared.kept_entries).read_stamp();
+            let answer = connection.create_file(&path_names);
+            let mut kept = lock(&self.shared.kept_entries);
+            if !kept.can_apply(&path_names, connection_generation, started) {
+                continue;
+            }
+            match answer {
+                Ok(attributes) => {
+                    let presented = self.present_attributes(&path_names, attributes);
+                    kept.store_entry_attributes(&path_names, presented.clone());
+                    drop(kept);
+                    let entry_id = self.assign_entry_id(parent_entry_id, entry_name)?;
+                    return Ok(FoundEntry {
+                        entry_id,
+                        attributes: presented,
+                    });
+                }
+                Err(FileServiceCallError::Refused(refusal)) => {
+                    return Err(SessionFolderError::Refused(refusal));
+                }
+                Err(call_error) => {
+                    drop(kept);
+                    if let Some(session_error) = self.shared.handle_call_error(
+                        call_error,
+                        connection_generation,
+                        &connection,
+                    ) {
+                        return Err(session_error);
+                    }
+                }
+            }
+        }
+    }
+
+    /// List the outbox entries in entry-number order.
+    pub fn list_outbox_entries(&self) -> Vec<OutboxEntrySummary> {
+        self.shared.outbox.list_entries()
+    }
+
+    /// Answer one outbox prompt: send, discard, or show the edit.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::OutboxEntryNotFound`] for an unknown number
+    /// and [`SessionFolderError::StateFolder`] when the outbox cannot
+    /// be written.
+    pub fn answer_outbox_entry(
+        &self,
+        entry_number: u64,
+        answer: OutboxAnswer,
+    ) -> Result<Option<ShownOutboxEntry>, SessionFolderError> {
+        let _lease = self.begin_call()?;
+        match answer {
+            OutboxAnswer::Show => {
+                let snapshot = self
+                    .shared
+                    .outbox
+                    .snapshot(entry_number)
+                    .map_err(outbox_error_to_session)?;
+                Ok(Some(ShownOutboxEntry {
+                    path_names: snapshot.meta.path_names,
+                    base_version: snapshot.meta.base_version,
+                    file_length_bytes: snapshot.finished_write.file_length_bytes,
+                    state: snapshot.meta.state,
+                    written_ranges: snapshot.finished_write.written_ranges,
+                    range_bytes: snapshot.finished_write.range_bytes,
+                }))
+            }
+            OutboxAnswer::Send => {
+                self.shared
+                    .outbox
+                    .set_state(entry_number, OutboxEntryState::WaitingToSend)
+                    .map_err(outbox_error_to_session)?;
+                self.shared.wake_outbox_sender();
+                Ok(None)
+            }
+            OutboxAnswer::Discard => {
+                self.shared
+                    .outbox
+                    .remove_entry(entry_number)
+                    .map_err(outbox_error_to_session)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Whether the folder is mounted.
+    pub fn is_mounted(&self) -> bool {
+        lock(&self.shared.mount_lifetime).is_mounted()
+    }
+
+    /// The number of attached terminals that hold the folder.
+    pub fn attached_terminal_count(&self) -> u32 {
+        lock(&self.shared.mount_lifetime).attached_terminal_count()
+    }
+
+    /// Mark the folder mounted at its first use.
+    pub fn note_mounted(&self, now: Instant) {
+        let mut mount_lifetime = lock(&self.shared.mount_lifetime);
+        mount_lifetime.note_first_use(now);
+    }
+
+    /// Record that one more terminal is attached to the folder.
+    pub fn attach_terminal(&self, now: Instant) {
+        lock(&self.shared.mount_lifetime).attach_terminal(now);
+    }
+
+    /// Record that one attached terminal ended.
+    pub fn detach_terminal(&self, now: Instant) {
+        lock(&self.shared.mount_lifetime).detach_terminal(now);
+    }
+
+    /// Whether the folder may unmount at `now`.
+    pub fn should_attempt_idle_unmount(&self, now: Instant) -> bool {
+        lock(&self.shared.mount_lifetime).should_attempt_unmount(now, self.shared.outbox.is_empty())
+    }
+
+    /// Record that the system refused the unmount at `now`. The next
+    /// attempt comes after one more idle period.
+    pub fn note_idle_unmount_refused(&self, now: Instant) {
+        lock(&self.shared.mount_lifetime).note_unmount_refused(now);
+    }
+
+    /// Unmount after the system unmounted the folder: move every spool
+    /// into the outbox, close the folder and delete the cache, the id
+    /// table and the local store. The outbox stays.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::StateFolder`] when the state folder
+    /// cannot be cleaned.
+    pub fn unmount(&self) -> Result<(), SessionFolderError> {
+        {
+            let _lease = self.begin_call()?;
+            self.shared.flush_spool_into_outbox()?;
+        }
+        self.close();
+        self.shared.remove_mounted_state()
+    }
+
+    /// Unmount at once when the grant ends. Returns `true` when a
+    /// mounted folder unmounted, and `false` when the folder was not
+    /// mounted.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::StateFolder`] when the state folder
+    /// cannot be cleaned.
+    pub fn unmount_on_grant_end(&self) -> Result<bool, SessionFolderError> {
+        if !lock(&self.shared.mount_lifetime).should_force_unmount_on_grant_end() {
+            return Ok(false);
+        }
+        self.shared.flush_spool_into_outbox()?;
+        self.close();
+        self.shared.remove_mounted_state()?;
+        Ok(true)
     }
 }
 
@@ -791,54 +1573,6 @@ impl SessionFolder {
             return Err(SessionFolderError::Unreachable);
         }
         Ok(lease)
-    }
-
-    /// The latched grant refusal, when the slot holds one. A
-    /// latched refusal answers every call at once and serves no
-    /// kept state.
-    fn grant_refusal_error(&self) -> Option<SessionFolderError> {
-        let connection_slot = lock(&self.shared.connection_slot);
-        match &*connection_slot {
-            ConnectionSlot::GrantRefused { message } => Some(SessionFolderError::GrantRefused {
-                message: message.clone(),
-            }),
-            _ => None,
-        }
-    }
-
-    /// Whether the call that started at `call_start` spent its
-    /// wait window.
-    fn is_past_deadline(&self, call_start: Instant) -> bool {
-        call_start.elapsed() >= UNREACHABLE_READ_WAIT_DURATION
-    }
-
-    /// The still-unspent part of the wait window of a call that
-    /// started at `call_start`.
-    fn remaining_wait(&self, call_start: Instant) -> Duration {
-        UNREACHABLE_READ_WAIT_DURATION
-            .checked_sub(call_start.elapsed())
-            .unwrap_or(Duration::ZERO)
-    }
-
-    /// Map one failed call onto a terminal error, or end its
-    /// connection and return `None` to retry the call. Only a
-    /// connection that ended while its engine link stands dead
-    /// ends the connection; a timed-out or stream-limited call
-    /// fails alone and the connection stands.
-    fn handle_call_error(
-        &self,
-        call_error: FileServiceCallError,
-        connection_generation: u64,
-        connection: &FileServiceConnection,
-    ) -> Option<SessionFolderError> {
-        match classify_call_failure(call_error, connection.get_engine().is_link_live()) {
-            CallFailure::FailCall(session_error) => Some(session_error),
-            CallFailure::EndConnection => {
-                self.shared
-                    .mark_connection_ended(connection_generation, "call ended");
-                None
-            }
-        }
     }
 
     /// Resolve `entry_id` to its path names, touching the id and
@@ -941,31 +1675,6 @@ impl SessionFolder {
         Ok(entry_id)
     }
 
-    /// The root kind learned on the first dial, when learned.
-    fn root_kind_snapshot(&self) -> Option<RootKind> {
-        lock(&self.shared.root_kind).clone()
-    }
-
-    /// Whether the learned machine kind names drive roots.
-    fn is_drive_root_kind(&self) -> bool {
-        matches!(self.root_kind_snapshot(), Some(RootKind::DriveRoots))
-    }
-
-    fn learn_root_kind(
-        &self,
-        connection: &FileServiceConnection,
-        deadline: Instant,
-    ) -> Result<(), FileServiceCallError> {
-        let roots = connection.list_root_path_name_lists_until(deadline)?;
-        let kind = if roots.len() == 1 && roots[0].is_empty() {
-            RootKind::OneRoot
-        } else {
-            RootKind::DriveRoots
-        };
-        *lock(&self.shared.root_kind) = Some(kind);
-        Ok(())
-    }
-
     /// Hand one finished range fetch: when the head version is the
     /// version used, the trailer agrees, and the byte count is the
     /// run's, cache the blocks and return `true`. Otherwise mark
@@ -1031,192 +1740,6 @@ impl SessionFolder {
         self.shared.in_flight_range_fetches_changed.notify_all();
     }
 
-    /// Ensure one live connection for a call that started at
-    /// `call_start`.
-    fn ensure_live_connection(
-        &self,
-        call_start: Instant,
-    ) -> Result<LiveConnection, SessionFolderError> {
-        let deadline = call_start + UNREACHABLE_READ_WAIT_DURATION;
-        let mut slot = lock(&self.shared.connection_slot);
-        loop {
-            if self.shared.is_closed.load(Ordering::SeqCst) {
-                return Err(SessionFolderError::Unreachable);
-            }
-            if let ConnectionSlot::GrantRefused { message } = &*slot {
-                return Err(SessionFolderError::GrantRefused {
-                    message: message.clone(),
-                });
-            }
-            match &*slot {
-                ConnectionSlot::Live {
-                    connection,
-                    connection_generation,
-                } => {
-                    return Ok(LiveConnection {
-                        connection: Arc::clone(connection),
-                        connection_generation: *connection_generation,
-                    })
-                }
-                ConnectionSlot::GrantRefused { .. } => unreachable!(),
-                ConnectionSlot::Idle => {
-                    if Instant::now() >= deadline {
-                        return Err(SessionFolderError::Unreachable);
-                    }
-                    *slot = ConnectionSlot::Dialing;
-                    drop(slot);
-                    return self.dial_as_dialer(call_start, deadline);
-                }
-                ConnectionSlot::Dialing => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(SessionFolderError::Unreachable);
-                    }
-                    slot = self
-                        .shared
-                        .connection_slot_changed
-                        .wait_timeout(slot, remaining)
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .0;
-                }
-            }
-        }
-    }
-
-    /// Return the slot from `Dialing` to `Idle` and wake waiters.
-    fn set_slot_idle(&self) {
-        *lock(&self.shared.connection_slot) = ConnectionSlot::Idle;
-        self.shared.connection_slot_changed.notify_all();
-    }
-
-    /// Dial one connection for the caller that holds `Dialing`:
-    /// dial, learn roots, open the watch, publish `Live`, with
-    /// backoff inside the call's wait window.
-    fn dial_as_dialer(
-        &self,
-        call_start: Instant,
-        deadline: Instant,
-    ) -> Result<LiveConnection, SessionFolderError> {
-        let mut backoff_seconds: u64 = 1;
-        loop {
-            let dial_outcome = dial_file_service_connection_until(
-                &self.shared.server_address,
-                &self.shared.expected_certificate_fingerprint,
-                &self.shared.connection_token,
-                deadline,
-            );
-            let admitted_connection = match dial_outcome {
-                Ok(connection) => {
-                    let admitted_connection = Arc::new(connection);
-                    match self.learn_root_kind(&admitted_connection, deadline) {
-                        Ok(()) => Some(admitted_connection),
-                        Err(root_kind_error) => {
-                            admitted_connection.close();
-                            if let RootKindFailure::EndDial(session_error) =
-                                classify_root_kind_failure(&root_kind_error)
-                            {
-                                self.set_slot_idle();
-                                return Err(session_error);
-                            }
-                            None
-                        }
-                    }
-                }
-                Err(FileServiceDialError::Refused { message }) => {
-                    *lock(&self.shared.connection_slot) = ConnectionSlot::GrantRefused {
-                        message: message.clone(),
-                    };
-                    self.shared.connection_slot_changed.notify_all();
-                    tracing::info!("the file service dial was refused");
-                    return Err(SessionFolderError::GrantRefused { message });
-                }
-                Err(_) => None,
-            };
-            let Some(admitted_connection) = admitted_connection else {
-                if self.shared.is_closed.load(Ordering::SeqCst) || self.is_past_deadline(call_start)
-                {
-                    self.set_slot_idle();
-                    return Err(SessionFolderError::Unreachable);
-                }
-                let sleep_duration =
-                    Duration::from_secs(backoff_seconds).min(self.remaining_wait(call_start));
-                drop(
-                    self.shared
-                        .connection_slot_changed
-                        .wait_timeout_while(
-                            lock(&self.shared.connection_slot),
-                            sleep_duration,
-                            |_| !self.shared.is_closed.load(Ordering::SeqCst),
-                        )
-                        .unwrap_or_else(|poison| poison.into_inner()),
-                );
-                backoff_seconds = (backoff_seconds * 2).min(8);
-                if self.shared.is_closed.load(Ordering::SeqCst) || self.is_past_deadline(call_start)
-                {
-                    self.set_slot_idle();
-                    return Err(SessionFolderError::Unreachable);
-                }
-                continue;
-            };
-            // The reader and the published connection share one generation.
-            let connection_generation = {
-                let mut generation_counter = lock(&self.shared.connection_generation_counter);
-                *generation_counter += 1;
-                *generation_counter
-            };
-            self.shared.join_watch_reader();
-            let watch = admitted_connection.open_watch_stream();
-            let mut connection_slot = lock(&self.shared.connection_slot);
-            if self.shared.is_closed.load(Ordering::SeqCst) || self.is_past_deadline(call_start) {
-                *connection_slot = ConnectionSlot::Idle;
-                drop(connection_slot);
-                self.shared.connection_slot_changed.notify_all();
-                admitted_connection.close();
-                return Err(SessionFolderError::Unreachable);
-            }
-            lock(&self.shared.kept_entries)
-                .set_current_connection_generation(connection_generation);
-            match watch {
-                Ok(watch_socket) => {
-                    let reader_shared = Arc::clone(&self.shared);
-                    let reader_connection = Arc::clone(&admitted_connection);
-                    match std::thread::Builder::new()
-                        .name("koshi-session-folder-watch".to_string())
-                        .spawn(move || {
-                            run_watch_reader(
-                                reader_shared,
-                                reader_connection,
-                                watch_socket,
-                                connection_generation,
-                            );
-                        }) {
-                        Ok(reader_handle) => {
-                            *lock(&self.shared.watch_reader_handle) = Some(reader_handle);
-                        }
-                        Err(spawn_error) => {
-                            lock(&self.shared.kept_entries).end_watch_stream();
-                            tracing::warn!("the watch reader thread did not start: {spawn_error}");
-                        }
-                    }
-                }
-                Err(_) => {
-                    lock(&self.shared.kept_entries).end_watch_stream();
-                }
-            }
-            *connection_slot = ConnectionSlot::Live {
-                connection: Arc::clone(&admitted_connection),
-                connection_generation,
-            };
-            drop(connection_slot);
-            self.shared.connection_slot_changed.notify_all();
-            tracing::info!("the file service connection dialed");
-            return Ok(LiveConnection {
-                connection: admitted_connection,
-                connection_generation,
-            });
-        }
-    }
-
     /// Read attributes with a shared call start, for
     /// `read_file_range`'s deadline.
     fn read_entry_attributes_at(
@@ -1235,17 +1758,22 @@ impl SessionFolder {
         call_start: Instant,
     ) -> Result<(String, FileServiceAttributes), SessionFolderError> {
         let name = path.last().cloned().unwrap_or_default();
+        if let Some(local_attributes) = self.shared.local_store.lookup(path) {
+            return Ok((name, self.present_attributes(path, local_attributes)));
+        }
         loop {
-            if let Some(refusal) = self.grant_refusal_error() {
+            if let Some(refusal) = self.shared.grant_refusal_error() {
                 return Err(refusal);
             }
-            if path.is_empty() && self.is_drive_root_kind() {
+            if path.is_empty() && self.shared.is_drive_root_kind() {
                 return Ok((name, synthetic_drive_root_attributes()));
             }
             {
                 let mut kept = lock(&self.shared.kept_entries);
                 match kept.plan_read_entry_attributes(path) {
-                    KeptEntryPlan::Answered(attributes) => return Ok((name, attributes)),
+                    KeptEntryPlan::Answered(attributes) => {
+                        return Ok((name, self.present_attributes(path, attributes)))
+                    }
                     KeptEntryPlan::NotFound => {
                         return Err(SessionFolderError::Refused(FileServiceRefusal::NotFound))
                     }
@@ -1255,8 +1783,8 @@ impl SessionFolder {
             let LiveConnection {
                 connection,
                 connection_generation,
-            } = self.ensure_live_connection(call_start)?;
-            if path.is_empty() && self.is_drive_root_kind() {
+            } = self.shared.ensure_live_connection(call_start)?;
+            if path.is_empty() && self.shared.is_drive_root_kind() {
                 return Ok((name, synthetic_drive_root_attributes()));
             }
             let started = lock(&self.shared.kept_entries).read_stamp();
@@ -1273,7 +1801,8 @@ impl SessionFolder {
                         .map_err(SessionFolderError::Refused)?;
                     let stored_name = stored_path.last().cloned().unwrap_or_default();
                     kept.store_entry_attributes(&stored_path, answer.attributes.clone());
-                    return Ok((stored_name, answer.attributes));
+                    let presented = self.present_attributes(&stored_path, answer.attributes);
+                    return Ok((stored_name, presented));
                 }
                 Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
                     kept.remove_entry(path);
@@ -1281,9 +1810,11 @@ impl SessionFolder {
                 }
                 Err(call_error) => {
                     drop(kept);
-                    if let Some(session_error) =
-                        self.handle_call_error(call_error, connection_generation, &connection)
-                    {
+                    if let Some(session_error) = self.shared.handle_call_error(
+                        call_error,
+                        connection_generation,
+                        &connection,
+                    ) {
                         return Err(session_error);
                     }
                 }
@@ -1297,15 +1828,17 @@ impl SessionFolder {
             let LiveConnection {
                 connection,
                 connection_generation,
-            } = self.ensure_live_connection(call_start)?;
+            } = self.shared.ensure_live_connection(call_start)?;
             let started = lock(&self.shared.kept_entries).read_stamp();
             let deadline = call_start + UNREACHABLE_READ_WAIT_DURATION;
             let drive_path_name_lists = match connection.list_root_path_name_lists_until(deadline) {
                 Ok(roots) => roots,
                 Err(call_error) => {
-                    if let Some(session_error) =
-                        self.handle_call_error(call_error, connection_generation, &connection)
-                    {
+                    if let Some(session_error) = self.shared.handle_call_error(
+                        call_error,
+                        connection_generation,
+                        &connection,
+                    ) {
                         return Err(session_error);
                     }
                     continue;
@@ -1323,9 +1856,11 @@ impl SessionFolder {
                         continue;
                     }
                     Err(call_error) => {
-                        if let Some(session_error) =
-                            self.handle_call_error(call_error, connection_generation, &connection)
-                        {
+                        if let Some(session_error) = self.shared.handle_call_error(
+                            call_error,
+                            connection_generation,
+                            &connection,
+                        ) {
                             return Err(session_error);
                         }
                         has_call_ended = true;
@@ -1360,7 +1895,52 @@ impl SessionFolder {
                 connection_generation,
                 started,
             );
-            return Ok(folder_listing);
+            return Ok(self.present_listing(&[], folder_listing));
+        }
+    }
+
+    /// Overlay spool lengths and the viewer's permission bits.
+    fn present_attributes(
+        &self,
+        path_names: &[String],
+        mut attributes: FileServiceAttributes,
+    ) -> FileServiceAttributes {
+        if let Some(logical_length_bytes) = self.shared.spool.logical_length(path_names) {
+            attributes.file_length_bytes = logical_length_bytes;
+        }
+        if attributes.entry_kind == FileEntryKind::RegularFile {
+            attributes.unix_mode &= !0o111;
+        }
+        attributes
+    }
+
+    /// Present a folder listing with the viewer's own files merged in.
+    fn present_listing(
+        &self,
+        folder_path_names: &[String],
+        listing: FolderListing,
+    ) -> FolderListing {
+        let mut entries: Vec<FileServiceEntry> = listing
+            .entries
+            .into_iter()
+            .filter(|entry| !is_viewer_own_name(&entry.entry_name))
+            .map(|mut entry| {
+                let mut entry_path = folder_path_names.to_vec();
+                entry_path.push(entry.entry_name.clone());
+                entry.attributes = self.present_attributes(&entry_path, entry.attributes);
+                entry
+            })
+            .collect();
+        for mut local_entry in self.shared.local_store.list_children(folder_path_names) {
+            let mut entry_path = folder_path_names.to_vec();
+            entry_path.push(local_entry.entry_name.clone());
+            local_entry.attributes = self.present_attributes(&entry_path, local_entry.attributes);
+            entries.push(local_entry);
+        }
+        entries.sort_by(|left, right| left.entry_name.as_bytes().cmp(right.entry_name.as_bytes()));
+        FolderListing {
+            entries,
+            unrepresentable_entry_names: listing.unrepresentable_entry_names,
         }
     }
 
@@ -1376,9 +1956,21 @@ impl SessionFolder {
         const MAX_BLOCKS_PER_FETCH: u64 = 16;
         let path_names = self.resolve_entry_path_names(entry_id)?;
         let original_length = output_bytes.len();
+        if self.shared.local_store.lookup(&path_names).is_some() {
+            self.shared
+                .local_store
+                .read(
+                    &path_names,
+                    start_offset_byte_count,
+                    byte_count,
+                    output_bytes,
+                )
+                .map_err(local_store_error_to_session)?;
+            return Ok(());
+        }
         'attempt: loop {
             output_bytes.truncate(original_length);
-            if self.is_past_deadline(call_start) {
+            if self.shared.is_past_deadline(call_start) {
                 return Err(SessionFolderError::Unreachable);
             }
             let attributes = self.read_entry_attributes_at(entry_id, call_start)?;
@@ -1387,24 +1979,41 @@ impl SessionFolder {
                     FileServiceRefusal::NotRegularFile,
                 ));
             }
-            let file_length = attributes.file_length_bytes;
+            let logical_length = attributes.file_length_bytes;
+            let spool_description = self.shared.spool.describe(&path_names);
+            let base_length = spool_description
+                .as_ref()
+                .map_or(logical_length, |description| {
+                    description.base_file_length_bytes
+                });
+            let base_version = spool_description.as_ref().map_or_else(
+                || attributes.file_version.clone(),
+                |description| description.base_version.clone(),
+            );
             let end_byte = start_offset_byte_count
                 .saturating_add(byte_count)
-                .min(file_length);
+                .min(logical_length);
             if start_offset_byte_count >= end_byte {
                 return Ok(());
             }
-            let version = &attributes.file_version;
+            let base_end_byte = end_byte.min(base_length);
+            let version = &base_version;
             let block_size = RANGE_CACHE_BLOCK_BYTE_COUNT;
             let mut block_index = start_offset_byte_count / block_size;
-            let last_block = (end_byte - 1) / block_size;
-            while block_index <= last_block {
-                if self.shared.is_closed.load(Ordering::SeqCst) || self.is_past_deadline(call_start)
+            let base_last_block = if start_offset_byte_count < base_end_byte {
+                Some((base_end_byte - 1) / block_size)
+            } else {
+                None
+            };
+            while base_last_block.is_some_and(|last_block| block_index <= last_block) {
+                let last_block = base_last_block.unwrap_or(block_index);
+                if self.shared.is_closed.load(Ordering::SeqCst)
+                    || self.shared.is_past_deadline(call_start)
                 {
                     return Err(SessionFolderError::Unreachable);
                 }
                 let offset = block_index * block_size;
-                let expected_bytes = block_size.min(file_length - offset);
+                let expected_bytes = block_size.min(base_length - offset);
                 if let Some(bytes) = self.shared.range_cache.read_block(
                     &path_names,
                     version,
@@ -1416,7 +2025,7 @@ impl SessionFolder {
                         &bytes,
                         offset,
                         start_offset_byte_count,
-                        end_byte,
+                        base_end_byte,
                     );
                     block_index += 1;
                     continue;
@@ -1453,14 +2062,14 @@ impl SessionFolder {
                         drop(
                             self.shared
                                 .in_flight_range_fetches_changed
-                                .wait_timeout(claims, self.remaining_wait(call_start))
+                                .wait_timeout(claims, self.shared.remaining_wait(call_start))
                                 .unwrap_or_else(|poison| poison.into_inner()),
                         );
                     }
                     continue;
                 }
                 drop(claims);
-                let count = (keys.len() as u64 * block_size).min(file_length - offset);
+                let count = (keys.len() as u64 * block_size).min(base_length - offset);
                 let fetch = self.fetch_missing_run(&keys[0], count, call_start);
                 self.finish_range_fetch_blocks(&keys);
                 let Some(bytes) = fetch? else {
@@ -1471,9 +2080,25 @@ impl SessionFolder {
                     &bytes,
                     offset,
                     start_offset_byte_count,
-                    end_byte,
+                    base_end_byte,
                 );
                 block_index += keys.len() as u64;
+            }
+            let desired_byte_count = (end_byte - start_offset_byte_count) as usize;
+            let appended_byte_count = output_bytes.len() - original_length;
+            if appended_byte_count < desired_byte_count {
+                output_bytes.extend(std::iter::repeat_n(
+                    0u8,
+                    desired_byte_count - appended_byte_count,
+                ));
+            }
+            if spool_description.is_some() {
+                let output_slice =
+                    &mut output_bytes[original_length..original_length + desired_byte_count];
+                self.shared
+                    .spool
+                    .overlay_into(&path_names, start_offset_byte_count, end_byte, output_slice)
+                    .map_err(SessionFolderError::StateFolder)?;
             }
             return Ok(());
         }
@@ -1489,7 +2114,7 @@ impl SessionFolder {
         let LiveConnection {
             connection,
             connection_generation,
-        } = self.ensure_live_connection(call_start)?;
+        } = self.shared.ensure_live_connection(call_start)?;
         let mut bytes = Vec::with_capacity(count as usize);
         let start_stamp = lock(&self.shared.kept_entries).read_stamp();
         let answer = connection.read_byte_range_until(
@@ -1522,7 +2147,10 @@ impl SessionFolder {
                 }
             }
             Err(call_error) => {
-                match self.handle_call_error(call_error, connection_generation, &connection) {
+                match self
+                    .shared
+                    .handle_call_error(call_error, connection_generation, &connection)
+                {
                     Some(session_error) => Err(session_error),
                     None => Ok(None),
                 }
@@ -1550,4 +2178,335 @@ fn append_intersection(
     let slice_start = (overlap_start_byte_count - aligned_start_byte_count) as usize;
     let slice_end = (overlap_end_byte_count - aligned_start_byte_count) as usize;
     output_bytes.extend_from_slice(&aligned_bytes[slice_start..slice_end]);
+}
+
+fn outbox_error_to_session(error: OutboxError) -> SessionFolderError {
+    match error {
+        OutboxError::NotFound => SessionFolderError::OutboxEntryNotFound,
+        OutboxError::Io(io_error) => SessionFolderError::StateFolder(io_error),
+        OutboxError::WriteLog(WriteLogError::NoSpace) => SessionFolderError::NoSpaceOnViewerDisk,
+        OutboxError::WriteLog(WriteLogError::Io(io_error)) => {
+            SessionFolderError::StateFolder(io_error)
+        }
+    }
+}
+
+fn local_store_error_to_session(error: LocalStoreError) -> SessionFolderError {
+    match error {
+        LocalStoreError::AlreadyExists => SessionFolderError::Refused(FileServiceRefusal::Exists),
+        LocalStoreError::NotFound => SessionFolderError::LocalFileNotFound,
+        LocalStoreError::NoSpace => SessionFolderError::NoSpaceOnViewerDisk,
+        LocalStoreError::Io(io_error) => SessionFolderError::StateFolder(io_error),
+    }
+}
+
+fn write_log_error_to_session(error: WriteLogError) -> SessionFolderError {
+    match error {
+        WriteLogError::NoSpace => SessionFolderError::NoSpaceOnViewerDisk,
+        WriteLogError::Io(io_error) => SessionFolderError::StateFolder(io_error),
+    }
+}
+
+fn refusal_reason_text(refusal: FileServiceRefusal) -> String {
+    match refusal {
+        FileServiceRefusal::NotWritable { reason } => match reason {
+            koshi_ipc::file_service::NotWritableReason::NoWriteAccess => {
+                "no write permission".to_string()
+            }
+            koshi_ipc::file_service::NotWritableReason::ReadOnlyFileSystem => {
+                "read-only file system".to_string()
+            }
+            koshi_ipc::file_service::NotWritableReason::NoSpace => {
+                "no space left on device".to_string()
+            }
+            koshi_ipc::file_service::NotWritableReason::HeldOpenByAnotherProgram => {
+                "held open by another program".to_string()
+            }
+            koshi_ipc::file_service::NotWritableReason::RestorePending => {
+                "an earlier save is still being restored".to_string()
+            }
+        },
+        FileServiceRefusal::PermissionDenied => "permission denied".to_string(),
+        _ => "desk refused the save".to_string(),
+    }
+}
+
+fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
+    loop {
+        if shared.is_closed.load(Ordering::SeqCst) || shared.sender_is_closed.load(Ordering::SeqCst)
+        {
+            break;
+        }
+        let entries = shared.outbox.list_entries();
+        let mut has_waiting_entry = false;
+        for entry in &entries {
+            if shared.is_closed.load(Ordering::SeqCst)
+                || shared.sender_is_closed.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            if entry.state != OutboxEntryState::WaitingToSend {
+                continue;
+            }
+            has_waiting_entry = true;
+            if let Err(error) = send_one_outbox_entry(&shared, entry.entry_number) {
+                if !matches!(
+                    error,
+                    SessionFolderError::Unreachable | SessionFolderError::GrantRefused { .. }
+                ) {
+                    tracing::warn!("an outbox send stopped: {error}");
+                }
+            }
+        }
+        if shared.is_closed.load(Ordering::SeqCst) || shared.sender_is_closed.load(Ordering::SeqCst)
+        {
+            break;
+        }
+        let wait_duration = if has_waiting_entry {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(10)
+        };
+        let wake_guard = lock(&shared.sender_wake);
+        let _ = shared
+            .sender_wake_changed
+            .wait_timeout(wake_guard, wait_duration);
+    }
+}
+
+fn send_one_outbox_entry(
+    shared: &Arc<SharedSessionFolder>,
+    entry_number: u64,
+) -> Result<(), SessionFolderError> {
+    let snapshot = shared
+        .outbox
+        .snapshot(entry_number)
+        .map_err(outbox_error_to_session)?;
+    if snapshot.meta.state != OutboxEntryState::WaitingToSend {
+        return Ok(());
+    }
+    let call_start = Instant::now();
+    let path_names = snapshot.meta.path_names.clone();
+    let desk_attributes = loop {
+        if shared.is_closed.load(Ordering::SeqCst) {
+            return Err(SessionFolderError::Unreachable);
+        }
+        if let Some(grant_refusal) = shared.grant_refusal_error() {
+            return Err(grant_refusal);
+        }
+        if shared.is_past_deadline(call_start) {
+            return Err(SessionFolderError::Unreachable);
+        }
+        let LiveConnection {
+            connection,
+            connection_generation,
+        } = shared.ensure_live_connection(call_start)?;
+        let started = lock(&shared.kept_entries).read_stamp();
+        let answer = connection
+            .read_entry_attributes_until(&path_names, call_start + UNREACHABLE_READ_WAIT_DURATION);
+        let mut kept = lock(&shared.kept_entries);
+        if !kept.can_apply(&path_names, connection_generation, started) {
+            drop(kept);
+            continue;
+        }
+        match answer {
+            Ok(answer) => {
+                kept.store_entry_attributes(&path_names, answer.attributes.clone());
+                drop(kept);
+                break Some(answer.attributes);
+            }
+            Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
+                kept.remove_entry(&path_names);
+                drop(kept);
+                break None;
+            }
+            Err(call_error) => {
+                drop(kept);
+                if let Some(session_error) =
+                    shared.handle_call_error(call_error, connection_generation, &connection)
+                {
+                    return Err(session_error);
+                }
+            }
+        }
+    };
+    let Some(desk_attributes) = desk_attributes else {
+        shared
+            .outbox
+            .set_state(entry_number, OutboxEntryState::GoneFromDesk)
+            .map_err(outbox_error_to_session)?;
+        return Ok(());
+    };
+    let send_base_version = snapshot.meta.base_version.clone();
+    if desk_attributes.file_version != send_base_version {
+        if desk_attributes.entry_kind != FileEntryKind::RegularFile
+            || desk_attributes.file_length_bytes != snapshot.finished_write.file_length_bytes
+        {
+            shared
+                .outbox
+                .set_state(entry_number, OutboxEntryState::ChangedOnDesk)
+                .map_err(outbox_error_to_session)?;
+            return Ok(());
+        }
+        let mut desk_range_bytes = Vec::with_capacity(snapshot.finished_write.range_bytes.len());
+        let mut is_same_content = true;
+        for written_range in &snapshot.finished_write.written_ranges {
+            let range_start = desk_range_bytes.len();
+            let range_bytes = loop {
+                if shared.is_closed.load(Ordering::SeqCst) {
+                    return Err(SessionFolderError::Unreachable);
+                }
+                if let Some(grant_refusal) = shared.grant_refusal_error() {
+                    return Err(grant_refusal);
+                }
+                let LiveConnection {
+                    connection,
+                    connection_generation,
+                } = shared.ensure_live_connection(call_start)?;
+                let started = lock(&shared.kept_entries).read_stamp();
+                let mut range_bytes = Vec::new();
+                let answer = connection.read_byte_range_until(
+                    &path_names,
+                    written_range.start_offset_byte_count,
+                    written_range.byte_count,
+                    &mut range_bytes,
+                    Some(call_start + UNREACHABLE_READ_WAIT_DURATION),
+                );
+                if !lock(&shared.kept_entries).can_apply(
+                    &path_names,
+                    connection_generation,
+                    started,
+                ) {
+                    continue;
+                }
+                match answer {
+                    Ok(range_answer) => {
+                        if range_answer.head_file_version != desk_attributes.file_version
+                            || range_answer.trailer_file_version != desk_attributes.file_version
+                            || range_answer.byte_count_read != written_range.byte_count
+                            || range_bytes.len() as u64 != written_range.byte_count
+                        {
+                            shared
+                                .outbox
+                                .set_state(entry_number, OutboxEntryState::ChangedOnDesk)
+                                .map_err(outbox_error_to_session)?;
+                            return Ok(());
+                        }
+                        break range_bytes;
+                    }
+                    Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
+                        shared
+                            .outbox
+                            .set_state(entry_number, OutboxEntryState::GoneFromDesk)
+                            .map_err(outbox_error_to_session)?;
+                        return Ok(());
+                    }
+                    Err(call_error) => {
+                        if let Some(session_error) =
+                            shared.handle_call_error(call_error, connection_generation, &connection)
+                        {
+                            return Err(session_error);
+                        }
+                    }
+                }
+            };
+            desk_range_bytes.extend_from_slice(&range_bytes);
+            let range_byte_count = written_range.byte_count as usize;
+            if desk_range_bytes[range_start..range_start + range_byte_count]
+                != snapshot.finished_write.range_bytes[range_start..range_start + range_byte_count]
+            {
+                is_same_content = false;
+                break;
+            }
+        }
+        if !is_same_content {
+            shared
+                .outbox
+                .set_state(entry_number, OutboxEntryState::ChangedOnDesk)
+                .map_err(outbox_error_to_session)?;
+            return Ok(());
+        }
+        shared
+            .spool
+            .rebase_after_save(
+                &path_names,
+                0,
+                snapshot.finished_write.file_length_bytes,
+                &desk_attributes.file_version,
+            )
+            .map_err(SessionFolderError::StateFolder)?;
+        lock(&shared.kept_entries).mark_attributes_unknown(&path_names);
+        shared
+            .outbox
+            .finish_save(
+                entry_number,
+                snapshot.revision,
+                &desk_attributes.file_version,
+            )
+            .map_err(outbox_error_to_session)?;
+        return Ok(());
+    }
+    let LiveConnection {
+        connection,
+        connection_generation,
+    } = shared.ensure_live_connection(call_start)?;
+    let started = lock(&shared.kept_entries).read_stamp();
+    match connection.write_session_file(
+        &path_names,
+        &send_base_version,
+        snapshot.finished_write.file_length_bytes,
+        &snapshot.finished_write.written_ranges,
+        &snapshot.finished_write.range_bytes,
+    ) {
+        Ok(new_version) => {
+            if !lock(&shared.kept_entries).can_apply(&path_names, connection_generation, started) {
+                return Err(SessionFolderError::Unreachable);
+            }
+            lock(&shared.kept_entries).mark_attributes_unknown(&path_names);
+            shared
+                .spool
+                .rebase_after_save(
+                    &path_names,
+                    0,
+                    snapshot.finished_write.file_length_bytes,
+                    &new_version,
+                )
+                .map_err(SessionFolderError::StateFolder)?;
+            shared
+                .outbox
+                .finish_save(entry_number, snapshot.revision, &new_version)
+                .map_err(outbox_error_to_session)?;
+            Ok(())
+        }
+        Err(FileServiceCallError::Refused(FileServiceRefusal::Changed)) => {
+            shared
+                .outbox
+                .set_state(entry_number, OutboxEntryState::ChangedOnDesk)
+                .map_err(outbox_error_to_session)?;
+            Ok(())
+        }
+        Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
+            shared
+                .outbox
+                .set_state(entry_number, OutboxEntryState::GoneFromDesk)
+                .map_err(outbox_error_to_session)?;
+            Ok(())
+        }
+        Err(FileServiceCallError::Refused(file_service_refusal)) => {
+            let reason_text = refusal_reason_text(file_service_refusal);
+            shared
+                .outbox
+                .set_state(entry_number, OutboxEntryState::Refused { reason_text })
+                .map_err(outbox_error_to_session)?;
+            Ok(())
+        }
+        Err(call_error) => {
+            if let Some(session_error) =
+                shared.handle_call_error(call_error, connection_generation, &connection)
+            {
+                return Err(session_error);
+            }
+            Ok(())
+        }
+    }
 }

@@ -1766,20 +1766,38 @@ pub fn run_router(
         }
     }
 
-    let (forward_registry, forward_records) = match router_resume_read.outcome {
-        resume_record::RouterResumeReadOutcome::Parsed(parsed_router_resume) => {
-            resume_record::rebuild_registries_from_resume(
+    let (forward_registry, forward_records, carried_session_folders) = match router_resume_read
+        .outcome
+    {
+        resume_record::RouterResumeReadOutcome::Parsed(mut parsed_router_resume) => {
+            let carried_session_folders = parsed_router_resume.take_session_folders();
+            let (forward_registry, forward_records) = resume_record::rebuild_registries_from_resume(
                 *parsed_router_resume,
                 Instant::now(),
                 token_store_path.as_deref(),
-            )
+            );
+            (forward_registry, forward_records, carried_session_folders)
         }
         resume_record::RouterResumeReadOutcome::Absent
         | resume_record::RouterResumeReadOutcome::Rejected => (
             ForwardConnectionRegistry::new(),
             ForwardRecordRegistry::new(),
+            Vec::new(),
         ),
     };
+    let _carried_session_folder_sockets: Vec<koshi_ipc::forward_stream::CarriedSocket> =
+        carried_session_folders
+            .into_iter()
+            .map(|session_folder| {
+                tracing::info!(
+                    state_folder_key = %session_folder.state_folder_key,
+                    server_reference = %session_folder.server_reference,
+                    mount_kind = ?session_folder.mount_kind,
+                    "a session folder descriptor was carried across the restart"
+                );
+                session_folder.carried_socket
+            })
+            .collect();
     // On Windows this router opens the previous router the record names,
     // signals the resume event once every carried socket is imported, and
     // waits until the previous router exits. Only then does it bind the
@@ -2568,6 +2586,7 @@ fn build_router_resume_for_restart(
             recorded_records,
             connection_inputs,
             carried_router_listeners,
+            Vec::new(),
         ))),
         kept_engines,
     }

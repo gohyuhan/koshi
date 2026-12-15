@@ -328,7 +328,7 @@ fn ensure_live_connection_rejects_an_expired_wait_without_changing_the_slot() {
     *lock(&folder.shared.connection_slot) = ConnectionSlot::Dialing;
     let expired = Instant::now() - UNREACHABLE_READ_WAIT_DURATION;
     assert!(matches!(
-        folder.ensure_live_connection(expired),
+        folder.shared.ensure_live_connection(expired),
         Err(SessionFolderError::Unreachable)
     ));
     assert!(matches!(
@@ -337,7 +337,7 @@ fn ensure_live_connection_rejects_an_expired_wait_without_changing_the_slot() {
     ));
     *lock(&folder.shared.connection_slot) = ConnectionSlot::Idle;
     assert!(matches!(
-        folder.ensure_live_connection(expired),
+        folder.shared.ensure_live_connection(expired),
         Err(SessionFolderError::Unreachable)
     ));
 }
@@ -416,4 +416,101 @@ fn failed_append_open_leaves_no_unsaved_id() {
         folder.resolve_entry_path_names(entry_id).unwrap(),
         ["a".to_string()]
     );
+}
+
+#[test]
+fn local_file_lives_in_local_store_without_desk_and_unmount_clears_mounted_state() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    let created = folder
+        .create_file(ROOT_ENTRY_ID, ".DS_Store")
+        .expect("the local file creates");
+    assert_eq!(created.attributes.entry_kind, FileEntryKind::RegularFile);
+    assert_eq!(created.attributes.file_length_bytes, 0);
+    assert_eq!(created.attributes.unix_mode & 0o111, 0);
+    folder
+        .write_file_range(created.entry_id, 1, b"xy")
+        .expect("the local write lands");
+    let mut output = Vec::new();
+    folder
+        .read_file_range(created.entry_id, 0, 4, &mut output)
+        .expect("the local read lands");
+    assert_eq!(output, [0, b'x', b'y']);
+    folder
+        .truncate_file(created.entry_id, 2)
+        .expect("the local truncate lands");
+    let mut output = Vec::new();
+    folder
+        .read_file_range(created.entry_id, 0, 4, &mut output)
+        .expect("the local read lands");
+    assert_eq!(output, [0, b'x']);
+
+    let spooled_path = vec![
+        "home".to_string(),
+        "user".to_string(),
+        "notes.txt".to_string(),
+    ];
+    folder
+        .shared
+        .spool
+        .write(&spooled_path, "version-1", 3, 0, b"hey")
+        .expect("the spool write lands");
+    folder.unmount().expect("the unmount finishes");
+
+    let server_folder_path = server_state_folder_path(state_directory.path());
+    assert_eq!(
+        sorted_entry_names(&server_folder_path),
+        ["format", "outbox"]
+    );
+    drop(folder);
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder reopens");
+    let entries = folder.list_outbox_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].state, OutboxEntryState::NeedsChoice);
+
+    let shown = folder
+        .answer_outbox_entry(entries[0].entry_number, OutboxAnswer::Show)
+        .expect("the show answers")
+        .expect("the entry shows");
+    assert_eq!(shown.path_names, spooled_path);
+    assert_eq!(shown.range_bytes, b"hey");
+    assert_eq!(shown.file_length_bytes, 3);
+    assert_eq!(folder.list_outbox_entries().len(), 1);
+
+    folder
+        .answer_outbox_entry(entries[0].entry_number, OutboxAnswer::Discard)
+        .expect("the discard answers");
+    assert!(folder.list_outbox_entries().is_empty());
+}
+
+#[test]
+fn folder_mount_lifetime_tracks_attached_terminals_and_grant_end() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let folder = SessionFolder::open_with_idle_minutes(state_directory.path(), &saved_server, 10)
+        .expect("the folder opens");
+    let start = Instant::now();
+    assert!(!folder.is_mounted());
+    assert!(!folder.should_attempt_idle_unmount(start));
+    folder.attach_terminal(start);
+    assert!(folder.is_mounted());
+    assert_eq!(folder.attached_terminal_count(), 1);
+    assert!(!folder.should_attempt_idle_unmount(start + UNREACHABLE_READ_WAIT_DURATION));
+    folder.detach_terminal(start + Duration::from_secs(10));
+    assert_eq!(folder.attached_terminal_count(), 0);
+    assert!(!folder.should_attempt_idle_unmount(start + Duration::from_secs(60)));
+    assert!(folder.should_attempt_idle_unmount(start + Duration::from_secs(610)));
+    folder.note_idle_unmount_refused(start + Duration::from_secs(610));
+    assert!(!folder.should_attempt_idle_unmount(start + Duration::from_secs(611)));
+    assert!(folder.should_attempt_idle_unmount(start + Duration::from_secs(1210)));
+    assert!(folder
+        .unmount_on_grant_end()
+        .expect("the grant unmount finishes"));
+    assert!(!folder
+        .unmount_on_grant_end()
+        .expect("the grant unmount finishes"));
+    assert!(!folder.is_mounted());
 }

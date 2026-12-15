@@ -1732,11 +1732,13 @@ fn a_remote_server_block_matches_its_saved_server_by_name_or_unnamed_address() {
         server_reference: "desk".to_string(),
         can_server_act_on_viewer: true,
         should_auto_forward_ports: false,
+        session_folder_idle_minutes: 10,
     };
     let address_block = RemoteServerConfig {
         server_reference: "laptop.local:7654".to_string(),
         can_server_act_on_viewer: true,
         should_auto_forward_ports: false,
+        session_folder_idle_minutes: 10,
     };
     let remote_servers = vec![desk_block.clone(), address_block.clone()];
     let named_server = SavedServer {

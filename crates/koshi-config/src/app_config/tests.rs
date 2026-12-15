@@ -2427,6 +2427,7 @@ fn a_remote_server_section_records_its_server_and_key() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            session_folder_idle_minutes: 10,
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
@@ -2444,11 +2445,13 @@ fn two_remote_server_sections_record_in_file_order_with_the_default_off() {
                 server_reference: "desk".to_string(),
                 can_server_act_on_viewer: true,
                 should_auto_forward_ports: false,
+                session_folder_idle_minutes: 10,
             },
             RemoteServerConfig {
                 server_reference: "laptop".to_string(),
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                session_folder_idle_minutes: 10,
             },
         ])
     );
@@ -2465,6 +2468,7 @@ fn an_unknown_remote_server_key_warns_with_a_suggestion_and_the_block_records_of
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            session_folder_idle_minutes: 10,
         }])
     );
     assert_eq!(
@@ -2487,6 +2491,7 @@ fn a_non_boolean_allow_remote_actions_warns_and_the_block_records_off() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            session_folder_idle_minutes: 10,
         }])
     );
     assert_eq!(
@@ -2509,6 +2514,7 @@ fn an_auto_forward_ports_true_records_on() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: false,
             should_auto_forward_ports: true,
+            session_folder_idle_minutes: 10,
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
@@ -2524,6 +2530,7 @@ fn a_non_boolean_auto_forward_ports_warns_and_the_block_records_off() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            session_folder_idle_minutes: 10,
         }])
     );
     assert_eq!(
@@ -2546,9 +2553,49 @@ fn an_absent_auto_forward_ports_records_off() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            session_folder_idle_minutes: 10,
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
+}
+
+#[test]
+fn a_session_folder_idle_minutes_in_range_records_its_value() {
+    let (app_config_layer, parse_warnings) =
+        parse_with_warnings("remote-server \"desk\" {\n    session-folder-idle-minutes 30\n}");
+    assert_eq!(
+        app_config_layer.remote_servers,
+        Some(vec![RemoteServerConfig {
+            server_reference: "desk".to_string(),
+            can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
+            session_folder_idle_minutes: 30,
+        }])
+    );
+    assert_eq!(parse_warnings, Vec::<String>::new());
+}
+
+#[test]
+fn a_session_folder_idle_minutes_out_of_range_warns_and_records_the_default() {
+    let (app_config_layer, parse_warnings) =
+        parse_with_warnings("remote-server \"desk\" {\n    session-folder-idle-minutes 0\n}");
+    assert_eq!(
+        app_config_layer.remote_servers,
+        Some(vec![RemoteServerConfig {
+            server_reference: "desk".to_string(),
+            can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
+            session_folder_idle_minutes: 10,
+        }])
+    );
+    assert_eq!(
+        parse_warnings,
+        vec![
+            "line 3, column 5: ignored `remote-server.session-folder-idle-minutes`: must be \
+             between 1 and 10080"
+                .to_string()
+        ]
+    );
 }
 
 #[test]
@@ -2592,6 +2639,7 @@ fn a_second_remote_server_naming_the_same_server_warns_and_is_ignored() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            session_folder_idle_minutes: 10,
         }])
     );
     assert_eq!(

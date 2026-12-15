@@ -428,11 +428,14 @@ forwards the port once that terminal lets go of it. A terminal on another machin
 program's notification only when `allow-remote-actions #true` for that server
 and `system-notifications #true` ([`notifications`](#notifications)) are both
 set. A terminal on the session machine needs `system-notifications #true`
-alone.
+alone. `session-folder-idle-minutes` is an integer from `1` to `10080`. It
+sets the minutes without an attached terminal before the session folder
+unmounts. The default is `10`.
 
 ```kdl
 remote-server "desk" {
     allow-remote-actions #true
+    session-folder-idle-minutes 30
 }
 ```
 
@@ -455,6 +458,7 @@ connects to next, and to each connection this terminal already holds.
 |---|---|---|---|
 | `allow-remote-actions` | boolean — let a program in a pane of this server act on this machine | `#false` | ≥ 0.8.0 |
 | `auto-forward-ports` | boolean — forward a port a pane program of this server listens on to this machine | `#false` | ≥ 0.8.0 |
+| `session-folder-idle-minutes` | integer, `1` to `10080` — minutes without an attached terminal before the session folder unmounts | `10` | ≥ 0.8.0 |
 
 ## `pane-clipboard-writes`
 

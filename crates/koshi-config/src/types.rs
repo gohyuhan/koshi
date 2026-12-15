@@ -67,6 +67,17 @@ pub const HIGHEST_UPLOAD_CLEANUP_DAYS: u32 = 36_500;
 /// The `file-transfer.upload-cleanup-days` of a `koshi.kdl` that sets none: 30.
 pub const DEFAULT_UPLOAD_CLEANUP_DAYS: u32 = 30;
 
+/// The lowest accepted `remote-server.session-folder-idle-minutes` value: one
+/// minute.
+pub const LOWEST_SESSION_FOLDER_IDLE_MINUTES: u32 = 1;
+
+/// The highest accepted `remote-server.session-folder-idle-minutes` value: one
+/// week.
+pub const HIGHEST_SESSION_FOLDER_IDLE_MINUTES: u32 = 10_080;
+
+/// The idle time before an unused session folder unmounts, in minutes: 10.
+pub const DEFAULT_SESSION_FOLDER_IDLE_MINUTES: u32 = 10;
+
 /// The least `logging.max-log-file-size-in-mb` that `koshi.kdl` takes: 1.
 pub const LOWEST_MAX_LOG_FILE_SIZE_IN_MB: u32 = 1;
 
@@ -353,6 +364,12 @@ pub struct RemoteServerConfig {
     /// forwarded to this machine by itself: the `auto-forward-ports` key.
     /// It acts only with `can_server_act_on_viewer`. `false` by default.
     pub should_auto_forward_ports: bool,
+    /// Minutes without an attached terminal before the session folder
+    /// unmounts: the `session-folder-idle-minutes` key, from
+    /// [`LOWEST_SESSION_FOLDER_IDLE_MINUTES`] to
+    /// [`HIGHEST_SESSION_FOLDER_IDLE_MINUTES`].
+    /// [`DEFAULT_SESSION_FOLDER_IDLE_MINUTES`] by default.
+    pub session_folder_idle_minutes: u32,
 }
 
 /// The viewer's keys of the `file-transfer` block.
