@@ -469,7 +469,7 @@ fn local_file_lives_in_local_store_without_desk_and_unmount_clears_mounted_state
         SessionFolder::open(state_directory.path(), &saved_server).expect("the folder reopens");
     let entries = folder.list_outbox_entries();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].state, OutboxEntryState::NeedsChoice);
+    assert_eq!(entries[0].outbox_state, OutboxEntryState::NeedsChoice);
 
     let shown = folder
         .answer_outbox_entry(entries[0].entry_number, OutboxAnswer::Show)

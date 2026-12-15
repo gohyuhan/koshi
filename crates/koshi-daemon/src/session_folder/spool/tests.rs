@@ -75,7 +75,13 @@ fn spool_survives_reopen_and_clear_removes_files() {
         .overlay_into(&path_names, 0, 5, &mut output)
         .expect("the overlay reads"));
     assert_eq!(&output, b"hello");
-    let finished_writes = spool.take_all_finished();
+    let mut finished_writes = Vec::new();
+    spool
+        .drain(|finished_write| {
+            finished_writes.push(finished_write);
+            Ok::<(), ()>(())
+        })
+        .expect("the drain finishes");
     assert_eq!(finished_writes.len(), 1);
     assert_eq!(finished_writes[0].range_bytes, b"hello");
     assert!(spool.describe(&path_names).is_none());

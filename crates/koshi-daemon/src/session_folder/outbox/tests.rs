@@ -38,13 +38,13 @@ fn outbox_keeps_entries_across_reopen_and_state_changes() {
     let summaries = outbox.list_entries();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].entry_number, entry_number);
-    assert_eq!(summaries[0].state, OutboxEntryState::NeedsChoice);
+    assert_eq!(summaries[0].outbox_state, OutboxEntryState::NeedsChoice);
 
     outbox
-        .set_state(entry_number, OutboxEntryState::ChangedOnDesk)
+        .set_entry_state(entry_number, OutboxEntryState::ChangedOnDesk)
         .expect("the state changes");
     let snapshot = outbox.snapshot(entry_number).expect("the snapshot reads");
-    assert_eq!(snapshot.meta.state, OutboxEntryState::ChangedOnDesk);
+    assert_eq!(snapshot.meta.outbox_state, OutboxEntryState::ChangedOnDesk);
     assert_eq!(snapshot.finished_write.file_length_bytes, 12);
     assert_eq!(snapshot.finished_write.range_bytes, b"hi");
     assert_eq!(snapshot.meta.path_names, finished_write().path_names);
@@ -68,7 +68,7 @@ fn outbox_finish_save_removes_entry_and_merges_new_write_into_same_entry() {
         .expect("the entry lands");
     let snapshot = outbox.snapshot(entry_number).expect("the snapshot reads");
     assert!(outbox
-        .finish_save(entry_number, snapshot.revision, "version-2")
+        .finish_save(entry_number, snapshot.revision, 12, "version-2")
         .expect("the save finishes"));
     assert!(outbox.is_empty());
 

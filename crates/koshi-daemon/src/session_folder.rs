@@ -280,7 +280,7 @@ struct SharedSessionFolder {
     outbox: Outbox,
     local_store: LocalStore,
     sender_is_closed: AtomicBool,
-    sender_wake: Mutex<()>,
+    sender_wake: Mutex<u64>,
     sender_wake_changed: Condvar,
     sender_thread_handle: Mutex<Option<JoinHandle<()>>>,
     mount_lifetime: Mutex<SessionFolderMountLifetime>,
@@ -399,19 +399,27 @@ impl SharedSessionFolder {
 
     /// Wake the outbox sender so it looks at the outbox now.
     fn wake_outbox_sender(&self) {
-        let _wake_guard = lock(&self.sender_wake);
+        let mut sender_wake_generation = lock(&self.sender_wake);
+        *sender_wake_generation = sender_wake_generation.wrapping_add(1);
         self.sender_wake_changed.notify_all();
     }
 
     /// Move every spooled write into the outbox, asking the person
     /// before it sends.
     fn flush_spool_into_outbox(&self) -> Result<(), SessionFolderError> {
-        for finished_write in self.spool.take_all_finished() {
-            self.outbox
-                .merge_finished_write(finished_write, OutboxEntryState::NeedsChoice)
-                .map_err(outbox_error_to_session)?;
-        }
-        Ok(())
+        self.spool
+            .drain(|finished_write| {
+                self.outbox
+                    .merge_finished_write(finished_write, OutboxEntryState::NeedsChoice)
+                    .map(|_| ())
+                    .map_err(outbox_error_to_session)
+            })
+            .map_err(|finish_error| match finish_error {
+                spool::SpoolFinishError::Snapshot(io_error) => {
+                    SessionFolderError::StateFolder(io_error)
+                }
+                spool::SpoolFinishError::Finish(session_error) => session_error,
+            })
     }
 
     /// Delete the cache, the id table, the spool and the local store.
@@ -920,11 +928,19 @@ impl SessionFolder {
         let local_store = LocalStore::open(&state_folder_path.join("local-store"))
             .map_err(SessionFolderError::StateFolder)?;
         if !is_resumed {
-            for finished_write in spool.take_all_finished() {
-                outbox
-                    .merge_finished_write(finished_write, OutboxEntryState::NeedsChoice)
-                    .map_err(outbox_error_to_session)?;
-            }
+            spool
+                .drain(|finished_write| {
+                    outbox
+                        .merge_finished_write(finished_write, OutboxEntryState::NeedsChoice)
+                        .map(|_| ())
+                        .map_err(outbox_error_to_session)
+                })
+                .map_err(|finish_error| match finish_error {
+                    spool::SpoolFinishError::Snapshot(io_error) => {
+                        SessionFolderError::StateFolder(io_error)
+                    }
+                    spool::SpoolFinishError::Finish(session_error) => session_error,
+                })?;
             outbox
                 .mark_waiting_as_needing_choice()
                 .map_err(outbox_error_to_session)?;
@@ -952,7 +968,7 @@ impl SessionFolder {
             outbox,
             local_store,
             sender_is_closed: AtomicBool::new(false),
-            sender_wake: Mutex::new(()),
+            sender_wake: Mutex::new(0),
             sender_wake_changed: Condvar::new(),
             sender_thread_handle: Mutex::new(None),
             mount_lifetime: Mutex::new(SessionFolderMountLifetime::new(
@@ -1149,6 +1165,13 @@ impl SessionFolder {
         }
         let call_start = Instant::now();
         let path_names = self.resolve_entry_path_names(entry_id)?;
+        if self.shared.local_store.lookup(&path_names).is_some()
+            || path_names
+                .last()
+                .is_some_and(|last_name| is_viewer_own_name(last_name))
+        {
+            return Err(SessionFolderError::Refused(FileServiceRefusal::NotLink));
+        }
         if entry_id == ROOT_ENTRY_ID && self.shared.is_drive_root_kind() {
             return Err(SessionFolderError::Refused(FileServiceRefusal::NotLink));
         }
@@ -1183,6 +1206,19 @@ impl SessionFolder {
 
     /// Stop admission, interrupt calls, and drain readers before releasing the state folder.
     pub fn close(&self) {
+        let mut lease = self
+            .state_lease
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if self.shared.is_closed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.stop_open_handles();
+        lease.take();
+    }
+
+    /// Stop calls and background threads. The caller holds the state lease write guard.
+    fn stop_open_handles(&self) {
         let mut slot = lock(&self.shared.connection_slot);
         if self.shared.is_closed.swap(true, Ordering::SeqCst) {
             return;
@@ -1198,10 +1234,6 @@ impl SessionFolder {
         if let Some(connection) = connection {
             connection.close();
         }
-        let mut lease = self
-            .state_lease
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner());
         self.shared.join_watch_reader();
         self.shared.sender_is_closed.store(true, Ordering::SeqCst);
         self.shared.wake_outbox_sender();
@@ -1211,7 +1243,6 @@ impl SessionFolder {
         lock(&self.shared.id_append_lock).take();
         if lock(&self.shared.id_state_error).is_some() {
             tracing::warn!("the session folder ids remain untouched after a failed restore");
-            lease.take();
             return;
         }
         let (snapshot, _) = lock(&self.shared.id_table).render_rewrite_text();
@@ -1220,7 +1251,6 @@ impl SessionFolder {
         {
             tracing::warn!("the session folder ids did not compact: {write_error}");
         }
-        lease.take();
     }
     /// Append app bytes to the spool of the file `entry_id` names.
     ///
@@ -1244,23 +1274,7 @@ impl SessionFolder {
                 .write(&path_names, start_offset_byte_count, bytes)
                 .map_err(local_store_error_to_session);
         }
-        let call_start = Instant::now();
-        let (stored_name, attributes) = self.read_path_attributes(&path_names, call_start)?;
-        if attributes.entry_kind != FileEntryKind::RegularFile {
-            return Err(SessionFolderError::Refused(
-                FileServiceRefusal::NotRegularFile,
-            ));
-        }
-        if let Some(last_name) = path_names.last_mut() {
-            *last_name = stored_name;
-        }
-        let (base_version, base_file_length_bytes) = match self.shared.spool.describe(&path_names) {
-            Some(description) => (description.base_version, description.base_file_length_bytes),
-            None => (
-                attributes.file_version.clone(),
-                attributes.file_length_bytes,
-            ),
-        };
+        let (base_version, base_file_length_bytes) = self.spool_base_for_path(&mut path_names)?;
         self.shared
             .spool
             .write(
@@ -1294,23 +1308,7 @@ impl SessionFolder {
                 .truncate(&path_names, new_length_bytes)
                 .map_err(local_store_error_to_session);
         }
-        let call_start = Instant::now();
-        let (stored_name, attributes) = self.read_path_attributes(&path_names, call_start)?;
-        if attributes.entry_kind != FileEntryKind::RegularFile {
-            return Err(SessionFolderError::Refused(
-                FileServiceRefusal::NotRegularFile,
-            ));
-        }
-        if let Some(last_name) = path_names.last_mut() {
-            *last_name = stored_name;
-        }
-        let (base_version, base_file_length_bytes) = match self.shared.spool.describe(&path_names) {
-            Some(description) => (description.base_version, description.base_file_length_bytes),
-            None => (
-                attributes.file_version.clone(),
-                attributes.file_length_bytes,
-            ),
-        };
+        let (base_version, base_file_length_bytes) = self.spool_base_for_path(&mut path_names)?;
         self.shared
             .spool
             .truncate(
@@ -1335,22 +1333,30 @@ impl SessionFolder {
         if self.shared.local_store.lookup(&path_names).is_some() {
             return Ok(());
         }
-        let Some(snapshot_result) = self.shared.spool.snapshot(&path_names) else {
-            return Ok(());
-        };
-        let (finished_write, _) = snapshot_result.map_err(SessionFolderError::StateFolder)?;
-        if finished_write.written_ranges.is_empty()
-            && finished_write.file_length_bytes == finished_write.base_file_length_bytes
-        {
-            self.shared.spool.clear(&path_names);
-            return Ok(());
+        let did_finish = self
+            .shared
+            .spool
+            .finish_path(&path_names, |finished_write| {
+                if finished_write.written_ranges.is_empty()
+                    && finished_write.file_length_bytes == finished_write.base_file_length_bytes
+                {
+                    return Ok(());
+                }
+                self.shared
+                    .outbox
+                    .merge_finished_write(finished_write, OutboxEntryState::WaitingToSend)
+                    .map(|_| ())
+                    .map_err(outbox_error_to_session)
+            })
+            .map_err(|finish_error| match finish_error {
+                spool::SpoolFinishError::Snapshot(io_error) => {
+                    SessionFolderError::StateFolder(io_error)
+                }
+                spool::SpoolFinishError::Finish(session_error) => session_error,
+            })?;
+        if did_finish {
+            self.shared.wake_outbox_sender();
         }
-        self.shared
-            .outbox
-            .merge_finished_write(finished_write, OutboxEntryState::WaitingToSend)
-            .map_err(outbox_error_to_session)?;
-        self.shared.spool.clear(&path_names);
-        self.shared.wake_outbox_sender();
         Ok(())
     }
 
@@ -1401,14 +1407,13 @@ impl SessionFolder {
             } = self.shared.ensure_live_connection(call_start)?;
             let started = lock(&self.shared.kept_entries).read_stamp();
             let answer = connection.create_file(&path_names);
-            let mut kept = lock(&self.shared.kept_entries);
-            if !kept.can_apply(&path_names, connection_generation, started) {
-                continue;
-            }
             match answer {
                 Ok(attributes) => {
                     let presented = self.present_attributes(&path_names, attributes);
-                    kept.store_entry_attributes(&path_names, presented.clone());
+                    let mut kept = lock(&self.shared.kept_entries);
+                    if kept.can_apply(&path_names, connection_generation, started) {
+                        kept.store_entry_attributes(&path_names, presented.clone());
+                    }
                     drop(kept);
                     let entry_id = self.assign_entry_id(parent_entry_id, entry_name)?;
                     return Ok(FoundEntry {
@@ -1420,7 +1425,6 @@ impl SessionFolder {
                     return Err(SessionFolderError::Refused(refusal));
                 }
                 Err(call_error) => {
-                    drop(kept);
                     if let Some(session_error) = self.shared.handle_call_error(
                         call_error,
                         connection_generation,
@@ -1461,7 +1465,7 @@ impl SessionFolder {
                     path_names: snapshot.meta.path_names,
                     base_version: snapshot.meta.base_version,
                     file_length_bytes: snapshot.finished_write.file_length_bytes,
-                    state: snapshot.meta.state,
+                    state: snapshot.meta.outbox_state,
                     written_ranges: snapshot.finished_write.written_ranges,
                     range_bytes: snapshot.finished_write.range_bytes,
                 }))
@@ -1469,7 +1473,7 @@ impl SessionFolder {
             OutboxAnswer::Send => {
                 self.shared
                     .outbox
-                    .set_state(entry_number, OutboxEntryState::WaitingToSend)
+                    .set_entry_state(entry_number, OutboxEntryState::WaitingToSend)
                     .map_err(outbox_error_to_session)?;
                 self.shared.wake_outbox_sender();
                 Ok(None)
@@ -1529,12 +1533,15 @@ impl SessionFolder {
     /// [`SessionFolderError::StateFolder`] when the state folder
     /// cannot be cleaned.
     pub fn unmount(&self) -> Result<(), SessionFolderError> {
-        {
-            let _lease = self.begin_call()?;
-            self.shared.flush_spool_into_outbox()?;
-        }
-        self.close();
-        self.shared.remove_mounted_state()
+        let mut lease = self
+            .state_lease
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.shared.flush_spool_into_outbox()?;
+        self.stop_open_handles();
+        let result = self.shared.remove_mounted_state();
+        lease.take();
+        result
     }
 
     /// Unmount at once when the grant ends. Returns `true` when a
@@ -1548,9 +1555,15 @@ impl SessionFolder {
         if !lock(&self.shared.mount_lifetime).should_force_unmount_on_grant_end() {
             return Ok(false);
         }
+        let mut lease = self
+            .state_lease
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
         self.shared.flush_spool_into_outbox()?;
-        self.close();
-        self.shared.remove_mounted_state()?;
+        self.stop_open_handles();
+        let result = self.shared.remove_mounted_state();
+        lease.take();
+        result?;
         Ok(true)
     }
 }
@@ -1752,6 +1765,29 @@ impl SessionFolder {
             .map(|(_, attributes)| attributes)
     }
 
+    fn spool_base_for_path(
+        &self,
+        path_names: &mut [String],
+    ) -> Result<(String, u64), SessionFolderError> {
+        if let Some(description) = self.shared.spool.describe(path_names) {
+            return Ok((description.base_version, description.base_file_length_bytes));
+        }
+        if let Some(meta) = self.shared.outbox.entry_meta_for_path(path_names) {
+            return Ok((meta.base_version, meta.file_length_bytes));
+        }
+        let call_start = Instant::now();
+        let (stored_name, attributes) = self.read_path_attributes(path_names, call_start)?;
+        if attributes.entry_kind != FileEntryKind::RegularFile {
+            return Err(SessionFolderError::Refused(
+                FileServiceRefusal::NotRegularFile,
+            ));
+        }
+        if let Some(last_name) = path_names.last_mut() {
+            *last_name = stored_name;
+        }
+        Ok((attributes.file_version, attributes.file_length_bytes))
+    }
+
     fn read_path_attributes(
         &self,
         path: &[String],
@@ -1760,6 +1796,12 @@ impl SessionFolder {
         let name = path.last().cloned().unwrap_or_default();
         if let Some(local_attributes) = self.shared.local_store.lookup(path) {
             return Ok((name, self.present_attributes(path, local_attributes)));
+        }
+        if path
+            .last()
+            .is_some_and(|last_name| is_viewer_own_name(last_name))
+        {
+            return Err(SessionFolderError::Refused(FileServiceRefusal::NotFound));
         }
         loop {
             if let Some(refusal) = self.shared.grant_refusal_error() {
@@ -1907,6 +1949,8 @@ impl SessionFolder {
     ) -> FileServiceAttributes {
         if let Some(logical_length_bytes) = self.shared.spool.logical_length(path_names) {
             attributes.file_length_bytes = logical_length_bytes;
+        } else if let Some(outbox_meta) = self.shared.outbox.entry_meta_for_path(path_names) {
+            attributes.file_length_bytes = outbox_meta.file_length_bytes;
         }
         if attributes.entry_kind == FileEntryKind::RegularFile {
             attributes.unix_mode &= !0o111;
@@ -1981,15 +2025,18 @@ impl SessionFolder {
             }
             let logical_length = attributes.file_length_bytes;
             let spool_description = self.shared.spool.describe(&path_names);
-            let base_length = spool_description
-                .as_ref()
-                .map_or(logical_length, |description| {
-                    description.base_file_length_bytes
-                });
-            let base_version = spool_description.as_ref().map_or_else(
-                || attributes.file_version.clone(),
-                |description| description.base_version.clone(),
-            );
+            let outbox_meta = self.shared.outbox.entry_meta_for_path(&path_names);
+            let (base_length, base_version) = match (&outbox_meta, &spool_description) {
+                (Some(meta), _) => (meta.base_file_length_bytes, meta.base_version.clone()),
+                (None, Some(description)) => (
+                    description.base_file_length_bytes,
+                    description.base_version.clone(),
+                ),
+                (None, None) => (
+                    attributes.file_length_bytes,
+                    attributes.file_version.clone(),
+                ),
+            };
             let end_byte = start_offset_byte_count
                 .saturating_add(byte_count)
                 .min(logical_length);
@@ -2092,9 +2139,15 @@ impl SessionFolder {
                     desired_byte_count - appended_byte_count,
                 ));
             }
+            let output_slice =
+                &mut output_bytes[original_length..original_length + desired_byte_count];
+            if outbox_meta.is_some() {
+                self.shared
+                    .outbox
+                    .overlay_into(&path_names, start_offset_byte_count, end_byte, output_slice)
+                    .map_err(SessionFolderError::StateFolder)?;
+            }
             if spool_description.is_some() {
-                let output_slice =
-                    &mut output_bytes[original_length..original_length + desired_byte_count];
                 self.shared
                     .spool
                     .overlay_into(&path_names, start_offset_byte_count, end_byte, output_slice)
@@ -2183,6 +2236,11 @@ fn append_intersection(
 fn outbox_error_to_session(error: OutboxError) -> SessionFolderError {
     match error {
         OutboxError::NotFound => SessionFolderError::OutboxEntryNotFound,
+        OutboxError::WrongState { current_state } => {
+            SessionFolderError::StateFolder(io::Error::other(format!(
+                "the outbox answer does not apply to {current_state:?}"
+            )))
+        }
         OutboxError::Io(io_error) => SessionFolderError::StateFolder(io_error),
         OutboxError::WriteLog(WriteLogError::NoSpace) => SessionFolderError::NoSpaceOnViewerDisk,
         OutboxError::WriteLog(WriteLogError::Io(io_error)) => {
@@ -2232,6 +2290,7 @@ fn refusal_reason_text(refusal: FileServiceRefusal) -> String {
 }
 
 fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
+    let mut watched_generation = *lock(&shared.sender_wake);
     loop {
         if shared.is_closed.load(Ordering::SeqCst) || shared.sender_is_closed.load(Ordering::SeqCst)
         {
@@ -2245,7 +2304,7 @@ fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
             {
                 break;
             }
-            if entry.state != OutboxEntryState::WaitingToSend {
+            if entry.outbox_state != OutboxEntryState::WaitingToSend {
                 continue;
             }
             has_waiting_entry = true;
@@ -2268,10 +2327,33 @@ fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
             Duration::from_secs(10)
         };
         let wake_guard = lock(&shared.sender_wake);
-        let _ = shared
+        if *wake_guard != watched_generation {
+            watched_generation = *wake_guard;
+            continue;
+        }
+        let (wake_guard, _) = shared
             .sender_wake_changed
-            .wait_timeout(wake_guard, wait_duration);
+            .wait_timeout_while(wake_guard, wait_duration, |generation| {
+                *generation == watched_generation
+                    && !shared.is_closed.load(Ordering::SeqCst)
+                    && !shared.sender_is_closed.load(Ordering::SeqCst)
+            })
+            .unwrap_or_else(|poison| poison.into_inner());
+        watched_generation = *wake_guard;
     }
+}
+
+fn set_outbox_entry_state_if_revision(
+    shared: &Arc<SharedSessionFolder>,
+    entry_number: u64,
+    revision: u64,
+    outbox_state: OutboxEntryState,
+) -> Result<(), SessionFolderError> {
+    shared
+        .outbox
+        .set_entry_state_if_revision(entry_number, revision, outbox_state)
+        .map_err(outbox_error_to_session)?;
+    Ok(())
 }
 
 fn send_one_outbox_entry(
@@ -2282,7 +2364,7 @@ fn send_one_outbox_entry(
         .outbox
         .snapshot(entry_number)
         .map_err(outbox_error_to_session)?;
-    if snapshot.meta.state != OutboxEntryState::WaitingToSend {
+    if snapshot.meta.outbox_state != OutboxEntryState::WaitingToSend {
         return Ok(());
     }
     let call_start = Instant::now();
@@ -2331,10 +2413,12 @@ fn send_one_outbox_entry(
         }
     };
     let Some(desk_attributes) = desk_attributes else {
-        shared
-            .outbox
-            .set_state(entry_number, OutboxEntryState::GoneFromDesk)
-            .map_err(outbox_error_to_session)?;
+        set_outbox_entry_state_if_revision(
+            shared,
+            entry_number,
+            snapshot.revision,
+            OutboxEntryState::GoneFromDesk,
+        )?;
         return Ok(());
     };
     let send_base_version = snapshot.meta.base_version.clone();
@@ -2342,10 +2426,12 @@ fn send_one_outbox_entry(
         if desk_attributes.entry_kind != FileEntryKind::RegularFile
             || desk_attributes.file_length_bytes != snapshot.finished_write.file_length_bytes
         {
-            shared
-                .outbox
-                .set_state(entry_number, OutboxEntryState::ChangedOnDesk)
-                .map_err(outbox_error_to_session)?;
+            set_outbox_entry_state_if_revision(
+                shared,
+                entry_number,
+                snapshot.revision,
+                OutboxEntryState::ChangedOnDesk,
+            )?;
             return Ok(());
         }
         let mut desk_range_bytes = Vec::with_capacity(snapshot.finished_write.range_bytes.len());
@@ -2386,19 +2472,23 @@ fn send_one_outbox_entry(
                             || range_answer.byte_count_read != written_range.byte_count
                             || range_bytes.len() as u64 != written_range.byte_count
                         {
-                            shared
-                                .outbox
-                                .set_state(entry_number, OutboxEntryState::ChangedOnDesk)
-                                .map_err(outbox_error_to_session)?;
+                            set_outbox_entry_state_if_revision(
+                                shared,
+                                entry_number,
+                                snapshot.revision,
+                                OutboxEntryState::ChangedOnDesk,
+                            )?;
                             return Ok(());
                         }
                         break range_bytes;
                     }
                     Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
-                        shared
-                            .outbox
-                            .set_state(entry_number, OutboxEntryState::GoneFromDesk)
-                            .map_err(outbox_error_to_session)?;
+                        set_outbox_entry_state_if_revision(
+                            shared,
+                            entry_number,
+                            snapshot.revision,
+                            OutboxEntryState::GoneFromDesk,
+                        )?;
                         return Ok(());
                     }
                     Err(call_error) => {
@@ -2420,10 +2510,12 @@ fn send_one_outbox_entry(
             }
         }
         if !is_same_content {
-            shared
-                .outbox
-                .set_state(entry_number, OutboxEntryState::ChangedOnDesk)
-                .map_err(outbox_error_to_session)?;
+            set_outbox_entry_state_if_revision(
+                shared,
+                entry_number,
+                snapshot.revision,
+                OutboxEntryState::ChangedOnDesk,
+            )?;
             return Ok(());
         }
         shared
@@ -2441,6 +2533,7 @@ fn send_one_outbox_entry(
             .finish_save(
                 entry_number,
                 snapshot.revision,
+                snapshot.finished_write.file_length_bytes,
                 &desk_attributes.file_version,
             )
             .map_err(outbox_error_to_session)?;
@@ -2450,7 +2543,6 @@ fn send_one_outbox_entry(
         connection,
         connection_generation,
     } = shared.ensure_live_connection(call_start)?;
-    let started = lock(&shared.kept_entries).read_stamp();
     match connection.write_session_file(
         &path_names,
         &send_base_version,
@@ -2459,9 +2551,6 @@ fn send_one_outbox_entry(
         &snapshot.finished_write.range_bytes,
     ) {
         Ok(new_version) => {
-            if !lock(&shared.kept_entries).can_apply(&path_names, connection_generation, started) {
-                return Err(SessionFolderError::Unreachable);
-            }
             lock(&shared.kept_entries).mark_attributes_unknown(&path_names);
             shared
                 .spool
@@ -2472,32 +2561,46 @@ fn send_one_outbox_entry(
                     &new_version,
                 )
                 .map_err(SessionFolderError::StateFolder)?;
-            shared
+            let is_entry_done = shared
                 .outbox
-                .finish_save(entry_number, snapshot.revision, &new_version)
+                .finish_save(
+                    entry_number,
+                    snapshot.revision,
+                    snapshot.finished_write.file_length_bytes,
+                    &new_version,
+                )
                 .map_err(outbox_error_to_session)?;
+            if !is_entry_done {
+                shared.wake_outbox_sender();
+            }
             Ok(())
         }
         Err(FileServiceCallError::Refused(FileServiceRefusal::Changed)) => {
-            shared
-                .outbox
-                .set_state(entry_number, OutboxEntryState::ChangedOnDesk)
-                .map_err(outbox_error_to_session)?;
+            set_outbox_entry_state_if_revision(
+                shared,
+                entry_number,
+                snapshot.revision,
+                OutboxEntryState::ChangedOnDesk,
+            )?;
             Ok(())
         }
         Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
-            shared
-                .outbox
-                .set_state(entry_number, OutboxEntryState::GoneFromDesk)
-                .map_err(outbox_error_to_session)?;
+            set_outbox_entry_state_if_revision(
+                shared,
+                entry_number,
+                snapshot.revision,
+                OutboxEntryState::GoneFromDesk,
+            )?;
             Ok(())
         }
         Err(FileServiceCallError::Refused(file_service_refusal)) => {
             let reason_text = refusal_reason_text(file_service_refusal);
-            shared
-                .outbox
-                .set_state(entry_number, OutboxEntryState::Refused { reason_text })
-                .map_err(outbox_error_to_session)?;
+            set_outbox_entry_state_if_revision(
+                shared,
+                entry_number,
+                snapshot.revision,
+                OutboxEntryState::Refused { reason_text },
+            )?;
             Ok(())
         }
         Err(call_error) => {

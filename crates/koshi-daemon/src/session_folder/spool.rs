@@ -6,12 +6,14 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use koshi_ipc::file_service::WrittenRange;
 use serde::{Deserialize, Serialize};
 
 use super::write_log::{WriteLog, WriteLogError};
+
+const PATH_GUARD_SHARD_COUNT: usize = 64;
 
 /// One finished write: the full ranges relative to `base_version` and
 /// the bytes for those ranges in offset order.
@@ -23,6 +25,15 @@ pub(crate) struct FinishedWrite {
     pub file_length_bytes: u64,
     pub written_ranges: Vec<WrittenRange>,
     pub range_bytes: Vec<u8>,
+}
+
+/// Why finishing one spooled path failed.
+#[derive(Debug)]
+pub(crate) enum SpoolFinishError<FinishError> {
+    /// The snapshot could not read the write log.
+    Snapshot(io::Error),
+    /// The callback could not store the finished write.
+    Finish(FinishError),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +64,7 @@ pub(crate) struct Spool {
     files_by_path: Mutex<BTreeMap<Vec<String>, Arc<SpoolFile>>>,
     creation_lock: Mutex<()>,
     next_file_number: Mutex<u64>,
+    path_guards: Vec<Mutex<()>>,
 }
 
 impl Spool {
@@ -98,7 +110,24 @@ impl Spool {
             files_by_path: Mutex::new(files_by_path),
             creation_lock: Mutex::new(()),
             next_file_number: Mutex::new(highest_file_number + 1),
+            path_guards: (0..PATH_GUARD_SHARD_COUNT)
+                .map(|_| Mutex::new(()))
+                .collect(),
         })
+    }
+
+    fn path_guard(&self, path_names: &[String]) -> MutexGuard<'_, ()> {
+        let mut shard_hash = 0usize;
+        for name in path_names {
+            for byte in name.as_bytes() {
+                shard_hash = shard_hash.wrapping_mul(31).wrapping_add(*byte as usize);
+            }
+            shard_hash = shard_hash.wrapping_add(1);
+        }
+        let shard_index = shard_hash % PATH_GUARD_SHARD_COUNT;
+        self.path_guards[shard_index]
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn get_or_create_file(
@@ -165,6 +194,7 @@ impl Spool {
         start_offset_byte_count: u64,
         bytes: &[u8],
     ) -> Result<(), WriteLogError> {
+        let _path_guard = self.path_guard(path_names);
         let spool_file = self
             .get_or_create_file(path_names, base_version, base_file_length_bytes)
             .map_err(WriteLogError::Io)?;
@@ -183,6 +213,7 @@ impl Spool {
         base_file_length_bytes: u64,
         new_length: u64,
     ) -> Result<(), WriteLogError> {
+        let _path_guard = self.path_guard(path_names);
         let spool_file = self
             .get_or_create_file(path_names, base_version, base_file_length_bytes)
             .map_err(WriteLogError::Io)?;
@@ -190,11 +221,16 @@ impl Spool {
             .log
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        log.append_truncate(new_length, &self.folder_path)
+        log.append_truncate(new_length, base_file_length_bytes, &self.folder_path)
     }
 
     /// Describe the spool for `path_names`, when one exists.
     pub(crate) fn describe(&self, path_names: &[String]) -> Option<SpoolDescription> {
+        let _path_guard = self.path_guard(path_names);
+        self.describe_unlocked(path_names)
+    }
+
+    fn describe_unlocked(&self, path_names: &[String]) -> Option<SpoolDescription> {
         let spool_file = self.find_file(path_names)?;
         let meta = spool_file
             .meta
@@ -229,6 +265,7 @@ impl Spool {
         end_offset_byte_count: u64,
         output_slice: &mut [u8],
     ) -> io::Result<bool> {
+        let _path_guard = self.path_guard(path_names);
         let Some(spool_file) = self.find_file(path_names) else {
             return Ok(false);
         };
@@ -242,7 +279,16 @@ impl Spool {
 
     /// Take the snapshot of one path's spooled write and its log end
     /// offset, without removing the spool.
+    #[cfg(test)]
     pub(crate) fn snapshot(
+        &self,
+        path_names: &[String],
+    ) -> Option<Result<(FinishedWrite, u64), io::Error>> {
+        let _path_guard = self.path_guard(path_names);
+        self.snapshot_unlocked(path_names)
+    }
+
+    fn snapshot_unlocked(
         &self,
         path_names: &[String],
     ) -> Option<Result<(FinishedWrite, u64), io::Error>> {
@@ -275,8 +321,52 @@ impl Spool {
         )))
     }
 
+    /// Finish one spooled path: give its finished write to `finish`,
+    /// then clear the spool only when `finish` returned success.
+    /// Returns whether a spool existed.
+    pub(crate) fn finish_path<Finish, FinishError>(
+        &self,
+        path_names: &[String],
+        finish: Finish,
+    ) -> Result<bool, SpoolFinishError<FinishError>>
+    where
+        Finish: FnOnce(FinishedWrite) -> Result<(), FinishError>,
+    {
+        let _path_guard = self.path_guard(path_names);
+        let snapshot = match self.snapshot_unlocked(path_names) {
+            None => return Ok(false),
+            Some(Err(io_error)) => return Err(SpoolFinishError::Snapshot(io_error)),
+            Some(Ok((finished_write, _))) => finished_write,
+        };
+        finish(snapshot).map_err(SpoolFinishError::Finish)?;
+        self.clear_unlocked(path_names);
+        Ok(true)
+    }
+
+    /// Finish every spooled path in path order. A failed snapshot or
+    /// callback leaves that spool on disk.
+    pub(crate) fn drain<Finish, FinishError>(
+        &self,
+        mut finish: Finish,
+    ) -> Result<(), SpoolFinishError<FinishError>>
+    where
+        Finish: FnMut(FinishedWrite) -> Result<(), FinishError>,
+    {
+        let path_names_list: Vec<Vec<String>> = self
+            .files_by_path
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for path_names in path_names_list {
+            self.finish_path(&path_names, &mut finish)?;
+        }
+        Ok(())
+    }
+
     /// Remove the spool of `path_names` and its files.
-    pub(crate) fn clear(&self, path_names: &[String]) {
+    fn clear_unlocked(&self, path_names: &[String]) {
         let removed = self
             .files_by_path
             .lock()
@@ -298,6 +388,7 @@ impl Spool {
         sent_file_length_bytes: u64,
         new_version: &str,
     ) -> io::Result<()> {
+        let _path_guard = self.path_guard(path_names);
         let Some(spool_file) = self.find_file(path_names) else {
             return Ok(());
         };
@@ -309,7 +400,7 @@ impl Spool {
             log.rebase_after_save(sent_log_end_offset, sent_file_length_bytes)?
         };
         if !has_remaining {
-            self.clear(path_names);
+            self.clear_unlocked(path_names);
             return Ok(());
         }
         let updated_meta = {
@@ -322,26 +413,6 @@ impl Spool {
             meta.clone()
         };
         write_meta_file(&spool_file.meta_file_path, &updated_meta)
-    }
-
-    /// Take every spool as a finished write and remove its files. Used
-    /// when the folder unmounts or a new router takes over after a crash.
-    pub(crate) fn take_all_finished(&self) -> Vec<FinishedWrite> {
-        let path_names_list: Vec<Vec<String>> = self
-            .files_by_path
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .keys()
-            .cloned()
-            .collect();
-        let mut finished_writes = Vec::new();
-        for path_names in path_names_list {
-            if let Some(Ok((finished_write, _))) = self.snapshot(&path_names) {
-                finished_writes.push(finished_write);
-            }
-            self.clear(&path_names);
-        }
-        finished_writes
     }
 }
 
@@ -374,7 +445,23 @@ fn write_meta_file(meta_file_path: &Path, meta: &SpoolMeta) -> io::Result<()> {
     use std::io::Write;
     meta_file.write_all(&meta_bytes)?;
     meta_file.sync_all()?;
-    std::fs::rename(&new_meta_path, meta_file_path)
+    std::fs::rename(&new_meta_path, meta_file_path)?;
+    if let Some(parent_path) = meta_file_path.parent() {
+        sync_directory(parent_path)?;
+    }
+    Ok(())
+}
+
+fn sync_directory(folder_path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(folder_path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder_path;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

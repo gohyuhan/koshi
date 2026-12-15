@@ -136,7 +136,8 @@ impl LocalStore {
             .cloned()
     }
 
-    /// Create an empty local file with mode 0644.
+    /// Create an empty local file with `unix_mode` and no execute
+    /// bits.
     pub(crate) fn create(
         &self,
         path_names: &[String],
@@ -234,16 +235,25 @@ impl LocalStore {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let end_offset = start_offset_byte_count.saturating_add(bytes.len() as u64);
-        let growth = end_offset.saturating_sub(state.byte_count);
+        let previous_byte_count = state.byte_count;
+        let growth = end_offset.saturating_sub(previous_byte_count);
         self.reserve_growth(growth)?;
-        if end_offset > state.byte_count {
+        if end_offset > previous_byte_count {
             if let Err(io_error) = state.file.set_len(end_offset) {
                 self.release_growth(growth);
                 return Err(LocalStoreError::Io(io_error));
             }
         }
         if let Err(io_error) = write_all_at(&mut state.file, start_offset_byte_count, bytes) {
-            self.release_growth(growth);
+            if end_offset > previous_byte_count {
+                match state.file.set_len(previous_byte_count) {
+                    Ok(()) => self.release_growth(growth),
+                    Err(_) => {
+                        state.byte_count = end_offset;
+                        state.revision += 1;
+                    }
+                }
+            }
             return Err(LocalStoreError::Io(io_error));
         }
         state.byte_count = state.byte_count.max(end_offset);
@@ -264,11 +274,15 @@ impl LocalStore {
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let growth = new_length.saturating_sub(state.byte_count);
+        let previous_byte_count = state.byte_count;
+        let growth = new_length.saturating_sub(previous_byte_count);
         self.reserve_growth(growth)?;
         if let Err(io_error) = state.file.set_len(new_length) {
             self.release_growth(growth);
             return Err(LocalStoreError::Io(io_error));
+        }
+        if previous_byte_count > new_length {
+            self.release_growth(previous_byte_count - new_length);
         }
         state.byte_count = new_length;
         state.revision += 1;
