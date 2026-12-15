@@ -151,7 +151,11 @@ impl KeptEntries {
 
     /// A reply cannot replace a change to its path or to an ancestor.
     pub(crate) fn can_apply(&self, path: &[String], generation: u64, started: u64) -> bool {
-        if generation != self.current_connection_generation || started < self.discard_before {
+        generation == self.current_connection_generation && self.is_path_unchanged(path, started)
+    }
+
+    pub(super) fn is_path_unchanged(&self, path: &[String], started: u64) -> bool {
+        if started < self.discard_before {
             return false;
         }
         if started == self.change_stamp {

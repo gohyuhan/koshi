@@ -21,8 +21,8 @@ use koshi_ipc::error::IpcError;
 use koshi_ipc::file_service::{
     read_file_service_record, validate_path_names, write_file_service_record, CreatedLinkTarget,
     FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
-    FileServiceRefusal, WrittenRange, MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_RUNNING_CALL_COUNT,
-    MAX_SUBFOLDER_ENTRY_COUNT,
+    FileServiceRefusal, WrittenRange, MAX_CALL_RECORD_BYTE_COUNT, MAX_LISTED_NAME_COUNT_PER_RECORD,
+    MAX_RUNNING_CALL_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
 };
 use koshi_ipc::forward_stream::{
     split_stream_socket, ForwardStreamEngine, ForwardStreamRole, StreamOpenRefusal, StreamSocket,
@@ -135,6 +135,35 @@ impl fmt::Display for FileServiceCallError {
 }
 
 impl std::error::Error for FileServiceCallError {}
+
+/// How a streamed file write ended without its answer.
+#[derive(Debug)]
+pub enum FileServiceStreamWriteError {
+    /// The call itself ended without its answer.
+    Call(FileServiceCallError),
+    /// The caller's byte source could not supply the next chunk.
+    BodyRead(io::Error),
+}
+
+impl fmt::Display for FileServiceStreamWriteError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FileServiceStreamWriteError::Call(call_error) => write!(formatter, "{call_error}"),
+            FileServiceStreamWriteError::BodyRead(body_error) => {
+                write!(formatter, "the write body could not be read: {body_error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FileServiceStreamWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            FileServiceStreamWriteError::Call(call_error) => Some(call_error),
+            FileServiceStreamWriteError::BodyRead(body_error) => Some(body_error),
+        }
+    }
+}
 
 /// One entry's stored name and attributes, as desk answered them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -634,26 +663,111 @@ impl FileServiceConnection {
         written_ranges: &[WrittenRange],
         range_bytes: &[u8],
     ) -> Result<String, FileServiceCallError> {
-        let mut call_stream = self.open_call_stream_raw(
-            &FileServiceCall::WriteSessionFile {
-                path_names: path_names.to_vec(),
-                base_version: base_version.to_string(),
-                file_length_bytes,
-                written_ranges: written_ranges.to_vec(),
+        let mut range_bytes_offset = 0usize;
+        self.write_session_file_streamed(
+            path_names,
+            base_version,
+            file_length_bytes,
+            written_ranges,
+            |chunk_bytes| {
+                let remaining_byte_count = range_bytes.len().saturating_sub(range_bytes_offset);
+                let fill_byte_count = chunk_bytes.len().min(remaining_byte_count);
+                chunk_bytes[..fill_byte_count].copy_from_slice(
+                    &range_bytes[range_bytes_offset..range_bytes_offset + fill_byte_count],
+                );
+                range_bytes_offset += fill_byte_count;
+                Ok(fill_byte_count)
             },
-            Instant::now() + CALL_TIMEOUT_DURATION,
-        )?;
+        )
+        .map_err(|stream_error| match stream_error {
+            FileServiceStreamWriteError::Call(call_error) => call_error,
+            FileServiceStreamWriteError::BodyRead(body_error) => {
+                if body_error.kind() == io::ErrorKind::UnexpectedEof {
+                    FileServiceCallError::MalformedAnswer {
+                        error_detail: "the write range bytes ended early".to_string(),
+                    }
+                } else {
+                    call_read_error(&body_error)
+                }
+            }
+        })
+    }
+
+    /// Write the file at `path_names` in place, filling the range
+    /// bytes in chunks through `fill_source`. Returns the file
+    /// version after the write.
+    ///
+    /// # Errors
+    /// [`FileServiceStreamWriteError::Call`] for every way the call
+    /// ends without its answer, and
+    /// [`FileServiceStreamWriteError::BodyRead`] when the source
+    /// cannot supply the expected bytes.
+    pub fn write_session_file_streamed<FillSource>(
+        &self,
+        path_names: &[String],
+        base_version: &str,
+        file_length_bytes: u64,
+        written_ranges: &[WrittenRange],
+        mut fill_source: FillSource,
+    ) -> Result<String, FileServiceStreamWriteError>
+    where
+        FillSource: FnMut(&mut [u8]) -> io::Result<usize>,
+    {
+        let expected_byte_count = written_ranges
+            .iter()
+            .try_fold(0u64, |total_byte_count, written_range| {
+                total_byte_count.checked_add(written_range.byte_count)
+            })
+            .ok_or_else(|| {
+                FileServiceStreamWriteError::Call(FileServiceCallError::MalformedAnswer {
+                    error_detail: "the write range total overflows".to_string(),
+                })
+            })?;
+        let mut call_stream = self
+            .open_call_stream_raw(
+                &FileServiceCall::WriteSessionFile {
+                    path_names: path_names.to_vec(),
+                    base_version: base_version.to_string(),
+                    file_length_bytes,
+                    written_ranges: written_ranges.to_vec(),
+                },
+                Instant::now() + CALL_TIMEOUT_DURATION,
+            )
+            .map_err(FileServiceStreamWriteError::Call)?;
         call_stream.deadline = None;
-        call_stream
-            .write_all(range_bytes)
-            .map_err(|write_error| call_read_error(&write_error))?;
+        let mut sent_byte_count = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        while sent_byte_count < expected_byte_count {
+            let fill_request_byte_count =
+                (expected_byte_count - sent_byte_count).min(buffer.len() as u64) as usize;
+            let filled_byte_count = fill_source(&mut buffer[..fill_request_byte_count])
+                .map_err(FileServiceStreamWriteError::BodyRead)?;
+            if filled_byte_count == 0 || filled_byte_count > fill_request_byte_count {
+                return Err(FileServiceStreamWriteError::BodyRead(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the write range source supplied an invalid byte count",
+                )));
+            }
+            call_stream
+                .write_all(&buffer[..filled_byte_count])
+                .map_err(|write_error| {
+                    FileServiceStreamWriteError::Call(call_read_error(&write_error))
+                })?;
+            sent_byte_count += filled_byte_count as u64;
+        }
         let _ = call_stream.socket.shutdown_write();
-        let answer: FileServiceAnswer = read_file_service_record(&mut call_stream)
-            .map_err(|read_error| call_read_error(&read_error))?;
+        let answer: FileServiceAnswer =
+            read_file_service_record(&mut call_stream).map_err(|read_error| {
+                FileServiceStreamWriteError::Call(call_read_error(&read_error))
+            })?;
         match answer {
             FileServiceAnswer::Saved { new_version } => Ok(new_version),
-            FileServiceAnswer::Refused { refusal } => Err(FileServiceCallError::Refused(refusal)),
-            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
+            FileServiceAnswer::Refused { refusal } => Err(FileServiceStreamWriteError::Call(
+                FileServiceCallError::Refused(refusal),
+            )),
+            unexpected_answer => Err(FileServiceStreamWriteError::Call(unexpected_answer_error(
+                &unexpected_answer,
+            ))),
         }
     }
 
@@ -828,6 +942,7 @@ impl FileServiceConnection {
         call: &FileServiceCall,
         deadline: Instant,
     ) -> Result<CallStreamSocket, FileServiceCallError> {
+        let call_record = encode_call_record(call)?;
         let _slot_guard = self.running_call_slots.acquire(deadline)?;
         let (engine_end_socket, client_end_socket) =
             create_client_socket_pair().map_err(|_| FileServiceCallError::ConnectionEnded)?;
@@ -851,10 +966,26 @@ impl FileServiceConnection {
             deadline: Some(deadline),
             _slot_guard,
         };
-        write_file_service_record(&mut call_stream, call)
+        call_stream
+            .write_all(&call_record)
             .map_err(|write_error| call_read_error(&write_error))?;
         Ok(call_stream)
     }
+}
+
+/// Check the framed request before opening a stream or reading any body bytes.
+fn encode_call_record(call: &FileServiceCall) -> Result<Vec<u8>, FileServiceCallError> {
+    let mut call_record = Vec::new();
+    let refusal = match call {
+        FileServiceCall::WriteSessionFile { .. } => FileServiceRefusal::InvalidWrittenRanges,
+        _ => FileServiceRefusal::InvalidName,
+    };
+    if write_file_service_record(&mut call_record, call).is_err()
+        || call_record.len() > size_of::<u32>() + MAX_CALL_RECORD_BYTE_COUNT as usize
+    {
+        return Err(FileServiceCallError::Refused(refusal));
+    }
+    Ok(call_record)
 }
 
 impl Drop for FileServiceConnection {

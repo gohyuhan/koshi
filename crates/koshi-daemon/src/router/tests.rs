@@ -11221,6 +11221,7 @@ fn the_record_round_trips_registries() {
         records,
         vec![build_record_test_connection_input()],
         crate::forward_service::CarriedRouterListeners::default(),
+        Vec::new(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let outcome = resume_record::read_router_resume_record(&record_path).outcome;
@@ -11285,6 +11286,7 @@ fn a_router_listen_record_that_carries_no_listener_is_dropped() {
         records,
         vec![build_record_test_connection_input()],
         crate::forward_service::CarriedRouterListeners::default(),
+        Vec::new(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let resume_record::RouterResumeReadOutcome::Parsed(parsed) =
@@ -11339,6 +11341,7 @@ fn a_restart_with_nothing_to_carry_builds_a_record_with_an_empty_body() {
             records: Vec::new(),
             connections: Vec::new(),
             listeners: Vec::new(),
+            session_folders: Vec::new(),
         }
     );
     assert!(built.kept_engines.is_empty());
@@ -11390,6 +11393,7 @@ fn a_record_of_another_process_is_deleted_and_touches_no_descriptor() {
         Vec::new(),
         vec![connection_input],
         crate::forward_service::CarriedRouterListeners::default(),
+        Vec::new(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
 
@@ -11623,6 +11627,7 @@ fn a_restart_keeps_every_carried_connection_of_one_grant() {
             .map(|_| build_record_test_connection_input())
             .collect(),
         crate::forward_service::CarriedRouterListeners::default(),
+        Vec::new(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let resume_record::RouterResumeReadOutcome::Parsed(parsed) =
@@ -11695,6 +11700,7 @@ fn write_and_read_simple_record(
         }],
         vec![build_record_test_connection_input()],
         crate::forward_service::CarriedRouterListeners::default(),
+        Vec::new(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let outcome = resume_record::read_router_resume_record(&record_path).outcome;
@@ -11783,6 +11789,7 @@ fn a_record_whose_start_time_differs_is_deleted_and_touches_no_descriptor() {
         Vec::new(),
         vec![connection_input],
         crate::forward_service::CarriedRouterListeners::default(),
+        Vec::new(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let outcome = resume_record::read_router_resume_record(&record_path).outcome;
@@ -11843,7 +11850,8 @@ fn a_record_naming_a_regular_file_leaves_it_open() {
                     "has_delivered_end": false
                 }]
             }],
-            "listeners": []
+            "listeners": [],
+            "session_folders": []
         }
     })
     .to_string();
@@ -11934,6 +11942,7 @@ fn an_abandoned_listener_socket_is_listed_last_and_closed_by_the_reader() {
             listeners: Vec::new(),
             abandoned_sockets: vec![abandoned_socket.clone()],
         },
+        Vec::new(),
     );
     assert_eq!(file.carried_sockets.last(), Some(&abandoned_socket));
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
@@ -12292,6 +12301,7 @@ fn a_record_another_router_wrote_names_that_router_as_the_previous_router() {
         Vec::new(),
         Vec::new(),
         crate::forward_service::CarriedRouterListeners::default(),
+        Vec::new(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let router_resume_read = resume_record::read_router_resume_record(&record_path);
@@ -12328,6 +12338,7 @@ fn a_record_this_process_wrote_names_no_previous_router() {
         Vec::new(),
         Vec::new(),
         crate::forward_service::CarriedRouterListeners::default(),
+        Vec::new(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let router_resume_read = resume_record::read_router_resume_record(&record_path);
@@ -12384,6 +12395,7 @@ fn a_record_of_another_reader_names_no_previous_router() {
         Vec::new(),
         Vec::new(),
         crate::forward_service::CarriedRouterListeners::default(),
+        Vec::new(),
     );
     resume_record::write_router_resume_file(&record_path, &file).expect("the record writes");
     let router_resume_read = resume_record::read_router_resume_record(&record_path);
