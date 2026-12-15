@@ -63,14 +63,16 @@ use serde::{Deserialize, Serialize};
 /// serving side.
 pub const MAX_RUNNING_CALL_COUNT: u32 = 16;
 
-/// How many entries one subtree answer holds at most: 10 000. The
-/// requested folder of a listing always stands whole, whatever its
-/// size. A subfolder joins an answer only when its whole listing fits
-/// in what is left of this count.
-pub const MAX_SUBTREE_ENTRY_COUNT: usize = 10_000;
+/// How many entries the collected subfolders of one listing answer
+/// hold at most: 10 000. Entries of the requested folder count against
+/// this number, but the requested folder always stands whole. A
+/// subfolder joins an answer only when its whole listing fits in what
+/// is left of this count.
+pub const MAX_SUBFOLDER_ENTRY_COUNT: usize = 10_000;
 
-/// A `FolderEntries` record holds at most 1024 names across both lists.
-pub const MAX_FOLDER_ENTRIES_PER_RECORD: usize = 1024;
+/// A `FolderEntries` record holds at most 1024 entry names across both
+/// lists.
+pub const MAX_LISTED_NAME_COUNT_PER_RECORD: usize = 1024;
 
 /// The most payload bytes one call record holds: 16 MiB.
 pub const MAX_FILE_SERVICE_RECORD_BYTE_COUNT: u32 = 16 * 1024 * 1024;
@@ -227,7 +229,7 @@ pub enum FileServiceAnswer {
         attributes: FileServiceAttributes,
     },
     /// One record of a `ListFolder` answer: at most
-    /// [`MAX_FOLDER_ENTRIES_PER_RECORD`] names of one folder across
+    /// [`MAX_LISTED_NAME_COUNT_PER_RECORD`] names of one folder across
     /// both lists.
     FolderEntries {
         /// The folder the entries belong to: names from a root.

@@ -2,8 +2,8 @@
 //! admission by grant, the read calls, the call gates, revoke and
 //! takeover, and a router restart. The router runs under one test home.
 //!
-//! The viewer client under test stands in this file. It dials the
-//! connection, holds the running-call gate, and makes the calls.
+//! The viewer client under test is the production client in
+//! `koshi_link::file_service_client`.
 
 mod common;
 
@@ -16,23 +16,22 @@ use std::time::{Duration, Instant};
 
 use koshi_core::ids::SessionId;
 use koshi_ipc::endpoint::EndpointFile;
-use koshi_ipc::error::IpcError;
 use koshi_ipc::file_service::{
-    read_file_service_record, write_file_service_record, CreatedLinkTarget, EntryChangeKind,
-    FileEntryKind, FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
-    FileServiceRefusal, FileServiceWatchRecord, WrittenRange, MAX_RUNNING_CALL_COUNT,
+    read_file_service_record, CreatedLinkTarget, EntryChangeKind, FileEntryKind, FileServiceEntry,
+    FileServiceRefusal, FileServiceWatchRecord, WrittenRange,
 };
-use koshi_ipc::forward_stream::{
-    split_stream_socket, ForwardStreamEngine, ForwardStreamRole, StreamOpenRefusal, StreamSocket,
-};
+use koshi_ipc::forward_stream::{split_stream_socket, StreamOpenRefusal, StreamSocket};
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::remote_wire::{
     format_version_refusal, open_remote_connection, RemoteClientFrame, RemoteServerFrame,
-    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+    REMOTE_REFUSED,
 };
 use koshi_ipc::router::{resolve_router_endpoint_path, RouterRequestKind, RouterResult};
 use koshi_ipc::transport::Connection;
+use koshi_link::file_service_client::{
+    dial_file_service_connection, FileServiceCallError, FileServiceConnection, FileServiceDialError,
+};
 
 use common::{
     build_short_test_directory, connect_to_router, create_session,
@@ -42,167 +41,6 @@ use common::{
 
 /// How long one client-side call read waits for its answer: 10 seconds.
 const CLIENT_CALL_READ_TIMEOUT_DURATION: Duration = Duration::from_secs(10);
-
-/// How a file service dial ended without an answer.
-#[derive(Debug)]
-enum FileServiceDialError {
-    Refused { message: String },
-    Transport(IpcError),
-    UnexpectedFrame,
-    ConnectionClosed,
-}
-
-impl std::fmt::Display for FileServiceDialError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FileServiceDialError::Refused { message } => write!(formatter, "{message}"),
-            FileServiceDialError::Transport(ipc_error) => write!(formatter, "{ipc_error}"),
-            FileServiceDialError::UnexpectedFrame => {
-                write!(
-                    formatter,
-                    "the server answered the file service hello unexpectedly"
-                )
-            }
-            FileServiceDialError::ConnectionClosed => {
-                write!(formatter, "the file service connection is closed")
-            }
-        }
-    }
-}
-
-impl std::error::Error for FileServiceDialError {}
-
-/// How one call ended without its answer.
-#[derive(Debug, PartialEq)]
-enum FileServiceCallError {
-    Refused(FileServiceRefusal),
-    ConnectionEnded,
-    CallTimedOut,
-    StreamLimitReached,
-    TornRead {
-        head_file_version: String,
-        trailer_file_version: String,
-    },
-    MalformedAnswer {
-        error_detail: String,
-    },
-}
-
-impl std::fmt::Display for FileServiceCallError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FileServiceCallError::Refused(refusal) => write!(formatter, "{refusal:?}"),
-            FileServiceCallError::ConnectionEnded => {
-                write!(formatter, "the file service connection ended")
-            }
-            FileServiceCallError::CallTimedOut => {
-                write!(formatter, "the call read timed out")
-            }
-            FileServiceCallError::StreamLimitReached => {
-                write!(
-                    formatter,
-                    "the file service connection holds its stream limit"
-                )
-            }
-            FileServiceCallError::TornRead {
-                head_file_version,
-                trailer_file_version,
-            } => write!(
-                formatter,
-                "the file changed during the read: head version {head_file_version}, \
-                 trailer version {trailer_file_version}"
-            ),
-            FileServiceCallError::MalformedAnswer { error_detail } => {
-                write!(
-                    formatter,
-                    "the file service answer did not decode: {error_detail}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for FileServiceCallError {}
-
-/// What one finished byte range read delivered.
-struct FileRangeAnswer {
-    bytes_read: u64,
-}
-
-/// The running-call gate of the test client. At most
-/// [`MAX_RUNNING_CALL_COUNT`] calls hold a slot. A call over that count
-/// waits here. A close wakes every waiter.
-struct RunningCallSlots {
-    running_call_state: Mutex<RunningCallSlotState>,
-    changed: Condvar,
-}
-
-struct RunningCallSlotState {
-    running_call_count: u32,
-    is_closed: bool,
-}
-
-struct RunningCallSlotGuard {
-    slots: Arc<RunningCallSlots>,
-}
-
-impl RunningCallSlots {
-    fn new() -> RunningCallSlots {
-        RunningCallSlots {
-            running_call_state: Mutex::new(RunningCallSlotState {
-                running_call_count: 0,
-                is_closed: false,
-            }),
-            changed: Condvar::new(),
-        }
-    }
-
-    fn acquire(self: &Arc<RunningCallSlots>) -> Option<RunningCallSlotGuard> {
-        let mut running_call_state = self
-            .running_call_state
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner());
-        loop {
-            if running_call_state.is_closed {
-                return None;
-            }
-            if running_call_state.running_call_count < MAX_RUNNING_CALL_COUNT {
-                running_call_state.running_call_count += 1;
-                return Some(RunningCallSlotGuard {
-                    slots: Arc::clone(self),
-                });
-            }
-            running_call_state = self
-                .changed
-                .wait(running_call_state)
-                .unwrap_or_else(|poison_error| poison_error.into_inner());
-        }
-    }
-
-    fn close(&self) {
-        let mut running_call_state = self
-            .running_call_state
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner());
-        running_call_state.is_closed = true;
-        drop(running_call_state);
-        self.changed.notify_all();
-    }
-}
-
-impl Drop for RunningCallSlotGuard {
-    fn drop(&mut self) {
-        let mut running_call_state = self
-            .slots
-            .running_call_state
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner());
-        running_call_state.running_call_count =
-            running_call_state.running_call_count.saturating_sub(1);
-        drop(running_call_state);
-        self.slots.changed.notify_one();
-    }
-}
 
 /// One pair of connected stream sockets for one call stream.
 fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
@@ -235,437 +73,46 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "no socket pair"))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no socket pair on this platform",
+        ))
     }
 }
 
-/// One file service connection from the viewer side.
-struct FileServiceConnection {
-    engine: ForwardStreamEngine,
-    running_call_slots: Arc<RunningCallSlots>,
+/// Open one call stream on `connection` and write no record on it:
+/// the call waits. Test-only: built on the connection's public
+/// engine.
+fn open_idle_call_stream(
+    connection: &FileServiceConnection,
+) -> Result<StreamSocket, FileServiceCallError> {
+    let (engine_end_socket, client_end_socket) =
+        create_client_socket_pair().map_err(|_| FileServiceCallError::ConnectionEnded)?;
+    let split_socket = split_stream_socket(engine_end_socket)
+        .map_err(|_| FileServiceCallError::ConnectionEnded)?;
+    match connection.get_engine().open_call_stream(split_socket) {
+        Ok(_) => {}
+        Err(StreamOpenRefusal::StreamLimitReached) => {
+            return Err(FileServiceCallError::StreamLimitReached);
+        }
+        Err(StreamOpenRefusal::NotReady { .. } | StreamOpenRefusal::EngineClosed { .. }) => {
+            return Err(FileServiceCallError::ConnectionEnded);
+        }
+    }
+    Ok(client_end_socket)
 }
 
-impl std::fmt::Debug for FileServiceConnection {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("FileServiceConnection")
-            .finish_non_exhaustive()
+/// Every entry of one listing answer, across its folders.
+fn list_folder_entries(
+    connection: &FileServiceConnection,
+    path_names: &[String],
+) -> Result<Vec<FileServiceEntry>, FileServiceCallError> {
+    let listed_folders = connection.list_folder(path_names, cfg!(windows))?;
+    let mut collected_entries: Vec<FileServiceEntry> = Vec::new();
+    for listed_folder in listed_folders {
+        collected_entries.extend(listed_folder.entries);
     }
-}
-
-/// One open call: its client socket end and its running-call slot.
-struct CallStreamSocket {
-    socket: StreamSocket,
-    _slot_guard: RunningCallSlotGuard,
-}
-
-impl Read for CallStreamSocket {
-    fn read(&mut self, read_buffer: &mut [u8]) -> io::Result<usize> {
-        self.socket.read(read_buffer)
-    }
-}
-
-fn dial_file_service_connection(
-    server_address: &str,
-    expected_certificate_fingerprint: &str,
-    connection_token: &ConnectionToken,
-) -> Result<FileServiceConnection, FileServiceDialError> {
-    let hello_frame = RemoteClientFrame::FileServiceHello {
-        minimum_remote_version: MIN_REMOTE_PROTOCOL_VERSION,
-        maximum_remote_version: REMOTE_PROTOCOL_VERSION,
-        connection_token: connection_token.clone(),
-    };
-    let (frame_reader, frame_writer, opening_answer) = open_remote_connection(
-        server_address,
-        expected_certificate_fingerprint,
-        &hello_frame,
-        Duration::from_secs(10),
-        None,
-        None,
-        || {},
-    )
-    .map_err(FileServiceDialError::Transport)?;
-    match opening_answer {
-        RemoteServerFrame::FileServiceAdmitted { .. } => {
-            let engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
-                .map_err(|_| FileServiceDialError::ConnectionClosed)?;
-            let Some(claimed_link_generation) = engine.claim_link_generation() else {
-                engine.close_all();
-                return Err(FileServiceDialError::ConnectionClosed);
-            };
-            let Some(_) = engine.attach_link(claimed_link_generation, frame_reader, frame_writer)
-            else {
-                engine.close_all();
-                return Err(FileServiceDialError::ConnectionClosed);
-            };
-            Ok(FileServiceConnection {
-                engine,
-                running_call_slots: Arc::new(RunningCallSlots::new()),
-            })
-        }
-        RemoteServerFrame::Refused { message, .. } => {
-            Err(FileServiceDialError::Refused { message })
-        }
-        _ => Err(FileServiceDialError::UnexpectedFrame),
-    }
-}
-
-impl FileServiceConnection {
-    fn list_root_path_name_lists(&self) -> Result<Vec<Vec<String>>, FileServiceCallError> {
-        match self.run_simple_call(&FileServiceCall::ListRoots)? {
-            FileServiceAnswer::Roots {
-                root_path_name_lists,
-            } => Ok(root_path_name_lists),
-            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
-        }
-    }
-
-    fn read_entry_attributes(
-        &self,
-        path_names: &[String],
-    ) -> Result<(String, FileServiceAttributes), FileServiceCallError> {
-        match self.run_simple_call(&FileServiceCall::ReadAttributes {
-            path_names: path_names.to_vec(),
-        })? {
-            FileServiceAnswer::Attributes {
-                entry_name,
-                attributes,
-            } => Ok((entry_name, attributes)),
-            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
-        }
-    }
-
-    /// Collect every entry of one listing answer, across its folders.
-    fn list_folder_entries(
-        &self,
-        path_names: &[String],
-    ) -> Result<Vec<FileServiceEntry>, FileServiceCallError> {
-        let mut call_stream = self.open_call_stream(&FileServiceCall::ListFolder {
-            path_names: path_names.to_vec(),
-        })?;
-        let mut collected_entries: Vec<FileServiceEntry> = Vec::new();
-        loop {
-            let answer: FileServiceAnswer = read_file_service_record(&mut call_stream)
-                .map_err(|read_error| call_read_error(&read_error))?;
-            match answer {
-                FileServiceAnswer::FolderEntries { entries, .. } => {
-                    collected_entries.extend(entries);
-                }
-                FileServiceAnswer::FolderListed { .. } => {}
-                FileServiceAnswer::ListingEnd => return Ok(collected_entries),
-                FileServiceAnswer::Refused { refusal } => {
-                    return Err(FileServiceCallError::Refused(refusal));
-                }
-                unexpected_answer => return Err(unexpected_answer_error(&unexpected_answer)),
-            }
-        }
-    }
-
-    fn read_byte_range(
-        &self,
-        path_names: &[String],
-        start_offset_byte_count: u64,
-        byte_count: u64,
-        output_writer: &mut dyn Write,
-    ) -> Result<FileRangeAnswer, FileServiceCallError> {
-        let mut call_stream = self.open_call_stream(&FileServiceCall::ReadRange {
-            path_names: path_names.to_vec(),
-            start_offset_byte_count,
-            byte_count,
-        })?;
-        let head_answer: FileServiceAnswer = read_file_service_record(&mut call_stream)
-            .map_err(|read_error| call_read_error(&read_error))?;
-        let (head_file_version, announced_byte_count) = match head_answer {
-            FileServiceAnswer::RangeHead {
-                file_version,
-                byte_count: announced_byte_count,
-            } => (file_version, announced_byte_count),
-            FileServiceAnswer::Refused { refusal } => {
-                return Err(FileServiceCallError::Refused(refusal));
-            }
-            unexpected_answer => return Err(unexpected_answer_error(&unexpected_answer)),
-        };
-        let mut remaining_byte_count = announced_byte_count;
-        let mut transfer_buffer = [0u8; 64 * 1024];
-        while remaining_byte_count > 0 {
-            let wanted_byte_count =
-                usize::try_from(remaining_byte_count.min(transfer_buffer.len() as u64))
-                    .unwrap_or(transfer_buffer.len());
-            let read_byte_count = call_stream
-                .read(&mut transfer_buffer[..wanted_byte_count])
-                .map_err(|read_error| call_read_error(&read_error))?;
-            if read_byte_count == 0 {
-                return Err(FileServiceCallError::ConnectionEnded);
-            }
-            output_writer
-                .write_all(&transfer_buffer[..read_byte_count])
-                .map_err(|_| FileServiceCallError::ConnectionEnded)?;
-            remaining_byte_count -= read_byte_count as u64;
-        }
-        let trailer_answer: FileServiceAnswer = read_file_service_record(&mut call_stream)
-            .map_err(|read_error| call_read_error(&read_error))?;
-        match trailer_answer {
-            FileServiceAnswer::RangeTrailer { file_version } => {
-                if file_version == head_file_version {
-                    Ok(FileRangeAnswer {
-                        bytes_read: announced_byte_count,
-                    })
-                } else {
-                    Err(FileServiceCallError::TornRead {
-                        head_file_version,
-                        trailer_file_version: file_version,
-                    })
-                }
-            }
-            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
-        }
-    }
-
-    fn read_link_target_names(
-        &self,
-        path_names: &[String],
-    ) -> Result<Option<Vec<String>>, FileServiceCallError> {
-        match self.run_simple_call(&FileServiceCall::ReadLink {
-            path_names: path_names.to_vec(),
-        })? {
-            FileServiceAnswer::LinkTarget {
-                contained_link_target_names,
-            } => Ok(contained_link_target_names),
-            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
-        }
-    }
-
-    /// Open one call stream and write no record on it: the call waits.
-    fn open_idle_call_stream(&self) -> Result<CallStreamSocket, FileServiceCallError> {
-        let _slot_guard = self
-            .running_call_slots
-            .acquire()
-            .ok_or(FileServiceCallError::ConnectionEnded)?;
-        let (engine_end_socket, client_end_socket) =
-            create_client_socket_pair().map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        let split_socket = split_stream_socket(engine_end_socket)
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        match self.engine.open_call_stream(split_socket) {
-            Ok(_) => {}
-            Err(StreamOpenRefusal::StreamLimitReached) => {
-                return Err(FileServiceCallError::StreamLimitReached);
-            }
-            Err(StreamOpenRefusal::NotReady { .. } | StreamOpenRefusal::EngineClosed { .. }) => {
-                return Err(FileServiceCallError::ConnectionEnded);
-            }
-        }
-        Ok(CallStreamSocket {
-            socket: client_end_socket,
-            _slot_guard,
-        })
-    }
-
-    /// Write one file: the record, then the raw range bytes, then the
-    /// end of the write direction, then the answer.
-    fn write_session_file(
-        &self,
-        path_names: &[String],
-        base_version: &str,
-        file_length_bytes: u64,
-        written_ranges: &[WrittenRange],
-        range_bytes: &[u8],
-    ) -> Result<String, FileServiceCallError> {
-        let mut call_stream = self.open_call_stream_raw(&FileServiceCall::WriteSessionFile {
-            path_names: path_names.to_vec(),
-            base_version: base_version.to_string(),
-            file_length_bytes,
-            written_ranges: written_ranges.to_vec(),
-        })?;
-        call_stream
-            .socket
-            .write_all(range_bytes)
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        let _ = call_stream.socket.shutdown_write();
-        let answer: FileServiceAnswer = read_file_service_record(&mut call_stream)
-            .map_err(|read_error| call_read_error(&read_error))?;
-        match answer {
-            FileServiceAnswer::Saved { new_version } => Ok(new_version),
-            FileServiceAnswer::Refused { refusal } => Err(FileServiceCallError::Refused(refusal)),
-            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
-        }
-    }
-
-    fn create_file(
-        &self,
-        path_names: &[String],
-    ) -> Result<FileServiceAttributes, FileServiceCallError> {
-        self.run_attributes_call(&FileServiceCall::CreateFile {
-            path_names: path_names.to_vec(),
-        })
-    }
-
-    fn create_folder(
-        &self,
-        path_names: &[String],
-    ) -> Result<FileServiceAttributes, FileServiceCallError> {
-        self.run_attributes_call(&FileServiceCall::CreateFolder {
-            path_names: path_names.to_vec(),
-        })
-    }
-
-    fn create_link(
-        &self,
-        path_names: &[String],
-        link_target: &CreatedLinkTarget,
-    ) -> Result<FileServiceAttributes, FileServiceCallError> {
-        self.run_attributes_call(&FileServiceCall::CreateLink {
-            path_names: path_names.to_vec(),
-            link_target: link_target.clone(),
-        })
-    }
-
-    fn delete_entry(
-        &self,
-        path_names: &[String],
-        deleted_version: &str,
-    ) -> Result<(), FileServiceCallError> {
-        match self.run_simple_call(&FileServiceCall::Delete {
-            path_names: path_names.to_vec(),
-            deleted_version: deleted_version.to_string(),
-        })? {
-            FileServiceAnswer::Deleted => Ok(()),
-            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
-        }
-    }
-
-    fn rename_entry(
-        &self,
-        from_path_names: &[String],
-        to_path_names: &[String],
-        replaced_version: Option<&str>,
-    ) -> Result<FileServiceAttributes, FileServiceCallError> {
-        self.run_attributes_call(&FileServiceCall::Rename {
-            from_path_names: from_path_names.to_vec(),
-            to_path_names: to_path_names.to_vec(),
-            replaced_version: replaced_version.map(|version| version.to_string()),
-        })
-    }
-
-    fn run_attributes_call(
-        &self,
-        call: &FileServiceCall,
-    ) -> Result<FileServiceAttributes, FileServiceCallError> {
-        match self.run_simple_call(call)? {
-            FileServiceAnswer::Attributes { attributes, .. } => Ok(attributes),
-            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
-        }
-    }
-
-    /// Open the watch stream of this connection and hand back its
-    /// client end, for reading watch records.
-    fn open_watch_stream(&self) -> Result<StreamSocket, FileServiceCallError> {
-        let (engine_end_socket, client_end_socket) =
-            create_client_socket_pair().map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        let split_socket = split_stream_socket(engine_end_socket)
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        match self.engine.open_watch_stream(split_socket) {
-            Ok(_) => {}
-            Err(StreamOpenRefusal::StreamLimitReached) => {
-                return Err(FileServiceCallError::StreamLimitReached);
-            }
-            Err(StreamOpenRefusal::NotReady { .. } | StreamOpenRefusal::EngineClosed { .. }) => {
-                return Err(FileServiceCallError::ConnectionEnded);
-            }
-        }
-        client_end_socket
-            .set_read_timeout(Some(CLIENT_CALL_READ_TIMEOUT_DURATION))
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        Ok(client_end_socket)
-    }
-
-    fn close(&self) {
-        self.running_call_slots.close();
-        self.engine
-            .enqueue_control_frame(koshi_ipc::forward_stream::ForwardControlFrame::Goodbye);
-        self.engine.close_all();
-    }
-
-    fn run_simple_call(
-        &self,
-        call: &FileServiceCall,
-    ) -> Result<FileServiceAnswer, FileServiceCallError> {
-        let mut call_stream = self.open_call_stream(call)?;
-        let answer: FileServiceAnswer = read_file_service_record(&mut call_stream)
-            .map_err(|read_error| call_read_error(&read_error))?;
-        match answer {
-            FileServiceAnswer::Refused { refusal } => Err(FileServiceCallError::Refused(refusal)),
-            other_answer => Ok(other_answer),
-        }
-    }
-
-    fn open_call_stream(
-        &self,
-        call: &FileServiceCall,
-    ) -> Result<CallStreamSocket, FileServiceCallError> {
-        let call_stream = self.open_call_stream_raw(call)?;
-        let _ = call_stream.socket.shutdown_write();
-        Ok(call_stream)
-    }
-
-    fn open_call_stream_raw(
-        &self,
-        call: &FileServiceCall,
-    ) -> Result<CallStreamSocket, FileServiceCallError> {
-        let _slot_guard = self
-            .running_call_slots
-            .acquire()
-            .ok_or(FileServiceCallError::ConnectionEnded)?;
-        let (engine_end_socket, client_end_socket) =
-            create_client_socket_pair().map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        let split_socket = split_stream_socket(engine_end_socket)
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        match self.engine.open_call_stream(split_socket) {
-            Ok(_) => {}
-            Err(StreamOpenRefusal::StreamLimitReached) => {
-                return Err(FileServiceCallError::StreamLimitReached);
-            }
-            Err(StreamOpenRefusal::NotReady { .. } | StreamOpenRefusal::EngineClosed { .. }) => {
-                return Err(FileServiceCallError::ConnectionEnded);
-            }
-        }
-        let mut client_end_socket = client_end_socket;
-        write_file_service_record(&mut client_end_socket, call)
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        Ok(CallStreamSocket {
-            socket: client_end_socket,
-            _slot_guard,
-        })
-    }
-}
-
-fn unexpected_answer_error(answer: &FileServiceAnswer) -> FileServiceCallError {
-    let variant_name = match answer {
-        FileServiceAnswer::Roots { .. } => "Roots",
-        FileServiceAnswer::Attributes { .. } => "Attributes",
-        FileServiceAnswer::FolderEntries { .. } => "FolderEntries",
-        FileServiceAnswer::FolderListed { .. } => "FolderListed",
-        FileServiceAnswer::ListingEnd => "ListingEnd",
-        FileServiceAnswer::RangeHead { .. } => "RangeHead",
-        FileServiceAnswer::RangeTrailer { .. } => "RangeTrailer",
-        FileServiceAnswer::LinkTarget { .. } => "LinkTarget",
-        FileServiceAnswer::Saved { .. } => "Saved",
-        FileServiceAnswer::Deleted => "Deleted",
-        FileServiceAnswer::Refused { .. } => "Refused",
-    };
-    FileServiceCallError::MalformedAnswer {
-        error_detail: format!("unexpected answer variant {variant_name}"),
-    }
-}
-
-fn call_read_error(read_error: &io::Error) -> FileServiceCallError {
-    match read_error.kind() {
-        io::ErrorKind::UnexpectedEof => FileServiceCallError::ConnectionEnded,
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => FileServiceCallError::CallTimedOut,
-        io::ErrorKind::InvalidData => FileServiceCallError::MalformedAnswer {
-            error_detail: read_error.to_string(),
-        },
-        _ => FileServiceCallError::ConnectionEnded,
-    }
+    Ok(collected_entries)
 }
 
 /// One router with remote access on and one running session.
@@ -795,6 +242,25 @@ fn wait_until_call_ends(connection: &FileServiceConnection, file_names: &[String
     }
 }
 
+fn try_create_file_symlink(target: &str, link_path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link_path).expect("the symlink makes");
+        true
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_file(target, link_path) {
+            Ok(()) => true,
+            Err(symlink_error) if symlink_error.raw_os_error() == Some(1314) => {
+                eprintln!("skipping the symlink case: SeCreateSymbolicLinkPrivilege is not held");
+                false
+            }
+            Err(symlink_error) => panic!("the symlink makes: {symlink_error}"),
+        }
+    }
+}
+
 #[test]
 fn a_file_service_connection_admitted_by_a_whole_machine_grant_answers_read_calls() {
     let mut test_session = start_file_service_test_session();
@@ -803,12 +269,7 @@ fn a_file_service_connection_admitted_by_a_whole_machine_grant_answers_read_call
     std::fs::create_dir(&subject_folder).expect("the subject folder makes");
     let file_path = subject_folder.join("notes.txt");
     write_file(&file_path, b"hello notes");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("notes.txt", subject_folder.join("link.txt"))
-        .expect("the symlink makes");
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_file("notes.txt", subject_folder.join("link.txt"))
-        .expect("the symlink makes");
+    let has_link = try_create_file_symlink("notes.txt", &subject_folder.join("link.txt"));
 
     let connection = dial(&test_session, &granted_token).expect("the connection dials");
 
@@ -821,15 +282,16 @@ fn a_file_service_connection_admitted_by_a_whole_machine_grant_answers_read_call
     assert!(!root_lists.is_empty());
 
     let file_names = path_names_of(&file_path);
-    let (entry_name, file_attributes) = connection
+    let attributes_answer = connection
         .read_entry_attributes(&file_names)
         .expect("the attributes read");
+    let entry_name = attributes_answer.entry_name;
+    let file_attributes = attributes_answer.attributes;
     assert_eq!(entry_name, "notes.txt");
     assert_eq!(file_attributes.entry_kind, FileEntryKind::RegularFile);
     assert_eq!(file_attributes.file_length_bytes, 11);
 
-    let folder_entries = connection
-        .list_folder_entries(&path_names_of(&subject_folder))
+    let folder_entries = list_folder_entries(&connection, &path_names_of(&subject_folder))
         .expect("the folder lists");
     let entry_names: Vec<&str> = folder_entries
         .iter()
@@ -837,20 +299,30 @@ fn a_file_service_connection_admitted_by_a_whole_machine_grant_answers_read_call
         .collect();
     let mut sorted_entry_names = entry_names.clone();
     sorted_entry_names.sort_unstable();
-    assert_eq!(sorted_entry_names, ["link.txt", "notes.txt"]);
+    if has_link {
+        assert_eq!(sorted_entry_names, ["link.txt", "notes.txt"]);
+    } else {
+        assert_eq!(sorted_entry_names, ["notes.txt"]);
+    }
 
     let mut range_bytes: Vec<u8> = Vec::new();
     let range_answer = connection
         .read_byte_range(&file_names, 6, 5, &mut range_bytes)
         .expect("the range reads");
     assert_eq!(range_bytes, b"notes");
-    assert_eq!(range_answer.bytes_read, 5);
+    assert_eq!(
+        range_answer.head_file_version,
+        range_answer.trailer_file_version
+    );
+    assert_eq!(range_answer.byte_count_read, 5);
 
-    let link_names = path_names_of(&subject_folder.join("link.txt"));
-    let contained_target = connection
-        .read_link_target_names(&link_names)
-        .expect("the link target reads");
-    assert_eq!(contained_target, Some(vec!["notes.txt".to_string()]));
+    if has_link {
+        let link_names = path_names_of(&subject_folder.join("link.txt"));
+        let contained_target = connection
+            .read_link_target_names(&link_names)
+            .expect("the link target reads");
+        assert_eq!(contained_target, Some(vec!["notes.txt".to_string()]));
+    }
 
     connection.close();
 }
@@ -972,9 +444,10 @@ fn a_file_service_connection_dials_again_after_the_viewer_closes_it() {
     let first_connection = dial(&test_session, &granted_token).expect("the first dials");
     first_connection.close();
     let second_connection = dial(&test_session, &granted_token).expect("the second dials");
-    let (entry_name, _) = second_connection
+    let attributes_answer = second_connection
         .read_entry_attributes(&file_names)
         .expect("the attributes read");
+    let entry_name = attributes_answer.entry_name;
     assert_eq!(entry_name, "notes.txt");
     second_connection.close();
 }
@@ -1053,7 +526,15 @@ fn seventeen_calls_run_at_most_sixteen_at_once_and_all_finish() {
                 total_byte_count: thread_total_byte_count,
             };
             match connection.read_byte_range(&thread_file_names, 0, u64::MAX, &mut writer) {
-                Ok(range_answer) => Ok(range_answer.bytes_read),
+                Ok(range_answer)
+                    if range_answer.head_file_version == range_answer.trailer_file_version =>
+                {
+                    Ok(range_answer.byte_count_read)
+                }
+                Ok(range_answer) => Err(format!(
+                    "the read tore: {} against {}",
+                    range_answer.head_file_version, range_answer.trailer_file_version
+                )),
                 Err(call_error) => Err(call_error.to_string()),
             }
         }));
@@ -1114,14 +595,21 @@ fn a_one_gib_sparse_read_beside_a_listing_answers_both() {
             total_byte_count: reader_total,
         };
         match reader_connection.read_byte_range(&sparse_names, 0, u64::MAX, &mut writer) {
-            Ok(range_answer) => Ok(range_answer.bytes_read),
+            Ok(range_answer)
+                if range_answer.head_file_version == range_answer.trailer_file_version =>
+            {
+                Ok(range_answer.byte_count_read)
+            }
+            Ok(range_answer) => Err(format!(
+                "the read tore: {} against {}",
+                range_answer.head_file_version, range_answer.trailer_file_version
+            )),
             Err(call_error) => Err(call_error.to_string()),
         }
     });
     wait_for_entered_count(&entered_count, 1);
 
-    let folder_entries = connection
-        .list_folder_entries(&path_names_of(&subject_folder))
+    let folder_entries = list_folder_entries(&connection, &path_names_of(&subject_folder))
         .expect("the listing answers beside the read");
     assert!(folder_entries
         .iter()
@@ -1242,8 +730,7 @@ fn a_fifo_in_a_listed_folder_holds_no_file_service_thread() {
         assert_eq!(make_result, 0, "the fifo makes");
     }
     let connection = Arc::new(dial(&test_session, &granted_token).expect("the connection dials"));
-    let folder_entries = connection
-        .list_folder_entries(&path_names_of(&subject_folder))
+    let folder_entries = list_folder_entries(&connection, &path_names_of(&subject_folder))
         .expect("the folder lists");
     let fifo_entry = folder_entries
         .iter()
@@ -1288,9 +775,11 @@ fn a_save_arrives_after_the_last_session_ended() {
     write_file(&file_path, b"abcdefghij");
     let file_names = path_names_of(&file_path);
     let connection = dial(&test_session, &granted_token).expect("the connection dials");
-    let (_entry_name, attributes_before) = connection
+    let attributes_answer = connection
         .read_entry_attributes(&file_names)
         .expect("the attributes read");
+    let _entry_name = attributes_answer.entry_name;
+    let attributes_before = attributes_answer.attributes;
     end_last_session(&mut test_session);
     let new_version = connection
         .write_session_file(
@@ -1304,9 +793,11 @@ fn a_save_arrives_after_the_last_session_ended() {
             b"WXYZ",
         )
         .expect("the save arrives with no session running");
-    let (_entry_name, attributes_after) = connection
+    let attributes_answer = connection
         .read_entry_attributes(&file_names)
         .expect("the attributes read after the save");
+    let _entry_name = attributes_answer.entry_name;
+    let attributes_after = attributes_answer.attributes;
     assert_eq!(attributes_after.file_version, new_version);
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
@@ -1324,9 +815,11 @@ fn a_file_service_call_after_the_last_session_ended_answers() {
     let file_names = path_names_of(&file_path);
     let connection = dial(&test_session, &granted_token).expect("the connection dials");
     end_last_session(&mut test_session);
-    let (entry_name, attributes) = connection
+    let attributes_answer = connection
         .read_entry_attributes(&file_names)
         .expect("the attributes read with no session running");
+    let entry_name = attributes_answer.entry_name;
+    let attributes = attributes_answer.attributes;
     assert_eq!(entry_name, "notes.txt");
     assert_eq!(attributes.file_length_bytes, 10);
     connection.close();
@@ -1340,9 +833,11 @@ fn a_touch_between_read_and_save_answers_changed_over_tls() {
     write_file(&file_path, b"abcdefghij");
     let file_names = path_names_of(&file_path);
     let connection = dial(&test_session, &granted_token).expect("the connection dials");
-    let (_entry_name, attributes_before) = connection
+    let attributes_answer = connection
         .read_entry_attributes(&file_names)
         .expect("the attributes read");
+    let _entry_name = attributes_answer.entry_name;
+    let attributes_before = attributes_answer.attributes;
     write_file(&file_path, b"ABCDEFGHIJKL");
     let write_error = connection
         .write_session_file(
@@ -1428,18 +923,25 @@ fn a_name_change_round_trip_over_tls() {
         .expect("the file renames");
     assert_eq!(renamed_attributes.entry_kind, FileEntryKind::RegularFile);
     let link_path = folder_path.join("link.txt");
-    let link_attributes = connection
-        .create_link(
-            &path_names_of(&link_path),
-            &CreatedLinkTarget::Relative {
-                target_names: vec!["renamed.txt".to_string()],
-            },
-        )
-        .expect("the link creates");
-    assert_eq!(link_attributes.entry_kind, FileEntryKind::SymbolicLink);
-    let (_entry_name, current_attributes) = connection
+    let link_answer = connection.create_link(
+        &path_names_of(&link_path),
+        &CreatedLinkTarget::Relative {
+            target_names: vec!["renamed.txt".to_string()],
+        },
+    );
+    match link_answer {
+        Ok(link_attributes) => assert_eq!(link_attributes.entry_kind, FileEntryKind::SymbolicLink),
+        #[cfg(windows)]
+        Err(FileServiceCallError::Refused(FileServiceRefusal::PermissionDenied)) => {
+            eprintln!("skipping the link case: SeCreateSymbolicLinkPrivilege is not held");
+        }
+        Err(link_error) => panic!("the link creates: {link_error:?}"),
+    }
+    let attributes_answer = connection
         .read_entry_attributes(&path_names_of(&renamed_path))
         .expect("the attributes read");
+    let _entry_name = attributes_answer.entry_name;
+    let current_attributes = attributes_answer.attributes;
     connection
         .delete_entry(
             &path_names_of(&renamed_path),
@@ -1460,9 +962,10 @@ fn a_revoked_grant_ends_the_watch_stream_and_every_call() {
     let mut watch_client = connection
         .open_watch_stream()
         .expect("the watch stream opens");
-    let mut waiting_call = connection
-        .open_idle_call_stream()
-        .expect("the waiting call opens");
+    watch_client
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("the watch read timeout sets");
+    let mut waiting_call = open_idle_call_stream(&connection).expect("the waiting call opens");
     let revoke_answer = send_router_request(
         &mut test_session.router_connection,
         RouterRequestKind::RevokeToken {
@@ -1504,29 +1007,17 @@ fn a_listing_with_a_watch_stream_carries_a_watch_number_and_a_created_file_arriv
     let mut watch_client = connection
         .open_watch_stream()
         .expect("the watch stream opens");
-    let mut call_stream = connection
-        .open_call_stream(&FileServiceCall::ListFolder {
-            path_names: folder_names.clone(),
-        })
-        .expect("the listing opens");
-    let mut change_watch_number: Option<u64> = None;
-    loop {
-        let answer: FileServiceAnswer =
-            read_file_service_record(&mut call_stream).expect("the listing record reads");
-        match answer {
-            FileServiceAnswer::FolderListed {
-                folder_path_names,
-                change_watch_number: listed_number,
-            } => {
-                assert_eq!(folder_path_names, folder_names);
-                change_watch_number = listed_number;
-            }
-            FileServiceAnswer::ListingEnd => break,
-            FileServiceAnswer::Refused { refusal } => panic!("the listing is refused: {refusal:?}"),
-            _ => {}
-        }
-    }
-    let watch_number = change_watch_number.expect("the listing carries a watch number");
+    watch_client
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("the watch read timeout sets");
+    let listed_folders = connection
+        .list_folder(&folder_names, cfg!(windows))
+        .expect("the listing answers");
+    assert_eq!(listed_folders.len(), 1);
+    assert_eq!(listed_folders[0].folder_path_names, folder_names);
+    let watch_number = listed_folders[0]
+        .change_watch_number
+        .expect("the listing carries a watch number");
     write_file(&folder_path.join("made.txt"), b"hi");
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {

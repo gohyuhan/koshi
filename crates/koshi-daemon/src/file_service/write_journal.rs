@@ -182,6 +182,17 @@ pub(crate) struct WriteJournal {
     deferred_restore_holds: Mutex<Vec<DeferredRestoreHold>>,
 }
 
+/// The 64-bit FNV-1a hash of `input_bytes`, as 16 lowercase hex
+/// characters.
+pub(crate) fn compute_fnv1a_64_hex(input_bytes: &[u8]) -> String {
+    let mut input_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for input_byte in input_bytes {
+        input_hash ^= u64::from(*input_byte);
+        input_hash = input_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{input_hash:016x}")
+}
+
 /// The owner key of one runtime directory: the 64-bit FNV-1a hash of
 /// its path, as 16 lowercase hex characters. The path's bytes are its
 /// raw bytes on Unix and its UTF-16 code units, little-endian, on
@@ -203,12 +214,7 @@ pub(crate) fn compute_journal_owner_key(runtime_directory: &Path) -> String {
     };
     #[cfg(not(any(unix, windows)))]
     let path_bytes: Vec<u8> = runtime_directory.to_string_lossy().as_bytes().to_vec();
-    let mut path_hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for path_byte in path_bytes {
-        path_hash ^= u64::from(path_byte);
-        path_hash = path_hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{path_hash:016x}")
+    compute_fnv1a_64_hex(&path_bytes)
 }
 
 /// Open the lock file of one journal folder.

@@ -22,14 +22,14 @@
 //! deadline. The connect and the whole handshake finish inside it, whatever
 //! pace the server sends its bytes at. The two halves come back carrying that
 //! same deadline; the opening exchange the caller makes finishes inside it
-//! too. The name lookup before the connect is the operating system's own,
-//! carries no timeout, and sits outside the deadline.
+//! too. Numeric addresses skip the lookup. The caller waits for a system
+//! name lookup only until that same deadline.
 
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 use std::sync::{Arc, Mutex};
@@ -455,7 +455,7 @@ impl TlsWriter {
 /// failure of `poll`.
 #[cfg(unix)]
 fn wait_for_socket_ready(
-    socket: &TcpStream,
+    socket: &impl AsFd,
     poll_events: libc::c_short,
     wait_deadline: Option<Instant>,
 ) -> io::Result<()> {
@@ -469,7 +469,7 @@ fn wait_for_socket_ready(
             }
         };
         let mut socket_poll = libc::pollfd {
-            fd: socket.as_raw_fd(),
+            fd: socket.as_fd().as_raw_fd(),
             events: poll_events,
             revents: 0,
         };
@@ -507,15 +507,17 @@ fn wait_for_socket_ready(
 /// `read_deadline` or no byte comes before it; on Windows, the socket's own
 /// timeout error when `read_deadline` passes during the read. Otherwise the
 /// read's own failure.
-fn read_socket_bytes_before(
-    socket: &TcpStream,
+pub(crate) fn read_socket_bytes_before(
+    #[cfg(unix)] mut socket_reader: impl Read + AsFd,
+    #[cfg(windows)] socket: &TcpStream,
     socket_read_bytes: &mut [u8],
     read_deadline: Option<Instant>,
 ) -> io::Result<usize> {
+    #[cfg(windows)]
     let mut socket_reader = socket;
     #[cfg(unix)]
     loop {
-        wait_for_socket_ready(socket, libc::POLLIN, read_deadline)?;
+        wait_for_socket_ready(&socket_reader, libc::POLLIN, read_deadline)?;
         match socket_reader.read(socket_read_bytes) {
             Err(read_error)
                 if matches!(
@@ -558,15 +560,17 @@ fn read_socket_bytes_before(
 /// socket's own timeout error when `send_deadline` passes during the write.
 /// Otherwise the write's own failure, such as
 /// [`io::ErrorKind::BrokenPipe`] for a socket whose write direction is shut.
-fn send_socket_bytes_before(
-    socket: &TcpStream,
+pub(crate) fn send_socket_bytes_before(
+    #[cfg(unix)] mut socket_writer: impl Write + AsFd,
+    #[cfg(windows)] socket: &TcpStream,
     socket_write_bytes: &[u8],
     send_deadline: Option<Instant>,
 ) -> io::Result<usize> {
+    #[cfg(windows)]
     let mut socket_writer = socket;
     #[cfg(unix)]
     loop {
-        wait_for_socket_ready(socket, libc::POLLOUT, send_deadline)?;
+        wait_for_socket_ready(&socket_writer, libc::POLLOUT, send_deadline)?;
         match socket_writer.write(socket_write_bytes) {
             Err(write_error)
                 if matches!(
@@ -933,9 +937,8 @@ impl ServerCertVerifier for FingerprintVerifier {
 /// the address that connected first, with `TCP_NODELAY` set on its socket, and
 /// closes every socket that connects after it.
 ///
-/// `connection_timeout` bounds everything after the name lookup: the connect and the
-/// whole handshake share one deadline, and both halves come back holding
-/// that deadline; the caller's opening exchange finishes inside it as well.
+/// The name lookup, connect and handshake share `connection_timeout`.
+/// Both halves carry the same deadline through the opening exchange.
 /// [`TlsReader::set_deadline`] and [`TlsWriter::set_deadline`] with `None`
 /// end the window once the caller is past that exchange.
 ///
@@ -968,14 +971,59 @@ pub fn connect_tls_stream(
         .ok_or_else(|| IpcError::ConnectTimedOut {
             server_address: server_address.to_string(),
         })?;
-    let resolved_server_addresses: Vec<SocketAddr> = server_address
-        .to_socket_addrs()
-        .map_err(|io_error| {
-            build_transport_error(format!(
-                "{server_address} could not be looked up: {io_error}"
-            ))
-        })?
-        .collect();
+    let resolved_server_addresses = if let Ok(address) = server_address.parse::<SocketAddr>() {
+        vec![address]
+    } else {
+        // At most 32 system lookups can outlive their callers.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        static ACTIVE_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+        const MAX_ACTIVE_LOOKUPS: usize = 32;
+
+        if Instant::now() >= deadline {
+            return Err(IpcError::ConnectTimedOut {
+                server_address: server_address.to_owned(),
+            });
+        }
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let address = server_address.to_owned();
+        ACTIVE_LOOKUPS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_ACTIVE_LOOKUPS).then_some(count + 1)
+            })
+            .map_err(|_| build_transport_error("too many concurrent name lookups".to_owned()))?;
+        std::thread::Builder::new()
+            .name("koshi-name-lookup".to_owned())
+            .spawn(move || {
+                let addresses = address
+                    .to_socket_addrs()
+                    .map(|addresses| addresses.collect::<Vec<_>>());
+                ACTIVE_LOOKUPS.fetch_sub(1, Ordering::Relaxed);
+                let _ = sender.send(addresses);
+            })
+            .map_err(|spawn_error| {
+                ACTIVE_LOOKUPS.fetch_sub(1, Ordering::Relaxed);
+                build_transport_error(spawn_error.to_string())
+            })?;
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(addresses)) => addresses,
+            Ok(Err(lookup_error)) => {
+                return Err(build_transport_error(format!(
+                    "{server_address} could not be looked up: {lookup_error}"
+                )))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(IpcError::ConnectTimedOut {
+                    server_address: server_address.to_owned(),
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(build_transport_error(
+                    "the name lookup thread stopped".to_owned(),
+                ))
+            }
+        }
+    };
     if resolved_server_addresses.is_empty() {
         return Err(build_transport_error(format!(
             "{server_address} names no address"

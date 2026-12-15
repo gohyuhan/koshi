@@ -54,6 +54,10 @@ pub mod router;
 #[cfg(unix)]
 pub(crate) mod runtime_file_keeper;
 
+/// The viewer-side state of one session folder: its state
+/// folder, shared connection, kept entries and range cache.
+pub mod session_folder;
+
 /// The per-session server process: one session's panes and PTYs, served
 /// headlessly over that session's control socket.
 pub mod session_server;

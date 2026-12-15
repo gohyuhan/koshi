@@ -40,6 +40,9 @@ pub mod download_offer_client;
 pub mod download_receiver;
 mod environment_variable;
 pub mod error;
+/// The viewer side of a file service connection: dial it, make calls
+/// on it, open its watch stream, and close it.
+pub mod file_service_client;
 /// The viewer side of a forward connection: dial it, open streams on it,
 /// and return on it after a dropped link.
 pub mod forward_client;
