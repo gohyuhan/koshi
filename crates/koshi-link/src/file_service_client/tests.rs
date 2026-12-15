@@ -5,7 +5,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use koshi_ipc::file_service::FileServiceAnswer;
+use koshi_ipc::file_service::{FileEntryKind, FileServiceAnswer};
 
 use super::*;
 
@@ -205,4 +205,132 @@ fn listing_rejects_a_duplicate_folder() {
         read_listing(wire.as_slice(), &[]).err(),
         Some(malformed_answer("invalid or repeated listed folder"))
     );
+}
+
+fn listed_entry(entry_name: String) -> FileServiceEntry {
+    FileServiceEntry {
+        entry_name,
+        attributes: FileServiceAttributes {
+            entry_kind: FileEntryKind::RegularFile,
+            file_length_bytes: 0,
+            file_version: "v1".to_string(),
+            unix_mode: 0,
+            modified_time_unix_ns: 0,
+        },
+    }
+}
+
+fn write_entries_records(
+    wire: &mut Vec<u8>,
+    folder_path_names: &[String],
+    entry_count: usize,
+    first_entry_index: usize,
+) {
+    let mut written_count = 0;
+    while written_count < entry_count {
+        let record_count = (entry_count - written_count).min(MAX_LISTED_NAME_COUNT_PER_RECORD);
+        let entries = (0..record_count)
+            .map(|record_index| {
+                listed_entry(format!(
+                    "entry-{}",
+                    first_entry_index + written_count + record_index
+                ))
+            })
+            .collect();
+        write_file_service_record(
+            wire,
+            &FileServiceAnswer::FolderEntries {
+                folder_path_names: folder_path_names.to_vec(),
+                entries,
+                unrepresentable_entry_names: Vec::new(),
+            },
+        )
+        .unwrap();
+        written_count += record_count;
+    }
+}
+
+#[test]
+fn listing_accepts_a_requested_folder_larger_than_the_subtree_limit() {
+    let mut wire = Vec::new();
+    let entry_count = 200_001;
+    write_entries_records(&mut wire, &[], entry_count, 0);
+    write_file_service_record(
+        &mut wire,
+        &FileServiceAnswer::FolderListed {
+            folder_path_names: Vec::new(),
+            change_watch_number: None,
+        },
+    )
+    .unwrap();
+    write_file_service_record(&mut wire, &FileServiceAnswer::ListingEnd).unwrap();
+    let listed_folders = read_listing(wire.as_slice(), &[]).expect("the listing reads");
+    assert_eq!(listed_folders.len(), 1);
+    assert_eq!(listed_folders[0].entries.len(), entry_count);
+}
+
+#[test]
+fn listing_rejects_subfolder_entries_past_the_subtree_budget() {
+    let mut wire = Vec::new();
+    write_entries_records(&mut wire, &[], 1, 0);
+    write_file_service_record(
+        &mut wire,
+        &FileServiceAnswer::FolderListed {
+            folder_path_names: Vec::new(),
+            change_watch_number: None,
+        },
+    )
+    .unwrap();
+    let subfolder_names = vec!["sub".to_string()];
+    write_entries_records(
+        &mut wire,
+        &subfolder_names,
+        MAX_SUBFOLDER_ENTRY_COUNT + 1,
+        0,
+    );
+    write_file_service_record(
+        &mut wire,
+        &FileServiceAnswer::FolderListed {
+            folder_path_names: subfolder_names,
+            change_watch_number: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        read_listing(wire.as_slice(), &[]).err(),
+        Some(malformed_answer("subtree exceeds the entry count"))
+    );
+}
+
+#[test]
+fn canonical_requested_path_uppercases_a_drive_letter_only_with_drive_roots() {
+    let lowercase_drive_path = vec!["c".to_string(), "Users".to_string()];
+    assert_eq!(
+        canonical_requested_path(&lowercase_drive_path, true).unwrap(),
+        vec!["C".to_string(), "Users".to_string()]
+    );
+    assert_eq!(
+        canonical_requested_path(&lowercase_drive_path, false).unwrap(),
+        lowercase_drive_path
+    );
+}
+
+#[test]
+fn listing_accepts_a_drive_root_answer_with_a_canonical_drive_letter() {
+    let mut wire = Vec::new();
+    let drive_path_names = vec!["C".to_string()];
+    write_entries_records(&mut wire, &drive_path_names, 1, 0);
+    write_file_service_record(
+        &mut wire,
+        &FileServiceAnswer::FolderListed {
+            folder_path_names: drive_path_names.clone(),
+            change_watch_number: None,
+        },
+    )
+    .unwrap();
+    write_file_service_record(&mut wire, &FileServiceAnswer::ListingEnd).unwrap();
+    let listed_folders =
+        read_listing(wire.as_slice(), &drive_path_names).expect("the listing reads");
+    assert_eq!(listed_folders.len(), 1);
+    assert_eq!(listed_folders[0].folder_path_names, drive_path_names);
 }

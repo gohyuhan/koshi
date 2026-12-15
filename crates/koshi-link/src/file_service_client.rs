@@ -21,8 +21,8 @@ use koshi_ipc::error::IpcError;
 use koshi_ipc::file_service::{
     read_file_service_record, validate_path_names, write_file_service_record, CreatedLinkTarget,
     FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
-    FileServiceRefusal, WrittenRange, MAX_FOLDER_ENTRIES_PER_RECORD, MAX_RUNNING_CALL_COUNT,
-    MAX_SUBTREE_ENTRY_COUNT,
+    FileServiceRefusal, WrittenRange, MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_RUNNING_CALL_COUNT,
+    MAX_SUBFOLDER_ENTRY_COUNT,
 };
 use koshi_ipc::forward_stream::{
     split_stream_socket, ForwardStreamEngine, ForwardStreamRole, StreamOpenRefusal, StreamSocket,
@@ -40,9 +40,6 @@ mod tests;
 
 /// The default budget for one call, including the wait for a slot.
 const CALL_TIMEOUT_DURATION: Duration = Duration::from_secs(10);
-/// Limits over all records in one listing answer.
-const MAX_LISTING_BYTE_COUNT: u64 = 64 * 1024 * 1024;
-const MAX_LISTING_NAME_COUNT: usize = 200_000;
 
 /// How a file service dial ended without a connection.
 #[derive(Debug)]
@@ -495,7 +492,8 @@ impl FileServiceConnection {
         }
     }
 
-    /// List the folder at `path_names`. The answer holds the
+    /// List the folder at `path_names`. `has_drive_roots` is true on a
+    /// serving machine with drive roots. The answer holds the
     /// requested folder whole, then each whole subfolder it carries.
     ///
     /// # Errors
@@ -505,8 +503,13 @@ impl FileServiceConnection {
     pub fn list_folder(
         &self,
         path_names: &[String],
+        has_drive_roots: bool,
     ) -> Result<Vec<ListedFolder>, FileServiceCallError> {
-        self.list_folder_until(path_names, Instant::now() + CALL_TIMEOUT_DURATION)
+        self.list_folder_until(
+            path_names,
+            has_drive_roots,
+            Instant::now() + CALL_TIMEOUT_DURATION,
+        )
     }
 
     /// Run [`Self::list_folder`] within the caller's deadline.
@@ -516,15 +519,17 @@ impl FileServiceConnection {
     pub fn list_folder_until(
         &self,
         path_names: &[String],
+        has_drive_roots: bool,
         deadline: Instant,
     ) -> Result<Vec<ListedFolder>, FileServiceCallError> {
+        let canonical_path_names = canonical_requested_path(path_names, has_drive_roots)?;
         let call_stream = self.open_call_stream(
             &FileServiceCall::ListFolder {
-                path_names: path_names.to_vec(),
+                path_names: canonical_path_names.clone(),
             },
             deadline,
         )?;
-        read_listing(call_stream, path_names)
+        read_listing(call_stream, &canonical_path_names)
     }
 
     /// Read one byte range of the file at `path_names`, writing the
@@ -913,27 +918,35 @@ fn read_range_answer(
     }
 }
 
+fn canonical_requested_path(
+    path_names: &[String],
+    has_drive_roots: bool,
+) -> Result<Vec<String>, FileServiceCallError> {
+    let drive_letter =
+        validate_path_names(path_names, has_drive_roots).map_err(FileServiceCallError::Refused)?;
+    let mut canonical_path_names = path_names.to_vec();
+    if let Some(drive_letter) = drive_letter {
+        if let Some(first_name) = canonical_path_names.first_mut() {
+            *first_name = drive_letter.to_string();
+        }
+    }
+    Ok(canonical_path_names)
+}
+
 fn read_listing(
-    reader: impl Read,
+    mut reader: impl Read,
     requested_path: &[String],
 ) -> Result<Vec<ListedFolder>, FileServiceCallError> {
-    let mut reader = reader.take(MAX_LISTING_BYTE_COUNT);
     let mut listed_folders = Vec::new();
     let mut completed_paths = std::collections::HashSet::new();
     let mut pending_path = None;
     let mut stored_names = std::collections::HashSet::new();
     let mut pending_entries = Vec::new();
     let mut pending_names = Vec::new();
-    let mut remaining_names = MAX_LISTING_NAME_COUNT;
+    let mut remaining_subfolder_entry_count = MAX_SUBFOLDER_ENTRY_COUNT;
     loop {
-        let answer: FileServiceAnswer =
-            read_file_service_record(&mut reader).map_err(|read_error| {
-                if reader.limit() == 0 {
-                    malformed_answer("listing exceeds the byte limit")
-                } else {
-                    call_read_error(&read_error)
-                }
-            })?;
+        let answer: FileServiceAnswer = read_file_service_record(&mut reader)
+            .map_err(|read_error| call_read_error(&read_error))?;
         match answer {
             FileServiceAnswer::FolderEntries {
                 folder_path_names,
@@ -941,7 +954,7 @@ fn read_listing(
                 unrepresentable_entry_names,
             } => {
                 let count = entries.len() + unrepresentable_entry_names.len();
-                if count == 0 || count > MAX_FOLDER_ENTRIES_PER_RECORD || count > remaining_names {
+                if count == 0 || count > MAX_LISTED_NAME_COUNT_PER_RECORD {
                     return Err(malformed_answer("invalid listing name count"));
                 }
                 if pending_path
@@ -950,14 +963,13 @@ fn read_listing(
                 {
                     return Err(malformed_answer("folder changed before FolderListed"));
                 }
-                for entry in &entries {
-                    validate_path_names(std::slice::from_ref(&entry.entry_name), false)
+                for listed_entry in &entries {
+                    validate_path_names(std::slice::from_ref(&listed_entry.entry_name), false)
                         .map_err(|_| malformed_answer("invalid listed name"))?;
-                    if !stored_names.insert(entry.entry_name.clone()) {
+                    if !stored_names.insert(listed_entry.entry_name.clone()) {
                         return Err(malformed_answer("repeated listed name"));
                     }
                 }
-                remaining_names -= count;
                 pending_path = Some(folder_path_names);
                 pending_entries.extend(entries);
                 pending_names.extend(unrepresentable_entry_names);
@@ -966,16 +978,28 @@ fn read_listing(
                 folder_path_names,
                 change_watch_number,
             } => {
+                let is_requested_folder = listed_folders.is_empty();
+                let folder_entry_count = pending_entries.len() + pending_names.len();
                 if pending_path
                     .take()
                     .is_some_and(|path| path != folder_path_names)
-                    || listed_folders.len() >= MAX_SUBTREE_ENTRY_COUNT
-                    || (listed_folders.is_empty() && folder_path_names != requested_path)
+                    || (is_requested_folder && folder_path_names != requested_path)
                     || !folder_path_names.starts_with(requested_path)
                     || validate_path_names(&folder_path_names, false).is_err()
                     || !completed_paths.insert(folder_path_names.clone())
                 {
                     return Err(malformed_answer("invalid or repeated listed folder"));
+                }
+                if is_requested_folder {
+                    remaining_subfolder_entry_count =
+                        remaining_subfolder_entry_count.saturating_sub(folder_entry_count);
+                } else {
+                    if remaining_subfolder_entry_count == 0
+                        || folder_entry_count > remaining_subfolder_entry_count
+                    {
+                        return Err(malformed_answer("subtree exceeds the entry count"));
+                    }
+                    remaining_subfolder_entry_count -= folder_entry_count;
                 }
                 stored_names.clear();
                 listed_folders.push(ListedFolder {

@@ -338,10 +338,10 @@ impl RangeCache {
             self.unlink_block_file(&cached_block_file.file_name);
             return None;
         };
-        let header_matches_key = header.path_names == path_names
+        let is_header_for_key = header.path_names == path_names
             && header.file_version == file_version
             && header.block_index == block_index;
-        if !header_matches_key || header.byte_count != expected_byte_count {
+        if !is_header_for_key || header.byte_count != expected_byte_count {
             tracing::warn!(
                 "the range cache file {} does not match its key; it is deleted",
                 cached_block_file.file_name
@@ -536,11 +536,11 @@ impl RangeCache {
             .index
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let stands_with_file_name = index
+        if index
             .block_by_key
             .get(block_key)
-            .is_some_and(|standing_block| standing_block.file_name == file_name);
-        if stands_with_file_name {
+            .is_some_and(|standing_block| standing_block.file_name == file_name)
+        {
             index.remove_block(block_key);
         }
     }

@@ -223,10 +223,10 @@ fn one_subtree_larger_than_the_change_history_keeps_its_requested_folder() {
     let mut kept = KeptEntries::new();
     kept.set_current_connection_generation(1);
     let mut folders = vec![make_listing(&["folder"], Vec::new(), Some(1))];
-    for index in 0..=MAX_CHANGED_PATH_COUNT {
-        let name = index.to_string();
-        folders[0].entries.push(make_entry(&name, "v1"));
-        folders.push(make_listing(&["folder", &name], Vec::new(), Some(2)));
+    for entry_index in 0..=MAX_CHANGED_PATH_COUNT {
+        let entry_name = entry_index.to_string();
+        folders[0].entries.push(make_entry(&entry_name, "v1"));
+        folders.push(make_listing(&["folder", &entry_name], Vec::new(), Some(2)));
     }
     let started = kept.read_stamp();
     kept.store_listing_answer(&folders, 1, started);
@@ -242,8 +242,8 @@ fn one_subtree_larger_than_the_change_history_keeps_its_requested_folder() {
 fn changed_path_limit_discards_outstanding_replies() {
     let mut kept = watched_store();
     let started = kept.read_stamp();
-    for index in 0..=MAX_CHANGED_PATH_COUNT {
-        kept.record_change(&[index.to_string()]);
+    for change_index in 0..=MAX_CHANGED_PATH_COUNT {
+        kept.record_change(&[change_index.to_string()]);
     }
     assert!(!kept.can_apply(&[], 1, started));
     assert!(kept.last_change_by_path.len() <= MAX_CHANGED_PATH_COUNT);

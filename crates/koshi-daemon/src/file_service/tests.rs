@@ -115,7 +115,7 @@ pub(super) fn exchange_listing(
             } => {
                 assert!(
                     entries.len() + unrepresentable_entry_names.len()
-                        <= MAX_FOLDER_ENTRIES_PER_RECORD
+                        <= MAX_LISTED_NAME_COUNT_PER_RECORD
                 );
                 if let Some(last_folder) = listed_folders.last_mut() {
                     let last_folder: &mut ListedFolder = last_folder;
@@ -1829,7 +1829,7 @@ fn an_iterator_error_ends_the_listing_with_no_listing_end() {
             step: 0,
         };
         let folder_path_names = vec!["folder".to_string()];
-        let mut remaining_entry_count = MAX_SUBTREE_ENTRY_COUNT;
+        let mut remaining_entry_count = MAX_SUBFOLDER_ENTRY_COUNT;
         let stream_result = stream_folder_entries(
             &mut server_end,
             &folder_path_names,

@@ -184,7 +184,7 @@ enum ConnectionSlot {
     GrantRefused { message: String },
 }
 
-/// One range fetch in flight, by path, version and first block.
+/// One block claimed by a range fetch in flight, by path, version and block index.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RangeFetchKey {
     path_names: Vec<String>,
@@ -292,14 +292,14 @@ impl SharedSessionFolder {
     fn mark_connection_ended(&self, connection_generation: u64, end_reason: &str) {
         let taken_connection = {
             let mut connection_slot = lock(&self.connection_slot);
-            let stands_live = matches!(
+            let is_connection_live = matches!(
                 &*connection_slot,
                 ConnectionSlot::Live {
                     connection_generation: standing_generation,
                     ..
                 } if *standing_generation == connection_generation
             );
-            if !stands_live {
+            if !is_connection_live {
                 return;
             }
             lock(&self.kept_entries).set_current_connection_generation(0);
@@ -623,6 +623,7 @@ impl SessionFolder {
             let started = lock(&self.shared.kept_entries).read_stamp();
             let answer = connection.list_folder_until(
                 &folder_path_names,
+                self.is_drive_root_kind(),
                 call_start + UNREACHABLE_READ_WAIT_DURATION,
             );
             let mut kept = lock(&self.shared.kept_entries);
@@ -630,20 +631,18 @@ impl SessionFolder {
                 continue;
             }
             match answer {
-                Ok(listed_folders) => {
-                    let Some(requested_folder) = listed_folders.first() else {
+                Ok(mut listed_folders) => {
+                    if listed_folders.is_empty() {
                         return Err(SessionFolderError::MalformedAnswer {
                             error_detail: "the listing answer holds no folder".to_string(),
                         });
-                    };
-                    let folder_listing = FolderListing {
-                        entries: requested_folder.entries.clone(),
-                        unrepresentable_entry_names: requested_folder
-                            .unrepresentable_entry_names
-                            .clone(),
-                    };
+                    }
                     kept.store_listing_answer(&listed_folders, connection_generation, started);
-                    return Ok(folder_listing);
+                    let requested_folder = listed_folders.remove(0);
+                    return Ok(FolderListing {
+                        entries: requested_folder.entries,
+                        unrepresentable_entry_names: requested_folder.unrepresentable_entry_names,
+                    });
                 }
                 Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
                     kept.remove_entry(&folder_path_names);
@@ -873,6 +872,22 @@ impl SessionFolder {
     ) -> Result<u64, SessionFolderError> {
         self.check_id_state()?;
         let mut writer = lock(&self.shared.id_append_lock);
+        {
+            let mut table = lock(&self.shared.id_table);
+            if let Some(entry_id) = table.find_entry_id(parent_entry_id, entry_name) {
+                table.touch_entry(entry_id);
+                return Ok(entry_id);
+            }
+            if !table.can_assign(parent_entry_id) {
+                return Err(SessionFolderError::StaleEntryId);
+            }
+        }
+        if writer.is_none() {
+            *writer = Some(
+                id_table::open_append_file(&self.shared.ids_file_path)
+                    .map_err(SessionFolderError::StateFolder)?,
+            );
+        }
         let mut table = lock(&self.shared.id_table);
         if let Some(entry_id) = table.find_entry_id(parent_entry_id, entry_name) {
             table.touch_entry(entry_id);
@@ -884,12 +899,6 @@ impl SessionFolder {
         let entry_id = table.assign_entry_id(parent_entry_id, entry_name);
         let lines = table.take_pending_append_lines();
         drop(table);
-        if writer.is_none() {
-            *writer = Some(
-                id_table::open_append_file(&self.shared.ids_file_path)
-                    .map_err(SessionFolderError::StateFolder)?,
-            );
-        }
         let append_file = writer.as_mut().expect("the id append file is open");
         let append_result = append_file
             .write_all(lines.concat().as_bytes())
@@ -1414,17 +1423,20 @@ impl SessionFolder {
                 }
                 let mut claims = lock(&self.shared.in_flight_range_fetches);
                 let mut keys = Vec::new();
-                for index in block_index..=last_block.min(block_index + MAX_BLOCKS_PER_FETCH - 1) {
+                for fetch_block_index in
+                    block_index..=last_block.min(block_index + MAX_BLOCKS_PER_FETCH - 1)
+                {
                     let key = RangeFetchKey {
                         path_names: path_names.clone(),
                         file_version: version.clone(),
-                        block_index: index,
+                        block_index: fetch_block_index,
                     };
                     if claims.contains(&key)
-                        || self
-                            .shared
-                            .range_cache
-                            .contains_block(&path_names, version, index)
+                        || self.shared.range_cache.contains_block(
+                            &path_names,
+                            version,
+                            fetch_block_index,
+                        )
                     {
                         break;
                     }

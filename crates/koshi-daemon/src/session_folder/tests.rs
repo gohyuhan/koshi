@@ -379,11 +379,41 @@ fn unwritable_id_snapshot_stops_id_publication() {
     *lock(&folder.shared.id_append_lock) = Some(std::fs::File::open(path).unwrap());
     let blocked_path = path.with_extension("new");
     std::fs::create_dir(&blocked_path).unwrap();
-    for name in ["a", "a", "b"] {
+    for entry_name in ["a", "a", "b"] {
         assert!(matches!(
-            folder.assign_entry_id(ROOT_ENTRY_ID, name),
+            folder.assign_entry_id(ROOT_ENTRY_ID, entry_name),
             Err(SessionFolderError::StateFolder(_))
         ));
     }
     std::fs::remove_dir(blocked_path).unwrap();
+}
+
+#[test]
+fn failed_append_open_leaves_no_unsaved_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = SessionFolder::open(
+        directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .unwrap();
+    let ids_path = folder.shared.ids_file_path.clone();
+    let saved_ids = std::fs::read(&ids_path).unwrap();
+    *lock(&folder.shared.id_append_lock) = None;
+    std::fs::remove_file(&ids_path).unwrap();
+    std::fs::create_dir(&ids_path).unwrap();
+    assert!(matches!(
+        folder.assign_entry_id(ROOT_ENTRY_ID, "a"),
+        Err(SessionFolderError::StateFolder(_))
+    ));
+    assert_eq!(
+        lock(&folder.shared.id_table).find_entry_id(ROOT_ENTRY_ID, "a"),
+        None
+    );
+    std::fs::remove_dir(&ids_path).unwrap();
+    std::fs::write(&ids_path, saved_ids).unwrap();
+    let entry_id = folder.assign_entry_id(ROOT_ENTRY_ID, "a").unwrap();
+    assert_eq!(
+        folder.resolve_entry_path_names(entry_id).unwrap(),
+        ["a".to_string()]
+    );
 }

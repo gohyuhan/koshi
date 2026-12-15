@@ -107,7 +107,7 @@ fn list_folder_entries(
     connection: &FileServiceConnection,
     path_names: &[String],
 ) -> Result<Vec<FileServiceEntry>, FileServiceCallError> {
-    let listed_folders = connection.list_folder(path_names)?;
+    let listed_folders = connection.list_folder(path_names, cfg!(windows))?;
     let mut collected_entries: Vec<FileServiceEntry> = Vec::new();
     for listed_folder in listed_folders {
         collected_entries.extend(listed_folder.entries);
@@ -1011,7 +1011,7 @@ fn a_listing_with_a_watch_stream_carries_a_watch_number_and_a_created_file_arriv
         .set_read_timeout(Some(Duration::from_secs(15)))
         .expect("the watch read timeout sets");
     let listed_folders = connection
-        .list_folder(&folder_names)
+        .list_folder(&folder_names, cfg!(windows))
         .expect("the listing answers");
     assert_eq!(listed_folders.len(), 1);
     assert_eq!(listed_folders[0].folder_path_names, folder_names);

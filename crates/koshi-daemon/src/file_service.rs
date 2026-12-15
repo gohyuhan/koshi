@@ -25,7 +25,7 @@ use koshi_ipc::file_service::{
     read_file_service_record_with_cap, validate_path_names, write_file_service_record,
     FileEntryKind, FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
     FileServiceRefusal, FileServiceStreamKind, MAX_CALL_RECORD_BYTE_COUNT,
-    MAX_FOLDER_ENTRIES_PER_RECORD, MAX_SUBTREE_ENTRY_COUNT,
+    MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_SUBFOLDER_ENTRY_COUNT,
 };
 
 pub(crate) mod watch;
@@ -2247,7 +2247,7 @@ fn serve_list_folder_call(
         }
     };
     let mut folders_to_list = VecDeque::new();
-    let mut remaining_entry_count = MAX_SUBTREE_ENTRY_COUNT;
+    let mut remaining_entry_count = MAX_SUBFOLDER_ENTRY_COUNT;
     if stream_folder_entries(
         stream_socket,
         &folder_path_names,
@@ -2426,7 +2426,7 @@ fn stream_folder_entries(
                 unrepresentable_entry_names.push(entry_name);
             }
         }
-        if entries.len() + unrepresentable_entry_names.len() == MAX_FOLDER_ENTRIES_PER_RECORD {
+        if entries.len() + unrepresentable_entry_names.len() == MAX_LISTED_NAME_COUNT_PER_RECORD {
             write_answer(
                 stream_socket,
                 &FileServiceAnswer::FolderEntries {
