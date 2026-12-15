@@ -279,7 +279,7 @@ struct SharedSessionFolder {
     spool: Spool,
     outbox: Outbox,
     local_store: LocalStore,
-    sender_is_closed: AtomicBool,
+    is_sender_closed: AtomicBool,
     sender_wake: Mutex<u64>,
     sender_wake_changed: Condvar,
     sender_thread_handle: Mutex<Option<JoinHandle<()>>>,
@@ -967,7 +967,7 @@ impl SessionFolder {
             spool,
             outbox,
             local_store,
-            sender_is_closed: AtomicBool::new(false),
+            is_sender_closed: AtomicBool::new(false),
             sender_wake: Mutex::new(0),
             sender_wake_changed: Condvar::new(),
             sender_thread_handle: Mutex::new(None),
@@ -1235,7 +1235,7 @@ impl SessionFolder {
             connection.close();
         }
         self.shared.join_watch_reader();
-        self.shared.sender_is_closed.store(true, Ordering::SeqCst);
+        self.shared.is_sender_closed.store(true, Ordering::SeqCst);
         self.shared.wake_outbox_sender();
         if let Some(sender_handle) = lock(&self.shared.sender_thread_handle).take() {
             let _ = sender_handle.join();
@@ -2292,23 +2292,23 @@ fn refusal_reason_text(refusal: FileServiceRefusal) -> String {
 fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
     let mut watched_generation = *lock(&shared.sender_wake);
     loop {
-        if shared.is_closed.load(Ordering::SeqCst) || shared.sender_is_closed.load(Ordering::SeqCst)
+        if shared.is_closed.load(Ordering::SeqCst) || shared.is_sender_closed.load(Ordering::SeqCst)
         {
             break;
         }
-        let entries = shared.outbox.list_entries();
+        let outbox_entries = shared.outbox.list_entries();
         let mut has_waiting_entry = false;
-        for entry in &entries {
+        for outbox_entry in &outbox_entries {
             if shared.is_closed.load(Ordering::SeqCst)
-                || shared.sender_is_closed.load(Ordering::SeqCst)
+                || shared.is_sender_closed.load(Ordering::SeqCst)
             {
                 break;
             }
-            if entry.outbox_state != OutboxEntryState::WaitingToSend {
+            if outbox_entry.outbox_state != OutboxEntryState::WaitingToSend {
                 continue;
             }
             has_waiting_entry = true;
-            if let Err(error) = send_one_outbox_entry(&shared, entry.entry_number) {
+            if let Err(error) = send_one_outbox_entry(&shared, outbox_entry.entry_number) {
                 if !matches!(
                     error,
                     SessionFolderError::Unreachable | SessionFolderError::GrantRefused { .. }
@@ -2317,28 +2317,35 @@ fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
                 }
             }
         }
-        if shared.is_closed.load(Ordering::SeqCst) || shared.sender_is_closed.load(Ordering::SeqCst)
+        if shared.is_closed.load(Ordering::SeqCst) || shared.is_sender_closed.load(Ordering::SeqCst)
         {
             break;
         }
-        let wait_duration = if has_waiting_entry {
-            Duration::from_millis(500)
-        } else {
-            Duration::from_secs(10)
-        };
         let wake_guard = lock(&shared.sender_wake);
         if *wake_guard != watched_generation {
             watched_generation = *wake_guard;
             continue;
         }
-        let (wake_guard, _) = shared
-            .sender_wake_changed
-            .wait_timeout_while(wake_guard, wait_duration, |generation| {
-                *generation == watched_generation
-                    && !shared.is_closed.load(Ordering::SeqCst)
-                    && !shared.sender_is_closed.load(Ordering::SeqCst)
-            })
-            .unwrap_or_else(|poison| poison.into_inner());
+        let wake_guard = if has_waiting_entry {
+            shared
+                .sender_wake_changed
+                .wait_timeout_while(wake_guard, Duration::from_millis(500), |generation| {
+                    *generation == watched_generation
+                        && !shared.is_closed.load(Ordering::SeqCst)
+                        && !shared.is_sender_closed.load(Ordering::SeqCst)
+                })
+                .unwrap_or_else(|poison| poison.into_inner())
+                .0
+        } else {
+            shared
+                .sender_wake_changed
+                .wait_while(wake_guard, |generation| {
+                    *generation == watched_generation
+                        && !shared.is_closed.load(Ordering::SeqCst)
+                        && !shared.is_sender_closed.load(Ordering::SeqCst)
+                })
+                .unwrap_or_else(|poison| poison.into_inner())
+        };
         watched_generation = *wake_guard;
     }
 }
