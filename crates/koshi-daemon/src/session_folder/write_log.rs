@@ -639,6 +639,9 @@ fn replace_log_file(rewrite_path: &Path, data_file_path: &Path) -> io::Result<()
                 flags: u32,
             ) -> i32;
         }
+        // SAFETY: both pointers reference NUL-terminated wide strings held by the
+        // vectors above for the duration of the call. MoveFileExW does not retain
+        // either pointer after it returns.
         let moved = unsafe {
             MoveFileExW(
                 source_wide.as_ptr(),
@@ -649,7 +652,7 @@ fn replace_log_file(rewrite_path: &Path, data_file_path: &Path) -> io::Result<()
         if moved == 0 {
             return Err(io::Error::last_os_error());
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(unix, windows)))]
     {
