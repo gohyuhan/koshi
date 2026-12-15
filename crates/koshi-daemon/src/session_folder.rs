@@ -55,7 +55,7 @@ use range_cache::{RangeCache, MAX_RANGE_CACHE_BYTE_COUNT, RANGE_CACHE_BLOCK_BYTE
 use spool::{Spool, SpoolDescription};
 use write_log::{LogSnapshot, SnapshotRange, WriteLogError};
 
-pub use outbox::{OutboxEntryState, OutboxEntrySummary};
+pub use outbox::{OutboxEntryState, OutboxEntrySummary, SaveRefusalReason};
 
 /// The answer a person gives to an outbox prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,8 +151,8 @@ pub enum SessionFolderError {
     NoSpaceOnViewerDisk,
     /// The outbox holds no entry with that number.
     OutboxEntryNotFound,
-    /// A local store file with that path already exists.
-    LocalFileExists,
+    /// The edit is streaming to desk and cannot be discarded now.
+    OutboxEntrySending,
     /// The local store holds no file with that path.
     LocalFileNotFound,
 }
@@ -195,8 +195,8 @@ impl fmt::Display for SessionFolderError {
             SessionFolderError::OutboxEntryNotFound => {
                 write!(formatter, "the outbox holds no such entry")
             }
-            SessionFolderError::LocalFileExists => {
-                write!(formatter, "the local file already exists")
+            SessionFolderError::OutboxEntrySending => {
+                write!(formatter, "the edit is being saved on desk now")
             }
             SessionFolderError::LocalFileNotFound => {
                 write!(formatter, "the local file does not exist")
@@ -919,10 +919,13 @@ impl SessionFolder {
         let range_cache =
             RangeCache::open(&state_folder_path.join("cache"), MAX_RANGE_CACHE_BYTE_COUNT)
                 .map_err(SessionFolderError::StateFolder)?;
-        let spool = Spool::open(&state_folder_path.join("spool"))
+        let (spool, unreadable_spool_files) = Spool::open(&state_folder_path.join("spool"))
             .map_err(SessionFolderError::StateFolder)?;
         let outbox = Outbox::open(&state_folder_path.join("outbox"))
             .map_err(SessionFolderError::StateFolder)?;
+        outbox
+            .adopt_unreadable_spool_files(unreadable_spool_files)
+            .map_err(outbox_error_to_session)?;
         let local_store = LocalStore::open(&state_folder_path.join("local-store"))
             .map_err(SessionFolderError::StateFolder)?;
         if !is_resumed {
@@ -1129,8 +1132,10 @@ impl SessionFolder {
     /// # Errors
     /// [`SessionFolderError::StaleEntryId`] for an unknown id,
     /// [`SessionFolderError::Refused`] with `NotRegularFile` for a
-    /// non-file entry, and the refused and connection errors of
-    /// the module rules.
+    /// non-file entry, [`SessionFolderError::Refused`] with `Changed`
+    /// when a range not covered by local edits needs base bytes that
+    /// desk no longer serves and the cache does not hold, and the refused
+    /// and connection errors of the module rules.
     pub fn read_file_range(
         &self,
         entry_id: u64,
@@ -1442,9 +1447,11 @@ impl SessionFolder {
     /// Answer one outbox prompt: send, discard, or show the edit.
     ///
     /// # Errors
-    /// [`SessionFolderError::OutboxEntryNotFound`] for an unknown number
-    /// and [`SessionFolderError::StateFolder`] when the outbox cannot
-    /// be written.
+    /// [`SessionFolderError::OutboxEntryNotFound`] for an unknown number,
+    /// [`SessionFolderError::OutboxEntrySending`] for `Discard` while a
+    /// save of that entry streams to desk, and
+    /// [`SessionFolderError::StateFolder`] when the outbox cannot be
+    /// written.
     pub fn answer_outbox_entry(
         &self,
         entry_number: u64,
@@ -1469,7 +1476,7 @@ impl SessionFolder {
             OutboxAnswer::Send => {
                 self.shared
                     .outbox
-                    .set_entry_state(entry_number, OutboxEntryState::WaitingToSend)
+                    .mark_entry_waiting_to_send(entry_number)
                     .map_err(outbox_error_to_session)?;
                 self.shared.wake_outbox_sender();
                 Ok(None)
@@ -2030,7 +2037,9 @@ impl SessionFolder {
         }
     }
 
-    /// Each attempt appends blocks from exactly one file version.
+    /// Each attempt reads base blocks from exactly one file version.
+    /// Bytes covered by local edits use the edits and skip the base
+    /// block read.
     fn read_file_range_at(
         &self,
         entry_id: u64,
@@ -2059,31 +2068,67 @@ impl SessionFolder {
             if self.shared.is_past_deadline(call_start) {
                 return Err(SessionFolderError::Unreachable);
             }
-            let started = lock(&self.shared.kept_entries).read_stamp();
-            let (_, attributes) = self.read_path_attributes(&path_names, call_start)?;
-            if attributes.entry_kind != FileEntryKind::RegularFile {
-                return Err(SessionFolderError::Refused(
-                    FileServiceRefusal::NotRegularFile,
-                ));
-            }
-            let edits = {
+            let mut covered_ranges: Vec<std::ops::Range<u64>> = Vec::new();
+            let local_edits_from_guard = {
                 let _path_guard = self.shared.spool.path_guard(&path_names);
-                if !lock(&self.shared.kept_entries).is_path_unchanged(&path_names, started) {
-                    continue;
+                match self.describe_local_edits(&path_names) {
+                    Some(edit) => {
+                        let end_byte_count = start_offset_byte_count
+                            .saturating_add(byte_count)
+                            .min(edit.logical_length_bytes);
+                        if start_offset_byte_count < end_byte_count {
+                            self.shared.outbox.append_covered_ranges(
+                                &path_names,
+                                start_offset_byte_count,
+                                end_byte_count,
+                                &mut covered_ranges,
+                            );
+                            self.shared.spool.append_covered_ranges(
+                                &path_names,
+                                start_offset_byte_count,
+                                end_byte_count,
+                                &mut covered_ranges,
+                            );
+                        }
+                        Some((edit, end_byte_count))
+                    }
+                    None => None,
                 }
-                self.describe_local_edits(&path_names)
             };
-            let (base_length, base_version, logical_length) = match &edits {
-                Some(edit) => (
-                    edit.base_file_length_bytes,
-                    &edit.base_version,
-                    edit.logical_length_bytes,
-                ),
-                None => (
-                    attributes.file_length_bytes,
-                    &attributes.file_version,
-                    attributes.file_length_bytes,
-                ),
+            let (edits, base_length, base_version, logical_length) = match local_edits_from_guard {
+                Some((edit, end_byte_count)) => {
+                    if start_offset_byte_count >= end_byte_count {
+                        return Ok(());
+                    }
+                    let base_length = edit.base_file_length_bytes;
+                    let base_version = edit.base_version.clone();
+                    let logical_length = edit.logical_length_bytes;
+                    (Some(edit), base_length, base_version, logical_length)
+                }
+                None => {
+                    let started = lock(&self.shared.kept_entries).read_stamp();
+                    let (_, attributes) = self.read_path_attributes(&path_names, call_start)?;
+                    if attributes.entry_kind != FileEntryKind::RegularFile {
+                        return Err(SessionFolderError::Refused(
+                            FileServiceRefusal::NotRegularFile,
+                        ));
+                    }
+                    let edits_appeared = {
+                        let _path_guard = self.shared.spool.path_guard(&path_names);
+                        if !lock(&self.shared.kept_entries).is_path_unchanged(&path_names, started)
+                        {
+                            continue 'attempt;
+                        }
+                        self.describe_local_edits(&path_names).is_some()
+                    };
+                    if edits_appeared {
+                        continue 'attempt;
+                    }
+                    let base_length = attributes.file_length_bytes;
+                    let base_version = attributes.file_version;
+                    let logical_length = attributes.file_length_bytes;
+                    (None, base_length, base_version, logical_length)
+                }
             };
             let end_byte = start_offset_byte_count
                 .saturating_add(byte_count)
@@ -2092,7 +2137,16 @@ impl SessionFolder {
                 return Ok(());
             }
             let base_end_byte = end_byte.min(base_length);
-            let version = base_version;
+            let version = base_version.as_str();
+            let merged_covered_ranges = merge_covered_ranges(covered_ranges);
+            let desired_byte_count =
+                usize::try_from(end_byte - start_offset_byte_count).map_err(|_| {
+                    SessionFolderError::StateFolder(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the read range is too large",
+                    ))
+                })?;
+            output_bytes.resize(original_length + desired_byte_count, 0);
             let block_size = RANGE_CACHE_BLOCK_BYTE_COUNT;
             let mut block_index = start_offset_byte_count / block_size;
             let base_last_block = if start_offset_byte_count < base_end_byte {
@@ -2107,18 +2161,32 @@ impl SessionFolder {
                 {
                     return Err(SessionFolderError::Unreachable);
                 }
-                let offset = block_index * block_size;
-                let expected_bytes = block_size.min(base_length - offset);
+                let block_start_offset_byte_count = block_index * block_size;
+                let expected_bytes = block_size.min(base_length - block_start_offset_byte_count);
+                let block_end_offset_byte_count =
+                    block_start_offset_byte_count.saturating_add(expected_bytes);
+                let needed_start_byte_count =
+                    block_start_offset_byte_count.max(start_offset_byte_count);
+                let needed_end_byte_count = block_end_offset_byte_count.min(base_end_byte);
+                if is_byte_range_covered(
+                    &merged_covered_ranges,
+                    needed_start_byte_count,
+                    needed_end_byte_count,
+                ) {
+                    block_index += 1;
+                    continue;
+                }
                 if let Some(bytes) = self.shared.range_cache.read_block(
                     &path_names,
                     version,
                     block_index,
                     expected_bytes,
                 ) {
-                    append_intersection(
-                        output_bytes,
+                    copy_block_intersection(
+                        &mut output_bytes[original_length..],
+                        start_offset_byte_count,
                         &bytes,
-                        offset,
+                        block_start_offset_byte_count,
                         start_offset_byte_count,
                         base_end_byte,
                     );
@@ -2130,9 +2198,25 @@ impl SessionFolder {
                 for fetch_block_index in
                     block_index..=last_block.min(block_index + MAX_BLOCKS_PER_FETCH - 1)
                 {
+                    let fetch_block_start_offset_byte_count = fetch_block_index * block_size;
+                    let fetch_block_expected_byte_count =
+                        block_size.min(base_length - fetch_block_start_offset_byte_count);
+                    let fetch_block_end_offset_byte_count = fetch_block_start_offset_byte_count
+                        .saturating_add(fetch_block_expected_byte_count);
+                    let fetch_needed_start_byte_count =
+                        fetch_block_start_offset_byte_count.max(start_offset_byte_count);
+                    let fetch_needed_end_byte_count =
+                        fetch_block_end_offset_byte_count.min(base_end_byte);
+                    if is_byte_range_covered(
+                        &merged_covered_ranges,
+                        fetch_needed_start_byte_count,
+                        fetch_needed_end_byte_count,
+                    ) {
+                        break;
+                    }
                     let key = RangeFetchKey {
                         path_names: path_names.clone(),
-                        file_version: version.clone(),
+                        file_version: version.to_string(),
                         block_index: fetch_block_index,
                     };
                     if claims.contains(&key)
@@ -2150,7 +2234,7 @@ impl SessionFolder {
                 if keys.is_empty() {
                     let key = RangeFetchKey {
                         path_names: path_names.clone(),
-                        file_version: version.clone(),
+                        file_version: version.to_string(),
                         block_index,
                     };
                     if claims.contains(&key) && !self.shared.is_closed.load(Ordering::SeqCst) {
@@ -2164,28 +2248,37 @@ impl SessionFolder {
                     continue;
                 }
                 drop(claims);
-                let count = (keys.len() as u64 * block_size).min(base_length - offset);
-                let fetch = self.fetch_missing_run(&keys[0], count, call_start);
+                let count = (keys.len() as u64 * block_size)
+                    .min(base_length - block_start_offset_byte_count);
+                let fetch_outcome = self.fetch_missing_run(&keys[0], count, call_start);
                 self.finish_range_fetch_blocks(&keys);
-                let Some(bytes) = fetch? else {
-                    continue 'attempt;
+                let bytes = match fetch_outcome? {
+                    RangeFetchOutcome::Fetched(bytes) => bytes,
+                    RangeFetchOutcome::LinkChanged => continue 'attempt,
+                    RangeFetchOutcome::VersionChanged => match &edits {
+                        None => continue 'attempt,
+                        Some(expected_edits) => {
+                            let _path_guard = self.shared.spool.path_guard(&path_names);
+                            if self.describe_local_edits(&path_names).as_ref()
+                                == Some(expected_edits)
+                            {
+                                return Err(SessionFolderError::Refused(
+                                    FileServiceRefusal::Changed,
+                                ));
+                            }
+                            continue 'attempt;
+                        }
+                    },
                 };
-                append_intersection(
-                    output_bytes,
+                copy_block_intersection(
+                    &mut output_bytes[original_length..],
+                    start_offset_byte_count,
                     &bytes,
-                    offset,
+                    block_start_offset_byte_count,
                     start_offset_byte_count,
                     base_end_byte,
                 );
                 block_index += keys.len() as u64;
-            }
-            let desired_byte_count = (end_byte - start_offset_byte_count) as usize;
-            let appended_byte_count = output_bytes.len() - original_length;
-            if appended_byte_count < desired_byte_count {
-                output_bytes.extend(std::iter::repeat_n(
-                    0u8,
-                    desired_byte_count - appended_byte_count,
-                ));
             }
             let output_slice =
                 &mut output_bytes[original_length..original_length + desired_byte_count];
@@ -2238,13 +2331,16 @@ impl SessionFolder {
         Ok(true)
     }
 
-    /// A link loss or a changed version restarts the entire range.
+    /// Fetch `count` bytes at the first key's block. A lost link
+    /// generation or a changed path stamp returns `LinkChanged`. A
+    /// different file version or an incomplete range returns
+    /// `VersionChanged`.
     fn fetch_missing_run(
         &self,
         first: &RangeFetchKey,
         count: u64,
         call_start: Instant,
-    ) -> Result<Option<Vec<u8>>, SessionFolderError> {
+    ) -> Result<RangeFetchOutcome, SessionFolderError> {
         let LiveConnection {
             connection,
             connection_generation,
@@ -2263,7 +2359,7 @@ impl SessionFolder {
             connection_generation,
             start_stamp,
         ) {
-            return Ok(None);
+            return Ok(RangeFetchOutcome::LinkChanged);
         }
         match answer {
             Ok(range_answer) => {
@@ -2275,9 +2371,9 @@ impl SessionFolder {
                     first.block_index,
                     &bytes,
                 ) {
-                    Ok(Some(bytes))
+                    Ok(RangeFetchOutcome::Fetched(bytes))
                 } else {
-                    Ok(None)
+                    Ok(RangeFetchOutcome::VersionChanged)
                 }
             }
             Err(call_error) => {
@@ -2286,32 +2382,85 @@ impl SessionFolder {
                     .handle_call_error(call_error, connection_generation, &connection)
                 {
                     Some(session_error) => Err(session_error),
-                    None => Ok(None),
+                    None => Ok(RangeFetchOutcome::LinkChanged),
                 }
             }
         }
     }
 }
 
-/// Append the intersection of one block-aligned byte slice with
-/// the wanted interval.
-fn append_intersection(
-    output_bytes: &mut Vec<u8>,
+/// The outcome of one range fetch from desk.
+#[derive(Debug, PartialEq, Eq)]
+enum RangeFetchOutcome {
+    /// Desk answered the whole range under the expected version.
+    Fetched(Vec<u8>),
+    /// The connection generation or the path stamp changed.
+    LinkChanged,
+    /// Desk answered a different file version or an incomplete range.
+    VersionChanged,
+}
+
+/// Sort covered ranges by start offset and merge overlapping or
+/// adjacent ranges.
+fn merge_covered_ranges(
+    mut covered_ranges: Vec<std::ops::Range<u64>>,
+) -> Vec<std::ops::Range<u64>> {
+    covered_ranges.sort_by_key(|range| range.start);
+    let mut merged_ranges: Vec<std::ops::Range<u64>> = Vec::new();
+    for range in covered_ranges {
+        if let Some(last_range) = merged_ranges.last_mut() {
+            if range.start <= last_range.end {
+                last_range.end = last_range.end.max(range.end);
+                continue;
+            }
+        }
+        merged_ranges.push(range);
+    }
+    merged_ranges
+}
+
+/// Whether every byte of `[start_offset_byte_count, end_offset_byte_count)`
+/// stands inside one sorted covered range.
+fn is_byte_range_covered(
+    covered_ranges: &[std::ops::Range<u64>],
+    start_offset_byte_count: u64,
+    end_offset_byte_count: u64,
+) -> bool {
+    if start_offset_byte_count >= end_offset_byte_count {
+        return false;
+    }
+    let candidate_index =
+        covered_ranges.partition_point(|range| range.end <= start_offset_byte_count);
+    covered_ranges.get(candidate_index).is_some_and(|range| {
+        range.start <= start_offset_byte_count && end_offset_byte_count <= range.end
+    })
+}
+
+/// Copy the intersection of one block-aligned byte slice with the
+/// wanted interval into `output_slice`, whose first byte stands at
+/// `read_start_offset_byte_count`.
+fn copy_block_intersection(
+    output_slice: &mut [u8],
+    read_start_offset_byte_count: u64,
     aligned_bytes: &[u8],
-    aligned_start_byte_count: u64,
-    interval_start_byte_count: u64,
-    interval_end_byte_count: u64,
+    aligned_start_offset_byte_count: u64,
+    interval_start_offset_byte_count: u64,
+    interval_end_offset_byte_count: u64,
 ) {
-    let overlap_start_byte_count = aligned_start_byte_count.max(interval_start_byte_count);
-    let overlap_end_byte_count = aligned_start_byte_count
+    let overlap_start_offset_byte_count =
+        aligned_start_offset_byte_count.max(interval_start_offset_byte_count);
+    let overlap_end_offset_byte_count = aligned_start_offset_byte_count
         .saturating_add(aligned_bytes.len() as u64)
-        .min(interval_end_byte_count);
-    if overlap_start_byte_count >= overlap_end_byte_count {
+        .min(interval_end_offset_byte_count);
+    if overlap_start_offset_byte_count >= overlap_end_offset_byte_count {
         return;
     }
-    let slice_start = (overlap_start_byte_count - aligned_start_byte_count) as usize;
-    let slice_end = (overlap_end_byte_count - aligned_start_byte_count) as usize;
-    output_bytes.extend_from_slice(&aligned_bytes[slice_start..slice_end]);
+    let source_start = (overlap_start_offset_byte_count - aligned_start_offset_byte_count) as usize;
+    let source_end = (overlap_end_offset_byte_count - aligned_start_offset_byte_count) as usize;
+    let output_start = (overlap_start_offset_byte_count - read_start_offset_byte_count) as usize;
+    let output_end = (overlap_end_offset_byte_count - read_start_offset_byte_count) as usize;
+    output_slice[output_start..output_end]
+        .copy_from_slice(&aligned_bytes[source_start..source_end]);
 }
 
 fn outbox_error_to_session(error: OutboxError) -> SessionFolderError {
@@ -2322,6 +2471,7 @@ fn outbox_error_to_session(error: OutboxError) -> SessionFolderError {
                 "the outbox answer does not apply to {current_state:?}"
             )))
         }
+        OutboxError::Sending => SessionFolderError::OutboxEntrySending,
         OutboxError::Io(io_error) => SessionFolderError::StateFolder(io_error),
         OutboxError::WriteLog(WriteLogError::NoSpace) => SessionFolderError::NoSpaceOnViewerDisk,
         OutboxError::WriteLog(WriteLogError::Io(io_error)) => {
@@ -2346,30 +2496,26 @@ fn write_log_error_to_session(error: WriteLogError) -> SessionFolderError {
     }
 }
 
-fn refusal_reason_text(refusal: FileServiceRefusal) -> String {
+fn save_refusal_reason(refusal: FileServiceRefusal) -> SaveRefusalReason {
     match refusal {
         FileServiceRefusal::NotWritable { reason } => match reason {
             koshi_ipc::file_service::NotWritableReason::NoWriteAccess => {
-                "no write permission".to_string()
+                SaveRefusalReason::NoWriteAccess
             }
             koshi_ipc::file_service::NotWritableReason::ReadOnlyFileSystem => {
-                "read-only file system".to_string()
+                SaveRefusalReason::ReadOnlyFileSystem
             }
-            koshi_ipc::file_service::NotWritableReason::NoSpace => {
-                "no space left on device".to_string()
-            }
+            koshi_ipc::file_service::NotWritableReason::NoSpace => SaveRefusalReason::NoSpace,
             koshi_ipc::file_service::NotWritableReason::HeldOpenByAnotherProgram => {
-                "held open by another program".to_string()
+                SaveRefusalReason::HeldOpenByAnotherProgram
             }
             koshi_ipc::file_service::NotWritableReason::RestorePending => {
-                "an earlier save is still being restored".to_string()
+                SaveRefusalReason::RestorePending
             }
         },
-        FileServiceRefusal::PermissionDenied => "permission denied".to_string(),
-        FileServiceRefusal::InvalidWrittenRanges => {
-            "the edit cannot fit in one file service request".to_string()
-        }
-        _ => "desk refused the save".to_string(),
+        FileServiceRefusal::PermissionDenied => SaveRefusalReason::PermissionDenied,
+        FileServiceRefusal::InvalidWrittenRanges => SaveRefusalReason::TooLargeForOneRequest,
+        _ => SaveRefusalReason::OtherRefusal,
     }
 }
 
@@ -2594,6 +2740,11 @@ fn send_one_outbox_entry(
         connection_generation,
     } = shared.ensure_live_connection(call_start)?;
     let mut source = RangeSource::new(&snapshot.finished_write.data_file, &wire_ranges);
+    let _send_claim = match shared.outbox.claim_send(entry_number) {
+        Ok(claim) => claim,
+        Err(OutboxError::NotFound) | Err(OutboxError::WrongState { .. }) => return Ok(()),
+        Err(other) => return Err(outbox_error_to_session(other)),
+    };
     let write_result = connection.write_session_file_streamed(
         &path_names,
         &send_base_version,
@@ -2628,12 +2779,12 @@ fn send_one_outbox_entry(
         Err(FileServiceStreamWriteError::Call(FileServiceCallError::Refused(
             file_service_refusal,
         ))) => {
-            let reason_text = refusal_reason_text(file_service_refusal);
+            let refusal_reason = save_refusal_reason(file_service_refusal);
             set_outbox_entry_state_if_revision(
                 shared,
                 entry_number,
                 snapshot.revision,
-                OutboxEntryState::Refused { reason_text },
+                OutboxEntryState::Refused { refusal_reason },
             )?;
             Ok(())
         }
@@ -2706,7 +2857,7 @@ fn build_send_wire_ranges(
 struct RangeSource<'a> {
     data_file: &'a std::fs::File,
     ranges: &'a [SnapshotRange],
-    range_progress: u64,
+    range_progress_byte_count: u64,
 }
 
 impl<'a> RangeSource<'a> {
@@ -2714,7 +2865,7 @@ impl<'a> RangeSource<'a> {
         Self {
             data_file,
             ranges,
-            range_progress: 0,
+            range_progress_byte_count: 0,
         }
     }
 }
@@ -2726,18 +2877,18 @@ impl std::io::Read for RangeSource<'_> {
             if filled == chunk.len() {
                 break;
             }
-            let remaining = range.byte_count - self.range_progress;
+            let remaining = range.byte_count - self.range_progress_byte_count;
             let count = remaining.min((chunk.len() - filled) as u64) as usize;
             range.read_chunk(
                 self.data_file,
-                self.range_progress,
+                self.range_progress_byte_count,
                 &mut chunk[filled..filled + count],
             )?;
             filled += count;
-            self.range_progress += count as u64;
-            if self.range_progress == range.byte_count {
+            self.range_progress_byte_count += count as u64;
+            if self.range_progress_byte_count == range.byte_count {
                 self.ranges = &self.ranges[1..];
-                self.range_progress = 0;
+                self.range_progress_byte_count = 0;
             }
         }
         Ok(filled)

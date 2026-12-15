@@ -1,6 +1,7 @@
 //! Tests for the outbox.
 
 use super::*;
+use crate::session_folder::spool::{Spool, SpoolMeta};
 use crate::session_folder::write_log::{LogSnapshot, SnapshotRange};
 
 fn finished_write(folder_path: &Path) -> FinishedWrite {
@@ -35,9 +36,9 @@ fn finished_write(folder_path: &Path) -> FinishedWrite {
 #[test]
 fn outbox_keeps_entries_across_reopen_and_state_changes() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
-    let entry_number = {
+    let (entry_number, revision) = {
         let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
-        let (entry_number, _) = outbox
+        let (entry_number, revision) = outbox
             .merge_finished_write(
                 finished_write(temp_directory.path()),
                 OutboxEntryState::WaitingToSend,
@@ -46,7 +47,7 @@ fn outbox_keeps_entries_across_reopen_and_state_changes() {
         outbox
             .mark_waiting_as_needing_choice()
             .expect("the state changes");
-        entry_number
+        (entry_number, revision)
     };
     let outbox = Outbox::open(temp_directory.path()).expect("the outbox reopens");
     assert!(!outbox.is_empty());
@@ -55,9 +56,9 @@ fn outbox_keeps_entries_across_reopen_and_state_changes() {
     assert_eq!(summaries[0].entry_number, entry_number);
     assert_eq!(summaries[0].outbox_state, OutboxEntryState::NeedsChoice);
 
-    outbox
-        .set_entry_state(entry_number, OutboxEntryState::ChangedOnDesk)
-        .expect("the state changes");
+    assert!(outbox
+        .set_entry_state_if_revision(entry_number, revision, OutboxEntryState::ChangedOnDesk)
+        .expect("the state changes"));
     let snapshot = outbox.snapshot(entry_number).expect("the snapshot reads");
     assert_eq!(snapshot.meta.outbox_state, OutboxEntryState::ChangedOnDesk);
     assert_eq!(
@@ -149,6 +150,374 @@ fn outbox_failed_copy_keeps_the_index_and_previous_revision_after_reopen() {
     assert_eq!(recovered.meta.outbox_state, OutboxEntryState::NeedsChoice);
     assert_eq!(recovered.finished_write.file_length_bytes, 12);
     assert_eq!(recovered.finished_write.range_bytes().unwrap(), b"hi");
+}
+
+#[test]
+fn adopt_moves_an_unreadable_spool_file_into_an_unreadable_entry() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let spool_folder = temp_directory.path().join("spool");
+    let outbox_folder = temp_directory.path().join("outbox");
+    let path_names = vec![
+        "home".to_string(),
+        "user".to_string(),
+        "report.pdf".to_string(),
+    ];
+    let (spool, unreadable_spool_files) = Spool::open(&spool_folder).expect("the spool opens");
+    assert!(unreadable_spool_files.is_empty());
+    spool
+        .write(&path_names, "version-1", 10, 0, b"hi")
+        .expect("the spool write lands");
+    spool
+        .write(&path_names, "version-1", 10, 2, b"!!")
+        .expect("the second spool write lands");
+    let spool_meta_path = spool_folder.join("1.meta");
+    let spool_data_path = spool_folder.join("1.data");
+    assert!(spool_meta_path.exists());
+    assert!(spool_data_path.exists());
+    drop(spool);
+    let mut log_bytes = std::fs::read(&spool_data_path).expect("the spool log reads");
+    log_bytes[0] = b'X';
+    std::fs::write(&spool_data_path, log_bytes).expect("the damaged spool log writes");
+    let (spool, unreadable_spool_files) = Spool::open(&spool_folder).expect("the spool opens");
+    assert_eq!(unreadable_spool_files.len(), 1);
+    let reason_text = unreadable_spool_files[0].reason_text.clone();
+    assert_eq!(spool.describe(&path_names), None);
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox opens");
+    outbox
+        .adopt_unreadable_spool_files(unreadable_spool_files)
+        .expect("the spool file adopts");
+    assert_eq!(
+        outbox.list_entries(),
+        vec![OutboxEntrySummary {
+            entry_number: 1,
+            path_names: path_names.clone(),
+            base_version: String::new(),
+            file_length_bytes: 0,
+            outbox_state: OutboxEntryState::Unreadable {
+                reason_text: reason_text.clone(),
+            },
+        }]
+    );
+    let outbox_meta_path = outbox_folder.join("1.meta");
+    let outbox_data_path = outbox_folder.join("1.data");
+    assert!(outbox_meta_path.exists());
+    assert!(outbox_data_path.exists());
+    assert!(!spool_meta_path.exists());
+    assert!(!spool_data_path.exists());
+    assert_eq!(
+        read_outbox_meta_file(&outbox_meta_path).expect("the outbox meta reads"),
+        OutboxMeta {
+            path_names: path_names.clone(),
+            base_version: "version-1".to_string(),
+            base_file_length_bytes: 10,
+            file_length_bytes: 0,
+            outbox_state: OutboxEntryState::Unreadable {
+                reason_text: reason_text.clone(),
+            },
+        }
+    );
+    drop(outbox);
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox reopens");
+    assert_eq!(
+        outbox.list_entries(),
+        vec![OutboxEntrySummary {
+            entry_number: 1,
+            path_names: path_names.clone(),
+            base_version: String::new(),
+            file_length_bytes: 0,
+            outbox_state: OutboxEntryState::Unreadable {
+                reason_text: reason_text.clone(),
+            },
+        }]
+    );
+    assert_eq!(outbox.entry_meta_for_path(&path_names), None);
+    outbox
+        .remove_entry(1)
+        .expect("the unreadable entry discards");
+    assert!(!outbox_meta_path.exists());
+    assert!(!outbox_data_path.exists());
+    assert!(outbox.is_empty());
+    assert_eq!(outbox.list_entries(), Vec::<OutboxEntrySummary>::new());
+}
+
+#[test]
+fn open_keeps_an_adopted_unreadable_entry_unreadable_when_its_log_opens() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let spool_folder = temp_directory.path().join("spool");
+    let outbox_folder = temp_directory.path().join("outbox");
+    let path_names = vec![
+        "home".to_string(),
+        "user".to_string(),
+        "report.pdf".to_string(),
+    ];
+    let spool_meta = SpoolMeta {
+        path_names: path_names.clone(),
+        base_version: "version-1".to_string(),
+        base_file_length_bytes: 10,
+    };
+    let spool_meta_path = spool_folder.join("1.meta");
+    let spool_data_path = spool_folder.join("1.data");
+    std::fs::create_dir_all(&spool_folder).expect("the spool folder makes");
+    write_meta_file(&spool_meta_path, &spool_meta).expect("the spool meta writes");
+    let log = WriteLog::create(spool_data_path.clone()).expect("the spool log makes");
+    drop(log);
+    let reason_text = "the spool data could not be read: a passing I/O error".to_string();
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox opens");
+    outbox
+        .adopt_unreadable_spool_files(vec![UnreadableSpoolFile {
+            meta_file_path: spool_meta_path.clone(),
+            data_file_path: spool_data_path.clone(),
+            spool_meta: Some(spool_meta),
+            reason_text: reason_text.clone(),
+        }])
+        .expect("the spool file adopts");
+    assert_eq!(
+        outbox.list_entries(),
+        vec![OutboxEntrySummary {
+            entry_number: 1,
+            path_names: path_names.clone(),
+            base_version: String::new(),
+            file_length_bytes: 0,
+            outbox_state: OutboxEntryState::Unreadable {
+                reason_text: reason_text.clone(),
+            },
+        }]
+    );
+    drop(outbox);
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox reopens");
+    assert_eq!(
+        outbox.list_entries(),
+        vec![OutboxEntrySummary {
+            entry_number: 1,
+            path_names: path_names.clone(),
+            base_version: String::new(),
+            file_length_bytes: 0,
+            outbox_state: OutboxEntryState::Unreadable {
+                reason_text: reason_text.clone(),
+            },
+        }]
+    );
+    assert_eq!(outbox.entry_meta_for_path(&path_names), None);
+    assert!(!spool_meta_path.exists());
+    assert!(!spool_data_path.exists());
+    assert!(outbox_folder.join("1.meta").exists());
+    assert!(outbox_folder.join("1.data").exists());
+}
+
+#[test]
+fn remove_entry_refuses_while_a_send_is_claimed() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let (entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the entry lands");
+    let send_claim = outbox.claim_send(entry_number).expect("the claim stands");
+    match outbox.remove_entry(entry_number) {
+        Err(OutboxError::Sending) => {}
+        other => panic!("expected Sending, got {other:?}"),
+    }
+    assert!(temp_directory
+        .path()
+        .join(format!("{entry_number}.meta"))
+        .exists());
+    assert!(temp_directory
+        .path()
+        .join(format!("{entry_number}.data"))
+        .exists());
+    assert_eq!(outbox.list_entries().len(), 1);
+    drop(send_claim);
+}
+
+#[test]
+fn remove_entry_succeeds_after_the_send_claim_drops() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let (entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the entry lands");
+    let send_claim = outbox.claim_send(entry_number).expect("the claim stands");
+    drop(send_claim);
+    outbox
+        .remove_entry(entry_number)
+        .expect("the entry discards");
+    assert!(outbox.is_empty());
+    assert_eq!(outbox.list_entries(), Vec::<OutboxEntrySummary>::new());
+    assert!(!temp_directory
+        .path()
+        .join(format!("{entry_number}.meta"))
+        .exists());
+    assert!(!temp_directory
+        .path()
+        .join(format!("{entry_number}.data"))
+        .exists());
+}
+
+#[test]
+fn claim_send_refuses_a_removed_entry() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let (entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the entry lands");
+    outbox
+        .remove_entry(entry_number)
+        .expect("the entry discards");
+    match outbox.claim_send(entry_number) {
+        Err(OutboxError::NotFound) => {}
+        _ => panic!("expected NotFound"),
+    }
+}
+
+#[test]
+fn claim_send_refuses_a_needs_choice_entry() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let (entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::NeedsChoice,
+        )
+        .expect("the entry lands");
+    match outbox.claim_send(entry_number) {
+        Err(OutboxError::WrongState { current_state }) => {
+            assert_eq!(current_state, OutboxEntryState::NeedsChoice);
+        }
+        _ => panic!("expected WrongState"),
+    }
+}
+
+#[test]
+fn send_answer_moves_a_no_space_refusal_back_to_waiting() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let (entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::Refused {
+                refusal_reason: SaveRefusalReason::NoSpace,
+            },
+        )
+        .expect("the entry lands");
+    outbox
+        .mark_entry_waiting_to_send(entry_number)
+        .expect("the entry waits to send again");
+    assert_eq!(
+        outbox
+            .snapshot(entry_number)
+            .expect("the snapshot reads")
+            .meta
+            .outbox_state,
+        OutboxEntryState::WaitingToSend
+    );
+    drop(outbox);
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox reopens");
+    assert_eq!(
+        outbox
+            .snapshot(entry_number)
+            .expect("the snapshot reads")
+            .meta
+            .outbox_state,
+        OutboxEntryState::WaitingToSend
+    );
+}
+
+#[test]
+fn send_answer_refuses_a_too_large_refusal() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let too_large_state = OutboxEntryState::Refused {
+        refusal_reason: SaveRefusalReason::TooLargeForOneRequest,
+    };
+    let (entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            too_large_state.clone(),
+        )
+        .expect("the entry lands");
+    match outbox.mark_entry_waiting_to_send(entry_number) {
+        Err(OutboxError::WrongState { current_state }) => {
+            assert_eq!(current_state, too_large_state);
+        }
+        other => panic!("expected WrongState, got {other:?}"),
+    }
+    assert_eq!(
+        outbox
+            .snapshot(entry_number)
+            .expect("the snapshot reads")
+            .meta
+            .outbox_state,
+        too_large_state
+    );
+}
+
+#[test]
+fn send_answer_refuses_changed_on_desk() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let (entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::ChangedOnDesk,
+        )
+        .expect("the entry lands");
+    match outbox.mark_entry_waiting_to_send(entry_number) {
+        Err(OutboxError::WrongState { current_state }) => {
+            assert_eq!(current_state, OutboxEntryState::ChangedOnDesk);
+        }
+        other => panic!("expected WrongState, got {other:?}"),
+    }
+    assert_eq!(
+        outbox
+            .snapshot(entry_number)
+            .expect("the snapshot reads")
+            .meta
+            .outbox_state,
+        OutboxEntryState::ChangedOnDesk
+    );
+}
+
+#[test]
+fn save_refusal_reason_describes_every_variant() {
+    let cases = vec![
+        (SaveRefusalReason::NoWriteAccess, "no write permission"),
+        (
+            SaveRefusalReason::ReadOnlyFileSystem,
+            "read-only file system",
+        ),
+        (SaveRefusalReason::NoSpace, "no space left on device"),
+        (
+            SaveRefusalReason::HeldOpenByAnotherProgram,
+            "held open by another program",
+        ),
+        (
+            SaveRefusalReason::RestorePending,
+            "an earlier save is still being restored",
+        ),
+        (SaveRefusalReason::PermissionDenied, "permission denied"),
+        (
+            SaveRefusalReason::TooLargeForOneRequest,
+            "the edit cannot fit in one file service request",
+        ),
+        (SaveRefusalReason::OtherRefusal, "desk refused the save"),
+    ];
+    for (refusal_reason, expected_text) in &cases {
+        assert_eq!(refusal_reason.describe(), *expected_text);
+    }
+    for (refusal_reason, _) in &cases {
+        assert_eq!(
+            refusal_reason.can_succeed_when_sent_again(),
+            *refusal_reason != SaveRefusalReason::TooLargeForOneRequest
+        );
+    }
 }
 
 #[test]

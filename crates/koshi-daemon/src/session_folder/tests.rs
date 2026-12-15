@@ -3,13 +3,28 @@
 //! and the drive-machine root listing builder.
 
 use std::collections::HashMap;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::time::SystemTime;
 
-use koshi_ipc::file_service::FileServiceAttributes;
+use koshi_ipc::file_service::{
+    read_file_service_record, write_file_service_record, FileServiceAnswer, FileServiceAttributes,
+    FileServiceCall, FileServiceStreamKind,
+};
+use koshi_ipc::forward_stream::{
+    CallStreamHandler, ForwardStreamEngine, ForwardStreamRole, StreamSocket,
+};
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_servers::SavedServer;
+use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame, REMOTE_PROTOCOL_VERSION};
+use koshi_ipc::tls::{
+    build_remote_crypto_provider, compute_certificate_fingerprint, run_tls_handshake,
+    split_tls_stream,
+};
 use koshi_link::file_service_client::FileRangeAnswer;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection};
 
 use super::*;
 
@@ -44,6 +59,317 @@ fn sorted_entry_names(folder_path: &Path) -> Vec<String> {
         .collect();
     entry_names.sort();
     entry_names
+}
+
+/// One fake desk TLS file service listener for tests.
+struct FakeDeskServer {
+    address: String,
+    certificate_fingerprint: String,
+    range_read_count: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for FakeDeskServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(accept_thread) = self.accept_thread.take() {
+            let _ = accept_thread.join();
+        }
+    }
+}
+
+fn serve_fake_desk_connection(
+    mut socket: TcpStream,
+    server_config: Arc<ServerConfig>,
+    range_read_count: Arc<AtomicUsize>,
+    range_version: Arc<Mutex<String>>,
+) {
+    let server_connection =
+        ServerConnection::new(server_config).expect("the fake desk server connection makes");
+    let mut tls_connection = rustls::Connection::Server(server_connection);
+    if run_tls_handshake(
+        &mut tls_connection,
+        &mut socket,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .is_err()
+    {
+        return;
+    }
+    let Ok((reader, writer)) = split_tls_stream(tls_connection, socket) else {
+        return;
+    };
+    let (mut frame_reader, mut frame_writer) =
+        koshi_ipc::transport::build_frame_halves(Box::new(reader), Box::new(writer));
+    let Ok(opening_frame) = frame_reader.recv::<RemoteClientFrame>() else {
+        return;
+    };
+    if !matches!(opening_frame, RemoteClientFrame::FileServiceHello { .. }) {
+        return;
+    }
+    if frame_writer
+        .send(&RemoteServerFrame::FileServiceAdmitted {
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        })
+        .is_err()
+    {
+        return;
+    }
+    let call_stream_handler: CallStreamHandler = Arc::new(
+        move |mut stream_socket: StreamSocket, stream_kind| match stream_kind {
+            FileServiceStreamKind::Call => {
+                let call_range_read_count = Arc::clone(&range_read_count);
+                let call_range_version = Arc::clone(&range_version);
+                std::thread::spawn(move || {
+                    let Ok(call) = read_file_service_record::<FileServiceCall>(&mut stream_socket)
+                    else {
+                        return;
+                    };
+                    match call {
+                        FileServiceCall::ListRoots => {
+                            let _ = write_file_service_record(
+                                &mut stream_socket,
+                                &FileServiceAnswer::Roots {
+                                    root_path_name_lists: vec![Vec::new()],
+                                },
+                            );
+                        }
+                        FileServiceCall::ReadRange { byte_count, .. } => {
+                            call_range_read_count.fetch_add(1, Ordering::SeqCst);
+                            let version = call_range_version
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .clone();
+                            let _ = write_file_service_record(
+                                &mut stream_socket,
+                                &FileServiceAnswer::RangeHead {
+                                    file_version: version.clone(),
+                                    byte_count,
+                                },
+                            );
+                            let block_bytes = vec![b'b'; byte_count as usize];
+                            let _ = std::io::Write::write_all(&mut stream_socket, &block_bytes);
+                            let _ = write_file_service_record(
+                                &mut stream_socket,
+                                &FileServiceAnswer::RangeTrailer {
+                                    file_version: version,
+                                },
+                            );
+                        }
+                        _ => {
+                            let _ = write_file_service_record(
+                                &mut stream_socket,
+                                &FileServiceAnswer::Refused {
+                                    refusal: FileServiceRefusal::InvalidWrittenRanges,
+                                },
+                            );
+                        }
+                    }
+                    let _ = stream_socket.shutdown_write();
+                    let mut drain_bytes = [0u8; 64];
+                    loop {
+                        match std::io::Read::read(&mut stream_socket, &mut drain_bytes) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                });
+                true
+            }
+            FileServiceStreamKind::Watch => {
+                std::thread::spawn(move || {
+                    let mut stream_socket = stream_socket;
+                    let mut drain_bytes = [0u8; 64];
+                    loop {
+                        match std::io::Read::read(&mut stream_socket, &mut drain_bytes) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                });
+                true
+            }
+        },
+    );
+    let Ok(engine) = ForwardStreamEngine::try_new_file_service(
+        ForwardStreamRole::Router,
+        Some(call_stream_handler),
+    ) else {
+        return;
+    };
+    let Some(link_generation) = engine.claim_link_generation() else {
+        return;
+    };
+    if engine
+        .attach_link(link_generation, frame_reader, frame_writer)
+        .is_none()
+    {
+        return;
+    }
+    engine.wait_for_link_drop(link_generation);
+}
+
+fn spawn_fake_desk(range_version: &str) -> FakeDeskServer {
+    let generated_certificate = rcgen::generate_simple_self_signed(vec!["koshi".to_string()])
+        .expect("the fake desk certificate generates");
+    let certificate_der_bytes = generated_certificate.cert.der().to_vec();
+    let certificate_fingerprint = compute_certificate_fingerprint(&certificate_der_bytes);
+    let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        generated_certificate.signing_key.serialize_der(),
+    ));
+    let server_config = ServerConfig::builder_with_provider(build_remote_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("the fake desk TLS 1.3 config builds")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(certificate_der_bytes)],
+            private_key,
+        )
+        .expect("the fake desk certificate config builds");
+    let server_config = Arc::new(server_config);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("the fake desk binds");
+    let address = listener
+        .local_addr()
+        .expect("the fake desk address reads")
+        .to_string();
+    listener
+        .set_nonblocking(true)
+        .expect("the fake desk listener turns nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let range_read_count = Arc::new(AtomicUsize::new(0));
+    let range_version = Arc::new(Mutex::new(range_version.to_string()));
+    let thread_stop = Arc::clone(&stop);
+    let thread_range_read_count = Arc::clone(&range_read_count);
+    let accept_thread = std::thread::spawn(move || {
+        while !thread_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    let _ = socket.set_nonblocking(false);
+                    serve_fake_desk_connection(
+                        socket,
+                        Arc::clone(&server_config),
+                        Arc::clone(&thread_range_read_count),
+                        Arc::clone(&range_version),
+                    );
+                }
+                Err(accept_error) if accept_error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    FakeDeskServer {
+        address,
+        certificate_fingerprint,
+        range_read_count,
+        stop,
+        accept_thread: Some(accept_thread),
+    }
+}
+
+fn make_fake_desk_saved_server(fake_desk: &FakeDeskServer) -> SavedServer {
+    SavedServer {
+        server_name: Some("desk".to_string()),
+        server_address: fake_desk.address.clone(),
+        connection_token: ConnectionToken::generate(),
+        certificate_fingerprint: Some(fake_desk.certificate_fingerprint.clone()),
+        added_at: SystemTime::UNIX_EPOCH,
+        last_used_at: None,
+    }
+}
+
+fn store_kept_file_attributes(
+    folder: &SessionFolder,
+    entry_name: &str,
+    file_length_bytes: u64,
+    file_version: &str,
+) {
+    let mut kept = lock(&folder.shared.kept_entries);
+    kept.set_current_connection_generation(1);
+    let started = kept.read_stamp();
+    kept.store_listing_answer(
+        &[ListedFolder {
+            folder_path_names: Vec::new(),
+            entries: vec![FileServiceEntry {
+                entry_name: entry_name.to_string(),
+                attributes: FileServiceAttributes {
+                    entry_kind: FileEntryKind::RegularFile,
+                    file_length_bytes,
+                    file_version: file_version.to_string(),
+                    unix_mode: 0o644,
+                    modified_time_unix_ns: 1,
+                },
+            }],
+            change_watch_number: Some(1),
+            unrepresentable_entry_names: Vec::new(),
+        }],
+        1,
+        started,
+    );
+}
+
+#[test]
+fn a_read_fully_covered_by_local_edits_needs_no_desk() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-2");
+    let saved_server = make_fake_desk_saved_server(&fake_desk);
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    store_kept_file_attributes(&folder, "notes.txt", 4, "version-1");
+    let entry_id = folder
+        .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
+        .expect("the id assigns");
+    folder
+        .write_file_range(entry_id, 0, b"WXYZ")
+        .expect("the write lands");
+    folder.sync_file(entry_id).expect("the sync lands");
+    let mut read_bytes = Vec::new();
+    folder
+        .read_file_range(entry_id, 0, 4, &mut read_bytes)
+        .expect("the read lands");
+    assert_eq!(read_bytes, b"WXYZ".to_vec());
+    assert_eq!(fake_desk.range_read_count.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        &*lock(&folder.shared.connection_slot),
+        ConnectionSlot::Idle
+    ));
+    folder.close();
+}
+
+#[test]
+fn a_read_of_an_uncovered_block_after_desk_changed_returns_changed() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-2");
+    let saved_server = make_fake_desk_saved_server(&fake_desk);
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    let path_names = vec!["notes.txt".to_string()];
+    let entry_id = folder
+        .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
+        .expect("the id assigns");
+    let block_size = RANGE_CACHE_BLOCK_BYTE_COUNT;
+    let base_length = block_size * 2;
+    folder
+        .shared
+        .spool
+        .write(&path_names, "version-1", base_length, 0, b"X")
+        .expect("the local edit lands");
+    let mut read_bytes = Vec::new();
+    let read_start = Instant::now();
+    let read_result = folder.read_file_range(entry_id, block_size, block_size, &mut read_bytes);
+    let read_elapsed = read_start.elapsed();
+    match read_result {
+        Err(SessionFolderError::Refused(FileServiceRefusal::Changed)) => {}
+        other => panic!("expected Refused(Changed), got {other:?}"),
+    }
+    assert!(read_elapsed < UNREACHABLE_READ_WAIT_DURATION);
+    assert_eq!(read_bytes, Vec::<u8>::new());
+    assert_eq!(fake_desk.range_read_count.load(Ordering::SeqCst), 1);
+    folder.close();
 }
 
 #[test]
@@ -736,14 +1062,76 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
 }
 
 #[test]
+fn a_folder_with_a_damaged_spool_log_opens_lists_one_unreadable_entry_and_discards_it() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let server_folder_path = server_state_folder_path(state_directory.path());
+    {
+        let folder =
+            SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+        folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+        let path_names = vec!["notes.txt".to_string()];
+        folder
+            .shared
+            .spool
+            .write(&path_names, "version-1", 4, 0, b"abcd")
+            .expect("the spool write lands");
+        folder
+            .shared
+            .spool
+            .write(&path_names, "version-1", 4, 2, b"XY")
+            .expect("the second spool write lands");
+        folder.close();
+    }
+    let spool_data_path = server_folder_path.join("spool").join("1.data");
+    let mut log_bytes = std::fs::read(&spool_data_path).expect("the spool log reads");
+    log_bytes[0] = b'X';
+    std::fs::write(&spool_data_path, log_bytes).expect("the damaged spool log writes");
+    let folder = SessionFolder::open(state_directory.path(), &saved_server)
+        .expect("the folder opens with a damaged spool log");
+    let entries = folder.list_outbox_entries();
+    assert_eq!(
+        entries,
+        vec![OutboxEntrySummary {
+            entry_number: 1,
+            path_names: vec!["notes.txt".to_string()],
+            base_version: String::new(),
+            file_length_bytes: 0,
+            outbox_state: OutboxEntryState::Unreadable {
+                reason_text: "the spool data could not be read: the write log is damaged before its last commit"
+                    .to_string(),
+            },
+        }]
+    );
+    let entry_number = entries[0].entry_number;
+    assert_eq!(
+        folder
+            .answer_outbox_entry(entry_number, OutboxAnswer::Discard)
+            .expect("the discard answers"),
+        None
+    );
+    assert_eq!(
+        folder.list_outbox_entries(),
+        Vec::<OutboxEntrySummary>::new()
+    );
+    let outbox_folder_path = server_folder_path.join("outbox");
+    assert!(!outbox_folder_path.join("1.meta").exists());
+    assert!(!outbox_folder_path.join("1.data").exists());
+    folder.close();
+}
+
+#[test]
 fn adjacent_log_records_stream_as_one_four_mib_file_range() {
     let folder = tempfile::tempdir().unwrap();
     let mut log = write_log::WriteLog::create(folder.path().join("edits.data")).unwrap();
     let mut expected_bytes = Vec::new();
     for block_index in 0..1024 {
         let block = [(block_index % 251) as u8; 4096];
-        log.append_write(expected_bytes.len() as u64, &block, 0, folder.path())
-            .unwrap();
+        log.commit_append(
+            |log| log.append_write(expected_bytes.len() as u64, &block, 0, folder.path()),
+            || Ok(()),
+        )
+        .unwrap();
         expected_bytes.extend_from_slice(&block);
     }
     let snapshot = log.snapshot();

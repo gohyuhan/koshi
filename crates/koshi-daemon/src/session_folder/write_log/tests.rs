@@ -1,6 +1,16 @@
 //! Tests for the append-only write log.
 
+use std::io::Write;
+
 use super::*;
+
+fn commit_edit(
+    log: &mut WriteLog,
+    append: impl FnOnce(&mut LogCommit<'_>) -> Result<(), WriteLogError>,
+) {
+    log.commit_append(append, || Ok(()))
+        .expect("the edit commits");
+}
 
 #[test]
 fn write_log_appends_writes_and_truncates_and_replays_after_reopen() {
@@ -8,12 +18,15 @@ fn write_log_appends_writes_and_truncates_and_replays_after_reopen() {
     let data_file_path = temp_directory.path().join("spool.data");
     {
         let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
-        log.append_write(2, b"abc", 10, temp_directory.path())
-            .expect("the write lands");
-        log.append_write(4, b"XY", 10, temp_directory.path())
-            .expect("the second write lands");
-        log.append_truncate(7, 10, temp_directory.path())
-            .expect("the truncate lands");
+        commit_edit(&mut log, |log| {
+            log.append_write(2, b"abc", 10, temp_directory.path())
+        });
+        commit_edit(&mut log, |log| {
+            log.append_write(4, b"XY", 10, temp_directory.path())
+        });
+        commit_edit(&mut log, |log| {
+            log.append_truncate(7, 10, temp_directory.path())
+        });
         assert_eq!(log.effective_file_length(10), 7);
     }
     let log = WriteLog::open(data_file_path).expect("the log reopens");
@@ -40,12 +53,15 @@ fn write_log_extension_after_shortening_reads_zero_and_replays() {
     let data_file_path = temp_directory.path().join("spool.data");
     {
         let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
-        log.append_write(0, b"abcdefghij", 10, temp_directory.path())
-            .expect("the write lands");
-        log.append_truncate(2, 10, temp_directory.path())
-            .expect("the shortening lands");
-        log.append_truncate(6, 10, temp_directory.path())
-            .expect("the extension lands");
+        commit_edit(&mut log, |log| {
+            log.append_write(0, b"abcdefghij", 10, temp_directory.path())
+        });
+        commit_edit(&mut log, |log| {
+            log.append_truncate(2, 10, temp_directory.path())
+        });
+        commit_edit(&mut log, |log| {
+            log.append_truncate(6, 10, temp_directory.path())
+        });
         assert_eq!(log.effective_file_length(10), 6);
         let mut read_bytes = [9u8; 6];
         log.overlay_into(0, 6, &mut read_bytes)
@@ -76,10 +92,12 @@ fn write_log_truncate_to_zero_then_extend_snapshots_and_reads_zero_range() {
     let data_file_path = temp_directory.path().join("spool.data");
     {
         let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
-        log.append_truncate(0, 10, temp_directory.path())
-            .expect("the shrink lands");
-        log.append_truncate(10, 10, temp_directory.path())
-            .expect("the extension lands");
+        commit_edit(&mut log, |log| {
+            log.append_truncate(0, 10, temp_directory.path())
+        });
+        commit_edit(&mut log, |log| {
+            log.append_truncate(10, 10, temp_directory.path())
+        });
         let snapshot = log.snapshot();
         assert_eq!(snapshot.file_length_bytes, 10);
         assert_eq!(
@@ -114,10 +132,12 @@ fn write_log_write_after_truncate_fills_the_hole_with_zeros() {
     let data_file_path = temp_directory.path().join("spool.data");
     {
         let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
-        log.append_truncate(0, 10, temp_directory.path())
-            .expect("the shrink lands");
-        log.append_write(7, b"abc", 10, temp_directory.path())
-            .expect("the write lands");
+        commit_edit(&mut log, |log| {
+            log.append_truncate(0, 10, temp_directory.path())
+        });
+        commit_edit(&mut log, |log| {
+            log.append_write(7, b"abc", 10, temp_directory.path())
+        });
         assert_eq!(log.effective_file_length(10), 10);
         let mut read_bytes = [9u8; 10];
         log.overlay_into(0, 10, &mut read_bytes)
@@ -135,7 +155,7 @@ fn write_log_write_after_truncate_fills_the_hole_with_zeros() {
                 SnapshotRange {
                     start_offset_byte_count: 7,
                     byte_count: 3,
-                    data_offset_in_log: Some(55),
+                    data_offset_in_log: Some(68),
                 },
             ]
         );
@@ -152,8 +172,9 @@ fn write_log_write_past_the_base_length_fills_the_hole_with_zeros() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
     let data_file_path = temp_directory.path().join("spool.data");
     let mut log = WriteLog::create(data_file_path).expect("the log creates");
-    log.append_write(12, b"xy", 10, temp_directory.path())
-        .expect("the write lands");
+    commit_edit(&mut log, |log| {
+        log.append_write(12, b"xy", 10, temp_directory.path())
+    });
     assert_eq!(log.effective_file_length(10), 14);
     let mut read_bytes = [9u8; 4];
     log.overlay_into(10, 14, &mut read_bytes)
@@ -167,7 +188,10 @@ fn write_log_rejects_a_write_past_the_offset_space_without_changing_state() {
     let data_file_path = temp_directory.path().join("spool.data");
     let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
     let error = log
-        .append_write(u64::MAX - 1, b"ab", 0, temp_directory.path())
+        .commit_append(
+            |log| log.append_write(u64::MAX - 1, b"ab", 0, temp_directory.path()),
+            || Ok(()),
+        )
         .expect_err("the write refuses");
     assert!(matches!(
         error,
@@ -262,12 +286,212 @@ fn write_log_clone_handle_starts_at_the_file_beginning() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
     let data_file_path = temp_directory.path().join("write-log.data");
     let mut log = WriteLog::create(data_file_path).expect("the log creates");
-    log.append_write(0, b"abcd", 0, temp_directory.path())
-        .expect("the write lands");
+    commit_edit(&mut log, |log| {
+        log.append_write(0, b"abcd", 0, temp_directory.path())
+    });
     std::io::Seek::seek(&mut log.data_file, std::io::SeekFrom::End(0)).expect("the log seek lands");
     let mut cloned_handle = log.try_clone_data_file().expect("the clone opens");
     let mut first_byte = [0u8; 1];
     std::io::Read::read_exact(&mut cloned_handle, &mut first_byte)
         .expect("the clone reads the first log byte");
     assert_eq!(first_byte[0], b'W');
+}
+
+#[test]
+fn open_cuts_an_unfinished_commit_after_the_last_commit() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let data_file_path = temp_directory.path().join("spool.data");
+    let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
+    commit_edit(&mut log, |log| {
+        log.append_write(2, b"abc", 10, temp_directory.path())
+    });
+    let committed_file_bytes = std::fs::read(&data_file_path).expect("the log reads");
+    drop(log);
+    let mut unfinished_record = Vec::new();
+    unfinished_record.push(WRITE_RECORD_KIND);
+    unfinished_record.extend_from_slice(&4u64.to_le_bytes());
+    unfinished_record.extend_from_slice(&3u32.to_le_bytes());
+    unfinished_record.extend_from_slice(b"xyz");
+    let mut data_file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&data_file_path)
+        .expect("the log opens for append");
+    data_file
+        .write_all(&unfinished_record)
+        .expect("the unfinished record writes");
+    drop(data_file);
+    let reopened = WriteLog::open(data_file_path.clone()).expect("the log reopens");
+    assert_eq!(
+        std::fs::metadata(&data_file_path)
+            .expect("the log metadata reads")
+            .len(),
+        committed_file_bytes.len() as u64
+    );
+    assert_eq!(
+        std::fs::read(&data_file_path).expect("the log reads"),
+        committed_file_bytes
+    );
+    assert_eq!(reopened.effective_file_length(10), 10);
+    assert_eq!(
+        reopened
+            .snapshot_ranges_and_bytes()
+            .expect("the snapshot reads"),
+        (
+            vec![WrittenRange {
+                start_offset_byte_count: 2,
+                byte_count: 3
+            }],
+            b"abc".to_vec()
+        )
+    );
+}
+
+#[test]
+fn open_cuts_a_zero_filled_tail() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let data_file_path = temp_directory.path().join("spool.data");
+    let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
+    commit_edit(&mut log, |log| {
+        log.append_write(0, b"abcd", 4, temp_directory.path())
+    });
+    let committed_file_bytes = std::fs::read(&data_file_path).expect("the log reads");
+    let committed_byte_count = committed_file_bytes.len() as u64;
+    drop(log);
+    let data_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&data_file_path)
+        .expect("the log opens for extend");
+    data_file
+        .set_len(committed_byte_count + 40)
+        .expect("the zero tail extends");
+    drop(data_file);
+    let reopened = WriteLog::open(data_file_path.clone()).expect("the log reopens");
+    assert_eq!(
+        std::fs::metadata(&data_file_path)
+            .expect("the log metadata reads")
+            .len(),
+        committed_byte_count
+    );
+    assert_eq!(
+        std::fs::read(&data_file_path).expect("the log reads"),
+        committed_file_bytes
+    );
+    assert_eq!(
+        reopened
+            .snapshot_ranges_and_bytes()
+            .expect("the snapshot reads"),
+        (
+            vec![WrittenRange {
+                start_offset_byte_count: 0,
+                byte_count: 4
+            }],
+            b"abcd".to_vec()
+        )
+    );
+}
+
+#[test]
+fn open_cuts_a_last_commit_whose_bytes_do_not_match_its_crc() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let data_file_path = temp_directory.path().join("spool.data");
+    let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
+    commit_edit(&mut log, |log| {
+        log.append_write(0, b"abc", 4, temp_directory.path())
+    });
+    let second_commit_start = std::fs::metadata(&data_file_path)
+        .expect("the log metadata reads")
+        .len();
+    commit_edit(&mut log, |log| {
+        log.append_write(3, b"de", 4, temp_directory.path())
+    });
+    drop(log);
+    let mut file_bytes = std::fs::read(&data_file_path).expect("the log reads");
+    let payload_byte_index = second_commit_start as usize + WRITE_RECORD_HEADER_BYTE_COUNT as usize;
+    file_bytes[payload_byte_index] ^= 0xff;
+    std::fs::write(&data_file_path, &file_bytes).expect("the damaged log writes");
+    let reopened = WriteLog::open(data_file_path.clone()).expect("the log reopens");
+    assert_eq!(
+        std::fs::metadata(&data_file_path)
+            .expect("the log metadata reads")
+            .len(),
+        second_commit_start
+    );
+    assert_eq!(
+        std::fs::read(&data_file_path).expect("the log reads"),
+        file_bytes[..second_commit_start as usize]
+    );
+    assert_eq!(reopened.effective_file_length(4), 4);
+    assert_eq!(
+        reopened
+            .snapshot_ranges_and_bytes()
+            .expect("the snapshot reads"),
+        (
+            vec![WrittenRange {
+                start_offset_byte_count: 0,
+                byte_count: 3
+            }],
+            b"abc".to_vec()
+        )
+    );
+}
+
+#[test]
+fn open_refuses_a_damaged_kind_byte_and_keeps_the_file() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let data_file_path = temp_directory.path().join("spool.data");
+    let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
+    commit_edit(&mut log, |log| {
+        log.append_write(0, b"abc", 3, temp_directory.path())
+    });
+    commit_edit(&mut log, |log| {
+        log.append_write(3, b"de", 3, temp_directory.path())
+    });
+    drop(log);
+    let mut file_bytes = std::fs::read(&data_file_path).expect("the log reads");
+    file_bytes[0] = b'X';
+    std::fs::write(&data_file_path, &file_bytes).expect("the damaged log writes");
+    let open_error = WriteLog::open(data_file_path.clone()).expect_err("the damaged log refuses");
+    assert_eq!(open_error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        open_error.to_string(),
+        "the write log is damaged before its last commit"
+    );
+    assert_eq!(
+        std::fs::read(&data_file_path).expect("the log reads"),
+        file_bytes
+    );
+}
+
+#[test]
+fn open_refuses_damage_before_an_intact_last_commit() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let data_file_path = temp_directory.path().join("spool.data");
+    let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
+    commit_edit(&mut log, |log| {
+        log.append_write(0, b"abc", 3, temp_directory.path())
+    });
+    let middle_commit_start = std::fs::metadata(&data_file_path)
+        .expect("the log metadata reads")
+        .len() as usize;
+    commit_edit(&mut log, |log| {
+        log.append_write(3, b"def", 3, temp_directory.path())
+    });
+    commit_edit(&mut log, |log| {
+        log.append_write(6, b"ghi", 3, temp_directory.path())
+    });
+    drop(log);
+    let mut file_bytes = std::fs::read(&data_file_path).expect("the log reads");
+    file_bytes[middle_commit_start + 9..middle_commit_start + 13]
+        .copy_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(&data_file_path, &file_bytes).expect("the damaged log writes");
+    let open_error = WriteLog::open(data_file_path.clone()).expect_err("the damaged log refuses");
+    assert_eq!(open_error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        open_error.to_string(),
+        "the write log is damaged before its last commit"
+    );
+    assert_eq!(
+        std::fs::read(&data_file_path).expect("the log reads"),
+        file_bytes
+    );
 }

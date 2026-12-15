@@ -15,7 +15,9 @@ fn stored_path() -> Vec<String> {
 #[test]
 fn spool_write_truncate_overlay_and_snapshot() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
-    let spool = Spool::open(temp_directory.path()).expect("the spool opens");
+    let (spool, unreadable_spool_files) =
+        Spool::open(temp_directory.path()).expect("the spool opens");
+    assert!(unreadable_spool_files.is_empty());
     let path_names = stored_path();
     spool
         .write(&path_names, "version-1", 10, 2, b"abc")
@@ -57,17 +59,68 @@ fn spool_write_truncate_overlay_and_snapshot() {
 }
 
 #[test]
-fn spool_rejects_a_missing_log_instead_of_hiding_its_edits() {
+fn spool_lists_a_missing_log_and_keeps_its_meta() {
     let folder = tempfile::tempdir().unwrap();
-    let spool = Spool::open(folder.path()).unwrap();
+    let (spool, unreadable_spool_files) = Spool::open(folder.path()).unwrap();
+    assert!(unreadable_spool_files.is_empty());
     let path = stored_path();
     spool.write(&path, "v1", 100, 0, b"xyz").unwrap();
-    let log_path = spool.find_file(&path).unwrap().data_file_path.clone();
+    let meta_file_path = spool.find_file(&path).unwrap().meta_file_path.clone();
+    let data_file_path = spool.find_file(&path).unwrap().data_file_path.clone();
     drop(spool);
-    std::fs::remove_file(log_path).unwrap();
-    assert!(
-        matches!(Spool::open(folder.path()), Err(open_error) if open_error.kind() == io::ErrorKind::NotFound)
+    std::fs::remove_file(&data_file_path).unwrap();
+    let (spool, unreadable_spool_files) = Spool::open(folder.path()).unwrap();
+    assert_eq!(unreadable_spool_files.len(), 1);
+    assert_eq!(unreadable_spool_files[0].meta_file_path, meta_file_path);
+    assert_eq!(unreadable_spool_files[0].data_file_path, data_file_path);
+    assert_eq!(
+        unreadable_spool_files[0].spool_meta,
+        Some(SpoolMeta {
+            path_names: stored_path(),
+            base_version: "v1".to_string(),
+            base_file_length_bytes: 100,
+        })
     );
+    assert!(unreadable_spool_files[0]
+        .reason_text
+        .starts_with("the spool data could not be read: "));
+    assert!(meta_file_path.exists());
+    assert_eq!(spool.describe(&path), None);
+}
+
+#[test]
+fn open_lists_a_spool_file_with_a_damaged_log_and_keeps_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let (spool, unreadable_spool_files) = Spool::open(folder.path()).unwrap();
+    assert!(unreadable_spool_files.is_empty());
+    let path = stored_path();
+    spool.write(&path, "v1", 100, 0, b"xyz").unwrap();
+    spool.write(&path, "v1", 100, 3, b"uv").unwrap();
+    let meta_file_path = spool.find_file(&path).unwrap().meta_file_path.clone();
+    let data_file_path = spool.find_file(&path).unwrap().data_file_path.clone();
+    drop(spool);
+    let mut log_bytes = std::fs::read(&data_file_path).unwrap();
+    log_bytes[0] = b'X';
+    std::fs::write(&data_file_path, log_bytes).unwrap();
+    let (spool, unreadable_spool_files) = Spool::open(folder.path()).unwrap();
+    assert_eq!(unreadable_spool_files.len(), 1);
+    assert_eq!(unreadable_spool_files[0].meta_file_path, meta_file_path);
+    assert_eq!(unreadable_spool_files[0].data_file_path, data_file_path);
+    assert_eq!(
+        unreadable_spool_files[0].spool_meta,
+        Some(SpoolMeta {
+            path_names: stored_path(),
+            base_version: "v1".to_string(),
+            base_file_length_bytes: 100,
+        })
+    );
+    assert_eq!(
+        unreadable_spool_files[0].reason_text,
+        "the spool data could not be read: the write log is damaged before its last commit"
+    );
+    assert!(meta_file_path.exists());
+    assert!(data_file_path.exists());
+    assert_eq!(spool.describe(&path), None);
 }
 
 #[test]
@@ -75,12 +128,16 @@ fn spool_survives_reopen_and_clear_removes_files() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
     let path_names = stored_path();
     {
-        let spool = Spool::open(temp_directory.path()).expect("the spool opens");
+        let (spool, unreadable_spool_files) =
+            Spool::open(temp_directory.path()).expect("the spool opens");
+        assert!(unreadable_spool_files.is_empty());
         spool
             .write(&path_names, "version-1", 10, 0, b"hello")
             .expect("the write lands");
     }
-    let spool = Spool::open(temp_directory.path()).expect("the spool reopens");
+    let (spool, unreadable_spool_files) =
+        Spool::open(temp_directory.path()).expect("the spool reopens");
+    assert!(unreadable_spool_files.is_empty());
     let mut read_bytes = [0u8; 5];
     spool
         .overlay_into(&path_names, 0, 5, &mut read_bytes)
@@ -112,12 +169,14 @@ fn spool_survives_reopen_and_clear_removes_files() {
 #[test]
 fn spool_rebase_keeps_the_length_of_the_newest_queued_truncate() {
     let temp_directory = tempfile::tempdir().unwrap();
-    let spool = Spool::open(temp_directory.path()).unwrap();
+    let (spool, unreadable_spool_files) = Spool::open(temp_directory.path()).unwrap();
+    assert!(unreadable_spool_files.is_empty());
     let path_names = stored_path();
     spool.write(&path_names, "version-1", 9, 6, b"new").unwrap();
     spool.rebase_after_save(&path_names, "version-2").unwrap();
     drop(spool);
-    let spool = Spool::open(temp_directory.path()).unwrap();
+    let (spool, unreadable_spool_files) = Spool::open(temp_directory.path()).unwrap();
+    assert!(unreadable_spool_files.is_empty());
     assert_eq!(
         spool.describe(&path_names),
         Some(SpoolDescription {

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
-use super::write_log::{LogSnapshot, WriteLog, WriteLogError};
+use super::write_log::{LogCommit, LogSnapshot, WriteLog, WriteLogError};
 
 const PATH_GUARD_SHARD_COUNT: usize = 64;
 
@@ -43,10 +43,22 @@ pub(crate) enum SpoolFinishError<FinishError> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct SpoolMeta {
-    path_names: Vec<String>,
-    base_version: String,
-    base_file_length_bytes: u64,
+pub(crate) struct SpoolMeta {
+    pub(crate) path_names: Vec<String>,
+    pub(crate) base_version: String,
+    pub(crate) base_file_length_bytes: u64,
+}
+
+/// One spool file pair whose meta or data file could not be read.
+pub(crate) struct UnreadableSpoolFile {
+    /// The path of the spool meta file.
+    pub(crate) meta_file_path: PathBuf,
+    /// The path of the spool data file.
+    pub(crate) data_file_path: PathBuf,
+    /// The decoded meta, when the meta file decoded.
+    pub(crate) spool_meta: Option<SpoolMeta>,
+    /// Why the spool file pair could not be read.
+    pub(crate) reason_text: String,
 }
 
 /// The description of one spooled path used by reads and attributes.
@@ -75,10 +87,13 @@ pub(crate) struct Spool {
 
 impl Spool {
     /// Open the spool in `folder_path`, creating the folder mode 0700,
-    /// and load every spool file already present.
-    pub(crate) fn open(folder_path: &Path) -> io::Result<Spool> {
+    /// and load every readable spool file already present. A spool file
+    /// whose meta or data file cannot be read stays on disk and returns
+    /// in the second value.
+    pub(crate) fn open(folder_path: &Path) -> io::Result<(Spool, Vec<UnreadableSpoolFile>)> {
         koshi_paths::ensure_private_directory(folder_path)?;
         let mut files_by_path = BTreeMap::new();
+        let mut unreadable_spool_files = Vec::new();
         let mut highest_file_number = 0u64;
         for folder_entry in std::fs::read_dir(folder_path)? {
             let folder_entry = folder_entry?;
@@ -93,8 +108,30 @@ impl Spool {
             highest_file_number = highest_file_number.max(file_number);
             let meta_file_path = folder_path.join(format!("{file_number}.meta"));
             let data_file_path = folder_path.join(format!("{file_number}.data"));
-            let meta = read_meta_file(&meta_file_path)?;
-            let log = WriteLog::open(data_file_path.clone())?;
+            let meta = match read_meta_file(&meta_file_path) {
+                Ok(meta) => meta,
+                Err(read_error) => {
+                    unreadable_spool_files.push(UnreadableSpoolFile {
+                        meta_file_path,
+                        data_file_path,
+                        spool_meta: None,
+                        reason_text: format!("the spool meta could not be read: {read_error}"),
+                    });
+                    continue;
+                }
+            };
+            let log = match WriteLog::open(data_file_path.clone()) {
+                Ok(log) => log,
+                Err(read_error) => {
+                    unreadable_spool_files.push(UnreadableSpoolFile {
+                        meta_file_path,
+                        data_file_path,
+                        spool_meta: Some(meta),
+                        reason_text: format!("the spool data could not be read: {read_error}"),
+                    });
+                    continue;
+                }
+            };
             if files_by_path.contains_key(&meta.path_names) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -111,15 +148,18 @@ impl Spool {
                 }),
             );
         }
-        Ok(Spool {
-            folder_path: folder_path.to_path_buf(),
-            files_by_path: Mutex::new(files_by_path),
+        Ok((
+            Spool {
+                folder_path: folder_path.to_path_buf(),
+                files_by_path: Mutex::new(files_by_path),
 
-            next_file_number: Mutex::new(highest_file_number + 1),
-            path_guards: (0..PATH_GUARD_SHARD_COUNT)
-                .map(|_| Mutex::new(()))
-                .collect(),
-        })
+                next_file_number: Mutex::new(highest_file_number + 1),
+                path_guards: (0..PATH_GUARD_SHARD_COUNT)
+                    .map(|_| Mutex::new(()))
+                    .collect(),
+            },
+            unreadable_spool_files,
+        ))
     }
 
     pub(super) fn path_guard(&self, path_names: &[String]) -> MutexGuard<'_, ()> {
@@ -141,7 +181,7 @@ impl Spool {
         path_names: &[String],
         base_version: &str,
         base_file_length_bytes: u64,
-        append_edit: impl FnOnce(&mut WriteLog) -> Result<(), WriteLogError>,
+        append_edit: impl FnOnce(&mut LogCommit<'_>) -> Result<(), WriteLogError>,
     ) -> Result<(), WriteLogError> {
         if let Some(existing) = self.find_file(path_names) {
             return super::lock(&existing.log).commit_append(append_edit, || Ok(()));
@@ -266,6 +306,30 @@ impl Spool {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         log.overlay_into(start_offset_byte_count, end_offset_byte_count, output_slice)
+    }
+
+    /// Push the covered ranges of the spool log for `path_names` within
+    /// `[start_offset_byte_count, end_offset_byte_count)`. Does nothing
+    /// when no spool exists for the path.
+    pub(crate) fn append_covered_ranges(
+        &self,
+        path_names: &[String],
+        start_offset_byte_count: u64,
+        end_offset_byte_count: u64,
+        covered_ranges: &mut Vec<std::ops::Range<u64>>,
+    ) {
+        let Some(spool_file) = self.find_file(path_names) else {
+            return;
+        };
+        let log = spool_file
+            .log
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        log.append_covered_ranges(
+            start_offset_byte_count,
+            end_offset_byte_count,
+            covered_ranges,
+        );
     }
 
     /// Snapshot the write while the caller holds the path guard.

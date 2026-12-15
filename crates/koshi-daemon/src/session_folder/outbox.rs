@@ -1,17 +1,21 @@
 //! The outbox: finished writes that wait for desk. An entry stays until
 //! a save succeeds or the person discards it. The outbox has no byte
-//! limit and survives unmount.
+//! limit and survives unmount. An unreadable spool file pair enters the
+//! outbox as an `Unreadable` entry. An entry whose stored state is
+//! `Unreadable` lists with its stored path names and opens no log. A
+//! send claim holds an entry while its bytes stream to desk; discard
+//! refuses during that claim.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use super::lock;
-use super::spool::{sync_directory, write_meta_file, FinishedWrite};
+use super::spool::{sync_directory, write_meta_file, FinishedWrite, UnreadableSpoolFile};
 use super::write_log::{WriteLog, WriteLogError};
 
 /// What an outbox entry waits for.
@@ -29,16 +33,66 @@ pub enum OutboxEntryState {
     /// this machine, or discard.
     GoneFromDesk,
     /// Desk refused the save with a reason. The entry stays in the
-    /// outbox.
+    /// outbox. An `OutboxAnswer::Send` moves the entry back to
+    /// `WaitingToSend` when `refusal_reason.can_succeed_when_sent_again()`
+    /// is true.
     Refused {
-        /// The reason sentence shown to the person.
-        reason_text: String,
+        /// The typed reason desk refused the save.
+        refusal_reason: SaveRefusalReason,
     },
     /// The stored files could not be read. The files stay untouched.
     Unreadable {
         /// Why the entry could not be read.
         reason_text: String,
     },
+}
+
+/// Why desk refused a save of an outbox entry.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SaveRefusalReason {
+    /// The account holds no write access to the entry.
+    NoWriteAccess,
+    /// The entry stands on a read-only file system.
+    ReadOnlyFileSystem,
+    /// The volume holds no free space for the save.
+    NoSpace,
+    /// Another program holds the entry open against the save.
+    HeldOpenByAnotherProgram,
+    /// The router holds an unfinished restore of an earlier save.
+    RestorePending,
+    /// The serving account may not save the entry.
+    PermissionDenied,
+    /// The edit does not fit in one file service request.
+    TooLargeForOneRequest,
+    /// Covers the `FileServiceRefusal` variants `InvalidName`,
+    /// `NotFolder`, `NotRegularFile`, `NotLink`, `Exists`, `NotEmpty`,
+    /// `CrossDevice`, `RenameUnsupportedByFileSystem`,
+    /// `LinkTargetNotContained`, and `IoError`.
+    OtherRefusal,
+}
+
+impl SaveRefusalReason {
+    /// The reason sentence shown to the person.
+    pub fn describe(self) -> &'static str {
+        match self {
+            SaveRefusalReason::NoWriteAccess => "no write permission",
+            SaveRefusalReason::ReadOnlyFileSystem => "read-only file system",
+            SaveRefusalReason::NoSpace => "no space left on device",
+            SaveRefusalReason::HeldOpenByAnotherProgram => "held open by another program",
+            SaveRefusalReason::RestorePending => "an earlier save is still being restored",
+            SaveRefusalReason::PermissionDenied => "permission denied",
+            SaveRefusalReason::TooLargeForOneRequest => {
+                "the edit cannot fit in one file service request"
+            }
+            SaveRefusalReason::OtherRefusal => "desk refused the save",
+        }
+    }
+
+    /// Whether sending the entry again can succeed. `false` for
+    /// `TooLargeForOneRequest` only.
+    pub fn can_succeed_when_sent_again(self) -> bool {
+        self != SaveRefusalReason::TooLargeForOneRequest
+    }
 }
 
 /// The stored metadata of one outbox entry.
@@ -79,6 +133,8 @@ pub(crate) enum OutboxError {
         /// The entry's state when the answer arrived.
         current_state: OutboxEntryState,
     },
+    /// The entry is streaming to desk and cannot be removed.
+    Sending,
     /// The filesystem operation failed.
     Io(io::Error),
     /// The entry log could not take the bytes.
@@ -105,8 +161,21 @@ struct OutboxEntry {
     meta: Mutex<OutboxMeta>,
     log: Mutex<WriteLog>,
     revision: AtomicU64,
+    is_sending: AtomicBool,
     meta_file_path: PathBuf,
     data_file_path: PathBuf,
+}
+
+/// One send claim of an outbox entry. The claim holds `is_sending`
+/// true until it drops.
+pub(crate) struct OutboxSendClaim {
+    outbox_entry: Arc<OutboxEntry>,
+}
+
+impl Drop for OutboxSendClaim {
+    fn drop(&mut self) {
+        self.outbox_entry.is_sending.store(false, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -152,16 +221,26 @@ impl Outbox {
                 Err(read_error) => {
                     unreadable_entries.push(unreadable_summary(
                         entry_number,
+                        Vec::new(),
                         format!("the outbox entry metadata could not be read: {read_error}"),
                     ));
                     continue;
                 }
             };
+            if let OutboxEntryState::Unreadable { reason_text } = meta.outbox_state {
+                unreadable_entries.push(unreadable_summary(
+                    entry_number,
+                    meta.path_names,
+                    reason_text,
+                ));
+                continue;
+            }
             let log = match WriteLog::open(data_file_path.clone()) {
                 Ok(log) => log,
                 Err(read_error) => {
                     unreadable_entries.push(unreadable_summary(
                         entry_number,
+                        Vec::new(),
                         format!("the outbox entry data could not be read: {read_error}"),
                     ));
                     continue;
@@ -184,6 +263,7 @@ impl Outbox {
                     meta: Mutex::new(meta),
                     log: Mutex::new(log),
                     revision: AtomicU64::new(1),
+                    is_sending: AtomicBool::new(false),
                     meta_file_path,
                     data_file_path,
                 }),
@@ -197,6 +277,76 @@ impl Outbox {
             mutation_lock: Mutex::new(()),
             next_entry_number: Mutex::new(highest_entry_number + 1),
         })
+    }
+
+    /// Move unreadable spool file pairs into entries that list as
+    /// `Unreadable`. Each pair takes the next entry number. The pair's
+    /// files land at `<n>.meta` and `<n>.data` in the outbox folder.
+    pub(crate) fn adopt_unreadable_spool_files(
+        &self,
+        files: Vec<UnreadableSpoolFile>,
+    ) -> Result<(), OutboxError> {
+        let _mutation_guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for unreadable_spool_file in files {
+            let UnreadableSpoolFile {
+                meta_file_path,
+                data_file_path,
+                spool_meta,
+                reason_text,
+            } = unreadable_spool_file;
+            let entry_number = {
+                let mut next_entry_number = self
+                    .next_entry_number
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let entry_number = *next_entry_number;
+                *next_entry_number += 1;
+                entry_number
+            };
+            let outbox_meta_path = self.folder_path.join(format!("{entry_number}.meta"));
+            let outbox_data_path = self.folder_path.join(format!("{entry_number}.data"));
+            let summary_path_names = spool_meta
+                .as_ref()
+                .map(|spool_meta| spool_meta.path_names.clone())
+                .unwrap_or_default();
+            match spool_meta {
+                Some(spool_meta) => {
+                    let outbox_meta = OutboxMeta {
+                        path_names: spool_meta.path_names,
+                        base_version: spool_meta.base_version,
+                        base_file_length_bytes: spool_meta.base_file_length_bytes,
+                        file_length_bytes: 0,
+                        outbox_state: OutboxEntryState::Unreadable {
+                            reason_text: reason_text.clone(),
+                        },
+                    };
+                    write_meta_file(&outbox_meta_path, &outbox_meta)?;
+                    std::fs::remove_file(&meta_file_path)?;
+                }
+                None => {
+                    std::fs::rename(&meta_file_path, &outbox_meta_path)?;
+                }
+            }
+            if data_file_path.exists() {
+                std::fs::rename(&data_file_path, &outbox_data_path)?;
+            }
+            if let Some(spool_folder_path) = meta_file_path.parent() {
+                sync_directory(spool_folder_path)?;
+            }
+            sync_directory(&self.folder_path)?;
+            self.unreadable_entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(unreadable_summary(
+                    entry_number,
+                    summary_path_names,
+                    reason_text,
+                ));
+        }
+        Ok(())
     }
 
     fn find_entry(&self, entry_number: u64) -> Option<Arc<OutboxEntry>> {
@@ -259,6 +409,7 @@ impl Outbox {
             }),
             log: Mutex::new(log),
             revision: AtomicU64::new(0),
+            is_sending: AtomicBool::new(false),
             meta_file_path,
             data_file_path,
         });
@@ -408,12 +559,9 @@ impl Outbox {
         Ok(true)
     }
 
-    /// Set one entry's state.
-    pub(crate) fn set_entry_state(
-        &self,
-        entry_number: u64,
-        outbox_state: OutboxEntryState,
-    ) -> Result<(), OutboxError> {
+    /// Mark one entry waiting to send. The entry must be `NeedsChoice`
+    /// or `Refused` with a reason that can succeed when sent again.
+    pub(crate) fn mark_entry_waiting_to_send(&self, entry_number: u64) -> Result<(), OutboxError> {
         let _mutation_guard = self
             .mutation_lock
             .lock()
@@ -423,15 +571,20 @@ impl Outbox {
             .meta
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if outbox_state == OutboxEntryState::WaitingToSend
-            && meta.outbox_state != OutboxEntryState::NeedsChoice
-        {
+        let can_wait_to_send = match &meta.outbox_state {
+            OutboxEntryState::NeedsChoice => true,
+            OutboxEntryState::Refused { refusal_reason } => {
+                refusal_reason.can_succeed_when_sent_again()
+            }
+            _ => false,
+        };
+        if !can_wait_to_send {
             return Err(OutboxError::WrongState {
                 current_state: meta.outbox_state.clone(),
             });
         }
         let mut updated_meta = meta.clone();
-        updated_meta.outbox_state = outbox_state;
+        updated_meta.outbox_state = OutboxEntryState::WaitingToSend;
         write_meta_file(&outbox_entry.meta_file_path, &updated_meta)?;
         *meta = updated_meta;
         sync_directory(&self.folder_path)?;
@@ -506,12 +659,40 @@ impl Outbox {
         Ok(())
     }
 
-    /// Remove one entry and its files.
+    /// Claim one waiting entry for a send. Returns [`OutboxError::NotFound`]
+    /// for an unknown entry number and [`OutboxError::WrongState`] when
+    /// the entry does not wait to send. The claim clears `is_sending`
+    /// when it drops.
+    pub(crate) fn claim_send(&self, entry_number: u64) -> Result<OutboxSendClaim, OutboxError> {
+        let _mutation_guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
+        {
+            let meta = lock(&outbox_entry.meta);
+            if meta.outbox_state != OutboxEntryState::WaitingToSend {
+                return Err(OutboxError::WrongState {
+                    current_state: meta.outbox_state.clone(),
+                });
+            }
+        }
+        outbox_entry.is_sending.store(true, Ordering::SeqCst);
+        Ok(OutboxSendClaim { outbox_entry })
+    }
+
+    /// Remove one entry and its files. Returns [`OutboxError::Sending`]
+    /// while a send claim holds the entry.
     pub(crate) fn remove_entry(&self, entry_number: u64) -> Result<(), OutboxError> {
         let _mutation_guard = self
             .mutation_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(outbox_entry) = self.find_entry(entry_number) {
+            if outbox_entry.is_sending.load(Ordering::SeqCst) {
+                return Err(OutboxError::Sending);
+            }
+        }
         self.remove_entry_unlocked(entry_number)
     }
 
@@ -557,6 +738,30 @@ impl Outbox {
         Some(meta)
     }
 
+    /// Push the covered ranges of the outbox log for `path_names`
+    /// within `[start_offset_byte_count, end_offset_byte_count)`. Does
+    /// nothing when no outbox entry exists for the path.
+    pub(crate) fn append_covered_ranges(
+        &self,
+        path_names: &[String],
+        start_offset_byte_count: u64,
+        end_offset_byte_count: u64,
+        covered_ranges: &mut Vec<std::ops::Range<u64>>,
+    ) {
+        let Some(outbox_entry) = self.find_entry_by_path(path_names) else {
+            return;
+        };
+        let log = outbox_entry
+            .log
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        log.append_covered_ranges(
+            start_offset_byte_count,
+            end_offset_byte_count,
+            covered_ranges,
+        );
+    }
+
     /// Overlay outbox bytes for `path_names` onto `output_slice`.
     pub(crate) fn overlay_into(
         &self,
@@ -576,10 +781,14 @@ impl Outbox {
     }
 }
 
-fn unreadable_summary(entry_number: u64, reason_text: String) -> OutboxEntrySummary {
+fn unreadable_summary(
+    entry_number: u64,
+    path_names: Vec<String>,
+    reason_text: String,
+) -> OutboxEntrySummary {
     OutboxEntrySummary {
         entry_number,
-        path_names: Vec::new(),
+        path_names,
         base_version: String::new(),
         file_length_bytes: 0,
         outbox_state: OutboxEntryState::Unreadable { reason_text },
