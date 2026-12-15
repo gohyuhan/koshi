@@ -120,6 +120,70 @@ pub(super) struct RouterResumeBody {
     pub(super) connections: Vec<RecordedForwardConnection>,
     /// Every carried router listener.
     pub(super) listeners: Vec<RecordedRouterListener>,
+    /// Every carried session folder mount, with its descriptor socket.
+    pub(super) session_folders: Vec<RecordedSessionFolder>,
+}
+
+/// One session folder mount the viewer's router keeps across a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct RecordedSessionFolder {
+    /// The state folder key: 16 lowercase hex characters of FNV-1a over the
+    /// saved server's certificate fingerprint.
+    pub(super) state_folder_key: String,
+    /// The saved server the folder mounts: its name, or its address.
+    pub(super) server_reference: String,
+    /// The mount kind and its carried descriptor socket.
+    pub(super) mount: RecordedSessionFolderMount,
+}
+
+/// The mount kind of one session folder and the socket index of its carried
+/// descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub(super) enum RecordedSessionFolderMount {
+    /// Linux FUSE, carrying the FUSE descriptor.
+    Fuse {
+        /// Index into the envelope's carried sockets.
+        socket_index: usize,
+    },
+    /// macOS NFSv3, carrying the NFS listening socket.
+    Nfs {
+        /// Index into the envelope's carried sockets.
+        socket_index: usize,
+    },
+}
+
+/// One session folder input to the record builder.
+pub(super) struct RouterResumeSessionFolderInput {
+    /// The state folder key.
+    pub(super) state_folder_key: String,
+    /// The saved server reference.
+    pub(super) server_reference: String,
+    /// The mount kind.
+    pub(super) mount_kind: SessionFolderMountKind,
+    /// The carried descriptor socket.
+    pub(super) carried_socket: CarriedSocket,
+}
+
+/// The mount kind of a session folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionFolderMountKind {
+    /// Linux FUSE.
+    Fuse,
+    /// macOS NFSv3.
+    Nfs,
+}
+
+/// One session folder taken from a parsed record, with its descriptor socket.
+pub(super) struct RebuiltSessionFolder {
+    /// The state folder key.
+    pub(super) state_folder_key: String,
+    /// The saved server reference.
+    pub(super) server_reference: String,
+    /// The mount kind.
+    pub(super) mount_kind: SessionFolderMountKind,
+    /// The carried descriptor socket.
+    pub(super) carried_socket: CarriedSocket,
 }
 
 /// One forward record as the record carries it.
@@ -324,6 +388,37 @@ pub(super) struct ParsedRouterResume {
     body: RouterResumeBody,
 }
 
+impl ParsedRouterResume {
+    /// Take every session folder descriptor and its carried socket. An entry
+    /// whose socket index names no socket is dropped with a warning.
+    pub(super) fn take_session_folders(&mut self) -> Vec<RebuiltSessionFolder> {
+        let mut session_folders: Vec<RebuiltSessionFolder> = Vec::new();
+        for recorded_folder in std::mem::take(&mut self.body.session_folders) {
+            let (mount_kind, socket_index) = match recorded_folder.mount {
+                RecordedSessionFolderMount::Fuse { socket_index } => {
+                    (SessionFolderMountKind::Fuse, socket_index)
+                }
+                RecordedSessionFolderMount::Nfs { socket_index } => {
+                    (SessionFolderMountKind::Nfs, socket_index)
+                }
+            };
+            match take_carried_socket(&mut self.carried_sockets, socket_index) {
+                Some(carried_socket) => session_folders.push(RebuiltSessionFolder {
+                    state_folder_key: recorded_folder.state_folder_key,
+                    server_reference: recorded_folder.server_reference,
+                    mount_kind,
+                    carried_socket,
+                }),
+                None => tracing::warn!(
+                    "a carried session folder {} names no socket; the folder is dropped",
+                    recorded_folder.state_folder_key
+                ),
+            }
+        }
+        session_folders
+    }
+}
+
 /// Take the carried socket at `socket_index`, ownership given up. `None`
 /// when the index names no socket or it was taken already.
 fn take_carried_socket(
@@ -363,6 +458,7 @@ pub(super) fn build_router_resume_file(
     records: Vec<RecordedForwardRecord>,
     connections: Vec<RouterResumeConnectionInput>,
     carried_router_listeners: CarriedRouterListeners,
+    session_folder_inputs: Vec<RouterResumeSessionFolderInput>,
 ) -> RouterResumeFile {
     let mut carried_sockets: Vec<CarriedSocket> = Vec::new();
     let mut recorded_connections: Vec<RecordedForwardConnection> =
@@ -447,6 +543,21 @@ pub(super) fn build_router_resume_file(
         }
     }
     carried_sockets.extend(carried_router_listeners.abandoned_sockets);
+    let mut recorded_session_folders: Vec<RecordedSessionFolder> =
+        Vec::with_capacity(session_folder_inputs.len());
+    for session_folder_input in session_folder_inputs {
+        carried_sockets.push(session_folder_input.carried_socket);
+        let socket_index = carried_sockets.len() - 1;
+        let mount = match session_folder_input.mount_kind {
+            SessionFolderMountKind::Fuse => RecordedSessionFolderMount::Fuse { socket_index },
+            SessionFolderMountKind::Nfs => RecordedSessionFolderMount::Nfs { socket_index },
+        };
+        recorded_session_folders.push(RecordedSessionFolder {
+            state_folder_key: session_folder_input.state_folder_key,
+            server_reference: session_folder_input.server_reference,
+            mount,
+        });
+    }
     RouterResumeFile {
         format: ROUTER_RESUME_FORMAT.maximum_version,
         reader_process_id: reader_process.process_id,
@@ -459,6 +570,7 @@ pub(super) fn build_router_resume_file(
             records,
             connections: recorded_connections,
             listeners: recorded_listeners,
+            session_folders: recorded_session_folders,
         },
     }
 }
@@ -833,3 +945,6 @@ pub(super) fn rebuild_registries_from_resume(
     forward_records.set_next_forward_id(body.next_forward_id);
     (forward_registry, forward_records)
 }
+
+#[cfg(test)]
+mod tests;

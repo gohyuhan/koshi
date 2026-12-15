@@ -62,9 +62,11 @@ use crate::parser::{
     parse_supported_schema_version, set_parsed_field, ParseProblems,
 };
 use crate::types::{
-    RemoteServerConfig, ToastPosition, WheelScroll, HIGHEST_MAX_LOG_FILE_SIZE_IN_MB,
+    RemoteServerConfig, ToastPosition, WheelScroll, DEFAULT_SESSION_FOLDER_IDLE_MINUTES,
+    HIGHEST_MAX_LOG_FILE_SIZE_IN_MB, HIGHEST_SESSION_FOLDER_IDLE_MINUTES,
     HIGHEST_TOAST_DURATION_MS, HIGHEST_UPLOAD_CLEANUP_DAYS, LOWEST_MAX_LOG_FILE_SIZE_IN_MB,
-    LOWEST_TOAST_DURATION_MS, LOWEST_UPLOAD_CLEANUP_DAYS, SCHEMA_VERSION,
+    LOWEST_SESSION_FOLDER_IDLE_MINUTES, LOWEST_TOAST_DURATION_MS, LOWEST_UPLOAD_CLEANUP_DAYS,
+    SCHEMA_VERSION,
 };
 
 /// The top-level node names. Each may appear at most once, except
@@ -990,14 +992,16 @@ fn parse_file_transfer_config(
 
 /// Reads one `remote-server "<server>" { … }` block and appends it to
 /// `remote_server_configs`: `allow-remote-actions` and
-/// `auto-forward-ports`, both booleans. A block with no string argument, an
-/// empty argument, or a server an earlier block already names records a
+/// `auto-forward-ports`, both booleans, and `session-folder-idle-minutes`,
+/// an integer from [`LOWEST_SESSION_FOLDER_IDLE_MINUTES`] to
+/// [`HIGHEST_SESSION_FOLDER_IDLE_MINUTES`]. A block with no string argument,
+/// an empty argument, or a server an earlier block already names records a
 /// warning and appends nothing.
 ///
 /// `remote-server "desk" { allow-remote-actions #true }` appends
 /// `RemoteServerConfig { server_reference: "desk", can_server_act_on_viewer:
-/// true, should_auto_forward_ports: false }`. `remote-server {
-/// allow-remote-actions #true }` records
+/// true, should_auto_forward_ports: false, session_folder_idle_minutes: 10 }`.
+/// `remote-server { allow-remote-actions #true }` records
 /// ``ignored `remote-server`: expected a string``.
 fn parse_remote_server_config(
     config_node: &KdlNode,
@@ -1049,6 +1053,7 @@ fn parse_remote_server_config(
     }
     let mut can_server_act_on_viewer: Option<bool> = None;
     let mut should_auto_forward_ports: Option<bool> = None;
+    let mut session_folder_idle_minutes: Option<u32> = None;
     if let Some(section_children) = config_node.children() {
         for field_node in section_children.nodes() {
             let field_name = field_node.name().value();
@@ -1067,6 +1072,16 @@ fn parse_remote_server_config(
                     field_node,
                     parse_problems,
                 ),
+                "session-folder-idle-minutes" => set_parsed_field(
+                    &mut session_folder_idle_minutes,
+                    parse_ranged_integer_kdl_value(
+                        field_node,
+                        LOWEST_SESSION_FOLDER_IDLE_MINUTES..=HIGHEST_SESSION_FOLDER_IDLE_MINUTES,
+                    ),
+                    "remote-server",
+                    field_node,
+                    parse_problems,
+                ),
                 unknown_field_name => parse_problems.record_warning(
                     field_node.span(),
                     format!(
@@ -1076,6 +1091,7 @@ fn parse_remote_server_config(
                             &[
                                 "remote-server.allow-remote-actions",
                                 "remote-server.auto-forward-ports",
+                                "remote-server.session-folder-idle-minutes",
                             ],
                         )
                     ),
@@ -1089,6 +1105,8 @@ fn parse_remote_server_config(
             server_reference,
             can_server_act_on_viewer: can_server_act_on_viewer.unwrap_or(false),
             should_auto_forward_ports: should_auto_forward_ports.unwrap_or(false),
+            session_folder_idle_minutes: session_folder_idle_minutes
+                .unwrap_or(DEFAULT_SESSION_FOLDER_IDLE_MINUTES),
         });
 }
 
