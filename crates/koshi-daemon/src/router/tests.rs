@@ -11850,7 +11850,8 @@ fn a_record_naming_a_regular_file_leaves_it_open() {
                     "has_delivered_end": false
                 }]
             }],
-            "listeners": []
+            "listeners": [],
+            "session_folders": []
         }
     })
     .to_string();

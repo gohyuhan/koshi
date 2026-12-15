@@ -1,7 +1,5 @@
 //! Tests for the router resume record's session folder descriptors.
 
-use koshi_ipc::forward_stream::CarriedSocketKind;
-
 use super::*;
 
 fn empty_body_with_session_folder() -> RouterResumeBody {
@@ -46,6 +44,7 @@ fn taking_a_session_folder_without_its_socket_drops_it() {
 #[cfg(unix)]
 #[test]
 fn taking_a_session_folder_returns_its_mount_kind_and_carried_socket() {
+    use koshi_ipc::forward_stream::CarriedSocketKind;
     let mut parsed_router_resume = ParsedRouterResume {
         carried_sockets: vec![Some(OwnedCarriedSocket {
             socket: Some(CarriedSocket::UnixStream {
