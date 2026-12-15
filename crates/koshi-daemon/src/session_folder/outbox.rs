@@ -52,9 +52,8 @@ pub(crate) struct OutboxMeta {
 }
 
 /// A point-in-time copy of one outbox entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct OutboxSnapshot {
-    pub entry_number: u64,
     pub meta: OutboxMeta,
     pub revision: u64,
     pub finished_write: FinishedWrite,
@@ -299,23 +298,11 @@ impl Outbox {
             truncate_base_length_bytes,
             &self.folder_path,
         )?;
-        let mut range_bytes_offset = 0usize;
-        for written_range in &finished_write.written_ranges {
-            let byte_count = usize::try_from(written_range.byte_count).map_err(|_| {
-                OutboxError::WriteLog(WriteLogError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the outbox range is too large",
-                )))
-            })?;
-            let range_slice =
-                &finished_write.range_bytes[range_bytes_offset..range_bytes_offset + byte_count];
-            log.append_write(
-                written_range.start_offset_byte_count,
-                range_slice,
-                &self.folder_path,
-            )?;
-            range_bytes_offset += byte_count;
-        }
+        finished_write.snapshot.copy_into_write_log(
+            &finished_write.data_file,
+            &mut log,
+            &self.folder_path,
+        )?;
         log.sync_all()?;
         let mut meta = outbox_entry
             .meta
@@ -397,18 +384,18 @@ impl Outbox {
             .log
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let (written_ranges, range_bytes) = log.snapshot_ranges_and_bytes()?;
+        let snapshot = log.snapshot();
+        let data_file = log.try_clone_data_file()?;
         Ok(OutboxSnapshot {
-            entry_number,
             meta: meta.clone(),
             revision: outbox_entry.revision.load(Ordering::SeqCst),
             finished_write: FinishedWrite {
                 path_names: meta.path_names,
                 base_version: meta.base_version,
                 base_file_length_bytes: meta.base_file_length_bytes,
-                file_length_bytes: log.file_length_bytes(),
-                written_ranges,
-                range_bytes,
+                file_length_bytes: snapshot.file_length_bytes,
+                snapshot,
+                data_file,
             },
         })
     }

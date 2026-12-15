@@ -476,7 +476,9 @@ fn local_file_lives_in_local_store_without_desk_and_unmount_clears_mounted_state
         .expect("the show answers")
         .expect("the entry shows");
     assert_eq!(shown.path_names, spooled_path);
-    assert_eq!(shown.range_bytes, b"hey");
+    assert_eq!(shown.written_ranges.len(), 1);
+    assert_eq!(shown.written_ranges[0].start_offset_byte_count, 0);
+    assert_eq!(shown.written_ranges[0].byte_count, 3);
     assert_eq!(shown.file_length_bytes, 3);
     assert_eq!(folder.list_outbox_entries().len(), 1);
 
@@ -513,4 +515,71 @@ fn folder_mount_lifetime_tracks_attached_terminals_and_grant_end() {
         .unmount_on_grant_end()
         .expect("the grant unmount finishes"));
     assert!(!folder.is_mounted());
+}
+
+#[test]
+fn closed_handle_unmount_keeps_the_next_handle_state() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let first =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the first folder opens");
+    first.close();
+    let second = SessionFolder::open(state_directory.path(), &saved_server)
+        .expect("the second folder opens");
+    let created = second
+        .create_file(ROOT_ENTRY_ID, ".DS_Store")
+        .expect("the local file creates");
+    second
+        .write_file_range(created.entry_id, 0, b"xy")
+        .expect("the local write lands");
+    first
+        .unmount()
+        .expect("the close-ended handle unmount is a no-op");
+    let mut output = Vec::new();
+    second
+        .read_file_range(created.entry_id, 0, 2, &mut output)
+        .expect("the second folder still reads");
+    assert_eq!(output, b"xy");
+}
+
+#[test]
+fn wire_ranges_clip_zero_ranges_to_old_length_and_omit_later_zeros() {
+    let logged_ranges = vec![
+        SnapshotRange {
+            start_offset_byte_count: 0,
+            byte_count: 10,
+            data_offset_in_log: None,
+        },
+        SnapshotRange {
+            start_offset_byte_count: 10,
+            byte_count: 1 << 40,
+            data_offset_in_log: None,
+        },
+    ];
+    let snapshot = LogSnapshot {
+        file_length_bytes: 10 + (1 << 40),
+        log_end_offset: 0,
+        ranges: logged_ranges,
+    };
+    let wire_ranges = build_send_wire_ranges(&snapshot, 5).expect("the ranges build");
+    assert_eq!(
+        wire_ranges,
+        vec![SnapshotRange {
+            start_offset_byte_count: 0,
+            byte_count: 5,
+            data_offset_in_log: None,
+        }]
+    );
+    let huge_extension = LogSnapshot {
+        file_length_bytes: 1 << 40,
+        log_end_offset: 0,
+        ranges: vec![SnapshotRange {
+            start_offset_byte_count: 0,
+            byte_count: 1 << 40,
+            data_offset_in_log: None,
+        }],
+    };
+    assert!(build_send_wire_ranges(&huge_extension, 0)
+        .expect("the ranges build")
+        .is_empty());
 }

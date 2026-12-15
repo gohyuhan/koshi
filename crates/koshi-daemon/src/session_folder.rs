@@ -28,7 +28,7 @@ use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_servers::SavedServer;
 use koshi_link::file_service_client::{
     dial_file_service_connection_until, FileRangeAnswer, FileServiceCallError,
-    FileServiceConnection, FileServiceDialError, ListedFolder,
+    FileServiceConnection, FileServiceDialError, FileServiceStreamWriteError, ListedFolder,
 };
 
 use crate::file_service::write_journal::compute_fnv1a_64_hex;
@@ -53,7 +53,7 @@ use mount_lifetime::SessionFolderMountLifetime;
 use outbox::{Outbox, OutboxError};
 use range_cache::{RangeCache, MAX_RANGE_CACHE_BYTE_COUNT, RANGE_CACHE_BLOCK_BYTE_COUNT};
 use spool::Spool;
-use write_log::WriteLogError;
+use write_log::{LogSnapshot, SnapshotRange, WriteLogError};
 
 pub use outbox::{OutboxEntryState, OutboxEntrySummary};
 
@@ -81,8 +81,6 @@ pub struct ShownOutboxEntry {
     pub outbox_state: OutboxEntryState,
     /// The changed ranges in offset order.
     pub written_ranges: Vec<WrittenRange>,
-    /// The bytes for the ranges in offset order.
-    pub range_bytes: Vec<u8>,
 }
 
 /// The entry id of the session folder's root.
@@ -1337,7 +1335,7 @@ impl SessionFolder {
             .shared
             .spool
             .finish_path(&path_names, |finished_write| {
-                if finished_write.written_ranges.is_empty()
+                if finished_write.snapshot.ranges.is_empty()
                     && finished_write.file_length_bytes == finished_write.base_file_length_bytes
                 {
                     return Ok(());
@@ -1466,8 +1464,7 @@ impl SessionFolder {
                     base_version: snapshot.meta.base_version,
                     file_length_bytes: snapshot.finished_write.file_length_bytes,
                     outbox_state: snapshot.meta.outbox_state,
-                    written_ranges: snapshot.finished_write.written_ranges,
-                    range_bytes: snapshot.finished_write.range_bytes,
+                    written_ranges: snapshot.finished_write.snapshot.written_ranges(),
                 }))
             }
             OutboxAnswer::Send => {
@@ -1537,6 +1534,9 @@ impl SessionFolder {
             .state_lease
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
+        if lease.is_none() {
+            return Ok(());
+        }
         self.shared.flush_spool_into_outbox()?;
         self.stop_open_handles();
         let result = self.shared.remove_mounted_state();
@@ -1559,6 +1559,9 @@ impl SessionFolder {
             .state_lease
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
+        if lease.is_none() {
+            return Ok(false);
+        }
         self.shared.flush_spool_into_outbox()?;
         self.stop_open_handles();
         let result = self.shared.remove_mounted_state();
@@ -2441,89 +2444,32 @@ fn send_one_outbox_entry(
             )?;
             return Ok(());
         }
-        let mut desk_range_bytes = Vec::with_capacity(snapshot.finished_write.range_bytes.len());
-        let mut is_same_content = true;
-        for written_range in &snapshot.finished_write.written_ranges {
-            let range_start = desk_range_bytes.len();
-            let range_bytes = loop {
-                if shared.is_closed.load(Ordering::SeqCst) {
-                    return Err(SessionFolderError::Unreachable);
-                }
-                if let Some(grant_refusal) = shared.grant_refusal_error() {
-                    return Err(grant_refusal);
-                }
-                let LiveConnection {
-                    connection,
-                    connection_generation,
-                } = shared.ensure_live_connection(call_start)?;
-                let started = lock(&shared.kept_entries).read_stamp();
-                let mut range_bytes = Vec::new();
-                let answer = connection.read_byte_range_until(
-                    &path_names,
-                    written_range.start_offset_byte_count,
-                    written_range.byte_count,
-                    &mut range_bytes,
-                    Some(call_start + UNREACHABLE_READ_WAIT_DURATION),
-                );
-                if !lock(&shared.kept_entries).can_apply(
-                    &path_names,
-                    connection_generation,
-                    started,
-                ) {
-                    continue;
-                }
-                match answer {
-                    Ok(range_answer) => {
-                        if range_answer.head_file_version != desk_attributes.file_version
-                            || range_answer.trailer_file_version != desk_attributes.file_version
-                            || range_answer.byte_count_read != written_range.byte_count
-                            || range_bytes.len() as u64 != written_range.byte_count
-                        {
-                            set_outbox_entry_state_if_revision(
-                                shared,
-                                entry_number,
-                                snapshot.revision,
-                                OutboxEntryState::ChangedOnDesk,
-                            )?;
-                            return Ok(());
-                        }
-                        break range_bytes;
-                    }
-                    Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
-                        set_outbox_entry_state_if_revision(
-                            shared,
-                            entry_number,
-                            snapshot.revision,
-                            OutboxEntryState::GoneFromDesk,
-                        )?;
-                        return Ok(());
-                    }
-                    Err(call_error) => {
-                        if let Some(session_error) =
-                            shared.handle_call_error(call_error, connection_generation, &connection)
-                        {
-                            return Err(session_error);
-                        }
-                    }
-                }
-            };
-            desk_range_bytes.extend_from_slice(&range_bytes);
-            let range_byte_count = written_range.byte_count as usize;
-            if desk_range_bytes[range_start..range_start + range_byte_count]
-                != snapshot.finished_write.range_bytes[range_start..range_start + range_byte_count]
-            {
-                is_same_content = false;
-                break;
+        match compare_rebased_write_content(
+            shared,
+            &snapshot,
+            &path_names,
+            &desk_attributes,
+            call_start,
+        )? {
+            ContentCompareOutcome::SameContent => {}
+            ContentCompareOutcome::ChangedOnDesk => {
+                set_outbox_entry_state_if_revision(
+                    shared,
+                    entry_number,
+                    snapshot.revision,
+                    OutboxEntryState::ChangedOnDesk,
+                )?;
+                return Ok(());
             }
-        }
-        if !is_same_content {
-            set_outbox_entry_state_if_revision(
-                shared,
-                entry_number,
-                snapshot.revision,
-                OutboxEntryState::ChangedOnDesk,
-            )?;
-            return Ok(());
+            ContentCompareOutcome::GoneFromDesk => {
+                set_outbox_entry_state_if_revision(
+                    shared,
+                    entry_number,
+                    snapshot.revision,
+                    OutboxEntryState::GoneFromDesk,
+                )?;
+                return Ok(());
+            }
         }
         shared
             .spool
@@ -2546,17 +2492,51 @@ fn send_one_outbox_entry(
             .map_err(outbox_error_to_session)?;
         return Ok(());
     }
+    let wire_ranges = build_send_wire_ranges(
+        &snapshot.finished_write.snapshot,
+        snapshot.finished_write.base_file_length_bytes,
+    )?;
+    let wire_written_ranges: Vec<WrittenRange> = wire_ranges
+        .iter()
+        .map(|wire_range| WrittenRange {
+            start_offset_byte_count: wire_range.start_offset_byte_count,
+            byte_count: wire_range.byte_count,
+        })
+        .collect();
     let LiveConnection {
         connection,
         connection_generation,
     } = shared.ensure_live_connection(call_start)?;
-    match connection.write_session_file(
+    let mut wire_range_index = 0usize;
+    let mut wire_range_progress = 0u64;
+    let write_result = connection.write_session_file_streamed(
         &path_names,
         &send_base_version,
         snapshot.finished_write.file_length_bytes,
-        &snapshot.finished_write.written_ranges,
-        &snapshot.finished_write.range_bytes,
-    ) {
+        &wire_written_ranges,
+        |output| {
+            while wire_range_index < wire_ranges.len() {
+                let wire_range = &wire_ranges[wire_range_index];
+                if wire_range_progress >= wire_range.byte_count {
+                    wire_range_index += 1;
+                    wire_range_progress = 0;
+                    continue;
+                }
+                let remaining_byte_count = wire_range.byte_count - wire_range_progress;
+                let fill_byte_count = (output.len() as u64).min(remaining_byte_count) as usize;
+                snapshot.finished_write.snapshot.read_range_chunk(
+                    &snapshot.finished_write.data_file,
+                    wire_range,
+                    wire_range_progress,
+                    &mut output[..fill_byte_count],
+                )?;
+                wire_range_progress += fill_byte_count as u64;
+                return Ok(fill_byte_count);
+            }
+            Ok(0)
+        },
+    );
+    match write_result {
         Ok(new_version) => {
             lock(&shared.kept_entries).mark_attributes_unknown(&path_names);
             shared
@@ -2582,7 +2562,9 @@ fn send_one_outbox_entry(
             }
             Ok(())
         }
-        Err(FileServiceCallError::Refused(FileServiceRefusal::Changed)) => {
+        Err(FileServiceStreamWriteError::Call(FileServiceCallError::Refused(
+            FileServiceRefusal::Changed,
+        ))) => {
             set_outbox_entry_state_if_revision(
                 shared,
                 entry_number,
@@ -2591,7 +2573,9 @@ fn send_one_outbox_entry(
             )?;
             Ok(())
         }
-        Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
+        Err(FileServiceStreamWriteError::Call(FileServiceCallError::Refused(
+            FileServiceRefusal::NotFound,
+        ))) => {
             set_outbox_entry_state_if_revision(
                 shared,
                 entry_number,
@@ -2600,7 +2584,9 @@ fn send_one_outbox_entry(
             )?;
             Ok(())
         }
-        Err(FileServiceCallError::Refused(file_service_refusal)) => {
+        Err(FileServiceStreamWriteError::Call(FileServiceCallError::Refused(
+            file_service_refusal,
+        ))) => {
             let reason_text = refusal_reason_text(file_service_refusal);
             set_outbox_entry_state_if_revision(
                 shared,
@@ -2610,7 +2596,7 @@ fn send_one_outbox_entry(
             )?;
             Ok(())
         }
-        Err(call_error) => {
+        Err(FileServiceStreamWriteError::Call(call_error)) => {
             if let Some(session_error) =
                 shared.handle_call_error(call_error, connection_generation, &connection)
             {
@@ -2618,5 +2604,156 @@ fn send_one_outbox_entry(
             }
             Ok(())
         }
+        Err(FileServiceStreamWriteError::BodyRead(body_error)) => {
+            Err(SessionFolderError::StateFolder(body_error))
+        }
     }
+}
+
+/// One 1 MiB chunk of desk bytes read while comparing a rebased write.
+const DESK_COMPARE_CHUNK_BYTE_COUNT: u64 = 1024 * 1024;
+
+/// How a rebased write's dirty bytes compare with desk's current file.
+enum ContentCompareOutcome {
+    /// Desk's current bytes equal every dirty byte of the write.
+    SameContent,
+    /// Desk's current bytes differ from the write or its shape changed.
+    ChangedOnDesk,
+    /// Desk's file no longer exists.
+    GoneFromDesk,
+}
+
+/// Build the wire ranges of a write. Zero ranges below the old file
+/// length are sent as zeros; zero ranges at or past the old length
+/// are omitted because the final file length extends them with zeros.
+fn build_send_wire_ranges(
+    snapshot: &LogSnapshot,
+    base_file_length_bytes: u64,
+) -> Result<Vec<SnapshotRange>, SessionFolderError> {
+    let mut wire_ranges = Vec::new();
+    for dirty_range in &snapshot.ranges {
+        if dirty_range.byte_count == 0 {
+            continue;
+        }
+        let range_end = dirty_range
+            .start_offset_byte_count
+            .checked_add(dirty_range.byte_count)
+            .ok_or_else(|| {
+                SessionFolderError::StateFolder(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the outbox range end overflows",
+                ))
+            })?;
+        if dirty_range.data_offset_in_log.is_some() {
+            wire_ranges.push(dirty_range.clone());
+            continue;
+        }
+        let clipped_end = range_end.min(base_file_length_bytes);
+        if clipped_end > dirty_range.start_offset_byte_count {
+            wire_ranges.push(SnapshotRange {
+                start_offset_byte_count: dirty_range.start_offset_byte_count,
+                byte_count: clipped_end - dirty_range.start_offset_byte_count,
+                data_offset_in_log: None,
+            });
+        }
+    }
+    Ok(wire_ranges)
+}
+
+/// Compare every dirty byte of a write with desk's current file in
+/// bounded chunks.
+fn compare_rebased_write_content(
+    shared: &Arc<SharedSessionFolder>,
+    snapshot: &outbox::OutboxSnapshot,
+    path_names: &[String],
+    desk_attributes: &FileServiceAttributes,
+    call_start: Instant,
+) -> Result<ContentCompareOutcome, SessionFolderError> {
+    let finished_write = &snapshot.finished_write;
+    let mut desk_range_bytes: Vec<u8> = Vec::new();
+    let mut local_range_bytes: Vec<u8> = Vec::new();
+    for dirty_range in &finished_write.snapshot.ranges {
+        let mut compared_byte_count = 0u64;
+        while compared_byte_count < dirty_range.byte_count {
+            if shared.is_closed.load(Ordering::SeqCst) {
+                return Err(SessionFolderError::Unreachable);
+            }
+            if let Some(grant_refusal) = shared.grant_refusal_error() {
+                return Err(grant_refusal);
+            }
+            if shared.is_past_deadline(call_start) {
+                return Err(SessionFolderError::Unreachable);
+            }
+            let chunk_byte_count =
+                DESK_COMPARE_CHUNK_BYTE_COUNT.min(dirty_range.byte_count - compared_byte_count);
+            let range_offset = dirty_range
+                .start_offset_byte_count
+                .checked_add(compared_byte_count)
+                .ok_or_else(|| {
+                    SessionFolderError::StateFolder(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the outbox range offset overflows",
+                    ))
+                })?;
+            let LiveConnection {
+                connection,
+                connection_generation,
+            } = shared.ensure_live_connection(call_start)?;
+            let started = lock(&shared.kept_entries).read_stamp();
+            desk_range_bytes.clear();
+            let answer = connection.read_byte_range_until(
+                path_names,
+                range_offset,
+                chunk_byte_count,
+                &mut desk_range_bytes,
+                Some(call_start + UNREACHABLE_READ_WAIT_DURATION),
+            );
+            if !lock(&shared.kept_entries).can_apply(path_names, connection_generation, started) {
+                continue;
+            }
+            match answer {
+                Ok(range_answer) => {
+                    if range_answer.head_file_version != desk_attributes.file_version
+                        || range_answer.trailer_file_version != desk_attributes.file_version
+                        || range_answer.byte_count_read != chunk_byte_count
+                        || desk_range_bytes.len() as u64 != chunk_byte_count
+                    {
+                        return Ok(ContentCompareOutcome::ChangedOnDesk);
+                    }
+                }
+                Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
+                    return Ok(ContentCompareOutcome::GoneFromDesk);
+                }
+                Err(call_error) => {
+                    if let Some(session_error) =
+                        shared.handle_call_error(call_error, connection_generation, &connection)
+                    {
+                        return Err(session_error);
+                    }
+                    continue;
+                }
+            }
+            let chunk_byte_count_usize = usize::try_from(chunk_byte_count).map_err(|_| {
+                SessionFolderError::StateFolder(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the outbox chunk is too large",
+                ))
+            })?;
+            local_range_bytes.resize(chunk_byte_count_usize, 0);
+            finished_write
+                .snapshot
+                .read_range_chunk(
+                    &finished_write.data_file,
+                    dirty_range,
+                    compared_byte_count,
+                    &mut local_range_bytes[..chunk_byte_count_usize],
+                )
+                .map_err(SessionFolderError::StateFolder)?;
+            if desk_range_bytes.as_slice() != &local_range_bytes[..chunk_byte_count_usize] {
+                return Ok(ContentCompareOutcome::ChangedOnDesk);
+            }
+            compared_byte_count += chunk_byte_count;
+        }
+    }
+    Ok(ContentCompareOutcome::SameContent)
 }

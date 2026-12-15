@@ -43,7 +43,7 @@ fn spool_write_truncate_overlay_and_snapshot() {
         .expect("the spool stands")
         .expect("the snapshot reads");
     assert_eq!(
-        finished_write.written_ranges,
+        finished_write.snapshot.written_ranges(),
         vec![
             WrittenRange {
                 start_offset_byte_count: 2,
@@ -55,7 +55,10 @@ fn spool_write_truncate_overlay_and_snapshot() {
             },
         ]
     );
-    assert_eq!(finished_write.range_bytes, b"abXY");
+    assert_eq!(
+        finished_write.range_bytes().expect("the source bytes read"),
+        b"abXY"
+    );
     assert_eq!(finished_write.file_length_bytes, 8);
 }
 
@@ -83,7 +86,12 @@ fn spool_survives_reopen_and_clear_removes_files() {
         })
         .expect("the drain finishes");
     assert_eq!(finished_writes.len(), 1);
-    assert_eq!(finished_writes[0].range_bytes, b"hello");
+    assert_eq!(
+        finished_writes[0]
+            .range_bytes()
+            .expect("the source bytes read"),
+        b"hello"
+    );
     assert!(spool.describe(&path_names).is_none());
     assert_eq!(
         std::fs::read_dir(temp_directory.path())
@@ -120,12 +128,15 @@ fn spool_rebase_after_save_drops_sent_writes_and_keeps_newer_ones() {
         .expect("the spool stands")
         .expect("the snapshot reads");
     assert_eq!(
-        finished_write.written_ranges,
+        finished_write.snapshot.written_ranges(),
         vec![WrittenRange {
             start_offset_byte_count: 6,
             byte_count: 3,
         }]
     );
-    assert_eq!(finished_write.range_bytes, b"new");
+    assert_eq!(
+        finished_write.range_bytes().expect("the source bytes read"),
+        b"new"
+    );
     assert_eq!(finished_write.base_version, "version-2");
 }

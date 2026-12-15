@@ -3,28 +3,34 @@
 //! held on the viewer's disk until a sync moves it to the outbox.
 
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use koshi_ipc::file_service::WrittenRange;
 use serde::{Deserialize, Serialize};
 
-use super::write_log::{WriteLog, WriteLogError};
+use super::write_log::{LogSnapshot, WriteLog, WriteLogError};
 
 const PATH_GUARD_SHARD_COUNT: usize = 64;
 
 /// One finished write: the full ranges relative to `base_version` and
-/// the bytes for those ranges in offset order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// where their bytes stand in the spooled log file.
+#[derive(Debug)]
 pub(crate) struct FinishedWrite {
     pub path_names: Vec<String>,
     pub base_version: String,
     pub base_file_length_bytes: u64,
     pub file_length_bytes: u64,
-    pub written_ranges: Vec<WrittenRange>,
-    pub range_bytes: Vec<u8>,
+    pub snapshot: LogSnapshot,
+    pub data_file: File,
+}
+
+impl FinishedWrite {
+    #[cfg(test)]
+    pub(crate) fn range_bytes(&self) -> io::Result<Vec<u8>> {
+        self.snapshot.materialize_range_bytes(&self.data_file)
+    }
 }
 
 /// Why finishing one spooled path failed.
@@ -302,10 +308,12 @@ impl Spool {
             .log
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let log_end_offset = log.log_end_offset();
+        let mut snapshot = log.snapshot();
         let file_length_bytes = log.effective_file_length(meta.base_file_length_bytes);
-        let (written_ranges, range_bytes) = match log.snapshot_ranges_and_bytes() {
-            Ok(snapshot) => snapshot,
+        snapshot.file_length_bytes = file_length_bytes;
+        let log_end_offset = snapshot.log_end_offset;
+        let data_file = match log.try_clone_data_file() {
+            Ok(data_file) => data_file,
             Err(io_error) => return Some(Err(io_error)),
         };
         Some(Ok((
@@ -314,8 +322,8 @@ impl Spool {
                 base_version: meta.base_version,
                 base_file_length_bytes: meta.base_file_length_bytes,
                 file_length_bytes,
-                written_ranges,
-                range_bytes,
+                snapshot,
+                data_file,
             },
             log_end_offset,
         )))
