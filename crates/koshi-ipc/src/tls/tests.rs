@@ -548,9 +548,26 @@ fn addresses_are_dialled_with_the_two_families_taking_turns() {
 }
 
 #[test]
+fn expired_hostname_dial_stops_before_the_system_lookup() {
+    let server_address = "host.invalid:1";
+    let failure = connect_tls_stream(
+        server_address,
+        UNMATCHED_CERTIFICATE_FINGERPRINT,
+        Duration::ZERO,
+    )
+    .expect_err("the deadline has passed");
+    let IpcError::ConnectTimedOut {
+        server_address: target,
+    } = failure
+    else {
+        panic!("the expired dial attempted a lookup: {failure:?}");
+    };
+    assert_eq!(target, server_address);
+}
+
+#[test]
 fn a_dial_with_no_time_left_times_out_before_it_connects() {
-    // A zero timeout leaves no time after the name lookup. The dial ends
-    // before it opens a socket, and no bytes reach the address.
+    // A zero timeout ends the dial before it opens a socket.
     let server_address = "127.0.0.1:1";
 
     let ipc_error = connect_tls_stream(

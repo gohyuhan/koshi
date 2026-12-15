@@ -74,12 +74,9 @@ fn cache_bytes_on_disk_never_pass_limit_while_reading_3_mib_through_1_mib_cache(
                     .len()
             })
             .sum();
-        // Block bytes plus five header bytes at most per file stay
-        // within one extra block of newline-free headers; the payload
-        // total is the bounded quantity D6 names.
-        assert!(folder_byte_total <= ONE_MIB_BYTE_COUNT + 4096);
+        assert!(folder_byte_total <= ONE_MIB_BYTE_COUNT);
     }
-    // The newest four blocks stand; the oldest read back as misses.
+    // The newest three blocks stand; the oldest read back as misses.
     assert_eq!(
         test_cache
             .cache
@@ -195,7 +192,7 @@ fn block_read_with_wrong_expected_length_is_a_miss_and_file_is_deleted() {
 
 #[test]
 fn least_recently_read_block_leaves_first() {
-    let test_cache = open_test_cache(512 * 1024);
+    let test_cache = open_test_cache(513 * 1024);
     let path_names = vec!["a.txt".to_string()];
     test_cache
         .cache
@@ -253,7 +250,7 @@ fn reopened_cache_finds_blocks_by_path_and_version() {
         reopened_cache.read_block(&["dir/a.txt".to_string()], "v7", 3, 32),
         Some(block_bytes(0x69, 32))
     );
-    assert_eq!(index_byte_total(&reopened_cache), 32);
+    assert_eq!(index_byte_total(&reopened_cache), MIN_BLOCK_COST_BYTES);
 }
 
 #[test]
@@ -332,11 +329,7 @@ fn concurrent_puts_never_pass_the_byte_limit() {
         "indexed bytes are {indexed_byte_count}"
     );
     let file_names = file_names_in(&test_cache.cache_folder_path);
-    assert_eq!(
-        indexed_byte_count,
-        file_names.len() as u64 * 256 * 1024,
-        "every indexed byte stands in one block file"
-    );
+    assert_eq!(file_names.len(), 3);
     let on_disk_byte_count: u64 = file_names
         .iter()
         .map(|file_name| {
@@ -345,5 +338,45 @@ fn concurrent_puts_never_pass_the_byte_limit() {
                 .len()
         })
         .sum();
-    assert!(on_disk_byte_count <= ONE_MIB_BYTE_COUNT + file_names.len() as u64 * 4096);
+    assert_eq!(on_disk_byte_count, indexed_byte_count);
+}
+
+#[test]
+fn recovery_drops_partial_duplicate_and_oversized_headers() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    let path = &test_cache.cache_folder_path;
+    test_cache.cache.put_block(&[], "v1", 0, b"abc").unwrap();
+    let file = path.join(&file_names_in(path)[0]);
+    fs::copy(&file, path.join("other.bin")).unwrap();
+    fs::copy(&file, path.join("partial.bin.new")).unwrap();
+    fs::write(path.join("broken.bin"), u32::MAX.to_be_bytes()).unwrap();
+    let recovered = RangeCache::open(path, ONE_MIB_BYTE_COUNT).unwrap();
+    assert_eq!(recovered.read_block(&[], "v1", 0, 3), Some(b"abc".to_vec()));
+    assert_eq!(index_byte_total(&recovered), MIN_BLOCK_COST_BYTES);
+    assert_eq!(file_names_in(path).len(), 1);
+}
+
+#[test]
+fn tiny_files_consume_space_and_subtree_removal_preserves_siblings() {
+    let test_cache = open_test_cache(2 * MIN_BLOCK_COST_BYTES);
+    let cache = &test_cache.cache;
+    for name in ["old", "a", "ab"] {
+        cache
+            .put_block(&[name.into(), "file".into()], "v1", 0, b"x")
+            .unwrap();
+    }
+    assert_eq!(index_byte_total(cache), 2 * MIN_BLOCK_COST_BYTES);
+    cache.delete_path_blocks(&["a".into()]);
+    assert_eq!(
+        cache.read_block(&["old".into(), "file".into()], "v1", 0, 1),
+        None
+    );
+    assert_eq!(
+        cache.read_block(&["a".into(), "file".into()], "v1", 0, 1),
+        None
+    );
+    assert_eq!(
+        cache.read_block(&["ab".into(), "file".into()], "v1", 0, 1),
+        Some(b"x".to_vec())
+    );
 }

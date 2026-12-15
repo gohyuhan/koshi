@@ -433,7 +433,7 @@ pub enum RemoteServerFrame {
 /// `expected_certificate_fingerprint` is the fingerprint the server's certificate must have.
 /// `hello_frame` is written only after the server presented that certificate.
 ///
-/// `connection_timeout` bounds everything after the name lookup: the connect, the TLS
+/// `connection_timeout` bounds the name lookup, the connect, the TLS
 /// handshake, the Hello and the answer share one deadline. A server that
 /// sends its answer one byte at a time is cut off at that deadline.
 ///

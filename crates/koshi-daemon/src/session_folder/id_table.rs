@@ -177,6 +177,17 @@ impl IdTable {
             }
         }
         table.insert_root_if_absent();
+        // A rewrite lists children first. Appended assignments can follow their parents.
+        let mut promoted = Vec::new();
+        for (&stamp, &entry_id) in &table.entry_id_by_use_stamp {
+            let parent_id = table.record_by_entry_id[&entry_id].parent_entry_id;
+            if table.use_stamp_by_entry_id[&parent_id] < stamp {
+                promoted.push(parent_id);
+            }
+        }
+        for parent_id in promoted {
+            table.touch_entry(parent_id);
+        }
         Ok(table)
     }
 
@@ -215,7 +226,7 @@ impl IdTable {
                     && parent_entry_id == ROOT_ENTRY_ID
                     && entry_name.is_empty();
                 if !is_root_line
-                    && (entry_id == ROOT_ENTRY_ID
+                    && (entry_id <= ROOT_ENTRY_ID
                         || validate_path_names(&[entry_name.to_string()], false).is_err())
                 {
                     return ReplayOutcome::Malformed { line_number };
@@ -235,7 +246,7 @@ impl IdTable {
                 let Some(left_entry_id) = line_object["left_entry_id"].as_u64() else {
                     return ReplayOutcome::Malformed { line_number };
                 };
-                if self.remove_record(left_entry_id).is_none() {
+                if left_entry_id == ROOT_ENTRY_ID || self.remove_record(left_entry_id).is_none() {
                     return ReplayOutcome::Malformed { line_number };
                 }
                 continue;
@@ -395,6 +406,11 @@ impl IdTable {
             .copied()
     }
 
+    /// Validate the parent and counter before a new assignment.
+    pub(crate) fn can_assign(&self, parent_entry_id: u64) -> bool {
+        self.record_by_entry_id.contains_key(&parent_entry_id) && self.next_entry_id < u64::MAX
+    }
+
     /// Assign the id of (`parent_entry_id`, `entry_name`): the
     /// standing id when the pair holds one, else a fresh id from the
     /// counter, evicting the longest-unused leaf first when the
@@ -406,6 +422,7 @@ impl IdTable {
             return standing_entry_id;
         }
         while self.record_by_entry_id.len() >= MAX_ENTRY_ID_COUNT {
+            self.touch_entry(parent_entry_id);
             let Some(least_recently_used_leaf_id) = self.least_recently_used_leaf_id() else {
                 break;
             };
@@ -526,6 +543,7 @@ pub(crate) fn write_rewritten_ids_file(ids_file_path: &Path, file_text: &str) ->
         }
         let mut new_ids_file = new_ids_options.open(&new_ids_file_path)?;
         new_ids_file.write_all(file_text.as_bytes())?;
+        new_ids_file.sync_all()?;
     }
     std::fs::rename(&new_ids_file_path, ids_file_path)
 }

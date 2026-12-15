@@ -398,7 +398,7 @@ fn router_gone_unheld_range_read_answers_unreachable_after_ten_seconds() {
 }
 
 #[test]
-fn router_gone_held_watched_attributes_answer_at_once() {
+fn router_gone_held_watched_attributes_are_not_served_as_current() {
     let mut test_session = start_session_folder_test_session();
     let (subject_folder, _subject_name) = make_subject_folder(&test_session);
     write_file(&subject_folder.join("notes.txt"), b"hello notes");
@@ -410,17 +410,23 @@ fn router_gone_held_watched_attributes_answer_at_once() {
     let found_notes = folder
         .lookup_entry(subject_entry_id, "notes.txt")
         .expect("the notes file looks up");
-    let held_attributes = found_notes.attributes.clone();
-    assert_eq!(held_attributes.file_length_bytes, 11);
-    assert_eq!(held_attributes.entry_kind, FileEntryKind::RegularFile);
     test_session.end_router();
-    let call_start = Instant::now();
-    let answered_attributes = folder
-        .read_entry_attributes(found_notes.entry_id)
-        .expect("the held attributes answer");
-    let elapsed = call_start.elapsed();
-    assert_eq!(answered_attributes, held_attributes);
-    assert!(elapsed < Duration::from_secs(2), "elapsed is {elapsed:?}");
+    let wait_started = Instant::now();
+    loop {
+        let call_start = Instant::now();
+        let outcome = folder.read_entry_attributes(found_notes.entry_id);
+        if matches!(outcome, Err(SessionFolderError::Unreachable)) {
+            let elapsed = call_start.elapsed();
+            assert!(elapsed >= Duration::from_secs(10), "elapsed is {elapsed:?}");
+            assert!(elapsed < Duration::from_secs(13), "elapsed is {elapsed:?}");
+            break;
+        }
+        assert_eq!(outcome.unwrap(), found_notes.attributes);
+        assert!(
+            wait_started.elapsed() < Duration::from_secs(5),
+            "watch loss was never seen"
+        );
+    }
     folder.close();
 }
 
@@ -472,18 +478,34 @@ fn revoked_grant_answers_grant_refused_without_another_dial() {
     folder.close();
 }
 
+fn try_create_file_symlink(target: &str, link_path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link_path).expect("the symlink makes");
+        true
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_file(target, link_path) {
+            Ok(()) => true,
+            Err(symlink_error) if symlink_error.raw_os_error() == Some(1314) => {
+                eprintln!("skipping the symlink case: SeCreateSymbolicLinkPrivilege is not held");
+                false
+            }
+            Err(symlink_error) => panic!("the symlink makes: {symlink_error}"),
+        }
+    }
+}
+
 #[test]
 fn read_link_and_range_of_a_file_answer_over_tls() {
     let test_session = start_session_folder_test_session();
     let (subject_folder, _subject_name) = make_subject_folder(&test_session);
     let file_path = subject_folder.join("notes.txt");
     write_file(&file_path, b"hello notes");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("notes.txt", subject_folder.join("link.txt"))
-        .expect("the symlink makes");
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_file("notes.txt", subject_folder.join("link.txt"))
-        .expect("the symlink makes");
+    if !try_create_file_symlink("notes.txt", &subject_folder.join("link.txt")) {
+        return;
+    }
     let folder = test_session.open_session_folder();
     let subject_entry_id = lookup_subject_entry(&folder, &subject_folder);
     let notes_entry_id = folder
@@ -519,7 +541,7 @@ fn read_link_and_range_of_a_file_answer_over_tls() {
 }
 
 #[test]
-fn torn_middle_run_returns_full_requested_byte_count_with_remaining_blocks_fetched() {
+fn unwatched_range_read_returns_only_the_new_version_across_cached_blocks() {
     let test_session = start_session_folder_test_session();
     let (subject_folder, _subject_name) = make_subject_folder(&test_session);
     let file_path = subject_folder.join("notes.bin");
@@ -541,9 +563,7 @@ fn torn_middle_run_returns_full_requested_byte_count_with_remaining_blocks_fetch
         .lookup_entry(subject_entry_id, "notes.bin")
         .expect("the notes file looks up")
         .entry_id;
-    // Cache blocks zero and two under the first version. No
-    // listing of the subject folder happens, so no watch stands
-    // and the kept attributes stay at the first version.
+    // Cache blocks zero and two without a watch.
     let mut block_zero_bytes: Vec<u8> = Vec::new();
     folder
         .read_file_range(
@@ -566,9 +586,6 @@ fn torn_middle_run_returns_full_requested_byte_count_with_remaining_blocks_fetch
         .expect("block two reads");
     assert_eq!(block_two_bytes.len(), block_byte_count);
     assert!(block_two_bytes.iter().all(|byte| *byte == 0xA2));
-    // Desk changes every block. The middle block fetch now tears
-    // against the kept version; the read must still return the
-    // full requested count, with later blocks fetched from desk.
     write_file(&file_path, &patterned_file(0xB0));
     let mut full_bytes: Vec<u8> = Vec::new();
     folder
@@ -579,18 +596,7 @@ fn torn_middle_run_returns_full_requested_byte_count_with_remaining_blocks_fetch
             &mut full_bytes,
         )
         .expect("the full read answers");
-    assert_eq!(full_bytes.len(), 3 * block_byte_count);
-    assert!(full_bytes[..block_byte_count]
-        .iter()
-        .all(|byte| *byte == 0xA0));
-    assert!(full_bytes[block_byte_count..2 * block_byte_count]
-        .iter()
-        .all(|byte| *byte == 0xB1));
-    assert!(full_bytes[2 * block_byte_count..]
-        .iter()
-        .all(|byte| *byte == 0xB2));
-    // Nothing of the torn read was cached: a second full read
-    // asks desk and returns the new version whole.
+    assert_eq!(full_bytes, patterned_file(0xB0));
     let mut second_bytes: Vec<u8> = Vec::new();
     folder
         .read_file_range(
@@ -600,15 +606,6 @@ fn torn_middle_run_returns_full_requested_byte_count_with_remaining_blocks_fetch
             &mut second_bytes,
         )
         .expect("the second full read answers");
-    assert_eq!(second_bytes.len(), 3 * block_byte_count);
-    assert!(second_bytes[..block_byte_count]
-        .iter()
-        .all(|byte| *byte == 0xB0));
-    assert!(second_bytes[block_byte_count..2 * block_byte_count]
-        .iter()
-        .all(|byte| *byte == 0xB1));
-    assert!(second_bytes[2 * block_byte_count..]
-        .iter()
-        .all(|byte| *byte == 0xB2));
+    assert_eq!(second_bytes, full_bytes);
     folder.close();
 }

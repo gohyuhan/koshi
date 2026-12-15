@@ -15,17 +15,17 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use koshi_ipc::error::IpcError;
 use koshi_ipc::file_service::{
-    read_file_service_record, write_file_service_record, CreatedLinkTarget, FileServiceAnswer,
-    FileServiceAttributes, FileServiceCall, FileServiceEntry, FileServiceRefusal, WrittenRange,
-    MAX_RUNNING_CALL_COUNT,
+    read_file_service_record, validate_path_names, write_file_service_record, CreatedLinkTarget,
+    FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
+    FileServiceRefusal, WrittenRange, MAX_FOLDER_ENTRIES_PER_RECORD, MAX_RUNNING_CALL_COUNT,
+    MAX_SUBTREE_ENTRY_COUNT,
 };
 use koshi_ipc::forward_stream::{
-    split_stream_socket, ForwardControlFrame, ForwardStreamEngine, ForwardStreamRole,
-    StreamOpenRefusal, StreamSocket,
+    split_stream_socket, ForwardStreamEngine, ForwardStreamRole, StreamOpenRefusal, StreamSocket,
 };
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_wire::{
@@ -38,8 +38,11 @@ use crate::remote_client::DIAL_TIMEOUT_DURATION;
 #[cfg(test)]
 mod tests;
 
-/// How long one client-side call read waits for its next bytes: 10 seconds.
-const CALL_READ_TIMEOUT_DURATION: Duration = Duration::from_secs(10);
+/// The default budget for one call, including the wait for a slot.
+const CALL_TIMEOUT_DURATION: Duration = Duration::from_secs(10);
+/// Limits over all records in one listing answer.
+const MAX_LISTING_BYTE_COUNT: u64 = 64 * 1024 * 1024;
+const MAX_LISTING_NAME_COUNT: usize = 200_000;
 
 /// How a file service dial ended without a connection.
 #[derive(Debug)]
@@ -96,7 +99,7 @@ pub enum FileServiceCallError {
     Refused(FileServiceRefusal),
     /// The connection ended before the answer completed.
     ConnectionEnded,
-    /// One read of the answer waited past its timeout.
+    /// The wait for a slot or a socket operation reached its deadline.
     CallTimedOut,
     /// The connection already holds its stream limit.
     StreamLimitReached,
@@ -115,7 +118,9 @@ impl fmt::Display for FileServiceCallError {
             FileServiceCallError::ConnectionEnded => {
                 write!(formatter, "the file service connection ended")
             }
-            FileServiceCallError::CallTimedOut => write!(formatter, "the call read timed out"),
+            FileServiceCallError::CallTimedOut => {
+                write!(formatter, "the file service call timed out")
+            }
             FileServiceCallError::StreamLimitReached => {
                 write!(
                     formatter,
@@ -196,25 +201,33 @@ impl RunningCallSlots {
         }
     }
 
-    fn acquire(self: &Arc<RunningCallSlots>) -> Option<RunningCallSlotGuard> {
+    fn acquire(
+        self: &Arc<RunningCallSlots>,
+        deadline: Instant,
+    ) -> Result<RunningCallSlotGuard, FileServiceCallError> {
         let mut running_call_state = self
             .running_call_state
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner());
         loop {
             if running_call_state.is_closed {
-                return None;
+                return Err(FileServiceCallError::ConnectionEnded);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(FileServiceCallError::CallTimedOut);
             }
             if running_call_state.running_call_count < MAX_RUNNING_CALL_COUNT {
                 running_call_state.running_call_count += 1;
-                return Some(RunningCallSlotGuard {
+                return Ok(RunningCallSlotGuard {
                     slots: Arc::clone(self),
                 });
             }
             running_call_state = self
                 .changed
-                .wait(running_call_state)
-                .unwrap_or_else(|poison_error| poison_error.into_inner());
+                .wait_timeout(running_call_state, remaining)
+                .unwrap_or_else(|poison_error| poison_error.into_inner())
+                .0;
         }
     }
 
@@ -248,7 +261,6 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
     #[cfg(unix)]
     {
         let (first_end, second_end) = std::os::unix::net::UnixStream::pair()?;
-        second_end.set_read_timeout(Some(CALL_READ_TIMEOUT_DURATION))?;
         Ok((
             StreamSocket::from_unix_stream(first_end),
             StreamSocket::from_unix_stream(second_end),
@@ -259,7 +271,6 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let listener_address = listener.local_addr()?;
         let client_end = std::net::TcpStream::connect(listener_address)?;
-        client_end.set_read_timeout(Some(CALL_READ_TIMEOUT_DURATION))?;
         let write_end_address = client_end.local_addr()?;
         let server_end = loop {
             let (accepted_stream, peer_address) = listener.accept()?;
@@ -284,12 +295,30 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
 /// One open call: its client socket end and its running-call slot.
 struct CallStreamSocket {
     socket: StreamSocket,
+    deadline: Option<Instant>,
     _slot_guard: RunningCallSlotGuard,
+}
+
+impl CallStreamSocket {
+    fn step_deadline(&self) -> Instant {
+        self.deadline
+            .unwrap_or_else(|| Instant::now() + CALL_TIMEOUT_DURATION)
+    }
 }
 
 impl Read for CallStreamSocket {
     fn read(&mut self, read_buffer: &mut [u8]) -> io::Result<usize> {
-        self.socket.read(read_buffer)
+        self.socket.read_before(read_buffer, self.step_deadline())
+    }
+}
+
+impl Write for CallStreamSocket {
+    fn write(&mut self, call_bytes: &[u8]) -> io::Result<usize> {
+        self.socket.write_before(call_bytes, self.step_deadline())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
     }
 }
 
@@ -325,6 +354,24 @@ pub fn dial_file_service_connection(
     expected_certificate_fingerprint: &str,
     connection_token: &ConnectionToken,
 ) -> Result<FileServiceConnection, FileServiceDialError> {
+    dial_file_service_connection_until(
+        server_address,
+        expected_certificate_fingerprint,
+        connection_token,
+        Instant::now() + DIAL_TIMEOUT_DURATION,
+    )
+}
+
+/// Dial and admit the file service link within the caller's deadline.
+///
+/// # Errors
+/// Returns the same errors as [`dial_file_service_connection`].
+pub fn dial_file_service_connection_until(
+    server_address: &str,
+    expected_certificate_fingerprint: &str,
+    connection_token: &ConnectionToken,
+    deadline: Instant,
+) -> Result<FileServiceConnection, FileServiceDialError> {
     let hello_frame = RemoteClientFrame::FileServiceHello {
         minimum_remote_version: MIN_REMOTE_PROTOCOL_VERSION,
         maximum_remote_version: REMOTE_PROTOCOL_VERSION,
@@ -334,7 +381,7 @@ pub fn dial_file_service_connection(
         server_address,
         expected_certificate_fingerprint,
         &hello_frame,
-        DIAL_TIMEOUT_DURATION,
+        deadline.saturating_duration_since(Instant::now()),
         None,
         None,
         || {},
@@ -377,10 +424,35 @@ impl FileServiceConnection {
     /// its answer: refused, connection ended, timed out, stream
     /// limit, or a malformed answer.
     pub fn list_root_path_name_lists(&self) -> Result<Vec<Vec<String>>, FileServiceCallError> {
-        match self.run_simple_call(&FileServiceCall::ListRoots)? {
+        self.list_root_path_name_lists_until(Instant::now() + CALL_TIMEOUT_DURATION)
+    }
+
+    /// Run [`Self::list_root_path_name_lists`] within the caller's deadline.
+    ///
+    /// # Errors
+    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
+    pub fn list_root_path_name_lists_until(
+        &self,
+        deadline: Instant,
+    ) -> Result<Vec<Vec<String>>, FileServiceCallError> {
+        match self.run_simple_call(&FileServiceCall::ListRoots, deadline)? {
             FileServiceAnswer::Roots {
                 root_path_name_lists,
-            } => Ok(root_path_name_lists),
+            } => {
+                if root_path_name_lists.len() == 1 && root_path_name_lists[0].is_empty() {
+                    return Ok(root_path_name_lists);
+                }
+                let mut drives = std::collections::HashSet::new();
+                for root in &root_path_name_lists {
+                    let Ok(Some(letter)) = validate_path_names(root, true) else {
+                        return Err(malformed_answer("invalid drive root"));
+                    };
+                    if root.len() != 1 || !drives.insert(letter) {
+                        return Err(malformed_answer("invalid or repeated drive root"));
+                    }
+                }
+                Ok(root_path_name_lists)
+            }
             unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
         }
     }
@@ -394,9 +466,24 @@ impl FileServiceConnection {
         &self,
         path_names: &[String],
     ) -> Result<EntryAttributesAnswer, FileServiceCallError> {
-        match self.run_simple_call(&FileServiceCall::ReadAttributes {
-            path_names: path_names.to_vec(),
-        })? {
+        self.read_entry_attributes_until(path_names, Instant::now() + CALL_TIMEOUT_DURATION)
+    }
+
+    /// Run [`Self::read_entry_attributes`] within the caller's deadline.
+    ///
+    /// # Errors
+    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
+    pub fn read_entry_attributes_until(
+        &self,
+        path_names: &[String],
+        deadline: Instant,
+    ) -> Result<EntryAttributesAnswer, FileServiceCallError> {
+        match self.run_simple_call(
+            &FileServiceCall::ReadAttributes {
+                path_names: path_names.to_vec(),
+            },
+            deadline,
+        )? {
             FileServiceAnswer::Attributes {
                 entry_name,
                 attributes,
@@ -419,41 +506,25 @@ impl FileServiceConnection {
         &self,
         path_names: &[String],
     ) -> Result<Vec<ListedFolder>, FileServiceCallError> {
-        let mut call_stream = self.open_call_stream(&FileServiceCall::ListFolder {
-            path_names: path_names.to_vec(),
-        })?;
-        let mut listed_folders: Vec<ListedFolder> = Vec::new();
-        loop {
-            let answer: FileServiceAnswer = read_file_service_record(&mut call_stream)
-                .map_err(|read_error| call_read_error(&read_error))?;
-            match answer {
-                FileServiceAnswer::FolderEntries {
-                    folder_path_names,
-                    entries,
-                    unrepresentable_entry_names,
-                } => {
-                    let listed_folder =
-                        listed_folder_for_path(&mut listed_folders, folder_path_names);
-                    listed_folder.entries.extend(entries);
-                    listed_folder
-                        .unrepresentable_entry_names
-                        .extend(unrepresentable_entry_names);
-                }
-                FileServiceAnswer::FolderListed {
-                    folder_path_names,
-                    change_watch_number,
-                } => {
-                    let listed_folder =
-                        listed_folder_for_path(&mut listed_folders, folder_path_names);
-                    listed_folder.change_watch_number = change_watch_number;
-                }
-                FileServiceAnswer::ListingEnd => return Ok(listed_folders),
-                FileServiceAnswer::Refused { refusal } => {
-                    return Err(FileServiceCallError::Refused(refusal));
-                }
-                unexpected_answer => return Err(unexpected_answer_error(&unexpected_answer)),
-            }
-        }
+        self.list_folder_until(path_names, Instant::now() + CALL_TIMEOUT_DURATION)
+    }
+
+    /// Run [`Self::list_folder`] within the caller's deadline.
+    ///
+    /// # Errors
+    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
+    pub fn list_folder_until(
+        &self,
+        path_names: &[String],
+        deadline: Instant,
+    ) -> Result<Vec<ListedFolder>, FileServiceCallError> {
+        let call_stream = self.open_call_stream(
+            &FileServiceCall::ListFolder {
+                path_names: path_names.to_vec(),
+            },
+            deadline,
+        )?;
+        read_listing(call_stream, path_names)
     }
 
     /// Read one byte range of the file at `path_names`, writing the
@@ -472,50 +543,38 @@ impl FileServiceConnection {
         byte_count: u64,
         output_writer: &mut dyn Write,
     ) -> Result<FileRangeAnswer, FileServiceCallError> {
-        let mut call_stream = self.open_call_stream(&FileServiceCall::ReadRange {
-            path_names: path_names.to_vec(),
+        self.read_byte_range_until(
+            path_names,
             start_offset_byte_count,
             byte_count,
-        })?;
-        let head_answer: FileServiceAnswer = read_file_service_record(&mut call_stream)
-            .map_err(|read_error| call_read_error(&read_error))?;
-        let (head_file_version, announced_byte_count) = match head_answer {
-            FileServiceAnswer::RangeHead {
-                file_version,
-                byte_count: announced_byte_count,
-            } => (file_version, announced_byte_count),
-            FileServiceAnswer::Refused { refusal } => {
-                return Err(FileServiceCallError::Refused(refusal));
-            }
-            unexpected_answer => return Err(unexpected_answer_error(&unexpected_answer)),
-        };
-        let mut remaining_byte_count = announced_byte_count;
-        let mut transfer_buffer = [0u8; 64 * 1024];
-        while remaining_byte_count > 0 {
-            let wanted_byte_count =
-                usize::try_from(remaining_byte_count.min(transfer_buffer.len() as u64))
-                    .unwrap_or(transfer_buffer.len());
-            let read_byte_count = call_stream
-                .read(&mut transfer_buffer[..wanted_byte_count])
-                .map_err(|read_error| call_read_error(&read_error))?;
-            if read_byte_count == 0 {
-                return Err(FileServiceCallError::ConnectionEnded);
-            }
-            output_writer
-                .write_all(&transfer_buffer[..read_byte_count])
-                .map_err(|_| FileServiceCallError::ConnectionEnded)?;
-            remaining_byte_count -= read_byte_count as u64;
-        }
-        let trailer_answer: FileServiceAnswer = read_file_service_record(&mut call_stream)
-            .map_err(|read_error| call_read_error(&read_error))?;
-        match trailer_answer {
-            FileServiceAnswer::RangeTrailer { file_version } => Ok(FileRangeAnswer {
-                head_file_version,
-                trailer_file_version: file_version,
-                byte_count_read: announced_byte_count,
-            }),
-            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
-        }
+            output_writer,
+            None,
+        )
+    }
+
+    /// Run [`Self::read_byte_range`] within the caller's deadline.
+    /// With `None`, each read has a separate idle timeout.
+    ///
+    /// # Errors
+    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
+    pub fn read_byte_range_until(
+        &self,
+        path_names: &[String],
+        start_offset_byte_count: u64,
+        byte_count: u64,
+        output_writer: &mut dyn Write,
+        deadline: Option<Instant>,
+    ) -> Result<FileRangeAnswer, FileServiceCallError> {
+        let mut call_stream = self.open_call_stream(
+            &FileServiceCall::ReadRange {
+                path_names: path_names.to_vec(),
+                start_offset_byte_count,
+                byte_count,
+            },
+            deadline.unwrap_or_else(|| Instant::now() + CALL_TIMEOUT_DURATION),
+        )?;
+        call_stream.deadline = deadline;
+        read_range_answer(&mut call_stream, byte_count, output_writer)
     }
 
     /// Read the contained target names of the link at `path_names`.
@@ -529,9 +588,24 @@ impl FileServiceConnection {
         &self,
         path_names: &[String],
     ) -> Result<Option<Vec<String>>, FileServiceCallError> {
-        match self.run_simple_call(&FileServiceCall::ReadLink {
-            path_names: path_names.to_vec(),
-        })? {
+        self.read_link_target_names_until(path_names, Instant::now() + CALL_TIMEOUT_DURATION)
+    }
+
+    /// Run [`Self::read_link_target_names`] within the caller's deadline.
+    ///
+    /// # Errors
+    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
+    pub fn read_link_target_names_until(
+        &self,
+        path_names: &[String],
+        deadline: Instant,
+    ) -> Result<Option<Vec<String>>, FileServiceCallError> {
+        match self.run_simple_call(
+            &FileServiceCall::ReadLink {
+                path_names: path_names.to_vec(),
+            },
+            deadline,
+        )? {
             FileServiceAnswer::LinkTarget {
                 contained_link_target_names,
             } => Ok(contained_link_target_names),
@@ -555,16 +629,19 @@ impl FileServiceConnection {
         written_ranges: &[WrittenRange],
         range_bytes: &[u8],
     ) -> Result<String, FileServiceCallError> {
-        let mut call_stream = self.open_call_stream_raw(&FileServiceCall::WriteSessionFile {
-            path_names: path_names.to_vec(),
-            base_version: base_version.to_string(),
-            file_length_bytes,
-            written_ranges: written_ranges.to_vec(),
-        })?;
+        let mut call_stream = self.open_call_stream_raw(
+            &FileServiceCall::WriteSessionFile {
+                path_names: path_names.to_vec(),
+                base_version: base_version.to_string(),
+                file_length_bytes,
+                written_ranges: written_ranges.to_vec(),
+            },
+            Instant::now() + CALL_TIMEOUT_DURATION,
+        )?;
+        call_stream.deadline = None;
         call_stream
-            .socket
             .write_all(range_bytes)
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
+            .map_err(|write_error| call_read_error(&write_error))?;
         let _ = call_stream.socket.shutdown_write();
         let answer: FileServiceAnswer = read_file_service_record(&mut call_stream)
             .map_err(|read_error| call_read_error(&read_error))?;
@@ -633,10 +710,13 @@ impl FileServiceConnection {
         path_names: &[String],
         deleted_version: &str,
     ) -> Result<(), FileServiceCallError> {
-        match self.run_simple_call(&FileServiceCall::Delete {
-            path_names: path_names.to_vec(),
-            deleted_version: deleted_version.to_string(),
-        })? {
+        match self.run_simple_call(
+            &FileServiceCall::Delete {
+                path_names: path_names.to_vec(),
+                deleted_version: deleted_version.to_string(),
+            },
+            Instant::now() + CALL_TIMEOUT_DURATION,
+        )? {
             FileServiceAnswer::Deleted => Ok(()),
             unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
         }
@@ -698,14 +778,9 @@ impl FileServiceConnection {
         &self.engine
     }
 
-    /// End the connection: wake every gated call, send the goodbye
-    /// frame, wait for the control queue to empty, then close every
-    /// stream.
+    /// Wake all callers and close the link without waiting for the peer.
     pub fn close(&self) {
         self.running_call_slots.close();
-        self.engine
-            .enqueue_control_frame(ForwardControlFrame::Goodbye);
-        self.engine.wait_until_control_queue_empty();
         self.engine.close_all();
     }
 
@@ -713,7 +788,7 @@ impl FileServiceConnection {
         &self,
         call: &FileServiceCall,
     ) -> Result<FileServiceAttributes, FileServiceCallError> {
-        match self.run_simple_call(call)? {
+        match self.run_simple_call(call, Instant::now() + CALL_TIMEOUT_DURATION)? {
             FileServiceAnswer::Attributes { attributes, .. } => Ok(attributes),
             unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
         }
@@ -722,8 +797,9 @@ impl FileServiceConnection {
     fn run_simple_call(
         &self,
         call: &FileServiceCall,
+        deadline: Instant,
     ) -> Result<FileServiceAnswer, FileServiceCallError> {
-        let mut call_stream = self.open_call_stream(call)?;
+        let mut call_stream = self.open_call_stream(call, deadline)?;
         let answer: FileServiceAnswer = read_file_service_record(&mut call_stream)
             .map_err(|read_error| call_read_error(&read_error))?;
         match answer {
@@ -735,8 +811,9 @@ impl FileServiceConnection {
     fn open_call_stream(
         &self,
         call: &FileServiceCall,
+        deadline: Instant,
     ) -> Result<CallStreamSocket, FileServiceCallError> {
-        let call_stream = self.open_call_stream_raw(call)?;
+        let call_stream = self.open_call_stream_raw(call, deadline)?;
         let _ = call_stream.socket.shutdown_write();
         Ok(call_stream)
     }
@@ -744,13 +821,15 @@ impl FileServiceConnection {
     fn open_call_stream_raw(
         &self,
         call: &FileServiceCall,
+        deadline: Instant,
     ) -> Result<CallStreamSocket, FileServiceCallError> {
-        let _slot_guard = self
-            .running_call_slots
-            .acquire()
-            .ok_or(FileServiceCallError::ConnectionEnded)?;
+        let _slot_guard = self.running_call_slots.acquire(deadline)?;
         let (engine_end_socket, client_end_socket) =
             create_client_socket_pair().map_err(|_| FileServiceCallError::ConnectionEnded)?;
+        #[cfg(unix)]
+        client_end_socket
+            .set_non_blocking(true)
+            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
         let split_socket = split_stream_socket(engine_end_socket)
             .map_err(|_| FileServiceCallError::ConnectionEnded)?;
         match self.engine.open_call_stream(split_socket) {
@@ -762,43 +841,161 @@ impl FileServiceConnection {
                 return Err(FileServiceCallError::ConnectionEnded);
             }
         }
-        let mut client_end_socket = client_end_socket;
-        write_file_service_record(&mut client_end_socket, call)
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        Ok(CallStreamSocket {
+        let mut call_stream = CallStreamSocket {
             socket: client_end_socket,
+            deadline: Some(deadline),
             _slot_guard,
-        })
+        };
+        write_file_service_record(&mut call_stream, call)
+            .map_err(|write_error| call_read_error(&write_error))?;
+        Ok(call_stream)
     }
 }
 
-/// The listed folder for `folder_path_names` in `listed_folders`:
-/// the standing one when the answer already carries it, else a new
-/// folder appended at the end.
-fn listed_folder_for_path(
-    listed_folders: &mut Vec<ListedFolder>,
-    folder_path_names: Vec<String>,
-) -> &mut ListedFolder {
-    // Records of one folder arrive together; the standing folder is the last one.
-    if listed_folders
-        .last()
-        .is_some_and(|listed_folder| listed_folder.folder_path_names == folder_path_names)
-    {
-        return listed_folders.last_mut().expect("the last folder stands");
+impl Drop for FileServiceConnection {
+    fn drop(&mut self) {
+        self.close();
     }
-    if let Some(listed_folder_position) = listed_folders
-        .iter()
-        .position(|listed_folder| listed_folder.folder_path_names == folder_path_names)
-    {
-        return &mut listed_folders[listed_folder_position];
+}
+
+fn malformed_answer(detail: &str) -> FileServiceCallError {
+    FileServiceCallError::MalformedAnswer {
+        error_detail: detail.to_string(),
     }
-    listed_folders.push(ListedFolder {
-        folder_path_names,
-        entries: Vec::new(),
-        unrepresentable_entry_names: Vec::new(),
-        change_watch_number: None,
-    });
-    listed_folders.last_mut().expect("the pushed folder stands")
+}
+
+fn read_range_answer(
+    call_stream: &mut impl Read,
+    byte_count: u64,
+    output_writer: &mut dyn Write,
+) -> Result<FileRangeAnswer, FileServiceCallError> {
+    let head_answer: FileServiceAnswer =
+        read_file_service_record(call_stream).map_err(|read_error| call_read_error(&read_error))?;
+    let (head_file_version, announced_byte_count) = match head_answer {
+        FileServiceAnswer::RangeHead {
+            file_version,
+            byte_count: announced_byte_count,
+        } => (file_version, announced_byte_count),
+        FileServiceAnswer::Refused { refusal } => {
+            return Err(FileServiceCallError::Refused(refusal));
+        }
+        unexpected_answer => return Err(unexpected_answer_error(&unexpected_answer)),
+    };
+    if announced_byte_count > byte_count {
+        return Err(malformed_answer("range exceeds the requested byte count"));
+    }
+    let mut remaining_byte_count = announced_byte_count;
+    let mut transfer_buffer = [0u8; 64 * 1024];
+    while remaining_byte_count > 0 {
+        let wanted_byte_count =
+            usize::try_from(remaining_byte_count.min(transfer_buffer.len() as u64))
+                .unwrap_or(transfer_buffer.len());
+        let read_byte_count = call_stream
+            .read(&mut transfer_buffer[..wanted_byte_count])
+            .map_err(|read_error| call_read_error(&read_error))?;
+        if read_byte_count == 0 {
+            return Err(FileServiceCallError::ConnectionEnded);
+        }
+        output_writer
+            .write_all(&transfer_buffer[..read_byte_count])
+            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
+        remaining_byte_count -= read_byte_count as u64;
+    }
+    let trailer_answer: FileServiceAnswer =
+        read_file_service_record(call_stream).map_err(|read_error| call_read_error(&read_error))?;
+    match trailer_answer {
+        FileServiceAnswer::RangeTrailer { file_version } => Ok(FileRangeAnswer {
+            head_file_version,
+            trailer_file_version: file_version,
+            byte_count_read: announced_byte_count,
+        }),
+        unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
+    }
+}
+
+fn read_listing(
+    reader: impl Read,
+    requested_path: &[String],
+) -> Result<Vec<ListedFolder>, FileServiceCallError> {
+    let mut reader = reader.take(MAX_LISTING_BYTE_COUNT);
+    let mut listed_folders = Vec::new();
+    let mut completed_paths = std::collections::HashSet::new();
+    let mut pending_path = None;
+    let mut stored_names = std::collections::HashSet::new();
+    let mut pending_entries = Vec::new();
+    let mut pending_names = Vec::new();
+    let mut remaining_names = MAX_LISTING_NAME_COUNT;
+    loop {
+        let answer: FileServiceAnswer =
+            read_file_service_record(&mut reader).map_err(|read_error| {
+                if reader.limit() == 0 {
+                    malformed_answer("listing exceeds the byte limit")
+                } else {
+                    call_read_error(&read_error)
+                }
+            })?;
+        match answer {
+            FileServiceAnswer::FolderEntries {
+                folder_path_names,
+                entries,
+                unrepresentable_entry_names,
+            } => {
+                let count = entries.len() + unrepresentable_entry_names.len();
+                if count == 0 || count > MAX_FOLDER_ENTRIES_PER_RECORD || count > remaining_names {
+                    return Err(malformed_answer("invalid listing name count"));
+                }
+                if pending_path
+                    .as_ref()
+                    .is_some_and(|path| path != &folder_path_names)
+                {
+                    return Err(malformed_answer("folder changed before FolderListed"));
+                }
+                for entry in &entries {
+                    validate_path_names(std::slice::from_ref(&entry.entry_name), false)
+                        .map_err(|_| malformed_answer("invalid listed name"))?;
+                    if !stored_names.insert(entry.entry_name.clone()) {
+                        return Err(malformed_answer("repeated listed name"));
+                    }
+                }
+                remaining_names -= count;
+                pending_path = Some(folder_path_names);
+                pending_entries.extend(entries);
+                pending_names.extend(unrepresentable_entry_names);
+            }
+            FileServiceAnswer::FolderListed {
+                folder_path_names,
+                change_watch_number,
+            } => {
+                if pending_path
+                    .take()
+                    .is_some_and(|path| path != folder_path_names)
+                    || listed_folders.len() >= MAX_SUBTREE_ENTRY_COUNT
+                    || (listed_folders.is_empty() && folder_path_names != requested_path)
+                    || !folder_path_names.starts_with(requested_path)
+                    || validate_path_names(&folder_path_names, false).is_err()
+                    || !completed_paths.insert(folder_path_names.clone())
+                {
+                    return Err(malformed_answer("invalid or repeated listed folder"));
+                }
+                stored_names.clear();
+                listed_folders.push(ListedFolder {
+                    folder_path_names,
+                    change_watch_number,
+                    entries: std::mem::take(&mut pending_entries),
+                    unrepresentable_entry_names: std::mem::take(&mut pending_names),
+                });
+            }
+            FileServiceAnswer::ListingEnd
+                if !listed_folders.is_empty() && pending_path.is_none() =>
+            {
+                return Ok(listed_folders)
+            }
+            FileServiceAnswer::Refused { refusal } => {
+                return Err(FileServiceCallError::Refused(refusal))
+            }
+            unexpected => return Err(unexpected_answer_error(&unexpected)),
+        }
+    }
 }
 
 fn unexpected_answer_error(answer: &FileServiceAnswer) -> FileServiceCallError {

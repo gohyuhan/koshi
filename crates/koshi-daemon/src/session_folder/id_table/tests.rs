@@ -37,6 +37,23 @@ fn open_test_table() -> TestIdTable {
 }
 
 #[test]
+fn replay_keeps_a_parent_newer_than_its_last_appended_child() {
+    let mut saved = open_test_table();
+    let parent = saved.table.assign_entry_id(ROOT_ENTRY_ID, "folder");
+    let child = saved.table.assign_entry_id(parent, "child");
+    append_pending_lines(
+        &saved.ids_file_path,
+        &saved.table.take_pending_append_lines(),
+    );
+    let replayed = IdTable::open(&saved.ids_file_path).unwrap();
+    assert_eq!(replayed.least_recently_used_leaf_id(), Some(child));
+    assert_eq!(
+        replayed.get_path_names(child),
+        Some(vec!["folder".into(), "child".into()])
+    );
+}
+
+#[test]
 fn path_of_id_walks_parents_to_root() {
     let mut test_table = open_test_table();
     let folder_id = test_table.table.assign_entry_id(ROOT_ENTRY_ID, "src");

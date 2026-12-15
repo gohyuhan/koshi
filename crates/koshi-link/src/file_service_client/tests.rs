@@ -15,13 +15,17 @@ fn seventeenth_running_call_slot_waits_until_a_guard_drops() {
     let slots = Arc::new(RunningCallSlots::new());
     let mut guards = Vec::new();
     for _ in 0..MAX_RUNNING_CALL_COUNT {
-        guards.push(slots.acquire().expect("the slot is free"));
+        guards.push(
+            slots
+                .acquire(Instant::now() + CALL_TIMEOUT_DURATION)
+                .expect("the slot is free"),
+        );
     }
     let waiter_slots = Arc::clone(&slots);
     let (sender, receiver) = std::sync::mpsc::channel();
     let waiter_handle = std::thread::spawn(move || {
-        let guard = waiter_slots.acquire();
-        sender.send(guard.is_some()).expect("the result sends");
+        let guard = waiter_slots.acquire(Instant::now() + CALL_TIMEOUT_DURATION);
+        sender.send(guard.is_ok()).expect("the result sends");
         // The guard drops at the end of the closure scope after the send.
         drop(guard);
     });
@@ -33,23 +37,32 @@ fn seventeenth_running_call_slot_waits_until_a_guard_drops() {
     drop(guards.pop());
     assert_eq!(receiver.recv_timeout(Duration::from_secs(5)), Ok(true));
     waiter_handle.join().expect("the waiter ends");
-    // Sixteen slots stand held again (fifteen plus the waiter's, now dropped, is fifteen).
     drop(guards);
 }
 
-/// Closing the slots wakes a waiter with no slot.
+/// Closing the slots wakes a waiter with a connection error.
 #[test]
-fn closing_running_call_slots_wakes_a_waiter_with_none() {
+fn closing_running_call_slots_wakes_a_waiter_with_connection_ended() {
     let slots = Arc::new(RunningCallSlots::new());
     let mut guards = Vec::new();
     for _ in 0..MAX_RUNNING_CALL_COUNT {
-        guards.push(slots.acquire().expect("the slot is free"));
+        guards.push(
+            slots
+                .acquire(Instant::now() + CALL_TIMEOUT_DURATION)
+                .expect("the slot is free"),
+        );
     }
     let waiter_slots = Arc::clone(&slots);
-    let waiter_handle = std::thread::spawn(move || waiter_slots.acquire().is_some());
-    std::thread::sleep(Duration::from_millis(100));
+    let waiter_handle = std::thread::spawn(move || {
+        waiter_slots
+            .acquire(Instant::now() + CALL_TIMEOUT_DURATION)
+            .err()
+    });
     slots.close();
-    assert!(!waiter_handle.join().expect("the waiter ends"));
+    assert_eq!(
+        waiter_handle.join().expect("the waiter ends"),
+        Some(FileServiceCallError::ConnectionEnded)
+    );
     drop(guards);
 }
 
@@ -127,36 +140,69 @@ fn unexpected_saved_answer_names_saved_variant() {
 }
 
 #[test]
-fn listed_folder_for_path_reuses_the_standing_folder_and_appends_a_new_one() {
-    let mut listed_folders: Vec<ListedFolder> = Vec::new();
-    listed_folder_for_path(&mut listed_folders, vec!["a".to_string()])
-        .entries
-        .push(koshi_ipc::file_service::FileServiceEntry {
-            entry_name: "one".to_string(),
-            attributes: placeholder_attributes(),
-        });
-    listed_folder_for_path(&mut listed_folders, vec!["a".to_string()])
-        .entries
-        .push(koshi_ipc::file_service::FileServiceEntry {
-            entry_name: "two".to_string(),
-            attributes: placeholder_attributes(),
-        });
-    listed_folder_for_path(&mut listed_folders, vec!["a".to_string(), "b".to_string()])
-        .change_watch_number = Some(12);
-    assert_eq!(listed_folders.len(), 2);
-    assert_eq!(listed_folders[0].entries.len(), 2);
-    assert_eq!(listed_folders[0].entries[0].entry_name, "one");
-    assert_eq!(listed_folders[0].entries[1].entry_name, "two");
-    assert_eq!(listed_folders[0].change_watch_number, None);
-    assert_eq!(listed_folders[1].change_watch_number, Some(12));
+fn a_closed_peer_leaves_its_complete_answer_readable() {
+    let (mut peer, socket) = create_client_socket_pair().unwrap();
+    #[cfg(unix)]
+    socket.set_non_blocking(true).unwrap();
+    let deadline = Instant::now() + CALL_TIMEOUT_DURATION;
+    let mut stream = CallStreamSocket {
+        socket,
+        deadline: Some(deadline),
+        _slot_guard: Arc::new(RunningCallSlots::new()).acquire(deadline).unwrap(),
+    };
+    stream.socket.shutdown_write().unwrap();
+    peer.write_all(b"abcdef").unwrap();
+    drop(peer);
+    let mut bytes = [0; 6];
+    stream.read_exact(&mut bytes[..2]).unwrap();
+    stream.read_exact(&mut bytes[2..]).unwrap();
+    assert_eq!(&bytes, b"abcdef");
+    assert_eq!(stream.read(&mut bytes).unwrap(), 0);
 }
 
-fn placeholder_attributes() -> koshi_ipc::file_service::FileServiceAttributes {
-    koshi_ipc::file_service::FileServiceAttributes {
-        entry_kind: koshi_ipc::file_service::FileEntryKind::RegularFile,
-        file_length_bytes: 3,
-        file_version: "v1".to_string(),
-        unix_mode: 0o644,
-        modified_time_unix_ns: 7,
+#[test]
+fn expired_slot_deadline_rejects_the_call_even_with_free_slots() {
+    let slots = Arc::new(RunningCallSlots::new());
+    assert_eq!(
+        slots.acquire(Instant::now()).err(),
+        Some(FileServiceCallError::CallTimedOut)
+    );
+}
+
+#[test]
+fn oversized_range_head_is_rejected_before_writing_bytes() {
+    let mut wire = Vec::new();
+    write_file_service_record(
+        &mut wire,
+        &FileServiceAnswer::RangeHead {
+            file_version: "v1".into(),
+            byte_count: 9,
+        },
+    )
+    .unwrap();
+    let mut bytes = vec![7];
+    assert_eq!(
+        read_range_answer(&mut wire.as_slice(), 8, &mut bytes).err(),
+        Some(malformed_answer("range exceeds the requested byte count"))
+    );
+    assert_eq!(bytes, [7]);
+}
+
+#[test]
+fn listing_rejects_a_duplicate_folder() {
+    let mut wire = Vec::new();
+    for _ in 0..2 {
+        write_file_service_record(
+            &mut wire,
+            &FileServiceAnswer::FolderListed {
+                folder_path_names: vec![],
+                change_watch_number: None,
+            },
+        )
+        .unwrap();
     }
+    assert_eq!(
+        read_listing(wire.as_slice(), &[]).err(),
+        Some(malformed_answer("invalid or repeated listed folder"))
+    );
 }

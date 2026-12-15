@@ -55,6 +55,7 @@ fn watched_store() -> KeptEntries {
             Some(12),
         )],
         1,
+        kept_entries.read_stamp(),
     );
     kept_entries
 }
@@ -104,6 +105,7 @@ fn checked_at_use_folder_list_plans_ask_desk() {
             None,
         )],
         1,
+        kept_entries.read_stamp(),
     );
     assert_eq!(
         kept_entries.plan_list_folder(&path_names(&["folder"])),
@@ -122,43 +124,57 @@ fn checked_at_use_folder_lookup_plans_ask_desk_even_with_kept_attributes() {
             None,
         )],
         1,
+        kept_entries.read_stamp(),
     );
     assert_eq!(
         kept_entries.plan_lookup_entry(&path_names(&["folder"]), "a.txt"),
         KeptEntryPlan::AskDesk
     );
-    assert!(kept_entries.has_kept_attributes(&path_names(&["folder", "a.txt"])));
+    assert!(kept_entries
+        .get_kept_attributes(&path_names(&["folder", "a.txt"]))
+        .is_some());
 }
 
 #[test]
-fn entry_changed_before_folder_listed_sets_entry_attributes_to_none_after_store() {
-    let mut kept_entries = KeptEntries::new();
-    kept_entries.set_current_connection_generation(1);
-    let dropped_paths = kept_entries.apply_watch_record(&FileServiceWatchRecord::EntryChanged {
-        watch_number: 12,
-        folder_path_names: path_names(&["folder"]),
-        entry_name: "notes.txt".to_string(),
-        change_kind: EntryChangeKind::ContentChanged,
-        attributes: Some(make_attributes("v2")),
-    });
-    assert_eq!(dropped_paths, Vec::<Vec<String>>::new());
-    assert_eq!(kept_entries.pending_change_count, 1);
-    kept_entries.store_listing_answer(
-        &[make_listing(
-            &["folder"],
-            vec![make_entry("notes.txt", "v2"), make_entry("other.txt", "v1")],
-            Some(12),
-        )],
+fn early_watch_changes_reject_both_listing_and_attribute_replies() {
+    let path = path_names(&["folder"]);
+    for record in [
+        FileServiceWatchRecord::WatchesLost,
+        FileServiceWatchRecord::WatchEnded {
+            watch_number: 12,
+            folder_path_names: path.clone(),
+        },
+        FileServiceWatchRecord::EntryChanged {
+            watch_number: 12,
+            folder_path_names: path.clone(),
+            entry_name: "new".into(),
+            change_kind: EntryChangeKind::Created,
+            attributes: None,
+        },
+    ] {
+        let mut kept = KeptEntries::new();
+        kept.set_current_connection_generation(1);
+        let started = kept.read_stamp();
+        kept.apply_watch_record(&record);
+        kept.store_listing_answer(&[make_listing(&["folder"], vec![], Some(12))], 1, started);
+        assert_eq!(kept.plan_lookup_entry(&path, "new"), KeptEntryPlan::AskDesk);
+        assert!(!kept.can_apply(&path_names(&["folder", "new"]), 1, started));
+    }
+}
+
+#[test]
+fn ended_stream_cannot_restore_coverage_from_a_new_listing() {
+    let mut kept = watched_store();
+    kept.end_watch_stream();
+    kept.store_listing_answer(
+        &[make_listing(&["empty"], vec![], Some(18))],
         1,
+        kept.read_stamp(),
     );
-    assert_eq!(kept_entries.pending_change_count, 0);
+    assert_eq!(kept.kept_entry_count, 3);
     assert_eq!(
-        kept_entries.plan_lookup_entry(&path_names(&["folder"]), "notes.txt"),
-        KeptEntryPlan::AskDesk
-    );
-    assert_eq!(
-        kept_entries.plan_lookup_entry(&path_names(&["folder"]), "other.txt"),
-        KeptEntryPlan::Answered(make_attributes("v1"))
+        kept.plan_list_folder(&path_names(&["empty"])),
+        KeptListPlan::AskDesk
     );
 }
 
@@ -189,6 +205,7 @@ fn watches_lost_puts_every_folder_to_checked_at_use() {
             Some(13),
         )],
         1,
+        kept_entries.read_stamp(),
     );
     kept_entries.apply_watch_record(&FileServiceWatchRecord::WatchesLost);
     assert_eq!(
@@ -202,34 +219,38 @@ fn watches_lost_puts_every_folder_to_checked_at_use() {
 }
 
 #[test]
-fn pending_change_4097_puts_every_folder_to_checked_at_use_and_clears_pending() {
-    let mut kept_entries = watched_store();
-    for _ in 0..MAX_PENDING_CHANGE_COUNT {
-        kept_entries.apply_watch_record(&FileServiceWatchRecord::EntryChanged {
-            watch_number: 99,
-            folder_path_names: path_names(&["folder"]),
-            entry_name: "notes.txt".to_string(),
-            change_kind: EntryChangeKind::ContentChanged,
-            attributes: None,
-        });
+fn one_subtree_larger_than_the_change_history_keeps_its_requested_folder() {
+    let mut kept = KeptEntries::new();
+    kept.set_current_connection_generation(1);
+    let mut folders = vec![make_listing(&["folder"], Vec::new(), Some(1))];
+    for index in 0..=MAX_CHANGED_PATH_COUNT {
+        let name = index.to_string();
+        folders[0].entries.push(make_entry(&name, "v1"));
+        folders.push(make_listing(&["folder", &name], Vec::new(), Some(2)));
     }
-    assert_eq!(kept_entries.pending_change_count, MAX_PENDING_CHANGE_COUNT);
-    kept_entries.apply_watch_record(&FileServiceWatchRecord::EntryChanged {
-        watch_number: 99,
-        folder_path_names: path_names(&["folder"]),
-        entry_name: "notes.txt".to_string(),
-        change_kind: EntryChangeKind::ContentChanged,
-        attributes: None,
-    });
-    assert_eq!(kept_entries.pending_change_count, 0);
+    let started = kept.read_stamp();
+    kept.store_listing_answer(&folders, 1, started);
     assert_eq!(
-        kept_entries.plan_list_folder(&path_names(&["folder"])),
-        KeptListPlan::AskDesk
+        kept.plan_lookup_entry(&path_names(&["folder"]), "0"),
+        KeptEntryPlan::Answered(make_attributes("v1"))
     );
+    assert!(!kept.can_apply(&path_names(&["folder", "0"]), 1, started));
+    assert!(kept.can_apply(&path_names(&["other"]), 1, started));
 }
 
 #[test]
-fn listing_stored_from_older_generation_is_checked_at_use() {
+fn changed_path_limit_discards_outstanding_replies() {
+    let mut kept = watched_store();
+    let started = kept.read_stamp();
+    for index in 0..=MAX_CHANGED_PATH_COUNT {
+        kept.record_change(&[index.to_string()]);
+    }
+    assert!(!kept.can_apply(&[], 1, started));
+    assert!(kept.last_change_by_path.len() <= MAX_CHANGED_PATH_COUNT);
+}
+
+#[test]
+fn listing_from_older_generation_is_discarded() {
     let mut kept_entries = KeptEntries::new();
     kept_entries.set_current_connection_generation(2);
     kept_entries.store_listing_answer(
@@ -239,6 +260,7 @@ fn listing_stored_from_older_generation_is_checked_at_use() {
             Some(12),
         )],
         1,
+        kept_entries.read_stamp(),
     );
     assert_eq!(
         kept_entries.plan_list_folder(&path_names(&["folder"])),
@@ -247,7 +269,7 @@ fn listing_stored_from_older_generation_is_checked_at_use() {
 }
 
 #[test]
-fn new_connection_generation_puts_every_folder_to_checked_at_use_and_clears_pending() {
+fn new_connection_generation_puts_every_folder_to_checked_at_use_and_rejects_old_replies() {
     let mut kept_entries = watched_store();
     kept_entries.apply_watch_record(&FileServiceWatchRecord::EntryChanged {
         watch_number: 77,
@@ -256,9 +278,9 @@ fn new_connection_generation_puts_every_folder_to_checked_at_use_and_clears_pend
         change_kind: EntryChangeKind::ContentChanged,
         attributes: None,
     });
-    assert_eq!(kept_entries.pending_change_count, 1);
+    let started = kept_entries.read_stamp();
     kept_entries.set_current_connection_generation(2);
-    assert_eq!(kept_entries.pending_change_count, 0);
+    assert!(!kept_entries.can_apply(&[], 1, started));
     assert_eq!(
         kept_entries.plan_list_folder(&path_names(&["folder"])),
         KeptListPlan::AskDesk
@@ -279,6 +301,7 @@ fn removed_entry_of_kept_folder_drops_listing_and_subtree_units() {
             ),
         ],
         1,
+        kept_entries.read_stamp(),
     );
     kept_entries.store_entry_attributes(
         &path_names(&["folder", "sub", "deep.txt"]),
@@ -306,6 +329,23 @@ fn removed_entry_of_kept_folder_drops_listing_and_subtree_units() {
     assert!(!kept_entries
         .unit_by_path
         .contains_key(&path_names(&["folder", "sub", "deep.txt"])));
+}
+
+#[test]
+fn stale_watch_number_leaves_the_new_watch_listing_unchanged() {
+    let mut kept_entries = watched_store();
+    let dropped_paths = kept_entries.apply_watch_record(&FileServiceWatchRecord::EntryChanged {
+        watch_number: 77,
+        folder_path_names: path_names(&["folder"]),
+        entry_name: "notes.txt".to_string(),
+        change_kind: EntryChangeKind::ContentChanged,
+        attributes: Some(make_attributes("v2")),
+    });
+    assert_eq!(dropped_paths, Vec::<Vec<String>>::new());
+    assert_eq!(
+        kept_entries.plan_lookup_entry(&path_names(&["folder"]), "notes.txt"),
+        KeptEntryPlan::Answered(make_attributes("v1"))
+    );
 }
 
 #[test]
@@ -348,12 +388,14 @@ fn entry_changed_without_attributes_sets_entry_to_none() {
         change_kind: EntryChangeKind::AttributesChanged,
         attributes: None,
     });
-    assert_eq!(dropped_paths, Vec::<Vec<String>>::new());
+    assert_eq!(dropped_paths, vec![path_names(&["folder", "notes.txt"])]);
     assert_eq!(
         kept_entries.plan_lookup_entry(&path_names(&["folder"]), "notes.txt"),
         KeptEntryPlan::AskDesk
     );
-    assert!(!kept_entries.has_kept_attributes(&path_names(&["folder", "notes.txt"])));
+    assert!(kept_entries
+        .get_kept_attributes(&path_names(&["folder", "notes.txt"]))
+        .is_none());
     assert_eq!(
         kept_entries.plan_lookup_entry(&path_names(&["folder"]), "other.txt"),
         KeptEntryPlan::Answered(make_attributes("v1"))
@@ -377,6 +419,7 @@ fn kept_entry_200001_evicts_unit_read_longest_ago() {
             Some(21),
         )],
         1,
+        kept_entries.read_stamp(),
     );
     kept_entries.store_listing_answer(
         &[make_listing(
@@ -385,6 +428,7 @@ fn kept_entry_200001_evicts_unit_read_longest_ago() {
             Some(22),
         )],
         1,
+        kept_entries.read_stamp(),
     );
     assert_eq!(kept_entries.kept_entry_count, MAX_KEPT_ENTRY_COUNT);
     // Read folder-a last, then store one entry in folder-c: folder-b leaves whole.
@@ -399,6 +443,7 @@ fn kept_entry_200001_evicts_unit_read_longest_ago() {
             Some(23),
         )],
         1,
+        kept_entries.read_stamp(),
     );
     assert_eq!(kept_entries.kept_entry_count, 100_001);
     assert_eq!(
@@ -422,6 +467,7 @@ fn listing_larger_than_kept_limit_is_not_stored() {
             Some(12),
         )],
         1,
+        kept_entries.read_stamp(),
     );
     assert_eq!(kept_entries.kept_entry_count, 0);
     assert_eq!(
@@ -460,8 +506,7 @@ fn standalone_record_stands_alone_until_parent_listing_is_stored() {
             .unit_by_path
             .get(&path_names(&["folder", "notes.txt"]))
             .and_then(|kept_unit| kept_unit.standalone_attributes.as_ref())
-            .cloned()
-            .flatten(),
+            .cloned(),
         Some(make_attributes("v9"))
     );
     assert_eq!(kept_entries.kept_entry_count, 1);
@@ -473,6 +518,7 @@ fn standalone_record_stands_alone_until_parent_listing_is_stored() {
             Some(12),
         )],
         1,
+        kept_entries.read_stamp(),
     );
     assert!(kept_entries
         .unit_by_path
@@ -496,7 +542,9 @@ fn mark_attributes_unknown_sets_the_one_home_to_none() {
         kept_entries.plan_read_entry_attributes(&path_names(&["folder", "notes.txt"])),
         KeptEntryPlan::AskDesk
     );
-    assert!(!kept_entries.has_kept_attributes(&path_names(&["folder", "notes.txt"])));
+    assert!(kept_entries
+        .get_kept_attributes(&path_names(&["folder", "notes.txt"]))
+        .is_none());
 }
 
 #[test]
@@ -510,6 +558,7 @@ fn over_limit_listing_removes_the_kept_listing_of_the_same_folder() {
             Some(12),
         )],
         1,
+        kept_entries.read_stamp(),
     );
     assert_eq!(kept_entries.kept_entry_count, 0);
     assert_eq!(
@@ -523,34 +572,13 @@ fn over_limit_listing_removes_the_kept_listing_of_the_same_folder() {
 }
 
 #[test]
-fn checked_at_use_folder_with_kept_attributes_plans_answered_for_range_read() {
-    let mut kept_entries = KeptEntries::new();
-    kept_entries.set_current_connection_generation(1);
-    kept_entries.store_listing_answer(
-        &[make_listing(
-            &["folder"],
-            vec![make_entry("a.txt", "v1")],
-            None,
-        )],
-        1,
-    );
+fn standalone_attributes_require_a_check_at_each_use() {
+    let mut kept = KeptEntries::new();
+    let path = path_names(&["solo"]);
+    kept.store_entry_attributes(&path, make_attributes("v7"));
     assert_eq!(
-        kept_entries.plan_read_file_attributes(&path_names(&["folder", "a.txt"])),
-        KeptEntryPlan::Answered(make_attributes("v1"))
-    );
-    kept_entries.mark_attributes_unknown(&path_names(&["folder", "a.txt"]));
-    assert_eq!(
-        kept_entries.plan_read_file_attributes(&path_names(&["folder", "a.txt"])),
+        kept.plan_read_entry_attributes(&path),
         KeptEntryPlan::AskDesk
     );
-}
-
-#[test]
-fn standalone_kept_attributes_plan_answered_without_parent_listing() {
-    let mut kept_entries = KeptEntries::new();
-    kept_entries.store_entry_attributes(&path_names(&["solo.txt"]), make_attributes("v7"));
-    assert_eq!(
-        kept_entries.plan_read_file_attributes(&path_names(&["solo.txt"])),
-        KeptEntryPlan::Answered(make_attributes("v7"))
-    );
+    assert_eq!(kept.get_kept_attributes(&path), Some(make_attributes("v7")));
 }

@@ -242,6 +242,25 @@ fn wait_until_call_ends(connection: &FileServiceConnection, file_names: &[String
     }
 }
 
+fn try_create_file_symlink(target: &str, link_path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link_path).expect("the symlink makes");
+        true
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_file(target, link_path) {
+            Ok(()) => true,
+            Err(symlink_error) if symlink_error.raw_os_error() == Some(1314) => {
+                eprintln!("skipping the symlink case: SeCreateSymbolicLinkPrivilege is not held");
+                false
+            }
+            Err(symlink_error) => panic!("the symlink makes: {symlink_error}"),
+        }
+    }
+}
+
 #[test]
 fn a_file_service_connection_admitted_by_a_whole_machine_grant_answers_read_calls() {
     let mut test_session = start_file_service_test_session();
@@ -250,12 +269,7 @@ fn a_file_service_connection_admitted_by_a_whole_machine_grant_answers_read_call
     std::fs::create_dir(&subject_folder).expect("the subject folder makes");
     let file_path = subject_folder.join("notes.txt");
     write_file(&file_path, b"hello notes");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("notes.txt", subject_folder.join("link.txt"))
-        .expect("the symlink makes");
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_file("notes.txt", subject_folder.join("link.txt"))
-        .expect("the symlink makes");
+    let has_link = try_create_file_symlink("notes.txt", &subject_folder.join("link.txt"));
 
     let connection = dial(&test_session, &granted_token).expect("the connection dials");
 
@@ -285,7 +299,11 @@ fn a_file_service_connection_admitted_by_a_whole_machine_grant_answers_read_call
         .collect();
     let mut sorted_entry_names = entry_names.clone();
     sorted_entry_names.sort_unstable();
-    assert_eq!(sorted_entry_names, ["link.txt", "notes.txt"]);
+    if has_link {
+        assert_eq!(sorted_entry_names, ["link.txt", "notes.txt"]);
+    } else {
+        assert_eq!(sorted_entry_names, ["notes.txt"]);
+    }
 
     let mut range_bytes: Vec<u8> = Vec::new();
     let range_answer = connection
@@ -298,11 +316,13 @@ fn a_file_service_connection_admitted_by_a_whole_machine_grant_answers_read_call
     );
     assert_eq!(range_answer.byte_count_read, 5);
 
-    let link_names = path_names_of(&subject_folder.join("link.txt"));
-    let contained_target = connection
-        .read_link_target_names(&link_names)
-        .expect("the link target reads");
-    assert_eq!(contained_target, Some(vec!["notes.txt".to_string()]));
+    if has_link {
+        let link_names = path_names_of(&subject_folder.join("link.txt"));
+        let contained_target = connection
+            .read_link_target_names(&link_names)
+            .expect("the link target reads");
+        assert_eq!(contained_target, Some(vec!["notes.txt".to_string()]));
+    }
 
     connection.close();
 }
@@ -903,15 +923,20 @@ fn a_name_change_round_trip_over_tls() {
         .expect("the file renames");
     assert_eq!(renamed_attributes.entry_kind, FileEntryKind::RegularFile);
     let link_path = folder_path.join("link.txt");
-    let link_attributes = connection
-        .create_link(
-            &path_names_of(&link_path),
-            &CreatedLinkTarget::Relative {
-                target_names: vec!["renamed.txt".to_string()],
-            },
-        )
-        .expect("the link creates");
-    assert_eq!(link_attributes.entry_kind, FileEntryKind::SymbolicLink);
+    let link_answer = connection.create_link(
+        &path_names_of(&link_path),
+        &CreatedLinkTarget::Relative {
+            target_names: vec!["renamed.txt".to_string()],
+        },
+    );
+    match link_answer {
+        Ok(link_attributes) => assert_eq!(link_attributes.entry_kind, FileEntryKind::SymbolicLink),
+        #[cfg(windows)]
+        Err(FileServiceCallError::Refused(FileServiceRefusal::PermissionDenied)) => {
+            eprintln!("skipping the link case: SeCreateSymbolicLinkPrivilege is not held");
+        }
+        Err(link_error) => panic!("the link creates: {link_error:?}"),
+    }
     let attributes_answer = connection
         .read_entry_attributes(&path_names_of(&renamed_path))
         .expect("the attributes read");

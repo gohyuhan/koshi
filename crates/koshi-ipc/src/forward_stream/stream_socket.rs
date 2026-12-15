@@ -3,7 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -281,6 +281,43 @@ impl StreamSocket {
             StreamSocket::Unix(stream) => stream.set_nonblocking(is_non_blocking),
             #[cfg(windows)]
             StreamSocket::NamedPipe(_) => Ok(()),
+        }
+    }
+
+    /// Read queued bytes or wait for them until `deadline`. On Unix the socket must be nonblocking.
+    ///
+    /// # Errors
+    /// Returns a timeout on expiry, the socket error on failure, or `Unsupported` for a named pipe.
+    pub fn read_before(&self, bytes: &mut [u8], deadline: Instant) -> io::Result<usize> {
+        match self {
+            Self::Tcp(socket) => {
+                crate::tls::read_socket_bytes_before(socket, bytes, Some(deadline))
+            }
+            #[cfg(unix)]
+            Self::Unix(socket) => {
+                crate::tls::read_socket_bytes_before(socket, bytes, Some(deadline))
+            }
+            #[cfg(windows)]
+            Self::NamedPipe(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
+    /// Write up to `bytes.len()` bytes by `deadline`. On Unix the socket must be nonblocking.
+    ///
+    /// # Errors
+    /// Returns a timeout on expiry, the socket error on failure, or `Unsupported` for a named pipe.
+    /// On Windows a send timeout shuts down the TCP connection.
+    pub fn write_before(&self, bytes: &[u8], deadline: Instant) -> io::Result<usize> {
+        match self {
+            Self::Tcp(socket) => {
+                crate::tls::send_socket_bytes_before(socket, bytes, Some(deadline))
+            }
+            #[cfg(unix)]
+            Self::Unix(socket) => {
+                crate::tls::send_socket_bytes_before(socket, bytes, Some(deadline))
+            }
+            #[cfg(windows)]
+            Self::NamedPipe(_) => Err(io::ErrorKind::Unsupported.into()),
         }
     }
 

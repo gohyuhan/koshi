@@ -124,7 +124,7 @@ fn state_folder_is_mode_0700_and_files_are_mode_0600_on_unix() {
 }
 
 #[test]
-fn torn_fetch_returns_bytes_without_caching_and_marks_attributes_unknown() {
+fn torn_fetch_rejects_bytes_and_marks_attributes_unknown() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
     let folder =
@@ -156,7 +156,9 @@ fn torn_fetch_returns_bytes_without_caching_and_marks_attributes_unknown() {
             .read_block(&path_names, "v1", 0, 5),
         None
     );
-    assert!(!lock(&folder.shared.kept_entries).has_kept_attributes(&path_names));
+    assert!(lock(&folder.shared.kept_entries)
+        .get_kept_attributes(&path_names)
+        .is_none());
     // A whole fetch under the same version caches its block.
     lock(&folder.shared.kept_entries).store_entry_attributes(
         &path_names,
@@ -319,28 +321,69 @@ fn root_kind_connection_ended_retries_the_dial() {
 }
 
 #[test]
-fn partition_claims_only_the_blocks_no_caller_holds() {
-    let mut in_flight_range_fetches: HashSet<RangeFetchKey> = HashSet::new();
-    in_flight_range_fetches.insert(RangeFetchKey {
-        path_names: vec!["a.txt".to_string()],
-        file_version: "v1".to_string(),
-        block_index: 5,
-    });
-    let (claimed_block_indices, held_block_indices) = partition_range_claims(
-        &in_flight_range_fetches,
-        &["a.txt".to_string()],
-        "v1",
-        &[5, 6, 7],
-    );
-    assert_eq!(claimed_block_indices, [6, 7]);
-    assert_eq!(held_block_indices, [5]);
+fn ensure_live_connection_rejects_an_expired_wait_without_changing_the_slot() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let folder = SessionFolder::open(directory.path(), &server).unwrap();
+    *lock(&folder.shared.connection_slot) = ConnectionSlot::Dialing;
+    let expired = Instant::now() - UNREACHABLE_READ_WAIT_DURATION;
+    assert!(matches!(
+        folder.ensure_live_connection(expired),
+        Err(SessionFolderError::Unreachable)
+    ));
+    assert!(matches!(
+        *lock(&folder.shared.connection_slot),
+        ConnectionSlot::Dialing
+    ));
+    *lock(&folder.shared.connection_slot) = ConnectionSlot::Idle;
+    assert!(matches!(
+        folder.ensure_live_connection(expired),
+        Err(SessionFolderError::Unreachable)
+    ));
 }
 
 #[test]
-fn contiguous_groups_merge_adjacent_blocks_only() {
+fn exclusive_state_lease_ends_at_close_or_drop() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let open = || SessionFolder::open(directory.path(), &server);
+    let first = open().unwrap();
+    let SessionFolderError::StateFolder(lock_error) = open().err().unwrap() else {
+        panic!("expected a lease conflict")
+    };
+    assert_eq!(lock_error.kind(), io::ErrorKind::WouldBlock);
+    let id = first.assign_entry_id(ROOT_ENTRY_ID, "folder").unwrap();
+    first.close();
+    assert!(matches!(
+        first.list_folder(ROOT_ENTRY_ID),
+        Err(SessionFolderError::Unreachable)
+    ));
+    let second = open().unwrap();
+    assert_eq!(second.assign_entry_id(ROOT_ENTRY_ID, "folder").unwrap(), id);
+    drop(second);
     assert_eq!(
-        contiguous_block_groups(&[0, 1, 3, 4, 9]),
-        [vec![0, 1], vec![3, 4], vec![9]]
+        open().unwrap().resolve_entry_path_names(id).unwrap(),
+        ["folder"]
     );
-    assert_eq!(contiguous_block_groups(&[]), Vec::<Vec<u64>>::new());
+}
+
+#[test]
+fn unwritable_id_snapshot_stops_id_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = SessionFolder::open(
+        directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .unwrap();
+    let path = &folder.shared.ids_file_path;
+    *lock(&folder.shared.id_append_lock) = Some(std::fs::File::open(path).unwrap());
+    let blocked_path = path.with_extension("new");
+    std::fs::create_dir(&blocked_path).unwrap();
+    for name in ["a", "a", "b"] {
+        assert!(matches!(
+            folder.assign_entry_id(ROOT_ENTRY_ID, name),
+            Err(SessionFolderError::StateFolder(_))
+        ));
+    }
+    std::fs::remove_dir(blocked_path).unwrap();
 }

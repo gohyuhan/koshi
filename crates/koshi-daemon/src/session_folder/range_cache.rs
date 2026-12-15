@@ -23,8 +23,6 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::file_service::write_journal::compute_fnv1a_64_hex;
-
 #[cfg(test)]
 mod tests;
 
@@ -32,7 +30,11 @@ mod tests;
 /// file holds the bytes up to the file length.
 pub(crate) const RANGE_CACHE_BLOCK_BYTE_COUNT: u64 = 256 * 1024;
 
-/// The most block bytes one cache holds: 1 GiB.
+/// Files consume at least 4 KiB of the cache budget, including the length and header.
+const MIN_BLOCK_COST_BYTES: u64 = 4096;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+/// The cache budget per server, including headers.
 pub(crate) const MAX_RANGE_CACHE_BYTE_COUNT: u64 = 1024 * 1024 * 1024;
 
 /// One block's identity: path, version, and block index within the
@@ -61,7 +63,7 @@ struct CacheIndex {
     /// Block keys by use stamp, smallest stamp first.
     block_key_by_stamp: BTreeMap<u64, CacheBlockKey>,
     /// Block keys by their file's path names.
-    block_keys_by_path: HashMap<Vec<String>, HashSet<CacheBlockKey>>,
+    block_keys_by_path: BTreeMap<Vec<String>, HashSet<CacheBlockKey>>,
     /// Bytes of indexed block files.
     byte_count_on_disk: u64,
     /// Bytes reserved by puts that have not landed yet.
@@ -171,29 +173,21 @@ pub(crate) struct RangeCache {
     space_changed: Condvar,
 }
 
-/// The file name of one block: the FNV-1a hash of its path names,
-/// version and block index, then the block index.
-fn block_file_name(path_names: &[String], file_version: &str, block_index: u64) -> String {
-    let mut key_bytes: Vec<u8> = Vec::new();
-    for path_name in path_names {
-        key_bytes.extend_from_slice(path_name.as_bytes());
-        key_bytes.push(0);
-    }
-    key_bytes.extend_from_slice(file_version.as_bytes());
-    key_bytes.extend_from_slice(&block_index.to_le_bytes());
-    format!("{}-{block_index}.bin", compute_fnv1a_64_hex(&key_bytes))
-}
-
 /// Split block file bytes into header and payload. `None` when the
 /// length prefix, the header, or the payload length does not stand.
 fn split_block_bytes(file_bytes: &[u8]) -> Option<(CacheBlockHeader, &[u8])> {
     let header_length_bytes: [u8; 4] = file_bytes.get(..4)?.try_into().ok()?;
     let header_byte_count = u32::from_be_bytes(header_length_bytes) as usize;
+    if header_byte_count > MAX_HEADER_BYTES {
+        return None;
+    }
     let header_end = 4usize.checked_add(header_byte_count)?;
     let header_bytes = file_bytes.get(4..header_end)?;
     let header: CacheBlockHeader = serde_json::from_slice(header_bytes).ok()?;
     let payload_bytes = file_bytes.get(header_end..)?;
-    if payload_bytes.len() as u64 != header.byte_count {
+    if !(1..=RANGE_CACHE_BLOCK_BYTE_COUNT).contains(&header.byte_count)
+        || payload_bytes.len() as u64 != header.byte_count
+    {
         return None;
     }
     Some((header, payload_bytes))
@@ -208,13 +202,18 @@ fn read_block_file_header(block_file_path: &Path) -> Option<CacheBlockHeader> {
     let mut header_length_bytes = [0u8; 4];
     block_file.read_exact(&mut header_length_bytes).ok()?;
     let header_byte_count = u32::from_be_bytes(header_length_bytes) as usize;
+    if header_byte_count > MAX_HEADER_BYTES || header_byte_count as u64 + 4 > file_byte_count {
+        return None;
+    }
     let mut header_bytes = vec![0u8; header_byte_count];
     block_file.read_exact(&mut header_bytes).ok()?;
     let header: CacheBlockHeader = serde_json::from_slice(&header_bytes).ok()?;
     let payload_byte_count = file_byte_count
         .checked_sub(4)
         .and_then(|without_length| without_length.checked_sub(header_byte_count as u64))?;
-    if payload_byte_count != header.byte_count {
+    if !(1..=RANGE_CACHE_BLOCK_BYTE_COUNT).contains(&header.byte_count)
+        || payload_byte_count != header.byte_count
+    {
         return None;
     }
     Some(header)
@@ -235,36 +234,47 @@ impl RangeCache {
     ) -> io::Result<RangeCache> {
         koshi_paths::ensure_private_directory(cache_folder_path)?;
         let mut index = CacheIndex::default();
-        let mut scanned_blocks: Vec<(SystemTime, String, CacheBlockKey, u64)> = Vec::new();
+        let mut scanned_blocks = BTreeMap::new();
+        let mut scanned_bytes = 0u64;
         for folder_entry in std::fs::read_dir(cache_folder_path)? {
             let folder_entry = folder_entry?;
             if !folder_entry.file_type()?.is_file() {
                 continue;
             }
             let file_name = folder_entry.file_name().to_string_lossy().into_owned();
+            if !file_name.ends_with(".bin") {
+                std::fs::remove_file(folder_entry.path())?;
+                continue;
+            }
             let Some(header) = read_block_file_header(&folder_entry.path()) else {
                 tracing::warn!("the range cache file {file_name} does not parse; it is deleted");
-                let _ = std::fs::remove_file(folder_entry.path());
+                std::fs::remove_file(folder_entry.path())?;
                 continue;
             };
             let modified_time = folder_entry
                 .metadata()
                 .and_then(|metadata| metadata.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            scanned_blocks.push((
-                modified_time,
-                file_name,
-                CacheBlockKey {
-                    path_names: header.path_names,
-                    file_version: header.file_version,
-                    block_index: header.block_index,
-                },
-                header.byte_count,
-            ));
+            let byte_count = folder_entry.metadata()?.len().max(MIN_BLOCK_COST_BYTES);
+            let block_key = CacheBlockKey {
+                path_names: header.path_names,
+                file_version: header.file_version,
+                block_index: header.block_index,
+            };
+            scanned_blocks.insert((modified_time, file_name), (block_key, byte_count));
+            scanned_bytes += byte_count;
+            while scanned_bytes > maximum_byte_count {
+                let ((_, oldest), (_, cost)) = scanned_blocks
+                    .pop_first()
+                    .expect("over budget with at least one file");
+                std::fs::remove_file(cache_folder_path.join(oldest))?;
+                scanned_bytes -= cost;
+            }
         }
-        scanned_blocks
-            .sort_by_key(|(modified_time, file_name, _, _)| (*modified_time, file_name.clone()));
-        for (_, file_name, block_key, byte_count) in scanned_blocks {
+        for ((_, file_name), (block_key, byte_count)) in scanned_blocks {
+            if let Some(duplicate) = index.remove_block(&block_key) {
+                std::fs::remove_file(cache_folder_path.join(duplicate.file_name))?;
+            }
             let use_stamp = index.next_use_stamp;
             index.next_use_stamp += 1;
             index.insert_block(
@@ -276,22 +286,14 @@ impl RangeCache {
                 },
             );
         }
-        let mut evicted_file_names: Vec<String> = Vec::new();
-        while index.byte_count_on_disk > maximum_byte_count {
-            let Some((_, evicted_block)) = index.pop_least_recently_used() else {
-                break;
-            };
-            evicted_file_names.push(evicted_block.file_name);
-        }
+
         let cache = RangeCache {
             cache_folder_path: cache_folder_path.to_path_buf(),
             maximum_byte_count,
             index: Mutex::new(index),
             space_changed: Condvar::new(),
         };
-        for evicted_file_name in evicted_file_names {
-            cache.unlink_block_file(&evicted_file_name);
-        }
+
         Ok(cache)
     }
 
@@ -319,7 +321,11 @@ impl RangeCache {
             index.block_by_key.get(&block_key)?.clone()
         };
         let block_file_path = self.cache_folder_path.join(&cached_block_file.file_name);
-        let read_result = std::fs::read(&block_file_path).ok().and_then(|file_bytes| {
+        let read_result = std::fs::File::open(&block_file_path).ok().and_then(|file| {
+            let mut file_bytes = Vec::new();
+            file.take(RANGE_CACHE_BLOCK_BYTE_COUNT + MAX_HEADER_BYTES as u64 + 5)
+                .read_to_end(&mut file_bytes)
+                .ok()?;
             split_block_bytes(&file_bytes)
                 .map(|(header, payload_bytes)| (header, payload_bytes.to_vec()))
         });
@@ -349,18 +355,29 @@ impl RangeCache {
                 .index
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let stands_with_file_name =
-                index
-                    .block_by_key
-                    .get(&block_key)
-                    .is_some_and(|standing_block| {
-                        standing_block.file_name == cached_block_file.file_name
-                    });
-            if stands_with_file_name {
-                index.restamp_block(&block_key);
+            if index.block_by_key.get(&block_key)?.file_name != cached_block_file.file_name {
+                return None;
             }
+            index.restamp_block(&block_key);
         }
         Some(payload_bytes)
+    }
+
+    pub(crate) fn contains_block(
+        &self,
+        path_names: &[String],
+        file_version: &str,
+        block_index: u64,
+    ) -> bool {
+        let index = self
+            .index
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        index.block_by_key.contains_key(&CacheBlockKey {
+            path_names: path_names.to_vec(),
+            file_version: file_version.to_owned(),
+            block_index,
+        })
     }
 
     /// Store one block. A block larger than the cache limit stores
@@ -378,8 +395,19 @@ impl RangeCache {
         block_index: u64,
         block_bytes: &[u8],
     ) -> io::Result<()> {
-        let stored_byte_count = block_bytes.len() as u64;
-        if stored_byte_count > self.maximum_byte_count {
+        if block_bytes.is_empty() || block_bytes.len() as u64 > RANGE_CACHE_BLOCK_BYTE_COUNT {
+            return Ok(());
+        }
+        let header = CacheBlockHeader {
+            path_names: path_names.to_vec(),
+            file_version: file_version.to_owned(),
+            block_index,
+            byte_count: block_bytes.len() as u64,
+        };
+        let header_bytes = serde_json::to_vec(&header).map_err(io::Error::other)?;
+        let stored_byte_count =
+            (4 + header_bytes.len() as u64 + header.byte_count).max(MIN_BLOCK_COST_BYTES);
+        if header_bytes.len() > MAX_HEADER_BYTES || stored_byte_count > self.maximum_byte_count {
             return Ok(());
         }
         let block_key = CacheBlockKey {
@@ -387,11 +415,10 @@ impl RangeCache {
             file_version: file_version.to_string(),
             block_index,
         };
-        let file_name = block_file_name(path_names, file_version, block_index);
-        // Reserve under the index lock, evicting landed blocks
-        // until the reservation fits. When every byte stands
-        // reserved by puts in flight, wait for one of them to
-        // land or fail, then evict from what landed.
+        let mut random_bytes = [0; 16];
+        getrandom::fill(&mut random_bytes)
+            .map_err(|random_error| io::Error::other(random_error.to_string()))?;
+        let file_name = format!("{:032x}.bin", u128::from_le_bytes(random_bytes));
         let mut evicted_file_names: Vec<String> = Vec::new();
         {
             let mut index = self
@@ -399,10 +426,9 @@ impl RangeCache {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             loop {
-                // A standing block for this key leaves the index
-                // now; its file is replaced by the rename on
-                // success.
-                index.remove_block(&block_key);
+                if let Some(previous) = index.remove_block(&block_key) {
+                    evicted_file_names.push(previous.file_name);
+                }
                 while index.effective_byte_count() + stored_byte_count > self.maximum_byte_count {
                     let Some((_, evicted_block)) = index.pop_least_recently_used() else {
                         break;
@@ -422,19 +448,12 @@ impl RangeCache {
         for evicted_file_name in &evicted_file_names {
             self.unlink_block_file(evicted_file_name);
         }
-        let header = CacheBlockHeader {
-            path_names: path_names.to_vec(),
-            file_version: file_version.to_string(),
-            block_index,
-            byte_count: stored_byte_count,
-        };
-        let header_bytes = serde_json::to_vec(&header)
-            .map_err(|encode_error| io::Error::other(encode_error.to_string()))?;
+
         let new_file_name = format!("{file_name}.new");
         let new_file_path = self.cache_folder_path.join(&new_file_name);
         let write_result = (|| -> io::Result<()> {
             let mut new_file_options = OpenOptions::new();
-            new_file_options.create(true).truncate(true).write(true);
+            new_file_options.create_new(true).write(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -459,16 +478,13 @@ impl RangeCache {
             self.space_changed.notify_all();
             return Err(write_error);
         }
-        {
+        let replaced = {
             let mut index = self
                 .index
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             index.reserved_byte_count -= stored_byte_count;
-            // A concurrent put of the same key may have inserted
-            // a block meanwhile; replacing it uncounts its bytes
-            // before the new block counts its own.
-            index.remove_block(&block_key);
+            let replaced = index.remove_block(&block_key);
             let use_stamp = index.next_use_stamp;
             index.next_use_stamp += 1;
             index.insert_block(
@@ -479,19 +495,32 @@ impl RangeCache {
                     last_use_stamp: use_stamp,
                 },
             );
+            replaced
+        };
+        if let Some(previous) = replaced {
+            self.unlink_block_file(&previous.file_name);
         }
         self.space_changed.notify_all();
         Ok(())
     }
 
-    /// Delete every cached block of the file at `path_names`.
+    /// Delete the blocks at this path and under it.
     pub(crate) fn delete_path_blocks(&self, path_names: &[String]) {
         let removed_blocks = {
             let mut index = self
                 .index
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let removed_blocks = index.take_path_blocks(path_names);
+            let paths: Vec<_> = index
+                .block_keys_by_path
+                .range(path_names.to_vec()..)
+                .take_while(|(candidate, _)| candidate.starts_with(path_names))
+                .map(|(candidate, _)| candidate.clone())
+                .collect();
+            let removed_blocks: Vec<_> = paths
+                .iter()
+                .flat_map(|path| index.take_path_blocks(path))
+                .collect();
             drop(index);
             self.space_changed.notify_all();
             removed_blocks
