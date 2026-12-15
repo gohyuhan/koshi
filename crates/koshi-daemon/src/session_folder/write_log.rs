@@ -106,6 +106,7 @@ impl LogSnapshot {
                     target.append_write_streamed(
                         range.start_offset_byte_count,
                         range.byte_count,
+                        0,
                         target_folder_path,
                         |streamed_byte_count, output| {
                             let read_offset = source_data_offset
@@ -374,11 +375,13 @@ impl WriteLog {
         &mut self,
         offset: u64,
         bytes: &[u8],
+        base_file_length_bytes: u64,
         log_folder_path: &Path,
     ) -> Result<(), WriteLogError> {
         self.append_write_streamed(
             offset,
             bytes.len() as u64,
+            base_file_length_bytes,
             log_folder_path,
             |streamed_byte_count, output| {
                 let start = usize::try_from(streamed_byte_count).map_err(|_| invalid_log_data())?;
@@ -399,6 +402,7 @@ impl WriteLog {
         &mut self,
         offset: u64,
         byte_count: u64,
+        base_file_length_bytes: u64,
         log_folder_path: &Path,
         mut fill_chunk: FillChunk,
     ) -> Result<(), WriteLogError>
@@ -418,6 +422,34 @@ impl WriteLog {
         let previous_file_length_bytes = self.file_length_bytes;
         let previous_has_truncate = self.has_truncate;
         let previous_extents = self.extents.clone();
+        let previous_effective_length = self.effective_file_length(base_file_length_bytes);
+        if offset > previous_effective_length {
+            check_free_space(log_folder_path, ZERO_RECORD_BYTE_COUNT)?;
+            let missing_byte_count = offset - previous_effective_length;
+            let mut zero_record = [0u8; ZERO_RECORD_BYTE_COUNT as usize];
+            zero_record[0] = ZERO_RECORD_KIND;
+            zero_record[1..9].copy_from_slice(&previous_effective_length.to_le_bytes());
+            zero_record[9..17].copy_from_slice(&missing_byte_count.to_le_bytes());
+            let write_result = self
+                .data_file
+                .seek(SeekFrom::Start(previous_log_end))
+                .and_then(|_| self.data_file.write_all(&zero_record));
+            if let Err(io_error) = write_result {
+                let _ = self.data_file.set_len(previous_log_end);
+                return Err(WriteLogError::from(io_error));
+            }
+            self.log_end_offset = previous_log_end
+                .checked_add(ZERO_RECORD_BYTE_COUNT)
+                .ok_or_else(invalid_log_data)?;
+            apply_extent(
+                &mut self.extents,
+                LogExtent {
+                    start_offset_byte_count: previous_effective_length,
+                    byte_count: missing_byte_count,
+                    data_offset_in_log: None,
+                },
+            );
+        }
         let mut streamed_byte_count = 0u64;
         while streamed_byte_count < byte_count {
             let record_byte_count = (byte_count - streamed_byte_count).min(u32::MAX as u64);

@@ -208,7 +208,12 @@ impl Spool {
             .log
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        log.append_write(start_offset_byte_count, bytes, &self.folder_path)
+        log.append_write(
+            start_offset_byte_count,
+            bytes,
+            base_file_length_bytes,
+            &self.folder_path,
+        )
     }
 
     /// Truncate or extend the spool of `path_names` to `new_length`.

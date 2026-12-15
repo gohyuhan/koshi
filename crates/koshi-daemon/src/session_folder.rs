@@ -1544,9 +1544,9 @@ impl SessionFolder {
         }
         self.shared.flush_spool_into_outbox()?;
         self.finish_stopping_handles();
-        let result = self.shared.remove_mounted_state();
+        let removal_result = self.shared.remove_mounted_state();
         lease.take();
-        result
+        removal_result
     }
 
     /// Unmount at once when the grant ends. Returns `true` when a
@@ -1572,9 +1572,9 @@ impl SessionFolder {
         }
         self.shared.flush_spool_into_outbox()?;
         self.finish_stopping_handles();
-        let result = self.shared.remove_mounted_state();
+        let removal_result = self.shared.remove_mounted_state();
         lease.take();
-        result?;
+        removal_result?;
         Ok(true)
     }
 }
@@ -2452,13 +2452,7 @@ fn send_one_outbox_entry(
             )?;
             return Ok(());
         }
-        match compare_rebased_write_content(
-            shared,
-            &snapshot,
-            &path_names,
-            &desk_attributes,
-            call_start,
-        )? {
+        match compare_rebased_write_content(shared, &snapshot, &path_names, &desk_attributes)? {
             ContentCompareOutcome::SameContent => {}
             ContentCompareOutcome::ChangedOnDesk => {
                 set_outbox_entry_state_if_revision(
@@ -2731,77 +2725,89 @@ fn compare_rebased_write_content(
     snapshot: &outbox::OutboxSnapshot,
     path_names: &[String],
     desk_attributes: &FileServiceAttributes,
-    call_start: Instant,
 ) -> Result<ContentCompareOutcome, SessionFolderError> {
     let finished_write = &snapshot.finished_write;
     for dirty_range in &finished_write.snapshot.ranges {
         if dirty_range.byte_count == 0 {
             continue;
         }
-        loop {
+        let mut compared_byte_count = 0u64;
+        let mut range_writer = ComparingRangeWriter {
+            snapshot: &finished_write.snapshot,
+            data_file: &finished_write.data_file,
+            dirty_range,
+            compared_byte_count: 0,
+            is_changed: false,
+            local_error: None,
+        };
+        while compared_byte_count < dirty_range.byte_count {
             if shared.is_closed.load(Ordering::SeqCst) {
                 return Err(SessionFolderError::Unreachable);
             }
             if let Some(grant_refusal) = shared.grant_refusal_error() {
                 return Err(grant_refusal);
             }
-            if shared.is_past_deadline(call_start) {
-                return Err(SessionFolderError::Unreachable);
+            if range_writer.is_changed {
+                return Ok(ContentCompareOutcome::ChangedOnDesk);
             }
+            let attempt_start_offset_byte_count = compared_byte_count;
+            let request_start_offset_byte_count = dirty_range
+                .start_offset_byte_count
+                .checked_add(compared_byte_count)
+                .ok_or_else(|| {
+                    SessionFolderError::StateFolder(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the compare range end overflows",
+                    ))
+                })?;
+            let requested_byte_count = dirty_range.byte_count - compared_byte_count;
             let LiveConnection {
                 connection,
                 connection_generation,
-            } = shared.ensure_live_connection(call_start)?;
+            } = shared.ensure_live_connection(Instant::now())?;
             let started = lock(&shared.kept_entries).read_stamp();
-            let mut range_writer = ComparingRangeWriter {
-                snapshot: &finished_write.snapshot,
-                data_file: &finished_write.data_file,
-                dirty_range,
-                compared_byte_count: 0,
-                is_changed: false,
-                local_error: None,
-            };
+            range_writer.compared_byte_count = compared_byte_count;
             let answer = connection.read_byte_range_until(
                 path_names,
-                dirty_range.start_offset_byte_count,
-                dirty_range.byte_count,
+                request_start_offset_byte_count,
+                requested_byte_count,
                 &mut range_writer,
                 None,
             );
-            if let Some(local_error) = range_writer.local_error {
+            if let Some(local_error) = range_writer.local_error.take() {
                 return Err(SessionFolderError::StateFolder(local_error));
             }
             let can_apply =
                 lock(&shared.kept_entries).can_apply(path_names, connection_generation, started);
             if !can_apply {
+                compared_byte_count = attempt_start_offset_byte_count;
+                range_writer.compared_byte_count = attempt_start_offset_byte_count;
                 continue;
             }
             match answer {
                 Ok(range_answer) => {
                     if range_answer.head_file_version != desk_attributes.file_version
                         || range_answer.trailer_file_version != desk_attributes.file_version
-                        || range_answer.byte_count_read != dirty_range.byte_count
+                        || range_answer.byte_count_read != requested_byte_count
+                        || range_writer.is_changed
+                        || range_writer.compared_byte_count != dirty_range.byte_count
                     {
                         return Ok(ContentCompareOutcome::ChangedOnDesk);
                     }
+                    compared_byte_count = range_writer.compared_byte_count;
                 }
                 Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
                     return Ok(ContentCompareOutcome::GoneFromDesk);
                 }
                 Err(call_error) => {
+                    compared_byte_count = range_writer.compared_byte_count;
                     if let Some(session_error) =
                         shared.handle_call_error(call_error, connection_generation, &connection)
                     {
                         return Err(session_error);
                     }
-                    continue;
                 }
             }
-            if range_writer.is_changed || range_writer.compared_byte_count != dirty_range.byte_count
-            {
-                return Ok(ContentCompareOutcome::ChangedOnDesk);
-            }
-            break;
         }
     }
     Ok(ContentCompareOutcome::SameContent)
