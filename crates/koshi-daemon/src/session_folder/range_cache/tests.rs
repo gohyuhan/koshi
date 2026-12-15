@@ -1,0 +1,349 @@
+//! Tests for the range cache: the byte cap, header checks, failed
+//! writes, reopen, and eviction order.
+
+use std::fs;
+use std::path::PathBuf;
+
+use super::*;
+
+const ONE_MIB_BYTE_COUNT: u64 = 1024 * 1024;
+
+struct TestRangeCache {
+    _folder: tempfile::TempDir,
+    cache_folder_path: PathBuf,
+    cache: RangeCache,
+}
+
+fn open_test_cache(maximum_byte_count: u64) -> TestRangeCache {
+    let folder = tempfile::tempdir().expect("the temp folder makes");
+    let cache_folder_path = folder.path().join("cache");
+    let cache = RangeCache::open(&cache_folder_path, maximum_byte_count).expect("the cache opens");
+    TestRangeCache {
+        _folder: folder,
+        cache_folder_path,
+        cache,
+    }
+}
+
+fn block_bytes(block_seed: u8, byte_count: usize) -> Vec<u8> {
+    vec![block_seed; byte_count]
+}
+
+fn index_byte_total(cache: &RangeCache) -> u64 {
+    cache
+        .index
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .byte_count_on_disk
+}
+
+fn file_names_in(cache_folder_path: &Path) -> Vec<String> {
+    let mut file_names: Vec<String> = fs::read_dir(cache_folder_path)
+        .expect("the cache folder reads")
+        .map(|folder_entry| {
+            folder_entry
+                .expect("the folder entry reads")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    file_names.sort();
+    file_names
+}
+
+#[test]
+fn cache_bytes_on_disk_never_pass_limit_while_reading_3_mib_through_1_mib_cache() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    for block_index in 0..12u64 {
+        test_cache
+            .cache
+            .put_block(
+                &["file.bin".to_string()],
+                "v1",
+                block_index,
+                &block_bytes(0x61, 256 * 1024),
+            )
+            .expect("the block stores");
+        assert!(index_byte_total(&test_cache.cache) <= ONE_MIB_BYTE_COUNT);
+        let folder_byte_total: u64 = file_names_in(&test_cache.cache_folder_path)
+            .iter()
+            .map(|file_name| {
+                fs::metadata(test_cache.cache_folder_path.join(file_name))
+                    .expect("the metadata reads")
+                    .len()
+            })
+            .sum();
+        // Block bytes plus five header bytes at most per file stay
+        // within one extra block of newline-free headers; the payload
+        // total is the bounded quantity D6 names.
+        assert!(folder_byte_total <= ONE_MIB_BYTE_COUNT + 4096);
+    }
+    // The newest four blocks stand; the oldest read back as misses.
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&["file.bin".to_string()], "v1", 0, 256 * 1024),
+        None
+    );
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&["file.bin".to_string()], "v1", 11, 256 * 1024),
+        Some(block_bytes(0x61, 256 * 1024))
+    );
+}
+
+#[test]
+fn block_with_wrong_header_is_a_miss_and_file_is_deleted() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    test_cache
+        .cache
+        .put_block(&["a.txt".to_string()], "v1", 0, &block_bytes(0x62, 16))
+        .expect("the block stores");
+    let file_names = file_names_in(&test_cache.cache_folder_path);
+    assert_eq!(file_names.len(), 1);
+    fs::write(
+        test_cache.cache_folder_path.join(&file_names[0]),
+        b"garbage bytes",
+    )
+    .expect("the corrupt file writes");
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&["a.txt".to_string()], "v1", 0, 16),
+        None
+    );
+    assert_eq!(
+        file_names_in(&test_cache.cache_folder_path),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn block_with_cut_length_is_a_miss_and_file_is_deleted() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    test_cache
+        .cache
+        .put_block(
+            &["a.txt".to_string()],
+            "v1",
+            0,
+            &block_bytes(0x63, 256 * 1024),
+        )
+        .expect("the block stores");
+    let file_names = file_names_in(&test_cache.cache_folder_path);
+    assert_eq!(file_names.len(), 1);
+    let block_file_path = test_cache.cache_folder_path.join(&file_names[0]);
+    let block_file = fs::OpenOptions::new()
+        .write(true)
+        .open(&block_file_path)
+        .expect("the block file opens");
+    block_file.set_len(100).expect("the file truncates");
+    drop(block_file);
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&["a.txt".to_string()], "v1", 0, 256 * 1024),
+        None
+    );
+    assert_eq!(
+        file_names_in(&test_cache.cache_folder_path),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn block_stored_under_one_version_misses_under_another_version() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    test_cache
+        .cache
+        .put_block(&["a.txt".to_string()], "v1", 0, &block_bytes(0x64, 8))
+        .expect("the block stores");
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&["a.txt".to_string()], "v2", 0, 8),
+        None
+    );
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&["a.txt".to_string()], "v1", 0, 8),
+        Some(block_bytes(0x64, 8))
+    );
+}
+
+#[test]
+fn block_read_with_wrong_expected_length_is_a_miss_and_file_is_deleted() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    test_cache
+        .cache
+        .put_block(&["a.txt".to_string()], "v1", 0, &block_bytes(0x65, 100))
+        .expect("the block stores");
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&["a.txt".to_string()], "v1", 0, 200),
+        None
+    );
+    assert_eq!(
+        file_names_in(&test_cache.cache_folder_path),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn least_recently_read_block_leaves_first() {
+    let test_cache = open_test_cache(512 * 1024);
+    let path_names = vec!["a.txt".to_string()];
+    test_cache
+        .cache
+        .put_block(&path_names, "v1", 0, &block_bytes(0x66, 256 * 1024))
+        .expect("block zero stores");
+    test_cache
+        .cache
+        .put_block(&path_names, "v1", 1, &block_bytes(0x67, 256 * 1024))
+        .expect("block one stores");
+    // Read block zero: block one is now the longest-unused.
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&path_names, "v1", 0, 256 * 1024),
+        Some(block_bytes(0x66, 256 * 1024))
+    );
+    test_cache
+        .cache
+        .put_block(&path_names, "v1", 2, &block_bytes(0x68, 256 * 1024))
+        .expect("block two stores");
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&path_names, "v1", 1, 256 * 1024),
+        None
+    );
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&path_names, "v1", 0, 256 * 1024),
+        Some(block_bytes(0x66, 256 * 1024))
+    );
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&path_names, "v1", 2, 256 * 1024),
+        Some(block_bytes(0x68, 256 * 1024))
+    );
+}
+
+#[test]
+fn reopened_cache_finds_blocks_by_path_and_version() {
+    let folder = tempfile::tempdir().expect("the temp folder makes");
+    let cache_folder_path = folder.path().join("cache");
+    {
+        let cache =
+            RangeCache::open(&cache_folder_path, ONE_MIB_BYTE_COUNT).expect("the cache opens");
+        cache
+            .put_block(&["dir/a.txt".to_string()], "v7", 3, &block_bytes(0x69, 32))
+            .expect("the block stores");
+    }
+    let reopened_cache =
+        RangeCache::open(&cache_folder_path, ONE_MIB_BYTE_COUNT).expect("the cache reopens");
+    assert_eq!(
+        reopened_cache.read_block(&["dir/a.txt".to_string()], "v7", 3, 32),
+        Some(block_bytes(0x69, 32))
+    );
+    assert_eq!(index_byte_total(&reopened_cache), 32);
+}
+
+#[test]
+fn delete_path_blocks_removes_only_that_paths_blocks() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    test_cache
+        .cache
+        .put_block(&["a.txt".to_string()], "v1", 0, &block_bytes(0x6a, 8))
+        .expect("the first block stores");
+    test_cache
+        .cache
+        .put_block(&["b.txt".to_string()], "v1", 0, &block_bytes(0x6b, 8))
+        .expect("the second block stores");
+    test_cache.cache.delete_path_blocks(&["a.txt".to_string()]);
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&["a.txt".to_string()], "v1", 0, 8),
+        None
+    );
+    assert_eq!(
+        test_cache
+            .cache
+            .read_block(&["b.txt".to_string()], "v1", 0, 8),
+        Some(block_bytes(0x6b, 8))
+    );
+    assert_eq!(file_names_in(&test_cache.cache_folder_path).len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_write_fails_in_read_only_folder_and_leaves_no_block() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = tempfile::tempdir().expect("the temp folder makes");
+    let cache_folder_path = folder.path().join("cache");
+    let cache = RangeCache::open(&cache_folder_path, ONE_MIB_BYTE_COUNT).expect("the cache opens");
+    fs::set_permissions(&cache_folder_path, fs::Permissions::from_mode(0o555))
+        .expect("the folder turns read-only");
+    let put_result = cache.put_block(&["a.txt".to_string()], "v1", 0, &block_bytes(0x6c, 8));
+    fs::set_permissions(&cache_folder_path, fs::Permissions::from_mode(0o755))
+        .expect("the folder turns writable");
+    assert!(put_result.is_err());
+    assert_eq!(index_byte_total(&cache), 0);
+    assert_eq!(file_names_in(&cache_folder_path), Vec::<String>::new());
+    assert_eq!(cache.read_block(&["a.txt".to_string()], "v1", 0, 8), None);
+}
+
+#[test]
+fn concurrent_puts_never_pass_the_byte_limit() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    let cache = std::sync::Arc::new(test_cache.cache);
+    let mut put_threads = Vec::new();
+    for thread_index in 0..8u64 {
+        let cache = std::sync::Arc::clone(&cache);
+        put_threads.push(std::thread::spawn(move || {
+            for block_offset in 0..4u64 {
+                let block_index = thread_index * 4 + block_offset;
+                cache
+                    .put_block(
+                        &["shared.bin".to_string()],
+                        "v1",
+                        block_index,
+                        &block_bytes(0x70, 256 * 1024),
+                    )
+                    .expect("the block stores");
+            }
+        }));
+    }
+    for put_thread in put_threads {
+        put_thread.join().expect("the put thread ends");
+    }
+    let indexed_byte_count = index_byte_total(&cache);
+    assert!(
+        indexed_byte_count <= ONE_MIB_BYTE_COUNT,
+        "indexed bytes are {indexed_byte_count}"
+    );
+    let file_names = file_names_in(&test_cache.cache_folder_path);
+    assert_eq!(
+        indexed_byte_count,
+        file_names.len() as u64 * 256 * 1024,
+        "every indexed byte stands in one block file"
+    );
+    let on_disk_byte_count: u64 = file_names
+        .iter()
+        .map(|file_name| {
+            fs::metadata(test_cache.cache_folder_path.join(file_name))
+                .expect("the metadata reads")
+                .len()
+        })
+        .sum();
+    assert!(on_disk_byte_count <= ONE_MIB_BYTE_COUNT + file_names.len() as u64 * 4096);
+}

@@ -461,6 +461,21 @@ pub const FILE_SERVICE_WRITE_JOURNAL_FORMAT: Surface = Surface {
     released_version: None,
 };
 
+/// The session folder state: `session-folders/<server key>` under the
+/// per-user state folder, mode 0700. The folder holds a `format` file
+/// whose text is the format number and a newline, an `ids` file with
+/// one entry id per reached session machine path, and a `cache` folder
+/// with the read byte ranges. A `format` file holding any other text
+/// makes the reader refuse the folder and change nothing in it.
+///
+/// No release before this one carries this folder.
+pub const SESSION_FOLDER_STATE_FORMAT: Surface = Surface {
+    surface_name: "session folder state format",
+    minimum_version: 1,
+    maximum_version: 1,
+    released_version: None,
+};
+
 /// Every versioned surface this build carries. A surface absent from this list
 /// is not checked against the cadence rule.
 pub const SURFACES: &[Surface] = &[
@@ -480,6 +495,7 @@ pub const SURFACES: &[Surface] = &[
     ROUTER_RESUME_FORMAT,
     FORWARD_PORT_LOCK_FORMAT,
     FILE_SERVICE_WRITE_JOURNAL_FORMAT,
+    SESSION_FOLDER_STATE_FORMAT,
 ];
 
 impl Surface {

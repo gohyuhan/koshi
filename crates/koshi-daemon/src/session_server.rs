@@ -42,7 +42,7 @@
 //! deletes the file — and deletes it just the same when it cannot come up at
 //! all. A new image that never starts leaves the file behind, and the router
 //! removes it once it is older than
-//! [`RESTART_WINDOW_DURATION`](koshi_ipc::endpoint::RESTART_WINDOW_DURATION).
+//! [`koshi_ipc::endpoint::RESTART_WINDOW_DURATION`].
 //!
 //! Nothing irreversible happens before the panes are held still. A swap that
 //! cannot start leaves the session serving in this process with every pane and
