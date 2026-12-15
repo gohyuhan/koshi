@@ -359,7 +359,8 @@ impl WriteLog {
 
     /// Open the log at `data_file_path` and replay its committed
     /// records. The file cut ends before the first byte that is not
-    /// part of a complete commit. A damaged log returns
+    /// part of a complete commit. A cut logs one warning with the
+    /// removed and kept byte counts. A damaged log returns
     /// [`io::ErrorKind::InvalidData`] and changes nothing on disk.
     pub(crate) fn open(data_file_path: PathBuf) -> io::Result<WriteLog> {
         let data_file = OpenOptions::new()
@@ -370,11 +371,25 @@ impl WriteLog {
         let replay = replay_write_log(&data_file, file_byte_count)?;
         let log_end_offset = match replay.end {
             ReplayEnd::Committed => file_byte_count,
-            ReplayEnd::TornLastCommit { cut_to_byte_count }
-            | ReplayEnd::UnfinishedTail { cut_to_byte_count } => {
-                data_file.set_len(cut_to_byte_count)?;
+            ReplayEnd::TornLastCommit { cut_to_byte_count } => {
+                let kept_byte_count = cut_to_byte_count;
+                let cut_byte_count = file_byte_count - kept_byte_count;
+                data_file.set_len(kept_byte_count)?;
                 data_file.sync_all()?;
-                cut_to_byte_count
+                tracing::warn!(
+                    "a session folder write log cut its last commit after a checksum mismatch: {cut_byte_count} bytes removed, {kept_byte_count} bytes kept"
+                );
+                kept_byte_count
+            }
+            ReplayEnd::UnfinishedTail { cut_to_byte_count } => {
+                let kept_byte_count = cut_to_byte_count;
+                let cut_byte_count = file_byte_count - kept_byte_count;
+                data_file.set_len(kept_byte_count)?;
+                data_file.sync_all()?;
+                tracing::warn!(
+                    "a session folder write log cut an unfinished edit: {cut_byte_count} bytes removed, {kept_byte_count} bytes kept"
+                );
+                kept_byte_count
             }
             ReplayEnd::DamagedBeforeLastCommit => {
                 return Err(io::Error::new(
