@@ -48,7 +48,7 @@ struct LocalFileState {
 struct LocalFile {
     file_number: u64,
     meta: LocalMeta,
-    state: Mutex<LocalFileState>,
+    local_file_state: Mutex<LocalFileState>,
     meta_file_path: PathBuf,
     data_file_path: PathBuf,
 }
@@ -109,7 +109,7 @@ impl LocalStore {
                 Arc::new(LocalFile {
                     file_number,
                     meta,
-                    state: Mutex::new(LocalFileState {
+                    local_file_state: Mutex::new(LocalFileState {
                         file,
                         revision: 1,
                         byte_count,
@@ -170,7 +170,7 @@ impl LocalStore {
         let file_entry = Arc::new(LocalFile {
             file_number,
             meta: meta.clone(),
-            state: Mutex::new(LocalFileState {
+            local_file_state: Mutex::new(LocalFileState {
                 file,
                 revision: 1,
                 byte_count: 0,
@@ -202,19 +202,19 @@ impl LocalStore {
         let local_file = self
             .find_file(path_names)
             .ok_or(LocalStoreError::NotFound)?;
-        let state = local_file
-            .state
+        let local_file_state = local_file
+            .local_file_state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let end_offset = start_offset_byte_count
             .saturating_add(byte_count)
-            .min(state.byte_count);
+            .min(local_file_state.byte_count);
         if start_offset_byte_count >= end_offset {
             return Ok(());
         }
         let read_byte_count = (end_offset - start_offset_byte_count) as usize;
         let mut buffer = vec![0u8; read_byte_count];
-        read_exact_at(&state.file, start_offset_byte_count, &mut buffer)?;
+        read_exact_at(&local_file_state.file, start_offset_byte_count, &mut buffer)?;
         output_bytes.extend_from_slice(&buffer);
         Ok(())
     }
@@ -230,34 +230,36 @@ impl LocalStore {
         let local_file = self
             .find_file(path_names)
             .ok_or(LocalStoreError::NotFound)?;
-        let mut state = local_file
-            .state
+        let mut local_file_state = local_file
+            .local_file_state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let end_offset = start_offset_byte_count.saturating_add(bytes.len() as u64);
-        let previous_byte_count = state.byte_count;
+        let previous_byte_count = local_file_state.byte_count;
         let growth = end_offset.saturating_sub(previous_byte_count);
         self.reserve_growth(growth)?;
         if end_offset > previous_byte_count {
-            if let Err(io_error) = state.file.set_len(end_offset) {
+            if let Err(io_error) = local_file_state.file.set_len(end_offset) {
                 self.release_growth(growth);
                 return Err(LocalStoreError::Io(io_error));
             }
         }
-        if let Err(io_error) = write_all_at(&mut state.file, start_offset_byte_count, bytes) {
+        if let Err(io_error) =
+            write_all_at(&mut local_file_state.file, start_offset_byte_count, bytes)
+        {
             if end_offset > previous_byte_count {
-                match state.file.set_len(previous_byte_count) {
+                match local_file_state.file.set_len(previous_byte_count) {
                     Ok(()) => self.release_growth(growth),
                     Err(_) => {
-                        state.byte_count = end_offset;
-                        state.revision += 1;
+                        local_file_state.byte_count = end_offset;
+                        local_file_state.revision += 1;
                     }
                 }
             }
             return Err(LocalStoreError::Io(io_error));
         }
-        state.byte_count = state.byte_count.max(end_offset);
-        state.revision += 1;
+        local_file_state.byte_count = local_file_state.byte_count.max(end_offset);
+        local_file_state.revision += 1;
         Ok(())
     }
 
@@ -270,22 +272,22 @@ impl LocalStore {
         let local_file = self
             .find_file(path_names)
             .ok_or(LocalStoreError::NotFound)?;
-        let mut state = local_file
-            .state
+        let mut local_file_state = local_file
+            .local_file_state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let previous_byte_count = state.byte_count;
+        let previous_byte_count = local_file_state.byte_count;
         let growth = new_length.saturating_sub(previous_byte_count);
         self.reserve_growth(growth)?;
-        if let Err(io_error) = state.file.set_len(new_length) {
+        if let Err(io_error) = local_file_state.file.set_len(new_length) {
             self.release_growth(growth);
             return Err(LocalStoreError::Io(io_error));
         }
         if previous_byte_count > new_length {
             self.release_growth(previous_byte_count - new_length);
         }
-        state.byte_count = new_length;
-        state.revision += 1;
+        local_file_state.byte_count = new_length;
+        local_file_state.revision += 1;
         Ok(())
     }
 
@@ -362,11 +364,11 @@ impl LocalStore {
 }
 
 fn local_file_attributes(local_file: &LocalFile) -> FileServiceAttributes {
-    let state = local_file
-        .state
+    let local_file_state = local_file
+        .local_file_state
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let modified_time_unix_ns = state
+    let modified_time_unix_ns = local_file_state
         .file
         .metadata()
         .ok()
@@ -376,8 +378,11 @@ fn local_file_attributes(local_file: &LocalFile) -> FileServiceAttributes {
         .unwrap_or(0);
     FileServiceAttributes {
         entry_kind: FileEntryKind::RegularFile,
-        file_length_bytes: state.byte_count,
-        file_version: format!("local-{}-{}", local_file.file_number, state.revision),
+        file_length_bytes: local_file_state.byte_count,
+        file_version: format!(
+            "local-{}-{}",
+            local_file.file_number, local_file_state.revision
+        ),
         unix_mode: local_file.meta.unix_mode & !0o111,
         modified_time_unix_ns,
     }

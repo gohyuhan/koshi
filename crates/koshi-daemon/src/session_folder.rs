@@ -78,7 +78,7 @@ pub struct ShownOutboxEntry {
     /// The resulting file length after the edit.
     pub file_length_bytes: u64,
     /// What the entry waits for.
-    pub state: OutboxEntryState,
+    pub outbox_state: OutboxEntryState,
     /// The changed ranges in offset order.
     pub written_ranges: Vec<WrittenRange>,
     /// The bytes for the ranges in offset order.
@@ -1465,7 +1465,7 @@ impl SessionFolder {
                     path_names: snapshot.meta.path_names,
                     base_version: snapshot.meta.base_version,
                     file_length_bytes: snapshot.finished_write.file_length_bytes,
-                    state: snapshot.meta.outbox_state,
+                    outbox_state: snapshot.meta.outbox_state,
                     written_ranges: snapshot.finished_write.written_ranges,
                     range_bytes: snapshot.finished_write.range_bytes,
                 }))
