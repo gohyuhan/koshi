@@ -3,15 +3,15 @@
 //! limit and survives unmount.
 
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use super::spool::FinishedWrite;
+use super::lock;
+use super::spool::{sync_directory, write_meta_file, FinishedWrite};
 use super::write_log::{WriteLog, WriteLogError};
 
 /// What an outbox entry waits for.
@@ -109,12 +109,18 @@ struct OutboxEntry {
     data_file_path: PathBuf,
 }
 
+#[derive(Default)]
+struct OutboxIndex {
+    entries_by_number: BTreeMap<u64, Arc<OutboxEntry>>,
+    number_by_path: BTreeMap<Vec<String>, u64>,
+}
+
 /// The outbox of one session folder.
 pub(crate) struct Outbox {
     folder_path: PathBuf,
-    entries_by_number: Mutex<BTreeMap<u64, Arc<OutboxEntry>>>,
+    index: Mutex<OutboxIndex>,
     unreadable_entries: Mutex<Vec<OutboxEntrySummary>>,
-    creation_lock: Mutex<()>,
+
     mutation_lock: Mutex<()>,
     next_entry_number: Mutex<u64>,
 }
@@ -125,7 +131,7 @@ impl Outbox {
     /// listed as `Unreadable`.
     pub(crate) fn open(folder_path: &Path) -> io::Result<Outbox> {
         koshi_paths::ensure_private_directory(folder_path)?;
-        let mut entries_by_number = BTreeMap::new();
+        let mut index = OutboxIndex::default();
         let mut unreadable_entries = Vec::new();
         let mut highest_entry_number = 0u64;
         for folder_entry in std::fs::read_dir(folder_path)? {
@@ -161,7 +167,17 @@ impl Outbox {
                     continue;
                 }
             };
-            entries_by_number.insert(
+            if index
+                .number_by_path
+                .insert(meta.path_names.clone(), entry_number)
+                .is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "two outbox entries name the same path",
+                ));
+            }
+            index.entries_by_number.insert(
                 entry_number,
                 Arc::new(OutboxEntry {
                     entry_number,
@@ -175,36 +191,31 @@ impl Outbox {
         }
         Ok(Outbox {
             folder_path: folder_path.to_path_buf(),
-            entries_by_number: Mutex::new(entries_by_number),
+            index: Mutex::new(index),
             unreadable_entries: Mutex::new(unreadable_entries),
-            creation_lock: Mutex::new(()),
+
             mutation_lock: Mutex::new(()),
             next_entry_number: Mutex::new(highest_entry_number + 1),
         })
     }
 
     fn find_entry(&self, entry_number: u64) -> Option<Arc<OutboxEntry>> {
-        self.entries_by_number
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        lock(&self.index)
+            .entries_by_number
             .get(&entry_number)
             .cloned()
     }
 
-    fn find_entry_number_by_path(&self, path_names: &[String]) -> Option<u64> {
-        self.entries_by_number
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .iter()
-            .find(|(_, outbox_entry)| {
-                outbox_entry
-                    .meta
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .path_names
-                    == path_names
-            })
-            .map(|(entry_number, _)| *entry_number)
+    fn find_entry_by_path(&self, path_names: &[String]) -> Option<Arc<OutboxEntry>> {
+        let index = lock(&self.index);
+        let entry_number = index.number_by_path.get(path_names)?;
+        index.entries_by_number.get(entry_number).cloned()
+    }
+
+    pub(super) fn entry_path(&self, entry_number: u64) -> Option<Vec<String>> {
+        let outbox_entry = self.find_entry(entry_number)?;
+        let meta = lock(&outbox_entry.meta);
+        Some(meta.path_names.clone())
     }
 
     /// Add a finished write to the outbox. An entry for the same path
@@ -219,22 +230,12 @@ impl Outbox {
             .mutation_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let existing_entry_number = self.find_entry_number_by_path(&finished_write.path_names);
-        if let Some(entry_number) = existing_entry_number {
-            let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
-            self.append_finished_write_to_entry(
-                &outbox_entry,
-                &finished_write,
-                outbox_state,
-                true,
-            )?;
-            let revision = outbox_entry.revision.fetch_add(1, Ordering::SeqCst) + 1;
-            return Ok((entry_number, revision));
+        if let Some(outbox_entry) = self.find_entry_by_path(&finished_write.path_names) {
+            let revision =
+                self.append_finished_write_to_entry(&outbox_entry, &finished_write, outbox_state)?;
+            sync_directory(&self.folder_path)?;
+            return Ok((outbox_entry.entry_number, revision));
         }
-        let _creation_guard = self
-            .creation_lock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
         let entry_number = {
             let mut next_entry_number = self
                 .next_entry_number
@@ -257,24 +258,27 @@ impl Outbox {
                 outbox_state: outbox_state.clone(),
             }),
             log: Mutex::new(log),
-            revision: AtomicU64::new(1),
+            revision: AtomicU64::new(0),
             meta_file_path,
             data_file_path,
         });
-        self.append_finished_write_to_entry(&outbox_entry, &finished_write, outbox_state, false)?;
-        write_outbox_meta_file(
-            &outbox_entry.meta_file_path,
-            &outbox_entry
-                .meta
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
-        )?;
+        let revision =
+            match self.append_finished_write_to_entry(&outbox_entry, &finished_write, outbox_state)
+            {
+                Ok(revision) => revision,
+                Err(append_error) => {
+                    std::fs::remove_file(&outbox_entry.data_file_path)?;
+                    return Err(append_error);
+                }
+            };
+        let mut index = lock(&self.index);
+        index
+            .number_by_path
+            .insert(finished_write.path_names, entry_number);
+        index.entries_by_number.insert(entry_number, outbox_entry);
+        drop(index);
         sync_directory(&self.folder_path)?;
-        self.entries_by_number
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(entry_number, outbox_entry);
-        Ok((entry_number, 1))
+        Ok((entry_number, revision))
     }
 
     fn append_finished_write_to_entry(
@@ -282,50 +286,35 @@ impl Outbox {
         outbox_entry: &OutboxEntry,
         finished_write: &FinishedWrite,
         outbox_state: OutboxEntryState,
-        keep_base: bool,
-    ) -> Result<(), OutboxError> {
-        let mut log = outbox_entry
-            .log
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let truncate_base_length_bytes = if keep_base {
-            0
-        } else {
-            finished_write.base_file_length_bytes
-        };
-        log.append_truncate(
-            finished_write.file_length_bytes,
-            truncate_base_length_bytes,
-            &self.folder_path,
+    ) -> Result<u64, OutboxError> {
+        let mut log = lock(&outbox_entry.log);
+        let mut updated_meta = lock(&outbox_entry.meta).clone();
+        updated_meta.file_length_bytes = finished_write.file_length_bytes;
+        updated_meta.outbox_state = outbox_state;
+        log.commit_append(
+            |log| {
+                log.append_truncate(
+                    finished_write.file_length_bytes,
+                    updated_meta.base_file_length_bytes,
+                    &self.folder_path,
+                )?;
+                finished_write.snapshot.copy_into_write_log(
+                    &finished_write.data_file,
+                    log,
+                    &self.folder_path,
+                )
+            },
+            || write_meta_file(&outbox_entry.meta_file_path, &updated_meta),
         )?;
-        finished_write.snapshot.copy_into_write_log(
-            &finished_write.data_file,
-            &mut log,
-            &self.folder_path,
-        )?;
-        log.sync_all()?;
-        let mut meta = outbox_entry
-            .meta
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if !keep_base {
-            meta.base_version = finished_write.base_version.clone();
-            meta.base_file_length_bytes = finished_write.base_file_length_bytes;
-        }
-        meta.file_length_bytes = finished_write.file_length_bytes;
-        meta.outbox_state = outbox_state;
-        write_outbox_meta_file(&outbox_entry.meta_file_path, &meta)?;
-        sync_directory(&self.folder_path)?;
-        Ok(())
+        *lock(&outbox_entry.meta) = updated_meta;
+        Ok(outbox_entry.revision.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
     /// Every readable outbox entry, ordered by entry number, plus the
     /// unreadable entries.
     pub(crate) fn list_entries(&self) -> Vec<OutboxEntrySummary> {
-        let outbox_entries: Vec<Arc<OutboxEntry>> = self
+        let outbox_entries: Vec<Arc<OutboxEntry>> = lock(&self.index)
             .entries_by_number
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .values()
             .cloned()
             .collect();
@@ -359,11 +348,7 @@ impl Outbox {
 
     /// Whether the outbox holds no entry.
     pub(crate) fn is_empty(&self) -> bool {
-        let entries_empty = self
-            .entries_by_number
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .is_empty();
+        let entries_empty = lock(&self.index).entries_by_number.is_empty();
         let unreadable_empty = self
             .unreadable_entries
             .lock()
@@ -375,15 +360,8 @@ impl Outbox {
     /// Take a snapshot of one entry.
     pub(crate) fn snapshot(&self, entry_number: u64) -> Result<OutboxSnapshot, OutboxError> {
         let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
-        let meta = outbox_entry
-            .meta
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
-        let log = outbox_entry
-            .log
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let log = lock(&outbox_entry.log);
+        let meta = lock(&outbox_entry.meta).clone();
         let snapshot = log.snapshot();
         let data_file = log.try_clone_data_file()?;
         Ok(OutboxSnapshot {
@@ -422,8 +400,10 @@ impl Outbox {
             .meta
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        meta.outbox_state = outbox_state;
-        write_outbox_meta_file(&outbox_entry.meta_file_path, &meta)?;
+        let mut updated_meta = meta.clone();
+        updated_meta.outbox_state = outbox_state;
+        write_meta_file(&outbox_entry.meta_file_path, &updated_meta)?;
+        *meta = updated_meta;
         sync_directory(&self.folder_path)?;
         Ok(true)
     }
@@ -450,8 +430,10 @@ impl Outbox {
                 current_state: meta.outbox_state.clone(),
             });
         }
-        meta.outbox_state = outbox_state;
-        write_outbox_meta_file(&outbox_entry.meta_file_path, &meta)?;
+        let mut updated_meta = meta.clone();
+        updated_meta.outbox_state = outbox_state;
+        write_meta_file(&outbox_entry.meta_file_path, &updated_meta)?;
+        *meta = updated_meta;
         sync_directory(&self.folder_path)?;
         Ok(())
     }
@@ -482,10 +464,12 @@ impl Outbox {
                 .meta
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            meta.base_version = new_version.to_string();
-            meta.base_file_length_bytes = sent_file_length_bytes;
-            meta.outbox_state = OutboxEntryState::WaitingToSend;
-            write_outbox_meta_file(&meta_file_path, &meta)?;
+            let mut updated_meta = meta.clone();
+            updated_meta.base_version = new_version.to_string();
+            updated_meta.base_file_length_bytes = sent_file_length_bytes;
+            updated_meta.outbox_state = OutboxEntryState::WaitingToSend;
+            write_meta_file(&meta_file_path, &updated_meta)?;
+            *meta = updated_meta;
         }
         sync_directory(&self.folder_path)?;
         Ok(false)
@@ -497,10 +481,8 @@ impl Outbox {
             .mutation_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let entry_numbers: Vec<u64> = self
+        let entry_numbers: Vec<u64> = lock(&self.index)
             .entries_by_number
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
             .keys()
             .copied()
             .collect();
@@ -513,8 +495,10 @@ impl Outbox {
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
                 if meta.outbox_state == OutboxEntryState::WaitingToSend {
-                    meta.outbox_state = OutboxEntryState::NeedsChoice;
-                    write_outbox_meta_file(&meta_file_path, &meta)?;
+                    let mut updated_meta = meta.clone();
+                    updated_meta.outbox_state = OutboxEntryState::NeedsChoice;
+                    write_meta_file(&meta_file_path, &updated_meta)?;
+                    *meta = updated_meta;
                 }
             }
         }
@@ -536,10 +520,10 @@ impl Outbox {
             remove_file_if_present(&outbox_entry.meta_file_path)?;
             remove_file_if_present(&outbox_entry.data_file_path)?;
             sync_directory(&self.folder_path)?;
-            self.entries_by_number
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .remove(&entry_number);
+            let meta = lock(&outbox_entry.meta);
+            let mut index = lock(&self.index);
+            index.number_by_path.remove(&meta.path_names);
+            index.entries_by_number.remove(&entry_number);
             return Ok(());
         }
         let is_unreadable_entry = self
@@ -564,8 +548,7 @@ impl Outbox {
     /// The metadata of the outbox entry for `path_names`, when one
     /// exists.
     pub(crate) fn entry_meta_for_path(&self, path_names: &[String]) -> Option<OutboxMeta> {
-        let entry_number = self.find_entry_number_by_path(path_names)?;
-        let outbox_entry = self.find_entry(entry_number)?;
+        let outbox_entry = self.find_entry_by_path(path_names)?;
         let meta = outbox_entry
             .meta
             .lock()
@@ -575,26 +558,21 @@ impl Outbox {
     }
 
     /// Overlay outbox bytes for `path_names` onto `output_slice`.
-    /// Returns whether an entry for `path_names` exists.
     pub(crate) fn overlay_into(
         &self,
         path_names: &[String],
         start_offset_byte_count: u64,
         end_offset_byte_count: u64,
         output_slice: &mut [u8],
-    ) -> io::Result<bool> {
-        let Some(entry_number) = self.find_entry_number_by_path(path_names) else {
-            return Ok(false);
-        };
-        let Some(outbox_entry) = self.find_entry(entry_number) else {
-            return Ok(false);
+    ) -> io::Result<()> {
+        let Some(outbox_entry) = self.find_entry_by_path(path_names) else {
+            return Ok(());
         };
         let log = outbox_entry
             .log
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        log.overlay_into(start_offset_byte_count, end_offset_byte_count, output_slice)?;
-        Ok(true)
+        log.overlay_into(start_offset_byte_count, end_offset_byte_count, output_slice)
     }
 }
 
@@ -616,18 +594,6 @@ fn remove_file_if_present(file_path: &Path) -> io::Result<()> {
     }
 }
 
-fn sync_directory(folder_path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::fs::File::open(folder_path)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = folder_path;
-        Ok(())
-    }
-}
-
 fn read_outbox_meta_file(meta_file_path: &Path) -> io::Result<OutboxMeta> {
     let meta_bytes = std::fs::read(meta_file_path)?;
     serde_json::from_slice(&meta_bytes).map_err(|json_error| {
@@ -636,27 +602,6 @@ fn read_outbox_meta_file(meta_file_path: &Path) -> io::Result<OutboxMeta> {
             format!("the outbox meta did not decode: {json_error}"),
         )
     })
-}
-
-fn write_outbox_meta_file(meta_file_path: &Path, meta: &OutboxMeta) -> io::Result<()> {
-    let meta_bytes = serde_json::to_vec(meta).map_err(|json_error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("the outbox meta did not encode: {json_error}"),
-        )
-    })?;
-    let new_meta_path = meta_file_path.with_extension("meta.new");
-    let mut open_options = OpenOptions::new();
-    open_options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_options.mode(0o600);
-    }
-    let mut meta_file = open_options.open(&new_meta_path)?;
-    meta_file.write_all(&meta_bytes)?;
-    meta_file.sync_all()?;
-    std::fs::rename(&new_meta_path, meta_file_path)
 }
 
 #[cfg(test)]

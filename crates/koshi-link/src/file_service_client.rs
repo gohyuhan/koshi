@@ -21,8 +21,8 @@ use koshi_ipc::error::IpcError;
 use koshi_ipc::file_service::{
     read_file_service_record, validate_path_names, write_file_service_record, CreatedLinkTarget,
     FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
-    FileServiceRefusal, WrittenRange, MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_RUNNING_CALL_COUNT,
-    MAX_SUBFOLDER_ENTRY_COUNT,
+    FileServiceRefusal, WrittenRange, MAX_CALL_RECORD_BYTE_COUNT, MAX_LISTED_NAME_COUNT_PER_RECORD,
+    MAX_RUNNING_CALL_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
 };
 use koshi_ipc::forward_stream::{
     split_stream_socket, ForwardStreamEngine, ForwardStreamRole, StreamOpenRefusal, StreamSocket,
@@ -669,10 +669,10 @@ impl FileServiceConnection {
             base_version,
             file_length_bytes,
             written_ranges,
-            |output| {
+            |chunk_bytes| {
                 let remaining_byte_count = range_bytes.len().saturating_sub(range_bytes_offset);
-                let fill_byte_count = output.len().min(remaining_byte_count);
-                output[..fill_byte_count].copy_from_slice(
+                let fill_byte_count = chunk_bytes.len().min(remaining_byte_count);
+                chunk_bytes[..fill_byte_count].copy_from_slice(
                     &range_bytes[range_bytes_offset..range_bytes_offset + fill_byte_count],
                 );
                 range_bytes_offset += fill_byte_count;
@@ -942,6 +942,7 @@ impl FileServiceConnection {
         call: &FileServiceCall,
         deadline: Instant,
     ) -> Result<CallStreamSocket, FileServiceCallError> {
+        let call_record = encode_call_record(call)?;
         let _slot_guard = self.running_call_slots.acquire(deadline)?;
         let (engine_end_socket, client_end_socket) =
             create_client_socket_pair().map_err(|_| FileServiceCallError::ConnectionEnded)?;
@@ -965,10 +966,26 @@ impl FileServiceConnection {
             deadline: Some(deadline),
             _slot_guard,
         };
-        write_file_service_record(&mut call_stream, call)
+        call_stream
+            .write_all(&call_record)
             .map_err(|write_error| call_read_error(&write_error))?;
         Ok(call_stream)
     }
+}
+
+/// Check the framed request before opening a stream or reading any body bytes.
+fn encode_call_record(call: &FileServiceCall) -> Result<Vec<u8>, FileServiceCallError> {
+    let mut call_record = Vec::new();
+    let refusal = match call {
+        FileServiceCall::WriteSessionFile { .. } => FileServiceRefusal::InvalidWrittenRanges,
+        _ => FileServiceRefusal::InvalidName,
+    };
+    if write_file_service_record(&mut call_record, call).is_err()
+        || call_record.len() > size_of::<u32>() + MAX_CALL_RECORD_BYTE_COUNT as usize
+    {
+        return Err(FileServiceCallError::Refused(refusal));
+    }
+    Ok(call_record)
 }
 
 impl Drop for FileServiceConnection {

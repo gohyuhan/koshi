@@ -22,42 +22,16 @@ fn write_log_appends_writes_and_truncates_and_replays_after_reopen() {
         log.snapshot_ranges_and_bytes().expect("the snapshot reads");
     assert_eq!(
         written_ranges,
-        vec![
-            koshi_ipc::file_service::WrittenRange {
-                start_offset_byte_count: 2,
-                byte_count: 2,
-            },
-            koshi_ipc::file_service::WrittenRange {
-                start_offset_byte_count: 4,
-                byte_count: 2,
-            },
-        ]
+        vec![WrittenRange {
+            start_offset_byte_count: 2,
+            byte_count: 4
+        }]
     );
     assert_eq!(range_bytes, b"abXY");
-    let mut output = [0u8; 7];
-    log.overlay_into(0, 7, &mut output)
+    let mut read_bytes = [0u8; 7];
+    log.overlay_into(0, 7, &mut read_bytes)
         .expect("the overlay reads");
-    assert_eq!(output, [0, 0, b'a', b'b', b'X', b'Y', 0]);
-}
-
-#[test]
-fn write_log_rebase_after_save_removes_nothing_when_empty_source() {
-    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
-    let data_file_path = temp_directory.path().join("spool.data");
-    let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
-    log.append_write(0, b"one", 0, temp_directory.path())
-        .expect("the write lands");
-    let end_offset = log.snapshot().log_end_offset;
-    assert!(!log
-        .rebase_after_save(end_offset, 3)
-        .expect("the rebase lands"));
-    assert_eq!(log.effective_file_length(3), 3);
-    assert_eq!(
-        log.snapshot_ranges_and_bytes()
-            .expect("the snapshot reads")
-            .0,
-        Vec::new()
-    );
+    assert_eq!(read_bytes, [0, 0, b'a', b'b', b'X', b'Y', 0]);
 }
 
 #[test]
@@ -73,10 +47,10 @@ fn write_log_extension_after_shortening_reads_zero_and_replays() {
         log.append_truncate(6, 10, temp_directory.path())
             .expect("the extension lands");
         assert_eq!(log.effective_file_length(10), 6);
-        let mut output = [9u8; 6];
-        log.overlay_into(0, 6, &mut output)
+        let mut read_bytes = [9u8; 6];
+        log.overlay_into(0, 6, &mut read_bytes)
             .expect("the overlay reads");
-        assert_eq!(output, [b'a', b'b', 0, 0, 0, 0]);
+        assert_eq!(read_bytes, [b'a', b'b', 0, 0, 0, 0]);
     }
     let log = WriteLog::open(data_file_path).expect("the log reopens");
     assert_eq!(log.effective_file_length(10), 6);
@@ -84,22 +58,16 @@ fn write_log_extension_after_shortening_reads_zero_and_replays() {
         log.snapshot_ranges_and_bytes().expect("the snapshot reads");
     assert_eq!(
         written_ranges,
-        vec![
-            koshi_ipc::file_service::WrittenRange {
-                start_offset_byte_count: 0,
-                byte_count: 2,
-            },
-            koshi_ipc::file_service::WrittenRange {
-                start_offset_byte_count: 2,
-                byte_count: 4,
-            },
-        ]
+        vec![WrittenRange {
+            start_offset_byte_count: 0,
+            byte_count: 6
+        }]
     );
     assert_eq!(range_bytes, [b'a', b'b', 0, 0, 0, 0]);
-    let mut output = [9u8; 6];
-    log.overlay_into(0, 6, &mut output)
+    let mut read_bytes = [9u8; 6];
+    log.overlay_into(0, 6, &mut read_bytes)
         .expect("the overlay reads");
-    assert_eq!(output, [b'a', b'b', 0, 0, 0, 0]);
+    assert_eq!(read_bytes, [b'a', b'b', 0, 0, 0, 0]);
 }
 
 #[test]
@@ -122,10 +90,10 @@ fn write_log_truncate_to_zero_then_extend_snapshots_and_reads_zero_range() {
                 data_offset_in_log: None,
             }]
         );
-        let mut output = [9u8; 10];
-        log.overlay_into(0, 10, &mut output)
+        let mut read_bytes = [9u8; 10];
+        log.overlay_into(0, 10, &mut read_bytes)
             .expect("the overlay reads");
-        assert_eq!(output, [0; 10]);
+        assert_eq!(read_bytes, [0; 10]);
     }
     let log = WriteLog::open(data_file_path).expect("the log reopens");
     let snapshot = log.snapshot();
@@ -151,10 +119,10 @@ fn write_log_write_after_truncate_fills_the_hole_with_zeros() {
         log.append_write(7, b"abc", 10, temp_directory.path())
             .expect("the write lands");
         assert_eq!(log.effective_file_length(10), 10);
-        let mut output = [9u8; 10];
-        log.overlay_into(0, 10, &mut output)
+        let mut read_bytes = [9u8; 10];
+        log.overlay_into(0, 10, &mut read_bytes)
             .expect("the overlay reads");
-        assert_eq!(output, [0, 0, 0, 0, 0, 0, 0, b'a', b'b', b'c']);
+        assert_eq!(read_bytes, [0, 0, 0, 0, 0, 0, 0, b'a', b'b', b'c']);
         let snapshot = log.snapshot();
         assert_eq!(
             snapshot.ranges,
@@ -173,10 +141,10 @@ fn write_log_write_after_truncate_fills_the_hole_with_zeros() {
         );
     }
     let log = WriteLog::open(data_file_path).expect("the log reopens");
-    let mut output = [9u8; 10];
-    log.overlay_into(0, 10, &mut output)
+    let mut read_bytes = [9u8; 10];
+    log.overlay_into(0, 10, &mut read_bytes)
         .expect("the overlay reads after reopen");
-    assert_eq!(output, [0, 0, 0, 0, 0, 0, 0, b'a', b'b', b'c']);
+    assert_eq!(read_bytes, [0, 0, 0, 0, 0, 0, 0, b'a', b'b', b'c']);
 }
 
 #[test]
@@ -187,10 +155,10 @@ fn write_log_write_past_the_base_length_fills_the_hole_with_zeros() {
     log.append_write(12, b"xy", 10, temp_directory.path())
         .expect("the write lands");
     assert_eq!(log.effective_file_length(10), 14);
-    let mut output = [9u8; 4];
-    log.overlay_into(10, 14, &mut output)
+    let mut read_bytes = [9u8; 4];
+    log.overlay_into(10, 14, &mut read_bytes)
         .expect("the overlay reads");
-    assert_eq!(output, [0, 0, b'x', b'y']);
+    assert_eq!(read_bytes, [0, 0, b'x', b'y']);
 }
 
 #[test]
@@ -208,44 +176,50 @@ fn write_log_rejects_a_write_past_the_offset_space_without_changing_state() {
     ));
     assert_eq!(log.effective_file_length(3), 3);
     assert!(log.snapshot().ranges.is_empty());
-    assert_eq!(log.snapshot().log_end_offset, 0);
+    assert_eq!(log.log_end_offset, 0);
 }
 
 #[test]
-fn write_log_rebase_after_save_keeps_later_write_offsets_and_replays() {
-    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
-    let data_file_path = temp_directory.path().join("spool.data");
-    {
-        let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
-        log.append_write(0, b"one", 0, temp_directory.path())
-            .expect("the first write lands");
-        let sent_end = log.snapshot().log_end_offset;
-        log.append_write(0, b"NEW", 0, temp_directory.path())
-            .expect("the second write lands");
-        assert!(log
-            .rebase_after_save(sent_end, 3)
-            .expect("the rebase lands"));
-        let (written_ranges, range_bytes) =
-            log.snapshot_ranges_and_bytes().expect("snapshot reads");
-        assert_eq!(
-            written_ranges,
+fn failed_edit_restores_the_previous_length_and_bytes_after_reopen() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("spool.data");
+    let mut log = WriteLog::create(path.clone()).unwrap();
+    log.commit_append(
+        |log| log.append_write(0, b"abc", 10, folder.path()),
+        || Ok(()),
+    )
+    .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let failed_edit = log.commit_append(
+        |log| {
+            log.append_zero_range(10, 10, folder.path())?;
+            Err(WriteLogError::NoSpace)
+        },
+        || Ok(()),
+    );
+    assert!(matches!(failed_edit, Err(WriteLogError::NoSpace)));
+    assert_eq!(log.effective_file_length(10), 10);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let failed_publish = log.commit_append(
+        |log| log.append_truncate(1, 10, folder.path()),
+        || Err(io::Error::other("metadata unavailable")),
+    );
+    assert!(
+        matches!(failed_publish, Err(WriteLogError::Io(ref failure)) if failure.to_string() == "metadata unavailable")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let reopened = WriteLog::open(path).unwrap();
+    assert_eq!(reopened.effective_file_length(10), 10);
+    assert_eq!(
+        reopened.snapshot_ranges_and_bytes().unwrap(),
+        (
             vec![WrittenRange {
                 start_offset_byte_count: 0,
-                byte_count: 3,
-            }]
-        );
-        assert_eq!(range_bytes, b"NEW");
-    }
-    let log = WriteLog::open(data_file_path).expect("the log reopens");
-    let (written_ranges, range_bytes) = log.snapshot_ranges_and_bytes().expect("snapshot reads");
-    assert_eq!(
-        written_ranges,
-        vec![WrittenRange {
-            start_offset_byte_count: 0,
-            byte_count: 3,
-        }]
+                byte_count: 3
+            }],
+            b"abc".to_vec()
+        )
     );
-    assert_eq!(range_bytes, b"NEW");
 }
 
 #[test]
@@ -255,25 +229,32 @@ fn write_log_failed_chunk_rolls_back_written_bytes_and_ranges() {
     let mut log = WriteLog::create(data_file_path).expect("the log creates");
     let byte_count = (COPY_CHUNK_BYTE_COUNT + 10) as u64;
     let mut fill_call_count = 0u32;
-    let append_result = log.append_write_streamed(
-        0,
-        byte_count,
-        0,
-        temp_directory.path(),
-        |_offset, output| {
-            fill_call_count += 1;
-            if fill_call_count == 2 {
-                return Err(io::Error::other("the source stopped"));
-            }
-            output.fill(0x61);
-            Ok(())
+    let append_result = log.commit_append(
+        |log| {
+            log.append_write_streamed(
+                20,
+                byte_count,
+                10,
+                temp_directory.path(),
+                |_offset, chunk_bytes| {
+                    fill_call_count += 1;
+                    if fill_call_count == 2 {
+                        return Err(io::Error::other("the source stopped"));
+                    }
+                    chunk_bytes.fill(0x61);
+                    Ok(())
+                },
+            )
         },
+        || Ok(()),
     );
-    assert!(append_result.is_err());
+    assert!(
+        matches!(append_result, Err(WriteLogError::Io(ref failure)) if failure.to_string() == "the source stopped")
+    );
     let snapshot = log.snapshot();
-    assert_eq!(snapshot.log_end_offset, 0);
+    assert_eq!(log.log_end_offset, 0);
     assert!(snapshot.ranges.is_empty());
-    assert_eq!(log.effective_file_length(0), 0);
+    assert_eq!(log.effective_file_length(10), 10);
 }
 
 #[test]

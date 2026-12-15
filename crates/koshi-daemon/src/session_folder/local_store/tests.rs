@@ -42,17 +42,17 @@ fn local_store_read_write_reopen_and_clear() {
         local_store
             .write(&path_names, 2, b"bc")
             .expect("the write lands");
-        let mut output = Vec::new();
+        let mut read_bytes = Vec::new();
         local_store
-            .read(&path_names, 0, 4, &mut output)
+            .read(&path_names, 0, 4, &mut read_bytes)
             .expect("the read lands");
-        assert_eq!(output, [0, 0, b'b', b'c']);
+        assert_eq!(read_bytes, [0, 0, b'b', b'c']);
         let attributes = local_store.lookup(&path_names).expect("the file stands");
         assert_eq!(attributes.unix_mode, 0o644);
         assert!(local_store
             .list_children(&[])
             .iter()
-            .any(|entry| entry.entry_name == ".DS_Store"));
+            .any(|local_entry| local_entry.entry_name == ".DS_Store"));
     }
     let local_store = LocalStore::open(temp_directory.path()).expect("the store reopens");
     assert_eq!(

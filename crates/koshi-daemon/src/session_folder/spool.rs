@@ -68,7 +68,7 @@ struct SpoolFile {
 pub(crate) struct Spool {
     folder_path: PathBuf,
     files_by_path: Mutex<BTreeMap<Vec<String>, Arc<SpoolFile>>>,
-    creation_lock: Mutex<()>,
+
     next_file_number: Mutex<u64>,
     path_guards: Vec<Mutex<()>>,
 }
@@ -93,14 +93,14 @@ impl Spool {
             highest_file_number = highest_file_number.max(file_number);
             let meta_file_path = folder_path.join(format!("{file_number}.meta"));
             let data_file_path = folder_path.join(format!("{file_number}.data"));
-            let meta = match read_meta_file(&meta_file_path) {
-                Ok(meta) => meta,
-                Err(_) => continue,
-            };
-            let log = match WriteLog::open(data_file_path.clone()) {
-                Ok(log) => log,
-                Err(_) => continue,
-            };
+            let meta = read_meta_file(&meta_file_path)?;
+            let log = WriteLog::open(data_file_path.clone())?;
+            if files_by_path.contains_key(&meta.path_names) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "two spool files name the same path",
+                ));
+            }
             files_by_path.insert(
                 meta.path_names.clone(),
                 Arc::new(SpoolFile {
@@ -114,7 +114,7 @@ impl Spool {
         Ok(Spool {
             folder_path: folder_path.to_path_buf(),
             files_by_path: Mutex::new(files_by_path),
-            creation_lock: Mutex::new(()),
+
             next_file_number: Mutex::new(highest_file_number + 1),
             path_guards: (0..PATH_GUARD_SHARD_COUNT)
                 .map(|_| Mutex::new(()))
@@ -122,7 +122,7 @@ impl Spool {
         })
     }
 
-    fn path_guard(&self, path_names: &[String]) -> MutexGuard<'_, ()> {
+    pub(super) fn path_guard(&self, path_names: &[String]) -> MutexGuard<'_, ()> {
         let mut shard_hash = 0usize;
         for name in path_names {
             for byte in name.as_bytes() {
@@ -136,21 +136,15 @@ impl Spool {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn get_or_create_file(
+    fn append(
         &self,
         path_names: &[String],
         base_version: &str,
         base_file_length_bytes: u64,
-    ) -> Result<Arc<SpoolFile>, io::Error> {
+        append_edit: impl FnOnce(&mut WriteLog) -> Result<(), WriteLogError>,
+    ) -> Result<(), WriteLogError> {
         if let Some(existing) = self.find_file(path_names) {
-            return Ok(existing);
-        }
-        let _creation_guard = self
-            .creation_lock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(existing) = self.find_file(path_names) {
-            return Ok(existing);
+            return super::lock(&existing.log).commit_append(append_edit, || Ok(()));
         }
         let file_number = {
             let mut next_file_number = self
@@ -168,8 +162,18 @@ impl Spool {
             base_version: base_version.to_string(),
             base_file_length_bytes,
         };
-        write_meta_file(&meta_file_path, &meta)?;
-        let log = WriteLog::create(data_file_path.clone())?;
+        let mut log = WriteLog::create(data_file_path.clone())?;
+        if let Err(append_error) = log.commit_append(append_edit, || {
+            write_meta_file(&meta_file_path, &meta)?;
+            if let Err(sync_error) = sync_directory(&self.folder_path) {
+                std::fs::remove_file(&meta_file_path)?;
+                return Err(sync_error);
+            }
+            Ok(())
+        }) {
+            std::fs::remove_file(&data_file_path)?;
+            return Err(append_error);
+        }
         let spool_file = Arc::new(SpoolFile {
             meta: Mutex::new(meta),
             log: Mutex::new(log),
@@ -179,8 +183,9 @@ impl Spool {
         self.files_by_path
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .insert(path_names.to_vec(), spool_file.clone());
-        Ok(spool_file)
+            .insert(path_names.to_vec(), spool_file);
+
+        Ok(())
     }
 
     fn find_file(&self, path_names: &[String]) -> Option<Arc<SpoolFile>> {
@@ -191,7 +196,7 @@ impl Spool {
             .cloned()
     }
 
-    /// Append a write to the spool of `path_names`.
+    /// Append and sync a write while the caller holds the path guard.
     pub(crate) fn write(
         &self,
         path_names: &[String],
@@ -200,23 +205,17 @@ impl Spool {
         start_offset_byte_count: u64,
         bytes: &[u8],
     ) -> Result<(), WriteLogError> {
-        let _path_guard = self.path_guard(path_names);
-        let spool_file = self
-            .get_or_create_file(path_names, base_version, base_file_length_bytes)
-            .map_err(WriteLogError::Io)?;
-        let mut log = spool_file
-            .log
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        log.append_write(
-            start_offset_byte_count,
-            bytes,
-            base_file_length_bytes,
-            &self.folder_path,
-        )
+        self.append(path_names, base_version, base_file_length_bytes, |log| {
+            log.append_write(
+                start_offset_byte_count,
+                bytes,
+                base_file_length_bytes,
+                &self.folder_path,
+            )
+        })
     }
 
-    /// Truncate or extend the spool of `path_names` to `new_length`.
+    /// Set and sync the length while the caller holds the path guard.
     pub(crate) fn truncate(
         &self,
         path_names: &[String],
@@ -224,24 +223,13 @@ impl Spool {
         base_file_length_bytes: u64,
         new_length: u64,
     ) -> Result<(), WriteLogError> {
-        let _path_guard = self.path_guard(path_names);
-        let spool_file = self
-            .get_or_create_file(path_names, base_version, base_file_length_bytes)
-            .map_err(WriteLogError::Io)?;
-        let mut log = spool_file
-            .log
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        log.append_truncate(new_length, base_file_length_bytes, &self.folder_path)
+        self.append(path_names, base_version, base_file_length_bytes, |log| {
+            log.append_truncate(new_length, base_file_length_bytes, &self.folder_path)
+        })
     }
 
     /// Describe the spool for `path_names`, when one exists.
     pub(crate) fn describe(&self, path_names: &[String]) -> Option<SpoolDescription> {
-        let _path_guard = self.path_guard(path_names);
-        self.describe_unlocked(path_names)
-    }
-
-    fn describe_unlocked(&self, path_names: &[String]) -> Option<SpoolDescription> {
         let spool_file = self.find_file(path_names)?;
         let meta = spool_file
             .meta
@@ -260,12 +248,6 @@ impl Spool {
         })
     }
 
-    /// The logical file length of the spooled path.
-    pub(crate) fn logical_length(&self, path_names: &[String]) -> Option<u64> {
-        self.describe(path_names)
-            .map(|description| description.logical_length_bytes)
-    }
-
     /// Overlay dirty spool bytes onto `output_slice`, whose first byte
     /// stands at `start_offset_byte_count`. Does nothing when no spool
     /// exists for the path.
@@ -275,34 +257,19 @@ impl Spool {
         start_offset_byte_count: u64,
         end_offset_byte_count: u64,
         output_slice: &mut [u8],
-    ) -> io::Result<bool> {
-        let _path_guard = self.path_guard(path_names);
+    ) -> io::Result<()> {
         let Some(spool_file) = self.find_file(path_names) else {
-            return Ok(false);
+            return Ok(());
         };
         let log = spool_file
             .log
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        log.overlay_into(start_offset_byte_count, end_offset_byte_count, output_slice)?;
-        Ok(true)
+        log.overlay_into(start_offset_byte_count, end_offset_byte_count, output_slice)
     }
 
-    /// Take the snapshot of one path's spooled write and its log end
-    /// offset, without removing the spool.
-    #[cfg(test)]
-    pub(crate) fn snapshot(
-        &self,
-        path_names: &[String],
-    ) -> Option<Result<(FinishedWrite, u64), io::Error>> {
-        let _path_guard = self.path_guard(path_names);
-        self.snapshot_unlocked(path_names)
-    }
-
-    fn snapshot_unlocked(
-        &self,
-        path_names: &[String],
-    ) -> Option<Result<(FinishedWrite, u64), io::Error>> {
+    /// Snapshot the write while the caller holds the path guard.
+    fn snapshot(&self, path_names: &[String]) -> Option<Result<FinishedWrite, io::Error>> {
         let spool_file = self.find_file(path_names)?;
         let meta = spool_file
             .meta
@@ -316,22 +283,19 @@ impl Spool {
         let mut snapshot = log.snapshot();
         let file_length_bytes = log.effective_file_length(meta.base_file_length_bytes);
         snapshot.file_length_bytes = file_length_bytes;
-        let log_end_offset = snapshot.log_end_offset;
+
         let data_file = match log.try_clone_data_file() {
             Ok(data_file) => data_file,
             Err(io_error) => return Some(Err(io_error)),
         };
-        Some(Ok((
-            FinishedWrite {
-                path_names: meta.path_names,
-                base_version: meta.base_version,
-                base_file_length_bytes: meta.base_file_length_bytes,
-                file_length_bytes,
-                snapshot,
-                data_file,
-            },
-            log_end_offset,
-        )))
+        Some(Ok(FinishedWrite {
+            path_names: meta.path_names,
+            base_version: meta.base_version,
+            base_file_length_bytes: meta.base_file_length_bytes,
+            file_length_bytes,
+            snapshot,
+            data_file,
+        }))
     }
 
     /// Finish one spooled path: give its finished write to `finish`,
@@ -346,13 +310,14 @@ impl Spool {
         Finish: FnOnce(FinishedWrite) -> Result<(), FinishError>,
     {
         let _path_guard = self.path_guard(path_names);
-        let snapshot = match self.snapshot_unlocked(path_names) {
+        let snapshot = match self.snapshot(path_names) {
             None => return Ok(false),
             Some(Err(io_error)) => return Err(SpoolFinishError::Snapshot(io_error)),
-            Some(Ok((finished_write, _))) => finished_write,
+            Some(Ok(finished_write)) => finished_write,
         };
         finish(snapshot).map_err(SpoolFinishError::Finish)?;
-        self.clear_unlocked(path_names);
+        self.clear_unlocked(path_names)
+            .map_err(SpoolFinishError::Snapshot)?;
         Ok(true)
     }
 
@@ -378,54 +343,33 @@ impl Spool {
         Ok(())
     }
 
-    /// Remove the spool of `path_names` and its files.
-    fn clear_unlocked(&self, path_names: &[String]) {
-        let removed = self
-            .files_by_path
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(path_names);
-        if let Some(spool_file) = removed {
-            let _ = std::fs::remove_file(&spool_file.meta_file_path);
-            let _ = std::fs::remove_file(&spool_file.data_file_path);
-        }
-    }
-
-    /// Update the base version and base length after a save, keeping
-    /// writes that arrived during the send. Removes the spool when
-    /// nothing remains.
-    pub(crate) fn rebase_after_save(
-        &self,
-        path_names: &[String],
-        sent_log_end_offset: u64,
-        sent_file_length_bytes: u64,
-        new_version: &str,
-    ) -> io::Result<()> {
-        let _path_guard = self.path_guard(path_names);
+    /// Remove the spool after the outbox has committed its copy.
+    fn clear_unlocked(&self, path_names: &[String]) -> io::Result<()> {
         let Some(spool_file) = self.find_file(path_names) else {
             return Ok(());
         };
-        let has_remaining = {
-            let mut log = spool_file
-                .log
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            log.rebase_after_save(sent_log_end_offset, sent_file_length_bytes)?
-        };
-        if !has_remaining {
-            self.clear_unlocked(path_names);
+        std::fs::remove_file(&spool_file.meta_file_path)?;
+        super::lock(&self.files_by_path).remove(path_names);
+        std::fs::remove_file(&spool_file.data_file_path)?;
+        sync_directory(&self.folder_path)
+    }
+
+    /// The outbox owns the saved bytes. The spool holds only newer
+    /// edits and keeps the length they started from.
+    pub(super) fn rebase_after_save(
+        &self,
+        path_names: &[String],
+        new_version: &str,
+    ) -> io::Result<()> {
+        let Some(spool_file) = self.find_file(path_names) else {
             return Ok(());
-        }
-        let updated_meta = {
-            let mut meta = spool_file
-                .meta
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            meta.base_version = new_version.to_string();
-            meta.base_file_length_bytes = sent_file_length_bytes;
-            meta.clone()
         };
-        write_meta_file(&spool_file.meta_file_path, &updated_meta)
+        let mut meta = super::lock(&spool_file.meta);
+        let mut updated_meta = meta.clone();
+        updated_meta.base_version = new_version.to_string();
+        write_meta_file(&spool_file.meta_file_path, &updated_meta)?;
+        *meta = updated_meta;
+        sync_directory(&self.folder_path)
     }
 }
 
@@ -439,11 +383,11 @@ fn read_meta_file(meta_file_path: &Path) -> io::Result<SpoolMeta> {
     })
 }
 
-fn write_meta_file(meta_file_path: &Path, meta: &SpoolMeta) -> io::Result<()> {
+pub(super) fn write_meta_file(meta_file_path: &Path, meta: &impl Serialize) -> io::Result<()> {
     let meta_bytes = serde_json::to_vec(meta).map_err(|json_error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("the spool meta did not encode: {json_error}"),
+            format!("the edit metadata did not encode: {json_error}"),
         )
     })?;
     let new_meta_path = meta_file_path.with_extension("meta.new");
@@ -458,14 +402,37 @@ fn write_meta_file(meta_file_path: &Path, meta: &SpoolMeta) -> io::Result<()> {
     use std::io::Write;
     meta_file.write_all(&meta_bytes)?;
     meta_file.sync_all()?;
+    drop(meta_file);
+    #[cfg(not(windows))]
     std::fs::rename(&new_meta_path, meta_file_path)?;
-    if let Some(parent_path) = meta_file_path.parent() {
-        sync_directory(parent_path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let source: Vec<u16> = new_meta_path.as_os_str().encode_wide().chain([0]).collect();
+        let destination: Vec<u16> = meta_file_path
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        // SAFETY: Both paths are NUL-terminated and live through the call.
+        if unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
 }
 
-fn sync_directory(folder_path: &Path) -> io::Result<()> {
+pub(super) fn sync_directory(folder_path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         std::fs::File::open(folder_path)?.sync_all()

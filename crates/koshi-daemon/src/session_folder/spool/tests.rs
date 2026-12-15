@@ -32,34 +32,42 @@ fn spool_write_truncate_overlay_and_snapshot() {
     assert_eq!(description.base_file_length_bytes, 10);
     assert_eq!(description.logical_length_bytes, 8);
 
-    let mut output = [b'.'; 8];
-    assert!(spool
-        .overlay_into(&path_names, 0, 8, &mut output)
-        .expect("the overlay reads"));
-    assert_eq!(&output, b"..abXY..");
+    let mut read_bytes = [b'.'; 8];
+    spool
+        .overlay_into(&path_names, 0, 8, &mut read_bytes)
+        .expect("the overlay reads");
+    assert_eq!(&read_bytes, b"..abXY..");
 
-    let (finished_write, _) = spool
+    let finished_write = spool
         .snapshot(&path_names)
         .expect("the spool stands")
         .expect("the snapshot reads");
     assert_eq!(
         finished_write.snapshot.written_ranges(),
-        vec![
-            WrittenRange {
-                start_offset_byte_count: 2,
-                byte_count: 2,
-            },
-            WrittenRange {
-                start_offset_byte_count: 4,
-                byte_count: 2,
-            },
-        ]
+        vec![WrittenRange {
+            start_offset_byte_count: 2,
+            byte_count: 4
+        }]
     );
     assert_eq!(
         finished_write.range_bytes().expect("the source bytes read"),
         b"abXY"
     );
     assert_eq!(finished_write.file_length_bytes, 8);
+}
+
+#[test]
+fn spool_rejects_a_missing_log_instead_of_hiding_its_edits() {
+    let folder = tempfile::tempdir().unwrap();
+    let spool = Spool::open(folder.path()).unwrap();
+    let path = stored_path();
+    spool.write(&path, "v1", 100, 0, b"xyz").unwrap();
+    let log_path = spool.find_file(&path).unwrap().data_file_path.clone();
+    drop(spool);
+    std::fs::remove_file(log_path).unwrap();
+    assert!(
+        matches!(Spool::open(folder.path()), Err(open_error) if open_error.kind() == io::ErrorKind::NotFound)
+    );
 }
 
 #[test]
@@ -73,11 +81,11 @@ fn spool_survives_reopen_and_clear_removes_files() {
             .expect("the write lands");
     }
     let spool = Spool::open(temp_directory.path()).expect("the spool reopens");
-    let mut output = [0u8; 5];
-    assert!(spool
-        .overlay_into(&path_names, 0, 5, &mut output)
-        .expect("the overlay reads"));
-    assert_eq!(&output, b"hello");
+    let mut read_bytes = [0u8; 5];
+    spool
+        .overlay_into(&path_names, 0, 5, &mut read_bytes)
+        .expect("the overlay reads");
+    assert_eq!(&read_bytes, b"hello");
     let mut finished_writes = Vec::new();
     spool
         .drain(|finished_write| {
@@ -102,28 +110,23 @@ fn spool_survives_reopen_and_clear_removes_files() {
 }
 
 #[test]
-fn spool_rebase_after_save_drops_sent_writes_and_keeps_newer_ones() {
-    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
-    let spool = Spool::open(temp_directory.path()).expect("the spool opens");
+fn spool_rebase_keeps_the_length_of_the_newest_queued_truncate() {
+    let temp_directory = tempfile::tempdir().unwrap();
+    let spool = Spool::open(temp_directory.path()).unwrap();
     let path_names = stored_path();
-    spool
-        .write(&path_names, "version-1", 10, 0, b"sent")
-        .expect("the first write lands");
-    let (_, sent_log_end_offset) = spool
-        .snapshot(&path_names)
-        .expect("the spool stands")
-        .expect("the snapshot reads");
-    spool
-        .write(&path_names, "version-1", 10, 6, b"new")
-        .expect("the second write lands");
-    spool
-        .rebase_after_save(&path_names, sent_log_end_offset, 9, "version-2")
-        .expect("the rebase lands");
-    let description = spool.describe(&path_names).expect("the spool stands");
-    assert_eq!(description.base_version, "version-2");
-    assert_eq!(description.base_file_length_bytes, 9);
-    assert_eq!(description.logical_length_bytes, 9);
-    let (finished_write, _) = spool
+    spool.write(&path_names, "version-1", 9, 6, b"new").unwrap();
+    spool.rebase_after_save(&path_names, "version-2").unwrap();
+    drop(spool);
+    let spool = Spool::open(temp_directory.path()).unwrap();
+    assert_eq!(
+        spool.describe(&path_names),
+        Some(SpoolDescription {
+            base_version: "version-2".into(),
+            base_file_length_bytes: 9,
+            logical_length_bytes: 9
+        })
+    );
+    let finished_write = spool
         .snapshot(&path_names)
         .expect("the spool stands")
         .expect("the snapshot reads");

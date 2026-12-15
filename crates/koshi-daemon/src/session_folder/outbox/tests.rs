@@ -22,7 +22,6 @@ fn finished_write(folder_path: &Path) -> FinishedWrite {
         file_length_bytes: 12,
         snapshot: LogSnapshot {
             file_length_bytes: 12,
-            log_end_offset: 5,
             ranges: vec![SnapshotRange {
                 start_offset_byte_count: 10,
                 byte_count: 2,
@@ -61,6 +60,10 @@ fn outbox_keeps_entries_across_reopen_and_state_changes() {
         .expect("the state changes");
     let snapshot = outbox.snapshot(entry_number).expect("the snapshot reads");
     assert_eq!(snapshot.meta.outbox_state, OutboxEntryState::ChangedOnDesk);
+    assert_eq!(
+        outbox.entry_meta_for_path(&snapshot.meta.path_names),
+        Some(snapshot.meta.clone())
+    );
     assert_eq!(snapshot.finished_write.file_length_bytes, 12);
     assert_eq!(
         snapshot
@@ -77,6 +80,7 @@ fn outbox_keeps_entries_across_reopen_and_state_changes() {
     outbox
         .remove_entry(entry_number)
         .expect("the entry is discarded");
+    assert_eq!(outbox.entry_meta_for_path(&snapshot.meta.path_names), None);
     assert!(outbox.is_empty());
     assert!(matches!(
         outbox.snapshot(entry_number),
@@ -114,6 +118,37 @@ fn outbox_finish_save_removes_entry_and_merges_new_write_into_same_entry() {
         .expect("the entry merges");
     assert_eq!(first_number, second_number);
     assert_eq!(outbox.list_entries().len(), 1);
+}
+
+#[test]
+fn outbox_failed_copy_keeps_the_index_and_previous_revision_after_reopen() {
+    let folder = tempfile::tempdir().unwrap();
+    let outbox = Outbox::open(folder.path()).unwrap();
+    let original = finished_write(folder.path());
+    let path_names = original.path_names.clone();
+    let (entry_number, revision) = outbox
+        .merge_finished_write(original, OutboxEntryState::NeedsChoice)
+        .unwrap();
+    let mut broken = finished_write(folder.path());
+    broken.file_length_bytes = 11;
+    broken.snapshot.file_length_bytes = 11;
+    broken.snapshot.ranges[0].byte_count = 1;
+    broken.snapshot.ranges[0].data_offset_in_log = Some(2);
+    assert!(matches!(
+        outbox.merge_finished_write(broken, OutboxEntryState::WaitingToSend),
+        Err(OutboxError::Io(copy_error)) if copy_error.kind() == io::ErrorKind::UnexpectedEof
+    ));
+    assert_eq!(outbox.snapshot(entry_number).unwrap().revision, revision);
+    drop(outbox);
+    let outbox = Outbox::open(folder.path()).unwrap();
+    let recovered = outbox.snapshot(entry_number).unwrap();
+    assert_eq!(
+        outbox.entry_meta_for_path(&path_names),
+        Some(recovered.meta.clone())
+    );
+    assert_eq!(recovered.meta.outbox_state, OutboxEntryState::NeedsChoice);
+    assert_eq!(recovered.finished_write.file_length_bytes, 12);
+    assert_eq!(recovered.finished_write.range_bytes().unwrap(), b"hi");
 }
 
 #[test]

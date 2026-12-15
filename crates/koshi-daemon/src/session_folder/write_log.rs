@@ -6,7 +6,7 @@
 //! (`u64`), a little-endian byte count (`u32`) and the bytes inline.
 //! `T` holds a little-endian new file length (`u64`). `S` holds a
 //! little-endian new file length, a cleared range start (`u64`), and
-//! a cleared range length (`u64`).
+//! a cleared range length (`u64`). `Z` holds a cleared range start and length (`u64`).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -23,18 +23,6 @@ const TRUNCATE_RECORD_BYTE_COUNT: u64 = 1 + 8;
 const SHRINK_RECORD_BYTE_COUNT: u64 = 1 + 8 + 8 + 8;
 const ZERO_RECORD_BYTE_COUNT: u64 = 1 + 8 + 8;
 const COPY_CHUNK_BYTE_COUNT: usize = 64 * 1024;
-
-/// One dirty byte range inside a write log.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LogExtent {
-    /// The offset in the file the range starts at.
-    pub start_offset_byte_count: u64,
-    /// How many bytes the range holds.
-    pub byte_count: u64,
-    /// Where the range's bytes start in the log file. `None` means
-    /// the range holds zero bytes.
-    pub data_offset_in_log: Option<u64>,
-}
 
 /// One dirty byte range in a snapshot of a write log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,44 +41,57 @@ pub(crate) struct SnapshotRange {
 pub(crate) struct LogSnapshot {
     /// The resulting file length after every record in the log.
     pub(crate) file_length_bytes: u64,
-    /// The log offset new records start at.
-    pub(crate) log_end_offset: u64,
     /// The dirty ranges, in offset order without overlaps.
     pub(crate) ranges: Vec<SnapshotRange>,
 }
 
-impl LogSnapshot {
-    /// The wire form of the dirty ranges.
-    pub(crate) fn written_ranges(&self) -> Vec<WrittenRange> {
-        self.ranges
-            .iter()
-            .map(|range| WrittenRange {
-                start_offset_byte_count: range.start_offset_byte_count,
-                byte_count: range.byte_count,
-            })
-            .collect()
+/// Combine adjacent file offsets. The source records keep their own log offsets.
+pub(super) fn merge_file_ranges(ranges: &[SnapshotRange]) -> Vec<WrittenRange> {
+    let mut merged: Vec<WrittenRange> = Vec::new();
+    for range in ranges {
+        if let Some(last) = merged.last_mut() {
+            if last.start_offset_byte_count.checked_add(last.byte_count)
+                == Some(range.start_offset_byte_count)
+            {
+                last.byte_count += range.byte_count;
+                continue;
+            }
+        }
+        merged.push(WrittenRange {
+            start_offset_byte_count: range.start_offset_byte_count,
+            byte_count: range.byte_count,
+        });
     }
+    merged
+}
 
+impl SnapshotRange {
     /// Read one chunk of `range` from `data_file` or fill zeros.
-    pub(crate) fn read_range_chunk(
+    pub(crate) fn read_chunk(
         &self,
         data_file: &File,
-        range: &SnapshotRange,
         chunk_offset_byte_count: u64,
-        output: &mut [u8],
+        chunk_bytes: &mut [u8],
     ) -> io::Result<()> {
-        match range.data_offset_in_log {
+        match self.data_offset_in_log {
             Some(data_offset_in_log) => {
                 let log_offset = data_offset_in_log
                     .checked_add(chunk_offset_byte_count)
                     .ok_or_else(invalid_log_data)?;
-                file_read_exact_at(data_file, log_offset, output)
+                file_read_exact_at(data_file, log_offset, chunk_bytes)
             }
             None => {
-                output.fill(0);
+                chunk_bytes.fill(0);
                 Ok(())
             }
         }
+    }
+}
+
+impl LogSnapshot {
+    /// The file ranges in the same order as the streamed bytes.
+    pub(crate) fn written_ranges(&self) -> Vec<WrittenRange> {
+        merge_file_ranges(&self.ranges)
     }
 
     /// Copy every dirty range into `target` in bounded chunks.
@@ -102,17 +103,14 @@ impl LogSnapshot {
     ) -> Result<(), WriteLogError> {
         for range in &self.ranges {
             match range.data_offset_in_log {
-                Some(source_data_offset) => {
+                Some(_) => {
                     target.append_write_streamed(
                         range.start_offset_byte_count,
                         range.byte_count,
                         0,
                         target_folder_path,
-                        |streamed_byte_count, output| {
-                            let read_offset = source_data_offset
-                                .checked_add(streamed_byte_count)
-                                .ok_or_else(invalid_log_data)?;
-                            file_read_exact_at(source_data_file, read_offset, output)
+                        |streamed_byte_count, chunk| {
+                            range.read_chunk(source_data_file, streamed_byte_count, chunk)
                         },
                     )?;
                 }
@@ -136,7 +134,7 @@ impl LogSnapshot {
             let start = range_bytes.len();
             let end = start.checked_add(byte_count).ok_or_else(invalid_log_data)?;
             range_bytes.resize(end, 0);
-            self.read_range_chunk(data_file, range, 0, &mut range_bytes[start..end])?;
+            range.read_chunk(data_file, 0, &mut range_bytes[start..end])?;
         }
         Ok(range_bytes)
     }
@@ -197,7 +195,7 @@ pub(crate) struct WriteLog {
     log_end_offset: u64,
     file_length_bytes: u64,
     has_truncate: bool,
-    extents: Vec<LogExtent>,
+    extents: Vec<SnapshotRange>,
 }
 
 impl WriteLog {
@@ -275,7 +273,7 @@ impl WriteLog {
                         self.log_end_offset = cursor;
                         return Ok(());
                     };
-                    let extent = LogExtent {
+                    let extent = SnapshotRange {
                         start_offset_byte_count: offset,
                         byte_count,
                         data_offset_in_log: Some(data_start),
@@ -318,7 +316,7 @@ impl WriteLog {
                         u64::from_le_bytes(payload[16..24].try_into().expect("eight bytes"));
                     apply_extent(
                         &mut self.extents,
-                        LogExtent {
+                        SnapshotRange {
                             start_offset_byte_count: cleared_start,
                             byte_count: cleared_byte_count,
                             data_offset_in_log: None,
@@ -348,7 +346,7 @@ impl WriteLog {
                     };
                     apply_extent(
                         &mut self.extents,
-                        LogExtent {
+                        SnapshotRange {
                             start_offset_byte_count: start_offset,
                             byte_count,
                             data_offset_in_log: None,
@@ -365,9 +363,30 @@ impl WriteLog {
         }
     }
 
-    /// Sync the log file to its storage device.
-    pub(crate) fn sync_all(&self) -> io::Result<()> {
-        self.data_file.sync_all()
+    /// Commit one complete edit. A failed append or sync restores the
+    /// preceding records on disk and rebuilds their in-memory ranges.
+    pub(crate) fn commit_append(
+        &mut self,
+        append: impl FnOnce(&mut Self) -> Result<(), WriteLogError>,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), WriteLogError> {
+        let previous_end = self.log_end_offset;
+        let commit = append(self).and_then(|()| {
+            self.data_file
+                .sync_all()
+                .and_then(|()| publish())
+                .map_err(WriteLogError::from)
+        });
+        if let Err(append_error) = commit {
+            self.data_file.set_len(previous_end)?;
+            self.file_length_bytes = 0;
+            self.has_truncate = false;
+            self.extents.clear();
+            self.replay_records(previous_end)?;
+            self.data_file.sync_all()?;
+            return Err(append_error);
+        }
+        Ok(())
     }
 
     /// Append a write of `bytes` at `offset`.
@@ -383,21 +402,19 @@ impl WriteLog {
             bytes.len() as u64,
             base_file_length_bytes,
             log_folder_path,
-            |streamed_byte_count, output| {
+            |streamed_byte_count, chunk_bytes| {
                 let start = usize::try_from(streamed_byte_count).map_err(|_| invalid_log_data())?;
                 let end = start
-                    .checked_add(output.len())
+                    .checked_add(chunk_bytes.len())
                     .ok_or_else(invalid_log_data)?;
                 let source_slice = bytes.get(start..end).ok_or_else(invalid_log_data)?;
-                output.copy_from_slice(source_slice);
+                chunk_bytes.copy_from_slice(source_slice);
                 Ok(())
             },
         )
     }
 
-    /// Append a write at `offset` whose bytes a closure fills in
-    /// bounded chunks. On failure the log returns to its length and
-    /// ranges before the call.
+    /// Append a write at `offset` in bounded chunks inside `commit_append`.
     pub(crate) fn append_write_streamed<FillChunk>(
         &mut self,
         offset: u64,
@@ -418,37 +435,9 @@ impl WriteLog {
         if byte_count == 0 {
             return Ok(());
         }
-        let previous_log_end = self.log_end_offset;
-        let previous_file_length_bytes = self.file_length_bytes;
-        let previous_has_truncate = self.has_truncate;
-        let previous_extents = self.extents.clone();
-        let previous_effective_length = self.effective_file_length(base_file_length_bytes);
-        if offset > previous_effective_length {
-            check_free_space(log_folder_path, ZERO_RECORD_BYTE_COUNT)?;
-            let missing_byte_count = offset - previous_effective_length;
-            let mut zero_record = [0u8; ZERO_RECORD_BYTE_COUNT as usize];
-            zero_record[0] = ZERO_RECORD_KIND;
-            zero_record[1..9].copy_from_slice(&previous_effective_length.to_le_bytes());
-            zero_record[9..17].copy_from_slice(&missing_byte_count.to_le_bytes());
-            let write_result = self
-                .data_file
-                .seek(SeekFrom::Start(previous_log_end))
-                .and_then(|_| self.data_file.write_all(&zero_record));
-            if let Err(io_error) = write_result {
-                let _ = self.data_file.set_len(previous_log_end);
-                return Err(WriteLogError::from(io_error));
-            }
-            self.log_end_offset = previous_log_end
-                .checked_add(ZERO_RECORD_BYTE_COUNT)
-                .ok_or_else(invalid_log_data)?;
-            apply_extent(
-                &mut self.extents,
-                LogExtent {
-                    start_offset_byte_count: previous_effective_length,
-                    byte_count: missing_byte_count,
-                    data_offset_in_log: None,
-                },
-            );
+        let previous_length = self.effective_file_length(base_file_length_bytes);
+        if offset > previous_length {
+            self.append_zero_range(previous_length, offset - previous_length, log_folder_path)?;
         }
         let mut streamed_byte_count = 0u64;
         while streamed_byte_count < byte_count {
@@ -469,47 +458,17 @@ impl WriteLog {
             record_header[1..9].copy_from_slice(&record_file_offset.to_le_bytes());
             let record_byte_count_u32 = record_byte_count as u32;
             record_header[9..13].copy_from_slice(&record_byte_count_u32.to_le_bytes());
-            if let Err(io_error) = self
-                .data_file
-                .seek(SeekFrom::Start(record_start))
-                .and_then(|_| self.data_file.write_all(&record_header))
-            {
-                self.roll_back_append(
-                    previous_log_end,
-                    previous_extents,
-                    previous_file_length_bytes,
-                    previous_has_truncate,
-                );
-                return Err(WriteLogError::from(io_error));
-            }
+            self.data_file.seek(SeekFrom::Start(record_start))?;
+            self.data_file.write_all(&record_header)?;
             let mut record_progress = 0u64;
-            let mut buffer = [0u8; COPY_CHUNK_BYTE_COUNT];
+            let mut chunk_bytes = [0u8; COPY_CHUNK_BYTE_COUNT];
             while record_progress < record_byte_count {
                 let chunk_byte_count = (record_byte_count - record_progress)
                     .min(COPY_CHUNK_BYTE_COUNT as u64)
                     as usize;
-                let fill_result = fill_chunk(
-                    streamed_byte_count + record_progress,
-                    &mut buffer[..chunk_byte_count],
-                );
-                if let Err(io_error) = fill_result {
-                    self.roll_back_append(
-                        previous_log_end,
-                        previous_extents,
-                        previous_file_length_bytes,
-                        previous_has_truncate,
-                    );
-                    return Err(WriteLogError::from(io_error));
-                }
-                if let Err(io_error) = self.data_file.write_all(&buffer[..chunk_byte_count]) {
-                    self.roll_back_append(
-                        previous_log_end,
-                        previous_extents,
-                        previous_file_length_bytes,
-                        previous_has_truncate,
-                    );
-                    return Err(WriteLogError::from(io_error));
-                }
+                let chunk = &mut chunk_bytes[..chunk_byte_count];
+                fill_chunk(streamed_byte_count + record_progress, chunk)?;
+                self.data_file.write_all(chunk)?;
                 record_progress += chunk_byte_count as u64;
             }
             self.log_end_offset = data_offset_in_log
@@ -517,7 +476,7 @@ impl WriteLog {
                 .ok_or_else(invalid_log_data)?;
             apply_extent(
                 &mut self.extents,
-                LogExtent {
+                SnapshotRange {
                     start_offset_byte_count: record_file_offset,
                     byte_count: record_byte_count,
                     data_offset_in_log: Some(data_offset_in_log),
@@ -527,20 +486,6 @@ impl WriteLog {
         }
         self.file_length_bytes = self.file_length_bytes.max(written_end);
         Ok(())
-    }
-
-    fn roll_back_append(
-        &mut self,
-        previous_log_end: u64,
-        previous_extents: Vec<LogExtent>,
-        previous_file_length_bytes: u64,
-        previous_has_truncate: bool,
-    ) {
-        let _ = self.data_file.set_len(previous_log_end);
-        self.log_end_offset = previous_log_end;
-        self.extents = previous_extents;
-        self.file_length_bytes = previous_file_length_bytes;
-        self.has_truncate = previous_has_truncate;
     }
 
     /// Append a compact zero range at `offset`.
@@ -565,18 +510,14 @@ impl WriteLog {
         zero_record[0] = ZERO_RECORD_KIND;
         zero_record[1..9].copy_from_slice(&offset.to_le_bytes());
         zero_record[9..17].copy_from_slice(&byte_count.to_le_bytes());
-        let append_result = self
-            .data_file
-            .seek(SeekFrom::Start(previous_log_end))
-            .and_then(|_| self.data_file.write_all(&zero_record));
-        if let Err(io_error) = append_result {
-            let _ = self.data_file.set_len(previous_log_end);
-            return Err(WriteLogError::from(io_error));
-        }
-        self.log_end_offset = previous_log_end + ZERO_RECORD_BYTE_COUNT;
+        self.data_file.seek(SeekFrom::Start(previous_log_end))?;
+        self.data_file.write_all(&zero_record)?;
+        self.log_end_offset = previous_log_end
+            .checked_add(ZERO_RECORD_BYTE_COUNT)
+            .ok_or_else(invalid_log_data)?;
         apply_extent(
             &mut self.extents,
-            LogExtent {
+            SnapshotRange {
                 start_offset_byte_count: offset,
                 byte_count,
                 data_offset_in_log: None,
@@ -596,87 +537,31 @@ impl WriteLog {
         log_folder_path: &Path,
     ) -> Result<(), WriteLogError> {
         let previous_effective_length = self.effective_file_length(base_file_length_bytes);
-        if new_length < previous_effective_length {
-            check_free_space(log_folder_path, SHRINK_RECORD_BYTE_COUNT)?;
-            let previous_log_end = self.log_end_offset;
-            let mut record = [0u8; SHRINK_RECORD_BYTE_COUNT as usize];
+        if new_length > previous_effective_length {
+            self.append_zero_range(
+                previous_effective_length,
+                new_length - previous_effective_length,
+                log_folder_path,
+            )?;
+        }
+        let mut record = [0u8; SHRINK_RECORD_BYTE_COUNT as usize];
+        record[1..9].copy_from_slice(&new_length.to_le_bytes());
+        let record_bytes = if new_length < previous_effective_length {
             record[0] = SHRINK_RECORD_KIND;
-            record[1..9].copy_from_slice(&new_length.to_le_bytes());
             record[9..17].copy_from_slice(&new_length.to_le_bytes());
             record[17..25].copy_from_slice(&(previous_effective_length - new_length).to_le_bytes());
-            let append_result = self
-                .data_file
-                .seek(SeekFrom::Start(previous_log_end))
-                .and_then(|_| self.data_file.write_all(&record));
-            if let Err(io_error) = append_result {
-                let _ = self.data_file.set_len(previous_log_end);
-                return Err(WriteLogError::from(io_error));
-            }
-            self.log_end_offset = previous_log_end + SHRINK_RECORD_BYTE_COUNT;
-            apply_extent(
-                &mut self.extents,
-                LogExtent {
-                    start_offset_byte_count: new_length,
-                    byte_count: previous_effective_length - new_length,
-                    data_offset_in_log: None,
-                },
-            );
-            self.apply_truncate_to_state(new_length);
-            return Ok(());
-        }
-        let extension_byte_count = new_length - previous_effective_length;
-        let zero_byte_count = if extension_byte_count > 0 {
-            ZERO_RECORD_BYTE_COUNT
+            &record[..]
         } else {
-            0
+            record[0] = TRUNCATE_RECORD_KIND;
+            &record[..TRUNCATE_RECORD_BYTE_COUNT as usize]
         };
-        check_free_space(
-            log_folder_path,
-            TRUNCATE_RECORD_BYTE_COUNT + zero_byte_count,
-        )?;
-        let previous_log_end = self.log_end_offset;
-        let mut log_offset = previous_log_end;
-        if extension_byte_count > 0 {
-            let mut zero_record = [0u8; ZERO_RECORD_BYTE_COUNT as usize];
-            zero_record[0] = ZERO_RECORD_KIND;
-            zero_record[1..9].copy_from_slice(&previous_effective_length.to_le_bytes());
-            zero_record[9..17].copy_from_slice(&extension_byte_count.to_le_bytes());
-            let write_result = self
-                .data_file
-                .seek(SeekFrom::Start(log_offset))
-                .and_then(|_| self.data_file.write_all(&zero_record));
-            if let Err(io_error) = write_result {
-                let _ = self.data_file.set_len(previous_log_end);
-                return Err(WriteLogError::from(io_error));
-            }
-            log_offset = log_offset
-                .checked_add(ZERO_RECORD_BYTE_COUNT)
-                .ok_or_else(invalid_log_data)?;
-        }
-        let mut record = [0u8; TRUNCATE_RECORD_BYTE_COUNT as usize];
-        record[0] = TRUNCATE_RECORD_KIND;
-        record[1..9].copy_from_slice(&new_length.to_le_bytes());
-        let append_result = self
-            .data_file
-            .seek(SeekFrom::Start(log_offset))
-            .and_then(|_| self.data_file.write_all(&record));
-        if let Err(io_error) = append_result {
-            let _ = self.data_file.set_len(previous_log_end);
-            return Err(WriteLogError::from(io_error));
-        }
-        self.log_end_offset = log_offset
-            .checked_add(TRUNCATE_RECORD_BYTE_COUNT)
+        check_free_space(log_folder_path, record_bytes.len() as u64)?;
+        self.data_file.seek(SeekFrom::Start(self.log_end_offset))?;
+        self.data_file.write_all(record_bytes)?;
+        self.log_end_offset = self
+            .log_end_offset
+            .checked_add(record_bytes.len() as u64)
             .ok_or_else(invalid_log_data)?;
-        if extension_byte_count > 0 {
-            apply_extent(
-                &mut self.extents,
-                LogExtent {
-                    start_offset_byte_count: previous_effective_length,
-                    byte_count: extension_byte_count,
-                    data_offset_in_log: None,
-                },
-            );
-        }
         self.apply_truncate_to_state(new_length);
         Ok(())
     }
@@ -747,15 +632,10 @@ impl WriteLog {
                     }
                 }
             }
-            ranges.push(SnapshotRange {
-                start_offset_byte_count: extent.start_offset_byte_count,
-                byte_count: extent.byte_count,
-                data_offset_in_log: extent.data_offset_in_log,
-            });
+            ranges.push(extent.clone());
         }
         LogSnapshot {
             file_length_bytes: self.file_length_bytes,
-            log_end_offset: self.log_end_offset,
             ranges,
         }
     }
@@ -820,225 +700,6 @@ impl WriteLog {
         }
         Ok(())
     }
-
-    /// Drop the extents sent in a snapshot ending at
-    /// `sent_log_end_offset` and rewrite the log with the remaining
-    /// extents. Returns whether dirty bytes or a changed file length
-    /// remain. The rewrite goes to a new file and replaces the log
-    /// only after it is synced.
-    pub(crate) fn rebase_after_save(
-        &mut self,
-        sent_log_end_offset: u64,
-        sent_file_length_bytes: u64,
-    ) -> io::Result<bool> {
-        let current_effective_length = self.effective_file_length(sent_file_length_bytes);
-        let length_changed_during_send = current_effective_length != sent_file_length_bytes;
-        let kept_extents: Vec<LogExtent> = self
-            .extents
-            .iter()
-            .filter(|extent| match extent.data_offset_in_log {
-                Some(data_offset_in_log) => data_offset_in_log >= sent_log_end_offset,
-                None => true,
-            })
-            .cloned()
-            .collect();
-        if kept_extents.is_empty() && !length_changed_during_send {
-            self.data_file.set_len(0)?;
-            self.extents.clear();
-            self.log_end_offset = 0;
-            self.file_length_bytes = sent_file_length_bytes;
-            self.has_truncate = false;
-            return Ok(false);
-        }
-        let rewrite_path = self.data_file_path.with_extension("rewrite");
-        let mut new_file = create_private_file(&rewrite_path)?;
-        let mut rewritten_extents = Vec::with_capacity(kept_extents.len());
-        let mut log_offset = 0u64;
-        for extent in &kept_extents {
-            if extent.byte_count == 0 {
-                continue;
-            }
-            if extent
-                .start_offset_byte_count
-                .checked_add(extent.byte_count)
-                .is_none()
-            {
-                return Err(invalid_log_data());
-            }
-            match extent.data_offset_in_log {
-                Some(data_offset_in_log) => {
-                    let record_header_byte_count = WRITE_RECORD_HEADER_BYTE_COUNT;
-                    let new_data_offset = log_offset
-                        .checked_add(record_header_byte_count)
-                        .ok_or_else(invalid_log_data)?;
-                    let mut header = [0u8; WRITE_RECORD_HEADER_BYTE_COUNT as usize];
-                    header[0] = WRITE_RECORD_KIND;
-                    header[1..9].copy_from_slice(&extent.start_offset_byte_count.to_le_bytes());
-                    let extent_byte_count_u32 =
-                        u32::try_from(extent.byte_count).map_err(|_| invalid_log_data())?;
-                    header[9..13].copy_from_slice(&extent_byte_count_u32.to_le_bytes());
-                    new_file.write_all(&header)?;
-                    copy_log_bytes_to_file(
-                        &self.data_file,
-                        data_offset_in_log,
-                        extent.byte_count,
-                        &mut new_file,
-                    )?;
-                    log_offset = new_data_offset
-                        .checked_add(extent.byte_count)
-                        .ok_or_else(invalid_log_data)?;
-                    rewritten_extents.push(LogExtent {
-                        start_offset_byte_count: extent.start_offset_byte_count,
-                        byte_count: extent.byte_count,
-                        data_offset_in_log: Some(new_data_offset),
-                    });
-                }
-                None => {
-                    let mut record = [0u8; ZERO_RECORD_BYTE_COUNT as usize];
-                    record[0] = ZERO_RECORD_KIND;
-                    record[1..9].copy_from_slice(&extent.start_offset_byte_count.to_le_bytes());
-                    record[9..17].copy_from_slice(&extent.byte_count.to_le_bytes());
-                    new_file.write_all(&record)?;
-                    log_offset = log_offset
-                        .checked_add(ZERO_RECORD_BYTE_COUNT)
-                        .ok_or_else(invalid_log_data)?;
-                    rewritten_extents.push(extent.clone());
-                }
-            }
-        }
-        let new_has_truncate = length_changed_during_send;
-        if new_has_truncate {
-            let mut record = [0u8; TRUNCATE_RECORD_BYTE_COUNT as usize];
-            record[0] = TRUNCATE_RECORD_KIND;
-            record[1..9].copy_from_slice(&current_effective_length.to_le_bytes());
-            new_file.write_all(&record)?;
-            log_offset = log_offset
-                .checked_add(TRUNCATE_RECORD_BYTE_COUNT)
-                .ok_or_else(invalid_log_data)?;
-        }
-        let rewritten_file_length = if new_has_truncate {
-            current_effective_length
-        } else {
-            let mut max_end = 0u64;
-            for extent in &rewritten_extents {
-                let extent_end = extent
-                    .start_offset_byte_count
-                    .checked_add(extent.byte_count)
-                    .ok_or_else(invalid_log_data)?;
-                max_end = max_end.max(extent_end);
-            }
-            max_end
-        };
-        new_file.sync_all()?;
-        drop(new_file);
-        let placeholder_file = OpenOptions::new().read(true).open(&rewrite_path)?;
-        drop(std::mem::replace(&mut self.data_file, placeholder_file));
-        if let Err(replace_error) = replace_log_file(&rewrite_path, &self.data_file_path) {
-            self.data_file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.data_file_path)?;
-            return Err(replace_error);
-        }
-        let reopened_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.data_file_path)?;
-        self.data_file = reopened_file;
-        self.log_end_offset = log_offset;
-        self.file_length_bytes = rewritten_file_length;
-        self.extents = rewritten_extents;
-        self.has_truncate = new_has_truncate;
-        sync_parent_directory(&self.data_file_path)?;
-        Ok(true)
-    }
-}
-
-fn copy_log_bytes_to_file(
-    source_file: &File,
-    source_offset: u64,
-    byte_count: u64,
-    target_file: &mut File,
-) -> io::Result<()> {
-    let mut copied_byte_count = 0u64;
-    let mut buffer = [0u8; COPY_CHUNK_BYTE_COUNT];
-    while copied_byte_count < byte_count {
-        let chunk_byte_count =
-            (byte_count - copied_byte_count).min(COPY_CHUNK_BYTE_COUNT as u64) as usize;
-        let read_offset = source_offset
-            .checked_add(copied_byte_count)
-            .ok_or_else(invalid_log_data)?;
-        file_read_exact_at(source_file, read_offset, &mut buffer[..chunk_byte_count])?;
-        target_file.write_all(&buffer[..chunk_byte_count])?;
-        copied_byte_count += chunk_byte_count as u64;
-    }
-    Ok(())
-}
-
-fn sync_parent_directory(file_path: &Path) -> io::Result<()> {
-    let Some(parent_path) = file_path.parent() else {
-        return Ok(());
-    };
-    #[cfg(unix)]
-    {
-        let parent_file = File::open(parent_path)?;
-        parent_file.sync_all()?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = parent_path;
-        Ok(())
-    }
-}
-
-fn replace_log_file(rewrite_path: &Path, data_file_path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::fs::rename(rewrite_path, data_file_path)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        let source_wide: Vec<u16> = rewrite_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let destination_wide: Vec<u16> = data_file_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn MoveFileExW(
-                existing_file_name: *const u16,
-                new_file_name: *const u16,
-                flags: u32,
-            ) -> i32;
-        }
-        // SAFETY: both pointers reference NUL-terminated wide strings held by the
-        // vectors above for the duration of the call. MoveFileExW does not retain
-        // either pointer after it returns.
-        let moved = unsafe {
-            MoveFileExW(
-                source_wide.as_ptr(),
-                destination_wide.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if moved == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        std::fs::rename(rewrite_path, data_file_path)
-    }
 }
 
 fn create_private_file(file_path: &Path) -> io::Result<File> {
@@ -1056,7 +717,7 @@ fn create_private_file(file_path: &Path) -> io::Result<File> {
     open_options.open(file_path)
 }
 
-fn apply_extent(extents: &mut Vec<LogExtent>, new_extent: LogExtent) {
+fn apply_extent(extents: &mut Vec<SnapshotRange>, new_extent: SnapshotRange) {
     if new_extent.byte_count == 0 {
         return;
     }
@@ -1064,41 +725,39 @@ fn apply_extent(extents: &mut Vec<LogExtent>, new_extent: LogExtent) {
     let Some(new_end) = new_start.checked_add(new_extent.byte_count) else {
         return;
     };
-    let mut updated_extents: Vec<LogExtent> = Vec::with_capacity(extents.len() + 2);
-    for extent in extents.drain(..) {
-        let extent_start = extent.start_offset_byte_count;
-        let Some(extent_end) = extent_start.checked_add(extent.byte_count) else {
-            continue;
-        };
-        if extent_end <= new_start || extent_start >= new_end {
-            updated_extents.push(extent);
-            continue;
-        }
-        if extent_start < new_start {
-            updated_extents.push(LogExtent {
-                start_offset_byte_count: extent_start,
-                byte_count: new_start - extent_start,
-                data_offset_in_log: extent.data_offset_in_log,
+    if extents.last().is_none_or(|last| {
+        last.start_offset_byte_count.saturating_add(last.byte_count) <= new_start
+    }) {
+        extents.push(new_extent);
+        return;
+    }
+    let first = extents
+        .partition_point(|range| range.start_offset_byte_count + range.byte_count <= new_start);
+    let past = extents.partition_point(|range| range.start_offset_byte_count < new_end);
+    let mut replacement = [None, Some(new_extent), None];
+    let overlaps = &extents[first..past];
+    if let Some(left) = overlaps.first() {
+        if left.start_offset_byte_count < new_start {
+            replacement[0] = Some(SnapshotRange {
+                byte_count: new_start - left.start_offset_byte_count,
+                ..left.clone()
             });
         }
-        if extent_end > new_end {
-            let trimmed_offset = new_end - extent_start;
-            let trimmed_data_offset = match extent.data_offset_in_log {
-                Some(offset) => offset.checked_add(trimmed_offset),
-                None => None,
-            };
-            if extent.data_offset_in_log.is_none() || trimmed_data_offset.is_some() {
-                updated_extents.push(LogExtent {
-                    start_offset_byte_count: new_end,
-                    byte_count: extent_end - new_end,
-                    data_offset_in_log: trimmed_data_offset,
-                });
-            }
+    }
+    if let Some(right) = overlaps.last() {
+        let right_end = right.start_offset_byte_count + right.byte_count;
+        if right_end > new_end {
+            let skipped_byte_count = new_end - right.start_offset_byte_count;
+            replacement[2] = Some(SnapshotRange {
+                start_offset_byte_count: new_end,
+                byte_count: right_end - new_end,
+                data_offset_in_log: right
+                    .data_offset_in_log
+                    .map(|offset| offset + skipped_byte_count),
+            });
         }
     }
-    updated_extents.push(new_extent);
-    updated_extents.sort_by_key(|extent| extent.start_offset_byte_count);
-    *extents = updated_extents;
+    extents.splice(first..past, replacement.into_iter().flatten());
 }
 
 fn check_free_space(folder_path: &Path, needed_byte_count: u64) -> Result<(), WriteLogError> {

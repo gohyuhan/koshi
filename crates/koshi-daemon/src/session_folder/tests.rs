@@ -433,19 +433,19 @@ fn local_file_lives_in_local_store_without_desk_and_unmount_clears_mounted_state
     folder
         .write_file_range(created.entry_id, 1, b"xy")
         .expect("the local write lands");
-    let mut output = Vec::new();
+    let mut read_bytes = Vec::new();
     folder
-        .read_file_range(created.entry_id, 0, 4, &mut output)
+        .read_file_range(created.entry_id, 0, 4, &mut read_bytes)
         .expect("the local read lands");
-    assert_eq!(output, [0, b'x', b'y']);
+    assert_eq!(read_bytes, [0, b'x', b'y']);
     folder
         .truncate_file(created.entry_id, 2)
         .expect("the local truncate lands");
-    let mut output = Vec::new();
+    let mut read_bytes = Vec::new();
     folder
-        .read_file_range(created.entry_id, 0, 4, &mut output)
+        .read_file_range(created.entry_id, 0, 4, &mut read_bytes)
         .expect("the local read lands");
-    assert_eq!(output, [0, b'x']);
+    assert_eq!(read_bytes, [0, b'x']);
 
     let spooled_path = vec![
         "home".to_string(),
@@ -535,11 +535,11 @@ fn closed_handle_unmount_keeps_the_next_handle_state() {
     first
         .unmount()
         .expect("the close-ended handle unmount is a no-op");
-    let mut output = Vec::new();
+    let mut read_bytes = Vec::new();
     second
-        .read_file_range(created.entry_id, 0, 2, &mut output)
+        .read_file_range(created.entry_id, 0, 2, &mut read_bytes)
         .expect("the second folder still reads");
-    assert_eq!(output, b"xy");
+    assert_eq!(read_bytes, b"xy");
 }
 
 #[test]
@@ -558,7 +558,6 @@ fn wire_ranges_clip_zero_ranges_to_old_length_and_omit_later_zeros() {
     ];
     let snapshot = LogSnapshot {
         file_length_bytes: 10 + (1 << 40),
-        log_end_offset: 0,
         ranges: logged_ranges,
     };
     let wire_ranges = build_send_wire_ranges(&snapshot, 5).expect("the ranges build");
@@ -572,7 +571,6 @@ fn wire_ranges_clip_zero_ranges_to_old_length_and_omit_later_zeros() {
     );
     let huge_extension = LogSnapshot {
         file_length_bytes: 1 << 40,
-        log_end_offset: 0,
         ranges: vec![SnapshotRange {
             start_offset_byte_count: 0,
             byte_count: 1 << 40,
@@ -594,19 +592,15 @@ fn comparing_range_writer_streams_match_and_detects_a_changed_byte() {
     let data_file = std::fs::File::open(&data_file_path).expect("the log data opens");
     let snapshot = LogSnapshot {
         file_length_bytes: 100 + byte_count as u64,
-        log_end_offset: byte_count as u64,
         ranges: vec![SnapshotRange {
             start_offset_byte_count: 100,
             byte_count: byte_count as u64,
             data_offset_in_log: Some(0),
         }],
     };
-    let dirty_range = &snapshot.ranges[0];
     let mut matching_writer = ComparingRangeWriter {
-        snapshot: &snapshot,
-        data_file: &data_file,
-        dirty_range,
-        compared_byte_count: 0,
+        source: RangeSource::new(&data_file, &snapshot.ranges),
+        remaining_byte_count: byte_count as u64,
         is_changed: false,
         local_error: None,
     };
@@ -616,13 +610,37 @@ fn comparing_range_writer_streams_match_and_detects_a_changed_byte() {
             .expect("the compare accepts the chunk");
     }
     assert!(!matching_writer.is_changed);
-    assert_eq!(matching_writer.compared_byte_count, byte_count as u64);
+    assert_eq!(matching_writer.remaining_byte_count, 0);
+    let requested = byte_count as u64;
+    assert_eq!(
+        matching_writer.check_answer(Err(FileServiceCallError::ConnectionEnded), "v1", requested),
+        Err(FileServiceCallError::ConnectionEnded)
+    );
+    for (head, trailer, count, expected) in [
+        ("v1", "v1", requested, ContentCompareOutcome::SameContent),
+        ("v2", "v1", requested, ContentCompareOutcome::ChangedOnDesk),
+        ("v1", "v2", requested, ContentCompareOutcome::ChangedOnDesk),
+        (
+            "v1",
+            "v1",
+            requested - 1,
+            ContentCompareOutcome::ChangedOnDesk,
+        ),
+    ] {
+        let reply = FileRangeAnswer {
+            head_file_version: head.into(),
+            trailer_file_version: trailer.into(),
+            byte_count_read: count,
+        };
+        assert_eq!(
+            matching_writer.check_answer(Ok(reply), "v1", requested),
+            Ok(expected)
+        );
+    }
 
     let mut changed_writer = ComparingRangeWriter {
-        snapshot: &snapshot,
-        data_file: &data_file,
-        dirty_range,
-        compared_byte_count: 0,
+        source: RangeSource::new(&data_file, &snapshot.ranges),
+        remaining_byte_count: byte_count as u64,
         is_changed: false,
         local_error: None,
     };
@@ -634,4 +652,128 @@ fn comparing_range_writer_streams_match_and_detects_a_changed_byte() {
             .expect("the compare drains the chunk");
     }
     assert!(changed_writer.is_changed);
+}
+
+#[test]
+fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
+    let folder_path = tempfile::tempdir().unwrap();
+    let server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let folder = SessionFolder::open(folder_path.path(), &server).unwrap();
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    let path = vec!["notes.txt".to_string()];
+    let entry_id = folder.assign_entry_id(ROOT_ENTRY_ID, &path[0]).unwrap();
+    {
+        let mut kept = lock(&folder.shared.kept_entries);
+        kept.set_current_connection_generation(1);
+        let started = kept.read_stamp();
+        kept.store_listing_answer(
+            &[ListedFolder {
+                folder_path_names: Vec::new(),
+                entries: vec![FileServiceEntry {
+                    entry_name: path[0].clone(),
+                    attributes: FileServiceAttributes {
+                        entry_kind: FileEntryKind::RegularFile,
+                        file_length_bytes: 100,
+                        file_version: "v1".into(),
+                        unix_mode: 0o644,
+                        modified_time_unix_ns: 1,
+                    },
+                }],
+                change_watch_number: Some(1),
+                unrepresentable_entry_names: Vec::new(),
+            }],
+            1,
+            started,
+        );
+    }
+    let reply = FileRangeAnswer {
+        head_file_version: "v1".into(),
+        trailer_file_version: "v1".into(),
+        byte_count_read: 100,
+    };
+    assert!(folder.cache_fetched_range_if_whole(&path, "v1", &reply, 100, 0, &[b'a'; 100]));
+    folder.truncate_file(entry_id, 10).unwrap();
+    folder.write_file_range(entry_id, 0, b"XYZ").unwrap();
+    let before_sync = folder.describe_local_edits(&path).unwrap();
+    assert_eq!(before_sync.logical_length_bytes, 10);
+    folder.sync_file(entry_id).unwrap();
+    let mut fetched_bytes = *b"aaaaaaaaaa";
+    assert!(folder
+        .overlay_local_edits(&path, &before_sync, 0, 10, &mut fetched_bytes)
+        .unwrap());
+    assert_eq!(&fetched_bytes, b"XYZaaaaaaa");
+    folder.write_file_range(entry_id, 0, b"Q").unwrap();
+    let mut read_bytes = Vec::new();
+    folder
+        .read_file_range(entry_id, 0, 100, &mut read_bytes)
+        .unwrap();
+    assert_eq!(read_bytes, b"QYZaaaaaaa");
+    let entry_number = folder.shared.outbox.list_entries()[0].entry_number;
+    let sent = folder.shared.outbox.snapshot(entry_number).unwrap();
+    folder.truncate_file(entry_id, 5).unwrap();
+    assert!(!folder
+        .overlay_local_edits(&path, &before_sync, 0, 10, &mut fetched_bytes)
+        .unwrap());
+    assert_eq!(&fetched_bytes, b"XYZaaaaaaa");
+    folder.sync_file(entry_id).unwrap();
+    folder.write_file_range(entry_id, 1, b"!").unwrap();
+    finish_outbox_save(&folder.shared, entry_number, &sent, "v2").unwrap();
+    assert_eq!(
+        folder.describe_local_edits(&path),
+        Some(SpoolDescription {
+            base_version: "v2".into(),
+            base_file_length_bytes: 10,
+            logical_length_bytes: 5
+        })
+    );
+    folder.sync_file(entry_id).unwrap();
+    let newest = folder.shared.outbox.snapshot(entry_number).unwrap();
+    assert_eq!(newest.finished_write.file_length_bytes, 5);
+    assert_eq!(newest.finished_write.range_bytes().unwrap(), b"Q!Z");
+    finish_outbox_save(&folder.shared, entry_number, &newest, "v3").unwrap();
+    assert_eq!(folder.shared.outbox.entry_meta_for_path(&path), None);
+    folder.close();
+}
+
+#[test]
+fn adjacent_log_records_stream_as_one_four_mib_file_range() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut log = write_log::WriteLog::create(folder.path().join("edits.data")).unwrap();
+    let mut expected_bytes = Vec::new();
+    for block_index in 0..1024 {
+        let block = [(block_index % 251) as u8; 4096];
+        log.append_write(expected_bytes.len() as u64, &block, 0, folder.path())
+            .unwrap();
+        expected_bytes.extend_from_slice(&block);
+    }
+    let snapshot = log.snapshot();
+    let ranges = build_send_wire_ranges(&snapshot, 0).unwrap();
+    let written_ranges = write_log::merge_file_ranges(&ranges);
+    assert_eq!(
+        written_ranges,
+        vec![WrittenRange {
+            start_offset_byte_count: 0,
+            byte_count: 4 * 1024 * 1024
+        }]
+    );
+    let mut record = Vec::new();
+    koshi_ipc::file_service::write_file_service_record(
+        &mut record,
+        &koshi_ipc::file_service::FileServiceCall::WriteSessionFile {
+            path_names: vec!["file".into()],
+            base_version: "v1".into(),
+            file_length_bytes: snapshot.file_length_bytes,
+            written_ranges,
+        },
+    )
+    .unwrap();
+    assert!(record.len() <= koshi_ipc::file_service::MAX_CALL_RECORD_BYTE_COUNT as usize + 4);
+    let data_file = log.try_clone_data_file().unwrap();
+    let mut source = RangeSource::new(&data_file, &ranges);
+    for expected_chunk in expected_bytes.chunks(65001) {
+        let mut actual_chunk = vec![0; expected_chunk.len()];
+        source.read_exact(&mut actual_chunk).unwrap();
+        assert_eq!(actual_chunk, expected_chunk);
+    }
+    assert_eq!(source.read(&mut [0]).unwrap(), 0);
 }

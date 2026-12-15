@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -52,7 +52,7 @@ use local_store::{is_viewer_own_name, LocalStore, LocalStoreError};
 use mount_lifetime::SessionFolderMountLifetime;
 use outbox::{Outbox, OutboxError};
 use range_cache::{RangeCache, MAX_RANGE_CACHE_BYTE_COUNT, RANGE_CACHE_BLOCK_BYTE_COUNT};
-use spool::Spool;
+use spool::{Spool, SpoolDescription};
 use write_log::{LogSnapshot, SnapshotRange, WriteLogError};
 
 pub use outbox::{OutboxEntryState, OutboxEntrySummary};
@@ -1006,9 +1006,10 @@ impl SessionFolder {
             .map_err(SessionFolderError::Refused)?;
         let (stored_name, attributes) = self.read_path_attributes(&path, call_start)?;
         let entry_id = self.assign_entry_id(parent_entry_id, &stored_name)?;
+        let stored_path = stored_entry_path_names(&path, &stored_name);
         Ok(FoundEntry {
             entry_id,
-            attributes,
+            attributes: self.present_attributes(&stored_path, attributes),
         })
     }
 
@@ -1022,7 +1023,9 @@ impl SessionFolder {
         entry_id: u64,
     ) -> Result<FileServiceAttributes, SessionFolderError> {
         let _lease = self.begin_call()?;
-        self.read_entry_attributes_at(entry_id, Instant::now())
+        let path = self.resolve_entry_path_names(entry_id)?;
+        let (_, attributes) = self.read_path_attributes(&path, Instant::now())?;
+        Ok(self.present_attributes(&path, attributes))
     }
 
     /// Answer the attributes check an app open makes for the entry
@@ -1090,6 +1093,7 @@ impl SessionFolder {
                         });
                     }
                     kept.store_listing_answer(&listed_folders, connection_generation, started);
+                    drop(kept);
                     let requested_folder = listed_folders.remove(0);
                     return Ok(self.present_listing(
                         &folder_path_names,
@@ -1274,17 +1278,15 @@ impl SessionFolder {
                 .write(&path_names, start_offset_byte_count, bytes)
                 .map_err(local_store_error_to_session);
         }
-        let (base_version, base_file_length_bytes) = self.spool_base_for_path(&mut path_names)?;
-        self.shared
-            .spool
-            .write(
-                &path_names,
-                &base_version,
-                base_file_length_bytes,
+        self.edit_spool(&mut path_names, |path, base_version, base_length| {
+            self.shared.spool.write(
+                path,
+                base_version,
+                base_length,
                 start_offset_byte_count,
                 bytes,
             )
-            .map_err(write_log_error_to_session)
+        })
     }
 
     /// Set the spooled length of the file `entry_id` names.
@@ -1308,16 +1310,11 @@ impl SessionFolder {
                 .truncate(&path_names, new_length_bytes)
                 .map_err(local_store_error_to_session);
         }
-        let (base_version, base_file_length_bytes) = self.spool_base_for_path(&mut path_names)?;
-        self.shared
-            .spool
-            .truncate(
-                &path_names,
-                &base_version,
-                base_file_length_bytes,
-                new_length_bytes,
-            )
-            .map_err(write_log_error_to_session)
+        self.edit_spool(&mut path_names, |path, base_version, base_length| {
+            self.shared
+                .spool
+                .truncate(path, base_version, base_length, new_length_bytes)
+        })
     }
 
     /// Finish the app's write to `entry_id`: move the spooled bytes
@@ -1409,12 +1406,12 @@ impl SessionFolder {
             let answer = connection.create_file(&path_names);
             match answer {
                 Ok(attributes) => {
-                    let presented = self.present_attributes(&path_names, attributes);
                     let mut kept = lock(&self.shared.kept_entries);
                     if kept.can_apply(&path_names, connection_generation, started) {
-                        kept.store_entry_attributes(&path_names, presented.clone());
+                        kept.store_entry_attributes(&path_names, attributes.clone());
                     }
                     drop(kept);
+                    let presented = self.present_attributes(&path_names, attributes);
                     let entry_id = self.assign_entry_id(parent_entry_id, entry_name)?;
                     return Ok(FoundEntry {
                         entry_id,
@@ -1478,6 +1475,10 @@ impl SessionFolder {
                 Ok(None)
             }
             OutboxAnswer::Discard => {
+                let path = self.shared.outbox.entry_path(entry_number);
+                let _path_guard = path
+                    .as_deref()
+                    .map(|names| self.shared.spool.path_guard(names));
                 self.shared
                     .outbox
                     .remove_entry(entry_number)
@@ -1766,37 +1767,70 @@ impl SessionFolder {
 
     /// Read attributes with a shared call start, for
     /// `read_file_range`'s deadline.
-    fn read_entry_attributes_at(
-        &self,
-        entry_id: u64,
-        call_start: Instant,
-    ) -> Result<FileServiceAttributes, SessionFolderError> {
-        let path = self.resolve_entry_path_names(entry_id)?;
-        self.read_path_attributes(&path, call_start)
-            .map(|(_, attributes)| attributes)
-    }
-
-    fn spool_base_for_path(
+    /// Select the current base and commit the edit under the same path guard.
+    /// A desk lookup runs without the guard and must still be current on return.
+    fn edit_spool(
         &self,
         path_names: &mut [String],
-    ) -> Result<(String, u64), SessionFolderError> {
-        if let Some(description) = self.shared.spool.describe(path_names) {
-            return Ok((description.base_version, description.base_file_length_bytes));
-        }
-        if let Some(meta) = self.shared.outbox.entry_meta_for_path(path_names) {
-            return Ok((meta.base_version, meta.file_length_bytes));
-        }
+        edit: impl FnOnce(&[String], &str, u64) -> Result<(), WriteLogError>,
+    ) -> Result<(), SessionFolderError> {
         let call_start = Instant::now();
-        let (stored_name, attributes) = self.read_path_attributes(path_names, call_start)?;
-        if attributes.entry_kind != FileEntryKind::RegularFile {
-            return Err(SessionFolderError::Refused(
-                FileServiceRefusal::NotRegularFile,
-            ));
+        let mut desk_base: Option<(u64, FileServiceAttributes)> = None;
+        loop {
+            let path_guard = self.shared.spool.path_guard(path_names);
+            if let Some(spooled) = self.shared.spool.describe(path_names) {
+                return edit(
+                    path_names,
+                    &spooled.base_version,
+                    spooled.base_file_length_bytes,
+                )
+                .map_err(write_log_error_to_session);
+            }
+            if let Some(queued) = self.shared.outbox.entry_meta_for_path(path_names) {
+                return edit(path_names, &queued.base_version, queued.file_length_bytes)
+                    .map_err(write_log_error_to_session);
+            }
+            if let Some((started, attributes)) = desk_base.take() {
+                if lock(&self.shared.kept_entries).is_path_unchanged(path_names, started) {
+                    return edit(
+                        path_names,
+                        &attributes.file_version,
+                        attributes.file_length_bytes,
+                    )
+                    .map_err(write_log_error_to_session);
+                }
+            }
+            drop(path_guard);
+            if self.shared.is_past_deadline(call_start) {
+                return Err(SessionFolderError::Unreachable);
+            }
+            let started = lock(&self.shared.kept_entries).read_stamp();
+            let (stored_name, attributes) = self.read_path_attributes(path_names, call_start)?;
+            if attributes.entry_kind != FileEntryKind::RegularFile {
+                return Err(SessionFolderError::Refused(
+                    FileServiceRefusal::NotRegularFile,
+                ));
+            }
+            if let Some(last_name) = path_names.last_mut() {
+                *last_name = stored_name;
+            }
+            desk_base = Some((started, attributes));
         }
-        if let Some(last_name) = path_names.last_mut() {
-            *last_name = stored_name;
-        }
-        Ok((attributes.file_version, attributes.file_length_bytes))
+    }
+
+    /// The caller holds the path guard. The spool sets the visible length.
+    /// The oldest pending edit identifies the bytes to read from desk.
+    fn describe_local_edits(&self, path: &[String]) -> Option<SpoolDescription> {
+        let spooled = self.shared.spool.describe(path);
+        let Some(queued) = self.shared.outbox.entry_meta_for_path(path) else {
+            return spooled;
+        };
+        Some(SpoolDescription {
+            base_version: queued.base_version,
+            base_file_length_bytes: queued.base_file_length_bytes,
+            logical_length_bytes: spooled
+                .map_or(queued.file_length_bytes, |edit| edit.logical_length_bytes),
+        })
     }
 
     fn read_path_attributes(
@@ -1806,7 +1840,7 @@ impl SessionFolder {
     ) -> Result<(String, FileServiceAttributes), SessionFolderError> {
         let name = path.last().cloned().unwrap_or_default();
         if let Some(local_attributes) = self.shared.local_store.lookup(path) {
-            return Ok((name, self.present_attributes(path, local_attributes)));
+            return Ok((name, local_attributes));
         }
         if path
             .last()
@@ -1824,9 +1858,7 @@ impl SessionFolder {
             {
                 let mut kept = lock(&self.shared.kept_entries);
                 match kept.plan_read_entry_attributes(path) {
-                    KeptEntryPlan::Answered(attributes) => {
-                        return Ok((name, self.present_attributes(path, attributes)))
-                    }
+                    KeptEntryPlan::Answered(attributes) => return Ok((name, attributes)),
                     KeptEntryPlan::NotFound => {
                         return Err(SessionFolderError::Refused(FileServiceRefusal::NotFound))
                     }
@@ -1854,8 +1886,7 @@ impl SessionFolder {
                         .map_err(SessionFolderError::Refused)?;
                     let stored_name = stored_path.last().cloned().unwrap_or_default();
                     kept.store_entry_attributes(&stored_path, answer.attributes.clone());
-                    let presented = self.present_attributes(&stored_path, answer.attributes);
-                    return Ok((stored_name, presented));
+                    return Ok((stored_name, answer.attributes));
                 }
                 Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
                     kept.remove_entry(path);
@@ -1952,16 +1983,15 @@ impl SessionFolder {
         }
     }
 
-    /// Overlay spool lengths and the viewer's permission bits.
+    /// Present the pending length and the viewer's permission bits.
     fn present_attributes(
         &self,
         path_names: &[String],
         mut attributes: FileServiceAttributes,
     ) -> FileServiceAttributes {
-        if let Some(logical_length_bytes) = self.shared.spool.logical_length(path_names) {
-            attributes.file_length_bytes = logical_length_bytes;
-        } else if let Some(outbox_meta) = self.shared.outbox.entry_meta_for_path(path_names) {
-            attributes.file_length_bytes = outbox_meta.file_length_bytes;
+        let _path_guard = self.shared.spool.path_guard(path_names);
+        if let Some(edit) = self.describe_local_edits(path_names) {
+            attributes.file_length_bytes = edit.logical_length_bytes;
         }
         if attributes.entry_kind == FileEntryKind::RegularFile {
             attributes.unix_mode &= !0o111;
@@ -1978,12 +2008,13 @@ impl SessionFolder {
         let mut entries: Vec<FileServiceEntry> = listing
             .entries
             .into_iter()
-            .filter(|entry| !is_viewer_own_name(&entry.entry_name))
-            .map(|mut entry| {
+            .filter(|folder_entry| !is_viewer_own_name(&folder_entry.entry_name))
+            .map(|mut folder_entry| {
                 let mut entry_path = folder_path_names.to_vec();
-                entry_path.push(entry.entry_name.clone());
-                entry.attributes = self.present_attributes(&entry_path, entry.attributes);
-                entry
+                entry_path.push(folder_entry.entry_name.clone());
+                folder_entry.attributes =
+                    self.present_attributes(&entry_path, folder_entry.attributes);
+                folder_entry
             })
             .collect();
         for mut local_entry in self.shared.local_store.list_children(folder_path_names) {
@@ -2028,24 +2059,30 @@ impl SessionFolder {
             if self.shared.is_past_deadline(call_start) {
                 return Err(SessionFolderError::Unreachable);
             }
-            let attributes = self.read_entry_attributes_at(entry_id, call_start)?;
+            let started = lock(&self.shared.kept_entries).read_stamp();
+            let (_, attributes) = self.read_path_attributes(&path_names, call_start)?;
             if attributes.entry_kind != FileEntryKind::RegularFile {
                 return Err(SessionFolderError::Refused(
                     FileServiceRefusal::NotRegularFile,
                 ));
             }
-            let logical_length = attributes.file_length_bytes;
-            let spool_description = self.shared.spool.describe(&path_names);
-            let outbox_meta = self.shared.outbox.entry_meta_for_path(&path_names);
-            let (base_length, base_version) = match (&outbox_meta, &spool_description) {
-                (Some(meta), _) => (meta.base_file_length_bytes, meta.base_version.clone()),
-                (None, Some(description)) => (
-                    description.base_file_length_bytes,
-                    description.base_version.clone(),
+            let edits = {
+                let _path_guard = self.shared.spool.path_guard(&path_names);
+                if !lock(&self.shared.kept_entries).is_path_unchanged(&path_names, started) {
+                    continue;
+                }
+                self.describe_local_edits(&path_names)
+            };
+            let (base_length, base_version, logical_length) = match &edits {
+                Some(edit) => (
+                    edit.base_file_length_bytes,
+                    &edit.base_version,
+                    edit.logical_length_bytes,
                 ),
-                (None, None) => (
+                None => (
                     attributes.file_length_bytes,
-                    attributes.file_version.clone(),
+                    &attributes.file_version,
+                    attributes.file_length_bytes,
                 ),
             };
             let end_byte = start_offset_byte_count
@@ -2055,7 +2092,7 @@ impl SessionFolder {
                 return Ok(());
             }
             let base_end_byte = end_byte.min(base_length);
-            let version = &base_version;
+            let version = base_version;
             let block_size = RANGE_CACHE_BLOCK_BYTE_COUNT;
             let mut block_index = start_offset_byte_count / block_size;
             let base_last_block = if start_offset_byte_count < base_end_byte {
@@ -2152,20 +2189,53 @@ impl SessionFolder {
             }
             let output_slice =
                 &mut output_bytes[original_length..original_length + desired_byte_count];
-            if outbox_meta.is_some() {
-                self.shared
-                    .outbox
-                    .overlay_into(&path_names, start_offset_byte_count, end_byte, output_slice)
-                    .map_err(SessionFolderError::StateFolder)?;
-            }
-            if spool_description.is_some() {
-                self.shared
-                    .spool
-                    .overlay_into(&path_names, start_offset_byte_count, end_byte, output_slice)
-                    .map_err(SessionFolderError::StateFolder)?;
+            if let Some(expected_edits) = edits {
+                if !self.overlay_local_edits(
+                    &path_names,
+                    &expected_edits,
+                    start_offset_byte_count,
+                    end_byte,
+                    output_slice,
+                )? {
+                    continue 'attempt;
+                }
             }
             return Ok(());
         }
+    }
+
+    /// Return false when the fetched base or the visible length changed.
+    fn overlay_local_edits(
+        &self,
+        path_names: &[String],
+        expected_edits: &SpoolDescription,
+        start_offset_byte_count: u64,
+        end_offset_byte_count: u64,
+        output_slice: &mut [u8],
+    ) -> Result<bool, SessionFolderError> {
+        let _path_guard = self.shared.spool.path_guard(path_names);
+        if self.describe_local_edits(path_names).as_ref() != Some(expected_edits) {
+            return Ok(false);
+        }
+        self.shared
+            .outbox
+            .overlay_into(
+                path_names,
+                start_offset_byte_count,
+                end_offset_byte_count,
+                output_slice,
+            )
+            .map_err(SessionFolderError::StateFolder)?;
+        self.shared
+            .spool
+            .overlay_into(
+                path_names,
+                start_offset_byte_count,
+                end_offset_byte_count,
+                output_slice,
+            )
+            .map_err(SessionFolderError::StateFolder)?;
+        Ok(true)
     }
 
     /// A link loss or a changed version restarts the entire range.
@@ -2296,6 +2366,9 @@ fn refusal_reason_text(refusal: FileServiceRefusal) -> String {
             }
         },
         FileServiceRefusal::PermissionDenied => "permission denied".to_string(),
+        FileServiceRefusal::InvalidWrittenRanges => {
+            "the edit cannot fit in one file service request".to_string()
+        }
         _ => "desk refused the save".to_string(),
     }
 }
@@ -2371,6 +2444,37 @@ fn set_outbox_entry_state_if_revision(
         .outbox
         .set_entry_state_if_revision(entry_number, revision, outbox_state)
         .map_err(outbox_error_to_session)?;
+    Ok(())
+}
+
+fn finish_outbox_save(
+    shared: &SharedSessionFolder,
+    entry_number: u64,
+    snapshot: &outbox::OutboxSnapshot,
+    new_version: &str,
+) -> Result<(), SessionFolderError> {
+    let path = &snapshot.meta.path_names;
+    let _path_guard = shared.spool.path_guard(path);
+    lock(&shared.kept_entries).mark_attributes_unknown(path);
+    if shared.outbox.entry_path(entry_number).is_none() {
+        return Ok(());
+    }
+    shared
+        .spool
+        .rebase_after_save(path, new_version)
+        .map_err(SessionFolderError::StateFolder)?;
+    let is_done = shared
+        .outbox
+        .finish_save(
+            entry_number,
+            snapshot.revision,
+            snapshot.finished_write.file_length_bytes,
+            new_version,
+        )
+        .map_err(outbox_error_to_session)?;
+    if !is_done {
+        shared.wake_outbox_sender();
+    }
     Ok(())
 }
 
@@ -2473,97 +2577,32 @@ fn send_one_outbox_entry(
                 return Ok(());
             }
         }
-        shared
-            .spool
-            .rebase_after_save(
-                &path_names,
-                0,
-                snapshot.finished_write.file_length_bytes,
-                &desk_attributes.file_version,
-            )
-            .map_err(SessionFolderError::StateFolder)?;
-        lock(&shared.kept_entries).mark_attributes_unknown(&path_names);
-        shared
-            .outbox
-            .finish_save(
-                entry_number,
-                snapshot.revision,
-                snapshot.finished_write.file_length_bytes,
-                &desk_attributes.file_version,
-            )
-            .map_err(outbox_error_to_session)?;
-        return Ok(());
+        return finish_outbox_save(
+            shared,
+            entry_number,
+            &snapshot,
+            &desk_attributes.file_version,
+        );
     }
     let wire_ranges = build_send_wire_ranges(
         &snapshot.finished_write.snapshot,
         snapshot.finished_write.base_file_length_bytes,
     )?;
-    let wire_written_ranges: Vec<WrittenRange> = wire_ranges
-        .iter()
-        .map(|wire_range| WrittenRange {
-            start_offset_byte_count: wire_range.start_offset_byte_count,
-            byte_count: wire_range.byte_count,
-        })
-        .collect();
+    let wire_written_ranges = write_log::merge_file_ranges(&wire_ranges);
     let LiveConnection {
         connection,
         connection_generation,
     } = shared.ensure_live_connection(call_start)?;
-    let mut wire_range_index = 0usize;
-    let mut wire_range_progress = 0u64;
+    let mut source = RangeSource::new(&snapshot.finished_write.data_file, &wire_ranges);
     let write_result = connection.write_session_file_streamed(
         &path_names,
         &send_base_version,
         snapshot.finished_write.file_length_bytes,
         &wire_written_ranges,
-        |output| {
-            while wire_range_index < wire_ranges.len() {
-                let wire_range = &wire_ranges[wire_range_index];
-                if wire_range_progress >= wire_range.byte_count {
-                    wire_range_index += 1;
-                    wire_range_progress = 0;
-                    continue;
-                }
-                let remaining_byte_count = wire_range.byte_count - wire_range_progress;
-                let fill_byte_count = (output.len() as u64).min(remaining_byte_count) as usize;
-                snapshot.finished_write.snapshot.read_range_chunk(
-                    &snapshot.finished_write.data_file,
-                    wire_range,
-                    wire_range_progress,
-                    &mut output[..fill_byte_count],
-                )?;
-                wire_range_progress += fill_byte_count as u64;
-                return Ok(fill_byte_count);
-            }
-            Ok(0)
-        },
+        |chunk| source.read(chunk),
     );
     match write_result {
-        Ok(new_version) => {
-            lock(&shared.kept_entries).mark_attributes_unknown(&path_names);
-            shared
-                .spool
-                .rebase_after_save(
-                    &path_names,
-                    0,
-                    snapshot.finished_write.file_length_bytes,
-                    &new_version,
-                )
-                .map_err(SessionFolderError::StateFolder)?;
-            let is_entry_done = shared
-                .outbox
-                .finish_save(
-                    entry_number,
-                    snapshot.revision,
-                    snapshot.finished_write.file_length_bytes,
-                    &new_version,
-                )
-                .map_err(outbox_error_to_session)?;
-            if !is_entry_done {
-                shared.wake_outbox_sender();
-            }
-            Ok(())
-        }
+        Ok(new_version) => finish_outbox_save(shared, entry_number, &snapshot, &new_version),
         Err(FileServiceStreamWriteError::Call(FileServiceCallError::Refused(
             FileServiceRefusal::Changed,
         ))) => {
@@ -2616,6 +2655,7 @@ fn send_one_outbox_entry(
 const COMPARE_CHUNK_BYTE_COUNT: usize = 64 * 1024;
 
 /// How a rebased write's dirty bytes compare with desk's current file.
+#[derive(Debug, PartialEq, Eq)]
 enum ContentCompareOutcome {
     /// Desk's current bytes equal every dirty byte of the write.
     SameContent,
@@ -2662,13 +2702,52 @@ fn build_send_wire_ranges(
     Ok(wire_ranges)
 }
 
-/// Compare desk's streamed range bytes with the local dirty range in
-/// bounded chunks without keeping the range in memory.
-struct ComparingRangeWriter<'a> {
-    snapshot: &'a LogSnapshot,
+/// Stream file bytes in range order. The log headers never enter the stream.
+struct RangeSource<'a> {
     data_file: &'a std::fs::File,
-    dirty_range: &'a SnapshotRange,
-    compared_byte_count: u64,
+    ranges: &'a [SnapshotRange],
+    range_progress: u64,
+}
+
+impl<'a> RangeSource<'a> {
+    fn new(data_file: &'a std::fs::File, ranges: &'a [SnapshotRange]) -> Self {
+        Self {
+            data_file,
+            ranges,
+            range_progress: 0,
+        }
+    }
+}
+
+impl std::io::Read for RangeSource<'_> {
+    fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+        let mut filled = 0;
+        while let Some(range) = self.ranges.first() {
+            if filled == chunk.len() {
+                break;
+            }
+            let remaining = range.byte_count - self.range_progress;
+            let count = remaining.min((chunk.len() - filled) as u64) as usize;
+            range.read_chunk(
+                self.data_file,
+                self.range_progress,
+                &mut chunk[filled..filled + count],
+            )?;
+            filled += count;
+            self.range_progress += count as u64;
+            if self.range_progress == range.byte_count {
+                self.ranges = &self.ranges[1..];
+                self.range_progress = 0;
+            }
+        }
+        Ok(filled)
+    }
+}
+
+/// Compare one contiguous file range across any number of log records.
+struct ComparingRangeWriter<'a> {
+    source: RangeSource<'a>,
+    remaining_byte_count: u64,
     is_changed: bool,
     local_error: Option<io::Error>,
 }
@@ -2681,23 +2760,12 @@ impl Write for ComparingRangeWriter<'_> {
         let mut incoming_offset = 0usize;
         let mut local_bytes = [0u8; COMPARE_CHUNK_BYTE_COUNT];
         while incoming_offset < incoming_bytes.len() {
-            let remaining_range_byte_count = self
-                .dirty_range
-                .byte_count
-                .saturating_sub(self.compared_byte_count);
-            if remaining_range_byte_count == 0 {
+            let chunk_byte_count = (incoming_bytes.len() - incoming_offset).min(local_bytes.len());
+            if chunk_byte_count as u64 > self.remaining_byte_count {
                 self.is_changed = true;
                 break;
             }
-            let chunk_byte_count = (incoming_bytes.len() - incoming_offset)
-                .min(local_bytes.len())
-                .min(usize::try_from(remaining_range_byte_count).unwrap_or(usize::MAX));
-            if let Err(io_error) = self.snapshot.read_range_chunk(
-                self.data_file,
-                self.dirty_range,
-                self.compared_byte_count,
-                &mut local_bytes[..chunk_byte_count],
-            ) {
+            if let Err(io_error) = self.source.read_exact(&mut local_bytes[..chunk_byte_count]) {
                 self.local_error = Some(io_error);
                 return Ok(incoming_bytes.len());
             }
@@ -2707,7 +2775,7 @@ impl Write for ComparingRangeWriter<'_> {
                 self.is_changed = true;
                 break;
             }
-            self.compared_byte_count += chunk_byte_count as u64;
+            self.remaining_byte_count -= chunk_byte_count as u64;
             incoming_offset += chunk_byte_count;
         }
         Ok(incoming_bytes.len())
@@ -2727,88 +2795,74 @@ fn compare_rebased_write_content(
     desk_attributes: &FileServiceAttributes,
 ) -> Result<ContentCompareOutcome, SessionFolderError> {
     let finished_write = &snapshot.finished_write;
-    for dirty_range in &finished_write.snapshot.ranges {
-        if dirty_range.byte_count == 0 {
-            continue;
+    let mut comparison = ComparingRangeWriter {
+        source: RangeSource::new(&finished_write.data_file, &finished_write.snapshot.ranges),
+        remaining_byte_count: 0,
+        is_changed: false,
+        local_error: None,
+    };
+    for range in finished_write.snapshot.written_ranges() {
+        if shared.is_closed.load(Ordering::SeqCst) {
+            return Err(SessionFolderError::Unreachable);
         }
-        let mut compared_byte_count = 0u64;
-        let mut range_writer = ComparingRangeWriter {
-            snapshot: &finished_write.snapshot,
-            data_file: &finished_write.data_file,
-            dirty_range,
-            compared_byte_count: 0,
-            is_changed: false,
-            local_error: None,
-        };
-        while compared_byte_count < dirty_range.byte_count {
-            if shared.is_closed.load(Ordering::SeqCst) {
-                return Err(SessionFolderError::Unreachable);
-            }
-            if let Some(grant_refusal) = shared.grant_refusal_error() {
-                return Err(grant_refusal);
-            }
-            if range_writer.is_changed {
-                return Ok(ContentCompareOutcome::ChangedOnDesk);
-            }
-            let attempt_start_offset_byte_count = compared_byte_count;
-            let request_start_offset_byte_count = dirty_range
-                .start_offset_byte_count
-                .checked_add(compared_byte_count)
-                .ok_or_else(|| {
-                    SessionFolderError::StateFolder(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the compare range end overflows",
-                    ))
-                })?;
-            let requested_byte_count = dirty_range.byte_count - compared_byte_count;
-            let LiveConnection {
-                connection,
-                connection_generation,
-            } = shared.ensure_live_connection(Instant::now())?;
-            let started = lock(&shared.kept_entries).read_stamp();
-            range_writer.compared_byte_count = compared_byte_count;
-            let answer = connection.read_byte_range_until(
-                path_names,
-                request_start_offset_byte_count,
-                requested_byte_count,
-                &mut range_writer,
-                None,
-            );
-            if let Some(local_error) = range_writer.local_error.take() {
-                return Err(SessionFolderError::StateFolder(local_error));
-            }
-            let can_apply =
-                lock(&shared.kept_entries).can_apply(path_names, connection_generation, started);
-            if !can_apply {
-                compared_byte_count = attempt_start_offset_byte_count;
-                range_writer.compared_byte_count = attempt_start_offset_byte_count;
-                continue;
-            }
-            match answer {
-                Ok(range_answer) => {
-                    if range_answer.head_file_version != desk_attributes.file_version
-                        || range_answer.trailer_file_version != desk_attributes.file_version
-                        || range_answer.byte_count_read != requested_byte_count
-                        || range_writer.is_changed
-                        || range_writer.compared_byte_count != dirty_range.byte_count
-                    {
-                        return Ok(ContentCompareOutcome::ChangedOnDesk);
-                    }
-                    compared_byte_count = range_writer.compared_byte_count;
-                }
-                Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
-                    return Ok(ContentCompareOutcome::GoneFromDesk);
-                }
-                Err(call_error) => {
-                    compared_byte_count = range_writer.compared_byte_count;
-                    if let Some(session_error) =
-                        shared.handle_call_error(call_error, connection_generation, &connection)
-                    {
-                        return Err(session_error);
-                    }
-                }
-            }
+        if let Some(grant_refusal) = shared.grant_refusal_error() {
+            return Err(grant_refusal);
+        }
+        let LiveConnection {
+            connection,
+            connection_generation,
+        } = shared.ensure_live_connection(Instant::now())?;
+        let started = lock(&shared.kept_entries).read_stamp();
+        comparison.remaining_byte_count = range.byte_count;
+        let answer = connection.read_byte_range_until(
+            path_names,
+            range.start_offset_byte_count,
+            range.byte_count,
+            &mut comparison,
+            None,
+        );
+        if let Some(local_error) = comparison.local_error.take() {
+            return Err(SessionFolderError::StateFolder(local_error));
+        }
+        let outcome = comparison
+            .check_answer(answer, &desk_attributes.file_version, range.byte_count)
+            .map_err(|call_error| {
+                shared
+                    .handle_call_error(call_error, connection_generation, &connection)
+                    .unwrap_or(SessionFolderError::Unreachable)
+            })?;
+        if !lock(&shared.kept_entries).can_apply(path_names, connection_generation, started) {
+            return Err(SessionFolderError::Unreachable);
+        }
+        if !matches!(outcome, ContentCompareOutcome::SameContent) {
+            return Ok(outcome);
         }
     }
     Ok(ContentCompareOutcome::SameContent)
+}
+
+impl ComparingRangeWriter<'_> {
+    fn check_answer(
+        &self,
+        answer: Result<FileRangeAnswer, FileServiceCallError>,
+        expected_version: &str,
+        requested_byte_count: u64,
+    ) -> Result<ContentCompareOutcome, FileServiceCallError> {
+        match answer {
+            Ok(reply)
+                if reply.head_file_version == expected_version
+                    && reply.trailer_file_version == expected_version
+                    && reply.byte_count_read == requested_byte_count
+                    && !self.is_changed
+                    && self.remaining_byte_count == 0 =>
+            {
+                Ok(ContentCompareOutcome::SameContent)
+            }
+            Ok(_) => Ok(ContentCompareOutcome::ChangedOnDesk),
+            Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
+                Ok(ContentCompareOutcome::GoneFromDesk)
+            }
+            Err(call_error) => Err(call_error),
+        }
+    }
 }

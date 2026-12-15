@@ -11,6 +11,37 @@ use super::*;
 
 /// The 17th slot waits until a held guard drops.
 #[test]
+fn call_record_accepts_the_exact_cap_and_rejects_one_extra_byte() {
+    let mut call = FileServiceCall::WriteSessionFile {
+        path_names: vec!["file".into()],
+        base_version: String::new(),
+        file_length_bytes: 1,
+        written_ranges: vec![WrittenRange {
+            start_offset_byte_count: 0,
+            byte_count: 1,
+        }],
+    };
+    let padding = MAX_CALL_RECORD_BYTE_COUNT as usize - serde_json::to_vec(&call).unwrap().len();
+    if let FileServiceCall::WriteSessionFile { base_version, .. } = &mut call {
+        *base_version = "v".repeat(padding);
+    }
+    let record = encode_call_record(&call).unwrap();
+    assert_eq!(
+        read_file_service_record::<FileServiceCall>(&mut record.as_slice()).unwrap(),
+        call
+    );
+    if let FileServiceCall::WriteSessionFile { base_version, .. } = &mut call {
+        base_version.push('v');
+    }
+    assert_eq!(
+        encode_call_record(&call),
+        Err(FileServiceCallError::Refused(
+            FileServiceRefusal::InvalidWrittenRanges
+        ))
+    );
+}
+
+#[test]
 fn seventeenth_running_call_slot_waits_until_a_guard_drops() {
     let slots = Arc::new(RunningCallSlots::new());
     let mut guards = Vec::new();
