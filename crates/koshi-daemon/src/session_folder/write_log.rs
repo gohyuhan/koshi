@@ -13,22 +13,28 @@
 //! commit ends with one `C` record.
 //!
 //! Open walks records from offset 0. Records between two `C` records
-//! stay staged until the `C` that closes them is accepted. An accepted
-//! `C` ends a commit whose start offset equals the end of the previous
-//! accepted commit, or 0 for the first commit.
+//! stay staged until the `C` that closes them is accepted. When the
+//! walk meets a `C` record whose commit start offset equals the end of
+//! the previous accepted commit, or 0 for the first commit, open
+//! computes the CRC-32 of the bytes from the commit start offset to the
+//! `C` offset. A match accepts the commit and applies the staged records
+//! of the previous accepted commit.
 //!
-//! 1. If the accepted last commit ends at the end of the file, open
-//!    reads its bytes and checks the CRC-32. A match applies the staged
-//!    records and keeps the file. A mismatch cuts the file to that
-//!    commit's start offset.
-//! 2. If the walk stopped early or staged records remain with no closing
+//! 1. If the CRC-32 of a commit does not match and its `C` record ends
+//!    at the end of the file, open cuts the file to that commit's start
+//!    offset.
+//! 2. If the CRC-32 of a commit does not match and bytes follow its `C`
+//!    record, open returns `InvalidData` and changes nothing on disk.
+//! 3. If the walk stopped early or staged records remain with no closing
 //!    `C`, open reads the last `C` record of the file. If those bytes
 //!    form a `C` record whose commit start offset is at or past the end
 //!    of the last accepted commit and before its own offset, and whose
 //!    CRC-32 matches, open returns `InvalidData` and changes nothing on
 //!    disk. Otherwise open cuts the file to the end of the last accepted
 //!    commit.
-//! 3. An empty file opens as an empty log.
+//! 4. If an accepted commit ends at the end of the file, open applies
+//!    its staged records and keeps the file.
+//! 5. An empty file opens as an empty log.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -293,10 +299,7 @@ impl ReplayState {
 
 /// One accepted `C` record whose staged records are not yet applied.
 struct PendingCommit {
-    commit_start_byte_count: u64,
-    record_offset_byte_count: u64,
     record_end_byte_count: u64,
-    expected_crc32: u32,
     staged_records: Vec<StagedRecord>,
 }
 
@@ -304,10 +307,10 @@ struct PendingCommit {
 #[derive(Debug, PartialEq, Eq)]
 enum ReplayEnd {
     /// The last accepted commit stands at the end of the file and its
-    /// CRC-32 matches, or the file is empty.
+    /// CRC-32 matched, or the file is empty.
     Committed,
-    /// The last accepted commit ends at the end of the file and its
-    /// CRC-32 does not match.
+    /// The last commit ends at the end of the file and its CRC-32 does
+    /// not match.
     TornLastCommit { cut_to_byte_count: u64 },
     /// The tail after the last accepted commit holds no complete commit.
     UnfinishedTail { cut_to_byte_count: u64 },
@@ -358,10 +361,13 @@ impl WriteLog {
     }
 
     /// Open the log at `data_file_path` and replay its committed
-    /// records. The file cut ends before the first byte that is not
-    /// part of a complete commit. A cut logs one warning with the
-    /// removed and kept byte counts. A damaged log returns
-    /// [`io::ErrorKind::InvalidData`] and changes nothing on disk.
+    /// records. Open checks the CRC-32 of every commit. A mismatch in
+    /// the last commit cuts the file to that commit's start offset. A
+    /// mismatch in a commit followed by more bytes returns
+    /// [`io::ErrorKind::InvalidData`] and changes nothing on disk. The
+    /// file cut ends before the first byte that is not part of a
+    /// complete commit. A cut logs one warning with the removed and kept
+    /// byte counts.
     pub(crate) fn open(data_file_path: PathBuf) -> io::Result<WriteLog> {
         let data_file = OpenOptions::new()
             .read(true)
@@ -953,16 +959,35 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
                     stopped_early = true;
                     break;
                 }
+                let actual_crc32 =
+                    compute_commit_crc32(data_file, commit_start_byte_count, cursor)?;
+                if actual_crc32 != expected_crc32 {
+                    if let Some(previous_commit) = latest_commit.take() {
+                        for record in previous_commit.staged_records {
+                            applied_state.apply_record(record);
+                        }
+                    }
+                    let end = if record_end == file_byte_count {
+                        ReplayEnd::TornLastCommit {
+                            cut_to_byte_count: commit_start_byte_count,
+                        }
+                    } else {
+                        ReplayEnd::DamagedBeforeLastCommit
+                    };
+                    return Ok(ReplayResult {
+                        extents: applied_state.extents,
+                        file_length_bytes: applied_state.file_length_bytes,
+                        has_truncate: applied_state.has_truncate,
+                        end,
+                    });
+                }
                 if let Some(previous_commit) = latest_commit.take() {
                     for record in previous_commit.staged_records {
                         applied_state.apply_record(record);
                     }
                 }
                 latest_commit = Some(PendingCommit {
-                    commit_start_byte_count,
-                    record_offset_byte_count: cursor,
                     record_end_byte_count: record_end,
-                    expected_crc32,
                     staged_records: std::mem::take(&mut pending_records),
                 });
                 committed_end_byte_count = record_end;
@@ -983,29 +1008,14 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
             .is_some_and(|commit| commit.record_end_byte_count == file_byte_count);
     if has_last_commit_at_end {
         let last_commit = latest_commit.expect("the last commit stands");
-        let actual_crc32 = compute_commit_crc32(
-            data_file,
-            last_commit.commit_start_byte_count,
-            last_commit.record_offset_byte_count,
-        )?;
-        if actual_crc32 == last_commit.expected_crc32 {
-            for record in last_commit.staged_records {
-                applied_state.apply_record(record);
-            }
-            return Ok(ReplayResult {
-                extents: applied_state.extents,
-                file_length_bytes: applied_state.file_length_bytes,
-                has_truncate: applied_state.has_truncate,
-                end: ReplayEnd::Committed,
-            });
+        for record in last_commit.staged_records {
+            applied_state.apply_record(record);
         }
         return Ok(ReplayResult {
             extents: applied_state.extents,
             file_length_bytes: applied_state.file_length_bytes,
             has_truncate: applied_state.has_truncate,
-            end: ReplayEnd::TornLastCommit {
-                cut_to_byte_count: last_commit.commit_start_byte_count,
-            },
+            end: ReplayEnd::Committed,
         });
     }
 

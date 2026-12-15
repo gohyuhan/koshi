@@ -153,6 +153,136 @@ fn outbox_failed_copy_keeps_the_index_and_previous_revision_after_reopen() {
 }
 
 #[test]
+fn open_deletes_a_data_file_with_no_meta() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox_folder = temp_directory.path().join("outbox");
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox opens");
+    let (entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the entry lands");
+    assert_eq!(entry_number, 1);
+    drop(outbox);
+    let meta_file_path = outbox_folder.join("1.meta");
+    let data_file_path = outbox_folder.join("1.data");
+    std::fs::remove_file(&meta_file_path).expect("the meta file removes");
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox reopens");
+    assert!(outbox.is_empty());
+    assert_eq!(outbox.list_entries(), Vec::<OutboxEntrySummary>::new());
+    assert!(!data_file_path.exists());
+    assert_eq!(
+        std::fs::read_dir(&outbox_folder)
+            .expect("the outbox folder reads")
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn open_deletes_an_unreadable_meta_with_no_data() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox_folder = temp_directory.path().join("outbox");
+    std::fs::create_dir_all(&outbox_folder).expect("the outbox folder makes");
+    let meta_file_path = outbox_folder.join("1.meta");
+    let reason_text = "the spool data could not be read: a passing I/O error".to_string();
+    let outbox_meta = OutboxMeta {
+        path_names: vec!["notes.txt".to_string()],
+        base_version: "version-1".to_string(),
+        base_file_length_bytes: 10,
+        file_length_bytes: 0,
+        outbox_state: OutboxEntryState::Unreadable {
+            reason_text: reason_text.clone(),
+        },
+    };
+    write_meta_file(&meta_file_path, &outbox_meta).expect("the outbox meta writes");
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox opens");
+    assert!(outbox.is_empty());
+    assert_eq!(outbox.list_entries(), Vec::<OutboxEntrySummary>::new());
+    assert!(!meta_file_path.exists());
+    assert_eq!(
+        std::fs::read_dir(&outbox_folder)
+            .expect("the outbox folder reads")
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn adopt_writes_the_outbox_meta_before_it_moves_the_data() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let spool_folder = temp_directory.path().join("spool");
+    let outbox_folder = temp_directory.path().join("outbox");
+    std::fs::create_dir_all(&spool_folder).expect("the spool folder makes");
+    let spool_meta_path = spool_folder.join("1.meta");
+    let spool_data_path = spool_folder.join("1.data");
+    std::fs::write(&spool_meta_path, b"not json").expect("the spool meta writes");
+    let data_bytes = b"damaged spool log bytes".to_vec();
+    std::fs::write(&spool_data_path, &data_bytes).expect("the spool data writes");
+    let reason_text = "the spool meta could not be read: invalid json".to_string();
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox opens");
+    outbox
+        .adopt_unreadable_spool_files(vec![UnreadableSpoolFile {
+            meta_file_path: spool_meta_path.clone(),
+            data_file_path: spool_data_path.clone(),
+            spool_meta: None,
+            reason_text: reason_text.clone(),
+        }])
+        .expect("the spool file adopts");
+    assert_eq!(
+        outbox.list_entries(),
+        vec![OutboxEntrySummary {
+            entry_number: 1,
+            path_names: Vec::new(),
+            base_version: String::new(),
+            file_length_bytes: 0,
+            outbox_state: OutboxEntryState::Unreadable {
+                reason_text: reason_text.clone(),
+            },
+        }]
+    );
+    let outbox_meta_path = outbox_folder.join("1.meta");
+    let outbox_data_path = outbox_folder.join("1.data");
+    assert_eq!(
+        read_outbox_meta_file(&outbox_meta_path).expect("the outbox meta reads"),
+        OutboxMeta {
+            path_names: Vec::new(),
+            base_version: String::new(),
+            base_file_length_bytes: 0,
+            file_length_bytes: 0,
+            outbox_state: OutboxEntryState::Unreadable {
+                reason_text: reason_text.clone(),
+            },
+        }
+    );
+    assert_eq!(
+        std::fs::read(&outbox_data_path).expect("the outbox data reads"),
+        data_bytes
+    );
+    assert!(!spool_meta_path.exists());
+    assert!(!spool_data_path.exists());
+    assert_eq!(
+        std::fs::read_dir(&spool_folder)
+            .expect("the spool folder reads")
+            .count(),
+        0
+    );
+    let mut outbox_file_names: Vec<String> = std::fs::read_dir(&outbox_folder)
+        .expect("the outbox folder reads")
+        .map(|folder_entry| {
+            folder_entry
+                .expect("the outbox entry reads")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    outbox_file_names.sort();
+    assert_eq!(outbox_file_names, ["1.data", "1.meta"]);
+}
+
+#[test]
 fn adopt_moves_an_unreadable_spool_file_into_an_unreadable_entry() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
     let spool_folder = temp_directory.path().join("spool");

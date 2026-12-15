@@ -2069,6 +2069,7 @@ impl SessionFolder {
                 return Err(SessionFolderError::Unreachable);
             }
             let mut covered_ranges: Vec<std::ops::Range<u64>> = Vec::new();
+            let mut skipped_ranges: Vec<std::ops::Range<u64>> = Vec::new();
             let local_edits_from_guard = {
                 let _path_guard = self.shared.spool.path_guard(&path_names);
                 match self.describe_local_edits(&path_names) {
@@ -2173,6 +2174,7 @@ impl SessionFolder {
                     needed_start_byte_count,
                     needed_end_byte_count,
                 ) {
+                    skipped_ranges.push(needed_start_byte_count..needed_end_byte_count);
                     block_index += 1;
                     continue;
                 }
@@ -2280,6 +2282,7 @@ impl SessionFolder {
                 );
                 block_index += keys.len() as u64;
             }
+            let skipped_ranges = merge_covered_ranges(skipped_ranges);
             let output_slice =
                 &mut output_bytes[original_length..original_length + desired_byte_count];
             if let Some(expected_edits) = edits {
@@ -2288,6 +2291,7 @@ impl SessionFolder {
                     &expected_edits,
                     start_offset_byte_count,
                     end_byte,
+                    &skipped_ranges,
                     output_slice,
                 )? {
                     continue 'attempt;
@@ -2297,18 +2301,45 @@ impl SessionFolder {
         }
     }
 
-    /// Return false when the fetched base or the visible length changed.
+    /// Overlay the outbox and spool bytes onto `output_slice`, whose first
+    /// byte stands at `start_offset_byte_count`. `skipped_ranges` holds the
+    /// byte ranges that `read_file_range_at` did not fetch because local
+    /// edits covered them. Collects the covered ranges for
+    /// `[start_offset_byte_count, end_offset_byte_count)` from the outbox and
+    /// the spool again. Returns `false` when the local edit description
+    /// differs from `expected_edits` or when a range in `skipped_ranges` is
+    /// no longer covered.
     fn overlay_local_edits(
         &self,
         path_names: &[String],
         expected_edits: &SpoolDescription,
         start_offset_byte_count: u64,
         end_offset_byte_count: u64,
+        skipped_ranges: &[std::ops::Range<u64>],
         output_slice: &mut [u8],
     ) -> Result<bool, SessionFolderError> {
         let _path_guard = self.shared.spool.path_guard(path_names);
         if self.describe_local_edits(path_names).as_ref() != Some(expected_edits) {
             return Ok(false);
+        }
+        let mut covered_ranges: Vec<std::ops::Range<u64>> = Vec::new();
+        self.shared.outbox.append_covered_ranges(
+            path_names,
+            start_offset_byte_count,
+            end_offset_byte_count,
+            &mut covered_ranges,
+        );
+        self.shared.spool.append_covered_ranges(
+            path_names,
+            start_offset_byte_count,
+            end_offset_byte_count,
+            &mut covered_ranges,
+        );
+        let covered_ranges = merge_covered_ranges(covered_ranges);
+        for skipped_range in skipped_ranges {
+            if !is_byte_range_covered(&covered_ranges, skipped_range.start, skipped_range.end) {
+                return Ok(false);
+            }
         }
         self.shared
             .outbox

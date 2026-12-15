@@ -1,8 +1,12 @@
 //! The write spool: bytes an app wrote through a session folder to a
 //! file it has not closed or synced. One spool file per desk path,
-//! held on the viewer's disk until a sync moves it to the outbox.
+//! held on the viewer's disk until a sync moves it to the outbox. Each
+//! spool pair stores metadata in `<n>.meta` and log bytes in `<n>.data`.
+//! Open deletes a data file with no meta file. Open deletes a meta file
+//! with no data file. A pair whose meta does not decode or whose log
+//! does not open stays on disk and lists as unreadable.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -86,28 +90,39 @@ pub(crate) struct Spool {
 }
 
 impl Spool {
-    /// Open the spool in `folder_path`, creating the folder mode 0700,
-    /// and load every readable spool file already present. A spool file
-    /// whose meta or data file cannot be read stays on disk and returns
-    /// in the second value.
+    /// Open the spool in `folder_path`, creating the folder mode 0700.
+    /// Open scans file numbers from both `.meta` and `.data` names. Open
+    /// deletes a `.data` file with no `.meta` file. Open deletes a
+    /// `.meta` file with no `.data` file. A pair whose meta or data file
+    /// cannot be read stays on disk and returns in the second value.
     pub(crate) fn open(folder_path: &Path) -> io::Result<(Spool, Vec<UnreadableSpoolFile>)> {
         koshi_paths::ensure_private_directory(folder_path)?;
         let mut files_by_path = BTreeMap::new();
         let mut unreadable_spool_files = Vec::new();
         let mut highest_file_number = 0u64;
-        for folder_entry in std::fs::read_dir(folder_path)? {
-            let folder_entry = folder_entry?;
-            let file_name = folder_entry.file_name();
-            let file_name_text = file_name.to_string_lossy();
-            let Some(number_text) = file_name_text.strip_suffix(".meta") else {
-                continue;
-            };
-            let Ok(file_number) = number_text.parse::<u64>() else {
-                continue;
-            };
+        for file_number in list_pair_file_numbers(folder_path)? {
             highest_file_number = highest_file_number.max(file_number);
             let meta_file_path = folder_path.join(format!("{file_number}.meta"));
             let data_file_path = folder_path.join(format!("{file_number}.data"));
+            let has_meta = meta_file_path.try_exists()?;
+            let has_data = data_file_path.try_exists()?;
+            if !has_meta && !has_data {
+                continue;
+            }
+            if has_data && !has_meta {
+                std::fs::remove_file(&data_file_path)?;
+                tracing::warn!(
+                    "the spool deleted a data file with no meta file: file number {file_number}"
+                );
+                continue;
+            }
+            if has_meta && !has_data {
+                std::fs::remove_file(&meta_file_path)?;
+                tracing::warn!(
+                    "the spool deleted a meta file with no data file: file number {file_number}"
+                );
+                continue;
+            }
             let meta = match read_meta_file(&meta_file_path) {
                 Ok(meta) => meta,
                 Err(read_error) => {
@@ -435,6 +450,27 @@ impl Spool {
         *meta = updated_meta;
         sync_directory(&self.folder_path)
     }
+}
+
+/// The sorted numeric numbers of `<n>.meta` and `<n>.data` names in `folder_path`.
+pub(super) fn list_pair_file_numbers(folder_path: &Path) -> io::Result<Vec<u64>> {
+    let mut file_numbers = BTreeSet::new();
+    for folder_entry in std::fs::read_dir(folder_path)? {
+        let folder_entry = folder_entry?;
+        let file_name = folder_entry.file_name();
+        let file_name_text = file_name.to_string_lossy();
+        let number_text = file_name_text
+            .strip_suffix(".meta")
+            .or_else(|| file_name_text.strip_suffix(".data"));
+        let Some(number_text) = number_text else {
+            continue;
+        };
+        let Ok(file_number) = number_text.parse::<u64>() else {
+            continue;
+        };
+        file_numbers.insert(file_number);
+    }
+    Ok(file_numbers.into_iter().collect())
 }
 
 fn read_meta_file(meta_file_path: &Path) -> io::Result<SpoolMeta> {

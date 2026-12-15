@@ -59,7 +59,31 @@ fn spool_write_truncate_overlay_and_snapshot() {
 }
 
 #[test]
-fn spool_lists_a_missing_log_and_keeps_its_meta() {
+fn open_deletes_a_data_file_with_no_meta() {
+    let folder = tempfile::tempdir().unwrap();
+    let (spool, unreadable_spool_files) = Spool::open(folder.path()).unwrap();
+    assert!(unreadable_spool_files.is_empty());
+    let path = stored_path();
+    spool.write(&path, "v1", 100, 0, b"xyz").unwrap();
+    let meta_file_path = spool.find_file(&path).unwrap().meta_file_path.clone();
+    let data_file_path = spool.find_file(&path).unwrap().data_file_path.clone();
+    drop(spool);
+    std::fs::remove_file(&meta_file_path).unwrap();
+    let (spool, unreadable_spool_files) = Spool::open(folder.path()).unwrap();
+    assert_eq!(unreadable_spool_files.len(), 0);
+    assert!(!data_file_path.exists());
+    assert!(!meta_file_path.exists());
+    assert_eq!(spool.describe(&path), None);
+    assert_eq!(
+        std::fs::read_dir(folder.path())
+            .expect("the spool folder reads")
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn open_deletes_a_meta_file_with_no_data() {
     let folder = tempfile::tempdir().unwrap();
     let (spool, unreadable_spool_files) = Spool::open(folder.path()).unwrap();
     assert!(unreadable_spool_files.is_empty());
@@ -70,22 +94,16 @@ fn spool_lists_a_missing_log_and_keeps_its_meta() {
     drop(spool);
     std::fs::remove_file(&data_file_path).unwrap();
     let (spool, unreadable_spool_files) = Spool::open(folder.path()).unwrap();
-    assert_eq!(unreadable_spool_files.len(), 1);
-    assert_eq!(unreadable_spool_files[0].meta_file_path, meta_file_path);
-    assert_eq!(unreadable_spool_files[0].data_file_path, data_file_path);
-    assert_eq!(
-        unreadable_spool_files[0].spool_meta,
-        Some(SpoolMeta {
-            path_names: stored_path(),
-            base_version: "v1".to_string(),
-            base_file_length_bytes: 100,
-        })
-    );
-    assert!(unreadable_spool_files[0]
-        .reason_text
-        .starts_with("the spool data could not be read: "));
-    assert!(meta_file_path.exists());
+    assert_eq!(unreadable_spool_files.len(), 0);
+    assert!(!meta_file_path.exists());
+    assert!(!data_file_path.exists());
     assert_eq!(spool.describe(&path), None);
+    assert_eq!(
+        std::fs::read_dir(folder.path())
+            .expect("the spool folder reads")
+            .count(),
+        0
+    );
 }
 
 #[test]

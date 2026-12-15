@@ -436,6 +436,34 @@ fn open_cuts_a_last_commit_whose_bytes_do_not_match_its_crc() {
 }
 
 #[test]
+fn open_refuses_a_damaged_payload_in_an_earlier_commit() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let data_file_path = temp_directory.path().join("spool.data");
+    let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
+    commit_edit(&mut log, |log| {
+        log.append_write(0, b"abc", 4, temp_directory.path())
+    });
+    commit_edit(&mut log, |log| {
+        log.append_write(3, b"d", 4, temp_directory.path())
+    });
+    drop(log);
+    let mut file_bytes = std::fs::read(&data_file_path).expect("the log reads");
+    let payload_byte_index = WRITE_RECORD_HEADER_BYTE_COUNT as usize;
+    file_bytes[payload_byte_index] ^= 0xff;
+    std::fs::write(&data_file_path, &file_bytes).expect("the damaged log writes");
+    let open_error = WriteLog::open(data_file_path.clone()).expect_err("the damaged log refuses");
+    assert_eq!(open_error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        open_error.to_string(),
+        "the write log is damaged before its last commit"
+    );
+    assert_eq!(
+        std::fs::read(&data_file_path).expect("the log reads"),
+        file_bytes
+    );
+}
+
+#[test]
 fn open_refuses_a_damaged_kind_byte_and_keeps_the_file() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
     let data_file_path = temp_directory.path().join("spool.data");

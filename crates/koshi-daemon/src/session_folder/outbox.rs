@@ -1,10 +1,15 @@
 //! The outbox: finished writes that wait for desk. An entry stays until
 //! a save succeeds or the person discards it. The outbox has no byte
-//! limit and survives unmount. An unreadable spool file pair enters the
-//! outbox as an `Unreadable` entry. An entry whose stored state is
-//! `Unreadable` lists with its stored path names and opens no log. A
-//! send claim holds an entry while its bytes stream to desk; discard
-//! refuses during that claim.
+//! limit and survives unmount. Each entry stores metadata in `<n>.meta`
+//! and log bytes in `<n>.data`. Open deletes a data file with no meta
+//! file. Open deletes a meta file with no data file when its stored
+//! state is `Unreadable`. Every other meta file with no data file lists
+//! as `Unreadable`. An unreadable spool file pair enters the outbox as
+//! an `Unreadable` entry: adoption writes `<n>.meta`, renames the spool
+//! data file to `<n>.data`, then removes the spool meta file. An entry
+//! whose stored state is `Unreadable` lists with its stored path names
+//! and opens no log. A send claim holds an entry while its bytes stream
+//! to desk; discard refuses during that claim.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -15,7 +20,9 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use super::lock;
-use super::spool::{sync_directory, write_meta_file, FinishedWrite, UnreadableSpoolFile};
+use super::spool::{
+    list_pair_file_numbers, sync_directory, write_meta_file, FinishedWrite, UnreadableSpoolFile,
+};
 use super::write_log::{WriteLog, WriteLogError};
 
 /// What an outbox entry waits for.
@@ -196,26 +203,33 @@ pub(crate) struct Outbox {
 
 impl Outbox {
     /// Open the outbox in `folder_path`, creating the folder mode 0700.
-    /// An entry whose files cannot be read stays untouched and is
-    /// listed as `Unreadable`.
+    /// Open scans entry numbers from both `.meta` and `.data` names. Open
+    /// deletes a `.data` file with no `.meta` file. Open deletes a `.meta`
+    /// file with no `.data` file when its stored state is `Unreadable`.
+    /// Every other `.meta` file with no `.data` file lists as `Unreadable`.
+    /// An entry whose files cannot be read stays untouched and is listed
+    /// as `Unreadable`.
     pub(crate) fn open(folder_path: &Path) -> io::Result<Outbox> {
         koshi_paths::ensure_private_directory(folder_path)?;
         let mut index = OutboxIndex::default();
         let mut unreadable_entries = Vec::new();
         let mut highest_entry_number = 0u64;
-        for folder_entry in std::fs::read_dir(folder_path)? {
-            let folder_entry = folder_entry?;
-            let file_name = folder_entry.file_name();
-            let file_name_text = file_name.to_string_lossy();
-            let Some(number_text) = file_name_text.strip_suffix(".meta") else {
-                continue;
-            };
-            let Ok(entry_number) = number_text.parse::<u64>() else {
-                continue;
-            };
+        for entry_number in list_pair_file_numbers(folder_path)? {
             highest_entry_number = highest_entry_number.max(entry_number);
             let meta_file_path = folder_path.join(format!("{entry_number}.meta"));
             let data_file_path = folder_path.join(format!("{entry_number}.data"));
+            let has_meta = meta_file_path.try_exists()?;
+            let has_data = data_file_path.try_exists()?;
+            if !has_meta && !has_data {
+                continue;
+            }
+            if has_data && !has_meta {
+                std::fs::remove_file(&data_file_path)?;
+                tracing::warn!(
+                    "the outbox deleted a data file with no meta file: entry number {entry_number}"
+                );
+                continue;
+            }
             let meta = match read_outbox_meta_file(&meta_file_path) {
                 Ok(meta) => meta,
                 Err(read_error) => {
@@ -228,6 +242,13 @@ impl Outbox {
                 }
             };
             if let OutboxEntryState::Unreadable { reason_text } = meta.outbox_state {
+                if !has_data {
+                    std::fs::remove_file(&meta_file_path)?;
+                    tracing::warn!(
+                        "the outbox deleted an unreadable meta file with no data file: entry number {entry_number}"
+                    );
+                    continue;
+                }
                 unreadable_entries.push(unreadable_summary(
                     entry_number,
                     meta.path_names,
@@ -280,8 +301,13 @@ impl Outbox {
     }
 
     /// Move unreadable spool file pairs into entries that list as
-    /// `Unreadable`. Each pair takes the next entry number. The pair's
-    /// files land at `<n>.meta` and `<n>.data` in the outbox folder.
+    /// `Unreadable`. Each pair takes the next entry number. For each
+    /// pair, this method writes `<n>.meta` with state `Unreadable`,
+    /// renames the spool data file to `<n>.data`, then removes the spool
+    /// meta file. The meta file takes its path names, base version, and
+    /// base file length from the spool meta when it decoded, or holds
+    /// empty path names, an empty base version, and length 0. Each step
+    /// syncs the touched folders.
     pub(crate) fn adopt_unreadable_spool_files(
         &self,
         files: Vec<UnreadableSpoolFile>,
@@ -308,35 +334,35 @@ impl Outbox {
             };
             let outbox_meta_path = self.folder_path.join(format!("{entry_number}.meta"));
             let outbox_data_path = self.folder_path.join(format!("{entry_number}.data"));
-            let summary_path_names = spool_meta
-                .as_ref()
-                .map(|spool_meta| spool_meta.path_names.clone())
-                .unwrap_or_default();
-            match spool_meta {
-                Some(spool_meta) => {
-                    let outbox_meta = OutboxMeta {
-                        path_names: spool_meta.path_names,
-                        base_version: spool_meta.base_version,
-                        base_file_length_bytes: spool_meta.base_file_length_bytes,
-                        file_length_bytes: 0,
-                        outbox_state: OutboxEntryState::Unreadable {
-                            reason_text: reason_text.clone(),
-                        },
-                    };
-                    write_meta_file(&outbox_meta_path, &outbox_meta)?;
-                    std::fs::remove_file(&meta_file_path)?;
-                }
-                None => {
-                    std::fs::rename(&meta_file_path, &outbox_meta_path)?;
-                }
-            }
-            if data_file_path.exists() {
-                std::fs::rename(&data_file_path, &outbox_data_path)?;
-            }
+            let (path_names, base_version, base_file_length_bytes) = match spool_meta {
+                Some(spool_meta) => (
+                    spool_meta.path_names,
+                    spool_meta.base_version,
+                    spool_meta.base_file_length_bytes,
+                ),
+                None => (Vec::new(), String::new(), 0),
+            };
+            let summary_path_names = path_names.clone();
+            let outbox_meta = OutboxMeta {
+                path_names,
+                base_version,
+                base_file_length_bytes,
+                file_length_bytes: 0,
+                outbox_state: OutboxEntryState::Unreadable {
+                    reason_text: reason_text.clone(),
+                },
+            };
+            write_meta_file(&outbox_meta_path, &outbox_meta)?;
+            sync_directory(&self.folder_path)?;
+            std::fs::rename(&data_file_path, &outbox_data_path)?;
             if let Some(spool_folder_path) = meta_file_path.parent() {
                 sync_directory(spool_folder_path)?;
             }
             sync_directory(&self.folder_path)?;
+            std::fs::remove_file(&meta_file_path)?;
+            if let Some(spool_folder_path) = meta_file_path.parent() {
+                sync_directory(spool_folder_path)?;
+            }
             self.unreadable_entries
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())

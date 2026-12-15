@@ -1025,7 +1025,7 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
     folder.sync_file(entry_id).unwrap();
     let mut fetched_bytes = *b"aaaaaaaaaa";
     assert!(folder
-        .overlay_local_edits(&path, &before_sync, 0, 10, &mut fetched_bytes)
+        .overlay_local_edits(&path, &before_sync, 0, 10, &[], &mut fetched_bytes)
         .unwrap());
     assert_eq!(&fetched_bytes, b"XYZaaaaaaa");
     folder.write_file_range(entry_id, 0, b"Q").unwrap();
@@ -1038,7 +1038,7 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
     let sent = folder.shared.outbox.snapshot(entry_number).unwrap();
     folder.truncate_file(entry_id, 5).unwrap();
     assert!(!folder
-        .overlay_local_edits(&path, &before_sync, 0, 10, &mut fetched_bytes)
+        .overlay_local_edits(&path, &before_sync, 0, 10, &[], &mut fetched_bytes)
         .unwrap());
     assert_eq!(&fetched_bytes, b"XYZaaaaaaa");
     folder.sync_file(entry_id).unwrap();
@@ -1058,6 +1058,228 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
     assert_eq!(newest.finished_write.range_bytes().unwrap(), b"Q!Z");
     finish_outbox_save(&folder.shared, entry_number, &newest, "v3").unwrap();
     assert_eq!(folder.shared.outbox.entry_meta_for_path(&path), None);
+    folder.close();
+}
+
+#[test]
+fn overlay_local_edits_refuses_when_a_skipped_range_lost_its_coverage() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    let path = vec!["notes.txt".to_string()];
+    let entry_id = folder
+        .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
+        .expect("the id assigns");
+    let block_size = RANGE_CACHE_BLOCK_BYTE_COUNT;
+    let spool_bytes = vec![b'x'; block_size as usize];
+    folder
+        .shared
+        .spool
+        .write(&path, "version-1", block_size * 2, block_size, &spool_bytes)
+        .expect("the spool write lands");
+    folder.sync_file(entry_id).expect("the sync lands");
+    let expected_edits = folder
+        .describe_local_edits(&path)
+        .expect("the outbox edit describes");
+    assert_eq!(
+        expected_edits,
+        SpoolDescription {
+            base_version: "version-1".into(),
+            base_file_length_bytes: block_size * 2,
+            logical_length_bytes: block_size * 2,
+        }
+    );
+    let skipped_range = block_size..block_size * 2;
+    let skipped_ranges = [skipped_range];
+    let mut covered_bytes = vec![b'.'; (block_size * 2) as usize];
+    assert!(folder
+        .overlay_local_edits(
+            &path,
+            &expected_edits,
+            0,
+            block_size * 2,
+            &skipped_ranges,
+            &mut covered_bytes,
+        )
+        .expect("the overlay runs"));
+    let mut expected_covered_bytes = vec![b'.'; (block_size * 2) as usize];
+    expected_covered_bytes[block_size as usize..].fill(b'x');
+    assert_eq!(covered_bytes, expected_covered_bytes);
+    let entry_number = folder.shared.outbox.list_entries()[0].entry_number;
+    folder
+        .shared
+        .outbox
+        .remove_entry(entry_number)
+        .expect("the outbox entry discards");
+    folder
+        .shared
+        .spool
+        .write(&path, "version-1", block_size * 2, 0, b"Z")
+        .expect("the spool write lands");
+    assert_eq!(
+        folder.describe_local_edits(&path),
+        Some(expected_edits.clone())
+    );
+    let mut uncovered_bytes = vec![b'.'; (block_size * 2) as usize];
+    assert!(!folder
+        .overlay_local_edits(
+            &path,
+            &expected_edits,
+            0,
+            block_size * 2,
+            &skipped_ranges,
+            &mut uncovered_bytes,
+        )
+        .expect("the overlay runs"));
+    assert_eq!(uncovered_bytes, vec![b'.'; (block_size * 2) as usize]);
+    folder.close();
+}
+
+#[test]
+fn an_adoption_interrupted_after_the_data_moved_keeps_every_byte() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let server_folder_path = server_state_folder_path(state_directory.path());
+    let spool_folder_path = server_folder_path.join("spool");
+    let outbox_folder_path = server_folder_path.join("outbox");
+    std::fs::create_dir_all(&spool_folder_path).expect("the spool folder makes");
+    std::fs::create_dir_all(&outbox_folder_path).expect("the outbox folder makes");
+    let outbox_data_path = outbox_folder_path.join("1.data");
+    {
+        let mut log =
+            write_log::WriteLog::create(outbox_data_path.clone()).expect("the log creates");
+        log.commit_append(
+            |log| log.append_write(0, b"abc", 4, &outbox_folder_path),
+            || Ok(()),
+        )
+        .expect("the first commit lands");
+        log.commit_append(
+            |log| log.append_write(3, b"d", 4, &outbox_folder_path),
+            || Ok(()),
+        )
+        .expect("the second commit lands");
+    }
+    let mut damaged_log_bytes = std::fs::read(&outbox_data_path).expect("the log reads");
+    damaged_log_bytes[0] = b'X';
+    std::fs::write(&outbox_data_path, &damaged_log_bytes).expect("the damaged log writes");
+    let reason_text =
+        "the spool data could not be read: the write log is damaged before its last commit"
+            .to_string();
+    let outbox_meta = outbox::OutboxMeta {
+        path_names: vec!["notes.txt".to_string()],
+        base_version: "version-1".to_string(),
+        base_file_length_bytes: 4,
+        file_length_bytes: 0,
+        outbox_state: OutboxEntryState::Unreadable {
+            reason_text: reason_text.clone(),
+        },
+    };
+    spool::write_meta_file(&outbox_folder_path.join("1.meta"), &outbox_meta)
+        .expect("the outbox meta writes");
+    let spool_meta = spool::SpoolMeta {
+        path_names: vec!["notes.txt".to_string()],
+        base_version: "version-1".to_string(),
+        base_file_length_bytes: 4,
+    };
+    spool::write_meta_file(&spool_folder_path.join("1.meta"), &spool_meta)
+        .expect("the spool meta writes");
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    assert_eq!(
+        folder.list_outbox_entries(),
+        vec![OutboxEntrySummary {
+            entry_number: 1,
+            path_names: vec!["notes.txt".to_string()],
+            base_version: String::new(),
+            file_length_bytes: 0,
+            outbox_state: OutboxEntryState::Unreadable {
+                reason_text: reason_text.clone(),
+            },
+        }]
+    );
+    assert_eq!(
+        std::fs::read(&outbox_data_path).expect("the outbox data reads"),
+        damaged_log_bytes
+    );
+    assert_eq!(sorted_entry_names(&spool_folder_path), Vec::<String>::new());
+    folder.close();
+}
+
+#[test]
+fn an_adoption_interrupted_after_the_meta_was_written_adopts_once() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let server_folder_path = server_state_folder_path(state_directory.path());
+    let spool_folder_path = server_folder_path.join("spool");
+    let outbox_folder_path = server_folder_path.join("outbox");
+    std::fs::create_dir_all(&spool_folder_path).expect("the spool folder makes");
+    std::fs::create_dir_all(&outbox_folder_path).expect("the outbox folder makes");
+    let spool_data_path = spool_folder_path.join("1.data");
+    {
+        let mut log =
+            write_log::WriteLog::create(spool_data_path.clone()).expect("the log creates");
+        log.commit_append(
+            |log| log.append_write(0, b"abc", 4, &spool_folder_path),
+            || Ok(()),
+        )
+        .expect("the first commit lands");
+        log.commit_append(
+            |log| log.append_write(3, b"d", 4, &spool_folder_path),
+            || Ok(()),
+        )
+        .expect("the second commit lands");
+    }
+    let mut spool_log_bytes = std::fs::read(&spool_data_path).expect("the log reads");
+    spool_log_bytes[0] = b'X';
+    std::fs::write(&spool_data_path, &spool_log_bytes).expect("the damaged log writes");
+    let spool_meta = spool::SpoolMeta {
+        path_names: vec!["notes.txt".to_string()],
+        base_version: "version-1".to_string(),
+        base_file_length_bytes: 4,
+    };
+    spool::write_meta_file(&spool_folder_path.join("1.meta"), &spool_meta)
+        .expect("the spool meta writes");
+    let reason_text =
+        "the spool data could not be read: the write log is damaged before its last commit"
+            .to_string();
+    let outbox_meta = outbox::OutboxMeta {
+        path_names: vec!["notes.txt".to_string()],
+        base_version: "version-1".to_string(),
+        base_file_length_bytes: 4,
+        file_length_bytes: 0,
+        outbox_state: OutboxEntryState::Unreadable {
+            reason_text: reason_text.clone(),
+        },
+    };
+    spool::write_meta_file(&outbox_folder_path.join("1.meta"), &outbox_meta)
+        .expect("the outbox meta writes");
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    assert_eq!(
+        folder.list_outbox_entries(),
+        vec![OutboxEntrySummary {
+            entry_number: 2,
+            path_names: vec!["notes.txt".to_string()],
+            base_version: String::new(),
+            file_length_bytes: 0,
+            outbox_state: OutboxEntryState::Unreadable {
+                reason_text: reason_text.clone(),
+            },
+        }]
+    );
+    assert_eq!(
+        std::fs::read(outbox_folder_path.join("2.data")).expect("the outbox data reads"),
+        spool_log_bytes
+    );
+    assert_eq!(
+        sorted_entry_names(&outbox_folder_path),
+        ["2.data", "2.meta"]
+    );
+    assert_eq!(sorted_entry_names(&spool_folder_path), Vec::<String>::new());
     folder.close();
 }
 
