@@ -1257,6 +1257,7 @@ fn the_complete_event_keeps_every_field_the_host_reported() {
             modifier_flags: KeyModifierFlags::SHIFT
                 | KeyModifierFlags::CAPS_LOCK
                 | KeyModifierFlags::NUM_LOCK,
+            input_sequence: None,
         }
     );
 }
@@ -1316,6 +1317,7 @@ fn an_unnamed_key_keeps_its_codepoint_through_the_decode() {
             base_layout_key: None,
             associated_text: "å".to_string(),
             modifier_flags: KeyModifierFlags::NONE,
+            input_sequence: None,
         }
     );
 }
@@ -1479,6 +1481,7 @@ fn build_key_press(key: Key, modifier_flags: KeyModifierFlags) -> KeyInput {
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags,
+        input_sequence: None,
     }
 }
 
@@ -1631,6 +1634,7 @@ fn a_text_only_event_carries_its_codepoints_and_falls_back_to_the_text() {
         base_layout_key: None,
         associated_text: "å".to_string(),
         modifier_flags: KeyModifierFlags::NONE,
+        input_sequence: None,
     };
     assert_eq!(
         encode_key_input(&text_only_key_input, 24, false, ExtendedKeysMode::OnRequest),
@@ -1651,6 +1655,7 @@ fn a_modifier_key_reaches_a_pane_only_with_flag_eight() {
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags: KeyModifierFlags::SHIFT,
+        input_sequence: None,
     };
     assert_eq!(
         encode_key_input(&left_shift_press, 8, false, ExtendedKeysMode::OnRequest),
@@ -1959,6 +1964,7 @@ fn a_text_only_event_writes_nothing_on_release() {
         base_layout_key: None,
         associated_text: "å".to_string(),
         modifier_flags: KeyModifierFlags::NONE,
+        input_sequence: None,
     };
     assert_eq!(
         encode_key_input(&released_text, 2, false, ExtendedKeysMode::OnRequest),

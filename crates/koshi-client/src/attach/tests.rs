@@ -6401,6 +6401,7 @@ fn a_key_no_binding_can_name_goes_up_the_connection_whole() {
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags: KeyModifierFlags::SHIFT,
+        input_sequence: None,
     };
 
     process_runtime_input(
@@ -6446,6 +6447,7 @@ fn a_text_only_event_goes_up_the_connection_whole() {
         base_layout_key: None,
         associated_text: "é".to_string(),
         modifier_flags: KeyModifierFlags::NONE,
+        input_sequence: None,
     };
 
     process_runtime_input(
@@ -6745,6 +6747,7 @@ fn a_paste_goes_up_the_connection_as_the_text_the_terminal_delivered() {
             request_kind: IpcRequestKind::Paste {
                 pasted_text: String::from("hello\nworld"),
                 painted_input_pane_moved_by_others_count: 0,
+                input_sequence: None,
             },
         },
         "the block crosses whole, line break and all"
@@ -6814,6 +6817,7 @@ fn a_typed_key_and_a_paste_go_up_tagged_with_the_painted_move_count() {
             IpcRequestKind::Paste {
                 pasted_text: String::from("ls"),
                 painted_input_pane_moved_by_others_count: 3,
+                input_sequence: None,
             },
         ]
     );
@@ -6925,6 +6929,7 @@ fn build_text_only_key_input(key_event_kind: KeyEventKind) -> KeyInput {
         base_layout_key: None,
         associated_text: "é".to_string(),
         modifier_flags: KeyModifierFlags::NONE,
+        input_sequence: None,
     }
 }
 
@@ -10084,6 +10089,7 @@ fn attachment_skips_a_redraw_after_paste_when_viewer_paint_is_unchanged() {
             IpcRequestKind::Paste {
                 pasted_text: String::from("viewer input"),
                 painted_input_pane_moved_by_others_count: 0,
+                input_sequence: None,
             }
         );
         producer_sender
@@ -11798,6 +11804,7 @@ fn held_inputs_go_up_in_the_order_they_were_typed_each_with_the_tag_of_its_read(
         IpcRequestKind::Paste {
             pasted_text: String::from("pasted"),
             painted_input_pane_moved_by_others_count: 4,
+            input_sequence: None,
         }
     );
 }
@@ -15732,6 +15739,7 @@ fn a_paste_read_after_the_ambiguity_deadline_goes_up_after_the_binding_the_deadl
         IpcRequestKind::Paste {
             pasted_text: String::from("typed"),
             painted_input_pane_moved_by_others_count: 0,
+            input_sequence: None,
         }
     );
     assert_eq!(client.get_pending_key_sequence(), None);
@@ -16930,6 +16938,7 @@ fn a_paste_in_a_read_goes_up_between_the_keys_before_and_after_it() {
             IpcRequestKind::Paste {
                 pasted_text: String::from("pasted"),
                 painted_input_pane_moved_by_others_count: 0,
+                input_sequence: None,
             },
             IpcRequestKind::Keyboard {
                 key_inputs: build_key_inputs_for_text("b"),

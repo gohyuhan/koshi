@@ -3669,6 +3669,7 @@ fn an_attached_connection_carries_every_field_of_the_key_input() {
         base_layout_key: Some('q'),
         associated_text: "e\u{301}".to_string(),
         modifier_flags: KeyModifierFlags::from_bits(0b1111_1111),
+        input_sequence: std::num::NonZeroU64::new(17),
     };
 
     connection
@@ -4067,6 +4068,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
             request_kind: IpcRequestKind::Paste {
                 pasted_text: String::from("hello\nworld"),
                 painted_input_pane_moved_by_others_count: 5,
+                input_sequence: None,
             },
         })
         .expect("send paste");
@@ -4082,10 +4084,33 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
     assert_eq!(pasted_text, "hello\nworld");
     assert_eq!(paste_painted_count, 5);
 
-    // A kind the reading half does not forward ends it, which detaches.
     connection
         .send(&IpcRequest {
             request_id: 8,
+            request_kind: IpcRequestKind::NumberedMouse {
+                actions: sent_mouse_actions.clone(),
+                input_sequence: std::num::NonZeroU64::new(42).unwrap(),
+            },
+        })
+        .expect("send numbered mouse round");
+    let RuntimeEvent::ClientMouse {
+        client_id: mouse_client_id,
+        request_id,
+        mouse_actions,
+    } = received_runtime_events
+        .recv()
+        .expect("numbered mouse round")
+    else {
+        panic!("expected ClientMouse");
+    };
+    assert_eq!(mouse_client_id, client_id);
+    assert_eq!(request_id, 8);
+    assert_eq!(mouse_actions, sent_mouse_actions);
+
+    // A kind the reading half does not forward ends it, which detaches.
+    connection
+        .send(&IpcRequest {
+            request_id: 9,
             request_kind: IpcRequestKind::Discovery,
         })
         .expect("send discovery");
@@ -4098,7 +4123,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
     };
     assert_eq!(detached_client_id, client_id);
 
-    // The goodbye is the first frame after the attach reply: none of the six
+    // The goodbye is the first frame after the attach reply: none of the seven
     // requests above was answered with an `IpcResponse`.
     assert_eq!(
         connection.recv::<SessionEvent>().expect("goodbye frame"),
@@ -9843,4 +9868,53 @@ fn a_pane_port_list_from_a_whole_machine_grant_is_prepared() {
         ),
         build_prepared_response(2)
     );
+}
+
+#[test]
+fn viewer_requests_on_a_control_connection_are_refused_without_dispatching_a_command() {
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread, received_command_envelopes) =
+        start_reporting_test_server("viewer-control-refusal");
+    let mut connection = connect_greeted_connection(&runtime_directory, session_id);
+    let refusal_message =
+        "this session does not handle viewer open, clipboard read, or pane link requests";
+
+    let unsupported_requests = [
+        (
+            2,
+            IpcRequestKind::OpenOnViewer {
+                pane_id: PaneId::new(),
+                receiving_client_id: None,
+                targets: vec![koshi_ipc::protocol::ViewerOpenTarget::Url {
+                    url: "https://example.com".to_string(),
+                }],
+                options: koshi_ipc::protocol::ViewerOpenOptions::default(),
+            },
+        ),
+        (
+            3,
+            IpcRequestKind::ClipboardRead {
+                pane_id: PaneId::new(),
+            },
+        ),
+        (
+            4,
+            IpcRequestKind::FindPaneLink {
+                pane_id: PaneId::new(),
+                line_index: 0,
+                column_index: 0,
+            },
+        ),
+    ];
+    for (request_id, request_kind) in unsupported_requests {
+        assert_eq!(
+            exchange_request(&mut connection, request_id, request_kind),
+            build_request_failed_test_response(request_id, refusal_message)
+        );
+    }
+    assert_eq!(
+        received_command_envelopes.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    );
+    drop(connection);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
 }

@@ -830,6 +830,18 @@ fn sample_events() -> Vec<SessionEvent> {
                 port: 5173,
             },
         },
+        SessionEvent::OpenOnViewerRequested {
+            open_on_viewer_request_id: 7,
+            pane_id: target_pane_id,
+            targets: vec![crate::protocol::ViewerOpenTarget::Url {
+                url: "https://example.com".to_string(),
+            }],
+            options: crate::protocol::ViewerOpenOptions::default(),
+        },
+        SessionEvent::ClipboardReadRequested {
+            clipboard_read_request_id: 7,
+            pane_id: target_pane_id,
+        },
         SessionEvent::PaneListeningPortsChanged {
             pane_listening_ports: vec![crate::forward_stream::PaneListeningPort {
                 pane_id: koshi_core::ids::PaneId::from_uuid(

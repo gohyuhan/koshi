@@ -346,6 +346,9 @@ fn build_wire_pane(
             }),
         has_selection: pane_snapshot.has_selection,
         is_waiting: pane_snapshot.is_waiting,
+        taken_input_sequence: None,
+        settled_input_sequence: None,
+        prompt_input_sequence: None,
     }
 }
 

@@ -24,14 +24,15 @@
 //! every pane the session holds with whether it waits for a person
 //! ([`HeldPane`](koshi_core::attention::HeldPane)).
 //!
-//! Eight frames here are not session facts.
+//! The following frames are not session facts.
 //! [`Resync`](crate::event::SessionEvent::Resync) is the first: the server
 //! sends it after a client's queue overflowed. It names how many deliveries
 //! went missing, and carries the rejections of the client's commands that the
 //! session held since the overflow.
 //! [`MouseAnswer`](crate::event::SessionEvent::MouseAnswer) is the second: it
 //! answers one [`IpcRequestKind::Mouse`](crate::protocol::IpcRequestKind::Mouse)
-//! request and is addressed to the client that sent it.
+//! or [`IpcRequestKind::NumberedMouse`](crate::protocol::IpcRequestKind::NumberedMouse)
+//! request and goes to the client that sent it.
 //! [`HostWrite`](crate::event::SessionEvent::HostWrite) is the third: bytes
 //! for the terminal the client runs in, such as an OSC 52 clipboard write.
 //! [`HostWritePart`](crate::event::SessionEvent::HostWritePart) is the fourth:
@@ -49,6 +50,12 @@
 //! [`ClientActionRequested`](crate::event::SessionEvent::ClientActionRequested)
 //! is the eighth: it asks the client to run one viewer-local action that
 //! `koshi actions run` named, and to answer.
+//! [`ForwardStartRequested`](crate::event::SessionEvent::ForwardStartRequested)
+//! asks the client to start one forward and answer.
+//! [`OpenOnViewerRequested`](crate::event::SessionEvent::OpenOnViewerRequested)
+//! asks the client to open ordered viewer targets and answer.
+//! [`ClipboardReadRequested`](crate::event::SessionEvent::ClipboardReadRequested)
+//! asks the client to read its clipboard and answer.
 
 use std::time::SystemTime;
 
@@ -224,6 +231,7 @@ pub enum SessionEvent {
     },
     /// What one round of mouse actions did. Sent once per
     /// [`IpcRequestKind::Mouse`](crate::protocol::IpcRequestKind::Mouse)
+    /// or [`IpcRequestKind::NumberedMouse`](crate::protocol::IpcRequestKind::NumberedMouse)
     /// request.
     MouseAnswer {
         /// The `request_id` of the round being answered.
@@ -342,6 +350,29 @@ pub enum SessionEvent {
         /// The end a connection through the forward connects to.
         connect_end: crate::forward_stream::ForwardConnectEnd,
     },
+    /// Open ordered targets in this viewer, then send one
+    /// [`OpenOnViewerAnswer`](crate::protocol::IpcRequestKind::OpenOnViewerAnswer)
+    /// carrying `open_on_viewer_request_id`. Sent to that client alone.
+    OpenOnViewerRequested {
+        /// The number the answer carries.
+        open_on_viewer_request_id: u64,
+        /// The pane whose receiving terminal handles the request.
+        pane_id: PaneId,
+        /// The viewer targets in the order they open.
+        #[serde(deserialize_with = "crate::protocol::deserialize_viewer_open_targets")]
+        targets: Vec<crate::protocol::ViewerOpenTarget>,
+        /// How the viewer opens each target.
+        options: crate::protocol::ViewerOpenOptions,
+    },
+    /// Read this viewer's clipboard, then send one
+    /// [`ClipboardReadAnswer`](crate::protocol::IpcRequestKind::ClipboardReadAnswer)
+    /// carrying `clipboard_read_request_id`. Sent to that client alone.
+    ClipboardReadRequested {
+        /// The number the answer carries.
+        clipboard_read_request_id: u64,
+        /// The pane whose receiving terminal reads the clipboard.
+        pane_id: PaneId,
+    },
     /// The whole set of TCP ports pane programs listen on, in port order.
     /// Sent to a client alone, only while it may receive automatic
     /// forwards. The client forwards each port by itself where its
@@ -390,6 +421,8 @@ impl SessionEvent {
             SessionEvent::DownloadOffered { .. } => "DownloadOffered",
             SessionEvent::DownloadOfferWithdrawn { .. } => "DownloadOfferWithdrawn",
             SessionEvent::ForwardStartRequested { .. } => "ForwardStartRequested",
+            SessionEvent::OpenOnViewerRequested { .. } => "OpenOnViewerRequested",
+            SessionEvent::ClipboardReadRequested { .. } => "ClipboardReadRequested",
             SessionEvent::PaneListeningPortsChanged { .. } => "PaneListeningPortsChanged",
         }
     }
@@ -421,6 +454,8 @@ impl WireVariants for SessionEvent {
         "DownloadOffered",
         "DownloadOfferWithdrawn",
         "ForwardStartRequested",
+        "OpenOnViewerRequested",
+        "ClipboardReadRequested",
         "PaneListeningPortsChanged",
     ];
 }

@@ -247,6 +247,7 @@ fn a_client_key_that_no_chord_can_name_writes_nothing_to_that_clients_focused_pa
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags: KeyModifierFlags::SHIFT,
+        input_sequence: None,
     };
 
     let control_flow = server.handle_runtime_event(RuntimeEvent::ClientKeyboard {
@@ -310,6 +311,7 @@ fn a_key_no_attached_viewer_resolved_is_dropped_instead_of_written() {
             base_layout_key: None,
             associated_text: String::new(),
             modifier_flags: KeyModifierFlags::NONE,
+            input_sequence: None,
         },
     });
 

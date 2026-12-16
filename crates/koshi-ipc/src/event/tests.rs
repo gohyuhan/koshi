@@ -127,6 +127,18 @@ fn list_test_events() -> Vec<SessionEvent> {
             action_reference: ActionReference::from_core_action_name("toggle-notification-center")
                 .expect("the action name is valid"),
         },
+        SessionEvent::OpenOnViewerRequested {
+            open_on_viewer_request_id: 2,
+            pane_id,
+            targets: vec![crate::protocol::ViewerOpenTarget::Url {
+                url: "https://example.com".to_string(),
+            }],
+            options: crate::protocol::ViewerOpenOptions::default(),
+        },
+        SessionEvent::ClipboardReadRequested {
+            clipboard_read_request_id: 3,
+            pane_id,
+        },
         SessionEvent::DownloadOffered {
             download_id: TransferId::from_bytes([0x11; 32]),
             offer_summary: build_report_offer_summary(),
@@ -372,7 +384,7 @@ fn an_absent_optional_field_round_trips_as_absent() {
 #[test]
 fn the_event_wire_shape_belongs_to_this_protocol_version() {
     // The exact encoding of every structure frame an attached client reads,
-    // at protocol version 6.
+    // at protocol version 7.
     let wire_identifier = "00000000-0000-0000-0000-000000000001";
 
     assert_eq!(
@@ -454,6 +466,20 @@ fn the_event_wire_shape_belongs_to_this_protocol_version() {
             json!({ "ClientActionRequested": {
                 "client_action_request_id": 1,
                 "action_reference": "core:toggle-notification-center"
+            } }),
+            json!({ "OpenOnViewerRequested": {
+                "open_on_viewer_request_id": 2,
+                "pane_id": wire_identifier,
+                "targets": [{ "Url": { "url": "https://example.com" } }],
+                "options": {
+                    "is_revealed": false,
+                    "is_new_instance": false,
+                    "is_in_background": false
+                }
+            } }),
+            json!({ "ClipboardReadRequested": {
+                "clipboard_read_request_id": 3,
+                "pane_id": wire_identifier
             } }),
             json!({ "DownloadOffered": {
                 "download_id": "11".repeat(32),

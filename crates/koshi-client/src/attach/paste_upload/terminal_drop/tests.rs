@@ -219,6 +219,7 @@ fn a_drop_of_text_goes_up_as_a_paste_and_ends_the_drop() {
         vec![IpcRequestKind::Paste {
             pasted_text: "hello there".to_string(),
             painted_input_pane_moved_by_others_count: 0,
+            input_sequence: None,
         }]
     );
     assert_eq!(test_drop_uplink.take_reply_text(), "\x1b]72;t=r:o=1\x1b\\");
@@ -243,6 +244,7 @@ fn a_drop_of_a_web_url_pastes_the_url_and_fetches_nothing() {
         vec![IpcRequestKind::Paste {
             pasted_text: "https://example.com/a.png https://example.com/b.png".to_string(),
             painted_input_pane_moved_by_others_count: 0,
+            input_sequence: None,
         }]
     );
     assert_eq!(test_drop_uplink.take_reply_text(), "\x1b]72;t=r:o=1\x1b\\");

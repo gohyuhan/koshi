@@ -1626,6 +1626,7 @@ fn serve_connection(
             | IpcRequestKind::CellSize { .. }
             | IpcRequestKind::Paste { .. }
             | IpcRequestKind::Mouse(_)
+            | IpcRequestKind::NumberedMouse { .. }
             | IpcRequestKind::SetPanePlacementPreview { .. }
             | IpcRequestKind::SetViewerLocalInputMode { .. }
             | IpcRequestKind::SetViewerConsent { .. }
@@ -1636,6 +1637,8 @@ fn serve_connection(
             | IpcRequestKind::PaintedUpdate { .. }
             | IpcRequestKind::ClientActionAnswer { .. }
             | IpcRequestKind::ForwardStartAnswer { .. }
+            | IpcRequestKind::OpenOnViewerAnswer { .. }
+            | IpcRequestKind::ClipboardReadAnswer { .. }
             | IpcRequestKind::DeclineDownload { .. } => return,
             IpcRequestKind::OfferDownload {
                 download_id,
@@ -1996,6 +1999,13 @@ fn serve_connection(
                     answer_result,
                 }
             }
+            IpcRequestKind::OpenOnViewer { .. }
+            | IpcRequestKind::ClipboardRead { .. }
+            | IpcRequestKind::FindPaneLink { .. } => build_request_failed_response(
+                request_id,
+                "this session does not handle viewer open, clipboard read, or pane link requests"
+                    .to_owned(),
+            ),
             IpcRequestKind::ClipboardCopy {
                 pane_id,
                 clipboard_targets,
@@ -2048,12 +2058,12 @@ fn serve_connection(
 /// The connection is split: a spawned thread drains the client's queue and
 /// writes one frame per delivery that says something about the session's
 /// structure, while this thread reads the client's own frames. A `Keyboard`, a
-/// `Resize`, a `Paste`, a `SubmitCommand` and a `Mouse` round all cross to the
+/// `Resize`, a `Paste`, a `SubmitCommand` and either mouse round cross to the
 /// dispatcher over the inbox, and this half writes nothing back for any of
 /// them: keyboard, resize, and paste requests are reflected by the next painted
 /// frame; a submitted command is reflected by the next painted frame and, for
 /// a command from the client's key binding that the session rejected, one
-/// [`SessionEvent::CommandRejected`] carrying its `command_id`; and a `Mouse`
+/// [`SessionEvent::CommandRejected`] carrying its `command_id`; and either mouse
 /// round is answered on the writing half by exactly one
 /// [`SessionEvent::MouseAnswer`] carrying that round's `request_id`, after one
 /// [`SessionEvent::CommandRejected`] for each floating pane move in the round
@@ -2539,12 +2549,17 @@ fn stream_events(
             IpcRequestKind::Paste {
                 pasted_text,
                 painted_input_pane_moved_by_others_count,
+                ..
             } => RuntimeEvent::ClientPaste {
                 client_id,
                 pasted_text,
                 painted_input_pane_moved_by_others_count,
             },
-            IpcRequestKind::Mouse(mouse_actions) => RuntimeEvent::ClientMouse {
+            IpcRequestKind::Mouse(mouse_actions)
+            | IpcRequestKind::NumberedMouse {
+                actions: mouse_actions,
+                ..
+            } => RuntimeEvent::ClientMouse {
                 client_id,
                 request_id: incoming_request.request_id,
                 mouse_actions,
@@ -2649,6 +2664,11 @@ fn stream_events(
             }
             IpcRequestKind::Hello { .. }
             | IpcRequestKind::Attach { .. }
+            | IpcRequestKind::OpenOnViewer { .. }
+            | IpcRequestKind::OpenOnViewerAnswer { .. }
+            | IpcRequestKind::ClipboardRead { .. }
+            | IpcRequestKind::ClipboardReadAnswer { .. }
+            | IpcRequestKind::FindPaneLink { .. }
             | IpcRequestKind::Discovery
             | IpcRequestKind::Layout { .. }
             | IpcRequestKind::RecentEvents

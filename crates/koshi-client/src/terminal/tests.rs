@@ -3989,6 +3989,7 @@ fn every_captured_field_survives_the_runtime_boundary() {
                 base_layout_key: Some('q'),
                 associated_text: "\"".to_string(),
                 modifier_flags: KeyModifierFlags::SHIFT | KeyModifierFlags::NUM_LOCK,
+                input_sequence: None,
             }
         ),
         other_runtime_event => panic!("expected a key, got {other_runtime_event:?}"),

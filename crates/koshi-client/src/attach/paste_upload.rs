@@ -500,6 +500,7 @@ impl Uplink {
                 self.send_request(IpcRequestKind::Paste {
                     pasted_text,
                     painted_input_pane_moved_by_others_count,
+                    input_sequence: None,
                 });
             }
         }
@@ -796,6 +797,7 @@ impl Uplink {
                 painted_input_pane_moved_by_others_count: upload_flow
                     .paste_source
                     .get_painted_input_pane_moved_by_others_count(),
+                input_sequence: None,
             });
         }
         self.release_input_hold(client, upload_flow.input_hold);
@@ -1393,6 +1395,7 @@ impl Uplink {
         self.send_request(IpcRequestKind::Paste {
             pasted_text,
             painted_input_pane_moved_by_others_count,
+            input_sequence: None,
         });
         let total_byte_count = upload_flow
             .upload_inventory

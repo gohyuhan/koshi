@@ -406,6 +406,7 @@ fn build_enter_press() -> KeyInput {
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags: KeyModifierFlags::NONE,
+        input_sequence: None,
     }
 }
 

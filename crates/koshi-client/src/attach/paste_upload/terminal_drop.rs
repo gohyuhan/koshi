@@ -385,6 +385,7 @@ impl Uplink {
         self.send_request(IpcRequestKind::Paste {
             pasted_text,
             painted_input_pane_moved_by_others_count,
+            input_sequence: None,
         });
     }
 }

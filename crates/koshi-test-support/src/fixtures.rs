@@ -197,6 +197,7 @@ pub fn build_key_input_for_chord(chord: KeyChord) -> KeyInput {
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags,
+        input_sequence: None,
     }
 }
 

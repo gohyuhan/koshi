@@ -4502,7 +4502,10 @@ fn run_attachment<B: Backend, W: Write>(
                             client.apply_notification_pane_removal(pane_id);
                         }
                         // A `PaneAttentionRaised` frame changes nothing in this
-                        // client. Every other frame is a `Pong`, which carries
+                        // client. `OpenOnViewerRequested` and
+                        // `ClipboardReadRequested` ask for viewer work this
+                        // client does not run, so it sends no answer. Every
+                        // other unhandled frame is a `Pong`, which carries
                         // nothing. The frames that end the attachment leave the
                         // loop above.
                         _ => {}

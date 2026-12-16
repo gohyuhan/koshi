@@ -2878,6 +2878,7 @@ fn build_shift_enter_press() -> KeyInput {
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags: KeyModifierFlags::SHIFT,
+        input_sequence: None,
     }
 }
 

@@ -3248,6 +3248,7 @@ mod bridge_round_trip {
             base_layout_key: Some('1'),
             associated_text: "!".to_string(),
             modifier_flags: KeyModifierFlags::SHIFT,
+            input_sequence: None,
         };
         writer
             .send(&IpcRequest {
@@ -4032,6 +4033,7 @@ mod bridge_round_trip {
                 request_kind: IpcRequestKind::Paste {
                     pasted_text: pasted_text.clone(),
                     painted_input_pane_moved_by_others_count: 0,
+                    input_sequence: None,
                 },
             })
             .expect("the paste is written");

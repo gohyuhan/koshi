@@ -20,6 +20,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::num::NonZeroU64;
 use std::time::Instant;
 
 /// The modifier keys held down as part of a chord, packed one per bit.
@@ -605,6 +606,9 @@ pub struct KeyInput {
     pub associated_text: String,
     /// Every modifier the terminal reported, including Caps Lock and Num Lock.
     pub modifier_flags: KeyModifierFlags,
+    /// The client's one-based number for this key, if numbered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_sequence: Option<NonZeroU64>,
 }
 
 impl KeyInput {

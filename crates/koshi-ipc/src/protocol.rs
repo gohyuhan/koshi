@@ -16,6 +16,7 @@
 //! transport layer. The Hello checks belong to [`handshake`](crate::handshake).
 
 use std::fmt;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
@@ -400,7 +401,7 @@ pub struct ViewerConsent {
 /// the next [`SessionEvent::Resync`](crate::event::SessionEvent::Resync)
 /// instead.
 ///
-/// [`Mouse`](Self::Mouse) is answered by exactly one
+/// Each [`Mouse`](Self::Mouse) or [`NumberedMouse`](Self::NumberedMouse) receives exactly one
 /// [`SessionEvent::MouseAnswer`](crate::event::SessionEvent::MouseAnswer)
 /// carrying that request's `request_id`, always — including when the round
 /// produced nothing to report, where the answer's list is empty. The viewer
@@ -590,12 +591,22 @@ pub enum IpcRequestKind {
         /// client wrote to its terminal before it read the input's first byte,
         /// `0` before its first frame.
         painted_input_pane_moved_by_others_count: u64,
+        /// The client's one-based number for this paste, if numbered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_sequence: Option<NonZeroU64>,
     },
     /// One round of mouse actions the attached client decided, in the order
     /// the session must run them. A round is what the viewer accumulated for
     /// one host mouse event. It carries one `request_id` and receives one
     /// answer.
     Mouse(Vec<WireMouseAction>),
+    /// One mouse round with the client's input number.
+    NumberedMouse {
+        /// The actions of one host mouse event, in execution order.
+        actions: Vec<WireMouseAction>,
+        /// The client's one-based number for this round.
+        input_sequence: NonZeroU64,
+    },
     /// Dispatch a command against the session.
     SubmitCommand {
         /// The command, its id and its source.
@@ -870,6 +881,47 @@ pub enum IpcRequestKind {
         forward_start_request_id: u64,
         /// What the terminal settled on.
         outcome: ForwardStartOutcome,
+    },
+    /// Name the pane, receiving client and ordered targets of an open request.
+    OpenOnViewer {
+        /// The pane whose receiving terminal handles the request.
+        pane_id: PaneId,
+        /// The explicit receiving client, when the caller named one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receiving_client_id: Option<ClientId>,
+        /// The viewer targets in the order they open.
+        #[serde(deserialize_with = "deserialize_viewer_open_targets")]
+        targets: Vec<ViewerOpenTarget>,
+        /// How the viewer opens each target.
+        options: ViewerOpenOptions,
+    },
+    /// The receiving terminal's answer to one numbered open request.
+    OpenOnViewerAnswer {
+        /// The number the request carried.
+        open_on_viewer_request_id: u64,
+        /// What the terminal settled on.
+        outcome: ViewerOpenOutcome,
+    },
+    /// Ask the receiving terminal of `pane_id` to read its clipboard.
+    ClipboardRead {
+        /// The pane whose receiving terminal reads the clipboard.
+        pane_id: PaneId,
+    },
+    /// The receiving terminal's answer to one numbered clipboard request.
+    ClipboardReadAnswer {
+        /// The number the request carried.
+        clipboard_read_request_id: u64,
+        /// The clipboard text, or the typed refusal.
+        outcome: ClipboardReadOutcome,
+    },
+    /// Find the link at one cell of `pane_id`'s visible content.
+    FindPaneLink {
+        /// The pane to inspect.
+        pane_id: PaneId,
+        /// The zero-based content row of the cell.
+        line_index: u32,
+        /// The zero-based column of the cell within the row.
+        column_index: u32,
     },
     /// Ask which TCP ports the processes under `pane_id` listen on.
     /// The session answers [`IpcResult::PaneListeningPorts`], or
@@ -1200,6 +1252,7 @@ impl IpcRequestKind {
             IpcRequestKind::CellSize { .. } => "CellSize",
             IpcRequestKind::Paste { .. } => "Paste",
             IpcRequestKind::Mouse(_) => "Mouse",
+            IpcRequestKind::NumberedMouse { .. } => "NumberedMouse",
             IpcRequestKind::SubmitCommand { .. } => "SubmitCommand",
             IpcRequestKind::Discovery => "Discovery",
             IpcRequestKind::Layout { .. } => "Layout",
@@ -1220,6 +1273,11 @@ impl IpcRequestKind {
             IpcRequestKind::ClientActionAnswer { .. } => "ClientActionAnswer",
             IpcRequestKind::StartForward { .. } => "StartForward",
             IpcRequestKind::ForwardStartAnswer { .. } => "ForwardStartAnswer",
+            IpcRequestKind::OpenOnViewer { .. } => "OpenOnViewer",
+            IpcRequestKind::OpenOnViewerAnswer { .. } => "OpenOnViewerAnswer",
+            IpcRequestKind::ClipboardRead { .. } => "ClipboardRead",
+            IpcRequestKind::ClipboardReadAnswer { .. } => "ClipboardReadAnswer",
+            IpcRequestKind::FindPaneLink { .. } => "FindPaneLink",
             IpcRequestKind::ListPaneListeningPorts { .. } => "ListPaneListeningPorts",
             IpcRequestKind::Prepare(_) => "Prepare",
             IpcRequestKind::OpenUpload { .. } => "OpenUpload",
@@ -1475,6 +1533,196 @@ pub enum IpcResult {
         /// The listening ports.
         ports: Vec<u16>,
     },
+    /// Answers [`IpcRequestKind::OpenOnViewer`]: the receiving terminal
+    /// settled every target or refused the first failing one.
+    ViewerOpenResult(ViewerOpenOutcome),
+    /// Answers [`IpcRequestKind::ClipboardRead`]: the clipboard text, empty
+    /// text included, or the typed refusal.
+    ClipboardRead(ClipboardReadOutcome),
+    /// Answers [`IpcRequestKind::FindPaneLink`].
+    PaneLink(PaneLink),
+}
+
+/// One viewer target an `OpenOnViewer` request opens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewerOpenTarget {
+    /// A URL in any scheme.
+    Url {
+        /// The URL text.
+        url: String,
+    },
+    /// A file named by root-relative path components on the session machine.
+    File {
+        /// The path components, root excluded.
+        #[serde(deserialize_with = "deserialize_session_path_names")]
+        path_names: Vec<String>,
+    },
+    /// A folder named by root-relative path components on the session machine.
+    Folder {
+        /// The path components, root excluded.
+        #[serde(deserialize_with = "deserialize_session_path_names")]
+        path_names: Vec<String>,
+    },
+}
+
+/// How the viewer opens each target.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerOpenOptions {
+    /// The application to open the targets with, when the caller named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_name: Option<String>,
+    /// Whether the viewer reveals the target in its file manager.
+    #[serde(default)]
+    pub is_revealed: bool,
+    /// Whether the viewer opens a new application instance.
+    #[serde(default)]
+    pub is_new_instance: bool,
+    /// Whether the viewer opens the target without bringing it forward.
+    #[serde(default)]
+    pub is_in_background: bool,
+}
+
+/// Read the ordered targets. An open request names at least one target.
+pub(crate) fn deserialize_viewer_open_targets<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ViewerOpenTarget>, D::Error> {
+    let targets = Vec::<ViewerOpenTarget>::deserialize(deserializer)?;
+    if targets.is_empty() {
+        return Err(de::Error::custom(
+            "an open request needs at least one target",
+        ));
+    }
+    Ok(targets)
+}
+
+/// Check the name rules common to all session machines. Drive rules depend
+/// on the session machine, not on the viewer that reads the message.
+fn deserialize_session_path_names<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let path_names = Vec::<String>::deserialize(deserializer)?;
+    crate::file_service::validate_path_names(&path_names, false)
+        .map_err(|_| de::Error::custom("invalid session path component"))?;
+    Ok(path_names)
+}
+
+/// The outcome of one ordered list of viewer targets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewerOpenOutcome {
+    /// Every target opened.
+    Opened,
+    /// The first target that failed, and why.
+    Refused {
+        /// The first failing target.
+        failed_target: ViewerOpenTarget,
+        /// Why it failed.
+        refusal: ViewerOpenRefusal,
+    },
+}
+
+/// Why a receiving terminal refused an `OpenOnViewer` target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewerOpenRefusal {
+    /// No attached terminal can handle the request.
+    NoReceivingTerminal,
+    /// More than one attached terminal can handle it and no client was named.
+    AmbiguousReceivingTerminal {
+        /// The candidate client ids.
+        candidate_client_ids: Vec<ClientId>,
+    },
+    /// The session handled the target without sending it to a viewer.
+    HandledLocally,
+    /// The receiving terminal disconnected before it answered.
+    ReceivingTerminalDisconnected,
+    /// The viewer user denied the request.
+    Denied,
+    /// No viewer application can open the target.
+    MissingOpener,
+    /// The target kind is not supported by the viewer.
+    WrongTargetKind,
+    /// The session folder needed to resolve the path is unavailable.
+    SessionFolderUnavailable,
+    /// The forward needed to reach the viewer is unavailable.
+    ForwardUnavailable,
+    /// The path names failed validation on the session OS.
+    InvalidPathNames,
+}
+
+/// The result of one `ClipboardRead` or the viewer's answer to one.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardReadOutcome {
+    /// The viewer read the clipboard. Empty text is valid.
+    Text {
+        /// The clipboard text.
+        clipboard_text: String,
+    },
+    /// The viewer did not read the clipboard.
+    Refused {
+        /// Why it did not.
+        refusal: ClipboardReadRefusal,
+    },
+}
+
+impl fmt::Debug for ClipboardReadOutcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text { .. } => write!(formatter, "Text({REDACTED})"),
+            Self::Refused { refusal } => formatter.debug_tuple("Refused").field(refusal).finish(),
+        }
+    }
+}
+
+/// Why a `ClipboardRead` returned no text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardReadRefusal {
+    /// No attached terminal can read the clipboard.
+    NoReceivingTerminal,
+    /// The receiving terminal disconnected before it answered.
+    ReceivingTerminalDisconnected,
+    /// The caller lacks access to the receiving terminal's clipboard.
+    MissingAccess,
+    /// The pane holds a secret, so its clipboard is not read.
+    SecretPane,
+    /// The viewer user denied the read.
+    Denied,
+    /// The viewer did not answer in time.
+    TimedOut,
+    /// The viewer could not read its clipboard.
+    ReadFailed,
+}
+
+/// What a `FindPaneLink` found at the requested cell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PaneLink {
+    /// The cell carries no link, the pane is gone, or its link is secret.
+    NoLink,
+    /// The cell carries a URI link.
+    Uri {
+        /// The link URI.
+        uri: String,
+    },
+    /// The cell carries a link to a path on the session machine.
+    SessionPath {
+        /// The path components, root excluded.
+        #[serde(deserialize_with = "deserialize_session_path_names")]
+        path_names: Vec<String>,
+        /// The absolute file URI naming the path on the session host.
+        file_uri: String,
+        /// The optional source location in the file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<PaneLinkLocation>,
+    },
+}
+
+/// A nonzero source line and optional nonzero column in a linked file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneLinkLocation {
+    /// The one-based line number; zero is refused.
+    pub line_number: NonZeroU32,
+    /// The one-based column number; zero is refused, and a column requires a
+    /// line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_number: Option<NonZeroU32>,
 }
 
 /// What a receiving terminal settled on for one `StartForward`.
@@ -1594,6 +1842,7 @@ impl WireVariants for IpcRequestKind {
         "CellSize",
         "Paste",
         "Mouse",
+        "NumberedMouse",
         "SubmitCommand",
         "Discovery",
         "Layout",
@@ -1614,6 +1863,11 @@ impl WireVariants for IpcRequestKind {
         "ClientActionAnswer",
         "StartForward",
         "ForwardStartAnswer",
+        "OpenOnViewer",
+        "OpenOnViewerAnswer",
+        "ClipboardRead",
+        "ClipboardReadAnswer",
+        "FindPaneLink",
         "ListPaneListeningPorts",
         "Prepare",
         "OpenUpload",
@@ -1659,6 +1913,9 @@ impl WireVariants for IpcResult {
         "ForwardStarted",
         "ForwardRefused",
         "PaneListeningPorts",
+        "ViewerOpenResult",
+        "ClipboardRead",
+        "PaneLink",
     ];
 }
 
@@ -1688,6 +1945,9 @@ impl WireName for IpcResult {
             IpcResult::ForwardStarted { .. } => "ForwardStarted",
             IpcResult::ForwardRefused { .. } => "ForwardRefused",
             IpcResult::PaneListeningPorts { .. } => "PaneListeningPorts",
+            IpcResult::ViewerOpenResult(_) => "ViewerOpenResult",
+            IpcResult::ClipboardRead(_) => "ClipboardRead",
+            IpcResult::PaneLink(_) => "PaneLink",
         }
     }
 }
