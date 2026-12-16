@@ -15,6 +15,7 @@
 //! The inbox stays in-process: producers send into it directly, and
 //! `RuntimeEvent` is not `Serialize`.
 
+use std::num::NonZeroU64;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime};
@@ -182,6 +183,8 @@ pub enum RuntimeEvent {
         request_id: u64,
         /// What to run, in order. An empty round is answered like any other.
         mouse_actions: Vec<WireMouseAction>,
+        /// The client's one-based number for this round, if numbered.
+        input_sequence: Option<NonZeroU64>,
     },
     /// One decoded outer-terminal mouse event awaiting the viewer's answer.
     /// Carries the event alone: which pane it lands on, which gesture it
@@ -229,6 +232,8 @@ pub enum RuntimeEvent {
         /// The `input_pane_moved_by_others_count` of the newest frame the
         /// client wrote to its terminal before it read the input's first byte.
         painted_input_pane_moved_by_others_count: u64,
+        /// The client's one-based number for this paste, if numbered.
+        input_sequence: Option<NonZeroU64>,
     },
     /// A command delivered over the IPC socket, from external or in-session
     /// CLI. Carries the reply sender the connection thread waits on: the
@@ -351,6 +356,71 @@ pub enum RuntimeEvent {
         forward_start_request_id: u64,
         /// What the terminal settled on.
         outcome: koshi_ipc::protocol::ForwardStartOutcome,
+    },
+    /// A pane command asks the receiving terminal of one pane to open viewer
+    /// targets (`IpcRequestKind::OpenOnViewer`). The dispatcher answers into
+    /// the request's `response_sender`.
+    IpcOpenOnViewer {
+        /// The origin of the connection that sent the request.
+        caller_origin: ClientOrigin,
+        /// The pane the request came from.
+        pane_id: PaneId,
+        /// The receiving terminal the caller named, when it named one.
+        receiving_client_id: Option<ClientId>,
+        /// The ordered targets to open.
+        targets: Vec<koshi_ipc::protocol::ViewerOpenTarget>,
+        /// How the viewer opens them.
+        options: koshi_ipc::protocol::ViewerOpenOptions,
+        /// Where the dispatcher sends the answer.
+        response_sender: Sender<IpcResult>,
+    },
+    /// An attached client's answer to the open request numbered
+    /// `open_on_viewer_request_id`.
+    OpenOnViewerAnswer {
+        /// The client whose connection carried the answer.
+        client_id: ClientId,
+        /// The number the request carried.
+        open_on_viewer_request_id: u64,
+        /// What the viewer settled on.
+        outcome: koshi_ipc::protocol::ViewerOpenOutcome,
+    },
+    /// A pane command asks the receiving terminal of one pane to read its
+    /// clipboard (`IpcRequestKind::ClipboardRead`). The dispatcher answers into
+    /// the request's `response_sender`.
+    IpcClipboardRead {
+        /// The origin of the connection that sent the request.
+        caller_origin: ClientOrigin,
+        /// The pane the request came from.
+        pane_id: PaneId,
+        /// The receiving terminal the caller named, when it named one.
+        receiving_client_id: Option<ClientId>,
+        /// Where the dispatcher sends the answer.
+        response_sender: Sender<IpcResult>,
+    },
+    /// An attached client's answer to the clipboard read numbered
+    /// `clipboard_read_request_id`.
+    ClipboardReadAnswer {
+        /// The client whose connection carried the answer.
+        client_id: ClientId,
+        /// The number the request carried.
+        clipboard_read_request_id: u64,
+        /// What the viewer settled on.
+        outcome: koshi_ipc::protocol::ClipboardReadOutcome,
+    },
+    /// A pane command asks what link is at one cell of a pane
+    /// (`IpcRequestKind::FindPaneLink`). The dispatcher answers into the
+    /// request's `response_sender`.
+    IpcFindPaneLink {
+        /// The origin of the connection that sent the request.
+        caller_origin: ClientOrigin,
+        /// The pane to inspect.
+        pane_id: PaneId,
+        /// The zero-based visible line index.
+        line_index: u32,
+        /// The zero-based column index.
+        column_index: u32,
+        /// Where the dispatcher sends the answer.
+        response_sender: Sender<IpcResult>,
     },
     /// One finished pane listening-port scan from the scan thread:
     /// the whole scanned set in port order, or the error naming the
@@ -646,6 +716,8 @@ impl RuntimeEvent {
             | RuntimeEvent::ClientPaste { client_id, .. }
             | RuntimeEvent::ClientActionAnswer { client_id, .. }
             | RuntimeEvent::ForwardStartAnswer { client_id, .. }
+            | RuntimeEvent::OpenOnViewerAnswer { client_id, .. }
+            | RuntimeEvent::ClipboardReadAnswer { client_id, .. }
             | RuntimeEvent::ClientDeclineDownload { client_id, .. }
             | RuntimeEvent::SetPanePlacementPreview { client_id, .. }
             | RuntimeEvent::SetViewerLocalInputMode { client_id, .. }
@@ -664,6 +736,9 @@ impl RuntimeEvent {
             | RuntimeEvent::AppConfigFileRead { .. }
             | RuntimeEvent::IpcClientAction { .. }
             | RuntimeEvent::IpcForwardStart { .. }
+            | RuntimeEvent::IpcOpenOnViewer { .. }
+            | RuntimeEvent::IpcClipboardRead { .. }
+            | RuntimeEvent::IpcFindPaneLink { .. }
             | RuntimeEvent::IpcListPaneListeningPorts { .. }
             | RuntimeEvent::IpcOfferDownload { .. }
             | RuntimeEvent::IpcWithdrawDownloadOffer { .. }

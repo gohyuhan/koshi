@@ -1152,6 +1152,7 @@ fn two_images_survive_partial_full_and_reverse_scrolling_for_every_protocol_pair
                 is_scrolling_up: true,
                 scroll_line_count: 8,
             }],
+            input_sequence: None,
         });
         render_snapshots.push(build_render_snapshot(&server, client_id));
 
@@ -1163,6 +1164,7 @@ fn two_images_survive_partial_full_and_reverse_scrolling_for_every_protocol_pair
                 is_scrolling_up: false,
                 scroll_line_count: 8,
             }],
+            input_sequence: None,
         });
         render_snapshots.push(build_render_snapshot(&server, client_id));
 
@@ -1893,6 +1895,7 @@ fn assert_opaque_protocol_matrix(should_include_text: bool) {
                 is_scrolling_up: true,
                 scroll_line_count: 3,
             }],
+            input_sequence: None,
         });
         let restored_render_snapshot = build_render_snapshot(&server, client_id);
         let client = build_launch_client(client_id);

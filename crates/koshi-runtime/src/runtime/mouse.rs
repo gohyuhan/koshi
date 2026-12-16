@@ -36,6 +36,9 @@
 //! pane's mouse mode, its active screen and its minimum size are taken as they
 //! stand at the call, not as the frame the viewer decided from had them.
 
+use std::num::NonZeroU64;
+use std::time::Instant;
+
 use koshi_core::command::{
     Command, CommandEnvelope, CommandResult, CommandSource, ResizePaneArgs, VisualCommand,
 };
@@ -292,6 +295,26 @@ impl Server {
         modifier_flags: BindingModifierFlags,
         pane_local_cell: Point,
     ) {
+        self.forward_mouse_to_pane_with_input_sequence(
+            client_id,
+            pane_id,
+            mouse_kind,
+            modifier_flags,
+            pane_local_cell,
+            None,
+        );
+    }
+
+    /// Forward one mouse gesture with the client's one-based input number.
+    pub(crate) fn forward_mouse_to_pane_with_input_sequence(
+        &mut self,
+        client_id: ClientId,
+        pane_id: PaneId,
+        mouse_kind: MouseKind,
+        modifier_flags: BindingModifierFlags,
+        pane_local_cell: Point,
+        input_sequence: Option<NonZeroU64>,
+    ) {
         let held_mouse_button_index = match mouse_kind {
             MouseKind::Press(mouse_button)
             | MouseKind::Drag(mouse_button)
@@ -310,7 +333,11 @@ impl Server {
         if !self.write_mouse_report(pane_id, mouse_kind, modifier_flags, pane_local_cell) {
             return;
         }
+        let taken_at = Instant::now();
         self.record_client_input_in_pane(client_id, pane_id);
+        if let Some(input_sequence) = input_sequence {
+            self.record_numbered_inputs_taken(client_id, pane_id, [input_sequence], taken_at);
+        }
         match (mouse_kind, held_mouse_button_index) {
             (MouseKind::Press(pressed_button), None) => {
                 self.held_mouse_buttons.push(HeldMouseButton {
@@ -476,6 +503,24 @@ impl Server {
         is_scrolling_up: bool,
         arrow_count: usize,
     ) {
+        self.write_alternate_scroll_arrows_with_input_sequence(
+            client_id,
+            pane_id,
+            is_scrolling_up,
+            arrow_count,
+            None,
+        );
+    }
+
+    /// Write alternate-scroll arrows with the client's one-based input number.
+    pub(crate) fn write_alternate_scroll_arrows_with_input_sequence(
+        &mut self,
+        client_id: ClientId,
+        pane_id: PaneId,
+        is_scrolling_up: bool,
+        arrow_count: usize,
+        input_sequence: Option<NonZeroU64>,
+    ) {
         let arrow_key = if is_scrolling_up {
             NamedKey::Up
         } else {
@@ -515,7 +560,11 @@ impl Server {
                 .write_pane_input(pane_id, &arrow_key_bytes_to_write)
                 .is_ok()
         {
+            let taken_at = Instant::now();
             self.record_client_input_in_pane(client_id, pane_id);
+            if let Some(input_sequence) = input_sequence {
+                self.record_numbered_inputs_taken(client_id, pane_id, [input_sequence], taken_at);
+            }
         }
     }
 
@@ -547,6 +596,17 @@ impl Server {
         request_id: u64,
         mouse_actions: Vec<WireMouseAction>,
     ) {
+        self.run_client_mouse_with_input_sequence(client_id, request_id, mouse_actions, None);
+    }
+
+    /// Run one mouse round with the client's one-based input number.
+    pub(crate) fn run_client_mouse_with_input_sequence(
+        &mut self,
+        client_id: ClientId,
+        request_id: u64,
+        mouse_actions: Vec<WireMouseAction>,
+        input_sequence: Option<NonZeroU64>,
+    ) {
         let mut mouse_answers = Vec::new();
         for mouse_action in mouse_actions {
             match mouse_action {
@@ -572,12 +632,13 @@ impl Server {
                     modifier_flags,
                     pane_local_cell,
                 } => {
-                    self.forward_mouse_to_pane(
+                    self.forward_mouse_to_pane_with_input_sequence(
                         client_id,
                         pane_id,
                         mouse_kind,
                         modifier_flags,
                         pane_local_cell,
+                        input_sequence,
                     );
                 }
                 WireMouseAction::AlternateScrollArrows {
@@ -585,11 +646,12 @@ impl Server {
                     is_scrolling_up,
                     arrow_count,
                 } => {
-                    self.write_alternate_scroll_arrows(
+                    self.write_alternate_scroll_arrows_with_input_sequence(
                         client_id,
                         pane_id,
                         is_scrolling_up,
                         arrow_count,
+                        input_sequence,
                     );
                 }
                 WireMouseAction::Resize {

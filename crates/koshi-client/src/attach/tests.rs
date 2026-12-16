@@ -7402,6 +7402,7 @@ fn build_native_image_snapshot() -> RenderSnapshot {
                 retained_line_count: 0,
             },
             is_waiting: false,
+            input_sequences: None,
         }],
         client_snapshot: ClientSnapshot {
             client_id: ClientId::new(),
@@ -8944,6 +8945,7 @@ fn placement_presentation_describes_both_swap_destinations() {
             retained_line_count: 0,
         },
         is_waiting: false,
+        input_sequences: None,
     };
     render_snapshot.pane_snapshots = vec![
         build_pane_snapshot(source_pane_id, "/home/user/project"),

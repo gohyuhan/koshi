@@ -40,6 +40,9 @@
 //! its viewer's screen still shows, plus `1` when that frame's typed pane is
 //! not the pane that takes the input (`Server::subscribe`).
 
+use std::num::NonZeroU64;
+use std::time::Instant;
+
 use crate::server::Server;
 use koshi_core::ids::{ClientId, PaneId};
 use koshi_core::key::KeyInput;
@@ -98,6 +101,17 @@ impl Server {
     /// the client's highlight in that pane and returns the client's view to
     /// live output.
     pub fn handle_host_paste(&mut self, client_id: ClientId, pasted_text: &str) {
+        self.handle_host_paste_with_input_sequence(client_id, pasted_text, None);
+    }
+
+    /// Handle one paste with the client's one-based input number, when the
+    /// viewer numbered it.
+    pub(crate) fn handle_host_paste_with_input_sequence(
+        &mut self,
+        client_id: ClientId,
+        pasted_text: &str,
+        input_sequence: Option<NonZeroU64>,
+    ) {
         if pasted_text.is_empty() {
             return;
         }
@@ -130,7 +144,11 @@ impl Server {
             .write_pane_input(pane_id, &paste_output_bytes)
             .is_ok()
         {
+            let taken_at = Instant::now();
             self.record_client_input_in_pane(client_id, pane_id);
+            if let Some(input_sequence) = input_sequence {
+                self.record_numbered_inputs_taken(client_id, pane_id, [input_sequence], taken_at);
+            }
             self.record_pane_typist(client_id, pane_id);
             self.handle_input_reached_pane(client_id, pane_id);
         }
@@ -257,7 +275,15 @@ impl Server {
             .write_pane_input(pane_id, &encoded_key_input_bytes)
             .is_ok()
         {
+            let taken_at = Instant::now();
             self.record_client_input_in_pane(client_id, pane_id);
+            let input_sequences: Vec<_> = key_inputs
+                .iter()
+                .filter_map(|key_input| key_input.input_sequence)
+                .collect();
+            if !input_sequences.is_empty() {
+                self.record_numbered_inputs_taken(client_id, pane_id, input_sequences, taken_at);
+            }
             self.record_pane_typist(client_id, pane_id);
             self.handle_input_reached_pane(client_id, pane_id);
         }

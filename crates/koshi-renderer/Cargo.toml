@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 koshi-config.workspace = true
 koshi-core.workspace = true
+koshi-ipc.workspace = true
 koshi-layout.workspace = true
 koshi-terminal.workspace = true
 ratatui.workspace = true

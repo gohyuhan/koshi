@@ -1463,6 +1463,7 @@ mod pane;
 pub mod port_detection;
 mod resolve;
 mod tab;
+pub(crate) mod viewer_requests;
 mod visual;
 
 #[cfg(test)]

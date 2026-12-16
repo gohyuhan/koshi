@@ -29,7 +29,7 @@
 //! floating pane it moves. The session stores none of them.
 
 use std::collections::HashSet;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use koshi_config::types::ToastPosition;
@@ -465,6 +465,26 @@ pub enum Delivery {
     /// The whole set of TCP ports pane programs listen on, in port order,
     /// for a subscriber whose client may receive automatic forwards.
     PaneListeningPortsChanged(Vec<koshi_core::forward::PaneListeningPort>),
+    /// Ask the subscriber's client to open viewer targets and answer under
+    /// `open_on_viewer_request_id`.
+    OpenOnViewerRequested {
+        /// The number the client's answer carries.
+        open_on_viewer_request_id: u64,
+        /// The pane the request came from.
+        pane_id: koshi_core::ids::PaneId,
+        /// The ordered targets to open.
+        targets: Vec<koshi_ipc::protocol::ViewerOpenTarget>,
+        /// How the viewer opens them.
+        options: koshi_ipc::protocol::ViewerOpenOptions,
+    },
+    /// Ask the subscriber's client to read its clipboard and answer under
+    /// `clipboard_read_request_id`.
+    ClipboardReadRequested {
+        /// The number the client's answer carries.
+        clipboard_read_request_id: u64,
+        /// The pane the request came from.
+        pane_id: koshi_core::ids::PaneId,
+    },
 }
 
 /// One pane download offered to a subscriber's client.
@@ -1631,6 +1651,24 @@ pub struct DrawnFloatingPaneSlot<'a> {
     pub outer_rect: Rect,
 }
 
+/// Input sequence numbers the session carries for the viewing client's
+/// numbered input in one pane.
+///
+/// Example: a client sent keys numbered `7` and `8`, the pane took both, and
+/// `8` is still unsettled: the frame carries `taken_input_sequence = Some(8)`
+/// and `settled_input_sequence = Some(7)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PaneInputSequences {
+    /// The newest numbered input of this client that the pane took.
+    pub taken_input_sequence: Option<NonZeroU64>,
+    /// The newest numbered input of this client that the pane took at least 50
+    /// milliseconds before the session built the frame.
+    pub settled_input_sequence: Option<NonZeroU64>,
+    /// The newest numbered input of this client that the pane took when the
+    /// shell most recently entered its input prompt (`OSC 133 B`).
+    pub prompt_input_sequence: Option<NonZeroU64>,
+}
+
 /// One pane's content: what the renderer paints inside the content rect of
 /// the matching [`PaneSlot`] or [`FloatingPaneSlot`], plus what a mouse event
 /// over this pane is answered from.
@@ -1704,6 +1742,9 @@ pub struct PaneSnapshot {
     pub is_waiting: bool,
     /// Scrollback state for the scroll-position indicator.
     pub scrollback_metadata: ScrollbackMetadata,
+    /// Input sequence numbers for the viewing client's numbered input shown in
+    /// this pane, or `None` when the client has no value for the pane.
+    pub input_sequences: Option<PaneInputSequences>,
 }
 
 impl PaneSnapshot {
@@ -1738,6 +1779,7 @@ impl PaneSnapshot {
             scrollback_metadata: ScrollbackMetadata {
                 retained_line_count: 0,
             },
+            input_sequences: None,
         }
     }
 }

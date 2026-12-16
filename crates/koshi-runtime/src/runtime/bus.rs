@@ -89,7 +89,7 @@ use koshi_core::attention::HeldPane;
 use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::event::{Event, HeldCommandRejection, RejectReason, SubscriberLagged};
 use koshi_core::forward::PaneListeningPort;
-use koshi_core::ids::{CommandId, SessionId, SubscriberId};
+use koshi_core::ids::{CommandId, PaneId, SessionId, SubscriberId};
 use koshi_core::mouse::MouseAnswer;
 use koshi_core::notification::{
     NotificationEntry, NotificationQueue, MAX_QUEUED_NOTIFICATION_COUNT,
@@ -923,6 +923,72 @@ impl EventBus {
         }
     }
 
+    /// Put one viewer open request numbered `open_on_viewer_request_id` on a
+    /// live subscriber's queue.
+    ///
+    /// Returns `true` when queued. A full queue marks the subscriber desynced,
+    /// and a missing, paused or disconnected subscriber returns `false`.
+    pub(crate) fn try_send_open_on_viewer_request(
+        &mut self,
+        subscriber_id: SubscriberId,
+        open_on_viewer_request_id: u64,
+        pane_id: PaneId,
+        targets: Vec<koshi_ipc::protocol::ViewerOpenTarget>,
+        options: koshi_ipc::protocol::ViewerOpenOptions,
+    ) -> bool {
+        match self.try_send_delivery(
+            subscriber_id,
+            Delivery::OpenOnViewerRequested {
+                open_on_viewer_request_id,
+                pane_id,
+                targets,
+                options,
+            },
+        ) {
+            QueueDeliveryStatus::Sent => true,
+            QueueDeliveryStatus::Dropped => {
+                tracing::warn!(
+                    subscriber_id = %subscriber_id,
+                    open_on_viewer_request_id,
+                    "viewer open request dropped; subscriber desynced, awaiting snapshot"
+                );
+                false
+            }
+            QueueDeliveryStatus::Skipped => false,
+        }
+    }
+
+    /// Put one clipboard read request numbered `clipboard_read_request_id` on a
+    /// live subscriber's queue.
+    ///
+    /// Returns `true` when queued. A full queue marks the subscriber desynced,
+    /// and a missing, paused or disconnected subscriber returns `false`.
+    pub(crate) fn try_send_clipboard_read_request(
+        &mut self,
+        subscriber_id: SubscriberId,
+        clipboard_read_request_id: u64,
+        pane_id: PaneId,
+    ) -> bool {
+        match self.try_send_delivery(
+            subscriber_id,
+            Delivery::ClipboardReadRequested {
+                clipboard_read_request_id,
+                pane_id,
+            },
+        ) {
+            QueueDeliveryStatus::Sent => true,
+            QueueDeliveryStatus::Dropped => {
+                tracing::warn!(
+                    subscriber_id = %subscriber_id,
+                    clipboard_read_request_id,
+                    "clipboard read request dropped; subscriber desynced, awaiting snapshot"
+                );
+                false
+            }
+            QueueDeliveryStatus::Skipped => false,
+        }
+    }
+
     /// Put [`Delivery::DownloadOffered`] for the offer `download_id` holding
     /// `offer_summary` on a live subscriber's queue.
     ///
@@ -1415,6 +1481,24 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
             direction: *direction,
             listen_end: listen_end.clone(),
             connect_end: connect_end.clone(),
+        }),
+        Delivery::OpenOnViewerRequested {
+            open_on_viewer_request_id,
+            pane_id,
+            targets,
+            options,
+        } => Some(SessionEvent::OpenOnViewerRequested {
+            open_on_viewer_request_id: *open_on_viewer_request_id,
+            pane_id: *pane_id,
+            targets: targets.clone(),
+            options: options.clone(),
+        }),
+        Delivery::ClipboardReadRequested {
+            clipboard_read_request_id,
+            pane_id,
+        } => Some(SessionEvent::ClipboardReadRequested {
+            clipboard_read_request_id: *clipboard_read_request_id,
+            pane_id: *pane_id,
         }),
     }
 }

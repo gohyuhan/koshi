@@ -274,6 +274,7 @@ fn a_client_paste_is_written_to_that_clients_focused_pane() {
         client_id,
         pasted_text: String::from("hello\nworld"),
         painted_input_pane_moved_by_others_count: 0,
+        input_sequence: None,
     });
 
     // A fresh pane has bracketed paste off: the text reaches it unwrapped,
@@ -884,6 +885,7 @@ fn a_clients_own_input_lets_its_next_frame_go_at_once_and_a_command_from_outside
             client_id,
             pasted_text: String::from("a"),
             painted_input_pane_moved_by_others_count: 0,
+            input_sequence: None,
         });
     assert_eq!(paste_waits, own_input_waits);
     let mouse_round_waits =
@@ -891,6 +893,7 @@ fn a_clients_own_input_lets_its_next_frame_go_at_once_and_a_command_from_outside
             client_id,
             request_id: 1,
             mouse_actions: Vec::new(),
+            input_sequence: None,
         });
     assert_eq!(mouse_round_waits, own_input_waits);
     let keybinding_command_waits = list_frame_waits_after_input_event(|client_id, _| {
@@ -1978,6 +1981,7 @@ fn a_key_and_a_paste_typed_before_their_pane_exited_are_dropped() {
         client_id,
         pasted_text: String::from("ls\n"),
         painted_input_pane_moved_by_others_count: 0,
+        input_sequence: None,
     });
 
     assert_eq!(
@@ -2973,6 +2977,8 @@ fn a_key_or_a_paste_a_viewer_sends_in_a_local_input_mode_reaches_the_pane_and_sh
                     client_id: *bob_client_id,
                     pasted_text: String::from("ls"),
                     painted_input_pane_moved_by_others_count: 0,
+
+                    input_sequence: None,
                 },
                 b"ls".to_vec(),
             )

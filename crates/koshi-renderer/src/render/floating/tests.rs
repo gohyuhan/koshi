@@ -88,6 +88,7 @@ fn build_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
             retained_line_count: 0,
         },
         is_waiting: false,
+        input_sequences: None,
     }
 }
 

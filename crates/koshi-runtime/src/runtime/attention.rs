@@ -119,6 +119,9 @@ impl Server {
                 .checked_sub(read_age)
                 .unwrap_or(reference_read_at);
             match timed_program_fact.program_fact {
+                ProgramFact::PromptInput => {
+                    self.record_prompt_input_sequence(pane_id, read_instant);
+                }
                 ProgramFact::CommandStarted => {
                     self.command_started_at_by_pane_id
                         .insert(pane_id, read_instant);

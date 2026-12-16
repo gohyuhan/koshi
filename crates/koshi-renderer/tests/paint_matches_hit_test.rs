@@ -167,6 +167,7 @@ fn build_pane_snapshot(
             retained_line_count: 0,
         },
         is_waiting: false,
+        input_sequences: None,
     }
 }
 

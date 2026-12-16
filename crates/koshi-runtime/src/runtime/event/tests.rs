@@ -129,6 +129,8 @@ fn an_event_names_the_client_whose_own_connection_carried_it() {
             client_id: bob_client_id,
             pasted_text: String::from("ls"),
             painted_input_pane_moved_by_others_count: 0,
+
+            input_sequence: None,
         },
         RuntimeEvent::ClientAttachAnswerReceived {
             client_id: bob_client_id,

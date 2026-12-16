@@ -54,8 +54,10 @@ use crate::{
         command::client_action::WaitingClientActions,
         command::download_offer::{DownloadOffers, RemoteAttachment},
         command::forward_start::WaitingForwardStarts,
+        command::viewer_requests::WaitingViewerRequests,
         delivery_queue::DeliveryReceiver,
         event::{RuntimeEvent, SessionEnding},
+        input_sequence::InputSequenceView,
         mouse::HeldMouseButton,
         peer_input::PeerInputView,
         placement_preview::ClientPlacementPreview,
@@ -82,6 +84,9 @@ pub(crate) struct FrameSubscription {
     /// the subscriber, and the marks of the panes their input reached that
     /// the subscriber's frames name.
     pub(crate) peer_input_view: PeerInputView,
+    /// Input sequence numbers sent by this subscriber's client that its frames
+    /// carry.
+    pub(crate) input_sequence_view: InputSequenceView,
 }
 
 /// How long an announcement waits for every attached client's writing thread to
@@ -349,6 +354,8 @@ pub struct Server {
     /// Nothing in it is carried across an image swap: the swap answers
     /// every one first.
     pub(crate) waiting_forward_starts: WaitingForwardStarts,
+    /// Viewer open and clipboard requests waiting for a client answer.
+    pub(crate) waiting_viewer_requests: WaitingViewerRequests,
     /// The id [`get_grace_window_id`](Self::get_grace_window_id) returns.
     pub(crate) grace_window_id: u64,
     /// The view each dropped client left behind
@@ -460,6 +467,7 @@ impl Server {
             client_ids_awaiting_reconnect: HashSet::new(),
             waiting_client_actions: WaitingClientActions::default(),
             waiting_forward_starts: WaitingForwardStarts::default(),
+            waiting_viewer_requests: WaitingViewerRequests::default(),
             grace_window_id: NEXT_GRACE_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
             saved_view_store: SavedViewStore::default(),
             device_reply_failure_warning: WarningRateLimiter::new(),
@@ -864,6 +872,7 @@ impl Server {
                 max_frames_per_second,
             )),
             peer_input_view: PeerInputView::default(),
+            input_sequence_view: InputSequenceView::default(),
         });
         (delivery_receiver, writer_handoff)
     }
@@ -931,7 +940,7 @@ impl Server {
                 continue;
             };
             let client_id = self.subscriptions[subscription_index].client_id;
-            let (Some(snapshot), Some((notification_queue, held_panes))) = (
+            let (Some(mut snapshot), Some((notification_queue, held_panes))) = (
                 self.build_snapshot(client_id),
                 self.get_session_for_client(client_id).map(|session| {
                     (
@@ -954,6 +963,9 @@ impl Server {
                 .iter()
                 .map(|peer_snapshot| (peer_snapshot.client_id, peer_snapshot.typed_pane_id))
                 .collect();
+            let input_sequence_values = self.subscriptions[subscription_index]
+                .input_sequence_view
+                .apply_to_snapshot(&mut snapshot, current_time);
             let download_offers = self.list_client_download_offers(client_id);
             let pane_listening_ports = self.find_client_pane_listening_ports(client_id);
             if let Some(queued_frame_number) = self.event_bus.try_resync(
@@ -971,7 +983,10 @@ impl Server {
                 frame_subscription
                     .peer_input_view
                     .record_frame_queued(queued_frame_number, peer_typed_pane_ids);
-                self.record_peer_input_frames_taken(subscription_index, current_time);
+                frame_subscription
+                    .input_sequence_view
+                    .record_frame_queued(queued_frame_number, input_sequence_values);
+                self.record_all_frame_values_taken(subscription_index, current_time);
             }
         }
         self.remove_ended_subscriptions();
@@ -1001,6 +1016,7 @@ impl Server {
     /// has its view change cleared. A subscriber the send removed — its
     /// receiver is gone — takes its `subscriptions` entry with it.
     pub fn push_frames(&mut self, current_time: Instant) {
+        self.update_input_sequences(current_time);
         for subscription_index in 0..self.subscriptions.len() {
             let frame_subscription = &self.subscriptions[subscription_index];
             let subscriber_id = frame_subscription.subscriber_id;
@@ -1012,7 +1028,7 @@ impl Server {
             if !is_frame_due || !self.event_bus.can_take_frame(subscriber_id) {
                 continue;
             }
-            let Some(snapshot) = self.build_snapshot(client_id) else {
+            let Some(mut snapshot) = self.build_snapshot(client_id) else {
                 self.subscriptions[subscription_index]
                     .frame_pace
                     .clear_view_change();
@@ -1024,6 +1040,9 @@ impl Server {
                 .iter()
                 .map(|peer_snapshot| (peer_snapshot.client_id, peer_snapshot.typed_pane_id))
                 .collect();
+            let input_sequence_values = self.subscriptions[subscription_index]
+                .input_sequence_view
+                .apply_to_snapshot(&mut snapshot, current_time);
             if let Some(queued_frame_number) = self
                 .event_bus
                 .try_send_frame(subscriber_id, Box::new(snapshot))
@@ -1035,7 +1054,10 @@ impl Server {
                 frame_subscription
                     .peer_input_view
                     .record_frame_queued(queued_frame_number, peer_typed_pane_ids);
-                self.record_peer_input_frames_taken(subscription_index, current_time);
+                frame_subscription
+                    .input_sequence_view
+                    .record_frame_queued(queued_frame_number, input_sequence_values);
+                self.record_all_frame_values_taken(subscription_index, current_time);
             }
         }
         self.remove_ended_subscriptions();
@@ -1571,6 +1593,7 @@ impl Server {
     pub fn announce_quit(&mut self) {
         self.answer_client_actions_at_session_ending(SessionEnding::Quit);
         self.answer_forward_starts_at_session_ending(SessionEnding::Quit);
+        self.answer_viewer_requests_at_session_ending(SessionEnding::Quit);
         if self
             .event_bus
             .get_ending_notice()

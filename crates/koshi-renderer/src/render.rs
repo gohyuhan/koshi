@@ -1196,6 +1196,7 @@ fn is_pane_drawn_alike_except_rows(
         has_selection: _,
         is_waiting,
         scrollback_metadata: _,
+        input_sequences: _,
     } = next_pane_snapshot;
     let is_grid_shape_alike = match (
         &previous_pane_snapshot.terminal_grid_view,

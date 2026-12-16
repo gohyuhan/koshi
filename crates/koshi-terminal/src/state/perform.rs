@@ -982,6 +982,7 @@ impl vte::Perform for TerminalState {
                 }
                 Osc133::Input => {
                     self.shell_integration_state = ShellIntegrationState::Input;
+                    self.push_program_fact(ProgramFact::PromptInput);
                 }
                 Osc133::CommandStart => {
                     if self.shell_integration_state != ShellIntegrationState::Running {

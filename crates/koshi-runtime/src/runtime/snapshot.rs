@@ -362,6 +362,7 @@ impl Server {
             scrollback_metadata: ScrollbackMetadata {
                 retained_line_count: scrollback_state.get_retained_line_count(),
             },
+            input_sequences: None,
         }
     }
 }

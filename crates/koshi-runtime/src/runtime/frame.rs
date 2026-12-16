@@ -346,9 +346,15 @@ fn build_wire_pane(
             }),
         has_selection: pane_snapshot.has_selection,
         is_waiting: pane_snapshot.is_waiting,
-        taken_input_sequence: None,
-        settled_input_sequence: None,
-        prompt_input_sequence: None,
+        taken_input_sequence: pane_snapshot
+            .input_sequences
+            .and_then(|input_sequences| input_sequences.taken_input_sequence),
+        settled_input_sequence: pane_snapshot
+            .input_sequences
+            .and_then(|input_sequences| input_sequences.settled_input_sequence),
+        prompt_input_sequence: pane_snapshot
+            .input_sequences
+            .and_then(|input_sequences| input_sequences.prompt_input_sequence),
     }
 }
 

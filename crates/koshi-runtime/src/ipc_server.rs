@@ -1999,13 +1999,81 @@ fn serve_connection(
                     answer_result,
                 }
             }
-            IpcRequestKind::OpenOnViewer { .. }
-            | IpcRequestKind::ClipboardRead { .. }
-            | IpcRequestKind::FindPaneLink { .. } => build_request_failed_response(
-                request_id,
-                "this session does not handle viewer open, clipboard read, or pane link requests"
-                    .to_owned(),
-            ),
+            IpcRequestKind::OpenOnViewer {
+                pane_id,
+                receiving_client_id,
+                targets,
+                options,
+            } => {
+                let dispatch_response = request_dispatcher_response(
+                    &served_connection.intake,
+                    inbox_sender,
+                    &mut connection,
+                    request_id,
+                    |response_sender| RuntimeEvent::IpcOpenOnViewer {
+                        caller_origin: handshake.get_client_origin(),
+                        pane_id,
+                        receiving_client_id,
+                        targets,
+                        options,
+                        response_sender,
+                    },
+                );
+                let Some(answer_result) = dispatch_response else {
+                    return;
+                };
+                IpcResponse {
+                    request_id,
+                    answer_result,
+                }
+            }
+            IpcRequestKind::ClipboardRead { pane_id } => {
+                let dispatch_response = request_dispatcher_response(
+                    &served_connection.intake,
+                    inbox_sender,
+                    &mut connection,
+                    request_id,
+                    |response_sender| RuntimeEvent::IpcClipboardRead {
+                        caller_origin: handshake.get_client_origin(),
+                        pane_id,
+                        receiving_client_id: None,
+                        response_sender,
+                    },
+                );
+                let Some(answer_result) = dispatch_response else {
+                    return;
+                };
+                IpcResponse {
+                    request_id,
+                    answer_result,
+                }
+            }
+            IpcRequestKind::FindPaneLink {
+                pane_id,
+                line_index,
+                column_index,
+            } => {
+                let dispatch_response = request_dispatcher_response(
+                    &served_connection.intake,
+                    inbox_sender,
+                    &mut connection,
+                    request_id,
+                    |response_sender| RuntimeEvent::IpcFindPaneLink {
+                        caller_origin: handshake.get_client_origin(),
+                        pane_id,
+                        line_index,
+                        column_index,
+                        response_sender,
+                    },
+                );
+                let Some(answer_result) = dispatch_response else {
+                    return;
+                };
+                IpcResponse {
+                    request_id,
+                    answer_result,
+                }
+            }
             IpcRequestKind::ClipboardCopy {
                 pane_id,
                 clipboard_targets,
@@ -2549,20 +2617,27 @@ fn stream_events(
             IpcRequestKind::Paste {
                 pasted_text,
                 painted_input_pane_moved_by_others_count,
-                ..
+                input_sequence,
             } => RuntimeEvent::ClientPaste {
                 client_id,
                 pasted_text,
                 painted_input_pane_moved_by_others_count,
+                input_sequence,
             },
-            IpcRequestKind::Mouse(mouse_actions)
-            | IpcRequestKind::NumberedMouse {
+            IpcRequestKind::Mouse(mouse_actions) => RuntimeEvent::ClientMouse {
+                client_id,
+                request_id: incoming_request.request_id,
+                mouse_actions,
+                input_sequence: None,
+            },
+            IpcRequestKind::NumberedMouse {
                 actions: mouse_actions,
-                ..
+                input_sequence,
             } => RuntimeEvent::ClientMouse {
                 client_id,
                 request_id: incoming_request.request_id,
                 mouse_actions,
+                input_sequence: Some(input_sequence),
             },
             IpcRequestKind::SubmitCommand {
                 command_envelope,
@@ -2633,6 +2708,22 @@ fn stream_events(
                 forward_start_request_id,
                 outcome,
             },
+            IpcRequestKind::OpenOnViewerAnswer {
+                open_on_viewer_request_id,
+                outcome,
+            } => RuntimeEvent::OpenOnViewerAnswer {
+                client_id,
+                open_on_viewer_request_id,
+                outcome,
+            },
+            IpcRequestKind::ClipboardReadAnswer {
+                clipboard_read_request_id,
+                outcome,
+            } => RuntimeEvent::ClipboardReadAnswer {
+                client_id,
+                clipboard_read_request_id,
+                outcome,
+            },
             IpcRequestKind::DeclineDownload {
                 download_id,
                 receive_failure,
@@ -2665,9 +2756,7 @@ fn stream_events(
             IpcRequestKind::Hello { .. }
             | IpcRequestKind::Attach { .. }
             | IpcRequestKind::OpenOnViewer { .. }
-            | IpcRequestKind::OpenOnViewerAnswer { .. }
             | IpcRequestKind::ClipboardRead { .. }
-            | IpcRequestKind::ClipboardReadAnswer { .. }
             | IpcRequestKind::FindPaneLink { .. }
             | IpcRequestKind::Discovery
             | IpcRequestKind::Layout { .. }
