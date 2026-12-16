@@ -886,6 +886,12 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
         RouterRequestKind::EnableRemote,
         RouterRequestKind::ListForwards,
         RouterRequestKind::CloseForward { forward_id: None },
+        RouterRequestKind::OpenSessionFolder {
+            server_reference: String::new(),
+        },
+        RouterRequestKind::CloseSessionFolder {
+            server_reference: String::new(),
+        },
     ]
 }
 
@@ -930,6 +936,10 @@ fn sample_router_results() -> Vec<RouterResult> {
         RouterResult::ForwardsClosed {
             closed_forward_ids: Vec::new(),
         },
+        RouterResult::SessionFolderOpened {
+            mount_path: std::path::PathBuf::new(),
+        },
+        RouterResult::SessionFolderClosed,
         RouterResult::Error(crate::protocol::IpcErrorPayload {
             code: crate::protocol::IpcErrorCode::BadToken,
             message: String::new(),

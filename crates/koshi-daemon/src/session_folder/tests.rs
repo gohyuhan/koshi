@@ -135,6 +135,28 @@ fn serve_fake_desk_connection(
                                 },
                             );
                         }
+                        FileServiceCall::ReadAttributes { path_names } => {
+                            let (entry_name, entry_kind, file_length_bytes, unix_mode) =
+                                match path_names.last() {
+                                    None => (String::new(), FileEntryKind::Directory, 0, 0o755),
+                                    Some(entry_name) => {
+                                        (entry_name.clone(), FileEntryKind::RegularFile, 4, 0o644)
+                                    }
+                                };
+                            let _ = write_file_service_record(
+                                &mut stream_socket,
+                                &FileServiceAnswer::Attributes {
+                                    entry_name,
+                                    attributes: FileServiceAttributes {
+                                        entry_kind,
+                                        file_length_bytes,
+                                        file_version: "version-1".to_string(),
+                                        unix_mode,
+                                        modified_time_unix_ns: 1,
+                                    },
+                                },
+                            );
+                        }
                         FileServiceCall::ReadRange { byte_count, .. } => {
                             call_range_read_count.fetch_add(1, Ordering::SeqCst);
                             let version = call_range_version
@@ -246,12 +268,17 @@ fn spawn_fake_desk(range_version: &str) -> FakeDeskServer {
             match listener.accept() {
                 Ok((socket, _)) => {
                     let _ = socket.set_nonblocking(false);
-                    serve_fake_desk_connection(
-                        socket,
-                        Arc::clone(&server_config),
-                        Arc::clone(&thread_range_read_count),
-                        Arc::clone(&range_version),
-                    );
+                    let connection_server_config = Arc::clone(&server_config);
+                    let connection_range_read_count = Arc::clone(&thread_range_read_count);
+                    let connection_range_version = Arc::clone(&range_version);
+                    std::thread::spawn(move || {
+                        serve_fake_desk_connection(
+                            socket,
+                            connection_server_config,
+                            connection_range_read_count,
+                            connection_range_version,
+                        );
+                    });
                 }
                 Err(accept_error) if accept_error.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -1386,4 +1413,39 @@ fn adjacent_log_records_stream_as_one_four_mib_file_range() {
         assert_eq!(actual_chunk, expected_chunk);
     }
     assert_eq!(source.read(&mut [0]).unwrap(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mounted_session_folder_reads_a_locally_written_file() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-2");
+    let saved_server = make_fake_desk_saved_server(&fake_desk);
+    let folder = Arc::new(
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens"),
+    );
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    store_kept_file_attributes(&folder, "notes.txt", 4, "version-1");
+    let entry_id = folder
+        .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
+        .expect("the id assigns");
+    folder
+        .write_file_range(entry_id, 0, b"WXYZ")
+        .expect("the write lands");
+    folder.sync_file(entry_id).expect("the sync lands");
+    let (watch_record_sender, watch_record_receiver) = std::sync::mpsc::channel();
+    folder.set_watch_record_sender(watch_record_sender);
+    let mount_directory = tempfile::tempdir().expect("the mount folder makes");
+    let mut mounted = crate::session_folder_fuse::mount_session_folder(
+        Arc::clone(&folder),
+        mount_directory.path().to_path_buf(),
+        watch_record_receiver,
+    )
+    .expect("the folder mounts");
+    let read_bytes =
+        std::fs::read(mount_directory.path().join("notes.txt")).expect("the file reads");
+    assert_eq!(read_bytes, b"WXYZ".to_vec());
+    mounted
+        .unmount_with_system_command(false)
+        .expect("the folder unmounts");
 }

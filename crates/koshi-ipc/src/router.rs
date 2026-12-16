@@ -174,6 +174,16 @@ pub enum RouterRequestKind {
         /// The forward to end, or `None` for every forward.
         forward_id: Option<u64>,
     },
+    /// Mount the session folder of one saved server.
+    OpenSessionFolder {
+        /// The saved server, by name or address.
+        server_reference: String,
+    },
+    /// Unmount the session folder of one saved server.
+    CloseSessionFolder {
+        /// The saved server, by name or address.
+        server_reference: String,
+    },
 }
 
 impl RouterRequestKind {
@@ -206,6 +216,8 @@ impl RouterRequestKind {
             RouterRequestKind::EnableRemote => "EnableRemote",
             RouterRequestKind::ListForwards => "ListForwards",
             RouterRequestKind::CloseForward { .. } => "CloseForward",
+            RouterRequestKind::OpenSessionFolder { .. } => "OpenSessionFolder",
+            RouterRequestKind::CloseSessionFolder { .. } => "CloseSessionFolder",
         }
     }
 }
@@ -336,6 +348,13 @@ pub enum RouterResult {
         /// The ids that ended.
         closed_forward_ids: Vec<u64>,
     },
+    /// Answers [`RouterRequestKind::OpenSessionFolder`]: the folder is mounted.
+    SessionFolderOpened {
+        /// Where the session folder is mounted.
+        mount_path: PathBuf,
+    },
+    /// Answers [`RouterRequestKind::CloseSessionFolder`]: the folder is unmounted.
+    SessionFolderClosed,
     /// The request was refused.
     Error(IpcErrorPayload),
 }
@@ -520,6 +539,8 @@ impl WireVariants for RouterRequestKind {
         "EnableRemote",
         "ListForwards",
         "CloseForward",
+        "OpenSessionFolder",
+        "CloseSessionFolder",
     ];
 }
 
@@ -544,6 +565,8 @@ impl WireVariants for RouterResult {
         "RemoteEnabled",
         "ForwardsListed",
         "ForwardsClosed",
+        "SessionFolderOpened",
+        "SessionFolderClosed",
         "Error",
     ];
 }
@@ -562,6 +585,8 @@ impl WireName for RouterResult {
             RouterResult::RemoteEnabled { .. } => "RemoteEnabled",
             RouterResult::ForwardsListed { .. } => "ForwardsListed",
             RouterResult::ForwardsClosed { .. } => "ForwardsClosed",
+            RouterResult::SessionFolderOpened { .. } => "SessionFolderOpened",
+            RouterResult::SessionFolderClosed => "SessionFolderClosed",
             RouterResult::Error(_) => "Error",
         }
     }

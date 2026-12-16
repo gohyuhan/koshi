@@ -856,6 +856,8 @@ struct RemoteState {
     file_service_watch_registry: Arc<crate::file_service::watch::FileServiceWatchRegistry>,
     /// The router-wide file service write context.
     file_service_write_context: Arc<crate::file_service::write::FileServiceWriteContext>,
+    /// The mounted session folders of saved servers.
+    session_folder_service: crate::session_folder_service::SessionFolderService,
 }
 
 impl RemoteState {
@@ -1914,6 +1916,7 @@ pub fn run_router(
             write_journal,
             router_events_sender.clone(),
         ),
+        session_folder_service: crate::session_folder_service::SessionFolderService::default(),
     };
     open_remote_listener(&mut remote_state, &executable_watch, &router_events_sender);
 
@@ -3214,6 +3217,32 @@ fn serve_router_request(
                     build_refused_result(format!("no forward with id {forward_id}"))
                 }
                 _ => RouterResult::ForwardsClosed { closed_forward_ids },
+            }
+        }
+        RouterRequestKind::OpenSessionFolder { server_reference } => {
+            let result = match remote_state.data_directory.as_deref() {
+                Some(data_directory) => remote_state.session_folder_service.open_folder(
+                    data_directory,
+                    config_directory,
+                    &server_reference,
+                ),
+                None => Err("this machine has no data directory".to_string()),
+            };
+            match result {
+                Ok(mount_path) => RouterResult::SessionFolderOpened { mount_path },
+                Err(refusal_message) => build_refused_result(refusal_message),
+            }
+        }
+        RouterRequestKind::CloseSessionFolder { server_reference } => {
+            let result = match remote_state.data_directory.as_deref() {
+                Some(data_directory) => remote_state
+                    .session_folder_service
+                    .close_folder(data_directory, &server_reference),
+                None => Err("this machine has no data directory".to_string()),
+            };
+            match result {
+                Ok(()) => RouterResult::SessionFolderClosed,
+                Err(refusal_message) => build_refused_result(refusal_message),
             }
         }
     };

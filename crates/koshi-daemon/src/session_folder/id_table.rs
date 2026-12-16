@@ -451,6 +451,68 @@ impl IdTable {
         entry_id
     }
 
+    /// Remove `entry_id` from the table and queue its leave line.
+    pub(crate) fn remove_entry_id(&mut self, entry_id: u64) -> bool {
+        if entry_id == ROOT_ENTRY_ID || self.remove_record(entry_id).is_none() {
+            return false;
+        }
+        let leave_line = LeaveLine {
+            left_entry_id: entry_id,
+        };
+        self.pending_append_lines.push(format!(
+            "{}\n",
+            serde_json::to_string(&leave_line).unwrap_or_default()
+        ));
+        true
+    }
+
+    /// Move `entry_id` under `new_parent_entry_id` with `new_entry_name`,
+    /// replacing the record already there. Returns `true` when the record
+    /// exists.
+    pub(crate) fn move_entry_id(
+        &mut self,
+        entry_id: u64,
+        new_parent_entry_id: u64,
+        new_entry_name: &str,
+    ) -> bool {
+        if entry_id == ROOT_ENTRY_ID || !self.record_by_entry_id.contains_key(&entry_id) {
+            return false;
+        }
+        if let Some(replaced_id) = self.find_entry_id(new_parent_entry_id, new_entry_name) {
+            if replaced_id != entry_id {
+                self.remove_entry_id(replaced_id);
+            }
+        }
+        self.remove_record(entry_id);
+        let leave_line = LeaveLine {
+            left_entry_id: entry_id,
+        };
+        self.pending_append_lines.push(format!(
+            "{}\n",
+            serde_json::to_string(&leave_line).unwrap_or_default()
+        ));
+        self.insert_record(entry_id, new_parent_entry_id, new_entry_name);
+        let child_ids: Vec<u64> = self
+            .record_by_entry_id
+            .iter()
+            .filter(|(_, record)| record.parent_entry_id == entry_id)
+            .map(|(child_id, _)| *child_id)
+            .collect();
+        self.child_entry_ids_by_parent_entry_id
+            .insert(entry_id, child_ids.into_iter().collect());
+        let assign_line = AssignLine {
+            entry_id,
+            parent_entry_id: new_parent_entry_id,
+            entry_name: new_entry_name.to_string(),
+        };
+        self.pending_append_lines.push(format!(
+            "{}\n",
+            serde_json::to_string(&assign_line).unwrap_or_default()
+        ));
+        self.touch_entry(entry_id);
+        true
+    }
+
     /// The leaf (never the root) with the smallest use stamp:
     /// the first non-root entry of the stamp index. Touching an
     /// id stamps every ancestor after it, so that entry's id has

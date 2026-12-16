@@ -185,6 +185,35 @@ impl LocalStore {
         Ok(local_file_attributes(&file_entry))
     }
 
+    /// Remove the local file at `path_names` and its files on disk.
+    pub(crate) fn remove(&self, path_names: &[String]) -> Result<(), LocalStoreError> {
+        let _creation_guard = self
+            .creation_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let removed_file = self
+            .files_by_path
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(path_names)
+            .ok_or(LocalStoreError::NotFound)?;
+        let byte_count = removed_file
+            .local_file_state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .byte_count;
+        {
+            let mut total_byte_count = self
+                .total_byte_count
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *total_byte_count = total_byte_count.saturating_sub(byte_count);
+        }
+        let _ = std::fs::remove_file(&removed_file.meta_file_path);
+        std::fs::remove_file(&removed_file.data_file_path)?;
+        Ok(())
+    }
+
     /// The attributes of the local file at `path_names`, when it exists.
     pub(crate) fn lookup(&self, path_names: &[String]) -> Option<FileServiceAttributes> {
         let local_file = self.find_file(path_names)?;
