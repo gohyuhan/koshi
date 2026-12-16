@@ -71,7 +71,7 @@ use koshi_ipc::frame::{
 };
 use koshi_ipc::protocol::{
     ConnectionToken, FiredAction, IpcErrorCode, IpcErrorPayload, IpcResponse, IpcResult,
-    PaintedInputView, ProcessImageId,
+    PaintedInputView, ProcessImageId, ViewerOpenOptions, ViewerOpenTarget,
 };
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame};
 use koshi_ipc::router::{
@@ -10348,6 +10348,58 @@ fn a_painted_frame_that_no_longer_draws_a_captured_pane_sends_its_release() {
             pane_local_cell: Point { column: 1, row: 1 },
         }])),
         "the pass that paints the frame sends the release, with no mouse event"
+    );
+}
+
+#[test]
+fn a_viewer_open_request_without_an_opener_is_refused_with_its_first_target() {
+    let target = ViewerOpenTarget::Url {
+        url: "https://example.com".to_string(),
+    };
+    let (attachment_ending, first_request_kind) = run_attachment_until_first_request(
+        &mut build_test_client(),
+        &mut build_test_screen(),
+        build_session_event_incoming(SessionEvent::OpenOnViewerRequested {
+            open_on_viewer_request_id: 41,
+            pane_id: PaneId::new(),
+            targets: vec![target.clone()],
+            options: ViewerOpenOptions::default(),
+        }),
+    );
+
+    assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
+    assert_eq!(
+        first_request_kind,
+        Ok(IpcRequestKind::OpenOnViewerAnswer {
+            open_on_viewer_request_id: 41,
+            outcome: ViewerOpenOutcome::Refused {
+                failed_target: target,
+                refusal: ViewerOpenRefusal::MissingOpener,
+            },
+        })
+    );
+}
+
+#[test]
+fn a_clipboard_read_request_is_refused_as_not_read() {
+    let (attachment_ending, first_request_kind) = run_attachment_until_first_request(
+        &mut build_test_client(),
+        &mut build_test_screen(),
+        build_session_event_incoming(SessionEvent::ClipboardReadRequested {
+            clipboard_read_request_id: 19,
+            pane_id: PaneId::new(),
+        }),
+    );
+
+    assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
+    assert_eq!(
+        first_request_kind,
+        Ok(IpcRequestKind::ClipboardReadAnswer {
+            clipboard_read_request_id: 19,
+            outcome: ClipboardReadOutcome::Refused {
+                refusal: ClipboardReadRefusal::ReadFailed,
+            },
+        })
     );
 }
 

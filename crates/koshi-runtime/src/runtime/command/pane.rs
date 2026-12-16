@@ -5,6 +5,8 @@
 use super::*;
 use koshi_core::client::compute_client_number;
 use koshi_ipc::protocol::FiredAction;
+use std::num::NonZeroU64;
+use std::time::Instant;
 
 /// The least exit code, read as an unsigned 32-bit number, that is a Windows
 /// NTSTATUS of error severity: `0xC0000000`, whose top two bits, the severity
@@ -2840,6 +2842,7 @@ impl Server {
         command_id: CommandId,
         command_source: &CommandSource,
         command_args: &WriteToPaneArgs,
+        input_sequence: Option<NonZeroU64>,
     ) -> Result<CommandResult, Rejection> {
         let acting_session = self.resolve_acting_session(command_source)?;
         let pane_target = self.resolve_pane_target(
@@ -2865,6 +2868,16 @@ impl Server {
         // mouse action mark the pane for the other clients' frames as input
         // of the issuing client. An empty payload changes none of these.
         if !command_args.pane_input_bytes.is_empty() {
+            if let (CommandSource::Mouse { client_id }, Some(input_sequence)) =
+                (command_source, input_sequence)
+            {
+                self.record_numbered_inputs_taken(
+                    *client_id,
+                    pane_target.pane_id,
+                    [input_sequence],
+                    Instant::now(),
+                );
+            }
             if let CommandSource::KeyBinding { client_id } | CommandSource::Mouse { client_id } =
                 command_source
             {

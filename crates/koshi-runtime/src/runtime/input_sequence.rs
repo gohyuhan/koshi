@@ -388,19 +388,17 @@ fn prune_settled_input_history(
     else {
         return;
     };
-    let mut latest_before_cutoff: Option<SettledInputTake> = None;
-    let mut retained_inputs = VecDeque::new();
-    while let Some(settled_input) = pane_sequence_state.settled_inputs.pop_front() {
-        if settled_input.taken_at < history_cutoff {
-            latest_before_cutoff = Some(settled_input);
-        } else {
-            retained_inputs.push_back(settled_input);
-        }
-    }
+    let latest_before_cutoff = pane_sequence_state
+        .settled_inputs
+        .iter()
+        .rfind(|settled_input| settled_input.taken_at < history_cutoff)
+        .copied();
+    pane_sequence_state
+        .settled_inputs
+        .retain(|settled_input| settled_input.taken_at >= history_cutoff);
     if let Some(settled_input) = latest_before_cutoff {
-        retained_inputs.push_front(settled_input);
+        pane_sequence_state.settled_inputs.push_front(settled_input);
     }
-    pane_sequence_state.settled_inputs = retained_inputs;
 }
 
 impl crate::server::Server {
@@ -483,6 +481,7 @@ impl crate::server::Server {
                     .frame_pace
                     .mark_view_changed();
             }
+            self.record_all_frame_values_taken(subscription_index, current_time);
         }
     }
 

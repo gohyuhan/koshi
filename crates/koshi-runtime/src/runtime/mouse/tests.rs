@@ -13,6 +13,7 @@ use koshi_core::event::{Event, PaneCreated, RejectReason};
 use koshi_test_support::fixtures::build_new_pane_args;
 
 use std::num::NonZeroU16;
+use std::num::NonZeroU64;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,7 +29,7 @@ use koshi_config::layer::{PartialKoshiConfig, PartialMouseConfig};
 use koshi_config::types::WheelScroll;
 use koshi_core::command::{
     ClosePaneArgs, FocusTabArgs, GridPosition, MoveFloatingPaneArgs, NewPaneArgs, NewPanePlacement,
-    NewTabArgs, Selection, SelectionKind, TabTarget,
+    NewTabArgs, Selection, SelectionKind, TabTarget, WriteToPaneArgs,
 };
 use koshi_core::geometry::{
     Direction, FloatingPaneDimension, FloatingPaneSize, PaneArea, Point, Rect, Size,
@@ -38,7 +39,7 @@ use koshi_core::key::BindingModifierFlags;
 use koshi_core::mouse::{MouseButton, MouseInput, MouseKind, ScrollDirection};
 use koshi_layout::mode::LayoutMode;
 use koshi_pty::error::PtyError;
-use koshi_renderer::snapshot::{CommittedRegions, Delivery, ViewerChrome};
+use koshi_renderer::snapshot::{CommittedRegions, Delivery, PaneInputSequences, ViewerChrome};
 use koshi_renderer::{compute_clamped_pane_cell_to_grid, resolve_hit_region, HitRegion};
 use koshi_test_support::fake_pty::FakePtyBackend;
 
@@ -2808,6 +2809,55 @@ fn list_mouse_answers(mouse_event_queue: &DeliveryReceiver) -> Vec<(u64, Vec<Mou
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn a_mouse_write_command_records_its_input_sequence_for_the_frame() {
+    let (mut server, fake_pty_backend, client_id, mouse_event_queue) =
+        build_server_with_mouse_event_queue();
+    let pane_id = get_only_pane_id(&server);
+    let input_sequence = NonZeroU64::new(11).expect("nonzero");
+
+    server.run_client_mouse_with_input_sequence(
+        client_id,
+        12,
+        vec![WireMouseAction::Command(Box::new(Command::WriteToPane(
+            WriteToPaneArgs {
+                pane_id: Some(pane_id),
+                pane_input_bytes: b"mouse".to_vec(),
+            },
+        )))],
+        Some(input_sequence),
+    );
+
+    assert_eq!(
+        fake_pty_backend
+            .list_pane_write_bytes(pane_id)
+            .expect("writes")
+            .concat(),
+        b"mouse".to_vec()
+    );
+    server.push_frames(Instant::now());
+    let frame = mouse_event_queue
+        .try_iter()
+        .find_map(|delivery| match delivery {
+            Delivery::Frame(frame) => Some(frame),
+            _ => None,
+        })
+        .expect("frame");
+    let input_sequences = frame
+        .pane_snapshots
+        .iter()
+        .find(|pane| pane.pane_id == pane_id)
+        .and_then(|pane| pane.input_sequences);
+    assert_eq!(
+        input_sequences,
+        Some(PaneInputSequences {
+            taken_input_sequence: Some(input_sequence),
+            settled_input_sequence: None,
+            prompt_input_sequence: None,
+        })
+    );
 }
 
 #[test]

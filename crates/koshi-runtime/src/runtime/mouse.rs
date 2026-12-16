@@ -78,13 +78,14 @@ impl Server {
         client_id: ClientId,
         command_id: CommandId,
         mouse_command: Command,
+        input_sequence: Option<NonZeroU64>,
     ) -> (CommandResult, Option<u16>) {
         let mouse_command_envelope = CommandEnvelope::from_parts(
             command_id,
             CommandSource::from_mouse(client_id),
             mouse_command,
         );
-        self.dispatch_reporting_moved_cells(mouse_command_envelope)
+        self.dispatch_reporting_moved_cells(mouse_command_envelope, input_sequence)
     }
 
     /// Dispatch `mouse_command` as [`Self::dispatch_mouse_command`] does. A
@@ -96,9 +97,10 @@ impl Server {
         client_id: ClientId,
         command_id: CommandId,
         mouse_command: Command,
+        input_sequence: Option<NonZeroU64>,
     ) {
         if let (CommandResult::Rejected { reason, help, .. }, _) =
-            self.dispatch_mouse_command(client_id, command_id, mouse_command)
+            self.dispatch_mouse_command(client_id, command_id, mouse_command, input_sequence)
         {
             self.send_command_rejection(client_id, command_id, None, reason, help);
         }
@@ -111,6 +113,7 @@ impl Server {
             client_id,
             CommandId::new(),
             Command::Visual(visual_command),
+            None,
         );
     }
 
@@ -162,7 +165,7 @@ impl Server {
             resize_amount_cells: resize_cell_count,
         });
         let (_, moved_cell_count) =
-            self.dispatch_mouse_command(client_id, CommandId::new(), resize_command);
+            self.dispatch_mouse_command(client_id, CommandId::new(), resize_command, None);
         if let Some(moved_cell_count) = moved_cell_count {
             return moved_cell_count;
         }
@@ -639,6 +642,7 @@ impl Server {
                         client_id,
                         CommandId::new(),
                         *mouse_command,
+                        input_sequence,
                     );
                 }
                 WireMouseAction::MoveFloatingPane {
@@ -649,6 +653,7 @@ impl Server {
                         client_id,
                         command_id,
                         Command::MoveFloatingPane(command_args),
+                        input_sequence,
                     );
                 }
             }

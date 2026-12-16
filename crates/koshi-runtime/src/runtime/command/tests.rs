@@ -3696,7 +3696,7 @@ fn a_host_paste_lands_whole_in_the_focused_pane() {
         ..
     } = build_resize_fixture();
 
-    runtime.handle_host_paste(client_id, "ls\ttmp\ncat");
+    runtime.handle_host_paste_with_input_sequence(client_id, "ls\ttmp\ncat", None);
     let input_write_batches = fake_pty_backend
         .list_pane_write_bytes(split_pane_id)
         .expect("pane writes");
@@ -3723,7 +3723,7 @@ fn a_host_paste_wraps_in_bracketed_markers_when_the_pane_turned_them_on() {
         Instant::now(),
     );
 
-    runtime.handle_host_paste(client_id, "ok");
+    runtime.handle_host_paste_with_input_sequence(client_id, "ok", None);
     let input_write_batches = fake_pty_backend
         .list_pane_write_bytes(split_pane_id)
         .expect("pane writes");
@@ -3744,7 +3744,7 @@ fn a_host_paste_clears_the_highlight_in_the_pasted_pane() {
     let client = runtime.get_client_mut(client_id).expect("client");
     client.set_selection(split_pane_id, build_test_selection());
 
-    runtime.handle_host_paste(client_id, "x");
+    runtime.handle_host_paste_with_input_sequence(client_id, "x", None);
     assert_eq!(
         runtime
             .get_client_mut(client_id)
@@ -12580,7 +12580,7 @@ fn a_vertical_resize_past_the_minimum_stops_there_and_names_up_and_the_bottom_bo
         }),
     );
     let (command_result, moved_cell_count) =
-        runtime.dispatch_reporting_moved_cells(command_envelope);
+        runtime.dispatch_reporting_moved_cells(command_envelope, None);
     assert_eq!(
         get_command_outcome(&command_result),
         Ok(vec!["LayoutChanged", "PtyResized", "PtyResized"])
@@ -12774,7 +12774,7 @@ fn dispatch_reporting_moved_cells_hands_back_the_cells_the_border_moved() {
             }),
         );
         let (command_result, moved_cell_count) =
-            runtime.dispatch_reporting_moved_cells(command_envelope);
+            runtime.dispatch_reporting_moved_cells(command_envelope, None);
         assert_eq!(
             get_command_outcome(&command_result),
             Ok(vec!["LayoutChanged", "PtyResized"])
@@ -12792,7 +12792,7 @@ fn dispatch_reporting_moved_cells_hands_back_the_cells_the_border_moved() {
         }),
     );
     let (command_result, moved_cell_count) =
-        runtime.dispatch_reporting_moved_cells(command_envelope);
+        runtime.dispatch_reporting_moved_cells(command_envelope, None);
     let expected_help =
         format!("{split_pane_id} cannot grow left here; the pane next to it has no room to give");
     assert_eq!(

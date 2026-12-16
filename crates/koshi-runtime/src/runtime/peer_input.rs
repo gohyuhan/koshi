@@ -250,7 +250,7 @@ impl Server {
     ///
     /// Five paths call it, each once the pane took the bytes: keystrokes
     /// ([`Server::handle_key_inputs`]), pasted text
-    /// ([`Server::handle_host_paste`]), a `core:write-to-pane` write from a key
+    /// ([`Server::handle_host_paste_with_input_sequence`]), a `core:write-to-pane` write from a key
     /// binding or a mouse action of `client_id`, a forwarded mouse report
     /// ([`Server::forward_mouse_to_pane_with_input_sequence`]), and
     /// alternate-scroll arrows
@@ -293,7 +293,7 @@ impl Server {
     ///
     /// Three paths call it, each once the pane took the bytes: keystrokes
     /// ([`Server::handle_key_inputs`]), pasted text
-    /// ([`Server::handle_host_paste`]), and a `core:write-to-pane` write from
+    /// ([`Server::handle_host_paste_with_input_sequence`]), and a `core:write-to-pane` write from
     /// a key binding or a mouse binding of `client_id`.
     ///
     /// Example: Alice types `make` in pane 3, then Bob turns the wheel over
