@@ -91,6 +91,5 @@ pub mod transfer;
 pub mod transport;
 /// Socket-address trust checks and stale-socket reclaim.
 pub mod validate;
-/// Bounded control and data frames for session viewer-socket streams.
 /// Reading a message whose variant this build may not have.
 pub mod wire;

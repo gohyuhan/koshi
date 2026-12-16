@@ -23,6 +23,10 @@ use koshi_renderer::snapshot::{PaneInputSequences, RenderSnapshot};
 /// Time a pane must hold an input before a frame's settled number names it.
 pub(crate) const INPUT_SEQUENCE_SETTLE_DURATION: Duration = Duration::from_millis(50);
 
+/// Time after an input's take during which a held prompt fact can still name it.
+pub(crate) const INPUT_SEQUENCE_PROMPT_HISTORY_DURATION: Duration =
+    koshi_terminal::engine::SYNCHRONIZED_OUTPUT_TIMEOUT_DURATION;
+
 /// Numbers a subscriber sent that the pane took, with their take times, and
 /// frames queued but not yet taken by the subscriber's writing thread.
 #[derive(Debug, Default)]
@@ -35,7 +39,7 @@ pub(crate) struct InputSequenceView {
 #[derive(Debug, Default)]
 struct PaneInputSequenceState {
     unsettled_inputs: VecDeque<UnsettledInputTake>,
-    settled: Option<SettledInputTake>,
+    settled_inputs: VecDeque<SettledInputTake>,
     reported_settled_input_sequence: Option<NonZeroU64>,
     pending_prompt: Option<PendingPromptInputSequence>,
 }
@@ -82,23 +86,26 @@ impl InputSequenceView {
         taken_at: Instant,
     ) {
         self.has_numbered_input = true;
-        let state = self.pane_by_id.entry(pane_id).or_default();
-        let newest_recorded = state
+        let pane_sequence_state = self.pane_by_id.entry(pane_id).or_default();
+        let newest_recorded = pane_sequence_state
             .unsettled_inputs
             .back()
             .map(|unsettled_input| unsettled_input.input_sequence)
             .or_else(|| {
-                state
-                    .settled
+                pane_sequence_state
+                    .settled_inputs
+                    .back()
                     .map(|settled_input| settled_input.input_sequence)
             });
         if newest_recorded.is_some_and(|newest_recorded| input_sequence <= newest_recorded) {
             return;
         }
-        state.unsettled_inputs.push_back(UnsettledInputTake {
-            input_sequence,
-            taken_at,
-        });
+        pane_sequence_state
+            .unsettled_inputs
+            .push_back(UnsettledInputTake {
+                input_sequence,
+                taken_at,
+            });
     }
 
     /// Record that the shell entered its prompt after output read at
@@ -108,13 +115,16 @@ impl InputSequenceView {
         if !self.has_numbered_input {
             return false;
         }
-        let Some(state) = self.pane_by_id.get_mut(&pane_id) else {
+        let Some(pane_sequence_state) = self.pane_by_id.get_mut(&pane_id) else {
             return false;
         };
-        let settled_candidate = state.settled.and_then(|settled_input| {
-            (settled_input.taken_at <= prompt_read_at).then_some(settled_input.input_sequence)
-        });
-        let unsettled_candidate = state
+        let settled_candidate = pane_sequence_state
+            .settled_inputs
+            .iter()
+            .rev()
+            .find(|settled_input| settled_input.taken_at <= prompt_read_at)
+            .map(|settled_input| settled_input.input_sequence);
+        let unsettled_candidate = pane_sequence_state
             .unsettled_inputs
             .iter()
             .rev()
@@ -123,7 +133,7 @@ impl InputSequenceView {
         let Some(prompt_input_sequence) = unsettled_candidate.or(settled_candidate) else {
             return false;
         };
-        state.pending_prompt = Some(PendingPromptInputSequence {
+        pane_sequence_state.pending_prompt = Some(PendingPromptInputSequence {
             input_sequence: prompt_input_sequence,
             queued_frame_number: None,
         });
@@ -150,33 +160,46 @@ impl InputSequenceView {
             return false;
         }
         let mut has_changed = false;
-        for state in self.pane_by_id.values_mut() {
-            let settled_before = state.settled.map(|settled| settled.input_sequence);
-            while state
+        for pane_sequence_state in self.pane_by_id.values_mut() {
+            let settled_before = pane_sequence_state
+                .settled_inputs
+                .back()
+                .map(|settled_input| settled_input.input_sequence);
+            while pane_sequence_state
                 .unsettled_inputs
                 .front()
                 .is_some_and(|unsettled_input| {
                     unsettled_input.taken_at + INPUT_SEQUENCE_SETTLE_DURATION <= current_time
                 })
             {
-                let unsettled_input = state
+                let unsettled_input = pane_sequence_state
                     .unsettled_inputs
                     .pop_front()
                     .expect("front input exists");
-                state.settled = Some(SettledInputTake {
-                    input_sequence: unsettled_input.input_sequence,
-                    taken_at: unsettled_input.taken_at,
-                });
+                pane_sequence_state
+                    .settled_inputs
+                    .push_back(SettledInputTake {
+                        input_sequence: unsettled_input.input_sequence,
+                        taken_at: unsettled_input.taken_at,
+                    });
             }
-            let settled_changed =
-                state.settled.map(|settled| settled.input_sequence) != settled_before;
+            let settled_changed = pane_sequence_state
+                .settled_inputs
+                .back()
+                .map(|settled_input| settled_input.input_sequence)
+                != settled_before;
             if settled_changed
-                && state.settled.is_some_and(|settled| {
-                    state.reported_settled_input_sequence != Some(settled.input_sequence)
-                })
+                && pane_sequence_state
+                    .settled_inputs
+                    .back()
+                    .is_some_and(|settled_input| {
+                        pane_sequence_state.reported_settled_input_sequence
+                            != Some(settled_input.input_sequence)
+                    })
             {
                 has_changed = true;
             }
+            prune_settled_input_history(pane_sequence_state, current_time);
         }
         has_changed
     }
@@ -194,38 +217,38 @@ impl InputSequenceView {
             .min()
     }
 
-    /// Write this subscriber's numbers into every shown pane snapshot at
-    /// `current_time`, and return the per-pane values the built frame carries.
-    /// A frame with no value carries no pane input sequence object.
+    /// Write this subscriber's numbers into every shown pane snapshot and
+    /// return the per-pane values the built frame carries. A frame with no
+    /// value carries no pane input sequence object.
     pub(crate) fn apply_to_snapshot(
         &self,
         snapshot: &mut RenderSnapshot,
-        current_time: Instant,
     ) -> Vec<(PaneId, PaneInputSequenceValue)> {
         let mut frame_values = Vec::new();
         for pane_snapshot in &mut snapshot.pane_snapshots {
-            let Some(state) = self.pane_by_id.get(&pane_snapshot.pane_id) else {
+            let Some(pane_sequence_state) = self.pane_by_id.get(&pane_snapshot.pane_id) else {
                 pane_snapshot.input_sequences = None;
                 continue;
             };
-            let newest_unsettled = state
+            let newest_unsettled = pane_sequence_state
                 .unsettled_inputs
                 .back()
                 .map(|unsettled_input| unsettled_input.input_sequence);
             let taken_input_sequence = newest_unsettled;
-            let settled_input_sequence = if !state.unsettled_inputs.is_empty() {
-                state.settled.map(|settled| settled.input_sequence)
-            } else if let Some(settled) = state.settled {
-                (state.reported_settled_input_sequence != Some(settled.input_sequence))
-                    .then_some(settled.input_sequence)
+            let settled_input_sequence = if !pane_sequence_state.unsettled_inputs.is_empty() {
+                pane_sequence_state
+                    .settled_inputs
+                    .back()
+                    .map(|settled_input| settled_input.input_sequence)
+            } else if let Some(settled_input) = pane_sequence_state.settled_inputs.back() {
+                (pane_sequence_state.reported_settled_input_sequence
+                    != Some(settled_input.input_sequence))
+                .then_some(settled_input.input_sequence)
             } else {
                 None
             };
-            let prompt_input_sequence = state
-                .pending_prompt
-                .as_ref()
-                .filter(|pending_prompt| pending_prompt.queued_frame_number.is_none())
-                .map(|pending_prompt| pending_prompt.input_sequence);
+            let prompt_input_sequence =
+                self.prompt_input_sequence_for_next_frame(pane_sequence_state);
             if taken_input_sequence.is_none()
                 && settled_input_sequence.is_none()
                 && prompt_input_sequence.is_none()
@@ -247,8 +270,23 @@ impl InputSequenceView {
                 },
             ));
         }
-        let _ = current_time;
         frame_values
+    }
+
+    fn prompt_input_sequence_for_next_frame(
+        &self,
+        pane_sequence_state: &PaneInputSequenceState,
+    ) -> Option<NonZeroU64> {
+        pane_sequence_state
+            .pending_prompt
+            .as_ref()
+            .filter(|pending_prompt| {
+                pending_prompt.queued_frame_number.is_none()
+                    || self.queued_frames.back().is_some_and(|queued_frame| {
+                        pending_prompt.queued_frame_number == Some(queued_frame.frame_number)
+                    })
+            })
+            .map(|pending_prompt| pending_prompt.input_sequence)
     }
 
     /// Record that a frame built from `pane_values` was queued as
@@ -260,20 +298,23 @@ impl InputSequenceView {
         pane_values: Vec<(PaneId, PaneInputSequenceValue)>,
     ) {
         let mut needs_take_acknowledgment = false;
-        for (pane_id, value) in &pane_values {
-            let Some(state) = self.pane_by_id.get_mut(pane_id) else {
+        for (pane_id, pane_sequence_value) in &pane_values {
+            let Some(pane_sequence_state) = self.pane_by_id.get_mut(pane_id) else {
                 continue;
             };
-            if let (Some(prompt_input_sequence), Some(pending_prompt)) =
-                (value.prompt_input_sequence, state.pending_prompt.as_mut())
-            {
+            if let (Some(prompt_input_sequence), Some(pending_prompt)) = (
+                pane_sequence_value.prompt_input_sequence,
+                pane_sequence_state.pending_prompt.as_mut(),
+            ) {
                 if pending_prompt.input_sequence == prompt_input_sequence
                     && pending_prompt.queued_frame_number.is_none()
                 {
                     pending_prompt.queued_frame_number = Some(frame_number);
                 }
             }
-            if value.settled_input_sequence.is_some() || value.prompt_input_sequence.is_some() {
+            if pane_sequence_value.settled_input_sequence.is_some()
+                || pane_sequence_value.prompt_input_sequence.is_some()
+            {
                 needs_take_acknowledgment = true;
             }
         }
@@ -308,32 +349,58 @@ impl InputSequenceView {
                 break;
             }
             let queued_frame = self.queued_frames.pop_front().expect("front frame exists");
-            for (pane_id, value) in queued_frame.pane_values {
-                let Some(state) = self.pane_by_id.get_mut(&pane_id) else {
+            for (pane_id, pane_sequence_value) in queued_frame.pane_values {
+                let Some(pane_sequence_state) = self.pane_by_id.get_mut(&pane_id) else {
                     continue;
                 };
-                if let Some(settled_input_sequence) = value.settled_input_sequence {
-                    let is_newer_reported = state
+                if let Some(settled_input_sequence) = pane_sequence_value.settled_input_sequence {
+                    let is_newer_reported = pane_sequence_state
                         .reported_settled_input_sequence
                         .is_none_or(|reported| settled_input_sequence > reported);
                     if is_newer_reported {
-                        state.reported_settled_input_sequence = Some(settled_input_sequence);
+                        pane_sequence_state.reported_settled_input_sequence =
+                            Some(settled_input_sequence);
                     }
                 }
-                if let Some(prompt_input_sequence) = value.prompt_input_sequence {
-                    let is_same_pending_prompt =
-                        state.pending_prompt.as_ref().is_some_and(|pending_prompt| {
+                if let Some(prompt_input_sequence) = pane_sequence_value.prompt_input_sequence {
+                    let is_same_pending_prompt = pane_sequence_state
+                        .pending_prompt
+                        .as_ref()
+                        .is_some_and(|pending_prompt| {
                             pending_prompt.input_sequence == prompt_input_sequence
                                 && pending_prompt.queued_frame_number
                                     == Some(queued_frame.frame_number)
                         });
                     if is_same_pending_prompt {
-                        state.pending_prompt = None;
+                        pane_sequence_state.pending_prompt = None;
                     }
                 }
             }
         }
     }
+}
+
+fn prune_settled_input_history(
+    pane_sequence_state: &mut PaneInputSequenceState,
+    current_time: Instant,
+) {
+    let Some(history_cutoff) = current_time.checked_sub(INPUT_SEQUENCE_PROMPT_HISTORY_DURATION)
+    else {
+        return;
+    };
+    let mut latest_before_cutoff: Option<SettledInputTake> = None;
+    let mut retained_inputs = VecDeque::new();
+    while let Some(settled_input) = pane_sequence_state.settled_inputs.pop_front() {
+        if settled_input.taken_at < history_cutoff {
+            latest_before_cutoff = Some(settled_input);
+        } else {
+            retained_inputs.push_back(settled_input);
+        }
+    }
+    if let Some(settled_input) = latest_before_cutoff {
+        retained_inputs.push_front(settled_input);
+    }
+    pane_sequence_state.settled_inputs = retained_inputs;
 }
 
 impl crate::server::Server {

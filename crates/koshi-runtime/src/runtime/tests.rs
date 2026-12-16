@@ -113,12 +113,13 @@ pub(crate) fn apply_mouse_actions(
                 modifier_flags,
                 pane_local_cell,
             } => {
-                server.forward_mouse_to_pane(
+                server.forward_mouse_to_pane_with_input_sequence(
                     client_id,
                     pane_id,
                     mouse_kind,
                     modifier_flags,
                     pane_local_cell,
+                    None,
                 );
             }
             MouseAction::AlternateScrollArrows {
@@ -126,11 +127,12 @@ pub(crate) fn apply_mouse_actions(
                 is_scrolling_up,
                 arrow_count,
             } => {
-                server.write_alternate_scroll_arrows(
+                server.write_alternate_scroll_arrows_with_input_sequence(
                     client_id,
                     pane_id,
                     is_scrolling_up,
                     arrow_count,
+                    None,
                 );
             }
             MouseAction::Resize {

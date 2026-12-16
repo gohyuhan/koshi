@@ -8,10 +8,10 @@
 //!
 //! - [`scroll_pane_view`](Server::scroll_pane_view) moves a client's scrollback
 //!   view of one pane;
-//! - [`forward_mouse_to_pane`](Server::forward_mouse_to_pane) hands an event to
+//! - [`forward_mouse_to_pane_with_input_sequence`](Server::forward_mouse_to_pane_with_input_sequence) hands an event to
 //!   the program in one pane as a mouse report, and records which buttons that
 //!   program holds pressed;
-//! - [`write_alternate_scroll_arrows`](Server::write_alternate_scroll_arrows) sends cursor
+//! - [`write_alternate_scroll_arrows_with_input_sequence`](Server::write_alternate_scroll_arrows_with_input_sequence) sends cursor
 //!   arrows for the alternate-scroll translation of a wheel tick;
 //! - [`drag_resize`](Server::drag_resize) moves one pane border up to a number
 //!   of cells and reports how many cells it moved.
@@ -24,13 +24,13 @@
 //!
 //! A floating pane move the viewer drew ahead of the session arrives as a
 //! command under the id the viewer chose
-//! ([`run_client_mouse`](Server::run_client_mouse)).
+//! ([`run_client_mouse_with_input_sequence`](Server::run_client_mouse_with_input_sequence)).
 //!
 //! Focus and every selection change arrive as ordinary commands through
 //! [`Server::submit_command`], validated like any command typed at the CLI.
 //!
 //! An out-of-process viewer sends a whole round of these at once, which
-//! [`run_client_mouse`](Server::run_client_mouse) runs in order and answers.
+//! [`run_client_mouse_with_input_sequence`](Server::run_client_mouse_with_input_sequence) runs in order and answers.
 //!
 //! **Each call re-reads the live state it needs at the moment it acts**: the
 //! pane's mouse mode, its active screen and its minimum size are taken as they
@@ -287,26 +287,9 @@ impl Server {
     /// (`Server::record_client_input_in_pane`), and drops this client's
     /// highlight in that pane. A wheel tick leaves the highlight standing. A
     /// report the pane refuses leaves the highlight standing.
-    pub fn forward_mouse_to_pane(
-        &mut self,
-        client_id: ClientId,
-        pane_id: PaneId,
-        mouse_kind: MouseKind,
-        modifier_flags: BindingModifierFlags,
-        pane_local_cell: Point,
-    ) {
-        self.forward_mouse_to_pane_with_input_sequence(
-            client_id,
-            pane_id,
-            mouse_kind,
-            modifier_flags,
-            pane_local_cell,
-            None,
-        );
-    }
-
-    /// Forward one mouse gesture with the client's one-based input number.
-    pub(crate) fn forward_mouse_to_pane_with_input_sequence(
+    ///
+    /// `input_sequence` is the client's one-based number for this gesture.
+    pub fn forward_mouse_to_pane_with_input_sequence(
         &mut self,
         client_id: ClientId,
         pane_id: PaneId,
@@ -428,7 +411,7 @@ impl Server {
 
     /// Write the mouse report for a `mouse_kind` event with `modifier_flags`
     /// held at `pane_local_cell` to the program in `pane_id`, reading the
-    /// pane's mode as [`forward_mouse_to_pane`](Self::forward_mouse_to_pane)
+    /// pane's mode as [`forward_mouse_to_pane_with_input_sequence`](Self::forward_mouse_to_pane_with_input_sequence)
     /// states. Returns whether the pane took the bytes: `false` for a pane that
     /// is gone, a mode that does not report `mouse_kind`, or a refused write.
     fn write_mouse_report(
@@ -496,24 +479,9 @@ impl Server {
     ///
     /// An `arrow_count` of `0` writes nothing, and so does one whose bytes
     /// would pass [`MAX_QUEUED_PANE_INPUT_BYTE_COUNT`].
-    pub fn write_alternate_scroll_arrows(
-        &mut self,
-        client_id: ClientId,
-        pane_id: PaneId,
-        is_scrolling_up: bool,
-        arrow_count: usize,
-    ) {
-        self.write_alternate_scroll_arrows_with_input_sequence(
-            client_id,
-            pane_id,
-            is_scrolling_up,
-            arrow_count,
-            None,
-        );
-    }
-
-    /// Write alternate-scroll arrows with the client's one-based input number.
-    pub(crate) fn write_alternate_scroll_arrows_with_input_sequence(
+    ///
+    /// `input_sequence` is the client's one-based number for this wheel tick.
+    pub fn write_alternate_scroll_arrows_with_input_sequence(
         &mut self,
         client_id: ClientId,
         pane_id: PaneId,
@@ -590,17 +558,9 @@ impl Server {
     /// rejects does the same under the new command id it ran under. A border
     /// move the session refuses sends no `CommandRejected`: its entry names
     /// `0` applied cells.
-    pub fn run_client_mouse(
-        &mut self,
-        client_id: ClientId,
-        request_id: u64,
-        mouse_actions: Vec<WireMouseAction>,
-    ) {
-        self.run_client_mouse_with_input_sequence(client_id, request_id, mouse_actions, None);
-    }
-
-    /// Run one mouse round with the client's one-based input number.
-    pub(crate) fn run_client_mouse_with_input_sequence(
+    ///
+    /// `input_sequence` is the client's one-based number for this round.
+    pub fn run_client_mouse_with_input_sequence(
         &mut self,
         client_id: ClientId,
         request_id: u64,

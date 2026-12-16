@@ -289,7 +289,7 @@ pub struct Server {
     pub(crate) placement_preview_by_client_id: HashMap<ClientId, ClientPlacementPreview>,
     /// Every mouse button whose press the session wrote to a pane's program
     /// and whose release it has not written, in the order the presses were
-    /// written. [`forward_mouse_to_pane`](Self::forward_mouse_to_pane) adds and
+    /// written. [`forward_mouse_to_pane_with_input_sequence`](Self::forward_mouse_to_pane_with_input_sequence) adds and
     /// ends entries. Removing a client's record releases that client's entries,
     /// and [`carry_out`](Self::carry_out) releases every entry. Removing a pane
     /// ends its entries with no release written. Nothing in it is carried
@@ -965,7 +965,7 @@ impl Server {
                 .collect();
             let input_sequence_values = self.subscriptions[subscription_index]
                 .input_sequence_view
-                .apply_to_snapshot(&mut snapshot, current_time);
+                .apply_to_snapshot(&mut snapshot);
             let download_offers = self.list_client_download_offers(client_id);
             let pane_listening_ports = self.find_client_pane_listening_ports(client_id);
             if let Some(queued_frame_number) = self.event_bus.try_resync(
@@ -1042,7 +1042,7 @@ impl Server {
                 .collect();
             let input_sequence_values = self.subscriptions[subscription_index]
                 .input_sequence_view
-                .apply_to_snapshot(&mut snapshot, current_time);
+                .apply_to_snapshot(&mut snapshot);
             if let Some(queued_frame_number) = self
                 .event_bus
                 .try_send_frame(subscriber_id, Box::new(snapshot))
@@ -1549,9 +1549,9 @@ impl Server {
 
     /// Tell every attached client that this session is replacing its own
     /// process image, so each one waits for it and attaches again, and return
-    /// once every one of them holds that frame. A viewer action request that
-    /// waits for an answer keeps waiting: the client's writing thread writes
-    /// each queued request ahead of this frame.
+    /// once every one of them holds that frame. A viewer open or clipboard
+    /// request that waits for an answer keeps waiting: the client writes each
+    /// queued request ahead of this frame.
     ///
     /// [`Event::Restarting`] is the stream's last frame for the clients that
     /// receive it, the same way [`Event::Quit`] is. Publishing it raises the
@@ -1593,7 +1593,7 @@ impl Server {
     pub fn announce_quit(&mut self) {
         self.answer_client_actions_at_session_ending(SessionEnding::Quit);
         self.answer_forward_starts_at_session_ending(SessionEnding::Quit);
-        self.answer_viewer_requests_at_session_ending(SessionEnding::Quit);
+        self.answer_viewer_requests_at_session_ending();
         if self
             .event_bus
             .get_ending_notice()

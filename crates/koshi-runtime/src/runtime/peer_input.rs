@@ -252,8 +252,9 @@ impl Server {
     /// ([`Server::handle_key_inputs`]), pasted text
     /// ([`Server::handle_host_paste`]), a `core:write-to-pane` write from a key
     /// binding or a mouse action of `client_id`, a forwarded mouse report
-    /// ([`Server::forward_mouse_to_pane`]), and alternate-scroll arrows
-    /// ([`Server::write_alternate_scroll_arrows`]).
+    /// ([`Server::forward_mouse_to_pane_with_input_sequence`]), and
+    /// alternate-scroll arrows
+    /// ([`Server::write_alternate_scroll_arrows_with_input_sequence`]).
     ///
     /// Example: Alice's newest queued frame names no pane for Bob, whose
     /// floating pane tray is open, and Bob's `ls` reaches pane 3: Alice's

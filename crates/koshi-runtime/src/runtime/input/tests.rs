@@ -3135,12 +3135,13 @@ fn keys_and_paste_set_the_last_typist_and_mouse_input_does_not() {
         SystemTime::UNIX_EPOCH,
         Instant::now(),
     );
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         alice_client_id,
         pane_id,
         MouseKind::Press(MouseButton::Left),
         BindingModifierFlags::NONE,
         Point { column: 0, row: 0 },
+        None,
     );
     assert_eq!(
         server.last_typist_client_id_by_pane_id.get(&pane_id),
@@ -3153,7 +3154,13 @@ fn keys_and_paste_set_the_last_typist_and_mouse_input_does_not() {
         SystemTime::UNIX_EPOCH,
         Instant::now(),
     );
-    server.write_alternate_scroll_arrows(alice_client_id, pane_id, true, 1);
+    server.write_alternate_scroll_arrows_with_input_sequence(
+        alice_client_id,
+        pane_id,
+        true,
+        1,
+        None,
+    );
     assert_eq!(
         server.last_typist_client_id_by_pane_id.get(&pane_id),
         Some(&bob_client_id)

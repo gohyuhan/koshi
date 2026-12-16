@@ -370,8 +370,10 @@ impl Server {
             .open_on_viewer_by_request_id
             .entry(open_on_viewer_request_id)
         {
-            btree_map::Entry::Occupied(entry) if entry.get().client_id == client_id => {
-                entry.remove()
+            btree_map::Entry::Occupied(waiting_request_entry)
+                if waiting_request_entry.get().client_id == client_id =>
+            {
+                waiting_request_entry.remove()
             }
             _ => return,
         };
@@ -391,8 +393,10 @@ impl Server {
             .clipboard_read_by_request_id
             .entry(clipboard_read_request_id)
         {
-            btree_map::Entry::Occupied(entry) if entry.get().client_id == client_id => {
-                entry.remove()
+            btree_map::Entry::Occupied(waiting_request_entry)
+                if waiting_request_entry.get().client_id == client_id =>
+            {
+                waiting_request_entry.remove()
             }
             _ => return,
         };
@@ -431,10 +435,10 @@ impl Server {
         }
     }
 
-    pub(crate) fn answer_viewer_requests_at_session_ending(
-        &mut self,
-        _session_ending: SessionEnding,
-    ) {
+    /// Refuse every waiting viewer open and clipboard request with
+    /// [`ViewerOpenRefusal::ReceivingTerminalDisconnected`] or
+    /// [`ClipboardReadRefusal::ReceivingTerminalDisconnected`].
+    pub fn answer_viewer_requests_at_session_ending(&mut self) {
         let open_requests: Vec<WaitingOpenOnViewer> = self
             .waiting_viewer_requests
             .open_on_viewer_by_request_id

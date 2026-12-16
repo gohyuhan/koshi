@@ -3379,12 +3379,13 @@ fn one_pass_counts_the_recent_input_marks_of_every_frame_the_writing_thread_took
     let _ = server
         .event_bus
         .publish(&build_test_placement_event(TabId::new()));
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         *bob_client_id,
         left_pane_id,
         MouseKind::Press(MouseButton::Left),
         BindingModifierFlags::NONE,
         Point { column: 0, row: 0 },
+        None,
     );
     let left_mark_frame_time = right_mark_frame_time + DEFAULT_FRAME_INTERVAL_DURATION;
     server.push_due_frames(left_mark_frame_time);
@@ -3448,12 +3449,13 @@ fn a_pass_that_counts_a_taken_frame_asks_to_hear_of_the_take_of_the_next_waiting
     let _ = server
         .event_bus
         .publish(&build_test_placement_event(destination_tab_id));
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         *bob_client_id,
         left_pane_id,
         MouseKind::Press(MouseButton::Left),
         BindingModifierFlags::NONE,
         Point { column: 0, row: 0 },
+        None,
     );
     let left_mark_frame_time = right_mark_frame_time + DEFAULT_FRAME_INTERVAL_DURATION;
     server.push_due_frames(left_mark_frame_time);
@@ -3692,12 +3694,13 @@ fn a_mouse_report_into_another_pane_shows_in_the_other_clients_next_frame() {
     server.push_due_frames(first_frame_time);
     let _ = take_queued_frames(&alice_delivery_receiver);
 
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         bob_client_id,
         left_pane_id,
         MouseKind::Press(MouseButton::Left),
         BindingModifierFlags::NONE,
         Point { column: 0, row: 0 },
+        None,
     );
     server.push_due_frames(first_frame_time + DEFAULT_FRAME_INTERVAL_DURATION);
 
@@ -3737,7 +3740,13 @@ fn alternate_scroll_arrows_into_another_pane_show_in_the_other_clients_next_fram
     server.push_due_frames(first_frame_time);
     let _ = take_queued_frames(&alice_delivery_receiver);
 
-    server.write_alternate_scroll_arrows(bob_client_id, left_pane_id, true, 1);
+    server.write_alternate_scroll_arrows_with_input_sequence(
+        bob_client_id,
+        left_pane_id,
+        true,
+        1,
+        None,
+    );
     server.push_due_frames(first_frame_time + DEFAULT_FRAME_INTERVAL_DURATION);
 
     assert_eq!(

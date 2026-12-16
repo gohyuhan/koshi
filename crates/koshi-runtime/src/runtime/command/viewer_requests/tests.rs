@@ -251,6 +251,70 @@ fn clipboard_read_refuses_without_whole_machine_grant_and_answers_consenting_rem
 }
 
 #[test]
+fn answer_viewer_requests_at_session_ending_answers_open_and_clipboard() {
+    let (mut runtime, _client_id, pane_id, _delivery_receiver) =
+        build_remote_viewer_runtime(true, true);
+    let (open_response_sender, open_response_receiver) = mpsc::channel();
+    runtime.open_on_viewer_on_receiving_client(
+        ClientOrigin::Local { is_same_user: true },
+        pane_id,
+        None,
+        vec![target_url("https://example.com")],
+        ViewerOpenOptions::default(),
+        open_response_sender,
+    );
+    let (clipboard_response_sender, clipboard_response_receiver) = mpsc::channel();
+    runtime.read_clipboard_on_receiving_client(
+        ClientOrigin::Local { is_same_user: true },
+        pane_id,
+        None,
+        clipboard_response_sender,
+    );
+    runtime.answer_viewer_requests_at_session_ending();
+    assert_eq!(
+        expect_result(&open_response_receiver),
+        IpcResult::ViewerOpenResult(ViewerOpenOutcome::Refused {
+            failed_target: target_url("https://example.com"),
+            refusal: ViewerOpenRefusal::ReceivingTerminalDisconnected,
+        })
+    );
+    assert_eq!(
+        expect_result(&clipboard_response_receiver),
+        IpcResult::ClipboardRead(ClipboardReadOutcome::Refused {
+            refusal: ClipboardReadRefusal::ReceivingTerminalDisconnected,
+        })
+    );
+}
+
+#[test]
+fn a_viewer_request_waiting_when_the_session_tells_clients_it_restarts_keeps_waiting() {
+    let (mut runtime, client_id, pane_id, _delivery_receiver) =
+        build_remote_viewer_runtime(true, true);
+    let (response_sender, response_receiver) = mpsc::channel();
+    runtime.read_clipboard_on_receiving_client(
+        ClientOrigin::Local { is_same_user: true },
+        pane_id,
+        None,
+        response_sender,
+    );
+    runtime.announce_restarting();
+    assert!(response_receiver.try_recv().is_err());
+    runtime.answer_clipboard_read(
+        client_id,
+        0,
+        ClipboardReadOutcome::Text {
+            clipboard_text: "sample".to_owned(),
+        },
+    );
+    assert_eq!(
+        expect_result(&response_receiver),
+        IpcResult::ClipboardRead(ClipboardReadOutcome::Text {
+            clipboard_text: "sample".to_owned(),
+        })
+    );
+}
+
+#[test]
 fn find_pane_link_for_a_missing_pane_is_no_link() {
     let (runtime, _fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
     assert_eq!(
