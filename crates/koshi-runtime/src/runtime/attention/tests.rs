@@ -406,6 +406,7 @@ fn build_enter_press() -> KeyInput {
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags: KeyModifierFlags::NONE,
+        input_sequence: None,
     }
 }
 
@@ -1350,13 +1351,16 @@ fn a_key_a_paste_a_mouse_report_or_a_bound_write_into_the_waiting_pane_clears_it
             0 => fixture
                 .server
                 .handle_key_inputs(bob_client_id, &[build_enter_press()]),
-            1 => fixture.server.handle_host_paste(bob_client_id, "ls"),
-            2 => fixture.server.forward_mouse_to_pane(
+            1 => fixture
+                .server
+                .handle_host_paste_with_input_sequence(bob_client_id, "ls", None),
+            2 => fixture.server.forward_mouse_to_pane_with_input_sequence(
                 bob_client_id,
                 build_pane_id,
                 MouseKind::Press(MouseButton::Left),
                 BindingModifierFlags::NONE,
                 Point { column: 0, row: 0 },
+                None,
             ),
             _ => fixture.dispatch_command(
                 CommandSource::from_key_binding(bob_client_id),

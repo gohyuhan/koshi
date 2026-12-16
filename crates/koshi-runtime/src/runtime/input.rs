@@ -11,7 +11,7 @@
 //! belongs to no attached viewer and is dropped before this module sees it.
 //!
 //! Text the outer terminal pastes routes here too
-//! ([`Server::handle_host_paste`]): input for the same pane, delivered as one
+//! (`Server::handle_host_paste_with_input_sequence`): input for the same pane, delivered as one
 //! block, and no character of it fires a binding.
 //!
 //! **A chord becomes bytes here, not at the viewer.** Which bytes a pane
@@ -40,6 +40,9 @@
 //! its viewer's screen still shows, plus `1` when that frame's typed pane is
 //! not the pane that takes the input (`Server::subscribe`).
 
+use std::num::NonZeroU64;
+use std::time::Instant;
+
 use crate::server::Server;
 use koshi_core::ids::{ClientId, PaneId};
 use koshi_core::key::KeyInput;
@@ -52,7 +55,7 @@ impl Server {
     /// output.
     ///
     /// Three paths call it: keystrokes ([`Server::handle_key_inputs`]), pasted
-    /// text ([`Server::handle_host_paste`]), and a `core:write-to-pane` write.
+    /// text ([`Server::handle_host_paste_with_input_sequence`]), and a `core:write-to-pane` write.
     /// A forwarded mouse report drops the highlight itself and does not call
     /// this.
     pub(crate) fn handle_input_reached_pane(&mut self, client_id: ClientId, pane_id: PaneId) {
@@ -97,7 +100,14 @@ impl Server {
     /// other clients' frames (`Server::record_client_input_in_pane`), clears
     /// the client's highlight in that pane and returns the client's view to
     /// live output.
-    pub fn handle_host_paste(&mut self, client_id: ClientId, pasted_text: &str) {
+    /// Handle one paste with the client's one-based input number, when the
+    /// viewer numbered it.
+    pub(crate) fn handle_host_paste_with_input_sequence(
+        &mut self,
+        client_id: ClientId,
+        pasted_text: &str,
+        input_sequence: Option<NonZeroU64>,
+    ) {
         if pasted_text.is_empty() {
             return;
         }
@@ -130,7 +140,11 @@ impl Server {
             .write_pane_input(pane_id, &paste_output_bytes)
             .is_ok()
         {
+            let taken_at = Instant::now();
             self.record_client_input_in_pane(client_id, pane_id);
+            if let Some(input_sequence) = input_sequence {
+                self.record_numbered_inputs_taken(client_id, pane_id, [input_sequence], taken_at);
+            }
             self.record_pane_typist(client_id, pane_id);
             self.handle_input_reached_pane(client_id, pane_id);
         }
@@ -241,13 +255,21 @@ impl Server {
                 )
             });
         let mut encoded_key_input_bytes = Vec::new();
+        let mut taken_input_sequences = Vec::new();
         for key_input in key_inputs {
-            encoded_key_input_bytes.extend(encode_key_input(
+            let encoded_key_bytes = encode_key_input(
                 key_input,
                 keyboard_flags,
                 is_application_cursor_keys_enabled,
                 self.config.terminal.extended_keys_mode,
-            ));
+            );
+            if encoded_key_bytes.is_empty() {
+                continue;
+            }
+            encoded_key_input_bytes.extend(encoded_key_bytes);
+            if let Some(input_sequence) = key_input.input_sequence {
+                taken_input_sequences.push(input_sequence);
+            }
         }
         if encoded_key_input_bytes.is_empty() {
             return;
@@ -257,7 +279,16 @@ impl Server {
             .write_pane_input(pane_id, &encoded_key_input_bytes)
             .is_ok()
         {
+            let taken_at = Instant::now();
             self.record_client_input_in_pane(client_id, pane_id);
+            if !taken_input_sequences.is_empty() {
+                self.record_numbered_inputs_taken(
+                    client_id,
+                    pane_id,
+                    taken_input_sequences,
+                    taken_at,
+                );
+            }
             self.record_pane_typist(client_id, pane_id);
             self.handle_input_reached_pane(client_id, pane_id);
         }

@@ -247,6 +247,7 @@ fn a_client_key_that_no_chord_can_name_writes_nothing_to_that_clients_focused_pa
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags: KeyModifierFlags::SHIFT,
+        input_sequence: None,
     };
 
     let control_flow = server.handle_runtime_event(RuntimeEvent::ClientKeyboard {
@@ -273,6 +274,7 @@ fn a_client_paste_is_written_to_that_clients_focused_pane() {
         client_id,
         pasted_text: String::from("hello\nworld"),
         painted_input_pane_moved_by_others_count: 0,
+        input_sequence: None,
     });
 
     // A fresh pane has bracketed paste off: the text reaches it unwrapped,
@@ -310,6 +312,7 @@ fn a_key_no_attached_viewer_resolved_is_dropped_instead_of_written() {
             base_layout_key: None,
             associated_text: String::new(),
             modifier_flags: KeyModifierFlags::NONE,
+            input_sequence: None,
         },
     });
 
@@ -882,6 +885,7 @@ fn a_clients_own_input_lets_its_next_frame_go_at_once_and_a_command_from_outside
             client_id,
             pasted_text: String::from("a"),
             painted_input_pane_moved_by_others_count: 0,
+            input_sequence: None,
         });
     assert_eq!(paste_waits, own_input_waits);
     let mouse_round_waits =
@@ -889,6 +893,7 @@ fn a_clients_own_input_lets_its_next_frame_go_at_once_and_a_command_from_outside
             client_id,
             request_id: 1,
             mouse_actions: Vec::new(),
+            input_sequence: None,
         });
     assert_eq!(mouse_round_waits, own_input_waits);
     let keybinding_command_waits = list_frame_waits_after_input_event(|client_id, _| {
@@ -1976,6 +1981,7 @@ fn a_key_and_a_paste_typed_before_their_pane_exited_are_dropped() {
         client_id,
         pasted_text: String::from("ls\n"),
         painted_input_pane_moved_by_others_count: 0,
+        input_sequence: None,
     });
 
     assert_eq!(
@@ -2971,6 +2977,8 @@ fn a_key_or_a_paste_a_viewer_sends_in_a_local_input_mode_reaches_the_pane_and_sh
                     client_id: *bob_client_id,
                     pasted_text: String::from("ls"),
                     painted_input_pane_moved_by_others_count: 0,
+
+                    input_sequence: None,
                 },
                 b"ls".to_vec(),
             )
@@ -3371,12 +3379,13 @@ fn one_pass_counts_the_recent_input_marks_of_every_frame_the_writing_thread_took
     let _ = server
         .event_bus
         .publish(&build_test_placement_event(TabId::new()));
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         *bob_client_id,
         left_pane_id,
         MouseKind::Press(MouseButton::Left),
         BindingModifierFlags::NONE,
         Point { column: 0, row: 0 },
+        None,
     );
     let left_mark_frame_time = right_mark_frame_time + DEFAULT_FRAME_INTERVAL_DURATION;
     server.push_due_frames(left_mark_frame_time);
@@ -3440,12 +3449,13 @@ fn a_pass_that_counts_a_taken_frame_asks_to_hear_of_the_take_of_the_next_waiting
     let _ = server
         .event_bus
         .publish(&build_test_placement_event(destination_tab_id));
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         *bob_client_id,
         left_pane_id,
         MouseKind::Press(MouseButton::Left),
         BindingModifierFlags::NONE,
         Point { column: 0, row: 0 },
+        None,
     );
     let left_mark_frame_time = right_mark_frame_time + DEFAULT_FRAME_INTERVAL_DURATION;
     server.push_due_frames(left_mark_frame_time);
@@ -3684,12 +3694,13 @@ fn a_mouse_report_into_another_pane_shows_in_the_other_clients_next_frame() {
     server.push_due_frames(first_frame_time);
     let _ = take_queued_frames(&alice_delivery_receiver);
 
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         bob_client_id,
         left_pane_id,
         MouseKind::Press(MouseButton::Left),
         BindingModifierFlags::NONE,
         Point { column: 0, row: 0 },
+        None,
     );
     server.push_due_frames(first_frame_time + DEFAULT_FRAME_INTERVAL_DURATION);
 
@@ -3729,7 +3740,13 @@ fn alternate_scroll_arrows_into_another_pane_show_in_the_other_clients_next_fram
     server.push_due_frames(first_frame_time);
     let _ = take_queued_frames(&alice_delivery_receiver);
 
-    server.write_alternate_scroll_arrows(bob_client_id, left_pane_id, true, 1);
+    server.write_alternate_scroll_arrows_with_input_sequence(
+        bob_client_id,
+        left_pane_id,
+        true,
+        1,
+        None,
+    );
     server.push_due_frames(first_frame_time + DEFAULT_FRAME_INTERVAL_DURATION);
 
     assert_eq!(

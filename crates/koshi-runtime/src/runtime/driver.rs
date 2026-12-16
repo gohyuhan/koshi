@@ -89,12 +89,18 @@ impl Server {
             let port_scan_wakeup = self
                 .find_next_port_scan_deadline()
                 .map(|scan_deadline| scan_deadline.saturating_duration_since(wait_start_time));
+            let clipboard_read_wakeup =
+                self.find_earliest_clipboard_read_deadline()
+                    .map(|clipboard_read_deadline| {
+                        clipboard_read_deadline.saturating_duration_since(wait_start_time)
+                    });
             let next_wakeup = [
                 self.compute_next_render_wakeup(wait_start_time),
                 client_action_answer_wakeup,
                 download_offer_rebind_wakeup,
                 download_offer_return_wakeup,
                 port_scan_wakeup,
+                clipboard_read_wakeup,
             ]
             .into_iter()
             .flatten()
@@ -126,6 +132,7 @@ impl Server {
         let pass_end_time = Instant::now();
         self.run_due_port_detection_scan(pass_end_time);
         self.answer_overdue_client_actions(pass_end_time);
+        self.answer_overdue_clipboard_reads(pass_end_time);
         self.withdraw_unbound_download_offers(pass_end_time);
         self.end_unreturned_client_offers(SystemTime::now());
         self.push_due_frames(pass_end_time);
@@ -222,9 +229,15 @@ impl Server {
                 client_id,
                 request_id,
                 mouse_actions,
+                input_sequence,
             } => {
                 self.allow_client_frame_now(client_id);
-                self.run_client_mouse(client_id, request_id, mouse_actions);
+                self.run_client_mouse_with_input_sequence(
+                    client_id,
+                    request_id,
+                    mouse_actions,
+                    input_sequence,
+                );
             }
             // `koshi actions run` asks one attached client to run a
             // viewer-local action; the caller waits for that client's answer.
@@ -266,6 +279,53 @@ impl Server {
                 forward_start_request_id,
                 outcome,
             } => self.answer_forward_start(client_id, forward_start_request_id, outcome),
+            RuntimeEvent::IpcOpenOnViewer {
+                caller_origin,
+                pane_id,
+                receiving_client_id,
+                targets,
+                options,
+                response_sender,
+            } => self.open_on_viewer_on_receiving_client(
+                caller_origin,
+                pane_id,
+                receiving_client_id,
+                targets,
+                options,
+                response_sender,
+            ),
+            RuntimeEvent::OpenOnViewerAnswer {
+                client_id,
+                open_on_viewer_request_id,
+                outcome,
+            } => self.answer_open_on_viewer(client_id, open_on_viewer_request_id, outcome),
+            RuntimeEvent::IpcClipboardRead {
+                caller_origin,
+                pane_id,
+                receiving_client_id,
+                response_sender,
+            } => self.read_clipboard_on_receiving_client(
+                caller_origin,
+                pane_id,
+                receiving_client_id,
+                response_sender,
+            ),
+            RuntimeEvent::ClipboardReadAnswer {
+                client_id,
+                clipboard_read_request_id,
+                outcome,
+            } => self.answer_clipboard_read(client_id, clipboard_read_request_id, outcome),
+            RuntimeEvent::IpcFindPaneLink {
+                caller_origin,
+                pane_id,
+                line_index,
+                column_index,
+                response_sender,
+            } => {
+                let _ = response_sender.send(koshi_ipc::protocol::IpcResult::PaneLink(
+                    self.find_pane_link(caller_origin, pane_id, line_index, column_index),
+                ));
+            }
             RuntimeEvent::ListeningPortScanFinished { scan_result } => {
                 self.handle_port_scan_finished(scan_result)
             }
@@ -333,10 +393,15 @@ impl Server {
                 client_id,
                 pasted_text,
                 painted_input_pane_moved_by_others_count,
+                input_sequence,
             } => {
                 self.allow_client_frame_now(client_id);
                 if !self.drop_stale_input(client_id, painted_input_pane_moved_by_others_count) {
-                    self.handle_host_paste(client_id, &pasted_text);
+                    self.handle_host_paste_with_input_sequence(
+                        client_id,
+                        &pasted_text,
+                        input_sequence,
+                    );
                 }
             }
             RuntimeEvent::ClientDetached {
@@ -694,11 +759,22 @@ impl Server {
             })
             .min()
             .map(|mark_expiry| mark_expiry.saturating_duration_since(current_time));
+        let input_sequence_wakeup = self
+            .subscriptions
+            .iter()
+            .filter_map(|frame_subscription| {
+                frame_subscription
+                    .input_sequence_view
+                    .find_next_settlement_deadline()
+            })
+            .min()
+            .map(|settlement_deadline| settlement_deadline.saturating_duration_since(current_time));
         [
             frame_wakeup,
             synchronized_output_wakeup,
             animation_wakeup,
             peer_input_mark_wakeup,
+            input_sequence_wakeup,
         ]
         .into_iter()
         .flatten()
@@ -830,6 +906,7 @@ impl Server {
         self.advance_due_pane_renders(current_time);
         self.mark_changed_views();
         self.update_peer_input_marks(current_time);
+        self.update_input_sequences(current_time);
         self.resync_lagged(current_time);
         self.push_frames(current_time);
     }

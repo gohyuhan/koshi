@@ -301,6 +301,7 @@ fn build_content_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
             retained_line_count: 500,
         },
         is_waiting: false,
+        input_sequences: None,
     }
 }
 

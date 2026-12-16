@@ -71,7 +71,7 @@ use koshi_ipc::frame::{
 };
 use koshi_ipc::protocol::{
     ConnectionToken, FiredAction, IpcErrorCode, IpcErrorPayload, IpcResponse, IpcResult,
-    PaintedInputView, ProcessImageId,
+    PaintedInputView, ProcessImageId, ViewerOpenOptions, ViewerOpenTarget,
 };
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame};
 use koshi_ipc::router::{
@@ -6401,6 +6401,7 @@ fn a_key_no_binding_can_name_goes_up_the_connection_whole() {
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags: KeyModifierFlags::SHIFT,
+        input_sequence: None,
     };
 
     process_runtime_input(
@@ -6446,6 +6447,7 @@ fn a_text_only_event_goes_up_the_connection_whole() {
         base_layout_key: None,
         associated_text: "é".to_string(),
         modifier_flags: KeyModifierFlags::NONE,
+        input_sequence: None,
     };
 
     process_runtime_input(
@@ -6745,6 +6747,7 @@ fn a_paste_goes_up_the_connection_as_the_text_the_terminal_delivered() {
             request_kind: IpcRequestKind::Paste {
                 pasted_text: String::from("hello\nworld"),
                 painted_input_pane_moved_by_others_count: 0,
+                input_sequence: None,
             },
         },
         "the block crosses whole, line break and all"
@@ -6814,6 +6817,7 @@ fn a_typed_key_and_a_paste_go_up_tagged_with_the_painted_move_count() {
             IpcRequestKind::Paste {
                 pasted_text: String::from("ls"),
                 painted_input_pane_moved_by_others_count: 3,
+                input_sequence: None,
             },
         ]
     );
@@ -6925,6 +6929,7 @@ fn build_text_only_key_input(key_event_kind: KeyEventKind) -> KeyInput {
         base_layout_key: None,
         associated_text: "é".to_string(),
         modifier_flags: KeyModifierFlags::NONE,
+        input_sequence: None,
     }
 }
 
@@ -7397,6 +7402,7 @@ fn build_native_image_snapshot() -> RenderSnapshot {
                 retained_line_count: 0,
             },
             is_waiting: false,
+            input_sequences: None,
         }],
         client_snapshot: ClientSnapshot {
             client_id: ClientId::new(),
@@ -8939,6 +8945,7 @@ fn placement_presentation_describes_both_swap_destinations() {
             retained_line_count: 0,
         },
         is_waiting: false,
+        input_sequences: None,
     };
     render_snapshot.pane_snapshots = vec![
         build_pane_snapshot(source_pane_id, "/home/user/project"),
@@ -10084,6 +10091,7 @@ fn attachment_skips_a_redraw_after_paste_when_viewer_paint_is_unchanged() {
             IpcRequestKind::Paste {
                 pasted_text: String::from("viewer input"),
                 painted_input_pane_moved_by_others_count: 0,
+                input_sequence: None,
             }
         );
         producer_sender
@@ -10340,6 +10348,58 @@ fn a_painted_frame_that_no_longer_draws_a_captured_pane_sends_its_release() {
             pane_local_cell: Point { column: 1, row: 1 },
         }])),
         "the pass that paints the frame sends the release, with no mouse event"
+    );
+}
+
+#[test]
+fn a_viewer_open_request_without_an_opener_is_refused_with_its_first_target() {
+    let target = ViewerOpenTarget::Url {
+        url: "https://example.com".to_string(),
+    };
+    let (attachment_ending, first_request_kind) = run_attachment_until_first_request(
+        &mut build_test_client(),
+        &mut build_test_screen(),
+        build_session_event_incoming(SessionEvent::OpenOnViewerRequested {
+            open_on_viewer_request_id: 41,
+            pane_id: PaneId::new(),
+            targets: vec![target.clone()],
+            options: ViewerOpenOptions::default(),
+        }),
+    );
+
+    assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
+    assert_eq!(
+        first_request_kind,
+        Ok(IpcRequestKind::OpenOnViewerAnswer {
+            open_on_viewer_request_id: 41,
+            outcome: ViewerOpenOutcome::Refused {
+                failed_target: target,
+                refusal: ViewerOpenRefusal::MissingOpener,
+            },
+        })
+    );
+}
+
+#[test]
+fn a_clipboard_read_request_is_refused_as_not_read() {
+    let (attachment_ending, first_request_kind) = run_attachment_until_first_request(
+        &mut build_test_client(),
+        &mut build_test_screen(),
+        build_session_event_incoming(SessionEvent::ClipboardReadRequested {
+            clipboard_read_request_id: 19,
+            pane_id: PaneId::new(),
+        }),
+    );
+
+    assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
+    assert_eq!(
+        first_request_kind,
+        Ok(IpcRequestKind::ClipboardReadAnswer {
+            clipboard_read_request_id: 19,
+            outcome: ClipboardReadOutcome::Refused {
+                refusal: ClipboardReadRefusal::ReadFailed,
+            },
+        })
     );
 }
 
@@ -11798,6 +11858,7 @@ fn held_inputs_go_up_in_the_order_they_were_typed_each_with_the_tag_of_its_read(
         IpcRequestKind::Paste {
             pasted_text: String::from("pasted"),
             painted_input_pane_moved_by_others_count: 4,
+            input_sequence: None,
         }
     );
 }
@@ -15732,6 +15793,7 @@ fn a_paste_read_after_the_ambiguity_deadline_goes_up_after_the_binding_the_deadl
         IpcRequestKind::Paste {
             pasted_text: String::from("typed"),
             painted_input_pane_moved_by_others_count: 0,
+            input_sequence: None,
         }
     );
     assert_eq!(client.get_pending_key_sequence(), None);
@@ -16930,6 +16992,7 @@ fn a_paste_in_a_read_goes_up_between_the_keys_before_and_after_it() {
             IpcRequestKind::Paste {
                 pasted_text: String::from("pasted"),
                 painted_input_pane_moved_by_others_count: 0,
+                input_sequence: None,
             },
             IpcRequestKind::Keyboard {
                 key_inputs: build_key_inputs_for_text("b"),

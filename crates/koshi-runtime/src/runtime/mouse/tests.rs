@@ -13,6 +13,7 @@ use koshi_core::event::{Event, PaneCreated, RejectReason};
 use koshi_test_support::fixtures::build_new_pane_args;
 
 use std::num::NonZeroU16;
+use std::num::NonZeroU64;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,7 +29,7 @@ use koshi_config::layer::{PartialKoshiConfig, PartialMouseConfig};
 use koshi_config::types::WheelScroll;
 use koshi_core::command::{
     ClosePaneArgs, FocusTabArgs, GridPosition, MoveFloatingPaneArgs, NewPaneArgs, NewPanePlacement,
-    NewTabArgs, Selection, SelectionKind, TabTarget,
+    NewTabArgs, Selection, SelectionKind, TabTarget, WriteToPaneArgs,
 };
 use koshi_core::geometry::{
     Direction, FloatingPaneDimension, FloatingPaneSize, PaneArea, Point, Rect, Size,
@@ -38,7 +39,7 @@ use koshi_core::key::BindingModifierFlags;
 use koshi_core::mouse::{MouseButton, MouseInput, MouseKind, ScrollDirection};
 use koshi_layout::mode::LayoutMode;
 use koshi_pty::error::PtyError;
-use koshi_renderer::snapshot::{CommittedRegions, Delivery, ViewerChrome};
+use koshi_renderer::snapshot::{CommittedRegions, Delivery, PaneInputSequences, ViewerChrome};
 use koshi_renderer::{compute_clamped_pane_cell_to_grid, resolve_hit_region, HitRegion};
 use koshi_test_support::fake_pty::FakePtyBackend;
 
@@ -1332,12 +1333,13 @@ fn a_forwarded_press_is_written_only_to_a_pane_that_asked_for_the_mouse() {
         column: pane_column - 1,
         row: pane_row - 1,
     };
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         client_id,
         pane_id,
         MouseKind::Press(MouseButton::Left),
         BindingModifierFlags::NONE,
         pane_local_cell,
+        None,
     );
     assert_eq!(
         fake_pty_backend
@@ -1354,12 +1356,13 @@ fn a_forwarded_press_is_written_only_to_a_pane_that_asked_for_the_mouse() {
         SystemTime::UNIX_EPOCH,
         Instant::now(),
     );
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         client_id,
         pane_id,
         MouseKind::Press(MouseButton::Left),
         BindingModifierFlags::NONE,
         pane_local_cell,
+        None,
     );
     assert_eq!(
         fake_pty_backend
@@ -1371,12 +1374,13 @@ fn a_forwarded_press_is_written_only_to_a_pane_that_asked_for_the_mouse() {
 
     // The pane refuses the bytes: nothing is recorded.
     fake_pty_backend.fail_writes_on(pane_id, PtyError::UnknownPane { pane_id });
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         client_id,
         pane_id,
         MouseKind::Press(MouseButton::Left),
         BindingModifierFlags::NONE,
         pane_local_cell,
+        None,
     );
     assert_eq!(
         fake_pty_backend
@@ -2233,12 +2237,13 @@ fn a_forwarded_wheel_is_dropped_when_the_program_turned_the_mouse_off() {
         SystemTime::UNIX_EPOCH,
         Instant::now(),
     );
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         client_id,
         pane_id,
         MouseKind::Scroll(ScrollDirection::Up),
         BindingModifierFlags::NONE,
         Point { column: 0, row: 0 },
+        None,
     );
 
     assert_eq!(
@@ -2283,7 +2288,7 @@ fn alternate_scroll_arrows_follow_the_cursor_key_mode_at_the_moment_they_are_wri
 
     // The program switches to application cursor keys before the write.
     server.handle_pty_output(pane_id, b"\x1b[?1h", SystemTime::UNIX_EPOCH, Instant::now());
-    server.write_alternate_scroll_arrows(client_id, pane_id, true, 3);
+    server.write_alternate_scroll_arrows_with_input_sequence(client_id, pane_id, true, 3, None);
 
     assert_eq!(
         fake_pty_backend
@@ -2333,7 +2338,7 @@ fn arrow_keys_are_dropped_when_the_pane_left_the_alternate_screen_before_the_wri
         SystemTime::UNIX_EPOCH,
         Instant::now(),
     );
-    server.write_alternate_scroll_arrows(client_id, pane_id, true, 3);
+    server.write_alternate_scroll_arrows_with_input_sequence(client_id, pane_id, true, 3, None);
 
     assert_eq!(
         fake_pty_backend
@@ -2353,14 +2358,21 @@ fn the_mouse_write_methods_do_nothing_for_a_pane_that_is_gone() {
     let missing_pane_id = PaneId::new();
 
     let view_top_row_index = server.scroll_pane_view(client_id, missing_pane_id, true, 3);
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         client_id,
         missing_pane_id,
         MouseKind::Scroll(ScrollDirection::Up),
         BindingModifierFlags::NONE,
         Point { column: 5, row: 5 },
+        None,
     );
-    server.write_alternate_scroll_arrows(client_id, missing_pane_id, true, 3);
+    server.write_alternate_scroll_arrows_with_input_sequence(
+        client_id,
+        missing_pane_id,
+        true,
+        3,
+        None,
+    );
     let applied_cell_count = server.drag_resize(client_id, missing_pane_id, Direction::Right, 1, 3);
 
     assert_eq!(
@@ -2393,7 +2405,8 @@ fn the_mouse_write_methods_do_nothing_for_a_pane_that_is_gone() {
 
 #[test]
 fn a_zero_line_notch_sends_no_arrow_keys() {
-    // `mouse.scroll_lines 0` reaches `write_alternate_scroll_arrows` as a count
+    // `mouse.scroll_lines 0` reaches
+    // `write_alternate_scroll_arrows_with_input_sequence` as a count
     // of zero.
     let (mut server, fake_pty_backend, client_id) = build_runtime_with_fake_pty_backend();
     let pane_id = get_only_pane_id(&server);
@@ -2404,7 +2417,7 @@ fn a_zero_line_notch_sends_no_arrow_keys() {
         Instant::now(),
     );
 
-    server.write_alternate_scroll_arrows(client_id, pane_id, true, 0);
+    server.write_alternate_scroll_arrows_with_input_sequence(client_id, pane_id, true, 0, None);
 
     assert_eq!(
         fake_pty_backend
@@ -2429,14 +2442,21 @@ fn arrows_whose_bytes_would_pass_the_pane_input_limit_write_nothing() {
         Instant::now(),
     );
 
-    server.write_alternate_scroll_arrows(client_id, pane_id, true, usize::MAX);
-    server.write_alternate_scroll_arrows(
+    server.write_alternate_scroll_arrows_with_input_sequence(
+        client_id,
+        pane_id,
+        true,
+        usize::MAX,
+        None,
+    );
+    server.write_alternate_scroll_arrows_with_input_sequence(
         client_id,
         pane_id,
         true,
         MAX_QUEUED_PANE_INPUT_BYTE_COUNT / 3 + 1,
+        None,
     );
-    server.write_alternate_scroll_arrows(client_id, pane_id, false, 768);
+    server.write_alternate_scroll_arrows_with_input_sequence(client_id, pane_id, false, 768, None);
 
     assert_eq!(
         fake_pty_backend
@@ -2458,7 +2478,7 @@ fn a_one_line_notch_sends_one_arrow() {
         Instant::now(),
     );
 
-    server.write_alternate_scroll_arrows(client_id, pane_id, false, 1);
+    server.write_alternate_scroll_arrows_with_input_sequence(client_id, pane_id, false, 1, None);
 
     assert_eq!(
         fake_pty_backend
@@ -2792,13 +2812,62 @@ fn list_mouse_answers(mouse_event_queue: &DeliveryReceiver) -> Vec<(u64, Vec<Mou
 }
 
 #[test]
+fn a_mouse_write_command_records_its_input_sequence_for_the_frame() {
+    let (mut server, fake_pty_backend, client_id, mouse_event_queue) =
+        build_server_with_mouse_event_queue();
+    let pane_id = get_only_pane_id(&server);
+    let input_sequence = NonZeroU64::new(11).expect("nonzero");
+
+    server.run_client_mouse_with_input_sequence(
+        client_id,
+        12,
+        vec![WireMouseAction::Command(Box::new(Command::WriteToPane(
+            WriteToPaneArgs {
+                pane_id: Some(pane_id),
+                pane_input_bytes: b"mouse".to_vec(),
+            },
+        )))],
+        Some(input_sequence),
+    );
+
+    assert_eq!(
+        fake_pty_backend
+            .list_pane_write_bytes(pane_id)
+            .expect("writes")
+            .concat(),
+        b"mouse".to_vec()
+    );
+    server.push_frames(Instant::now());
+    let frame = mouse_event_queue
+        .try_iter()
+        .find_map(|delivery| match delivery {
+            Delivery::Frame(frame) => Some(frame),
+            _ => None,
+        })
+        .expect("frame");
+    let input_sequences = frame
+        .pane_snapshots
+        .iter()
+        .find(|pane| pane.pane_id == pane_id)
+        .and_then(|pane| pane.input_sequences);
+    assert_eq!(
+        input_sequences,
+        Some(PaneInputSequences {
+            taken_input_sequence: Some(input_sequence),
+            settled_input_sequence: None,
+            prompt_input_sequence: None,
+        })
+    );
+}
+
+#[test]
 fn a_round_holding_one_scroll_answers_with_the_line_the_view_landed_on() {
     let (mut server, _fake_pty_backend, client_id, mouse_event_queue) =
         build_server_with_mouse_event_queue();
     let pane_id = get_only_pane_id(&server);
     feed_pane_scrollback(&mut server, pane_id, 40);
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         7,
         vec![WireMouseAction::Scroll {
@@ -2806,6 +2875,7 @@ fn a_round_holding_one_scroll_answers_with_the_line_the_view_landed_on() {
             is_scrolling_up: true,
             scroll_line_count: 5,
         }],
+        None,
     );
 
     assert_eq!(
@@ -2840,7 +2910,7 @@ fn a_round_holding_one_border_move_answers_with_the_cells_it_took() {
     split_focused_pane(&mut server, client_id);
     let initial_column_count = get_pane_column_count(&server, client_id, pane_id);
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         8,
         vec![WireMouseAction::Resize {
@@ -2849,6 +2919,7 @@ fn a_round_holding_one_border_move_answers_with_the_cells_it_took() {
             resize_step: 1,
             requested_cell_count: 3,
         }],
+        None,
     );
 
     assert_eq!(
@@ -2885,10 +2956,11 @@ fn a_round_holding_one_forward_writes_the_report_and_answers_with_an_empty_list(
     );
     let (_, pane_column, pane_row) = find_pane_content_cell(&server, client_id, pane_id);
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         9,
         vec![build_wire_left_press(pane_id, pane_column, pane_row)],
+        None,
     );
 
     assert_eq!(
@@ -2918,7 +2990,7 @@ fn a_round_holding_one_alternate_scroll_writes_the_arrows_and_answers_with_an_em
         Instant::now(),
     );
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         10,
         vec![WireMouseAction::AlternateScrollArrows {
@@ -2926,6 +2998,7 @@ fn a_round_holding_one_alternate_scroll_writes_the_arrows_and_answers_with_an_em
             is_scrolling_up: true,
             arrow_count: 3,
         }],
+        None,
     );
 
     assert_eq!(
@@ -2956,12 +3029,13 @@ fn a_round_holding_one_command_runs_it_and_answers_with_an_empty_list() {
     };
     assert_eq!(count_tabs(&server), 1, "the session starts on one tab");
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         11,
         vec![WireMouseAction::Command(Box::new(Command::NewTab(
             NewTabArgs::default(),
         )))],
+        None,
     );
 
     assert_eq!(count_tabs(&server), 2, "the command the round carried ran");
@@ -2986,10 +3060,11 @@ fn a_round_that_reports_nothing_is_still_answered() {
     let (_, pane_column, pane_row) = find_pane_content_cell(&server, client_id, pane_id);
     let forward_mouse_action = build_wire_left_press(pane_id, pane_column, pane_row);
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         12,
         vec![forward_mouse_action.clone(), forward_mouse_action],
+        None,
     );
 
     assert_eq!(
@@ -3014,7 +3089,7 @@ fn a_round_with_no_actions_is_still_answered() {
     let (mut server, _fake_pty_backend, client_id, mouse_event_queue) =
         build_server_with_mouse_event_queue();
 
-    server.run_client_mouse(client_id, 15, Vec::new());
+    server.run_client_mouse_with_input_sequence(client_id, 15, Vec::new(), None);
 
     assert_eq!(
         list_mouse_answers(&mouse_event_queue),
@@ -3039,7 +3114,7 @@ fn the_answers_follow_the_order_of_the_actions_that_reported() {
     let (_, pane_column, pane_row) = find_pane_content_cell(&server, client_id, pane_id);
     let initial_column_count = get_pane_column_count(&server, client_id, pane_id);
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         13,
         vec![
@@ -3056,6 +3131,7 @@ fn the_answers_follow_the_order_of_the_actions_that_reported() {
                 requested_cell_count: 3,
             },
         ],
+        None,
     );
 
     assert_eq!(
@@ -3101,7 +3177,7 @@ fn a_client_with_no_subscription_is_answered_nothing() {
     let (unrelated_event_queue, _) = server.subscribe(unrelated_client_id, 60, None);
     server.handle_attach_answer_received(unrelated_client_id);
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         14,
         vec![WireMouseAction::Scroll {
@@ -3109,6 +3185,7 @@ fn a_client_with_no_subscription_is_answered_nothing() {
             is_scrolling_up: true,
             scroll_line_count: 5,
         }],
+        None,
     );
 
     assert_eq!(
@@ -3318,13 +3395,14 @@ fn a_floating_pane_move_from_the_clients_own_connection_is_named_in_its_next_fra
         None
     );
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         5,
         vec![WireMouseAction::MoveFloatingPane {
             command_id,
             command_args: move_args,
         }],
+        None,
     );
 
     assert_eq!(
@@ -3343,13 +3421,14 @@ fn a_floating_pane_move_from_the_clients_own_connection_is_named_in_its_next_fra
     // A move to the cell the client already stores changes nothing, and the
     // next frame still names it.
     let repeated_command_id = CommandId::new();
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         6,
         vec![WireMouseAction::MoveFloatingPane {
             command_id: repeated_command_id,
             command_args: move_args,
         }],
+        None,
     );
     assert_eq!(
         get_frame_floating_pane_move_command_id(&server, client_id),
@@ -3413,7 +3492,7 @@ fn a_refused_floating_pane_move_is_rejected_ahead_of_an_empty_answer() {
     );
     let command_id = CommandId::new();
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         6,
         vec![WireMouseAction::MoveFloatingPane {
@@ -3423,6 +3502,7 @@ fn a_refused_floating_pane_move_is_rejected_ahead_of_an_empty_answer() {
                 top_left_cell: Point { column: 2, row: 3 },
             },
         }],
+        None,
     );
 
     let rejections_and_answers: Vec<Delivery> = mouse_event_queue
@@ -3470,7 +3550,7 @@ fn a_refused_command_a_mouse_round_carries_is_rejected_to_that_client_ahead_of_t
         true,
     );
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         8,
         vec![WireMouseAction::Command(Box::new(
@@ -3479,6 +3559,7 @@ fn a_refused_command_a_mouse_round_carries_is_rejected_to_that_client_ahead_of_t
                 top_left_cell: Point { column: 2, row: 3 },
             }),
         ))],
+        None,
     );
 
     let rejections_and_answers: Vec<Delivery> = mouse_event_queue
@@ -3521,7 +3602,7 @@ fn a_refused_border_drag_answers_zero_cells_and_sends_no_rejection() {
     let pane_id = get_only_pane_id(&server);
 
     // The only pane of the tab has no neighbor on its right to take cells from.
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         9,
         vec![WireMouseAction::Resize {
@@ -3530,6 +3611,7 @@ fn a_refused_border_drag_answers_zero_cells_and_sends_no_rejection() {
             resize_step: 1,
             requested_cell_count: 3,
         }],
+        None,
     );
 
     let rejections_and_answers: Vec<Delivery> = mouse_event_queue
@@ -3568,7 +3650,7 @@ fn a_floating_pane_right_border_drag_answers_the_cells_it_grew() {
         false,
     );
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         7,
         vec![WireMouseAction::Resize {
@@ -3577,6 +3659,7 @@ fn a_floating_pane_right_border_drag_answers_the_cells_it_grew() {
             resize_step: 1,
             requested_cell_count: 15,
         }],
+        None,
     );
 
     assert_eq!(
@@ -3630,7 +3713,7 @@ fn an_inner_border_drag_inside_a_floating_pane_answers_the_cells_the_border_move
         panic!("expected a floating PaneCreated first, got {emitted_events:?}");
     };
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         7,
         vec![WireMouseAction::Resize {
@@ -3639,6 +3722,7 @@ fn an_inner_border_drag_inside_a_floating_pane_answers_the_cells_the_border_move
             resize_step: 1,
             requested_cell_count: 5,
         }],
+        None,
     );
 
     assert_eq!(
@@ -3684,7 +3768,7 @@ fn each_floating_pane_border_drag_answers_the_cells_it_shrank() {
             false,
         );
 
-        server.run_client_mouse(
+        server.run_client_mouse_with_input_sequence(
             client_id,
             7,
             vec![WireMouseAction::Resize {
@@ -3693,6 +3777,7 @@ fn each_floating_pane_border_drag_answers_the_cells_it_shrank() {
                 resize_step: -1,
                 requested_cell_count: 2,
             }],
+            None,
         );
 
         assert_eq!(
@@ -3754,7 +3839,7 @@ fn a_floating_pane_border_drag_from_a_client_too_short_to_draw_it_answers_no_cel
         Vec::new()
     );
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         7,
         vec![WireMouseAction::Resize {
@@ -3763,6 +3848,7 @@ fn a_floating_pane_border_drag_from_a_client_too_short_to_draw_it_answers_no_cel
             resize_step: 1,
             requested_cell_count: 3,
         }],
+        None,
     );
 
     assert_eq!(
@@ -3812,7 +3898,7 @@ fn a_pinned_floating_pane_drawn_pulled_in_answers_the_cells_it_shrank_though_its
         )
     );
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         7,
         vec![WireMouseAction::Resize {
@@ -3821,6 +3907,7 @@ fn a_pinned_floating_pane_drawn_pulled_in_answers_the_cells_it_shrank_though_its
             resize_step: -1,
             requested_cell_count: 3,
         }],
+        None,
     );
 
     assert_eq!(
@@ -3959,7 +4046,7 @@ fn a_floating_pane_border_drag_from_a_too_short_client_answers_the_cells_a_talle
         None,
     );
 
-    server.run_client_mouse(
+    server.run_client_mouse_with_input_sequence(
         client_id,
         7,
         vec![WireMouseAction::Resize {
@@ -3968,6 +4055,7 @@ fn a_floating_pane_border_drag_from_a_too_short_client_answers_the_cells_a_talle
             resize_step: 1,
             requested_cell_count: 3,
         }],
+        None,
     );
 
     assert_eq!(
@@ -4067,12 +4155,13 @@ fn forward_mouse_at(
     mouse_kind: MouseKind,
     pane_local_cell: Point,
 ) {
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         client_id,
         pane_id,
         mouse_kind,
         BindingModifierFlags::NONE,
         pane_local_cell,
+        None,
     );
 }
 

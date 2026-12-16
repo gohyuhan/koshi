@@ -69,6 +69,7 @@ fn build_engine_pane_snapshot(
             retained_line_count: scrollback.get_retained_line_count(),
         },
         is_waiting: false,
+        input_sequences: None,
     }
 }
 

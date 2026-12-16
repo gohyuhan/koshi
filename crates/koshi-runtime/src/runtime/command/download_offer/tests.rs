@@ -1684,6 +1684,7 @@ fn a_write_to_pane_from_a_key_binding_sets_the_last_typist() {
             pane_id: Some(pane_id),
             pane_input_bytes: b"echo hi\n".to_vec(),
         },
+        None,
     );
     assert!(write_result.is_ok());
 

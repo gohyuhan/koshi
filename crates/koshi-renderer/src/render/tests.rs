@@ -200,6 +200,7 @@ pub(crate) fn build_render_snapshot(
                 retained_line_count: 0,
             },
             is_waiting: false,
+            input_sequences: None,
         })
         .collect();
 

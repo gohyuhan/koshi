@@ -23,6 +23,7 @@ pub mod driver;
 pub mod event;
 pub mod frame;
 pub mod input;
+pub(crate) mod input_sequence;
 pub mod layout;
 pub mod mouse;
 pub(crate) mod notification_relay;

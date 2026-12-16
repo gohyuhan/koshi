@@ -19,7 +19,7 @@
 //! caller.
 
 use std::collections::{BTreeMap, HashMap};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU64};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -508,7 +508,7 @@ impl Server {
     /// marks the views that show it at the next
     /// [`mark_changed_views`](Self::mark_changed_views).
     pub(crate) fn dispatch(&mut self, envelope: CommandEnvelope) -> CommandResult {
-        self.dispatch_reporting_moved_cells(envelope).0
+        self.dispatch_reporting_moved_cells(envelope, None).0
     }
 
     /// [`dispatch`](Self::dispatch), also handing back the cells a tiled
@@ -525,6 +525,7 @@ impl Server {
     pub(crate) fn dispatch_reporting_moved_cells(
         &mut self,
         envelope: CommandEnvelope,
+        input_sequence: Option<NonZeroU64>,
     ) -> (CommandResult, Option<u16>) {
         let command_id = envelope.command_id;
         if let Err(rejection) = self.validate_command(&envelope) {
@@ -621,9 +622,12 @@ impl Server {
             Command::FocusTab(command_args) => {
                 self.handle_focus_tab(command_id, &envelope.command_source, &command_args)
             }
-            Command::WriteToPane(command_args) => {
-                self.handle_write_to_pane(command_id, &envelope.command_source, &command_args)
-            }
+            Command::WriteToPane(command_args) => self.handle_write_to_pane(
+                command_id,
+                &envelope.command_source,
+                &command_args,
+                input_sequence,
+            ),
             Command::ToggleLockMode(command_args) => {
                 self.handle_toggle_lock_mode(command_id, &envelope.command_source, &command_args)
             }
@@ -1463,6 +1467,7 @@ mod pane;
 pub mod port_detection;
 mod resolve;
 mod tab;
+pub(crate) mod viewer_requests;
 mod visual;
 
 #[cfg(test)]

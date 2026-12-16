@@ -8,10 +8,10 @@
 //!
 //! - [`scroll_pane_view`](Server::scroll_pane_view) moves a client's scrollback
 //!   view of one pane;
-//! - [`forward_mouse_to_pane`](Server::forward_mouse_to_pane) hands an event to
+//! - [`forward_mouse_to_pane_with_input_sequence`](Server::forward_mouse_to_pane_with_input_sequence) hands an event to
 //!   the program in one pane as a mouse report, and records which buttons that
 //!   program holds pressed;
-//! - [`write_alternate_scroll_arrows`](Server::write_alternate_scroll_arrows) sends cursor
+//! - [`write_alternate_scroll_arrows_with_input_sequence`](Server::write_alternate_scroll_arrows_with_input_sequence) sends cursor
 //!   arrows for the alternate-scroll translation of a wheel tick;
 //! - [`drag_resize`](Server::drag_resize) moves one pane border up to a number
 //!   of cells and reports how many cells it moved.
@@ -24,17 +24,20 @@
 //!
 //! A floating pane move the viewer drew ahead of the session arrives as a
 //! command under the id the viewer chose
-//! ([`run_client_mouse`](Server::run_client_mouse)).
+//! ([`run_client_mouse_with_input_sequence`](Server::run_client_mouse_with_input_sequence)).
 //!
 //! Focus and every selection change arrive as ordinary commands through
 //! [`Server::submit_command`], validated like any command typed at the CLI.
 //!
 //! An out-of-process viewer sends a whole round of these at once, which
-//! [`run_client_mouse`](Server::run_client_mouse) runs in order and answers.
+//! [`run_client_mouse_with_input_sequence`](Server::run_client_mouse_with_input_sequence) runs in order and answers.
 //!
 //! **Each call re-reads the live state it needs at the moment it acts**: the
 //! pane's mouse mode, its active screen and its minimum size are taken as they
 //! stand at the call, not as the frame the viewer decided from had them.
+
+use std::num::NonZeroU64;
+use std::time::Instant;
 
 use koshi_core::command::{
     Command, CommandEnvelope, CommandResult, CommandSource, ResizePaneArgs, VisualCommand,
@@ -75,13 +78,14 @@ impl Server {
         client_id: ClientId,
         command_id: CommandId,
         mouse_command: Command,
+        input_sequence: Option<NonZeroU64>,
     ) -> (CommandResult, Option<u16>) {
         let mouse_command_envelope = CommandEnvelope::from_parts(
             command_id,
             CommandSource::from_mouse(client_id),
             mouse_command,
         );
-        self.dispatch_reporting_moved_cells(mouse_command_envelope)
+        self.dispatch_reporting_moved_cells(mouse_command_envelope, input_sequence)
     }
 
     /// Dispatch `mouse_command` as [`Self::dispatch_mouse_command`] does. A
@@ -93,9 +97,10 @@ impl Server {
         client_id: ClientId,
         command_id: CommandId,
         mouse_command: Command,
+        input_sequence: Option<NonZeroU64>,
     ) {
         if let (CommandResult::Rejected { reason, help, .. }, _) =
-            self.dispatch_mouse_command(client_id, command_id, mouse_command)
+            self.dispatch_mouse_command(client_id, command_id, mouse_command, input_sequence)
         {
             self.send_command_rejection(client_id, command_id, None, reason, help);
         }
@@ -108,6 +113,7 @@ impl Server {
             client_id,
             CommandId::new(),
             Command::Visual(visual_command),
+            None,
         );
     }
 
@@ -159,7 +165,7 @@ impl Server {
             resize_amount_cells: resize_cell_count,
         });
         let (_, moved_cell_count) =
-            self.dispatch_mouse_command(client_id, CommandId::new(), resize_command);
+            self.dispatch_mouse_command(client_id, CommandId::new(), resize_command, None);
         if let Some(moved_cell_count) = moved_cell_count {
             return moved_cell_count;
         }
@@ -284,13 +290,16 @@ impl Server {
     /// (`Server::record_client_input_in_pane`), and drops this client's
     /// highlight in that pane. A wheel tick leaves the highlight standing. A
     /// report the pane refuses leaves the highlight standing.
-    pub fn forward_mouse_to_pane(
+    ///
+    /// `input_sequence` is the client's one-based number for this gesture.
+    pub fn forward_mouse_to_pane_with_input_sequence(
         &mut self,
         client_id: ClientId,
         pane_id: PaneId,
         mouse_kind: MouseKind,
         modifier_flags: BindingModifierFlags,
         pane_local_cell: Point,
+        input_sequence: Option<NonZeroU64>,
     ) {
         let held_mouse_button_index = match mouse_kind {
             MouseKind::Press(mouse_button)
@@ -310,7 +319,11 @@ impl Server {
         if !self.write_mouse_report(pane_id, mouse_kind, modifier_flags, pane_local_cell) {
             return;
         }
+        let taken_at = Instant::now();
         self.record_client_input_in_pane(client_id, pane_id);
+        if let Some(input_sequence) = input_sequence {
+            self.record_numbered_inputs_taken(client_id, pane_id, [input_sequence], taken_at);
+        }
         match (mouse_kind, held_mouse_button_index) {
             (MouseKind::Press(pressed_button), None) => {
                 self.held_mouse_buttons.push(HeldMouseButton {
@@ -401,7 +414,7 @@ impl Server {
 
     /// Write the mouse report for a `mouse_kind` event with `modifier_flags`
     /// held at `pane_local_cell` to the program in `pane_id`, reading the
-    /// pane's mode as [`forward_mouse_to_pane`](Self::forward_mouse_to_pane)
+    /// pane's mode as [`forward_mouse_to_pane_with_input_sequence`](Self::forward_mouse_to_pane_with_input_sequence)
     /// states. Returns whether the pane took the bytes: `false` for a pane that
     /// is gone, a mode that does not report `mouse_kind`, or a refused write.
     fn write_mouse_report(
@@ -469,12 +482,15 @@ impl Server {
     ///
     /// An `arrow_count` of `0` writes nothing, and so does one whose bytes
     /// would pass [`MAX_QUEUED_PANE_INPUT_BYTE_COUNT`].
-    pub fn write_alternate_scroll_arrows(
+    ///
+    /// `input_sequence` is the client's one-based number for this wheel tick.
+    pub fn write_alternate_scroll_arrows_with_input_sequence(
         &mut self,
         client_id: ClientId,
         pane_id: PaneId,
         is_scrolling_up: bool,
         arrow_count: usize,
+        input_sequence: Option<NonZeroU64>,
     ) {
         let arrow_key = if is_scrolling_up {
             NamedKey::Up
@@ -515,7 +531,11 @@ impl Server {
                 .write_pane_input(pane_id, &arrow_key_bytes_to_write)
                 .is_ok()
         {
+            let taken_at = Instant::now();
             self.record_client_input_in_pane(client_id, pane_id);
+            if let Some(input_sequence) = input_sequence {
+                self.record_numbered_inputs_taken(client_id, pane_id, [input_sequence], taken_at);
+            }
         }
     }
 
@@ -541,11 +561,14 @@ impl Server {
     /// rejects does the same under the new command id it ran under. A border
     /// move the session refuses sends no `CommandRejected`: its entry names
     /// `0` applied cells.
-    pub fn run_client_mouse(
+    ///
+    /// `input_sequence` is the client's one-based number for this round.
+    pub fn run_client_mouse_with_input_sequence(
         &mut self,
         client_id: ClientId,
         request_id: u64,
         mouse_actions: Vec<WireMouseAction>,
+        input_sequence: Option<NonZeroU64>,
     ) {
         let mut mouse_answers = Vec::new();
         for mouse_action in mouse_actions {
@@ -572,12 +595,13 @@ impl Server {
                     modifier_flags,
                     pane_local_cell,
                 } => {
-                    self.forward_mouse_to_pane(
+                    self.forward_mouse_to_pane_with_input_sequence(
                         client_id,
                         pane_id,
                         mouse_kind,
                         modifier_flags,
                         pane_local_cell,
+                        input_sequence,
                     );
                 }
                 WireMouseAction::AlternateScrollArrows {
@@ -585,11 +609,12 @@ impl Server {
                     is_scrolling_up,
                     arrow_count,
                 } => {
-                    self.write_alternate_scroll_arrows(
+                    self.write_alternate_scroll_arrows_with_input_sequence(
                         client_id,
                         pane_id,
                         is_scrolling_up,
                         arrow_count,
+                        input_sequence,
                     );
                 }
                 WireMouseAction::Resize {
@@ -617,6 +642,7 @@ impl Server {
                         client_id,
                         CommandId::new(),
                         *mouse_command,
+                        input_sequence,
                     );
                 }
                 WireMouseAction::MoveFloatingPane {
@@ -627,6 +653,7 @@ impl Server {
                         client_id,
                         command_id,
                         Command::MoveFloatingPane(command_args),
+                        input_sequence,
                     );
                 }
             }

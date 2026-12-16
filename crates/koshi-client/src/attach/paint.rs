@@ -1026,6 +1026,7 @@ fn build_pane_snapshot(
         scrollback_metadata: ScrollbackMetadata {
             retained_line_count: pane_view.retained_line_count,
         },
+        input_sequences: None,
     }
 }
 

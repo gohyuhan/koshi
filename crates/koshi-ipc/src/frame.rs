@@ -17,7 +17,7 @@
 //! as `Display`, and an unknown optional image dimension or Sixel background
 //! reads as absent.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use koshi_core::client::ClientOrigin;
 use koshi_core::geometry::{Rect, Size};
@@ -779,6 +779,16 @@ pub struct FramePane {
     /// Whether the pane waits for a person. A frame without it fails to
     /// decode.
     pub is_waiting: bool,
+    /// The newest input sequence the PTY has taken for the viewing client,
+    /// while that client's input prediction is unsettled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_input_sequence: Option<NonZeroU64>,
+    /// The newest input sequence the PTY has settled, for the viewing client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_input_sequence: Option<NonZeroU64>,
+    /// The input sequence at the shell prompt, for the viewing client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_input_sequence: Option<NonZeroU64>,
 }
 
 /// One hyperlink that a pane's rows name: the id the pane's cells carry, the

@@ -15,6 +15,7 @@
 //! swap: what `carry_out` writes and what `resume` puts back. The view a client
 //! leaves behind, taken back by the token the next attach presents.
 
+use std::num::NonZeroU64;
 use std::sync::mpsc;
 use std::time::{Instant, SystemTime};
 
@@ -41,7 +42,7 @@ use koshi_ipc::protocol::ConnectionToken;
 use koshi_layout::mode::LayoutMode;
 use koshi_layout::tree::LayoutNode;
 use koshi_pane::pane::state::PaneRecord;
-use koshi_renderer::snapshot::Delivery;
+use koshi_renderer::snapshot::{Delivery, PaneInputSequences};
 use koshi_session::client::{ClientOrigin, ClientRegistry, FloatingPaneView};
 use koshi_terminal::graphics::{
     DecodedImage, GraphicsProtocol, ImageAction, ImageDisplay, ImageRecord,
@@ -126,6 +127,62 @@ fn boot_server() -> (Server, ClientId) {
     )
     .expect("bootstrap");
     (server, client_id)
+}
+
+#[test]
+fn a_taken_frame_clears_the_prompt_input_sequence_it_reported() {
+    let (mut server, client_id) = boot_server();
+    let pane_id = *server.live_pane_ids.iter().next().expect("one pane");
+    let (delivery_receiver, _) = server.subscribe(client_id, 60, None);
+    server.handle_attach_answer_received(client_id);
+    let prompt_input_sequence = NonZeroU64::new(7).expect("nonzero");
+    let taken_at = Instant::now();
+    server.record_numbered_inputs_taken(client_id, pane_id, [prompt_input_sequence], taken_at);
+    server.record_prompt_input_sequence(pane_id, taken_at);
+    server.push_frames(taken_at);
+    let first_frame = delivery_receiver
+        .try_iter()
+        .find_map(|delivery| match delivery {
+            Delivery::Frame(frame) => Some(frame),
+            _ => None,
+        })
+        .expect("first frame");
+    let first_input_sequences = first_frame
+        .pane_snapshots
+        .iter()
+        .find(|pane| pane.pane_id == pane_id)
+        .and_then(|pane| pane.input_sequences);
+    assert_eq!(
+        first_input_sequences,
+        Some(PaneInputSequences {
+            taken_input_sequence: Some(prompt_input_sequence),
+            settled_input_sequence: None,
+            prompt_input_sequence: Some(prompt_input_sequence),
+        })
+    );
+
+    server.mark_client_view_changed(client_id);
+    server.push_frames(taken_at + DEFAULT_FRAME_INTERVAL_DURATION);
+    let second_frame = delivery_receiver
+        .try_iter()
+        .find_map(|delivery| match delivery {
+            Delivery::Frame(frame) => Some(frame),
+            _ => None,
+        })
+        .expect("second frame");
+    let second_input_sequences = second_frame
+        .pane_snapshots
+        .iter()
+        .find(|pane| pane.pane_id == pane_id)
+        .and_then(|pane| pane.input_sequences);
+    assert_eq!(
+        second_input_sequences,
+        Some(PaneInputSequences {
+            taken_input_sequence: Some(prompt_input_sequence),
+            settled_input_sequence: None,
+            prompt_input_sequence: None,
+        })
+    );
 }
 
 #[test]

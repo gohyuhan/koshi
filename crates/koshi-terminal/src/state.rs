@@ -98,6 +98,10 @@ pub enum NotificationSequence {
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgramFact {
+    /// `OSC 133 ; B`: the shell entered its input prompt. The shell sends one
+    /// for every prompt entry, including a repeated `B` while already in the
+    /// prompt state.
+    PromptInput,
     /// `OSC 133 ; C` while no command runs: the shell started a command.
     CommandStarted,
     /// `OSC 133 ; D` while a command runs: the shell finished it.

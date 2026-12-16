@@ -335,8 +335,13 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         IpcRequestKind::Paste {
             pasted_text: "hello\nworld".to_string(),
             painted_input_pane_moved_by_others_count: 0,
+            input_sequence: None,
         },
         IpcRequestKind::Mouse(list_every_mouse_action()),
+        IpcRequestKind::NumberedMouse {
+            actions: list_every_mouse_action(),
+            input_sequence: NonZeroU64::MIN,
+        },
         IpcRequestKind::SubmitCommand {
             command_envelope: Box::new(build_test_command_envelope()),
             fired_action: None,
@@ -396,6 +401,62 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
             outcome: ForwardStartOutcome::Refused {
                 message: "no".to_string(),
             },
+        },
+        IpcRequestKind::OpenOnViewer {
+            pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+            receiving_client_id: Some(ClientId::from_uuid(build_fixed_test_uuid())),
+            targets: vec![
+                ViewerOpenTarget::Url {
+                    url: "https://example.com/docs".to_string(),
+                },
+                ViewerOpenTarget::File {
+                    path_names: vec![
+                        "home".to_string(),
+                        "user".to_string(),
+                        "notes.txt".to_string(),
+                    ],
+                },
+                ViewerOpenTarget::Folder {
+                    path_names: vec![
+                        "home".to_string(),
+                        "user".to_string(),
+                        "project".to_string(),
+                    ],
+                },
+            ],
+            options: ViewerOpenOptions {
+                application_name: Some("editor".to_string()),
+                is_revealed: true,
+                is_new_instance: true,
+                is_in_background: true,
+            },
+        },
+        IpcRequestKind::OpenOnViewerAnswer {
+            open_on_viewer_request_id: 7,
+            outcome: ViewerOpenOutcome::Refused {
+                failed_target: ViewerOpenTarget::File {
+                    path_names: vec![
+                        "home".to_string(),
+                        "user".to_string(),
+                        "missing.txt".to_string(),
+                    ],
+                },
+                refusal: ViewerOpenRefusal::MissingOpener,
+            },
+        },
+        IpcRequestKind::ClipboardRead {
+            pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+        },
+        IpcRequestKind::ClipboardReadAnswer {
+            clipboard_read_request_id: 7,
+            outcome: ClipboardReadOutcome::Refused {
+                refusal: ClipboardReadRefusal::Denied,
+            },
+        },
+        IpcRequestKind::FindPaneLink {
+            pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+            line_index: 3,
+            column_index: 9,
         },
         IpcRequestKind::ListPaneListeningPorts {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
@@ -618,6 +679,22 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
             message: "no".to_string(),
         },
         IpcResult::PaneListeningPorts { ports: vec![5173] },
+        IpcResult::ViewerOpenResult(ViewerOpenOutcome::Opened),
+        IpcResult::ClipboardRead(ClipboardReadOutcome::Text {
+            clipboard_text: String::new(),
+        }),
+        IpcResult::PaneLink(PaneLink::SessionPath {
+            path_names: vec![
+                "home".to_string(),
+                "user".to_string(),
+                "notes.txt".to_string(),
+            ],
+            file_uri: "file://host/home/user/notes.txt".to_string(),
+            location: Some(PaneLinkLocation {
+                line_number: std::num::NonZeroU32::new(12).expect("nonzero line"),
+                column_number: std::num::NonZeroU32::new(4),
+            }),
+        }),
     ]
 }
 
@@ -2234,6 +2311,7 @@ fn a_keyboard_request_carries_every_reported_field() {
                 base_layout_key: Some('q'),
                 associated_text: "e\u{301}".to_string(),
                 modifier_flags: all_modifier_flags,
+                input_sequence: None,
             }],
             painted_input_pane_moved_by_others_count: 0,
         },
@@ -2252,6 +2330,7 @@ fn build_control_c_key_input() -> KeyInput {
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags: KeyModifierFlags::CTRL,
+        input_sequence: None,
     }
 }
 
@@ -2445,6 +2524,7 @@ fn paste_request_round_trips_its_text_whole() {
         request_kind: IpcRequestKind::Paste {
             pasted_text: "hello\nworld\u{1b}[A\ttab \u{0} 日本語 🐚".to_string(),
             painted_input_pane_moved_by_others_count: 0,
+            input_sequence: None,
         },
     };
 
@@ -3640,4 +3720,572 @@ fn a_paint_report_names_only_its_update_sequence() {
         serde_json::from_value::<IpcRequest>(encoded_json).expect("the paint report decodes"),
         paint_report
     );
+}
+
+#[test]
+fn an_open_on_viewer_request_keeps_target_order_options_and_optional_client() {
+    let open_request = IpcRequest {
+        request_id: 41,
+        request_kind: IpcRequestKind::OpenOnViewer {
+            pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+            receiving_client_id: Some(ClientId::from_uuid(build_fixed_test_uuid())),
+            targets: vec![
+                ViewerOpenTarget::Url {
+                    url: "https://example.com/docs".to_string(),
+                },
+                ViewerOpenTarget::File {
+                    path_names: vec![
+                        "home".to_string(),
+                        "user".to_string(),
+                        "notes.txt".to_string(),
+                    ],
+                },
+                ViewerOpenTarget::Folder {
+                    path_names: vec![
+                        "home".to_string(),
+                        "user".to_string(),
+                        "project".to_string(),
+                    ],
+                },
+            ],
+            options: ViewerOpenOptions {
+                application_name: Some("editor".to_string()),
+                is_revealed: true,
+                is_new_instance: true,
+                is_in_background: true,
+            },
+        },
+    };
+
+    assert_eq!(
+        serde_json::to_value(&open_request.request_kind).expect("request kind encodes"),
+        json!({
+            "OpenOnViewer": {
+                "pane_id": "00000000-0000-0000-0000-000000000001",
+                "receiving_client_id": "00000000-0000-0000-0000-000000000001",
+                "targets": [
+                    { "Url": { "url": "https://example.com/docs" } },
+                    { "File": { "path_names": ["home", "user", "notes.txt"] } },
+                    { "Folder": { "path_names": ["home", "user", "project"] } },
+                ],
+                "options": {
+                    "application_name": "editor",
+                    "is_revealed": true,
+                    "is_new_instance": true,
+                    "is_in_background": true,
+                },
+            }
+        })
+    );
+    assert_eq!(round_trip_wire_message(&open_request), open_request);
+
+    let unnamed_client_request = IpcRequest {
+        request_id: 42,
+        request_kind: IpcRequestKind::OpenOnViewer {
+            pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+            receiving_client_id: None,
+            targets: vec![ViewerOpenTarget::Folder {
+                path_names: Vec::new(),
+            }],
+            options: ViewerOpenOptions::default(),
+        },
+    };
+    let unnamed_client_json =
+        serde_json::to_value(&unnamed_client_request).expect("request encodes");
+    let request_kind_fields = unnamed_client_json["request_kind"]["OpenOnViewer"]
+        .as_object()
+        .expect("the request kind is an object");
+    assert!(!request_kind_fields.contains_key("receiving_client_id"));
+    assert_eq!(
+        round_trip_wire_message(&unnamed_client_request),
+        unnamed_client_request
+    );
+}
+
+#[test]
+fn an_open_on_viewer_refusal_names_the_failed_target_and_typed_reason() {
+    let refused_target = ViewerOpenTarget::Folder {
+        path_names: vec!["home".to_string(), "user".to_string(), "report".to_string()],
+    };
+    let answer_request = IpcRequest {
+        request_id: 43,
+        request_kind: IpcRequestKind::OpenOnViewerAnswer {
+            open_on_viewer_request_id: 41,
+            outcome: ViewerOpenOutcome::Refused {
+                failed_target: refused_target.clone(),
+                refusal: ViewerOpenRefusal::Denied,
+            },
+        },
+    };
+
+    assert_eq!(
+        serde_json::to_value(&answer_request.request_kind).expect("request kind encodes"),
+        json!({
+            "OpenOnViewerAnswer": {
+                "open_on_viewer_request_id": 41,
+                "outcome": {
+                    "Refused": {
+                        "failed_target": { "Folder": { "path_names": ["home", "user", "report"] } },
+                        "refusal": "Denied",
+                    }
+                },
+            }
+        })
+    );
+    assert_eq!(round_trip_wire_message(&answer_request), answer_request);
+
+    let opened_result = IpcResult::ViewerOpenResult(ViewerOpenOutcome::Opened);
+    assert_eq!(
+        serde_json::to_value(&opened_result).expect("result encodes"),
+        json!({ "ViewerOpenResult": "Opened" })
+    );
+    assert_eq!(round_trip_wire_message(&opened_result), opened_result);
+}
+
+#[test]
+fn viewer_open_refusal_reasons_all_survive_a_round_trip() {
+    let refusal_reasons = [
+        ViewerOpenRefusal::NoReceivingTerminal,
+        ViewerOpenRefusal::AmbiguousReceivingTerminal {
+            candidate_client_ids: vec![ClientId::from_uuid(build_fixed_test_uuid())],
+        },
+        ViewerOpenRefusal::HandledLocally,
+        ViewerOpenRefusal::ReceivingTerminalDisconnected,
+        ViewerOpenRefusal::Denied,
+        ViewerOpenRefusal::MissingOpener,
+        ViewerOpenRefusal::WrongTargetKind,
+        ViewerOpenRefusal::SessionFolderUnavailable,
+        ViewerOpenRefusal::ForwardUnavailable,
+        ViewerOpenRefusal::InvalidPathNames,
+    ];
+
+    for refusal in refusal_reasons {
+        let answer = ViewerOpenOutcome::Refused {
+            failed_target: ViewerOpenTarget::Url {
+                url: "https://example.com".to_string(),
+            },
+            refusal: refusal.clone(),
+        };
+        assert_eq!(round_trip_wire_message(&answer), answer, "{refusal:?}");
+    }
+}
+
+#[test]
+fn open_targets_and_pane_links_check_session_path_components_on_decode() {
+    for path_names in [
+        json!([]),
+        json!(["C", "notes"]),
+        json!(["home", "user"]),
+        json!(["a:b"]),
+    ] {
+        for target in [
+            json!({"File":{"path_names":path_names}}),
+            json!({"Folder":{"path_names":path_names}}),
+        ] {
+            let decoded: ViewerOpenTarget = serde_json::from_value(target.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), target);
+        }
+    }
+    for invalid_name in ["", ".", "..", "/root", "a/b", "a\\b", "a\0b"] {
+        let path_names = ["home", invalid_name];
+        for target in [
+            json!({"File":{"path_names":path_names}}),
+            json!({"Folder":{"path_names":path_names}}),
+        ] {
+            serde_json::from_value::<ViewerOpenTarget>(target).expect_err("invalid path name");
+        }
+        serde_json::from_value::<PaneLink>(json!({"SessionPath":{
+            "path_names": path_names, "file_uri": "file://host/home/user"
+        }}))
+        .expect_err("invalid link path");
+    }
+}
+
+#[test]
+fn clipboard_text_stays_out_of_debug_output_but_reaches_the_caller() {
+    let answer = ClipboardReadOutcome::Text {
+        clipboard_text: "private text".to_owned(),
+    };
+    assert_eq!(format!("{answer:?}"), format!("Text({REDACTED})"));
+    assert_eq!(round_trip_wire_message(&answer), answer);
+}
+
+#[test]
+fn a_clipboard_read_empty_text_is_a_success_distinct_from_a_refusal() {
+    let empty_text_answer = IpcResponse {
+        request_id: Some(51),
+        answer_result: IpcResult::ClipboardRead(ClipboardReadOutcome::Text {
+            clipboard_text: String::new(),
+        }),
+    };
+    let refused_answer = IpcResponse {
+        request_id: Some(52),
+        answer_result: IpcResult::ClipboardRead(ClipboardReadOutcome::Refused {
+            refusal: ClipboardReadRefusal::SecretPane,
+        }),
+    };
+
+    assert_eq!(
+        serde_json::to_value(&empty_text_answer).expect("response encodes"),
+        json!({
+            "request_id": 51,
+            "answer_result": { "ClipboardRead": { "Text": { "clipboard_text": "" } } },
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(&refused_answer).expect("response encodes"),
+        json!({
+            "request_id": 52,
+            "answer_result": {
+                "ClipboardRead": { "Refused": { "refusal": "SecretPane" } }
+            },
+        })
+    );
+    assert_eq!(
+        round_trip_wire_message(&empty_text_answer),
+        empty_text_answer
+    );
+    assert_eq!(round_trip_wire_message(&refused_answer), refused_answer);
+    assert_ne!(
+        &empty_text_answer.answer_result,
+        &refused_answer.answer_result
+    );
+}
+
+#[test]
+fn clipboard_read_refusal_reasons_all_survive_a_round_trip() {
+    let refusal_reasons = [
+        ClipboardReadRefusal::NoReceivingTerminal,
+        ClipboardReadRefusal::ReceivingTerminalDisconnected,
+        ClipboardReadRefusal::MissingAccess,
+        ClipboardReadRefusal::SecretPane,
+        ClipboardReadRefusal::Denied,
+        ClipboardReadRefusal::TimedOut,
+        ClipboardReadRefusal::ReadFailed,
+    ];
+
+    for refusal in refusal_reasons {
+        let outcome = ClipboardReadOutcome::Refused {
+            refusal: refusal.clone(),
+        };
+        assert_eq!(round_trip_wire_message(&outcome), outcome, "{refusal:?}");
+    }
+    let read_answer = IpcRequest {
+        request_id: 53,
+        request_kind: IpcRequestKind::ClipboardReadAnswer {
+            clipboard_read_request_id: 51,
+            outcome: ClipboardReadOutcome::Text {
+                clipboard_text: "copied text".to_string(),
+            },
+        },
+    };
+    assert_eq!(round_trip_wire_message(&read_answer), read_answer);
+}
+
+#[test]
+fn find_pane_link_round_trips_no_link_uri_and_session_path_answers() {
+    let find_request = IpcRequest {
+        request_id: 61,
+        request_kind: IpcRequestKind::FindPaneLink {
+            pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+            line_index: 3,
+            column_index: 9,
+        },
+    };
+    assert_eq!(
+        serde_json::to_value(&find_request.request_kind).expect("request encodes"),
+        json!({
+            "FindPaneLink": {
+                "pane_id": "00000000-0000-0000-0000-000000000001",
+                "line_index": 3,
+                "column_index": 9,
+            }
+        })
+    );
+    assert_eq!(round_trip_wire_message(&find_request), find_request);
+
+    let no_link = IpcResult::PaneLink(PaneLink::NoLink);
+    assert_eq!(
+        serde_json::to_value(&no_link).expect("result encodes"),
+        json!({ "PaneLink": "NoLink" })
+    );
+    assert_eq!(round_trip_wire_message(&no_link), no_link);
+
+    let uri = IpcResult::PaneLink(PaneLink::Uri {
+        uri: "https://example.com/docs".to_string(),
+    });
+    assert_eq!(
+        serde_json::to_value(&uri).expect("result encodes"),
+        json!({ "PaneLink": { "Uri": { "uri": "https://example.com/docs" } } })
+    );
+    assert_eq!(round_trip_wire_message(&uri), uri);
+
+    let path_without_location = IpcResult::PaneLink(PaneLink::SessionPath {
+        path_names: vec![
+            "home".to_string(),
+            "user".to_string(),
+            "notes.txt".to_string(),
+        ],
+        file_uri: "file://host/home/user/notes.txt".to_string(),
+        location: None,
+    });
+    let path_json = serde_json::to_value(&path_without_location).expect("result encodes");
+    assert_eq!(
+        path_json,
+        json!({
+            "PaneLink": {
+                "SessionPath": {
+                    "path_names": ["home", "user", "notes.txt"],
+                    "file_uri": "file://host/home/user/notes.txt",
+                }
+            }
+        })
+    );
+    assert_eq!(
+        round_trip_wire_message(&path_without_location),
+        path_without_location
+    );
+
+    let path_with_location = IpcResult::PaneLink(PaneLink::SessionPath {
+        path_names: vec![
+            "home".to_string(),
+            "user".to_string(),
+            "notes.txt".to_string(),
+        ],
+        file_uri: "file://host/home/user/notes.txt".to_string(),
+        location: Some(PaneLinkLocation {
+            line_number: std::num::NonZeroU32::new(12).expect("nonzero line"),
+            column_number: Some(std::num::NonZeroU32::new(4).expect("nonzero column")),
+        }),
+    });
+    assert_eq!(
+        serde_json::to_value(&path_with_location).expect("result encodes"),
+        json!({
+            "PaneLink": {
+                "SessionPath": {
+                    "path_names": ["home", "user", "notes.txt"],
+                    "file_uri": "file://host/home/user/notes.txt",
+                    "location": { "line_number": 12, "column_number": 4 },
+                }
+            }
+        })
+    );
+    assert_eq!(
+        round_trip_wire_message(&path_with_location),
+        path_with_location
+    );
+}
+
+#[test]
+fn pane_link_location_refuses_zero_line_and_column_numbers() {
+    assert!(serde_json::from_str::<PaneLinkLocation>(r#"{"line_number":0}"#).is_err());
+    assert!(
+        serde_json::from_str::<PaneLinkLocation>(r#"{"line_number":1,"column_number":0}"#).is_err()
+    );
+    assert!(serde_json::from_str::<PaneLinkLocation>(r#"{"column_number":1}"#).is_err());
+    assert_eq!(
+        serde_json::from_str::<PaneLinkLocation>(r#"{"line_number":1}"#)
+            .expect("column is optional"),
+        PaneLinkLocation {
+            line_number: std::num::NonZeroU32::new(1).expect("nonzero line"),
+            column_number: None,
+        }
+    );
+}
+
+#[test]
+fn unnumbered_keyboard_paste_and_mouse_requests_omit_sequence_numbers() {
+    let paste_kind = IpcRequestKind::Paste {
+        pasted_text: "ls".to_string(),
+        painted_input_pane_moved_by_others_count: 0,
+        input_sequence: None,
+    };
+    assert_eq!(
+        serde_json::to_string(&paste_kind).expect("paste encodes"),
+        r#"{"Paste":{"pasted_text":"ls","painted_input_pane_moved_by_others_count":0}}"#
+    );
+
+    let key_input = build_control_c_key_input();
+    let keyboard_kind = IpcRequestKind::Keyboard {
+        key_inputs: vec![key_input.clone()],
+        painted_input_pane_moved_by_others_count: 7,
+    };
+    assert_eq!(
+        serde_json::to_value(&keyboard_kind).expect("keyboard encodes"),
+        json!({
+            "Keyboard": {
+                "key_inputs": [serde_json::to_value(&key_input).expect("key input encodes")],
+                "painted_input_pane_moved_by_others_count": 7,
+            }
+        })
+    );
+    let key_input_json = serde_json::to_value(&key_input).expect("key input encodes");
+    assert!(!key_input_json
+        .as_object()
+        .expect("key input is an object")
+        .contains_key("input_sequence"));
+
+    let scroll_action = WireMouseAction::Scroll {
+        pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+        is_scrolling_up: true,
+        scroll_line_count: 3,
+    };
+    let mouse_kind = IpcRequestKind::Mouse(vec![scroll_action.clone()]);
+    assert_eq!(
+        serde_json::to_value(&mouse_kind).expect("mouse encodes"),
+        json!({ "Mouse": [scroll_action] })
+    );
+    assert_eq!(
+        serde_json::from_value::<IpcRequestKind>(json!({ "Mouse": [scroll_action] }))
+            .expect("an unnumbered round decodes"),
+        mouse_kind
+    );
+}
+
+#[test]
+fn numbered_keyboard_batch_paste_and_mouse_round_trip_with_their_input_numbers() {
+    let first_key = KeyInput {
+        input_sequence: NonZeroU64::new(10),
+        ..build_control_c_key_input()
+    };
+    let second_key = KeyInput {
+        input_sequence: NonZeroU64::new(11),
+        ..build_control_c_key_input()
+    };
+    let keyboard_kind = IpcRequestKind::Keyboard {
+        key_inputs: vec![first_key.clone(), second_key.clone()],
+        painted_input_pane_moved_by_others_count: 7,
+    };
+    assert_eq!(
+        serde_json::to_value(&keyboard_kind).expect("keyboard encodes"),
+        json!({
+            "Keyboard": {
+                "key_inputs": [
+                    serde_json::to_value(&first_key).expect("first key encodes"),
+                    serde_json::to_value(&second_key).expect("second key encodes"),
+                ],
+                "painted_input_pane_moved_by_others_count": 7,
+            }
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(&first_key).expect("key input encodes")["input_sequence"],
+        json!(10)
+    );
+    assert_eq!(
+        serde_json::to_value(&second_key).expect("key input encodes")["input_sequence"],
+        json!(11)
+    );
+    assert_eq!(round_trip_wire_message(&keyboard_kind), keyboard_kind);
+
+    let paste_kind = IpcRequestKind::Paste {
+        pasted_text: "hello".to_string(),
+        painted_input_pane_moved_by_others_count: 4,
+        input_sequence: NonZeroU64::new(12),
+    };
+    assert_eq!(
+        serde_json::to_value(&paste_kind).expect("paste encodes"),
+        json!({
+            "Paste": {
+                "pasted_text": "hello",
+                "painted_input_pane_moved_by_others_count": 4,
+                "input_sequence": 12,
+            }
+        })
+    );
+    assert_eq!(round_trip_wire_message(&paste_kind), paste_kind);
+
+    let scroll_action = WireMouseAction::Scroll {
+        pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+        is_scrolling_up: false,
+        scroll_line_count: 2,
+    };
+    let mouse_kind = IpcRequestKind::NumberedMouse {
+        actions: vec![scroll_action.clone()],
+        input_sequence: NonZeroU64::new(13).unwrap(),
+    };
+    assert_eq!(
+        serde_json::to_value(&mouse_kind).expect("mouse encodes"),
+        json!({
+            "NumberedMouse": {
+                "actions": [scroll_action],
+                "input_sequence": 13,
+            }
+        })
+    );
+    assert_eq!(round_trip_wire_message(&mouse_kind), mouse_kind);
+}
+
+#[test]
+fn viewer_requests_preserve_the_receiver_independently_of_the_request_number() {
+    for client_number in [1, 2] {
+        let client_id = ClientId::from_uuid(uuid::Uuid::from_u128(client_number));
+        let request = IpcRequest {
+            request_id: 71,
+            request_kind: IpcRequestKind::OpenOnViewer {
+                pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+                receiving_client_id: Some(client_id),
+                targets: vec![ViewerOpenTarget::Url {
+                    url: "https://example.com".to_string(),
+                }],
+                options: ViewerOpenOptions::default(),
+            },
+        };
+        assert_eq!(round_trip_wire_message(&request), request);
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["request_kind"]["OpenOnViewer"]
+                ["receiving_client_id"],
+            json!(client_id)
+        );
+    }
+}
+
+#[test]
+fn malformed_and_unknown_new_requests_and_events_are_refused_or_unknown() {
+    let unknown_request: IncomingRequest = serde_json::from_str(
+        r#"{"request_id":1,"request_kind":{"OpenOnViewerLater":{"pane_id":"00000000-0000-0000-0000-000000000001"}}}"#,
+    )
+    .expect("an unknown request kind decodes as unknown");
+    assert_eq!(
+        unknown_request,
+        IncomingRequest {
+            request_id: 1,
+            request_kind: MaybeKnown::Unknown {
+                variant_name: "OpenOnViewerLater".to_string(),
+            },
+        }
+    );
+    let unknown_event: crate::event::IncomingEvent = serde_json::from_str(
+        r#"{"FutureEvent":{"pane_id":"00000000-0000-0000-0000-000000000001"}}"#,
+    )
+    .expect("an unknown event decodes as unknown");
+    assert_eq!(
+        unknown_event,
+        MaybeKnown::Unknown {
+            variant_name: "FutureEvent".to_string(),
+        }
+    );
+    for malformed_request in [
+        r#"{"request_id":2,"request_kind":{"OpenOnViewer":{"pane_id":"00000000-0000-0000-0000-000000000001","targets":[]}}}"#,
+        r#"{"request_id":2,"request_kind":{"OpenOnViewer":{"pane_id":"00000000-0000-0000-0000-000000000001","targets":[],"options":{}}}}"#,
+        r#"{"request_id":3,"request_kind":{"NumberedMouse":{"actions":[],"input_sequence":0}}}"#,
+        r#"{"request_id":3,"request_kind":{"OpenOnViewerAnswer":{"open_on_viewer_request_id":1}}}"#,
+        r#"{"request_id":4,"request_kind":{"ClipboardRead":{}}}"#,
+        r#"{"request_id":5,"request_kind":{"FindPaneLink":{"pane_id":"00000000-0000-0000-0000-000000000001","line_index":-1,"column_index":0}}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<IncomingRequest>(malformed_request).is_err(),
+            "{malformed_request}"
+        );
+    }
+    for malformed_outcome in [
+        r#"{"Text":{}}"#,
+        r#"{"Refused":{}}"#,
+        r#"{"Refused":{"refusal":"UnknownReason"}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<ClipboardReadOutcome>(malformed_outcome).is_err(),
+            "{malformed_outcome}"
+        );
+    }
 }

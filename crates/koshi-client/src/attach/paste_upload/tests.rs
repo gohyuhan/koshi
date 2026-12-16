@@ -123,6 +123,7 @@ fn build_paste_request_kind(pasted_text: &str) -> IpcRequestKind {
     IpcRequestKind::Paste {
         pasted_text: pasted_text.to_string(),
         painted_input_pane_moved_by_others_count: 0,
+        input_sequence: None,
     }
 }
 

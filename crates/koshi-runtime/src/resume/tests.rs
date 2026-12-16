@@ -4336,7 +4336,7 @@ fn list_pane_screen_texts(resume_body: &ResumeBody) -> Vec<(PaneId, String)> {
 }
 
 #[test]
-fn a_format_six_resume_body_reads_back_with_its_text_and_an_empty_link_table() {
+fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_and_typist_tables() {
     // The build's own body, holding plain screens and no link on any cell.
     let resume_test_directory = TempDir::new().expect("create temp dir");
     let resume_file_path = resume_test_directory.path().join("session.resume");
@@ -4358,13 +4358,17 @@ fn a_format_six_resume_body_reads_back_with_its_text_and_an_empty_link_table() {
     write_resume_file(&resume_file_path, &resume_header, &resume_body)
         .expect("write the resume file");
 
-    // The same whole file, written as a build without hyperlinks writes it: a
-    // format 6 header, and no link table in any pane state.
+    // The same whole file, written as a format 6 build writes it: a format 6
+    // header, no link table in any pane state, and no typist map in the body.
     let mut resume_file_json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&resume_file_path).expect("read the file"))
             .expect("the resume file is JSON");
     resume_file_json["header"]["resume_format"] = serde_json::json!(6);
     remove_hyperlink_fields(&mut resume_file_json);
+    resume_file_json["raw_body"]
+        .as_object_mut()
+        .expect("the body is an object")
+        .remove("last_typist_client_id_by_pane_id");
     std::fs::write(
         &resume_file_path,
         serde_json::to_vec(&resume_file_json).expect("the format 6 file encodes"),
@@ -4377,11 +4381,13 @@ fn a_format_six_resume_body_reads_back_with_its_text_and_an_empty_link_table() {
     let read_body =
         read_resume_body(read_header.resume_format, &raw_body).expect("the format 6 body reads");
 
-    // Each pane comes back with its exact text and an empty link table.
+    // Each pane comes back with its exact text and an empty link table, and
+    // the body has an empty typist map.
     assert_eq!(
         list_pane_screen_texts(&read_body),
         expected_pane_screen_texts
     );
+    assert_eq!(read_body.last_typist_client_id_by_pane_id, HashMap::new());
     for carried_pane_state in read_body.carried_pane_state_by_pane_id.values() {
         assert_eq!(
             list_visible_hyperlink_entries(&carried_pane_state.terminal_state),

@@ -208,8 +208,9 @@ use koshi_ipc::event::{IncomingEvent, SessionEvent};
 use koshi_ipc::image_chunk::ImageChunkFrame;
 use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::{
-    ClientActionRefusal, ConnectionToken, FiredAction, IncomingResponse, IpcRequest,
-    IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent, WireMouseAction,
+    ClientActionRefusal, ClipboardReadOutcome, ClipboardReadRefusal, ConnectionToken, FiredAction,
+    IncomingResponse, IpcRequest, IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent,
+    ViewerOpenOutcome, ViewerOpenRefusal, WireMouseAction,
 };
 use koshi_ipc::remote_servers::SavedServer;
 use koshi_ipc::remote_wire::RemoteSessionRow;
@@ -4501,10 +4502,41 @@ fn run_attachment<B: Backend, W: Write>(
                         Ok(SessionEvent::PaneRemoved { pane_id }) => {
                             client.apply_notification_pane_removal(pane_id);
                         }
+                        // A pane asked this terminal to open targets. This terminal
+                        // has no opener, so the first target is refused with
+                        // `MissingOpener`.
+                        Ok(SessionEvent::OpenOnViewerRequested {
+                            open_on_viewer_request_id,
+                            targets,
+                            ..
+                        }) => {
+                            if let Some(failed_target) = targets.into_iter().next() {
+                                uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
+                                    open_on_viewer_request_id,
+                                    outcome: ViewerOpenOutcome::Refused {
+                                        failed_target,
+                                        refusal: ViewerOpenRefusal::MissingOpener,
+                                    },
+                                });
+                            }
+                        }
+                        // A pane asked this terminal to read its clipboard. This
+                        // terminal runs no clipboard read, so it refuses the read.
+                        Ok(SessionEvent::ClipboardReadRequested {
+                            clipboard_read_request_id,
+                            ..
+                        }) => {
+                            uplink.send_request(IpcRequestKind::ClipboardReadAnswer {
+                                clipboard_read_request_id,
+                                outcome: ClipboardReadOutcome::Refused {
+                                    refusal: ClipboardReadRefusal::ReadFailed,
+                                },
+                            });
+                        }
                         // A `PaneAttentionRaised` frame changes nothing in this
-                        // client. Every other frame is a `Pong`, which carries
-                        // nothing. The frames that end the attachment leave the
-                        // loop above.
+                        // client. Every other unhandled frame is a `Pong`, which
+                        // carries nothing. The frames that end the attachment
+                        // leave the loop above.
                         _ => {}
                     }
                 }

@@ -61,6 +61,7 @@ pub fn decode_key_event(host_key_event: KeyEvent) -> KeyInput {
         base_layout_key: host_key_event.base_layout_key,
         associated_text: host_key_event.associated_text,
         modifier_flags,
+        input_sequence: None,
     }
 }
 

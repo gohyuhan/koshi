@@ -26,8 +26,9 @@ use koshi_image::{AnimationFrame, FrameDelay, LoopPolicy};
 use koshi_ipc::image_chunk::IMAGE_CHUNK_FRAME_HEAD_BYTE_COUNT;
 use koshi_ipc::layout::SessionLayout;
 use koshi_ipc::protocol::{
-    FiredAction, GraphicsCapabilities, IpcRequest, PaintedInputView, RemoteCaller, WireMouseAction,
-    MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    ClipboardReadOutcome, ClipboardReadRefusal, FiredAction, GraphicsCapabilities, IpcRequest,
+    PaintedInputView, PaneLink, RemoteCaller, ViewerOpenOutcome, ViewerOpenRefusal,
+    WireMouseAction, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use koshi_ipc::transfer::{
     build_transfer_chunk_frame_head, Sha256Digest, TransferEntry, TransferEntryKind, TransferId,
@@ -258,6 +259,7 @@ fn build_image_snapshot(client_id: ClientId, image_record: Arc<ImageRecord>) -> 
                 retained_line_count: 0,
             },
             is_waiting: false,
+            input_sequences: None,
         }],
         client_snapshot: ClientSnapshot {
             client_id,
@@ -3013,19 +3015,47 @@ fn spawn_reporting_dispatcher(
     let (command_envelope_sender, command_envelope_receiver) = mpsc::channel();
     let dispatcher_thread = std::thread::spawn(move || {
         for runtime_event in inbox_receiver.iter().filter_map(answer_prepare_probe) {
-            if let RuntimeEvent::Ipc {
-                command_envelope,
-                response_sender,
-                ..
-            } = runtime_event
-            {
-                let _ = response_sender.send(CommandResult::Ok {
-                    command_id: command_envelope.command_id,
-                    emitted_events: Vec::new(),
-                });
-                if command_envelope_sender.send(*command_envelope).is_err() {
-                    break;
+            match runtime_event {
+                RuntimeEvent::Ipc {
+                    command_envelope,
+                    response_sender,
+                    ..
+                } => {
+                    let _ = response_sender.send(CommandResult::Ok {
+                        command_id: command_envelope.command_id,
+                        emitted_events: Vec::new(),
+                    });
+                    if command_envelope_sender.send(*command_envelope).is_err() {
+                        break;
+                    }
                 }
+                RuntimeEvent::IpcOpenOnViewer {
+                    targets,
+                    response_sender,
+                    ..
+                } => {
+                    let _ = response_sender.send(IpcResult::ViewerOpenResult(
+                        ViewerOpenOutcome::Refused {
+                            failed_target: targets.into_iter().next().expect("one target"),
+                            refusal: ViewerOpenRefusal::NoReceivingTerminal,
+                        },
+                    ));
+                }
+                RuntimeEvent::IpcClipboardRead {
+                    response_sender, ..
+                } => {
+                    let _ = response_sender.send(IpcResult::ClipboardRead(
+                        ClipboardReadOutcome::Refused {
+                            refusal: ClipboardReadRefusal::NoReceivingTerminal,
+                        },
+                    ));
+                }
+                RuntimeEvent::IpcFindPaneLink {
+                    response_sender, ..
+                } => {
+                    let _ = response_sender.send(IpcResult::PaneLink(PaneLink::NoLink));
+                }
+                _ => {}
             }
         }
     });
@@ -3669,6 +3699,7 @@ fn an_attached_connection_carries_every_field_of_the_key_input() {
         base_layout_key: Some('q'),
         associated_text: "e\u{301}".to_string(),
         modifier_flags: KeyModifierFlags::from_bits(0b1111_1111),
+        input_sequence: std::num::NonZeroU64::new(17),
     };
 
     connection
@@ -4053,6 +4084,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
         client_id: mouse_client_id,
         request_id,
         mouse_actions,
+        input_sequence: mouse_input_sequence,
     } = received_runtime_events.recv().expect("mouse round event")
     else {
         panic!("expected ClientMouse");
@@ -4060,6 +4092,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
     assert_eq!(mouse_client_id, client_id);
     assert_eq!(request_id, 6, "the round's own id crosses with it");
     assert_eq!(mouse_actions, sent_mouse_actions);
+    assert_eq!(mouse_input_sequence, None);
 
     connection
         .send(&IpcRequest {
@@ -4067,6 +4100,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
             request_kind: IpcRequestKind::Paste {
                 pasted_text: String::from("hello\nworld"),
                 painted_input_pane_moved_by_others_count: 5,
+                input_sequence: None,
             },
         })
         .expect("send paste");
@@ -4074,6 +4108,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
         client_id: paste_client_id,
         pasted_text,
         painted_input_pane_moved_by_others_count: paste_painted_count,
+        input_sequence: paste_input_sequence,
     } = received_runtime_events.recv().expect("paste event")
     else {
         panic!("expected ClientPaste");
@@ -4081,11 +4116,40 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
     assert_eq!(paste_client_id, client_id);
     assert_eq!(pasted_text, "hello\nworld");
     assert_eq!(paste_painted_count, 5);
+    assert_eq!(paste_input_sequence, None);
+
+    connection
+        .send(&IpcRequest {
+            request_id: 8,
+            request_kind: IpcRequestKind::NumberedMouse {
+                actions: sent_mouse_actions.clone(),
+                input_sequence: std::num::NonZeroU64::new(42).unwrap(),
+            },
+        })
+        .expect("send numbered mouse round");
+    let RuntimeEvent::ClientMouse {
+        client_id: mouse_client_id,
+        request_id,
+        mouse_actions,
+        input_sequence: numbered_mouse_input_sequence,
+    } = received_runtime_events
+        .recv()
+        .expect("numbered mouse round")
+    else {
+        panic!("expected ClientMouse");
+    };
+    assert_eq!(mouse_client_id, client_id);
+    assert_eq!(request_id, 8);
+    assert_eq!(mouse_actions, sent_mouse_actions);
+    assert_eq!(
+        numbered_mouse_input_sequence,
+        Some(std::num::NonZeroU64::new(42).unwrap())
+    );
 
     // A kind the reading half does not forward ends it, which detaches.
     connection
         .send(&IpcRequest {
-            request_id: 8,
+            request_id: 9,
             request_kind: IpcRequestKind::Discovery,
         })
         .expect("send discovery");
@@ -4098,7 +4162,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
     };
     assert_eq!(detached_client_id, client_id);
 
-    // The goodbye is the first frame after the attach reply: none of the six
+    // The goodbye is the first frame after the attach reply: none of the seven
     // requests above was answered with an `IpcResponse`.
     assert_eq!(
         connection.recv::<SessionEvent>().expect("goodbye frame"),
@@ -9843,4 +9907,63 @@ fn a_pane_port_list_from_a_whole_machine_grant_is_prepared() {
         ),
         build_prepared_response(2)
     );
+}
+
+#[test]
+fn viewer_requests_route_to_the_runtime_and_send_no_command() {
+    let (ipc_server, session_id, runtime_directory, dispatcher_thread, received_command_envelopes) =
+        start_reporting_test_server("viewer-control-refusal");
+    let mut connection = connect_greeted_connection(&runtime_directory, session_id);
+    let target_url = "https://example.com".to_string();
+
+    let cases = [
+        (
+            2,
+            IpcRequestKind::OpenOnViewer {
+                pane_id: PaneId::new(),
+                receiving_client_id: None,
+                targets: vec![koshi_ipc::protocol::ViewerOpenTarget::Url {
+                    url: target_url.clone(),
+                }],
+                options: koshi_ipc::protocol::ViewerOpenOptions::default(),
+            },
+            IpcResult::ViewerOpenResult(ViewerOpenOutcome::Refused {
+                failed_target: koshi_ipc::protocol::ViewerOpenTarget::Url { url: target_url },
+                refusal: ViewerOpenRefusal::NoReceivingTerminal,
+            }),
+        ),
+        (
+            3,
+            IpcRequestKind::ClipboardRead {
+                pane_id: PaneId::new(),
+            },
+            IpcResult::ClipboardRead(ClipboardReadOutcome::Refused {
+                refusal: ClipboardReadRefusal::NoReceivingTerminal,
+            }),
+        ),
+        (
+            4,
+            IpcRequestKind::FindPaneLink {
+                pane_id: PaneId::new(),
+                line_index: 0,
+                column_index: 0,
+            },
+            IpcResult::PaneLink(PaneLink::NoLink),
+        ),
+    ];
+    for (request_id, request_kind, expected_result) in cases {
+        assert_eq!(
+            exchange_request(&mut connection, request_id, request_kind),
+            IpcResponse {
+                request_id: Some(request_id),
+                answer_result: expected_result,
+            }
+        );
+    }
+    assert_eq!(
+        received_command_envelopes.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    );
+    drop(connection);
+    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
 }

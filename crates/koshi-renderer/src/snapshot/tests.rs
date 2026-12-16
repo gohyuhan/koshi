@@ -147,6 +147,7 @@ fn build_render_snapshot_fixture(terminal_grid: Grid) -> RenderSnapshot {
             retained_line_count: 0,
         },
         is_waiting: false,
+        input_sequences: None,
     };
 
     let client_snapshot = ClientSnapshot {

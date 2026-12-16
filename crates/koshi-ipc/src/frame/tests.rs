@@ -185,6 +185,9 @@ pub(crate) fn build_painted_frame() -> PaintedFrame {
             }),
             has_selection: true,
             is_waiting: true,
+            taken_input_sequence: None,
+            settled_input_sequence: None,
+            prompt_input_sequence: None,
         }],
         client_snapshot: FrameClient {
             client_id: ClientId::from_uuid(Uuid::from_u128(3)),
@@ -880,5 +883,78 @@ fn a_frame_pane_without_hyperlinks_decodes_to_an_empty_list() {
         serde_json::from_value::<PaintedFrame>(linked_encoded_json)
             .expect("the linked frame decodes"),
         linked_painted_frame
+    );
+}
+
+#[test]
+fn an_unnumbered_client_frame_omits_every_input_sequence_field() {
+    let unnumbered_frame = build_painted_frame();
+    let unnumbered_json = serde_json::to_value(&unnumbered_frame).expect("frame encodes");
+    let pane_fields = unnumbered_json["pane_snapshots"][0]
+        .as_object()
+        .expect("a pane encodes as an object");
+    for field_name in [
+        "taken_input_sequence",
+        "settled_input_sequence",
+        "prompt_input_sequence",
+    ] {
+        assert!(!pane_fields.contains_key(field_name), "{field_name}");
+    }
+    let legacy_json = unnumbered_json.to_string();
+    let decoded_frame: PaintedFrame =
+        serde_json::from_str(&legacy_json).expect("a frame without input sequences decodes");
+    assert_eq!(decoded_frame.pane_snapshots[0].taken_input_sequence, None);
+    assert_eq!(decoded_frame.pane_snapshots[0].settled_input_sequence, None);
+    assert_eq!(decoded_frame.pane_snapshots[0].prompt_input_sequence, None);
+}
+
+#[test]
+fn each_numbered_client_frame_carries_its_own_input_sequences() {
+    let first_client_id = ClientId::from_uuid(Uuid::from_u128(21));
+    let second_client_id = ClientId::from_uuid(Uuid::from_u128(22));
+    let mut first_frame = build_painted_frame();
+    first_frame.client_snapshot.client_id = first_client_id;
+    first_frame.pane_snapshots[0].taken_input_sequence = NonZeroU64::new(11);
+    first_frame.pane_snapshots[0].settled_input_sequence = NonZeroU64::new(9);
+    first_frame.pane_snapshots[0].prompt_input_sequence = NonZeroU64::new(7);
+    let mut second_frame = build_painted_frame();
+    second_frame.client_snapshot.client_id = second_client_id;
+    second_frame.pane_snapshots[0].taken_input_sequence = NonZeroU64::new(40);
+    second_frame.pane_snapshots[0].settled_input_sequence = NonZeroU64::new(38);
+    second_frame.pane_snapshots[0].prompt_input_sequence = None;
+
+    let first_json = serde_json::to_value(&first_frame).expect("first frame encodes");
+    assert_eq!(
+        first_json["pane_snapshots"][0]["taken_input_sequence"],
+        json!(11)
+    );
+    assert_eq!(
+        first_json["pane_snapshots"][0]["settled_input_sequence"],
+        json!(9)
+    );
+    assert_eq!(
+        first_json["pane_snapshots"][0]["prompt_input_sequence"],
+        json!(7)
+    );
+    assert_eq!(
+        serde_json::from_value::<PaintedFrame>(first_json).expect("first frame decodes"),
+        first_frame
+    );
+    let second_json = serde_json::to_value(&second_frame).expect("second frame encodes");
+    assert_eq!(
+        second_json["pane_snapshots"][0]["taken_input_sequence"],
+        json!(40)
+    );
+    assert_eq!(
+        second_json["pane_snapshots"][0]["settled_input_sequence"],
+        json!(38)
+    );
+    assert!(!second_json["pane_snapshots"][0]
+        .as_object()
+        .expect("a pane encodes as an object")
+        .contains_key("prompt_input_sequence"));
+    assert_eq!(
+        serde_json::from_value::<PaintedFrame>(second_json).expect("second frame decodes"),
+        second_frame
     );
 }

@@ -555,6 +555,7 @@ fn build_key_press(key: Key) -> KeyInput {
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags: KeyModifierFlags::NONE,
+        input_sequence: None,
     }
 }
 
@@ -836,6 +837,7 @@ fn a_complete_event_survives_its_serde_round_trip() {
         base_layout_key: Some('\''),
         associated_text: "łó".to_string(),
         modifier_flags: KeyModifierFlags::from_bits(0b1111_1111),
+        input_sequence: None,
     };
     let encoded_key_input = serde_json::to_string(&key_input).expect("serializes");
     assert_eq!(

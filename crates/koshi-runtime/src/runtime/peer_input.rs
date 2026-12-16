@@ -250,10 +250,11 @@ impl Server {
     ///
     /// Five paths call it, each once the pane took the bytes: keystrokes
     /// ([`Server::handle_key_inputs`]), pasted text
-    /// ([`Server::handle_host_paste`]), a `core:write-to-pane` write from a key
+    /// ([`Server::handle_host_paste_with_input_sequence`]), a `core:write-to-pane` write from a key
     /// binding or a mouse action of `client_id`, a forwarded mouse report
-    /// ([`Server::forward_mouse_to_pane`]), and alternate-scroll arrows
-    /// ([`Server::write_alternate_scroll_arrows`]).
+    /// ([`Server::forward_mouse_to_pane_with_input_sequence`]), and
+    /// alternate-scroll arrows
+    /// ([`Server::write_alternate_scroll_arrows_with_input_sequence`]).
     ///
     /// Example: Alice's newest queued frame names no pane for Bob, whose
     /// floating pane tray is open, and Bob's `ls` reaches pane 3: Alice's
@@ -292,7 +293,7 @@ impl Server {
     ///
     /// Three paths call it, each once the pane took the bytes: keystrokes
     /// ([`Server::handle_key_inputs`]), pasted text
-    /// ([`Server::handle_host_paste`]), and a `core:write-to-pane` write from
+    /// ([`Server::handle_host_paste_with_input_sequence`]), and a `core:write-to-pane` write from
     /// a key binding or a mouse binding of `client_id`.
     ///
     /// Example: Alice types `make` in pane 3, then Bob turns the wheel over
@@ -306,43 +307,6 @@ impl Server {
             .insert(pane_id, client_id);
     }
 
-    /// Count the queued marks of subscription `subscription_index` as taken at
-    /// `current_time` when the writing thread took the first frame that named
-    /// them
-    /// ([`EventBus::request_frame_taken_notice`](crate::runtime::bus::EventBus::request_frame_taken_notice)).
-    /// Each queue answer counts the marks of every frame the writing thread
-    /// took. The lowest frame number that still waits keeps a request: the
-    /// writing thread hands a
-    /// [`RuntimeEvent::QueuedFrameTaken`](crate::runtime::event::RuntimeEvent::QueuedFrameTaken)
-    /// to the dispatcher once it takes that frame, and the pass that event
-    /// starts counts again.
-    ///
-    /// Example: Bob's mark is queued at frame 1, Carol's at frame 2, and Dan's
-    /// at frame 4. The writing thread took frames 1 to 3, and frame 4 waits
-    /// for a paint report. One answer counts Bob's and Carol's marks as taken,
-    /// and Dan's mark waits for the take of frame 4.
-    pub(crate) fn record_peer_input_frames_taken(
-        &mut self,
-        subscription_index: usize,
-        current_time: Instant,
-    ) {
-        let frame_subscription = &mut self.subscriptions[subscription_index];
-        while let Some(first_queued_frame_number) = frame_subscription
-            .peer_input_view
-            .find_first_queued_frame_number()
-        {
-            let Some(taken_frame_count) = self.event_bus.request_frame_taken_notice(
-                frame_subscription.subscriber_id,
-                first_queued_frame_number,
-            ) else {
-                return;
-            };
-            frame_subscription
-                .peer_input_view
-                .record_frames_taken(taken_frame_count, current_time);
-        }
-    }
-
     /// Bring each subscriber's marks of other clients' input up to date at
     /// `current_time`:
     ///
@@ -352,7 +316,7 @@ impl Server {
     ///    holds loses every mark.
     /// 2. Count each queued mark as taken once the writing thread took the
     ///    first frame that named it
-    ///    ([`Server::record_peer_input_frames_taken`]).
+    ///    ([`Server::record_all_frame_values_taken`]).
     /// 3. Remove each expired mark ([`PeerInputView::remove_expired_marks`]),
     ///    and mark the subscriber's view changed when one was removed.
     ///
@@ -378,7 +342,7 @@ impl Server {
                 None => peer_input_view.remove_absent_marks(|_, _| false),
             }
             self.subscriptions[subscription_index].peer_input_view = peer_input_view;
-            self.record_peer_input_frames_taken(subscription_index, current_time);
+            self.record_all_frame_values_taken(subscription_index, current_time);
             let frame_subscription = &mut self.subscriptions[subscription_index];
             if frame_subscription
                 .peer_input_view

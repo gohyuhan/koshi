@@ -6,6 +6,7 @@
 use super::*;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::sync::{mpsc, Arc};
 
 use crate::runtime::command::tests::{
@@ -40,6 +41,7 @@ use koshi_client::input::{InputReadStamp, KeyOutcome};
 use koshi_client::Client as ViewerClient;
 use koshi_ipc::protocol::FiredAction;
 use koshi_pty::error::PtyError;
+use koshi_renderer::snapshot::Delivery;
 
 use crate::server::Server;
 
@@ -2728,7 +2730,7 @@ fn typing_on_the_alternate_screen_leaves_the_view_to_the_program() {
 fn pasting_snaps_a_scrolled_up_view_back_to_live_output() {
     let (mut server, pane_id, client_id, _viewer) = build_server_with_scrolled_client();
 
-    server.handle_host_paste(client_id, "ls\n");
+    server.handle_host_paste_with_input_sequence(client_id, "ls\n", None);
     assert_eq!(get_client_scroll_offset(&server, client_id, pane_id), 0);
 }
 
@@ -2739,7 +2741,7 @@ fn an_empty_host_paste_writes_nothing() {
 
     // Selecting nothing and hitting the OS paste key hands the session an
     // empty string. No empty write reaches the shell.
-    server.handle_host_paste(client_id, "");
+    server.handle_host_paste_with_input_sequence(client_id, "", None);
 
     assert_eq!(
         fake_pty_backend
@@ -2756,7 +2758,7 @@ fn a_host_paste_from_an_unknown_client_writes_nothing() {
 
     // A paste arriving for a client the session does not know has no lock mode
     // to read and writes nothing.
-    server.handle_host_paste(ClientId::new(), "ls");
+    server.handle_host_paste_with_input_sequence(ClientId::new(), "ls", None);
 
     assert_eq!(
         fake_pty_backend
@@ -2778,7 +2780,7 @@ fn a_host_paste_still_reaches_the_pane_while_the_client_is_locked() {
     );
     assert_eq!(get_client_lock_mode(&server, client_id), LockMode::Locked);
 
-    server.handle_host_paste(client_id, "ls");
+    server.handle_host_paste_with_input_sequence(client_id, "ls", None);
 
     // Locked mode passes what it does not bind, and it binds no paste.
     assert_eq!(
@@ -2816,7 +2818,7 @@ fn a_host_paste_writes_nothing_when_the_focused_pane_is_suppressed() {
         "test setup: the sole pane must be suppressed at this size"
     );
 
-    server.handle_host_paste(client_id, "ls");
+    server.handle_host_paste_with_input_sequence(client_id, "ls", None);
 
     assert_eq!(
         fake_pty_backend
@@ -2878,6 +2880,7 @@ fn build_shift_enter_press() -> KeyInput {
         base_layout_key: None,
         associated_text: String::new(),
         modifier_flags: KeyModifierFlags::SHIFT,
+        input_sequence: None,
     }
 }
 
@@ -2892,6 +2895,44 @@ fn default_sends_legacy_shift_enter_to_pane_without_keyboard_flags() {
         get_pane_write_bytes(&fake_pty_backend, pane_id),
         b"\r".to_vec()
     );
+}
+
+#[test]
+fn an_unwritten_key_does_not_take_its_input_sequence() {
+    let (mut server, fake_pty_backend, client_id, _viewer) = build_test_server();
+    let pane_id = get_only_pane_id(&server);
+    let (delivery_receiver, _) = server.subscribe(client_id, 60, None);
+    server.handle_attach_answer_received(client_id);
+    let unwritten_key_release = KeyInput {
+        key_event_kind: KeyEventKind::Release,
+        input_sequence: Some(NonZeroU64::new(7).expect("nonzero")),
+        ..build_shift_enter_press()
+    };
+
+    server.handle_key_inputs(
+        client_id,
+        &[unwritten_key_release, build_shift_enter_press()],
+    );
+
+    assert_eq!(
+        get_pane_write_bytes(&fake_pty_backend, pane_id),
+        b"\r".to_vec()
+    );
+    server.mark_client_view_changed(client_id);
+    server.push_frames(Instant::now());
+    let frame = delivery_receiver
+        .try_iter()
+        .find_map(|delivery| match delivery {
+            Delivery::Frame(frame) => Some(frame),
+            _ => None,
+        })
+        .expect("frame");
+    let input_sequences = frame
+        .pane_snapshots
+        .iter()
+        .find(|pane| pane.pane_id == pane_id)
+        .and_then(|pane| pane.input_sequences);
+    assert_eq!(input_sequences, None);
 }
 
 #[test]
@@ -3122,7 +3163,7 @@ fn keys_and_paste_set_the_last_typist_and_mouse_input_does_not() {
         Some(&alice_client_id)
     );
 
-    server.handle_host_paste(bob_client_id, "ls\n");
+    server.handle_host_paste_with_input_sequence(bob_client_id, "ls\n", None);
     assert_eq!(
         server.last_typist_client_id_by_pane_id.get(&pane_id),
         Some(&bob_client_id)
@@ -3134,12 +3175,13 @@ fn keys_and_paste_set_the_last_typist_and_mouse_input_does_not() {
         SystemTime::UNIX_EPOCH,
         Instant::now(),
     );
-    server.forward_mouse_to_pane(
+    server.forward_mouse_to_pane_with_input_sequence(
         alice_client_id,
         pane_id,
         MouseKind::Press(MouseButton::Left),
         BindingModifierFlags::NONE,
         Point { column: 0, row: 0 },
+        None,
     );
     assert_eq!(
         server.last_typist_client_id_by_pane_id.get(&pane_id),
@@ -3152,7 +3194,13 @@ fn keys_and_paste_set_the_last_typist_and_mouse_input_does_not() {
         SystemTime::UNIX_EPOCH,
         Instant::now(),
     );
-    server.write_alternate_scroll_arrows(alice_client_id, pane_id, true, 1);
+    server.write_alternate_scroll_arrows_with_input_sequence(
+        alice_client_id,
+        pane_id,
+        true,
+        1,
+        None,
+    );
     assert_eq!(
         server.last_typist_client_id_by_pane_id.get(&pane_id),
         Some(&bob_client_id)
