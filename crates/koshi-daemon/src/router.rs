@@ -3335,6 +3335,7 @@ fn serve_router_request(
                         }
                         let events_sender = router_events_sender.clone();
                         let worker_data_directory = data_directory;
+                        let worker_mount_key = mount_key.clone();
                         let spawn_result = std::thread::Builder::new()
                             .name("koshi-session-folder-open".to_string())
                             .spawn(move || {
@@ -3342,7 +3343,10 @@ fn serve_router_request(
                                     &worker_data_directory,
                                     prepared_folder_mount,
                                 );
-                                let event = RouterEvent::SessionFolderOpened { mount_key, outcome };
+                                let event = RouterEvent::SessionFolderOpened {
+                                    mount_key: worker_mount_key,
+                                    outcome,
+                                };
                                 if let Err(std::sync::mpsc::SendError(event)) =
                                     events_sender.send(event)
                                 {
@@ -3412,7 +3416,6 @@ fn serve_router_request(
                     Ok(()) => RouterResult::SessionFolderClosed,
                     Err(refusal_message) => build_refused_result(refusal_message),
                 });
-                return;
             }
             #[cfg(not(target_os = "linux"))]
             {

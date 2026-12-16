@@ -1015,6 +1015,16 @@ impl SessionFolder {
         *lock(&self.shared.watch_record_sender) = Some(sender);
     }
 
+    /// Return the known id of the entry `path_names` names, without a desk call.
+    pub fn known_entry_id_for_path(&self, path_names: &[String]) -> Option<u64> {
+        let id_table = lock(&self.shared.id_table);
+        let mut current_id = ROOT_ENTRY_ID;
+        for name in path_names {
+            current_id = id_table.find_entry_id(current_id, name)?;
+        }
+        Some(current_id)
+    }
+
     /// Return the id of `entry_id` when the id table holds one.
     pub fn known_entry_id(&self, entry_id: u64) -> Option<u64> {
         let id_table = lock(&self.shared.id_table);
