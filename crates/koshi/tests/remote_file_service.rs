@@ -905,12 +905,12 @@ fn a_name_change_round_trip_over_tls() {
         .join("made-by-call");
     let connection = dial(&test_session, &granted_token).expect("the connection dials");
     let folder_attributes = connection
-        .create_folder(&path_names_of(&folder_path))
+        .create_folder(&path_names_of(&folder_path), 0o777)
         .expect("the folder creates");
     assert_eq!(folder_attributes.entry_kind, FileEntryKind::Directory);
     let file_path = folder_path.join("new.txt");
     let file_attributes = connection
-        .create_file(&path_names_of(&file_path))
+        .create_file(&path_names_of(&file_path), 0o666)
         .expect("the file creates");
     assert_eq!(file_attributes.entry_kind, FileEntryKind::RegularFile);
     let renamed_path = folder_path.join("renamed.txt");

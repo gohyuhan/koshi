@@ -780,9 +780,11 @@ impl FileServiceConnection {
     pub fn create_file(
         &self,
         path_names: &[String],
+        unix_mode: u32,
     ) -> Result<FileServiceAttributes, FileServiceCallError> {
         self.run_attributes_call(&FileServiceCall::CreateFile {
             path_names: path_names.to_vec(),
+            unix_mode,
         })
     }
 
@@ -795,9 +797,11 @@ impl FileServiceConnection {
     pub fn create_folder(
         &self,
         path_names: &[String],
+        unix_mode: u32,
     ) -> Result<FileServiceAttributes, FileServiceCallError> {
         self.run_attributes_call(&FileServiceCall::CreateFolder {
             path_names: path_names.to_vec(),
+            unix_mode,
         })
     }
 

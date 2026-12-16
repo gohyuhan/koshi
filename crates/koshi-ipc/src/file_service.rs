@@ -141,11 +141,15 @@ pub enum FileServiceCall {
     CreateFile {
         /// The file's path: names from a root.
         path_names: Vec<String>,
+        /// The permission bits the caller asks for.
+        unix_mode: u32,
     },
     /// Create one folder.
     CreateFolder {
         /// The folder's path: names from a root.
         path_names: Vec<String>,
+        /// The permission bits the caller asks for.
+        unix_mode: u32,
     },
     /// Create one symbolic link.
     CreateLink {

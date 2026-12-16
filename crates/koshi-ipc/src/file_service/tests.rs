@@ -661,9 +661,11 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
         },
         FileServiceCall::CreateFile {
             path_names: name_list(&["a.txt"]),
+            unix_mode: 0o666,
         },
         FileServiceCall::CreateFolder {
             path_names: name_list(&["dir"]),
+            unix_mode: 0o777,
         },
         FileServiceCall::CreateLink {
             path_names: name_list(&["link"]),

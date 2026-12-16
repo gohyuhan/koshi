@@ -1380,9 +1380,14 @@ fn serve_create_entry_call(
 pub(crate) fn serve_create_file_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
+    unix_mode: u32,
 ) -> CallServeOutcome {
     serve_create_entry_call(write_context, path_names, |change_target| {
-        create_file_in_change_folder(&change_target.change_folder, &change_target.entry_name)
+        create_file_in_change_folder(
+            &change_target.change_folder,
+            &change_target.entry_name,
+            unix_mode,
+        )
     })
 }
 
@@ -1390,9 +1395,14 @@ pub(crate) fn serve_create_file_call(
 pub(crate) fn serve_create_folder_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
+    unix_mode: u32,
 ) -> CallServeOutcome {
     serve_create_entry_call(write_context, path_names, |change_target| {
-        create_folder_in_change_folder(&change_target.change_folder, &change_target.entry_name)
+        create_folder_in_change_folder(
+            &change_target.change_folder,
+            &change_target.entry_name,
+            unix_mode,
+        )
     })
 }
 
@@ -1424,6 +1434,7 @@ pub(crate) fn serve_create_link_call(
 fn create_file_in_change_folder(
     change_folder: &ChangeFolder,
     entry_name: &str,
+    unix_mode: u32,
 ) -> Result<(), FileServiceRefusal> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let entry_c_string =
@@ -1434,7 +1445,7 @@ fn create_file_in_change_folder(
             change_folder.folder.as_raw_fd(),
             entry_c_string.as_ptr(),
             libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o666,
+            unix_mode & 0o7777,
         )
     };
     if created_descriptor < 0 {
@@ -1450,6 +1461,7 @@ fn create_file_in_change_folder(
 fn create_file_in_change_folder(
     change_folder: &ChangeFolder,
     entry_name: &str,
+    _unix_mode: u32,
 ) -> Result<(), FileServiceRefusal> {
     use windows_sys::Wdk::Storage::FileSystem::FILE_CREATE;
     use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES};
@@ -1469,6 +1481,7 @@ fn create_file_in_change_folder(
 fn create_folder_in_change_folder(
     change_folder: &ChangeFolder,
     entry_name: &str,
+    unix_mode: u32,
 ) -> Result<(), FileServiceRefusal> {
     use std::os::fd::AsRawFd;
     let entry_c_string =
@@ -1478,7 +1491,7 @@ fn create_folder_in_change_folder(
         libc::mkdirat(
             change_folder.folder.as_raw_fd(),
             entry_c_string.as_ptr(),
-            0o777,
+            (unix_mode & 0o7777) as u16,
         )
     };
     if mkdir_result != 0 {
@@ -1491,6 +1504,7 @@ fn create_folder_in_change_folder(
 fn create_folder_in_change_folder(
     change_folder: &ChangeFolder,
     entry_name: &str,
+    _unix_mode: u32,
 ) -> Result<(), FileServiceRefusal> {
     use windows_sys::Wdk::Storage::FileSystem::FILE_CREATE;
     use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES};
@@ -1510,6 +1524,7 @@ fn create_folder_in_change_folder(
 fn create_file_in_change_folder(
     _change_folder: &ChangeFolder,
     _entry_name: &str,
+    _unix_mode: u32,
 ) -> Result<(), FileServiceRefusal> {
     Err(FileServiceRefusal::IoError {
         error_detail: "no file create on this platform".to_string(),
@@ -1520,6 +1535,7 @@ fn create_file_in_change_folder(
 fn create_folder_in_change_folder(
     _change_folder: &ChangeFolder,
     _entry_name: &str,
+    _unix_mode: u32,
 ) -> Result<(), FileServiceRefusal> {
     Err(FileServiceRefusal::IoError {
         error_detail: "no folder create on this platform".to_string(),

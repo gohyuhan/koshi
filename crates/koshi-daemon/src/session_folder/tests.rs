@@ -778,7 +778,7 @@ fn local_file_lives_in_local_store_without_desk_and_unmount_clears_mounted_state
     let folder =
         SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
     let created = folder
-        .create_file(ROOT_ENTRY_ID, ".DS_Store")
+        .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o644)
         .expect("the local file creates");
     assert_eq!(created.attributes.entry_kind, FileEntryKind::RegularFile);
     assert_eq!(created.attributes.file_length_bytes, 0);
@@ -880,7 +880,7 @@ fn closed_handle_unmount_keeps_the_next_handle_state() {
     let second = SessionFolder::open(state_directory.path(), &saved_server)
         .expect("the second folder opens");
     let created = second
-        .create_file(ROOT_ENTRY_ID, ".DS_Store")
+        .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o644)
         .expect("the local file creates");
     second
         .write_file_range(created.entry_id, 0, b"xy")
@@ -1417,6 +1417,7 @@ fn adjacent_log_records_stream_as_one_four_mib_file_range() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "needs /dev/fuse and fusermount3"]
 fn a_mounted_session_folder_reads_a_locally_written_file() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let fake_desk = spawn_fake_desk("version-2");

@@ -1,13 +1,12 @@
 //! The Linux FUSE file system over one `SessionFolder`.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
@@ -17,7 +16,7 @@ use fuser::{
     ReplyOpen, ReplyStatfs, ReplyWrite, Request, Session, SessionACL, TimeOrNow, WriteFlags,
 };
 use koshi_ipc::file_service::{
-    CreatedLinkTarget, EntryChangeKind, FileEntryKind, FileServiceAttributes, FileServiceRefusal,
+    CreatedLinkTarget, FileEntryKind, FileServiceAttributes, FileServiceRefusal,
     FileServiceWatchRecord,
 };
 
@@ -129,10 +128,8 @@ pub fn mount_session_folder(
     session_folder
         .read_entry_attributes(ROOT_INODE)
         .map_err(SessionFolderMountError::RootAttributes)?;
-    let replay_state = Arc::new(ReplayState::default());
     let file_system = SessionFolderFileSystem {
         folder: Arc::clone(&session_folder),
-        replay_state: Arc::clone(&replay_state),
     };
     let mut config = Config::default();
     config.mount_options = vec![
@@ -152,18 +149,11 @@ pub fn mount_session_folder(
     let notifier = session.notifier();
     let background = session.spawn().map_err(SessionFolderMountError::Mount)?;
     session_folder.note_mounted(std::time::Instant::now());
-    let replay_mount_path = mount_path.clone();
-    let replay_folder = Arc::clone(&session_folder);
-    let _replay_thread = std::thread::Builder::new()
-        .name("koshi-session-folder-replay".to_string())
+    let watch_folder = Arc::clone(&session_folder);
+    let _watch_thread = std::thread::Builder::new()
+        .name("koshi-session-folder-watch".to_string())
         .spawn(move || {
-            run_replay_loop(
-                replay_folder,
-                replay_mount_path,
-                notifier,
-                replay_state,
-                watch_records,
-            );
+            run_watch_loop(watch_folder, notifier, watch_records);
         });
     Ok(MountedSessionFolder {
         mount_path,
@@ -172,78 +162,23 @@ pub fn mount_session_folder(
     })
 }
 
-#[derive(Default)]
-struct ReplayState {
-    active_thread_id: AtomicU32,
-    attributes: Mutex<Option<FileServiceAttributes>>,
-}
-
-impl ReplayState {
-    fn is_replaying(&self, process_id: u32) -> bool {
-        process_id != 0 && self.active_thread_id.load(Ordering::SeqCst) == process_id
-    }
-
-    fn begin(&self, process_id: u32, attributes: Option<FileServiceAttributes>) {
-        *self
-            .attributes
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = attributes;
-        self.active_thread_id.store(process_id, Ordering::SeqCst);
-    }
-
-    fn end(&self) {
-        self.active_thread_id.store(0, Ordering::SeqCst);
-        *self
-            .attributes
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
-    }
-
-    fn attributes(&self) -> Option<FileServiceAttributes> {
-        self.attributes
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
-}
-
-fn current_thread_id() -> u32 {
-    // SAFETY: gettid has no preconditions and returns the calling thread's id.
-    unsafe { libc::syscall(libc::SYS_gettid) as u32 }
-}
-
-fn run_replay_loop(
+fn run_watch_loop(
     folder: Arc<SessionFolder>,
-    mount_path: PathBuf,
     notifier: Notifier,
-    replay_state: Arc<ReplayState>,
     watch_records: Receiver<FileServiceWatchRecord>,
 ) {
-    loop {
-        let watch_record = match watch_records.recv() {
-            Ok(watch_record) => watch_record,
-            Err(_) => return,
-        };
+    while let Ok(watch_record) = watch_records.recv() {
         match watch_record {
             FileServiceWatchRecord::EntryChanged {
                 folder_path_names,
                 entry_name,
-                change_kind,
-                attributes,
                 ..
             } => {
                 let mut path_names = folder_path_names;
-                path_names.push(entry_name.clone());
+                path_names.push(entry_name);
                 if let Some(entry_id) = folder.known_entry_id_for_path(&path_names) {
                     let _ = notifier.inval_inode(INodeNo(entry_id), 0, 0);
                 }
-                let mut local_path = mount_path.clone();
-                for name in &path_names {
-                    local_path.push(name);
-                }
-                replay_state.begin(current_thread_id(), attributes.clone());
-                replay_change(&folder, &local_path, change_kind, attributes.as_ref());
-                replay_state.end();
             }
             FileServiceWatchRecord::WatchEnded { .. } => {
                 let _ = notifier.inval_inode(INodeNo(ROOT_INODE), 0, 0);
@@ -252,81 +187,11 @@ fn run_replay_loop(
                 let _ = notifier.inval_inode(INodeNo(ROOT_INODE), 0, 0);
             }
         }
-        match watch_records.try_recv() {
-            Ok(_) | Err(TryRecvError::Disconnected) => {}
-            Err(TryRecvError::Empty) => {}
-        }
-    }
-}
-
-fn replay_change(
-    folder: &SessionFolder,
-    local_path: &Path,
-    change_kind: EntryChangeKind,
-    attributes: Option<&FileServiceAttributes>,
-) {
-    match change_kind {
-        EntryChangeKind::Removed => {
-            if local_path.is_dir() {
-                let _ = fs::remove_dir(local_path);
-            } else {
-                let _ = fs::remove_file(local_path);
-            }
-            if let (Some(parent), Some(name)) = (local_path.parent(), local_path.file_name()) {
-                let _ = (folder, parent, name);
-            }
-        }
-        EntryChangeKind::Created | EntryChangeKind::Renamed => match attributes {
-            Some(attributes) => create_local_entry(local_path, attributes),
-            None => {
-                if local_path.is_dir() {
-                    let _ = fs::remove_dir(local_path);
-                } else {
-                    let _ = fs::remove_file(local_path);
-                }
-            }
-        },
-        EntryChangeKind::ContentChanged => {
-            let Some(attributes) = attributes else {
-                return;
-            };
-            if let Ok(file) = fs::OpenOptions::new().write(true).open(local_path) {
-                let _ = file.set_len(attributes.file_length_bytes);
-            }
-        }
-        EntryChangeKind::AttributesChanged => {
-            let Some(attributes) = attributes else {
-                return;
-            };
-            let _ = fs::set_permissions(
-                local_path,
-                fs::Permissions::from_mode(attributes.unix_mode & 0o7777),
-            );
-        }
-    }
-}
-
-fn create_local_entry(local_path: &Path, attributes: &FileServiceAttributes) {
-    match attributes.entry_kind {
-        FileEntryKind::Directory => {
-            let _ = fs::create_dir(local_path);
-        }
-        FileEntryKind::SymbolicLink => {
-            let _ = std::os::unix::fs::symlink("/", local_path);
-        }
-        FileEntryKind::RegularFile => {
-            let _ = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(local_path);
-        }
-        _ => {}
     }
 }
 
 struct SessionFolderFileSystem {
     folder: Arc<SessionFolder>,
-    replay_state: Arc<ReplayState>,
 }
 
 impl SessionFolderFileSystem {
@@ -391,6 +256,7 @@ fn session_folder_error_to_errno(error: SessionFolderError) -> Errno {
         SessionFolderError::StaleEntryId => Errno::ESTALE,
         SessionFolderError::Unreachable => Errno::EIO,
         SessionFolderError::NoSpaceOnViewerDisk => Errno::ENOSPC,
+        SessionFolderError::OutboxEntrySending => Errno::EBUSY,
         SessionFolderError::Refused(refusal) => refusal_to_errno(refusal),
         _ => Errno::EIO,
     }
@@ -452,35 +318,36 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn setattr(
         &self,
-        request: &Request,
+        _request: &Request,
         ino: INodeNo,
         mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
         size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        ctime: Option<SystemTime>,
         _fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<BsdFileFlags>,
-        _kill_suid_gid: bool,
+        crtime: Option<SystemTime>,
+        chgtime: Option<SystemTime>,
+        bkuptime: Option<SystemTime>,
+        flags: Option<BsdFileFlags>,
+        kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        if self.replay_state.is_replaying(request.pid()) {
-            let attributes =
-                self.replay_state
-                    .attributes()
-                    .unwrap_or_else(|| FileServiceAttributes {
-                        entry_kind: FileEntryKind::RegularFile,
-                        file_length_bytes: size.unwrap_or(0),
-                        file_version: String::new(),
-                        unix_mode: mode.unwrap_or(0o644),
-                        modified_time_unix_ns: 0,
-                    });
-            reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes));
+        let sets_unsupported_attribute = mode.is_some()
+            || uid.is_some()
+            || gid.is_some()
+            || atime.is_some()
+            || mtime.is_some()
+            || ctime.is_some()
+            || crtime.is_some()
+            || chgtime.is_some()
+            || bkuptime.is_some()
+            || flags.is_some()
+            || kill_suid_gid;
+        if sets_unsupported_attribute {
+            reply.error(Errno::EOPNOTSUPP);
             return;
         }
         if let Some(new_size) = size {
@@ -488,9 +355,6 @@ impl Filesystem for SessionFolderFileSystem {
                 reply.error(session_folder_error_to_errno(error));
                 return;
             }
-        }
-        if let Some(new_mode) = mode {
-            let _ = new_mode;
         }
         match self.attributes(ino.0) {
             Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
@@ -501,7 +365,12 @@ impl Filesystem for SessionFolderFileSystem {
     fn readlink(&self, _request: &Request, ino: INodeNo, reply: ReplyData) {
         match self.folder.read_link(ino.0) {
             Ok(Some(target_names)) => {
-                let target = format!("/{}", target_names.join("/"));
+                let target = target_names.join("/");
+                let target = if target.is_empty() {
+                    ".".to_string()
+                } else {
+                    target
+                };
                 reply.data(target.as_bytes());
             }
             Ok(None) => reply.error(Errno::EINVAL),
@@ -511,24 +380,17 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn mknod(
         &self,
-        request: &Request,
+        _request: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        mode: u32,
+        umask: u32,
         _rdev: u32,
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
-        if self.replay_state.is_replaying(request.pid()) {
-            if let Some(attributes) = self.replay_state.attributes() {
-                let entry_name = name_to_string(name).unwrap_or_default();
-                if let Some(entry_id) = self.folder.known_entry_id_for_path(&[entry_name]) {
-                    reply.entry(&ENTRY_TTL, &file_attr(entry_id, &attributes), Generation(0));
-                    return;
-                }
-            }
-            reply.error(Errno::EIO);
+        if (mode & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+            reply.error(Errno::EOPNOTSUPP);
             return;
         }
         let entry_name = match name_to_string(name) {
@@ -538,7 +400,8 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
-        match self.folder.create_file(parent.0, &entry_name) {
+        let unix_mode = (mode & !umask) & 0o7777;
+        match self.folder.create_file(parent.0, &entry_name, unix_mode) {
             Ok(found) => reply.entry(
                 &ENTRY_TTL,
                 &file_attr(found.entry_id, &found.attributes),
@@ -550,25 +413,14 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn mkdir(
         &self,
-        request: &Request,
+        _request: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        mode: u32,
+        umask: u32,
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
-        if self.replay_state.is_replaying(request.pid()) {
-            if let Some(attributes) = self.replay_state.attributes() {
-                let entry_name = name_to_string(name).unwrap_or_default();
-                if let Ok(entry_id) = self.folder.id_for_listed_entry(parent.0, &entry_name) {
-                    reply.entry(&ENTRY_TTL, &file_attr(entry_id, &attributes), Generation(0));
-                    return;
-                }
-            }
-            reply.error(Errno::EIO);
-            return;
-        }
         let entry_name = match name_to_string(name) {
             Ok(entry_name) => entry_name,
             Err(errno) => {
@@ -576,7 +428,8 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
-        match self.folder.create_folder(parent.0, &entry_name) {
+        let unix_mode = (mode & !umask) & 0o7777;
+        match self.folder.create_folder(parent.0, &entry_name, unix_mode) {
             Ok(found) => reply.entry(
                 &ENTRY_TTL,
                 &file_attr(found.entry_id, &found.attributes),
@@ -586,14 +439,7 @@ impl Filesystem for SessionFolderFileSystem {
         }
     }
 
-    fn unlink(&self, request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        if self.replay_state.is_replaying(request.pid()) {
-            if let Ok(entry_name) = name_to_string(name) {
-                self.folder.forget_replayed_entry(parent.0, &entry_name);
-            }
-            reply.ok();
-            return;
-        }
+    fn unlink(&self, _request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let entry_name = match name_to_string(name) {
             Ok(entry_name) => entry_name,
             Err(errno) => {
@@ -610,14 +456,7 @@ impl Filesystem for SessionFolderFileSystem {
         }
     }
 
-    fn rmdir(&self, request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        if self.replay_state.is_replaying(request.pid()) {
-            if let Ok(entry_name) = name_to_string(name) {
-                self.folder.forget_replayed_entry(parent.0, &entry_name);
-            }
-            reply.ok();
-            return;
-        }
+    fn rmdir(&self, _request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let entry_name = match name_to_string(name) {
             Ok(entry_name) => entry_name,
             Err(errno) => {
@@ -642,24 +481,13 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn symlink(
         &self,
-        request: &Request,
+        _request: &Request,
         parent: INodeNo,
         link_name: &OsStr,
         target: &Path,
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
-        if self.replay_state.is_replaying(request.pid()) {
-            if let Some(attributes) = self.replay_state.attributes() {
-                let entry_name = name_to_string(link_name).unwrap_or_default();
-                if let Ok(entry_id) = self.folder.id_for_listed_entry(parent.0, &entry_name) {
-                    reply.entry(&ENTRY_TTL, &file_attr(entry_id, &attributes), Generation(0));
-                    return;
-                }
-            }
-            reply.error(Errno::EIO);
-            return;
-        }
         let entry_name = match name_to_string(link_name) {
             Ok(entry_name) => entry_name,
             Err(errno) => {
@@ -703,7 +531,7 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn rename(
         &self,
-        request: &Request,
+        _request: &Request,
         parent: INodeNo,
         name: &OsStr,
         newparent: INodeNo,
@@ -716,10 +544,6 @@ impl Filesystem for SessionFolderFileSystem {
             reply.error(Errno::EINVAL);
             return;
         }
-        if self.replay_state.is_replaying(request.pid()) {
-            reply.ok();
-            return;
-        }
         let entry_name = match name_to_string(name) {
             Ok(entry_name) => entry_name,
             Err(errno) => {
@@ -727,7 +551,7 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
-        let new_entry_name = match new_to_string(newname) {
+        let new_entry_name = match name_to_string(newname) {
             Ok(new_entry_name) => new_entry_name,
             Err(errno) => {
                 reply.error(errno);
@@ -764,7 +588,7 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn read(
         &self,
-        request: &Request,
+        _request: &Request,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
@@ -773,10 +597,6 @@ impl Filesystem for SessionFolderFileSystem {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        if self.replay_state.is_replaying(request.pid()) {
-            reply.data(&[]);
-            return;
-        }
         let mut bytes = Vec::new();
         match self
             .folder
@@ -789,7 +609,7 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn write(
         &self,
-        request: &Request,
+        _request: &Request,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
@@ -799,10 +619,6 @@ impl Filesystem for SessionFolderFileSystem {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        if self.replay_state.is_replaying(request.pid()) {
-            reply.written(data.len() as u32);
-            return;
-        }
         match self.folder.write_file_range(ino.0, offset, data) {
             Ok(()) => reply.written(data.len() as u32),
             Err(error) => reply.error(session_folder_error_to_errno(error)),
@@ -811,16 +627,12 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn flush(
         &self,
-        request: &Request,
+        _request: &Request,
         ino: INodeNo,
         _fh: FileHandle,
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        if self.replay_state.is_replaying(request.pid()) {
-            reply.ok();
-            return;
-        }
         match self.folder.sync_file(ino.0) {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(session_folder_error_to_errno(error)),
@@ -842,16 +654,12 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn fsync(
         &self,
-        request: &Request,
+        _request: &Request,
         ino: INodeNo,
         _fh: FileHandle,
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        if self.replay_state.is_replaying(request.pid()) {
-            reply.ok();
-            return;
-        }
         match self.folder.sync_file(ino.0) {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(session_folder_error_to_errno(error)),
@@ -877,15 +685,24 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
+        let entry_names: Vec<String> = listing
+            .entries
+            .iter()
+            .map(|folder_entry| folder_entry.entry_name.clone())
+            .collect();
+        let entry_ids = match self.folder.assign_listed_entry_ids(ino.0, &entry_names) {
+            Ok(entry_ids) => entry_ids,
+            Err(error) => {
+                reply.error(session_folder_error_to_errno(error));
+                return;
+            }
+        };
+        let parent_id = self.folder.parent_entry_id(ino.0).unwrap_or(ROOT_INODE);
         let mut entries: Vec<(u64, FileType, String)> = vec![
             (ino.0, FileType::Directory, ".".to_string()),
-            (ROOT_INODE, FileType::Directory, "..".to_string()),
+            (parent_id, FileType::Directory, "..".to_string()),
         ];
-        for entry in listing.entries {
-            let entry_id = self
-                .folder
-                .id_for_listed_entry(ino.0, &entry.entry_name)
-                .unwrap_or(ROOT_INODE);
+        for (entry, entry_id) in listing.entries.into_iter().zip(entry_ids) {
             let kind = match entry.attributes.entry_kind {
                 FileEntryKind::RegularFile => FileType::RegularFile,
                 FileEntryKind::Directory => FileType::Directory,
@@ -936,34 +753,16 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn create(
         &self,
-        request: &Request,
+        _request: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        mode: u32,
+        umask: u32,
         _flags: i32,
         _kill_suid_gid: bool,
         _owner: fuser::Owner,
         reply: ReplyCreate,
     ) {
-        if self.replay_state.is_replaying(request.pid()) {
-            if let Some(attributes) = self.replay_state.attributes() {
-                let entry_name = name_to_string(name).unwrap_or_default();
-                match self.folder.id_for_listed_entry(parent.0, &entry_name) {
-                    Ok(entry_id) => reply.created(
-                        &ENTRY_TTL,
-                        &file_attr(entry_id, &attributes),
-                        Generation(0),
-                        FileHandle(entry_id),
-                        FopenFlags::empty(),
-                    ),
-                    Err(_) => reply.error(Errno::EIO),
-                }
-                return;
-            }
-            reply.error(Errno::EIO);
-            return;
-        }
         let entry_name = match name_to_string(name) {
             Ok(entry_name) => entry_name,
             Err(errno) => {
@@ -971,7 +770,8 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
-        match self.folder.create_file(parent.0, &entry_name) {
+        let unix_mode = (mode & !umask) & 0o7777;
+        match self.folder.create_file(parent.0, &entry_name, unix_mode) {
             Ok(found) => reply.created(
                 &ENTRY_TTL,
                 &file_attr(found.entry_id, &found.attributes),
@@ -982,9 +782,4 @@ impl Filesystem for SessionFolderFileSystem {
             Err(error) => reply.error(session_folder_error_to_errno(error)),
         }
     }
-}
-
-fn new_to_string(name: &OsStr) -> Result<String, Errno> {
-    let _ = OsString::from(name);
-    name_to_string(name)
 }

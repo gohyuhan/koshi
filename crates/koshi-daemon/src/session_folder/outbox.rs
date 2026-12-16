@@ -722,6 +722,126 @@ impl Outbox {
         self.remove_entry_unlocked(entry_number)
     }
 
+    /// Move every outbox entry under `from_path_names` to
+    /// `to_path_names`. Refuses while an affected entry sends.
+    pub(crate) fn rename_subtree(
+        &self,
+        from_path_names: &[String],
+        to_path_names: &[String],
+    ) -> Result<(), OutboxError> {
+        let _mutation_guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        struct MovedOutboxEntry {
+            entry_number: u64,
+            old_path_names: Vec<String>,
+            new_path_names: Vec<String>,
+            outbox_entry: Arc<OutboxEntry>,
+        }
+        let moved_entries: Vec<MovedOutboxEntry> = {
+            let index = self
+                .index
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            index
+                .entries_by_number
+                .iter()
+                .filter_map(|(entry_number, outbox_entry)| {
+                    let path_names = outbox_entry
+                        .meta
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .path_names
+                        .clone();
+                    if !path_names.starts_with(from_path_names) {
+                        return None;
+                    }
+                    let new_path_names =
+                        super::map_path_under(&path_names, from_path_names, to_path_names);
+                    Some(MovedOutboxEntry {
+                        entry_number: *entry_number,
+                        old_path_names: path_names,
+                        new_path_names,
+                        outbox_entry: Arc::clone(outbox_entry),
+                    })
+                })
+                .collect()
+        };
+        if moved_entries.is_empty() {
+            return Ok(());
+        }
+        if moved_entries
+            .iter()
+            .any(|moved_entry| moved_entry.outbox_entry.is_sending.load(Ordering::SeqCst))
+        {
+            return Err(OutboxError::Sending);
+        }
+        for moved_entry in &moved_entries {
+            let mut meta = moved_entry
+                .outbox_entry
+                .meta
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut updated_meta = meta.clone();
+            updated_meta.path_names = moved_entry.new_path_names.clone();
+            write_meta_file(&moved_entry.outbox_entry.meta_file_path, &updated_meta)?;
+            *meta = updated_meta;
+        }
+        let mut index = self
+            .index
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for moved_entry in moved_entries {
+            index.number_by_path.remove(&moved_entry.old_path_names);
+            index
+                .number_by_path
+                .insert(moved_entry.new_path_names, moved_entry.entry_number);
+        }
+        drop(index);
+        sync_directory(&self.folder_path)?;
+        Ok(())
+    }
+
+    /// Remove every outbox entry under `path_names`. Refuses while an
+    /// affected entry sends.
+    pub(crate) fn remove_subtree(&self, path_names: &[String]) -> Result<(), OutboxError> {
+        let _mutation_guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let entry_numbers: Vec<u64> = {
+            let index = self
+                .index
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            index
+                .entries_by_number
+                .iter()
+                .filter_map(|(entry_number, outbox_entry)| {
+                    let matches = outbox_entry
+                        .meta
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .path_names
+                        .starts_with(path_names);
+                    matches.then_some(*entry_number)
+                })
+                .collect()
+        };
+        for entry_number in &entry_numbers {
+            if let Some(outbox_entry) = self.find_entry(*entry_number) {
+                if outbox_entry.is_sending.load(Ordering::SeqCst) {
+                    return Err(OutboxError::Sending);
+                }
+            }
+        }
+        for entry_number in entry_numbers {
+            self.remove_entry_unlocked(entry_number)?;
+        }
+        Ok(())
+    }
+
     fn remove_entry_unlocked(&self, entry_number: u64) -> Result<(), OutboxError> {
         if let Some(outbox_entry) = self.find_entry(entry_number) {
             remove_file_if_present(&outbox_entry.meta_file_path)?;

@@ -55,10 +55,13 @@ pub mod session_end;
 /// this machine and a session's machine.
 pub mod file_transfer;
 
+/// The `koshi folder` command: mount or unmount a saved server's session
+/// folder.
+pub mod folder_cmd;
+
 /// The `koshi forward` commands: specs, `list`, `close` and `open`, in a
 /// pane through the terminal that last typed there or in a shell through this
 /// process.
-pub mod folder_cmd;
 pub mod forward_cmd;
 
 /// The `koshi remote` commands: list, forget and re-secret the servers this

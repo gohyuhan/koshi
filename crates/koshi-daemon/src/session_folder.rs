@@ -294,6 +294,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poison_error| poison_error.into_inner())
 }
 
+/// Replace the `from_path_names` prefix of `path_names` with
+/// `to_path_names`.
+pub(super) fn map_path_under(
+    path_names: &[String],
+    from_path_names: &[String],
+    to_path_names: &[String],
+) -> Vec<String> {
+    let mut mapped = to_path_names.to_vec();
+    mapped.extend_from_slice(&path_names[from_path_names.len()..]);
+    mapped
+}
+
 /// Write `file_bytes` to `file_path` in a new file mode 0600 on Unix.
 fn write_private_file(file_path: &Path, file_bytes: &[u8]) -> io::Result<()> {
     let mut create_options = std::fs::OpenOptions::new();
@@ -1003,44 +1015,28 @@ impl SessionFolder {
         *lock(&self.shared.watch_record_sender) = Some(sender);
     }
 
-    /// Return the known id of the entry `path_names` names, without a desk call.
-    pub fn known_entry_id_for_path(&self, path_names: &[String]) -> Option<u64> {
+    /// Return the id of `entry_id` when the id table holds one.
+    pub fn known_entry_id(&self, entry_id: u64) -> Option<u64> {
         let id_table = lock(&self.shared.id_table);
-        let mut current_id = ROOT_ENTRY_ID;
-        for name in path_names {
-            current_id = id_table.find_entry_id(current_id, name)?;
-        }
-        Some(current_id)
+        id_table
+            .get_path_names(entry_id)
+            .is_some()
+            .then_some(entry_id)
     }
 
-    /// Return the id of a listed entry in `folder_entry_id`, assigning one
-    /// when the table holds no id for it.
-    pub fn id_for_listed_entry(
+    /// Return the parent id of `entry_id`, when the table holds one.
+    pub fn parent_entry_id(&self, entry_id: u64) -> Option<u64> {
+        lock(&self.shared.id_table).parent_entry_id(entry_id)
+    }
+
+    /// Return the ids of the listed entries in `folder_entry_id`,
+    /// assigning an id to each entry without one.
+    pub fn assign_listed_entry_ids(
         &self,
         folder_entry_id: u64,
-        entry_name: &str,
-    ) -> Result<u64, SessionFolderError> {
-        self.assign_entry_id(folder_entry_id, entry_name)
-    }
-
-    /// Remove the id of `entry_name` in `parent_entry_id`, without a desk call.
-    pub fn forget_replayed_entry(&self, parent_entry_id: u64, entry_name: &str) {
-        let path_names = {
-            let mut names = lock(&self.shared.id_table)
-                .get_path_names(parent_entry_id)
-                .unwrap_or_default();
-            names.push(entry_name.to_string());
-            names
-        };
-        if path_names.is_empty() {
-            return;
-        }
-        let entry_id = lock(&self.shared.id_table).find_entry_id(parent_entry_id, entry_name);
-        if let Some(entry_id) = entry_id {
-            let _removed = lock(&self.shared.id_table).remove_entry_id(entry_id);
-            lock(&self.shared.kept_entries).remove_entry(&path_names);
-            let _ = self.persist_pending_id_lines();
-        }
+        entry_names: &[String],
+    ) -> Result<Vec<u64>, SessionFolderError> {
+        self.assign_entry_ids(folder_entry_id, entry_names)
     }
 
     /// Look up `entry_name` in the folder `parent_entry_id` names.
@@ -1429,6 +1425,7 @@ impl SessionFolder {
         &self,
         parent_entry_id: u64,
         entry_name: &str,
+        unix_mode: u32,
     ) -> Result<FoundEntry, SessionFolderError> {
         let _lease = self.begin_call()?;
         let mut path_names = self.resolve_entry_path_names(parent_entry_id)?;
@@ -1442,7 +1439,7 @@ impl SessionFolder {
             let attributes = self
                 .shared
                 .local_store
-                .create(&path_names, 0o644)
+                .create(&path_names, unix_mode)
                 .map_err(local_store_error_to_session)?;
             let entry_id = self.assign_entry_id(parent_entry_id, entry_name)?;
             return Ok(FoundEntry {
@@ -1463,7 +1460,7 @@ impl SessionFolder {
                 connection_generation,
             } = self.shared.ensure_live_connection(call_start)?;
             let started = lock(&self.shared.kept_entries).read_stamp();
-            let answer = connection.create_file(&path_names);
+            let answer = connection.create_file(&path_names, unix_mode);
             match answer {
                 Ok(attributes) => {
                     let mut kept = lock(&self.shared.kept_entries);
@@ -1502,6 +1499,7 @@ impl SessionFolder {
         &self,
         parent_entry_id: u64,
         entry_name: &str,
+        unix_mode: u32,
     ) -> Result<FoundEntry, SessionFolderError> {
         let _lease = self.begin_call()?;
         let mut path_names = self.resolve_entry_path_names(parent_entry_id)?;
@@ -1526,7 +1524,7 @@ impl SessionFolder {
                 connection_generation,
             } = self.shared.ensure_live_connection(call_start)?;
             let started = lock(&self.shared.kept_entries).read_stamp();
-            match connection.create_folder(&path_names) {
+            match connection.create_folder(&path_names, unix_mode) {
                 Ok(attributes) => {
                     let mut kept = lock(&self.shared.kept_entries);
                     if kept.can_apply(&path_names, connection_generation, started) {
@@ -1627,6 +1625,7 @@ impl SessionFolder {
         let _lease = self.begin_call()?;
         let path_names = self.resolve_entry_path_names(entry_id)?;
         if self.shared.local_store.lookup(&path_names).is_some() {
+            let _path_guards = self.shared.spool.lock_all_path_guards();
             self.shared
                 .local_store
                 .remove(&path_names)
@@ -1666,13 +1665,26 @@ impl SessionFolder {
             };
             match connection.delete_entry(&path_names, &attributes.file_version) {
                 Ok(()) => {
+                    let _path_guards = self.shared.spool.lock_all_path_guards();
                     {
                         let mut kept = lock(&self.shared.kept_entries);
                         if kept.can_apply(&path_names, connection_generation, started) {
                             kept.remove_entry(&path_names);
                         }
                     }
-                    self.remove_entry_id(entry_id)?;
+                    self.shared
+                        .spool
+                        .remove_subtree(&path_names)
+                        .map_err(SessionFolderError::StateFolder)?;
+                    self.shared
+                        .outbox
+                        .remove_subtree(&path_names)
+                        .map_err(outbox_error_to_session)?;
+                    self.shared
+                        .local_store
+                        .remove_subtree(&path_names)
+                        .map_err(local_store_error_to_session)?;
+                    self.remove_entry_subtree_id(entry_id)?;
                     return Ok(());
                 }
                 Err(FileServiceCallError::Refused(refusal)) => {
@@ -1719,6 +1731,13 @@ impl SessionFolder {
         }
         let replaced_entry_id =
             lock(&self.shared.id_table).find_entry_id(new_parent_entry_id, new_entry_name);
+        if self
+            .shared
+            .local_store
+            .rename_would_collide(&from_path_names, &to_path_names)
+        {
+            return Err(SessionFolderError::Refused(FileServiceRefusal::Exists));
+        }
         let call_start = Instant::now();
         loop {
             if let Some(grant_refusal) = self.shared.grant_refusal_error() {
@@ -1755,6 +1774,7 @@ impl SessionFolder {
                 replaced_version.as_deref(),
             ) {
                 Ok(attributes) => {
+                    let _path_guards = self.shared.spool.lock_all_path_guards();
                     {
                         let mut kept = lock(&self.shared.kept_entries);
                         if kept.can_apply(&from_path_names, connection_generation, started) {
@@ -1763,6 +1783,18 @@ impl SessionFolder {
                             kept.store_entry_attributes(&to_path_names, attributes.clone());
                         }
                     }
+                    self.shared
+                        .spool
+                        .rename_subtree(&from_path_names, &to_path_names)
+                        .map_err(SessionFolderError::StateFolder)?;
+                    self.shared
+                        .outbox
+                        .rename_subtree(&from_path_names, &to_path_names)
+                        .map_err(outbox_error_to_session)?;
+                    self.shared
+                        .local_store
+                        .rename_subtree(&from_path_names, &to_path_names)
+                        .map_err(local_store_error_to_session)?;
                     self.move_entry_id(
                         entry_id,
                         new_parent_entry_id,
@@ -1969,6 +2001,22 @@ impl SessionFolder {
         self.persist_pending_id_lines()
     }
 
+    /// Remove `entry_id` and every descendant from the id table and
+    /// persist the leave lines.
+    fn remove_entry_subtree_id(&self, entry_id: u64) -> Result<(), SessionFolderError> {
+        self.check_id_state()?;
+        {
+            let mut table = lock(&self.shared.id_table);
+            for descendant_entry_id in table.descendant_entry_ids(entry_id) {
+                table.remove_entry_id(descendant_entry_id);
+            }
+            if !table.remove_entry_id(entry_id) {
+                return Err(SessionFolderError::StaleEntryId);
+            }
+        }
+        self.persist_pending_id_lines()
+    }
+
     /// Move `entry_id` in the id table, dropping a replaced id, and persist
     /// the lines.
     fn move_entry_id(
@@ -1993,18 +2041,40 @@ impl SessionFolder {
         self.persist_pending_id_lines()
     }
 
-    /// Append every queued id line and compact when the file grows past its limit.
-    fn persist_pending_id_lines(&self) -> Result<(), SessionFolderError> {
-        let mut writer = lock(&self.shared.id_append_lock);
-        let lines = lock(&self.shared.id_table).take_pending_append_lines();
-        if lines.is_empty() {
-            return Ok(());
+    /// Restore the id table from the durable file after a failed id write.
+    fn restore_id_table_after_write_failure(&self) -> Result<(), SessionFolderError> {
+        match IdTable::open(&self.shared.ids_file_path) {
+            Ok(durable_table) => {
+                *lock(&self.shared.id_table) = durable_table;
+                Ok(())
+            }
+            Err(restore_error) => {
+                let detail = format!(
+                    "the id table could not be restored after append and rewrite failures: {restore_error}"
+                );
+                tracing::error!("{detail}");
+                *lock(&self.shared.id_state_error) = Some(detail.clone());
+                Err(SessionFolderError::StateFolder(io::Error::other(detail)))
+            }
         }
+    }
+
+    /// Append `lines` through `writer` and compact when the file grows past
+    /// its limit. Restores the id table and keeps the previous writer when
+    /// the id file cannot be written.
+    fn write_id_lines(
+        &self,
+        writer: &mut Option<std::fs::File>,
+        lines: Vec<String>,
+    ) -> Result<(), SessionFolderError> {
         if writer.is_none() {
-            *writer = Some(
-                id_table::open_append_file(&self.shared.ids_file_path)
-                    .map_err(SessionFolderError::StateFolder)?,
-            );
+            match id_table::open_append_file(&self.shared.ids_file_path) {
+                Ok(append_file) => *writer = Some(append_file),
+                Err(open_error) => {
+                    self.restore_id_table_after_write_failure()?;
+                    return Err(SessionFolderError::StateFolder(open_error));
+                }
+            }
         }
         let append_file = writer.as_mut().expect("the id append file is open");
         let append_result = append_file
@@ -2025,21 +2095,28 @@ impl SessionFolder {
             return Ok(());
         }
         if append_result.is_err() {
-            match IdTable::open(&self.shared.ids_file_path) {
-                Ok(durable_table) => *lock(&self.shared.id_table) = durable_table,
-                Err(restore_error) => {
-                    let detail = format!(
-                        "the id table could not be restored after append and rewrite failures: {restore_error}"
-                    );
-                    tracing::error!("{detail}");
-                    *lock(&self.shared.id_state_error) = Some(detail);
-                }
-            }
+            self.restore_id_table_after_write_failure()?;
         }
-        drop(previous_writer);
+        if append_result.is_ok() {
+            if let Ok(append_file) = id_table::open_append_file(&self.shared.ids_file_path) {
+                *writer = Some(append_file);
+            }
+            return Ok(());
+        }
+        *writer = previous_writer;
         Err(SessionFolderError::StateFolder(io::Error::other(
             "the id table could not be written",
         )))
+    }
+
+    /// Append every queued id line and compact when the file grows past its limit.
+    fn persist_pending_id_lines(&self) -> Result<(), SessionFolderError> {
+        let mut writer = lock(&self.shared.id_append_lock);
+        let lines = lock(&self.shared.id_table).take_pending_append_lines();
+        if lines.is_empty() {
+            return Ok(());
+        }
+        self.write_id_lines(&mut writer, lines)
     }
 
     /// Resolve `entry_id` to its path names, touching the id and
@@ -2071,75 +2148,57 @@ impl SessionFolder {
         parent_entry_id: u64,
         entry_name: &str,
     ) -> Result<u64, SessionFolderError> {
+        let entry_ids = self.assign_entry_ids(parent_entry_id, &[entry_name.to_string()])?;
+        entry_ids
+            .first()
+            .copied()
+            .ok_or(SessionFolderError::StaleEntryId)
+    }
+
+    fn assign_entry_ids(
+        &self,
+        parent_entry_id: u64,
+        entry_names: &[String],
+    ) -> Result<Vec<u64>, SessionFolderError> {
         self.check_id_state()?;
         let mut writer = lock(&self.shared.id_append_lock);
         {
             let mut table = lock(&self.shared.id_table);
-            if let Some(entry_id) = table.find_entry_id(parent_entry_id, entry_name) {
-                table.touch_entry(entry_id);
-                return Ok(entry_id);
-            }
-            if !table.can_assign(parent_entry_id) {
+            let has_new_entry = entry_names
+                .iter()
+                .any(|entry_name| table.find_entry_id(parent_entry_id, entry_name).is_none());
+            if has_new_entry && !table.can_assign(parent_entry_id) {
                 return Err(SessionFolderError::StaleEntryId);
+            }
+            if !has_new_entry {
+                let mut entry_ids = Vec::with_capacity(entry_names.len());
+                for entry_name in entry_names {
+                    entry_ids.push(table.assign_entry_id(parent_entry_id, entry_name));
+                }
+                return Ok(entry_ids);
             }
         }
         if writer.is_none() {
-            *writer = Some(
-                id_table::open_append_file(&self.shared.ids_file_path)
-                    .map_err(SessionFolderError::StateFolder)?,
-            );
-        }
-        let mut table = lock(&self.shared.id_table);
-        if let Some(entry_id) = table.find_entry_id(parent_entry_id, entry_name) {
-            table.touch_entry(entry_id);
-            return Ok(entry_id);
-        }
-        if !table.can_assign(parent_entry_id) {
-            return Err(SessionFolderError::StaleEntryId);
-        }
-        let entry_id = table.assign_entry_id(parent_entry_id, entry_name);
-        let lines = table.take_pending_append_lines();
-        drop(table);
-        let append_file = writer.as_mut().expect("the id append file is open");
-        let append_result = append_file
-            .write_all(lines.concat().as_bytes())
-            .and_then(|()| append_file.sync_data());
-        let mut table = lock(&self.shared.id_table);
-        let needs_rewrite = append_result.is_ok() && table.note_lines_appended(lines.len());
-        if append_result.is_err() || needs_rewrite {
-            let (snapshot, line_count) = table.render_rewrite_text();
-            drop(table);
-            let previous_writer = writer.take();
-            let rewrite_result =
-                id_table::write_rewritten_ids_file(&self.shared.ids_file_path, &snapshot);
-            if rewrite_result.is_ok() {
-                lock(&self.shared.id_table).note_rewritten(line_count);
-            } else if append_result.is_err() {
-                match IdTable::open(&self.shared.ids_file_path) {
-                    Ok(durable_table) => *lock(&self.shared.id_table) = durable_table,
-                    Err(restore_error) => {
-                        let detail = format!(
-                            "the id table could not be restored after append and rewrite failures: {restore_error}"
-                        );
-                        tracing::error!("{detail}");
-                        *lock(&self.shared.id_state_error) = Some(detail.clone());
-                        return Err(SessionFolderError::StateFolder(io::Error::other(detail)));
-                    }
-                }
-            }
-            if append_result.is_ok() || rewrite_result.is_ok() {
-                if let Ok(append_file) = id_table::open_append_file(&self.shared.ids_file_path) {
-                    *writer = Some(append_file);
-                }
-            }
-            if let Err(append_error) = append_result {
-                if rewrite_result.is_err() {
-                    *writer = previous_writer;
-                    return Err(SessionFolderError::StateFolder(append_error));
-                }
+            match id_table::open_append_file(&self.shared.ids_file_path) {
+                Ok(append_file) => *writer = Some(append_file),
+                Err(open_error) => return Err(SessionFolderError::StateFolder(open_error)),
             }
         }
-        Ok(entry_id)
+        let (entry_ids, lines) = {
+            let mut table = lock(&self.shared.id_table);
+            if !table.can_assign(parent_entry_id) {
+                return Err(SessionFolderError::StaleEntryId);
+            }
+            let mut entry_ids = Vec::with_capacity(entry_names.len());
+            for entry_name in entry_names {
+                entry_ids.push(table.assign_entry_id(parent_entry_id, entry_name));
+            }
+            (entry_ids, table.take_pending_append_lines())
+        };
+        if !lines.is_empty() {
+            self.write_id_lines(&mut writer, lines)?;
+        }
+        Ok(entry_ids)
     }
 
     /// Hand one finished range fetch: when the head version is the

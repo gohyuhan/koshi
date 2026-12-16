@@ -543,6 +543,7 @@ fn create_file_and_create_folder_answer_the_new_entry_attributes() {
         &test_server.server,
         &FileServiceCall::CreateFile {
             path_names: path_names_of(&file_path, &[]),
+            unix_mode: 0o666,
         },
     );
     assert_eq!(file_answer, attributes_answer(&file_path));
@@ -551,6 +552,7 @@ fn create_file_and_create_folder_answer_the_new_entry_attributes() {
         &test_server.server,
         &FileServiceCall::CreateFolder {
             path_names: path_names_of(&folder_path, &[]),
+            unix_mode: 0o777,
         },
     );
     assert_eq!(folder_answer, attributes_answer(&folder_path));
@@ -566,6 +568,7 @@ fn a_create_over_a_standing_name_answers_exists() {
         &test_server.server,
         &FileServiceCall::CreateFile {
             path_names: path_names_of(&file_path, &[]),
+            unix_mode: 0o666,
         },
     );
     assert_eq!(answer, refused_answer(FileServiceRefusal::Exists));
@@ -573,6 +576,7 @@ fn a_create_over_a_standing_name_answers_exists() {
         &test_server.server,
         &FileServiceCall::CreateFolder {
             path_names: path_names_of(&file_path, &[]),
+            unix_mode: 0o777,
         },
     );
     assert_eq!(folder_answer, refused_answer(FileServiceRefusal::Exists));
@@ -589,6 +593,7 @@ fn a_name_of_256_bytes_answers_invalid_name() {
         &test_server.server,
         &FileServiceCall::CreateFile {
             path_names: path_names.clone(),
+            unix_mode: 0o666,
         },
     );
     assert_eq!(answer, refused_answer(FileServiceRefusal::InvalidName));
@@ -603,7 +608,10 @@ fn a_windows_name_with_a_colon_answers_invalid_name() {
     path_names.push("a:b".to_string());
     let answer = exchange_call(
         &test_server.server,
-        &FileServiceCall::CreateFile { path_names },
+        &FileServiceCall::CreateFile {
+            path_names,
+            unix_mode: 0o666,
+        },
     );
     assert_eq!(answer, refused_answer(FileServiceRefusal::InvalidName));
 }
@@ -784,6 +792,7 @@ fn a_case_only_different_name_is_not_found_for_a_write_and_exists_for_a_create()
         &test_server.server,
         &FileServiceCall::CreateFile {
             path_names: other_case_names,
+            unix_mode: 0o666,
         },
     );
     assert_eq!(create_answer, refused_answer(FileServiceRefusal::Exists));
@@ -1734,6 +1743,7 @@ fn a_path_with_a_parent_name_answers_invalid_name_and_changes_nothing() {
         &test_server.server,
         &FileServiceCall::CreateFile {
             path_names: escaping_names,
+            unix_mode: 0o666,
         },
     );
     let delete_answer = exchange_call(
@@ -1789,6 +1799,7 @@ fn a_folder_with_write_and_search_but_no_read_permission_takes_a_create_and_a_sa
         &test_server.server,
         &FileServiceCall::CreateFile {
             path_names: created_names,
+            unix_mode: 0o666,
         },
     );
     let save_answer = exchange_call_with_bytes(

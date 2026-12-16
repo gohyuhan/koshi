@@ -47,7 +47,7 @@ struct LocalFileState {
 
 struct LocalFile {
     file_number: u64,
-    meta: LocalMeta,
+    meta: Mutex<LocalMeta>,
     local_file_state: Mutex<LocalFileState>,
     meta_file_path: PathBuf,
     data_file_path: PathBuf,
@@ -108,7 +108,7 @@ impl LocalStore {
                 meta.path_names.clone(),
                 Arc::new(LocalFile {
                     file_number,
-                    meta,
+                    meta: Mutex::new(meta),
                     local_file_state: Mutex::new(LocalFileState {
                         file,
                         revision: 1,
@@ -169,7 +169,7 @@ impl LocalStore {
         let file = create_private_file(&data_file_path)?;
         let file_entry = Arc::new(LocalFile {
             file_number,
-            meta: meta.clone(),
+            meta: Mutex::new(meta.clone()),
             local_file_state: Mutex::new(LocalFileState {
                 file,
                 revision: 1,
@@ -195,8 +195,11 @@ impl LocalStore {
             .files_by_path
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .remove(path_names)
+            .get(path_names)
+            .cloned()
             .ok_or(LocalStoreError::NotFound)?;
+        std::fs::remove_file(&removed_file.data_file_path)?;
+        std::fs::remove_file(&removed_file.meta_file_path)?;
         let byte_count = removed_file
             .local_file_state
             .lock()
@@ -209,8 +212,121 @@ impl LocalStore {
                 .unwrap_or_else(|poison| poison.into_inner());
             *total_byte_count = total_byte_count.saturating_sub(byte_count);
         }
-        let _ = std::fs::remove_file(&removed_file.meta_file_path);
-        std::fs::remove_file(&removed_file.data_file_path)?;
+        self.files_by_path
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(path_names);
+        Ok(())
+    }
+
+    /// Move every local file under `from_path_names` to `to_path_names`,
+    /// rewriting each file's stored path.
+    pub(crate) fn rename_subtree(
+        &self,
+        from_path_names: &[String],
+        to_path_names: &[String],
+    ) -> Result<(), LocalStoreError> {
+        let _creation_guard = self
+            .creation_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let moved_files: Vec<(Vec<String>, Vec<String>, Arc<LocalFile>)> = {
+            let files_by_path = self
+                .files_by_path
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            files_by_path
+                .iter()
+                .filter(|(path_names, _)| path_names.starts_with(from_path_names))
+                .map(|(path_names, local_file)| {
+                    let new_path_names =
+                        super::map_path_under(path_names, from_path_names, to_path_names);
+                    (path_names.clone(), new_path_names, Arc::clone(local_file))
+                })
+                .collect()
+        };
+        for (_, new_path_names, local_file) in &moved_files {
+            let mut meta = local_file
+                .meta
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut updated_meta = meta.clone();
+            updated_meta.path_names = new_path_names.clone();
+            write_local_meta_file(&local_file.meta_file_path, &updated_meta)?;
+            *meta = updated_meta;
+        }
+        let mut files_by_path = self
+            .files_by_path
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for (old_path_names, new_path_names, local_file) in moved_files {
+            files_by_path.remove(&old_path_names);
+            files_by_path.insert(new_path_names, local_file);
+        }
+        Ok(())
+    }
+
+    /// Whether moving `from_path_names` to `to_path_names` would replace
+    /// a local file that is not part of the move.
+    pub(crate) fn rename_would_collide(
+        &self,
+        from_path_names: &[String],
+        to_path_names: &[String],
+    ) -> bool {
+        let files_by_path = self
+            .files_by_path
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        files_by_path.keys().any(|existing_path_names| {
+            existing_path_names.starts_with(to_path_names)
+                && !existing_path_names.starts_with(from_path_names)
+        })
+    }
+
+    /// Remove every local file under `path_names` from memory and disk.
+    pub(crate) fn remove_subtree(&self, path_names: &[String]) -> Result<(), LocalStoreError> {
+        let _creation_guard = self
+            .creation_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let removed_files: Vec<(Vec<String>, Arc<LocalFile>)> = {
+            let files_by_path = self
+                .files_by_path
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            files_by_path
+                .iter()
+                .filter(|(existing_path_names, _)| existing_path_names.starts_with(path_names))
+                .map(|(existing_path_names, local_file)| {
+                    (existing_path_names.clone(), Arc::clone(local_file))
+                })
+                .collect()
+        };
+        for (_, local_file) in &removed_files {
+            std::fs::remove_file(&local_file.data_file_path)?;
+            std::fs::remove_file(&local_file.meta_file_path)?;
+        }
+        let mut files_by_path = self
+            .files_by_path
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut total_removed_byte_count = 0u64;
+        for (existing_path_names, local_file) in removed_files {
+            total_removed_byte_count = total_removed_byte_count.saturating_add(
+                local_file
+                    .local_file_state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .byte_count,
+            );
+            files_by_path.remove(&existing_path_names);
+        }
+        drop(files_by_path);
+        let mut total_byte_count = self
+            .total_byte_count
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *total_byte_count = total_byte_count.saturating_sub(total_removed_byte_count);
         Ok(())
     }
 
@@ -352,18 +468,22 @@ impl LocalStore {
             .collect();
         files
             .into_iter()
-            .filter(|local_file| {
-                local_file.meta.path_names.len() == parent_path_names.len() + 1
-                    && local_file.meta.path_names.starts_with(parent_path_names)
-            })
-            .map(|local_file| FileServiceEntry {
-                entry_name: local_file
+            .filter_map(|local_file| {
+                let path_names = local_file
                     .meta
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
                     .path_names
-                    .last()
-                    .cloned()
-                    .unwrap_or_default(),
-                attributes: local_file_attributes(&local_file),
+                    .clone();
+                if path_names.len() != parent_path_names.len() + 1
+                    || !path_names.starts_with(parent_path_names)
+                {
+                    return None;
+                }
+                Some(FileServiceEntry {
+                    entry_name: path_names.last().cloned().unwrap_or_default(),
+                    attributes: local_file_attributes(&local_file),
+                })
             })
             .collect()
     }
@@ -412,7 +532,12 @@ fn local_file_attributes(local_file: &LocalFile) -> FileServiceAttributes {
             "local-{}-{}",
             local_file.file_number, local_file_state.revision
         ),
-        unix_mode: local_file.meta.unix_mode & !0o111,
+        unix_mode: local_file
+            .meta
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .unix_mode
+            & !0o111,
         modified_time_unix_ns,
     }
 }

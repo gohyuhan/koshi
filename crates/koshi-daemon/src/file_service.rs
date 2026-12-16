@@ -302,12 +302,18 @@ fn dispatch_call(
             }
             write_result
         }
-        FileServiceCall::CreateFile { path_names } => serve_name_change_outcome(
-            write::serve_create_file_call(&server.write_context, path_names),
+        FileServiceCall::CreateFile {
+            path_names,
+            unix_mode,
+        } => serve_name_change_outcome(
+            write::serve_create_file_call(&server.write_context, path_names, *unix_mode),
             stream_socket,
         ),
-        FileServiceCall::CreateFolder { path_names } => serve_name_change_outcome(
-            write::serve_create_folder_call(&server.write_context, path_names),
+        FileServiceCall::CreateFolder {
+            path_names,
+            unix_mode,
+        } => serve_name_change_outcome(
+            write::serve_create_folder_call(&server.write_context, path_names, *unix_mode),
             stream_socket,
         ),
         FileServiceCall::CreateLink {

@@ -398,6 +398,35 @@ impl IdTable {
         }
     }
 
+    /// Every descendant id of `entry_id`, in no set order.
+    pub(crate) fn descendant_entry_ids(&self, entry_id: u64) -> Vec<u64> {
+        let mut descendant_ids = Vec::new();
+        let mut pending_parent_ids = vec![entry_id];
+        while let Some(parent_entry_id) = pending_parent_ids.pop() {
+            let Some(child_entry_ids) = self
+                .child_entry_ids_by_parent_entry_id
+                .get(&parent_entry_id)
+            else {
+                continue;
+            };
+            for child_entry_id in child_entry_ids {
+                descendant_ids.push(*child_entry_id);
+                pending_parent_ids.push(*child_entry_id);
+            }
+        }
+        descendant_ids
+    }
+
+    /// The parent id of `entry_id`, when the entry has one.
+    pub(crate) fn parent_entry_id(&self, entry_id: u64) -> Option<u64> {
+        if entry_id == ROOT_ENTRY_ID {
+            return None;
+        }
+        self.record_by_entry_id
+            .get(&entry_id)
+            .map(|record| record.parent_entry_id)
+    }
+
     /// The standing id of (`parent_entry_id`, `entry_name`), with no
     /// touch. `None` when the table holds no id for the pair.
     pub(crate) fn find_entry_id(&self, parent_entry_id: u64, entry_name: &str) -> Option<u64> {

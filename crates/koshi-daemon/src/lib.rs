@@ -60,6 +60,7 @@ pub mod session_folder;
 /// The Linux FUSE file system over one session folder.
 #[cfg(target_os = "linux")]
 pub mod session_folder_fuse;
+#[cfg(target_os = "linux")]
 pub(crate) mod session_folder_service;
 
 /// The per-session server process: one session's panes and PTYs, served
