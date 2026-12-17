@@ -32,13 +32,13 @@ fn spool_rename_replaces_destination_and_reopens() {
     spool.write(&destination_path, "v2", 20, 0, b"XY").unwrap();
     spool.truncate(&destination_path, "v2", 20, 2).unwrap();
     spool
-        .rename_subtree(&source_path, &destination_path)
+        .rename_subtree(&source_path, &destination_path, "v9")
         .unwrap();
     assert_eq!(spool.describe(&source_path), None);
     let description = spool
         .describe(&destination_path)
         .expect("the destination spool stands");
-    assert_eq!(description.base_version, "v1");
+    assert_eq!(description.base_version, "v9");
     assert_eq!(description.logical_length_bytes, 3);
     drop(spool);
 
@@ -60,7 +60,7 @@ fn spool_rename_removes_destination_when_source_has_no_spool() {
     let destination_path = stored_path_at("notes.txt");
     spool.write(&destination_path, "v1", 10, 0, b"XY").unwrap();
     spool
-        .rename_subtree(&source_path, &destination_path)
+        .rename_subtree(&source_path, &destination_path, "v2")
         .unwrap();
     assert_eq!(spool.describe(&destination_path), None);
     drop(spool);

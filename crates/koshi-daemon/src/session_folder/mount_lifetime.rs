@@ -24,6 +24,11 @@ impl SessionFolderMountLifetime {
         }
     }
 
+    /// The idle minutes this folder waits before an unmount.
+    pub(crate) fn idle_minutes(&self) -> u32 {
+        u32::try_from(self.idle_duration.as_secs() / 60).unwrap_or(u32::MAX)
+    }
+
     /// Whether the folder is mounted.
     pub(crate) fn is_mounted(&self) -> bool {
         self.is_mounted
@@ -59,6 +64,15 @@ impl SessionFolderMountLifetime {
         if self.attached_terminal_count == 0 {
             self.idle_since = Some(now);
         }
+    }
+
+    /// The time the folder becomes idle enough to unmount.
+    pub(crate) fn next_idle_unmount_at(&self, is_outbox_empty: bool) -> Option<Instant> {
+        if !self.is_mounted || self.attached_terminal_count != 0 || !is_outbox_empty {
+            return None;
+        }
+        let idle_since = self.idle_since?;
+        idle_since.checked_add(self.idle_duration)
     }
 
     /// Whether the folder may attempt to unmount now: mounted, no

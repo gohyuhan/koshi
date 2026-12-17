@@ -27,9 +27,24 @@ fn waiters_for_one_mount_are_answered_together() {
     assert_eq!(open_waiters.len(), 2);
     assert!(close_waiters.is_empty());
     assert!(!service.has_open_in_progress("desk"));
-    drop(open_waiters);
-    assert!(first_receiver.try_recv().is_err());
-    assert!(second_receiver.try_recv().is_err());
+    let opened = koshi_ipc::router::RouterResult::SessionFolderOpened {
+        mount_path: std::path::PathBuf::from("/home/user/koshi/desk"),
+    };
+    for response_sender in open_waiters {
+        response_sender
+            .send(opened.clone())
+            .expect("the waiter is listening");
+    }
+    assert_eq!(
+        first_receiver.try_recv().expect("the first waiter answers"),
+        opened
+    );
+    assert_eq!(
+        second_receiver
+            .try_recv()
+            .expect("the second waiter answers"),
+        opened
+    );
 }
 
 #[cfg(target_os = "linux")]

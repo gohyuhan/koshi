@@ -12574,3 +12574,31 @@ fn a_child_process_gets_the_original_soft_open_file_limit_back() {
     let reported_limit_text = String::from_utf8(ulimit_output.stdout).expect("the output is text");
     assert_eq!(reported_limit_text.trim(), original_soft_limit.to_string());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn session_folder_open_refusal_answers_every_open_waiter() {
+    let mut remote_state = build_no_remote_state();
+    let (first_sender, first_receiver) = mpsc::channel::<RouterResult>();
+    let (second_sender, second_receiver) = mpsc::channel::<RouterResult>();
+    remote_state
+        .session_folder_service
+        .add_open_waiter("desk", first_sender);
+    remote_state
+        .session_folder_service
+        .add_open_waiter("desk", second_sender);
+    finish_session_folder_open(
+        &mut remote_state,
+        "desk",
+        Err("the server refused".to_string()),
+    );
+    let expected = build_refused_result("the server refused".to_string());
+    assert_eq!(
+        first_receiver.recv().expect("the first waiter answers"),
+        expected
+    );
+    assert_eq!(
+        second_receiver.recv().expect("the second waiter answers"),
+        expected
+    );
+}

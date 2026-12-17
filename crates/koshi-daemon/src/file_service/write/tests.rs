@@ -559,6 +559,48 @@ fn create_file_and_create_folder_answer_the_new_entry_attributes() {
     assert!(folder_path.is_dir());
 }
 
+#[cfg(unix)]
+#[test]
+fn create_strips_special_permission_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("setuid.txt");
+    let folder_path = directory.path().join("sticky-folder");
+    let file_answer = exchange_call(
+        &test_server.server,
+        &FileServiceCall::CreateFile {
+            path_names: path_names_of(&file_path, &[]),
+            unix_mode: 0o4777,
+        },
+    );
+    assert_eq!(file_answer, attributes_answer(&file_path));
+    let folder_answer = exchange_call(
+        &test_server.server,
+        &FileServiceCall::CreateFolder {
+            path_names: path_names_of(&folder_path, &[]),
+            unix_mode: 0o1777,
+        },
+    );
+    assert_eq!(folder_answer, attributes_answer(&folder_path));
+    assert_eq!(
+        std::fs::metadata(&file_path)
+            .expect("the metadata reads")
+            .permissions()
+            .mode()
+            & 0o7000,
+        0
+    );
+    assert_eq!(
+        std::fs::metadata(&folder_path)
+            .expect("the metadata reads")
+            .permissions()
+            .mode()
+            & 0o7000,
+        0
+    );
+}
+
 #[test]
 fn a_create_over_a_standing_name_answers_exists() {
     let test_server = create_write_test_server();

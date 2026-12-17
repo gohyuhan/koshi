@@ -1445,7 +1445,7 @@ fn create_file_in_change_folder(
             change_folder.folder.as_raw_fd(),
             entry_c_string.as_ptr(),
             libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            unix_mode & 0o7777,
+            unix_mode & 0o777,
         )
     };
     if created_descriptor < 0 {
@@ -1491,7 +1491,7 @@ fn create_folder_in_change_folder(
         libc::mkdirat(
             change_folder.folder.as_raw_fd(),
             entry_c_string.as_ptr(),
-            (unix_mode & 0o7777) as libc::mode_t,
+            (unix_mode & 0o777) as libc::mode_t,
         )
     };
     if mkdir_result != 0 {

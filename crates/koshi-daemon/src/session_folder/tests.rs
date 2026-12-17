@@ -399,7 +399,7 @@ fn rename_entry_finishes_with_local_spool_edits_at_source_and_destination() {
         .spool
         .describe(&destination_path)
         .expect("the destination spool stands");
-    assert_eq!(destination_description.base_version, "version-1");
+    assert_eq!(destination_description.base_version, "version-2");
     folder.close();
 }
 #[test]
@@ -904,6 +904,34 @@ fn local_file_lives_in_local_store_without_desk_and_unmount_clears_mounted_state
         .answer_outbox_entry(entries[0].entry_number, OutboxAnswer::Discard)
         .expect("the discard answers");
     assert!(folder.list_outbox_entries().is_empty());
+}
+
+#[test]
+fn open_resumed_with_idle_minutes_keeps_spooled_writes_and_the_idle_minutes() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    let spooled_path = vec!["home".to_string(), "user".to_string(), "note".to_string()];
+    folder
+        .shared
+        .spool
+        .write(&spooled_path, "version-1", 3, 0, b"hey")
+        .expect("the spool write lands");
+    folder.close();
+
+    let resumed =
+        SessionFolder::open_resumed_with_idle_minutes(state_directory.path(), &saved_server, 7)
+            .expect("the folder resumes");
+    assert_eq!(resumed.idle_minutes(), 7);
+    assert!(resumed.list_outbox_entries().is_empty());
+    resumed.close();
+    let reopened =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder reopens");
+    let entries = reopened.list_outbox_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].outbox_state, OutboxEntryState::NeedsChoice);
+    reopened.close();
 }
 
 #[test]

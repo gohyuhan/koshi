@@ -441,6 +441,7 @@ impl Spool {
         &self,
         from_path_names: &[String],
         to_path_names: &[String],
+        new_base_version: &str,
     ) -> io::Result<()> {
         let (moved_files, replaced_files) = {
             let files_by_path = self
@@ -485,6 +486,7 @@ impl Spool {
                 .unwrap_or_else(|poison| poison.into_inner());
             let mut updated_meta = meta.clone();
             updated_meta.path_names = new_path_names.clone();
+            updated_meta.base_version = new_base_version.to_string();
             write_meta_file(&spool_file.meta_file_path, &updated_meta)?;
             *meta = updated_meta;
         }

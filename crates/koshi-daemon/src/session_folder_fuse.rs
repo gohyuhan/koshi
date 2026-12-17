@@ -1,12 +1,16 @@
 //! The Linux FUSE file system over one `SessionFolder`.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
@@ -25,16 +29,78 @@ use crate::session_folder::{SessionFolder, SessionFolderError};
 const ENTRY_TTL: Duration = Duration::from_secs(1);
 const ROOT_INODE: u64 = 1;
 
+/// The stable identity of a mounted folder.
+pub struct MountedFolderIdentity {
+    /// The folder name under `~/koshi` at mount time.
+    pub mount_key: String,
+    /// The stable identity of the saved server.
+    pub server_identity: String,
+    /// The saved server address at mount time.
+    pub server_address: String,
+    /// The saved server name at mount time.
+    pub saved_server_name: Option<String>,
+}
+
 /// A mounted session folder.
 pub struct MountedSessionFolder {
     /// Where the folder is mounted.
     pub mount_path: PathBuf,
     /// The folder state the file system reads and writes.
     pub session_folder: Arc<SessionFolder>,
+    mount_identity: Option<MountedFolderIdentity>,
     background: Option<fuser::BackgroundSession>,
+    watch_thread: Option<std::thread::JoinHandle<()>>,
+    fuse_descriptor: Option<OwnedFd>,
 }
 
 impl MountedSessionFolder {
+    /// Build the mounted folder record for a descriptor carried by the previous router.
+    pub fn from_carried_fuse_descriptor(
+        mount_path: PathBuf,
+        session_folder: Arc<SessionFolder>,
+        fuse_descriptor: OwnedFd,
+    ) -> Self {
+        session_folder.note_mounted(std::time::Instant::now());
+        Self {
+            mount_path,
+            session_folder,
+            mount_identity: None,
+            background: None,
+            watch_thread: None,
+            fuse_descriptor: Some(fuse_descriptor),
+        }
+    }
+
+    /// Record the stable identity of the mounted folder.
+    pub fn set_mount_identity(&mut self, mount_identity: MountedFolderIdentity) {
+        self.mount_identity = Some(mount_identity);
+    }
+
+    /// The stable identity recorded at mount time.
+    pub fn mount_identity(&self) -> Option<&MountedFolderIdentity> {
+        self.mount_identity.as_ref()
+    }
+
+    /// Prepare the FUSE descriptor for carrying to `reader_process_id`.
+    pub fn export_carried_fuse_descriptor(
+        &self,
+        reader_process_id: u32,
+    ) -> io::Result<koshi_ipc::forward_stream::CarriedSocket> {
+        let fuse_descriptor = self
+            .fuse_descriptor
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the mounted folder has no FUSE descriptor"))?;
+        let descriptor = fuse_descriptor.as_raw_fd();
+        if reader_process_id != std::process::id() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the FUSE descriptor cannot move to another process on Unix",
+            ));
+        }
+        koshi_ipc::forward_stream::set_descriptor_close_on_exec(descriptor, false)?;
+        Ok(koshi_ipc::forward_stream::CarriedSocket::UnixFuseDescriptor { descriptor })
+    }
+
     /// Unmount from outside the FUSE thread, then let the session end.
     pub fn unmount_with_system_command(&mut self, is_forced: bool) -> io::Result<()> {
         let command_status = std::process::Command::new("fusermount3")
@@ -49,7 +115,19 @@ impl MountedSessionFolder {
         if let Some(background) = self.background.take() {
             background.join()?;
         }
+        self.fuse_descriptor = None;
         Ok(())
+    }
+
+    /// Wait for the watch thread after the session folder closed its watch
+    /// record channel.
+    pub fn join_watch_thread(&mut self) -> io::Result<()> {
+        let Some(watch_thread) = self.watch_thread.take() else {
+            return Ok(());
+        };
+        watch_thread
+            .join()
+            .map_err(|_| io::Error::other("the session folder watch thread panicked"))
     }
 }
 
@@ -122,6 +200,10 @@ pub fn mount_session_folder(
         .map_err(SessionFolderMountError::RootAttributes)?;
     let file_system = SessionFolderFileSystem {
         folder: Arc::clone(&session_folder),
+        directory_entries_by_handle: Mutex::new(HashMap::new()),
+        next_directory_handle: AtomicU64::new(1),
+        file_handles_by_id: Mutex::new(HashMap::new()),
+        next_file_handle: AtomicU64::new(1),
     };
     let mut config = Config::default();
     config.mount_options = vec![
@@ -138,19 +220,27 @@ pub fn mount_session_folder(
     config.clone_fd = false;
     let session =
         Session::new(file_system, &mount_path, &config).map_err(SessionFolderMountError::Mount)?;
+    let fuse_descriptor = session
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(SessionFolderMountError::Mount)?;
     let notifier = session.notifier();
     let background = session.spawn().map_err(SessionFolderMountError::Mount)?;
     session_folder.note_mounted(std::time::Instant::now());
     let watch_folder = Arc::clone(&session_folder);
-    let _watch_thread = std::thread::Builder::new()
+    let watch_thread = std::thread::Builder::new()
         .name("koshi-session-folder-watch".to_string())
         .spawn(move || {
             run_watch_loop(watch_folder, notifier, watch_records);
-        });
+        })
+        .map_err(SessionFolderMountError::Mount)?;
     Ok(MountedSessionFolder {
         mount_path,
         session_folder,
+        mount_identity: None,
         background: Some(background),
+        watch_thread: Some(watch_thread),
+        fuse_descriptor: Some(fuse_descriptor),
     })
 }
 
@@ -182,15 +272,186 @@ fn run_watch_loop(
     }
 }
 
+struct DirectoryReplyEntry {
+    entry_id: u64,
+    entry_kind: FileType,
+    entry_name: String,
+}
+
+struct OpenFileHandle {
+    entry_id: u64,
+    attributes: FileServiceAttributes,
+    unlinked_contents: Option<Arc<Mutex<Vec<u8>>>>,
+}
+
 struct SessionFolderFileSystem {
     folder: Arc<SessionFolder>,
+    directory_entries_by_handle: Mutex<HashMap<u64, Vec<DirectoryReplyEntry>>>,
+    next_directory_handle: AtomicU64,
+    file_handles_by_id: Mutex<HashMap<u64, OpenFileHandle>>,
+    next_file_handle: AtomicU64,
 }
 
 impl SessionFolderFileSystem {
-    fn attributes(&self, entry_id: u64) -> Result<FileServiceAttributes, Errno> {
+    fn register_file_handle(&self, entry_id: u64, attributes: FileServiceAttributes) -> FileHandle {
+        let file_handle = self.next_file_handle.fetch_add(1, Ordering::SeqCst);
+        self.file_handles_by_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(
+                file_handle,
+                OpenFileHandle {
+                    entry_id,
+                    attributes,
+                    unlinked_contents: None,
+                },
+            );
+        FileHandle(file_handle)
+    }
+
+    fn unlinked_contents(&self, file_handle: FileHandle) -> Option<Arc<Mutex<Vec<u8>>>> {
+        self.file_handles_by_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&file_handle.0)
+            .and_then(|open_file_handle| open_file_handle.unlinked_contents.clone())
+    }
+
+    fn file_handle_attributes(&self, file_handle: FileHandle) -> Option<FileServiceAttributes> {
+        self.file_handles_by_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&file_handle.0)
+            .map(|open_file_handle| open_file_handle.attributes.clone())
+    }
+
+    fn capture_open_file_contents(&self, entry_id: u64) -> Result<Option<Vec<u8>>, Errno> {
+        let has_handle = self
+            .file_handles_by_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .any(|open_file_handle| {
+                open_file_handle.entry_id == entry_id
+                    && open_file_handle.unlinked_contents.is_none()
+            });
+        if !has_handle {
+            return Ok(None);
+        }
+        let attributes = self
+            .folder
+            .read_entry_attributes(entry_id)
+            .map_err(session_folder_error_to_errno)?;
+        let mut contents = Vec::new();
+        let mut offset = 0u64;
+        while offset < attributes.file_length_bytes {
+            let chunk_length = (attributes.file_length_bytes - offset).min(1 << 20);
+            let previous_length = contents.len();
+            self.folder
+                .read_file_range(entry_id, offset, chunk_length, &mut contents)
+                .map_err(session_folder_error_to_errno)?;
+            let read_length = (contents.len() - previous_length) as u64;
+            if read_length == 0 {
+                break;
+            }
+            offset += read_length;
+        }
+        Ok(Some(contents))
+    }
+
+    fn mark_open_handles_unlinked(&self, entry_id: u64, contents: Option<Vec<u8>>) {
+        let Some(contents) = contents else {
+            return;
+        };
+        let shared_contents = Arc::new(Mutex::new(contents));
+        for open_file_handle in self
+            .file_handles_by_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values_mut()
+        {
+            if open_file_handle.entry_id == entry_id && open_file_handle.unlinked_contents.is_none()
+            {
+                open_file_handle.unlinked_contents = Some(Arc::clone(&shared_contents));
+            }
+        }
+    }
+
+    fn read_file_attributes(&self, entry_id: u64) -> Result<FileServiceAttributes, Errno> {
         self.folder
             .read_entry_attributes(entry_id)
             .map_err(session_folder_error_to_errno)
+    }
+
+    fn build_directory_reply_entries(
+        &self,
+        folder_entry_id: u64,
+    ) -> Result<Vec<DirectoryReplyEntry>, Errno> {
+        let listing = self
+            .folder
+            .list_folder(folder_entry_id)
+            .map_err(session_folder_error_to_errno)?;
+        let entry_names: Vec<String> = listing
+            .entries
+            .iter()
+            .map(|folder_entry| folder_entry.entry_name.clone())
+            .collect();
+        let entry_ids = self
+            .folder
+            .assign_listed_entry_ids(folder_entry_id, &entry_names)
+            .map_err(session_folder_error_to_errno)?;
+        let parent_id = self
+            .folder
+            .parent_entry_id(folder_entry_id)
+            .unwrap_or(ROOT_INODE);
+        let mut entries = vec![
+            DirectoryReplyEntry {
+                entry_id: folder_entry_id,
+                entry_kind: FileType::Directory,
+                entry_name: ".".to_string(),
+            },
+            DirectoryReplyEntry {
+                entry_id: parent_id,
+                entry_kind: FileType::Directory,
+                entry_name: "..".to_string(),
+            },
+        ];
+        for (folder_entry, entry_id) in listing.entries.into_iter().zip(entry_ids) {
+            let entry_kind = match folder_entry.attributes.entry_kind {
+                FileEntryKind::RegularFile => FileType::RegularFile,
+                FileEntryKind::Directory => FileType::Directory,
+                FileEntryKind::SymbolicLink => FileType::Symlink,
+                FileEntryKind::Socket => FileType::Socket,
+                FileEntryKind::Fifo => FileType::NamedPipe,
+                FileEntryKind::Device | FileEntryKind::Other => FileType::RegularFile,
+            };
+            entries.push(DirectoryReplyEntry {
+                entry_id,
+                entry_kind,
+                entry_name: folder_entry.entry_name,
+            });
+        }
+        Ok(entries)
+    }
+
+    fn reply_directory_entries(
+        entries: &[DirectoryReplyEntry],
+        offset: u64,
+        reply: &mut ReplyDirectory,
+    ) {
+        for (entry_index, directory_entry) in entries.iter().enumerate() {
+            if (entry_index as u64) < offset {
+                continue;
+            }
+            if reply.add(
+                INodeNo(directory_entry.entry_id),
+                (entry_index + 1) as u64,
+                directory_entry.entry_kind,
+                &directory_entry.entry_name,
+            ) {
+                break;
+            }
+        }
     }
 }
 
@@ -301,8 +562,23 @@ impl Filesystem for SessionFolderFileSystem {
         }
     }
 
-    fn getattr(&self, _request: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.attributes(ino.0) {
+    fn getattr(&self, _request: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        if let Some(contents) = fh.and_then(|file_handle| self.unlinked_contents(file_handle)) {
+            let file_length_bytes = contents
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .len() as u64;
+            let Some(mut attributes) =
+                fh.and_then(|file_handle| self.file_handle_attributes(file_handle))
+            else {
+                reply.error(Errno::ESTALE);
+                return;
+            };
+            attributes.file_length_bytes = file_length_bytes;
+            reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes));
+            return;
+        }
+        match self.read_file_attributes(ino.0) {
             Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
             Err(errno) => reply.error(errno),
         }
@@ -342,13 +618,34 @@ impl Filesystem for SessionFolderFileSystem {
             reply.error(Errno::EOPNOTSUPP);
             return;
         }
+        if let Some(contents) = _fh.and_then(|file_handle| self.unlinked_contents(file_handle)) {
+            let mut contents = contents.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(new_size) = size {
+                if new_size < contents.len() as u64 {
+                    contents.truncate(new_size as usize);
+                } else {
+                    contents.resize(new_size as usize, 0);
+                }
+            }
+            let file_length_bytes = contents.len() as u64;
+            drop(contents);
+            let Some(mut attributes) =
+                _fh.and_then(|file_handle| self.file_handle_attributes(file_handle))
+            else {
+                reply.error(Errno::ESTALE);
+                return;
+            };
+            attributes.file_length_bytes = file_length_bytes;
+            reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes));
+            return;
+        }
         if let Some(new_size) = size {
             if let Err(error) = self.folder.truncate_file(ino.0, new_size) {
                 reply.error(session_folder_error_to_errno(error));
                 return;
             }
         }
-        match self.attributes(ino.0) {
+        match self.read_file_attributes(ino.0) {
             Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
             Err(errno) => reply.error(errno),
         }
@@ -392,7 +689,7 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
-        let unix_mode = (mode & !umask) & 0o7777;
+        let unix_mode = (mode & !umask) & 0o777;
         match self.folder.create_file(parent.0, &entry_name, unix_mode) {
             Ok(found) => reply.entry(
                 &ENTRY_TTL,
@@ -420,7 +717,7 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
-        let unix_mode = (mode & !umask) & 0o7777;
+        let unix_mode = (mode & !umask) & 0o777;
         match self.folder.create_folder(parent.0, &entry_name, unix_mode) {
             Ok(found) => reply.entry(
                 &ENTRY_TTL,
@@ -440,10 +737,22 @@ impl Filesystem for SessionFolderFileSystem {
             }
         };
         match self.folder.lookup_entry(parent.0, &entry_name) {
-            Ok(found) => match self.folder.delete_entry(found.entry_id) {
-                Ok(()) => reply.ok(),
-                Err(error) => reply.error(session_folder_error_to_errno(error)),
-            },
+            Ok(found) => {
+                let contents = match self.capture_open_file_contents(found.entry_id) {
+                    Ok(contents) => contents,
+                    Err(errno) => {
+                        reply.error(errno);
+                        return;
+                    }
+                };
+                match self.folder.delete_entry(found.entry_id) {
+                    Ok(()) => {
+                        self.mark_open_handles_unlinked(found.entry_id, contents);
+                        reply.ok();
+                    }
+                    Err(error) => reply.error(session_folder_error_to_errno(error)),
+                }
+            }
             Err(error) => reply.error(session_folder_error_to_errno(error)),
         }
     }
@@ -462,8 +771,18 @@ impl Filesystem for SessionFolderFileSystem {
                     reply.error(Errno::ENOTDIR);
                     return;
                 }
+                let contents = match self.capture_open_file_contents(found.entry_id) {
+                    Ok(contents) => contents,
+                    Err(errno) => {
+                        reply.error(errno);
+                        return;
+                    }
+                };
                 match self.folder.delete_entry(found.entry_id) {
-                    Ok(()) => reply.ok(),
+                    Ok(()) => {
+                        self.mark_open_handles_unlinked(found.entry_id, contents);
+                        reply.ok();
+                    }
                     Err(error) => reply.error(session_folder_error_to_errno(error)),
                 }
             }
@@ -552,11 +871,38 @@ impl Filesystem for SessionFolderFileSystem {
         };
         match self.folder.lookup_entry(parent.0, &entry_name) {
             Ok(found) => {
+                let replaced_entry_id = match self.folder.lookup_entry(newparent.0, &new_entry_name)
+                {
+                    Ok(replaced) if replaced.entry_id != found.entry_id => Some(replaced.entry_id),
+                    Ok(_) => None,
+                    Err(SessionFolderError::Refused(FileServiceRefusal::NotFound)) => None,
+                    Err(error) => {
+                        reply.error(session_folder_error_to_errno(error));
+                        return;
+                    }
+                };
+                let replaced_contents = match replaced_entry_id {
+                    Some(replaced_entry_id) => {
+                        match self.capture_open_file_contents(replaced_entry_id) {
+                            Ok(contents) => contents,
+                            Err(errno) => {
+                                reply.error(errno);
+                                return;
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 match self
                     .folder
                     .rename_entry(found.entry_id, newparent.0, &new_entry_name)
                 {
-                    Ok(_) => reply.ok(),
+                    Ok(_) => {
+                        if let Some(replaced_entry_id) = replaced_entry_id {
+                            self.mark_open_handles_unlinked(replaced_entry_id, replaced_contents);
+                        }
+                        reply.ok();
+                    }
                     Err(error) => reply.error(session_folder_error_to_errno(error)),
                 }
             }
@@ -573,7 +919,10 @@ impl Filesystem for SessionFolderFileSystem {
         reply: ReplyOpen,
     ) {
         match self.folder.open_file(ino.0) {
-            Ok(_) => reply.opened(FileHandle(ino.0), FopenFlags::empty()),
+            Ok(attributes) => {
+                let file_handle = self.register_file_handle(ino.0, attributes);
+                reply.opened(file_handle, FopenFlags::empty());
+            }
             Err(error) => reply.error(session_folder_error_to_errno(error)),
         }
     }
@@ -582,17 +931,37 @@ impl Filesystem for SessionFolderFileSystem {
         &self,
         _request: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         size: u32,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        if let Some(contents) = self.unlinked_contents(fh) {
+            let contents = contents.lock().unwrap_or_else(|poison| poison.into_inner());
+            let start_offset = usize::try_from(offset).unwrap_or(usize::MAX);
+            if start_offset >= contents.len() {
+                reply.data(&[]);
+                return;
+            }
+            let end_offset = start_offset
+                .saturating_add(size as usize)
+                .min(contents.len());
+            reply.data(&contents[start_offset..end_offset]);
+            return;
+        }
+        let entry_id = self
+            .file_handles_by_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&fh.0)
+            .map(|open_file_handle| open_file_handle.entry_id)
+            .unwrap_or(ino.0);
         let mut bytes = Vec::new();
         match self
             .folder
-            .read_file_range(ino.0, offset, u64::from(size), &mut bytes)
+            .read_file_range(entry_id, offset, u64::from(size), &mut bytes)
         {
             Ok(()) => reply.data(&bytes),
             Err(error) => reply.error(session_folder_error_to_errno(error)),
@@ -603,7 +972,7 @@ impl Filesystem for SessionFolderFileSystem {
         &self,
         _request: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         data: &[u8],
         _write_flags: WriteFlags,
@@ -611,7 +980,37 @@ impl Filesystem for SessionFolderFileSystem {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.folder.write_file_range(ino.0, offset, data) {
+        if let Some(contents) = self.unlinked_contents(fh) {
+            let mut contents = contents.lock().unwrap_or_else(|poison| poison.into_inner());
+            let start_offset = match usize::try_from(offset) {
+                Ok(start_offset) => start_offset,
+                Err(_) => {
+                    reply.error(Errno::EFBIG);
+                    return;
+                }
+            };
+            let end_offset = match start_offset.checked_add(data.len()) {
+                Some(end_offset) => end_offset,
+                None => {
+                    reply.error(Errno::EFBIG);
+                    return;
+                }
+            };
+            if contents.len() < end_offset {
+                contents.resize(end_offset, 0);
+            }
+            contents[start_offset..end_offset].copy_from_slice(data);
+            reply.written(data.len() as u32);
+            return;
+        }
+        let entry_id = self
+            .file_handles_by_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&fh.0)
+            .map(|open_file_handle| open_file_handle.entry_id)
+            .unwrap_or(ino.0);
+        match self.folder.write_file_range(entry_id, offset, data) {
             Ok(()) => reply.written(data.len() as u32),
             Err(error) => reply.error(session_folder_error_to_errno(error)),
         }
@@ -621,10 +1020,14 @@ impl Filesystem for SessionFolderFileSystem {
         &self,
         _request: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
+        if self.unlinked_contents(fh).is_some() {
+            reply.ok();
+            return;
+        }
         match self.folder.sync_file(ino.0) {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(session_folder_error_to_errno(error)),
@@ -635,12 +1038,16 @@ impl Filesystem for SessionFolderFileSystem {
         &self,
         _request: &Request,
         _ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        self.file_handles_by_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&fh.0);
         reply.ok();
     }
 
@@ -648,10 +1055,14 @@ impl Filesystem for SessionFolderFileSystem {
         &self,
         _request: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
+        if self.unlinked_contents(fh).is_some() {
+            reply.ok();
+            return;
+        }
         match self.folder.sync_file(ino.0) {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(session_folder_error_to_errno(error)),
@@ -659,85 +1070,105 @@ impl Filesystem for SessionFolderFileSystem {
     }
 
     fn opendir(&self, _request: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        reply.opened(FileHandle(ino.0), FopenFlags::empty());
+        let entries = match self.build_directory_reply_entries(ino.0) {
+            Ok(entries) => entries,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+        let directory_handle = self.next_directory_handle.fetch_add(1, Ordering::SeqCst);
+        self.directory_entries_by_handle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(directory_handle, entries);
+        reply.opened(FileHandle(directory_handle), FopenFlags::empty());
     }
 
     fn readdir(
         &self,
         _request: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let listing = match self.folder.list_folder(ino.0) {
-            Ok(listing) => listing,
-            Err(error) => {
-                reply.error(session_folder_error_to_errno(error));
-                return;
+        let cached_entries = self
+            .directory_entries_by_handle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&fh.0)
+            .cloned();
+        match cached_entries {
+            Some(entries) => {
+                Self::reply_directory_entries(&entries, offset, &mut reply);
+                reply.ok();
             }
-        };
-        let entry_names: Vec<String> = listing
-            .entries
-            .iter()
-            .map(|folder_entry| folder_entry.entry_name.clone())
-            .collect();
-        let entry_ids = match self.folder.assign_listed_entry_ids(ino.0, &entry_names) {
-            Ok(entry_ids) => entry_ids,
-            Err(error) => {
-                reply.error(session_folder_error_to_errno(error));
-                return;
-            }
-        };
-        let parent_id = self.folder.parent_entry_id(ino.0).unwrap_or(ROOT_INODE);
-        let mut entries: Vec<(u64, FileType, String)> = vec![
-            (ino.0, FileType::Directory, ".".to_string()),
-            (parent_id, FileType::Directory, "..".to_string()),
-        ];
-        for (entry, entry_id) in listing.entries.into_iter().zip(entry_ids) {
-            let kind = match entry.attributes.entry_kind {
-                FileEntryKind::RegularFile => FileType::RegularFile,
-                FileEntryKind::Directory => FileType::Directory,
-                FileEntryKind::SymbolicLink => FileType::Symlink,
-                FileEntryKind::Socket => FileType::Socket,
-                FileEntryKind::Fifo => FileType::NamedPipe,
-                FileEntryKind::Device | FileEntryKind::Other => FileType::RegularFile,
-            };
-            entries.push((entry_id, kind, entry.entry_name));
-        }
-        for (entry_index, (entry_id, kind, entry_name)) in entries.into_iter().enumerate() {
-            if (entry_index as u64) < offset {
-                continue;
-            }
-            if reply.add(
-                INodeNo(entry_id),
-                (entry_index + 1) as u64,
-                kind,
-                &entry_name,
-            ) {
-                break;
+            None => {
+                let entries = match self.build_directory_reply_entries(ino.0) {
+                    Ok(entries) => entries,
+                    Err(errno) => {
+                        reply.error(errno);
+                        return;
+                    }
+                };
+                Self::reply_directory_entries(&entries, offset, &mut reply);
+                reply.ok();
             }
         }
-        reply.ok();
     }
 
     fn releasedir(
         &self,
         _request: &Request,
         _ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         _flags: OpenFlags,
         reply: ReplyEmpty,
     ) {
+        self.directory_entries_by_handle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&fh.0);
         reply.ok();
     }
 
     fn statfs(&self, _request: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        reply.statfs(0, 0, 0, 0, 0, 4096, 255, 4096);
+        let state_folder_path =
+            match std::ffi::CString::new(self.folder.state_folder_path().as_os_str().as_bytes()) {
+                Ok(path) => path,
+                Err(_) => {
+                    reply.error(Errno::EINVAL);
+                    return;
+                }
+            };
+        let mut file_system_stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: state_folder_path is a valid C string and file_system_stats is
+        // valid writable memory for one statvfs structure.
+        let statvfs_result =
+            unsafe { libc::statvfs(state_folder_path.as_ptr(), file_system_stats.as_mut_ptr()) };
+        if statvfs_result != 0 {
+            reply.error(Errno::from_i32(
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ));
+            return;
+        }
+        // SAFETY: statvfs returned 0, so the structure was written.
+        let file_system_stats = unsafe { file_system_stats.assume_init() };
+        reply.statfs(
+            file_system_stats.f_blocks,
+            file_system_stats.f_bfree,
+            file_system_stats.f_bavail,
+            file_system_stats.f_files,
+            file_system_stats.f_ffree,
+            u32::try_from(file_system_stats.f_bsize).unwrap_or(u32::MAX),
+            u32::try_from(file_system_stats.f_namemax).unwrap_or(u32::MAX),
+            u32::try_from(file_system_stats.f_frsize).unwrap_or(u32::MAX),
+        );
     }
 
     fn access(&self, _request: &Request, ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
-        match self.attributes(ino.0) {
+        match self.read_file_attributes(ino.0) {
             Ok(_) => reply.ok(),
             Err(errno) => reply.error(errno),
         }
@@ -762,15 +1193,19 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
-        let unix_mode = (mode & !umask) & 0o7777;
+        let unix_mode = (mode & !umask) & 0o777;
         match self.folder.create_file(parent.0, &entry_name, unix_mode) {
-            Ok(found) => reply.created(
-                &ENTRY_TTL,
-                &file_attr(found.entry_id, &found.attributes),
-                Generation(0),
-                FileHandle(found.entry_id),
-                FopenFlags::empty(),
-            ),
+            Ok(found) => {
+                let file_handle =
+                    self.register_file_handle(found.entry_id, found.attributes.clone());
+                reply.created(
+                    &ENTRY_TTL,
+                    &file_attr(found.entry_id, &found.attributes),
+                    Generation(0),
+                    file_handle,
+                    FopenFlags::empty(),
+                );
+            }
             Err(error) => reply.error(session_folder_error_to_errno(error)),
         }
     }

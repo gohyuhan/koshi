@@ -11,6 +11,8 @@ fn empty_body_with_session_folder() -> RouterResumeBody {
         session_folders: vec![RecordedSessionFolder {
             state_folder_key: "0123456789abcdef".to_string(),
             server_reference: "desk".to_string(),
+            mount_key: "desk".to_string(),
+            idle_minutes: 30,
             mount: RecordedSessionFolderMount::Nfs { socket_index: 0 },
         }],
     }
@@ -59,6 +61,8 @@ fn taking_a_session_folder_returns_its_mount_kind_and_carried_socket() {
     let session_folder = session_folders.remove(0);
     assert_eq!(session_folder.state_folder_key, "0123456789abcdef");
     assert_eq!(session_folder.server_reference, "desk");
+    assert_eq!(session_folder.mount_key, "desk");
+    assert_eq!(session_folder.idle_minutes, 30);
     assert_eq!(session_folder.mount_kind, SessionFolderMountKind::Nfs);
     assert_eq!(
         session_folder.carried_socket,

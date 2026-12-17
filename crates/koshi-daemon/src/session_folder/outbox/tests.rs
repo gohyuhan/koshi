@@ -712,7 +712,7 @@ fn outbox_reserved_rename_replaces_destination_and_reopens() {
         Err(OutboxError::Sending)
     ));
     outbox
-        .apply_reserved_rename(reservation, &source_path, &destination_path)
+        .apply_reserved_rename(reservation, &source_path, &destination_path, "v9")
         .expect("the rename applies");
     assert_eq!(
         outbox

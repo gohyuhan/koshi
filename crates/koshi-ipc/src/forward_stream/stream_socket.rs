@@ -520,6 +520,12 @@ pub enum CarriedSocket {
         /// Which socket the descriptor names.
         socket_kind: CarriedSocketKind,
     },
+    /// A Linux FUSE device descriptor. Unix only.
+    #[cfg(unix)]
+    UnixFuseDescriptor {
+        /// The descriptor number.
+        descriptor: i32,
+    },
     /// A listening Unix descriptor with the socket file it created.
     /// Unix only.
     #[cfg(unix)]
@@ -566,6 +572,7 @@ impl CarriedSocket {
         {
             match self {
                 CarriedSocket::UnixStream { descriptor, .. }
+                | CarriedSocket::UnixFuseDescriptor { descriptor }
                 | CarriedSocket::UnixListener { descriptor, .. } => vec![*descriptor],
             }
         }
@@ -602,6 +609,12 @@ impl CarriedSocket {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "a listener descriptor cannot wrap as a stream",
+                    ));
+                }
+                CarriedSocket::UnixFuseDescriptor { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a FUSE descriptor cannot wrap as a stream",
                     ));
                 }
                 #[cfg(windows)]

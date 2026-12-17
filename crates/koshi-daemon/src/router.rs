@@ -1796,19 +1796,6 @@ pub fn run_router(
             Vec::new(),
         ),
     };
-    let _carried_session_folder_sockets: Vec<koshi_ipc::forward_stream::CarriedSocket> =
-        carried_session_folders
-            .into_iter()
-            .map(|session_folder| {
-                tracing::info!(
-                    state_folder_key = %session_folder.state_folder_key,
-                    server_reference = %session_folder.server_reference,
-                    mount_kind = ?session_folder.mount_kind,
-                    "a session folder descriptor was carried across the restart"
-                );
-                session_folder.carried_socket
-            })
-            .collect();
     // On Windows this router opens the previous router the record names,
     // signals the resume event once every carried socket is imported, and
     // waits until the previous router exits. Only then does it bind the
@@ -1906,6 +1893,35 @@ pub fn run_router(
         }
     };
 
+    #[cfg(target_os = "linux")]
+    let mut restored_session_folder_service =
+        crate::session_folder_service::SessionFolderService::default();
+    #[cfg(target_os = "linux")]
+    if let Some(data_directory) = data_directory.as_deref() {
+        let carried_session_folders = carried_session_folders
+            .into_iter()
+            .map(|session_folder| {
+                tracing::info!(
+                    state_folder_key = %session_folder.state_folder_key,
+                    server_reference = %session_folder.server_reference,
+                    mount_kind = ?session_folder.mount_kind,
+                    "a session folder descriptor was carried across the restart"
+                );
+                crate::session_folder_service::CarriedSessionFolder {
+                    state_folder_key: session_folder.state_folder_key,
+                    server_reference: session_folder.server_reference,
+                    mount_key: session_folder.mount_key,
+                    idle_minutes: session_folder.idle_minutes,
+                    carried_socket: session_folder.carried_socket,
+                }
+            })
+            .collect();
+        restored_session_folder_service
+            .restore_carried_session_folders(data_directory, carried_session_folders);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = carried_session_folders;
+
     let mut remote_state = RemoteState {
         remote_listen_address: startup_server_config.remote_listen_address,
         data_directory,
@@ -1926,7 +1942,7 @@ pub fn run_router(
             router_events_sender.clone(),
         ),
         #[cfg(target_os = "linux")]
-        session_folder_service: crate::session_folder_service::SessionFolderService::default(),
+        session_folder_service: restored_session_folder_service,
     };
     open_remote_listener(&mut remote_state, &executable_watch, &router_events_sender);
 
@@ -2591,6 +2607,26 @@ fn build_router_resume_for_restart(
         .forward_records
         .list_carried_router_listeners(reader_process_id, &kept_record_ids);
 
+    #[cfg(target_os = "linux")]
+    let carried_session_folder_inputs: Vec<resume_record::RouterResumeSessionFolderInput> =
+        remote_state
+            .session_folder_service
+            .export_carried_session_folders(reader_process_id)
+            .into_iter()
+            .map(
+                |session_folder_export| resume_record::RouterResumeSessionFolderInput {
+                    state_folder_key: session_folder_export.state_folder_key,
+                    server_reference: session_folder_export.server_reference,
+                    mount_key: session_folder_export.mount_key,
+                    idle_minutes: session_folder_export.idle_minutes,
+                    mount_kind: resume_record::SessionFolderMountKind::Fuse,
+                    carried_socket: session_folder_export.carried_socket,
+                },
+            )
+            .collect();
+    #[cfg(not(target_os = "linux"))]
+    let carried_session_folder_inputs: Vec<resume_record::RouterResumeSessionFolderInput> =
+        Vec::new();
     BuiltRouterResumeForRestart {
         resume_file: Some(Box::new(resume_record::build_router_resume_file(
             reader_process,
@@ -2599,7 +2635,7 @@ fn build_router_resume_for_restart(
             recorded_records,
             connection_inputs,
             carried_router_listeners,
-            Vec::new(),
+            carried_session_folder_inputs,
         ))),
         kept_engines,
     }
@@ -2844,6 +2880,10 @@ fn run_dispatch_loop(
 ) -> RouterExit {
     let mut next_liveness_check_at = Instant::now() + liveness_check_interval;
     let router_exit = loop {
+        #[cfg(target_os = "linux")]
+        remote_state
+            .session_folder_service
+            .unmount_idle_folders(Instant::now());
         if Instant::now() >= next_liveness_check_at {
             #[cfg(unix)]
             if let Err(child_reap_error) =
@@ -2904,10 +2944,21 @@ fn run_dispatch_loop(
         let has_unwaited_child = !router_sessions.unwaited_child_process_ids.is_empty();
         #[cfg(not(unix))]
         let has_unwaited_child = false;
+        #[cfg(target_os = "linux")]
+        let has_active_folders = remote_state.session_folder_service.has_active_folders();
+        #[cfg(not(target_os = "linux"))]
+        let has_active_folders = false;
+        #[cfg(target_os = "linux")]
+        let next_session_folder_idle_wake_at =
+            remote_state.session_folder_service.next_idle_unmount_at();
+        #[cfg(not(target_os = "linux"))]
+        let next_session_folder_idle_wake_at = None;
         let next_away_wake_at = remote_state.forward_registry.find_next_away_deadline();
         let next_record_wake_at = remote_state.forward_records.next_record_deadline();
         let next_wake_at = [
             (has_unwatched_session || has_unwaited_child).then_some(next_liveness_check_at),
+            has_active_folders.then_some(next_liveness_check_at),
+            next_session_folder_idle_wake_at,
             find_next_waiting_request_wake_at(router_sessions, turn_started_at),
             next_away_wake_at,
             next_record_wake_at,
@@ -2918,6 +2969,7 @@ fn run_dispatch_loop(
         let received_event = if !router_sessions.is_restart_pending
             && router_sessions.session_registry.is_empty()
             && !has_waiting_request
+            && !has_active_folders
             && next_away_wake_at.is_none()
             && next_record_wake_at.is_none()
             && !remote_state.has_live_forward_connection()
@@ -3131,7 +3183,10 @@ fn finish_session_folder_open(
             }
             match mounted_folder.unmount_with_system_command(false) {
                 Ok(()) => {
-                    let cleanup_result = mounted_folder.session_folder.unmount();
+                    let cleanup_result = mounted_folder
+                        .session_folder
+                        .unmount()
+                        .and_then(|()| mounted_folder.join_watch_thread());
                     for response_sender in open_waiters {
                         let _ = response_sender.send(build_refused_result(format!(
                             "the folder {mount_key} was closed while it opened"
