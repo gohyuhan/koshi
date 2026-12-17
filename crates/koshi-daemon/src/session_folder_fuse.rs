@@ -272,6 +272,7 @@ fn run_watch_loop(
     }
 }
 
+#[derive(Clone)]
 struct DirectoryReplyEntry {
     entry_id: u64,
     entry_kind: FileType,

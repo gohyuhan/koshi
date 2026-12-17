@@ -371,8 +371,8 @@ impl SessionFolderService {
         };
         validate_mount_key(&mount_key)?;
         let mount_path = session_folder_mount_path(&mount_key)?;
-        let session_folder = Arc::new(
-            SessionFolder::open_resumed_with_idle_minutes(
+        let session_folder = std::sync::Arc::new(
+            crate::session_folder::SessionFolder::open_resumed_with_idle_minutes(
                 data_directory,
                 &saved_server,
                 carried_session_folder.idle_minutes,

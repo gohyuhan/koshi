@@ -3183,10 +3183,15 @@ fn finish_session_folder_open(
             }
             match mounted_folder.unmount_with_system_command(false) {
                 Ok(()) => {
-                    let cleanup_result = mounted_folder
-                        .session_folder
-                        .unmount()
-                        .and_then(|()| mounted_folder.join_watch_thread());
+                    let unmount_result = mounted_folder.session_folder.unmount();
+                    let join_result = mounted_folder.join_watch_thread();
+                    let cleanup_result = unmount_result
+                        .map_err(|unmount_error| {
+                            format!("the folder state could not be removed: {unmount_error:?}")
+                        })
+                        .and(join_result.map_err(|join_error| {
+                            format!("the watch thread did not stop: {join_error}")
+                        }));
                     for response_sender in open_waiters {
                         let _ = response_sender.send(build_refused_result(format!(
                             "the folder {mount_key} was closed while it opened"
@@ -3198,10 +3203,10 @@ fn finish_session_folder_open(
                                 let _ = response_sender.send(RouterResult::SessionFolderClosed);
                             }
                         }
-                        Err(unmount_error) => {
+                        Err(cleanup_error) => {
                             for response_sender in close_waiters {
                                 let _ = response_sender.send(build_refused_result(format!(
-                                    "the folder state could not be removed: {unmount_error:?}"
+                                    "the folder state could not be removed: {cleanup_error}"
                                 )));
                             }
                         }
