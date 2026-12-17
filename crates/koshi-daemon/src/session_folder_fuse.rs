@@ -389,7 +389,7 @@ impl Filesystem for SessionFolderFileSystem {
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
-        if (mode & u32::from(libc::S_IFMT)) != u32::from(libc::S_IFREG) {
+        if (mode & libc::S_IFMT) != libc::S_IFREG {
             reply.error(Errno::EOPNOTSUPP);
             return;
         }
