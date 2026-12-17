@@ -1825,6 +1825,191 @@ fn pending_rename_recovery_after_remote_move_keeps_source_edits_and_drops_replac
     folder.close();
 }
 
+#[test]
+fn normal_reopen_recovers_a_completed_rename_before_draining_spools() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let source_path = vec!["source.txt".to_string()];
+    let destination_path = vec!["destination.txt".to_string()];
+    let destination_attributes = FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes: 4,
+        file_version: "version-2".to_string(),
+        unix_mode: 0o644,
+        modified_time_unix_ns: 1,
+        entry_identity_key: "source-identity".to_string(),
+    };
+    let mut path_attributes = HashMap::new();
+    path_attributes.insert(source_path.clone(), None);
+    path_attributes.insert(destination_path.clone(), Some(destination_attributes));
+    let fake_desk = spawn_fake_desk_with_path_attributes("version-2", path_attributes);
+    let saved_server = make_fake_desk_saved_server(&fake_desk);
+    let source_id;
+    let destination_id;
+    let replaced_spool_file_numbers;
+    let pending_rename_path;
+    {
+        let folder =
+            SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+        folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+        pending_rename_path = folder.shared.state_folder_path.join("pending-rename.json");
+        source_id = folder
+            .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
+            .expect("the source id assigns");
+        destination_id = folder
+            .assign_entry_id(ROOT_ENTRY_ID, "destination.txt")
+            .expect("the destination id assigns");
+        folder
+            .shared
+            .spool
+            .write(&source_path, "version-1", 4, 0, b"ABCD")
+            .expect("the source edit lands");
+        folder
+            .shared
+            .spool
+            .write(&destination_path, "version-1", 4, 0, b"WXYZ")
+            .expect("the destination edit lands");
+        replaced_spool_file_numbers = folder
+            .shared
+            .spool
+            .destination_file_numbers(&source_path, &destination_path);
+        assert_eq!(replaced_spool_file_numbers.len(), 1);
+        folder.close();
+    }
+    let pending_rename = PendingRename {
+        entry_id: source_id,
+        new_parent_entry_id: ROOT_ENTRY_ID,
+        new_entry_name: "destination.txt".to_string(),
+        from_path_names: source_path.clone(),
+        to_path_names: destination_path.clone(),
+        replaced_entry_id: Some(destination_id),
+        source_entry_identity_key: "source-identity".to_string(),
+        replaced_spool_file_numbers,
+        replaced_outbox_entry_numbers: Vec::new(),
+    };
+    write_pending_rename(&pending_rename_path, &pending_rename).expect("the pending rename writes");
+
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder reopens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    let attributes = folder
+        .read_entry_attributes(source_id)
+        .expect("the moved attributes read");
+    assert_eq!(attributes.entry_identity_key, "source-identity");
+    assert_eq!(attributes.file_version, "version-2");
+    assert_eq!(
+        folder
+            .resolve_entry_path_names(source_id)
+            .expect("the source path resolves"),
+        destination_path
+    );
+    assert!(matches!(
+        folder.resolve_entry_path_names(destination_id),
+        Err(SessionFolderError::StaleEntryId)
+    ));
+    assert_eq!(folder.shared.spool.describe(&source_path), None);
+    assert_eq!(folder.shared.spool.describe(&destination_path), None);
+    let entries = folder.list_outbox_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path_names, destination_path);
+    assert_eq!(entries[0].base_version, "version-2");
+    assert_eq!(entries[0].file_length_bytes, 4);
+    assert_eq!(entries[0].outbox_state, OutboxEntryState::NeedsChoice);
+    let mut read_bytes = Vec::new();
+    folder
+        .read_file_range(source_id, 0, 4, &mut read_bytes)
+        .expect("the moved edit reads");
+    assert_eq!(read_bytes, b"ABCD".to_vec());
+    assert!(!pending_rename_path.exists());
+    assert!(lock(&folder.shared.pending_rename).is_none());
+    folder.close();
+}
+
+#[test]
+fn unmount_with_a_pending_rename_keeps_spools_for_the_next_open() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let source_path = vec!["source.txt".to_string()];
+    let destination_path = vec!["destination.txt".to_string()];
+    let destination_attributes = FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes: 4,
+        file_version: "version-2".to_string(),
+        unix_mode: 0o644,
+        modified_time_unix_ns: 1,
+        entry_identity_key: "source-identity".to_string(),
+    };
+    let mut path_attributes = HashMap::new();
+    path_attributes.insert(source_path.clone(), None);
+    path_attributes.insert(destination_path.clone(), Some(destination_attributes));
+    let fake_desk = spawn_fake_desk_with_path_attributes("version-2", path_attributes);
+    let saved_server = make_fake_desk_saved_server(&fake_desk);
+    let source_id;
+    let destination_id;
+    let replaced_spool_file_numbers;
+    let pending_rename_path;
+    {
+        let folder =
+            SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+        folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+        pending_rename_path = folder.shared.state_folder_path.join("pending-rename.json");
+        source_id = folder
+            .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
+            .expect("the source id assigns");
+        destination_id = folder
+            .assign_entry_id(ROOT_ENTRY_ID, "destination.txt")
+            .expect("the destination id assigns");
+        folder
+            .shared
+            .spool
+            .write(&source_path, "version-1", 4, 0, b"ABCD")
+            .expect("the source edit lands");
+        folder
+            .shared
+            .spool
+            .write(&destination_path, "version-1", 4, 0, b"WXYZ")
+            .expect("the destination edit lands");
+        replaced_spool_file_numbers = folder
+            .shared
+            .spool
+            .destination_file_numbers(&source_path, &destination_path);
+        assert_eq!(replaced_spool_file_numbers.len(), 1);
+        folder.close();
+    }
+    let pending_rename = PendingRename {
+        entry_id: source_id,
+        new_parent_entry_id: ROOT_ENTRY_ID,
+        new_entry_name: "destination.txt".to_string(),
+        from_path_names: source_path.clone(),
+        to_path_names: destination_path.clone(),
+        replaced_entry_id: Some(destination_id),
+        source_entry_identity_key: "source-identity".to_string(),
+        replaced_spool_file_numbers,
+        replaced_outbox_entry_numbers: Vec::new(),
+    };
+    write_pending_rename(&pending_rename_path, &pending_rename).expect("the pending rename writes");
+
+    let resumed = SessionFolder::open_resumed(state_directory.path(), &saved_server)
+        .expect("the folder resumes");
+    resumed.unmount().expect("the unmount finishes");
+    assert!(pending_rename_path.exists());
+    assert!(resumed.shared.state_folder_path.join("spool").exists());
+    assert!(resumed.list_outbox_entries().is_empty());
+
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder reopens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    let entries = folder.list_outbox_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path_names, destination_path);
+    assert_eq!(entries[0].outbox_state, OutboxEntryState::NeedsChoice);
+    let mut read_bytes = Vec::new();
+    folder
+        .read_file_range(source_id, 0, 4, &mut read_bytes)
+        .expect("the moved edit reads");
+    assert_eq!(read_bytes, b"ABCD".to_vec());
+    assert!(!pending_rename_path.exists());
+    folder.close();
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs /dev/fuse and fusermount3"]

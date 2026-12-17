@@ -1053,24 +1053,6 @@ impl SessionFolder {
             .map_err(SessionFolderError::StateFolder)?;
         let pending_rename = read_pending_rename(&state_folder_path.join("pending-rename.json"))
             .map_err(SessionFolderError::StateFolder)?;
-        if !is_resumed {
-            spool
-                .drain(|finished_write| {
-                    outbox
-                        .merge_finished_write(finished_write, OutboxEntryState::NeedsChoice)
-                        .map(|_| ())
-                        .map_err(outbox_error_to_session)
-                })
-                .map_err(|finish_error| match finish_error {
-                    spool::SpoolFinishError::Snapshot(io_error) => {
-                        SessionFolderError::StateFolder(io_error)
-                    }
-                    spool::SpoolFinishError::Finish(session_error) => session_error,
-                })?;
-            outbox
-                .mark_waiting_as_needing_choice()
-                .map_err(outbox_error_to_session)?;
-        }
         let shared = Arc::new(SharedSessionFolder {
             server_address: saved_server.server_address.clone(),
             expected_certificate_fingerprint: certificate_fingerprint.to_string(),
@@ -1104,16 +1086,45 @@ impl SessionFolder {
             )),
             watch_record_sender: Mutex::new(None),
         });
-        let sender_shared = Arc::clone(&shared);
+        let folder = SessionFolder {
+            state_lease: std::sync::RwLock::new(Some(lease)),
+            shared,
+        };
+        if !is_resumed {
+            {
+                let _rename_operation_guard = lock(&folder.shared.rename_operation_lock);
+                folder.reconcile_pending_rename()?;
+            }
+            folder
+                .shared
+                .spool
+                .drain(|finished_write| {
+                    folder
+                        .shared
+                        .outbox
+                        .merge_finished_write(finished_write, OutboxEntryState::NeedsChoice)
+                        .map(|_| ())
+                        .map_err(outbox_error_to_session)
+                })
+                .map_err(|finish_error| match finish_error {
+                    spool::SpoolFinishError::Snapshot(io_error) => {
+                        SessionFolderError::StateFolder(io_error)
+                    }
+                    spool::SpoolFinishError::Finish(session_error) => session_error,
+                })?;
+            folder
+                .shared
+                .outbox
+                .mark_waiting_as_needing_choice()
+                .map_err(outbox_error_to_session)?;
+        }
+        let sender_shared = Arc::clone(&folder.shared);
         let sender_handle = std::thread::Builder::new()
             .name("koshi-session-folder-outbox".to_string())
             .spawn(move || run_outbox_sender(sender_shared))
             .map_err(SessionFolderError::StateFolder)?;
-        *lock(&shared.sender_thread_handle) = Some(sender_handle);
-        Ok(SessionFolder {
-            state_lease: std::sync::RwLock::new(Some(lease)),
-            shared,
-        })
+        *lock(&folder.shared.sender_thread_handle) = Some(sender_handle);
+        Ok(folder)
     }
 
     /// Send each watch record from the change watch stream to `sender`.
@@ -2113,7 +2124,9 @@ impl SessionFolder {
 
     /// Unmount after the system unmounted the folder: move every spool
     /// into the outbox, close the folder and delete the cache, the id
-    /// table and the local store. The outbox stays.
+    /// table and the local store. The outbox stays. A pending rename
+    /// keeps the cache, the id table, the local store and the spool
+    /// until a later open recovers it.
     ///
     /// # Errors
     /// [`SessionFolderError::StateFolder`] when the state folder
@@ -2128,6 +2141,11 @@ impl SessionFolder {
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
         if lease.is_none() {
+            return Ok(());
+        }
+        if lock(&self.shared.pending_rename).is_some() {
+            self.finish_stopping_handles();
+            lease.take();
             return Ok(());
         }
         self.shared.flush_spool_into_outbox()?;
@@ -2158,6 +2176,11 @@ impl SessionFolder {
             .unwrap_or_else(|poison| poison.into_inner());
         if lease.is_none() {
             return Ok(false);
+        }
+        if lock(&self.shared.pending_rename).is_some() {
+            self.finish_stopping_handles();
+            lease.take();
+            return Ok(true);
         }
         self.shared.flush_spool_into_outbox()?;
         self.finish_stopping_handles();
