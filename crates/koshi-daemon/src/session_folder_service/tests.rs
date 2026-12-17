@@ -13,37 +13,116 @@ fn a_machine_without_fusermount3_reads_the_install_text() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn waiters_for_one_mount_are_answered_together() {
-    let mut service = SessionFolderService::default();
-    let (first_sender, first_receiver) =
-        std::sync::mpsc::channel::<koshi_ipc::router::RouterResult>();
-    let (second_sender, second_receiver) =
-        std::sync::mpsc::channel::<koshi_ipc::router::RouterResult>();
-    service.add_open_waiter("desk", first_sender);
-    service.add_open_waiter("desk", second_sender);
-    assert!(service.has_open_in_progress("desk"));
-    let (open_waiters, close_waiters) = service.take_folder_waiters("desk");
-    assert_eq!(open_waiters.len(), 2);
-    assert!(close_waiters.is_empty());
-    assert!(!service.has_open_in_progress("desk"));
-    let opened = koshi_ipc::router::RouterResult::SessionFolderOpened {
-        mount_path: std::path::PathBuf::from("/home/user/koshi/desk"),
-    };
-    for response_sender in open_waiters {
-        response_sender
-            .send(opened.clone())
-            .expect("the waiter is listening");
+fn build_saved_server(
+    server_name: Option<&str>,
+    server_address: &str,
+    certificate_fingerprint: &str,
+) -> koshi_ipc::remote_servers::SavedServer {
+    koshi_ipc::remote_servers::SavedServer {
+        server_name: server_name.map(str::to_string),
+        server_address: server_address.to_string(),
+        connection_token: koshi_ipc::protocol::ConnectionToken::from_secret("a secret"),
+        certificate_fingerprint: Some(certificate_fingerprint.to_string()),
+        added_at: std::time::SystemTime::UNIX_EPOCH,
+        last_used_at: None,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn state_folder_key_for_fingerprint(certificate_fingerprint: &str) -> String {
+    crate::file_service::write_journal::compute_fnv1a_64_hex(certificate_fingerprint.as_bytes())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn carried_folder_restores_the_server_with_its_state_key_after_a_name_swap() {
+    let first_fingerprint = "aa".repeat(32);
+    let second_fingerprint = "bb".repeat(32);
+    let mut store = koshi_ipc::remote_servers::ServerStore::new();
+    store
+        .save_server(build_saved_server(
+            Some("archive"),
+            "first.server:7654",
+            &first_fingerprint,
+        ))
+        .expect("the store takes the renamed record");
+    store
+        .save_server(build_saved_server(
+            Some("desk"),
+            "second.server:7654",
+            &second_fingerprint,
+        ))
+        .expect("the store takes the replacement record");
+    let carried_state_folder_key = state_folder_key_for_fingerprint(&first_fingerprint);
+    let selected_server =
+        saved_server_for_carried_folder(&store, "desk", &carried_state_folder_key)
+            .expect("the carried folder finds its original server");
+    assert_eq!(selected_server.server_address, "first.server:7654");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn carried_folder_restores_the_named_server_when_its_key_matches() {
+    let fingerprint = "aa".repeat(32);
+    let mut store = koshi_ipc::remote_servers::ServerStore::new();
+    store
+        .save_server(build_saved_server(
+            Some("desk"),
+            "desk.server:7654",
+            &fingerprint,
+        ))
+        .expect("the store takes the record");
+    let carried_state_folder_key = state_folder_key_for_fingerprint(&fingerprint);
+    let selected_server =
+        saved_server_for_carried_folder(&store, "desk", &carried_state_folder_key)
+            .expect("the matching named server restores");
+    assert_eq!(selected_server.server_address, "desk.server:7654");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn carried_folder_refuses_restore_when_no_saved_server_holds_its_key() {
+    let mut store = koshi_ipc::remote_servers::ServerStore::new();
+    store
+        .save_server(build_saved_server(
+            Some("desk"),
+            "desk.server:7654",
+            &"bb".repeat(32),
+        ))
+        .expect("the store takes the record");
+    let carried_state_folder_key = state_folder_key_for_fingerprint(&"aa".repeat(32));
+    let restore_result = saved_server_for_carried_folder(&store, "desk", &carried_state_folder_key);
     assert_eq!(
-        first_receiver.try_recv().expect("the first waiter answers"),
-        opened
+        restore_result.expect_err("the mismatched server refuses"),
+        "no saved server matches the carried folder for desk"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn carried_folder_refuses_restore_when_two_saved_servers_hold_its_key() {
+    let fingerprint = "aa".repeat(32);
+    let mut store = koshi_ipc::remote_servers::ServerStore::new();
+    store
+        .save_server(build_saved_server(
+            Some("first"),
+            "first.server:7654",
+            &fingerprint,
+        ))
+        .expect("the store takes the first record");
+    store
+        .save_server(build_saved_server(
+            Some("second"),
+            "second.server:7654",
+            &fingerprint,
+        ))
+        .expect("the store takes the second record");
+    let carried_state_folder_key = state_folder_key_for_fingerprint(&fingerprint);
+    let restore_result =
+        saved_server_for_carried_folder(&store, "removed", &carried_state_folder_key);
     assert_eq!(
-        second_receiver
-            .try_recv()
-            .expect("the second waiter answers"),
-        opened
+        restore_result.expect_err("two matching servers refuse"),
+        "more than one saved server matches the carried folder for removed"
     );
 }
 

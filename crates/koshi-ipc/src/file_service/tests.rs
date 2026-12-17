@@ -760,6 +760,7 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
         file_version: "v1".into(),
         unix_mode: 0o644,
         modified_time_unix_ns: 0,
+        entry_identity_key: "identity-1".to_string(),
     };
     let records = vec![
         FileServiceWatchRecord::EntryChanged {

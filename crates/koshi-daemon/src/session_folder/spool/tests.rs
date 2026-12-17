@@ -31,8 +31,14 @@ fn spool_rename_replaces_destination_and_reopens() {
     spool.truncate(&source_path, "v1", 10, 3).unwrap();
     spool.write(&destination_path, "v2", 20, 0, b"XY").unwrap();
     spool.truncate(&destination_path, "v2", 20, 2).unwrap();
+    let replaced_file_numbers = spool.destination_file_numbers(&source_path, &destination_path);
     spool
-        .rename_subtree(&source_path, &destination_path, "v9")
+        .rename_subtree(
+            &source_path,
+            &destination_path,
+            "v9",
+            &replaced_file_numbers,
+        )
         .unwrap();
     assert_eq!(spool.describe(&source_path), None);
     let description = spool
@@ -40,6 +46,28 @@ fn spool_rename_replaces_destination_and_reopens() {
         .expect("the destination spool stands");
     assert_eq!(description.base_version, "v9");
     assert_eq!(description.logical_length_bytes, 3);
+    spool
+        .rename_subtree(
+            &source_path,
+            &destination_path,
+            "v9",
+            &replaced_file_numbers,
+        )
+        .unwrap();
+    assert_eq!(
+        spool
+            .describe(&destination_path)
+            .expect("the moved destination spool stands")
+            .base_version,
+        "v9"
+    );
+    assert_eq!(
+        spool
+            .describe(&destination_path)
+            .expect("the moved destination spool stands")
+            .logical_length_bytes,
+        3
+    );
     drop(spool);
 
     let (reopened, unreadable_spool_files) = Spool::open(folder.path()).unwrap();
@@ -69,7 +97,7 @@ fn spool_rename_keeps_child_base_versions() {
         .write(&child_path, "child-version", 10, 0, b"child")
         .unwrap();
     spool
-        .rename_subtree(&source_folder, &destination_folder, "renamed-version")
+        .rename_subtree(&source_folder, &destination_folder, "renamed-version", &[])
         .unwrap();
     assert_eq!(
         spool
@@ -96,8 +124,14 @@ fn spool_rename_removes_destination_when_source_has_no_spool() {
     let source_path = stored_path_at("report.pdf");
     let destination_path = stored_path_at("notes.txt");
     spool.write(&destination_path, "v1", 10, 0, b"XY").unwrap();
+    let replaced_file_numbers = spool.destination_file_numbers(&source_path, &destination_path);
     spool
-        .rename_subtree(&source_path, &destination_path, "v2")
+        .rename_subtree(
+            &source_path,
+            &destination_path,
+            "v2",
+            &replaced_file_numbers,
+        )
         .unwrap();
     assert_eq!(spool.describe(&destination_path), None);
     drop(spool);

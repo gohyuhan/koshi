@@ -340,43 +340,11 @@ impl SessionFolderService {
                 .map_err(|load_error| {
                     format!("the saved servers could not be read: {load_error}")
                 })?;
-        let saved_server = match server_store
-            .find_saved_server(&carried_session_folder.server_reference)
-        {
-            koshi_ipc::remote_servers::SavedServerLookup::Saved(saved_server) => {
-                saved_server.clone()
-            }
-            _ => {
-                let matching_servers: Vec<&koshi_ipc::remote_servers::SavedServer> = server_store
-                    .saved_servers
-                    .iter()
-                    .filter(|saved_server| {
-                        saved_server.certificate_fingerprint.as_deref().is_some_and(
-                            |certificate_fingerprint| {
-                                crate::file_service::write_journal::compute_fnv1a_64_hex(
-                                    certificate_fingerprint.as_bytes(),
-                                ) == carried_session_folder.state_folder_key
-                            },
-                        )
-                    })
-                    .collect();
-                match matching_servers.as_slice() {
-                    [saved_server] => (*saved_server).clone(),
-                    [] => {
-                        return Err(format!(
-                            "the saved server {} is not present",
-                            carried_session_folder.server_reference
-                        ));
-                    }
-                    _ => {
-                        return Err(format!(
-                            "more than one saved server matches {}",
-                            carried_session_folder.server_reference
-                        ));
-                    }
-                }
-            }
-        };
+        let saved_server = saved_server_for_carried_folder(
+            &server_store,
+            &carried_session_folder.server_reference,
+            &carried_session_folder.state_folder_key,
+        )?;
         let mount_key = if carried_session_folder.mount_key.is_empty() {
             mount_key_of_saved_server(&saved_server)
         } else {
@@ -501,6 +469,54 @@ impl SessionFolderService {
                 )
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn saved_server_for_carried_folder(
+    server_store: &koshi_ipc::remote_servers::ServerStore,
+    server_reference: &str,
+    carried_state_folder_key: &str,
+) -> Result<koshi_ipc::remote_servers::SavedServer, String> {
+    if let koshi_ipc::remote_servers::SavedServerLookup::Saved(saved_server) =
+        server_store.find_saved_server(server_reference)
+    {
+        if state_folder_key_of_saved_server(saved_server).as_deref()
+            == Some(carried_state_folder_key)
+        {
+            return Ok(saved_server.clone());
+        }
+    }
+    let matching_servers: Vec<&koshi_ipc::remote_servers::SavedServer> = server_store
+        .saved_servers
+        .iter()
+        .filter(|saved_server| {
+            state_folder_key_of_saved_server(saved_server).as_deref()
+                == Some(carried_state_folder_key)
+        })
+        .collect();
+    match matching_servers.as_slice() {
+        [saved_server] => Ok((*saved_server).clone()),
+        [] => Err(format!(
+            "no saved server matches the carried folder for {server_reference}"
+        )),
+        _ => Err(format!(
+            "more than one saved server matches the carried folder for {server_reference}"
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn state_folder_key_of_saved_server(
+    saved_server: &koshi_ipc::remote_servers::SavedServer,
+) -> Option<String> {
+    saved_server
+        .certificate_fingerprint
+        .as_deref()
+        .map(|certificate_fingerprint| {
+            crate::file_service::write_journal::compute_fnv1a_64_hex(
+                certificate_fingerprint.as_bytes(),
+            )
+        })
 }
 
 #[cfg(target_os = "linux")]

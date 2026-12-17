@@ -15,6 +15,7 @@ fn make_attributes(file_version: &str) -> FileServiceAttributes {
         file_version: file_version.to_string(),
         unix_mode: 0o644,
         modified_time_unix_ns: 42,
+        entry_identity_key: String::new(),
     }
 }
 

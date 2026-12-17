@@ -69,7 +69,9 @@ struct PendingRename {
     from_path_names: Vec<String>,
     to_path_names: Vec<String>,
     replaced_entry_id: Option<u64>,
-    replaced_version_before: Option<String>,
+    source_entry_identity_key: String,
+    replaced_spool_file_numbers: Vec<u64>,
+    replaced_outbox_entry_numbers: Vec<u64>,
 }
 
 /// Read one pending rename, if one is stored.
@@ -362,6 +364,8 @@ struct SharedSessionFolder {
     watch_reader_handle: Mutex<Option<JoinHandle<()>>>,
     is_closed: AtomicBool,
     state_folder_path: PathBuf,
+    pending_rename: Mutex<Option<PendingRename>>,
+    rename_operation_lock: Mutex<()>,
     spool: Spool,
     outbox: Outbox,
     local_store: LocalStore,
@@ -412,6 +416,7 @@ fn synthetic_drive_root_attributes() -> FileServiceAttributes {
         entry_kind: FileEntryKind::Directory,
         file_length_bytes: 0,
         file_version: String::new(),
+        entry_identity_key: String::new(),
         unix_mode: 0o755,
         modified_time_unix_ns: 0,
     }
@@ -1046,6 +1051,8 @@ impl SessionFolder {
             .map_err(outbox_error_to_session)?;
         let local_store = LocalStore::open(&state_folder_path.join("local-store"))
             .map_err(SessionFolderError::StateFolder)?;
+        let pending_rename = read_pending_rename(&state_folder_path.join("pending-rename.json"))
+            .map_err(SessionFolderError::StateFolder)?;
         if !is_resumed {
             spool
                 .drain(|finished_write| {
@@ -1083,6 +1090,8 @@ impl SessionFolder {
             watch_reader_handle: Mutex::new(None),
             is_closed: AtomicBool::new(false),
             state_folder_path: state_folder_path.clone(),
+            pending_rename: Mutex::new(pending_rename),
+            rename_operation_lock: Mutex::new(()),
             spool,
             outbox,
             local_store,
@@ -1832,7 +1841,20 @@ impl SessionFolder {
         new_parent_entry_id: u64,
         new_entry_name: &str,
     ) -> Result<FoundEntry, SessionFolderError> {
-        let _lease = self.begin_call()?;
+        let _lease = self.acquire_call_lease()?;
+        let _rename_operation_guard = lock(&self.shared.rename_operation_lock);
+        if let Some((pending_rename, attributes)) = self.reconcile_pending_rename()? {
+            if pending_rename.entry_id == entry_id
+                && pending_rename.new_parent_entry_id == new_parent_entry_id
+                && pending_rename.new_entry_name == new_entry_name
+            {
+                let presented = self.present_attributes(&pending_rename.to_path_names, attributes);
+                return Ok(FoundEntry {
+                    entry_id,
+                    attributes: presented,
+                });
+            }
+        }
         let from_path_names = self.resolve_entry_path_names(entry_id)?;
         let mut to_path_names = self.resolve_entry_path_names(new_parent_entry_id)?;
         to_path_names.push(new_entry_name.to_string());
@@ -1852,6 +1874,21 @@ impl SessionFolder {
         let call_start = Instant::now();
         let pending_rename_path = self.shared.state_folder_path.join("pending-rename.json");
         loop {
+            if lock(&self.shared.pending_rename).is_some() {
+                if let Some((pending_rename, attributes)) = self.reconcile_pending_rename()? {
+                    if pending_rename.entry_id == entry_id
+                        && pending_rename.new_parent_entry_id == new_parent_entry_id
+                        && pending_rename.new_entry_name == new_entry_name
+                    {
+                        let presented =
+                            self.present_attributes(&pending_rename.to_path_names, attributes);
+                        return Ok(FoundEntry {
+                            entry_id,
+                            attributes: presented,
+                        });
+                    }
+                }
+            }
             if let Some(grant_refusal) = self.shared.grant_refusal_error() {
                 return Err(grant_refusal);
             }
@@ -1864,23 +1901,9 @@ impl SessionFolder {
             } = self.shared.ensure_live_connection(call_start)?;
             let started = lock(&self.shared.kept_entries).read_stamp();
             let _path_guards = self.shared.spool.lock_all_path_guards();
-            let existing_intent = read_pending_rename(&pending_rename_path)
-                .map_err(SessionFolderError::StateFolder)?
-                .filter(|intent| {
-                    intent.entry_id == entry_id
-                        && intent.new_parent_entry_id == new_parent_entry_id
-                        && intent.new_entry_name == new_entry_name
-                        && intent.from_path_names == from_path_names
-                        && intent.to_path_names == to_path_names
-                });
-            let (replaced_version, destination_attributes) = match connection
-                .read_entry_attributes(&to_path_names)
-            {
-                Ok(answer) => (
-                    Some(answer.attributes.file_version.clone()),
-                    Some(answer.attributes),
-                ),
-                Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => (None, None),
+            let replaced_version = match connection.read_entry_attributes(&to_path_names) {
+                Ok(answer) => Some(answer.attributes.file_version.clone()),
+                Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => None,
                 Err(FileServiceCallError::Refused(refusal)) => {
                     return Err(SessionFolderError::Refused(refusal));
                 }
@@ -1895,37 +1918,6 @@ impl SessionFolder {
                     continue;
                 }
             };
-            if let Some(intent) = existing_intent {
-                let destination_changed =
-                    destination_attributes.as_ref().is_some_and(|attributes| {
-                        intent.replaced_version_before.as_deref()
-                            != Some(attributes.file_version.as_str())
-                    });
-                if let Some(attributes) = destination_attributes.filter(|_| destination_changed) {
-                    self.apply_completed_rename(
-                        &intent.from_path_names,
-                        &intent.to_path_names,
-                        &attributes,
-                        connection_generation,
-                        started,
-                        intent.entry_id,
-                        intent.new_parent_entry_id,
-                        &intent.new_entry_name,
-                        intent.replaced_entry_id,
-                        None,
-                    )?;
-                    clear_pending_rename(&pending_rename_path)
-                        .map_err(SessionFolderError::StateFolder)?;
-                    drop(_path_guards);
-                    let presented = self.present_attributes(&to_path_names, attributes);
-                    return Ok(FoundEntry {
-                        entry_id,
-                        attributes: presented,
-                    });
-                }
-                clear_pending_rename(&pending_rename_path)
-                    .map_err(SessionFolderError::StateFolder)?;
-            }
             if self
                 .shared
                 .local_store
@@ -1938,6 +1930,29 @@ impl SessionFolder {
                 .outbox
                 .reserve_rename(&from_path_names, &to_path_names)
                 .map_err(outbox_error_to_session)?;
+            let replaced_spool_file_numbers = self
+                .shared
+                .spool
+                .destination_file_numbers(&from_path_names, &to_path_names);
+            let replaced_outbox_entry_numbers =
+                outbox_reservation.destination_entry_numbers(&from_path_names, &to_path_names);
+            let source_attributes = match connection.read_entry_attributes(&from_path_names) {
+                Ok(answer) => answer.attributes,
+                Err(FileServiceCallError::Refused(refusal)) => {
+                    return Err(SessionFolderError::Refused(refusal));
+                }
+                Err(call_error) => {
+                    drop(outbox_reservation);
+                    if let Some(session_error) = self.shared.handle_call_error(
+                        call_error,
+                        connection_generation,
+                        &connection,
+                    ) {
+                        return Err(session_error);
+                    }
+                    continue;
+                }
+            };
             let pending_rename = PendingRename {
                 entry_id,
                 new_parent_entry_id,
@@ -1945,10 +1960,13 @@ impl SessionFolder {
                 from_path_names: from_path_names.clone(),
                 to_path_names: to_path_names.clone(),
                 replaced_entry_id,
-                replaced_version_before: replaced_version.clone(),
+                source_entry_identity_key: source_attributes.entry_identity_key,
+                replaced_spool_file_numbers,
+                replaced_outbox_entry_numbers,
             };
             write_pending_rename(&pending_rename_path, &pending_rename)
                 .map_err(SessionFolderError::StateFolder)?;
+            *lock(&self.shared.pending_rename) = Some(pending_rename.clone());
             let rename_result = connection.rename_entry(
                 &from_path_names,
                 &to_path_names,
@@ -1957,8 +1975,7 @@ impl SessionFolder {
             let attributes = match rename_result {
                 Ok(attributes) => attributes,
                 Err(FileServiceCallError::Refused(refusal)) => {
-                    clear_pending_rename(&pending_rename_path)
-                        .map_err(SessionFolderError::StateFolder)?;
+                    self.clear_pending_rename_state()?;
                     return Err(SessionFolderError::Refused(refusal));
                 }
                 Err(call_error) => {
@@ -1974,18 +1991,13 @@ impl SessionFolder {
                 }
             };
             self.apply_completed_rename(
-                &from_path_names,
-                &to_path_names,
+                &pending_rename,
                 &attributes,
                 connection_generation,
                 started,
-                entry_id,
-                new_parent_entry_id,
-                new_entry_name,
-                replaced_entry_id,
                 Some(outbox_reservation),
             )?;
-            clear_pending_rename(&pending_rename_path).map_err(SessionFolderError::StateFolder)?;
+            self.clear_pending_rename_state()?;
             drop(_path_guards);
             let presented = self.present_attributes(&to_path_names, attributes);
             return Ok(FoundEntry {
@@ -2163,7 +2175,7 @@ impl Drop for SessionFolder {
 }
 
 impl SessionFolder {
-    fn begin_call(
+    fn acquire_call_lease(
         &self,
     ) -> Result<std::sync::RwLockReadGuard<'_, Option<std::fs::File>>, SessionFolderError> {
         let lease = self
@@ -2174,6 +2186,114 @@ impl SessionFolder {
             return Err(SessionFolderError::Unreachable);
         }
         Ok(lease)
+    }
+
+    fn begin_call(
+        &self,
+    ) -> Result<std::sync::RwLockReadGuard<'_, Option<std::fs::File>>, SessionFolderError> {
+        let lease = self.acquire_call_lease()?;
+        let _rename_operation_guard = lock(&self.shared.rename_operation_lock);
+        self.reconcile_pending_rename()?;
+        Ok(lease)
+    }
+
+    fn clear_pending_rename_state(&self) -> Result<(), SessionFolderError> {
+        let pending_rename_path = self.shared.state_folder_path.join("pending-rename.json");
+        clear_pending_rename(&pending_rename_path).map_err(SessionFolderError::StateFolder)?;
+        *lock(&self.shared.pending_rename) = None;
+        Ok(())
+    }
+
+    fn reconcile_pending_rename(
+        &self,
+    ) -> Result<Option<(PendingRename, FileServiceAttributes)>, SessionFolderError> {
+        let pending_rename = match lock(&self.shared.pending_rename).clone() {
+            Some(pending_rename) => pending_rename,
+            None => return Ok(None),
+        };
+        let call_start = Instant::now();
+        loop {
+            if let Some(grant_refusal) = self.shared.grant_refusal_error() {
+                return Err(grant_refusal);
+            }
+            if self.shared.is_past_deadline(call_start) {
+                return Err(SessionFolderError::Unreachable);
+            }
+            let LiveConnection {
+                connection,
+                connection_generation,
+            } = self.shared.ensure_live_connection(call_start)?;
+            let started = lock(&self.shared.kept_entries).read_stamp();
+            let path_guards = self.shared.spool.lock_all_path_guards();
+            let source_answer = connection.read_entry_attributes(&pending_rename.from_path_names);
+            let source_attributes = match source_answer {
+                Ok(answer) => Some(answer.attributes),
+                Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => None,
+                Err(FileServiceCallError::Refused(refusal)) => {
+                    return Err(SessionFolderError::Refused(refusal));
+                }
+                Err(call_error) => {
+                    if let Some(session_error) = self.shared.handle_call_error(
+                        call_error,
+                        connection_generation,
+                        &connection,
+                    ) {
+                        return Err(session_error);
+                    }
+                    continue;
+                }
+            };
+            let destination_answer =
+                connection.read_entry_attributes(&pending_rename.to_path_names);
+            let destination_attributes = match destination_answer {
+                Ok(answer) => Some(answer.attributes),
+                Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => None,
+                Err(FileServiceCallError::Refused(refusal)) => {
+                    return Err(SessionFolderError::Refused(refusal));
+                }
+                Err(call_error) => {
+                    if let Some(session_error) = self.shared.handle_call_error(
+                        call_error,
+                        connection_generation,
+                        &connection,
+                    ) {
+                        return Err(session_error);
+                    }
+                    continue;
+                }
+            };
+            let source_still_holds_identity =
+                source_attributes.as_ref().is_some_and(|attributes| {
+                    attributes.entry_identity_key == pending_rename.source_entry_identity_key
+                });
+            let completed_destination = destination_attributes.filter(|attributes| {
+                !source_still_holds_identity
+                    && attributes.entry_identity_key == pending_rename.source_entry_identity_key
+            });
+            if let Some(attributes) = completed_destination {
+                let outbox_reservation = self
+                    .shared
+                    .outbox
+                    .reserve_rename(
+                        &pending_rename.from_path_names,
+                        &pending_rename.to_path_names,
+                    )
+                    .map_err(outbox_error_to_session)?;
+                self.apply_completed_rename(
+                    &pending_rename,
+                    &attributes,
+                    connection_generation,
+                    started,
+                    Some(outbox_reservation),
+                )?;
+                drop(path_guards);
+                self.clear_pending_rename_state()?;
+                return Ok(Some((pending_rename, attributes)));
+            }
+            drop(path_guards);
+            self.clear_pending_rename_state()?;
+            return Ok(None);
+        }
     }
 
     /// Remove `entry_id` from the id table and persist the leave line.
@@ -2205,18 +2325,12 @@ impl SessionFolder {
     }
 
     /// Apply one remote-completed rename to the kept entries and local state.
-    #[allow(clippy::too_many_arguments)]
     fn apply_completed_rename(
         &self,
-        from_path_names: &[String],
-        to_path_names: &[String],
+        pending_rename: &PendingRename,
         attributes: &FileServiceAttributes,
         connection_generation: u64,
         started: u64,
-        entry_id: u64,
-        new_parent_entry_id: u64,
-        new_entry_name: &str,
-        replaced_entry_id: Option<u64>,
         outbox_reservation: Option<outbox::OutboxSubtreeReservation>,
     ) -> Result<(), SessionFolderError> {
         let outbox_reservation = match outbox_reservation {
@@ -2224,39 +2338,55 @@ impl SessionFolder {
             None => self
                 .shared
                 .outbox
-                .reserve_rename(from_path_names, to_path_names)
+                .reserve_rename(
+                    &pending_rename.from_path_names,
+                    &pending_rename.to_path_names,
+                )
                 .map_err(outbox_error_to_session)?,
         };
         {
             let mut kept = lock(&self.shared.kept_entries);
-            if kept.can_apply(from_path_names, connection_generation, started) {
-                kept.remove_entry(from_path_names);
-                kept.remove_entry(to_path_names);
-                kept.store_entry_attributes(to_path_names, attributes.clone());
+            if kept.can_apply(
+                &pending_rename.from_path_names,
+                connection_generation,
+                started,
+            ) {
+                kept.remove_entry(&pending_rename.from_path_names);
+                kept.remove_entry(&pending_rename.to_path_names);
+                kept.store_entry_attributes(&pending_rename.to_path_names, attributes.clone());
             }
         }
         self.shared
             .spool
-            .rename_subtree(from_path_names, to_path_names, &attributes.file_version)
+            .rename_subtree(
+                &pending_rename.from_path_names,
+                &pending_rename.to_path_names,
+                &attributes.file_version,
+                &pending_rename.replaced_spool_file_numbers,
+            )
             .map_err(SessionFolderError::StateFolder)?;
         self.shared
             .outbox
             .apply_reserved_rename(
                 outbox_reservation,
-                from_path_names,
-                to_path_names,
+                &pending_rename.from_path_names,
+                &pending_rename.to_path_names,
                 &attributes.file_version,
+                &pending_rename.replaced_outbox_entry_numbers,
             )
             .map_err(outbox_error_to_session)?;
         self.shared
             .local_store
-            .rename_subtree(from_path_names, to_path_names)
+            .rename_subtree(
+                &pending_rename.from_path_names,
+                &pending_rename.to_path_names,
+            )
             .map_err(local_store_error_to_session)?;
         self.move_entry_id(
-            entry_id,
-            new_parent_entry_id,
-            new_entry_name,
-            replaced_entry_id,
+            pending_rename.entry_id,
+            pending_rename.new_parent_entry_id,
+            &pending_rename.new_entry_name,
+            pending_rename.replaced_entry_id,
         )
     }
 
@@ -2273,6 +2403,9 @@ impl SessionFolder {
         let mut writer = lock(&self.shared.id_append_lock);
         {
             let mut table = lock(&self.shared.id_table);
+            if table.find_entry_id(new_parent_entry_id, new_entry_name) == Some(entry_id) {
+                return Ok(());
+            }
             if let Some(replaced) = replaced_entry_id {
                 if replaced != entry_id {
                     table.remove_entry_id(replaced);

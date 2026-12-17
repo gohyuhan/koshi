@@ -84,6 +84,7 @@ fn serve_fake_desk_connection(
     server_config: Arc<ServerConfig>,
     range_read_count: Arc<AtomicUsize>,
     range_version: Arc<Mutex<String>>,
+    path_attributes: Arc<Mutex<HashMap<Vec<String>, Option<FileServiceAttributes>>>>,
 ) {
     let server_connection =
         ServerConnection::new(server_config).expect("the fake desk server connection makes");
@@ -121,6 +122,7 @@ fn serve_fake_desk_connection(
             FileServiceStreamKind::Call => {
                 let call_range_read_count = Arc::clone(&range_read_count);
                 let call_range_version = Arc::clone(&range_version);
+                let call_path_attributes = Arc::clone(&path_attributes);
                 std::thread::spawn(move || {
                     let Ok(call) = read_file_service_record::<FileServiceCall>(&mut stream_socket)
                     else {
@@ -147,31 +149,70 @@ fn serve_fake_desk_connection(
                                         file_version: "version-2".to_string(),
                                         unix_mode: 0o644,
                                         modified_time_unix_ns: 1,
+                                        entry_identity_key: String::new(),
                                     },
                                 },
                             );
                         }
                         FileServiceCall::ReadAttributes { path_names } => {
-                            let (entry_name, entry_kind, file_length_bytes, unix_mode) =
-                                match path_names.last() {
-                                    None => (String::new(), FileEntryKind::Directory, 0, 0o755),
-                                    Some(entry_name) => {
-                                        (entry_name.clone(), FileEntryKind::RegularFile, 4, 0o644)
+                            let overridden_attributes = {
+                                let attributes = call_path_attributes
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner());
+                                if attributes.is_empty() {
+                                    None
+                                } else {
+                                    Some(attributes.get(&path_names).cloned().unwrap_or(None))
+                                }
+                            };
+                            if let Some(overridden_attributes) = overridden_attributes {
+                                match overridden_attributes {
+                                    Some(attributes) => {
+                                        let entry_name =
+                                            path_names.last().cloned().unwrap_or_default();
+                                        let _ = write_file_service_record(
+                                            &mut stream_socket,
+                                            &FileServiceAnswer::Attributes {
+                                                entry_name,
+                                                attributes,
+                                            },
+                                        );
                                     }
-                                };
-                            let _ = write_file_service_record(
-                                &mut stream_socket,
-                                &FileServiceAnswer::Attributes {
-                                    entry_name,
-                                    attributes: FileServiceAttributes {
-                                        entry_kind,
-                                        file_length_bytes,
-                                        file_version: "version-1".to_string(),
-                                        unix_mode,
-                                        modified_time_unix_ns: 1,
+                                    None => {
+                                        let _ = write_file_service_record(
+                                            &mut stream_socket,
+                                            &FileServiceAnswer::Refused {
+                                                refusal: FileServiceRefusal::NotFound,
+                                            },
+                                        );
+                                    }
+                                }
+                            } else {
+                                let (entry_name, entry_kind, file_length_bytes, unix_mode) =
+                                    match path_names.last() {
+                                        None => (String::new(), FileEntryKind::Directory, 0, 0o755),
+                                        Some(entry_name) => (
+                                            entry_name.clone(),
+                                            FileEntryKind::RegularFile,
+                                            4,
+                                            0o644,
+                                        ),
+                                    };
+                                let _ = write_file_service_record(
+                                    &mut stream_socket,
+                                    &FileServiceAnswer::Attributes {
+                                        entry_name,
+                                        attributes: FileServiceAttributes {
+                                            entry_kind,
+                                            file_length_bytes,
+                                            file_version: "version-1".to_string(),
+                                            unix_mode,
+                                            modified_time_unix_ns: 1,
+                                            entry_identity_key: String::new(),
+                                        },
                                     },
-                                },
-                            );
+                                );
+                            }
                         }
                         FileServiceCall::ReadRange { byte_count, .. } => {
                             call_range_read_count.fetch_add(1, Ordering::SeqCst);
@@ -249,6 +290,13 @@ fn serve_fake_desk_connection(
 }
 
 fn spawn_fake_desk(range_version: &str) -> FakeDeskServer {
+    spawn_fake_desk_with_path_attributes(range_version, HashMap::new())
+}
+
+fn spawn_fake_desk_with_path_attributes(
+    range_version: &str,
+    path_attributes: HashMap<Vec<String>, Option<FileServiceAttributes>>,
+) -> FakeDeskServer {
     let generated_certificate = rcgen::generate_simple_self_signed(vec!["koshi".to_string()])
         .expect("the fake desk certificate generates");
     let certificate_der_bytes = generated_certificate.cert.der().to_vec();
@@ -277,6 +325,7 @@ fn spawn_fake_desk(range_version: &str) -> FakeDeskServer {
     let stop = Arc::new(AtomicBool::new(false));
     let range_read_count = Arc::new(AtomicUsize::new(0));
     let range_version = Arc::new(Mutex::new(range_version.to_string()));
+    let path_attributes = Arc::new(Mutex::new(path_attributes));
     let thread_stop = Arc::clone(&stop);
     let thread_range_read_count = Arc::clone(&range_read_count);
     let accept_thread = std::thread::spawn(move || {
@@ -287,12 +336,14 @@ fn spawn_fake_desk(range_version: &str) -> FakeDeskServer {
                     let connection_server_config = Arc::clone(&server_config);
                     let connection_range_read_count = Arc::clone(&thread_range_read_count);
                     let connection_range_version = Arc::clone(&range_version);
+                    let connection_path_attributes = Arc::clone(&path_attributes);
                     std::thread::spawn(move || {
                         serve_fake_desk_connection(
                             socket,
                             connection_server_config,
                             connection_range_read_count,
                             connection_range_version,
+                            connection_path_attributes,
                         );
                     });
                 }
@@ -343,6 +394,7 @@ fn store_kept_file_attributes(
                     file_version: file_version.to_string(),
                     unix_mode: 0o644,
                     modified_time_unix_ns: 1,
+                    entry_identity_key: String::new(),
                 },
             }],
             change_watch_number: Some(1),
@@ -556,6 +608,7 @@ fn torn_fetch_rejects_bytes_and_marks_attributes_unknown() {
             file_version: "v1".to_string(),
             unix_mode: 0o644,
             modified_time_unix_ns: 1,
+            entry_identity_key: String::new(),
         },
     );
     let fetched_bytes = b"hello".to_vec();
@@ -586,6 +639,7 @@ fn torn_fetch_rejects_bytes_and_marks_attributes_unknown() {
             file_version: "v1".to_string(),
             unix_mode: 0o644,
             modified_time_unix_ns: 1,
+            entry_identity_key: String::new(),
         },
     );
     let whole_answer = FileRangeAnswer {
@@ -618,6 +672,7 @@ fn drive_machine_root_listing_holds_drive_names_with_their_attributes() {
             file_version: "c-v1".to_string(),
             unix_mode: 0o755,
             modified_time_unix_ns: 3,
+            entry_identity_key: String::new(),
         },
     );
     attributes_by_drive_name.insert(
@@ -628,6 +683,7 @@ fn drive_machine_root_listing_holds_drive_names_with_their_attributes() {
             file_version: "d-v1".to_string(),
             unix_mode: 0o755,
             modified_time_unix_ns: 4,
+            entry_identity_key: String::new(),
         },
     );
     let folder_listing =
@@ -662,6 +718,7 @@ fn kept_attributes_unknown_after_torn_fetch_plan_asks_desk() {
             file_version: "v1".to_string(),
             unix_mode: 0o644,
             modified_time_unix_ns: 1,
+            entry_identity_key: String::new(),
         },
     );
     kept.mark_attributes_unknown(&["notes.txt".to_string()]);
@@ -1123,6 +1180,7 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
                         file_version: "v1".into(),
                         unix_mode: 0o644,
                         modified_time_unix_ns: 1,
+                        entry_identity_key: String::new(),
                     },
                 }],
                 change_watch_number: Some(1),
@@ -1506,6 +1564,206 @@ fn adjacent_log_records_stream_as_one_four_mib_file_range() {
         assert_eq!(actual_chunk, expected_chunk);
     }
     assert_eq!(source.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn pending_rename_recovery_does_not_overwrite_an_unrelated_destination() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let source_path = vec!["source.txt".to_string()];
+    let destination_path = vec!["destination.txt".to_string()];
+    let source_attributes = FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes: 4,
+        file_version: "version-3".to_string(),
+        unix_mode: 0o644,
+        modified_time_unix_ns: 1,
+        entry_identity_key: "source-identity".to_string(),
+    };
+    let destination_attributes = FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes: 4,
+        file_version: "version-2".to_string(),
+        unix_mode: 0o644,
+        modified_time_unix_ns: 1,
+        entry_identity_key: "other-identity".to_string(),
+    };
+    let mut path_attributes = HashMap::new();
+    path_attributes.insert(source_path.clone(), Some(source_attributes.clone()));
+    path_attributes.insert(
+        destination_path.clone(),
+        Some(destination_attributes.clone()),
+    );
+    let fake_desk = spawn_fake_desk_with_path_attributes("version-2", path_attributes);
+    let saved_server = make_fake_desk_saved_server(&fake_desk);
+    let source_id;
+    let pending_rename_path;
+    {
+        let folder =
+            SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+        folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+        pending_rename_path = folder.shared.state_folder_path.join("pending-rename.json");
+        source_id = folder
+            .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
+            .expect("the source id assigns");
+        folder
+            .shared
+            .spool
+            .write(&source_path, "version-1", 4, 0, b"ABCD")
+            .expect("the source edit lands");
+        folder
+            .shared
+            .spool
+            .write(&destination_path, "version-1", 4, 0, b"WXYZ")
+            .expect("the destination edit lands");
+        folder.close();
+    }
+    let pending_rename = PendingRename {
+        entry_id: source_id,
+        new_parent_entry_id: ROOT_ENTRY_ID,
+        new_entry_name: "destination.txt".to_string(),
+        from_path_names: source_path.clone(),
+        to_path_names: destination_path.clone(),
+        replaced_entry_id: None,
+        source_entry_identity_key: "source-identity".to_string(),
+        replaced_spool_file_numbers: Vec::new(),
+        replaced_outbox_entry_numbers: Vec::new(),
+    };
+    write_pending_rename(&pending_rename_path, &pending_rename).expect("the pending rename writes");
+
+    let folder = SessionFolder::open_resumed(state_directory.path(), &saved_server)
+        .expect("the folder reopens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    let attributes = folder
+        .read_entry_attributes(source_id)
+        .expect("the source attributes read");
+    assert_eq!(attributes.entry_identity_key, "source-identity");
+    assert_eq!(attributes.file_version, "version-3");
+    assert_eq!(
+        folder
+            .resolve_entry_path_names(source_id)
+            .expect("the source path resolves"),
+        source_path
+    );
+    assert_eq!(
+        folder.shared.spool.describe(&source_path),
+        Some(SpoolDescription {
+            base_version: "version-1".to_string(),
+            base_file_length_bytes: 4,
+            logical_length_bytes: 4,
+        })
+    );
+    assert_eq!(
+        folder.shared.spool.describe(&destination_path),
+        Some(SpoolDescription {
+            base_version: "version-1".to_string(),
+            base_file_length_bytes: 4,
+            logical_length_bytes: 4,
+        })
+    );
+    assert!(!pending_rename_path.exists());
+    assert!(lock(&folder.shared.pending_rename).is_none());
+    folder.close();
+}
+
+#[test]
+fn pending_rename_recovery_after_remote_move_keeps_source_edits_and_drops_replaced_destination() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let source_path = vec!["source.txt".to_string()];
+    let destination_path = vec!["destination.txt".to_string()];
+    let destination_attributes = FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes: 4,
+        file_version: "version-2".to_string(),
+        unix_mode: 0o644,
+        modified_time_unix_ns: 1,
+        entry_identity_key: "source-identity".to_string(),
+    };
+    let mut path_attributes = HashMap::new();
+    path_attributes.insert(source_path.clone(), None);
+    path_attributes.insert(destination_path.clone(), Some(destination_attributes));
+    let fake_desk = spawn_fake_desk_with_path_attributes("version-2", path_attributes);
+    let saved_server = make_fake_desk_saved_server(&fake_desk);
+    let source_id;
+    let destination_id;
+    let replaced_spool_file_numbers;
+    let pending_rename_path;
+    {
+        let folder =
+            SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+        folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+        pending_rename_path = folder.shared.state_folder_path.join("pending-rename.json");
+        source_id = folder
+            .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
+            .expect("the source id assigns");
+        destination_id = folder
+            .assign_entry_id(ROOT_ENTRY_ID, "destination.txt")
+            .expect("the destination id assigns");
+        folder
+            .shared
+            .spool
+            .write(&source_path, "version-1", 4, 0, b"ABCD")
+            .expect("the source edit lands");
+        folder
+            .shared
+            .spool
+            .write(&destination_path, "version-1", 4, 0, b"WXYZ")
+            .expect("the destination edit lands");
+        replaced_spool_file_numbers = folder
+            .shared
+            .spool
+            .destination_file_numbers(&source_path, &destination_path);
+        assert_eq!(replaced_spool_file_numbers.len(), 1);
+        folder.close();
+    }
+    let pending_rename = PendingRename {
+        entry_id: source_id,
+        new_parent_entry_id: ROOT_ENTRY_ID,
+        new_entry_name: "destination.txt".to_string(),
+        from_path_names: source_path.clone(),
+        to_path_names: destination_path.clone(),
+        replaced_entry_id: Some(destination_id),
+        source_entry_identity_key: "source-identity".to_string(),
+        replaced_spool_file_numbers,
+        replaced_outbox_entry_numbers: Vec::new(),
+    };
+    write_pending_rename(&pending_rename_path, &pending_rename).expect("the pending rename writes");
+
+    let folder = SessionFolder::open_resumed(state_directory.path(), &saved_server)
+        .expect("the folder reopens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    let attributes = folder
+        .read_entry_attributes(source_id)
+        .expect("the moved attributes read");
+    assert_eq!(attributes.entry_identity_key, "source-identity");
+    assert_eq!(attributes.file_version, "version-2");
+    assert_eq!(attributes.file_length_bytes, 4);
+    assert_eq!(
+        folder
+            .resolve_entry_path_names(source_id)
+            .expect("the source path resolves"),
+        destination_path
+    );
+    assert!(matches!(
+        folder.resolve_entry_path_names(destination_id),
+        Err(SessionFolderError::StaleEntryId)
+    ));
+    assert_eq!(folder.shared.spool.describe(&source_path), None);
+    assert_eq!(
+        folder.shared.spool.describe(&destination_path),
+        Some(SpoolDescription {
+            base_version: "version-2".to_string(),
+            base_file_length_bytes: 4,
+            logical_length_bytes: 4,
+        })
+    );
+    let mut read_bytes = Vec::new();
+    folder
+        .read_file_range(source_id, 0, 4, &mut read_bytes)
+        .expect("the moved edit reads");
+    assert_eq!(read_bytes, b"ABCD".to_vec());
+    assert!(!pending_rename_path.exists());
+    assert!(lock(&folder.shared.pending_rename).is_none());
+    folder.close();
 }
 
 #[cfg(target_os = "linux")]

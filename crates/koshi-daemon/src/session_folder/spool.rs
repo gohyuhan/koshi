@@ -74,6 +74,7 @@ pub(crate) struct SpoolDescription {
 }
 
 struct SpoolFile {
+    file_number: u64,
     meta: Mutex<SpoolMeta>,
     log: Mutex<WriteLog>,
     meta_file_path: PathBuf,
@@ -156,6 +157,7 @@ impl Spool {
             files_by_path.insert(
                 meta.path_names.clone(),
                 Arc::new(SpoolFile {
+                    file_number,
                     meta: Mutex::new(meta),
                     log: Mutex::new(log),
                     meta_file_path,
@@ -243,6 +245,7 @@ impl Spool {
             return Err(append_error);
         }
         let spool_file = Arc::new(SpoolFile {
+            file_number,
             meta: Mutex::new(meta),
             log: Mutex::new(log),
             meta_file_path,
@@ -435,13 +438,35 @@ impl Spool {
         Ok(())
     }
 
+    /// The file numbers of spool entries under `to_path_names` that
+    /// do not also lie under `from_path_names`.
+    pub(crate) fn destination_file_numbers(
+        &self,
+        from_path_names: &[String],
+        to_path_names: &[String],
+    ) -> Vec<u64> {
+        let files_by_path = self
+            .files_by_path
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        files_by_path
+            .iter()
+            .filter(|(path_names, _)| {
+                path_names.starts_with(to_path_names) && !path_names.starts_with(from_path_names)
+            })
+            .map(|(_, spool_file)| spool_file.file_number)
+            .collect()
+    }
+
     /// Move every spool entry under `from_path_names` to `to_path_names`
-    /// and remove spool entries at replaced destination paths.
+    /// and remove the destination spool entries named by
+    /// `replaced_file_numbers`.
     pub(crate) fn rename_subtree(
         &self,
         from_path_names: &[String],
         to_path_names: &[String],
         new_base_version: &str,
+        replaced_file_numbers: &[u64],
     ) -> io::Result<()> {
         let (moved_files, replaced_files) = {
             let files_by_path = self
@@ -459,9 +484,10 @@ impl Spool {
                 .collect();
             let replaced_files: Vec<_> = files_by_path
                 .iter()
-                .filter(|(path_names, _)| {
+                .filter(|(path_names, spool_file)| {
                     path_names.starts_with(to_path_names)
                         && !path_names.starts_with(from_path_names)
+                        && replaced_file_numbers.contains(&spool_file.file_number)
                 })
                 .map(|(path_names, spool_file)| (path_names.clone(), Arc::clone(spool_file)))
                 .collect();

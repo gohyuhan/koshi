@@ -1580,6 +1580,7 @@ impl Iterator for ErrAfterOneEntry {
                     file_version: "v1".to_string(),
                     unix_mode: 0o644,
                     modified_time_unix_ns: 0,
+                    entry_identity_key: String::new(),
                 },
             })))
         } else {
@@ -1717,6 +1718,7 @@ fn mixed_names_share_one_record_limit_and_one_subtree_budget() {
                         file_version: "v1".to_string(),
                         unix_mode: 0o755,
                         modified_time_unix_ns: 0,
+                        entry_identity_key: String::new(),
                     },
                 }));
             }

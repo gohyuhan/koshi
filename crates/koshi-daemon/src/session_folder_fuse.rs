@@ -86,6 +86,9 @@ impl MountedSessionFolder {
 
     /// Unmount from outside the FUSE thread, then let the session end.
     pub fn unmount_with_system_command(&mut self, is_forced: bool) -> io::Result<()> {
+        if self.background.is_none() && self.fuse_descriptor.is_none() {
+            return Ok(());
+        }
         let command_status = std::process::Command::new("fusermount3")
             .arg(if is_forced { "-uz" } else { "-u" })
             .arg(&self.mount_path)
@@ -111,6 +114,21 @@ impl MountedSessionFolder {
         watch_thread
             .join()
             .map_err(|_| io::Error::other("the session folder watch thread panicked"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_folder(
+        session_folder: Arc<SessionFolder>,
+        mount_path: PathBuf,
+    ) -> MountedSessionFolder {
+        MountedSessionFolder {
+            mount_path,
+            session_folder,
+            mount_identity: None,
+            background: None,
+            watch_thread: None,
+            fuse_descriptor: None,
+        }
     }
 }
 

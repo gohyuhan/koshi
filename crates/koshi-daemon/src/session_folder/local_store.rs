@@ -532,6 +532,7 @@ fn local_file_attributes(local_file: &LocalFile) -> FileServiceAttributes {
             "local-{}-{}",
             local_file.file_number, local_file_state.revision
         ),
+        entry_identity_key: format!("local-{}", local_file.file_number),
         unix_mode: local_file
             .meta
             .lock()

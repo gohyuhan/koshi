@@ -486,6 +486,11 @@ pub struct FileServiceAttributes {
     /// The entry's version, as the serving side made it. The viewer
     /// stores it and compares it for equality only.
     pub file_version: String,
+    /// The entry's identity, as the serving side made it. The value
+    /// stays the same while the entry stays the same entry, across
+    /// rename and content changes. The viewer compares it for
+    /// equality only.
+    pub entry_identity_key: String,
     /// The entry's permission bits. A socket, a FIFO and a device carry
     /// no read or write bit.
     pub unix_mode: u32,

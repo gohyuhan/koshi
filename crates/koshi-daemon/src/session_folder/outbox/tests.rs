@@ -711,8 +711,16 @@ fn outbox_reserved_rename_replaces_destination_and_reopens() {
         outbox.remove_entry(source_entry),
         Err(OutboxError::Sending)
     ));
+    let replaced_entry_numbers =
+        reservation.destination_entry_numbers(&source_path, &destination_path);
     outbox
-        .apply_reserved_rename(reservation, &source_path, &destination_path, "v9")
+        .apply_reserved_rename(
+            reservation,
+            &source_path,
+            &destination_path,
+            "v9",
+            &replaced_entry_numbers,
+        )
         .expect("the rename applies");
     assert_eq!(
         outbox
@@ -726,6 +734,19 @@ fn outbox_reserved_rename_replaces_destination_and_reopens() {
         outbox.snapshot(destination_entry),
         Err(OutboxError::NotFound)
     ));
+    assert_eq!(outbox.list_entries().len(), 1);
+    let retry_reservation = outbox
+        .reserve_rename(&source_path, &destination_path)
+        .expect("the retry reserves");
+    outbox
+        .apply_reserved_rename(
+            retry_reservation,
+            &source_path,
+            &destination_path,
+            "v9",
+            &replaced_entry_numbers,
+        )
+        .expect("the retry applies");
     assert_eq!(outbox.list_entries().len(), 1);
     drop(outbox);
 
@@ -772,6 +793,7 @@ fn outbox_reserved_rename_keeps_child_base_versions() {
             &source_folder,
             &destination_folder,
             "renamed-version",
+            &[],
         )
         .expect("the rename applies");
     assert_eq!(

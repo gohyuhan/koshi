@@ -191,6 +191,29 @@ pub(crate) struct OutboxSubtreeReservation {
     entries: Vec<Arc<OutboxEntry>>,
 }
 
+impl OutboxSubtreeReservation {
+    /// The entry numbers in the reservation under `to_path_names` that
+    /// do not also lie under `from_path_names`.
+    pub(crate) fn destination_entry_numbers(
+        &self,
+        from_path_names: &[String],
+        to_path_names: &[String],
+    ) -> Vec<u64> {
+        self.entries
+            .iter()
+            .filter(|outbox_entry| {
+                let meta = outbox_entry
+                    .meta
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                meta.path_names.starts_with(to_path_names)
+                    && !meta.path_names.starts_with(from_path_names)
+            })
+            .map(|outbox_entry| outbox_entry.entry_number)
+            .collect()
+    }
+}
+
 impl Drop for OutboxSubtreeReservation {
     fn drop(&mut self) {
         for outbox_entry in &self.entries {
@@ -773,6 +796,7 @@ impl Outbox {
         from_path_names: &[String],
         to_path_names: &[String],
         new_base_version: &str,
+        replaced_entry_numbers: &[u64],
     ) -> Result<(), OutboxError> {
         let _mutation_guard = self
             .mutation_lock
@@ -782,7 +806,6 @@ impl Outbox {
             return Ok(());
         }
         let mut moved_entries = Vec::new();
-        let mut replaced_entry_numbers = Vec::new();
         for outbox_entry in &reservation.entries {
             let path_names = outbox_entry
                 .meta
@@ -794,12 +817,14 @@ impl Outbox {
                 let new_path_names =
                     super::map_path_under(&path_names, from_path_names, to_path_names);
                 moved_entries.push((Arc::clone(outbox_entry), path_names, new_path_names));
-            } else {
-                replaced_entry_numbers.push(outbox_entry.entry_number);
             }
         }
         for entry_number in replaced_entry_numbers {
-            self.remove_entry_unlocked(entry_number)?;
+            if let Err(error) = self.remove_entry_unlocked(*entry_number) {
+                if !matches!(error, OutboxError::NotFound) {
+                    return Err(error);
+                }
+            }
         }
         for (outbox_entry, old_path_names, new_path_names) in &moved_entries {
             let mut meta = outbox_entry

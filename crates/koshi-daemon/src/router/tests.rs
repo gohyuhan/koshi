@@ -24,6 +24,10 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
+#[cfg(target_os = "linux")]
+use crate::session_folder::SessionFolder;
+#[cfg(target_os = "linux")]
+use crate::session_folder_fuse::MountedSessionFolder;
 use koshi_core::discovery::{SessionDiscovery, SessionOverview};
 use koshi_ipc::endpoint::RESTART_WINDOW_DURATION;
 use koshi_ipc::protocol::{
@@ -12581,12 +12585,16 @@ fn session_folder_open_refusal_answers_every_open_waiter() {
     let mut remote_state = build_no_remote_state();
     let (first_sender, first_receiver) = mpsc::channel::<RouterResult>();
     let (second_sender, second_receiver) = mpsc::channel::<RouterResult>();
+    let (close_sender, close_receiver) = mpsc::channel::<RouterResult>();
     remote_state
         .session_folder_service
         .add_open_waiter("desk", first_sender);
     remote_state
         .session_folder_service
         .add_open_waiter("desk", second_sender);
+    remote_state
+        .session_folder_service
+        .add_close_waiter("desk", close_sender);
     finish_session_folder_open(
         &mut remote_state,
         "desk",
@@ -12594,11 +12602,112 @@ fn session_folder_open_refusal_answers_every_open_waiter() {
     );
     let expected = build_refused_result("the server refused".to_string());
     assert_eq!(
-        first_receiver.recv().expect("the first waiter answers"),
+        first_receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the first waiter answers"),
         expected
     );
     assert_eq!(
-        second_receiver.recv().expect("the second waiter answers"),
+        second_receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the second waiter answers"),
         expected
     );
+    assert_eq!(
+        close_receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the close waiter answers"),
+        RouterResult::SessionFolderClosed
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn session_folder_open_completion_answers_every_open_waiter() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = koshi_ipc::remote_servers::SavedServer {
+        server_name: Some("desk".to_string()),
+        server_address: "127.0.0.1:1".to_string(),
+        connection_token: ConnectionToken::generate(),
+        certificate_fingerprint: Some("aa".repeat(32)),
+        added_at: UNIX_EPOCH,
+        last_used_at: None,
+    };
+    let session_folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    let mount_path = state_directory.path().join("desk-mount");
+    let mounted_folder =
+        MountedSessionFolder::from_test_folder(Arc::new(session_folder), mount_path.clone());
+    let mut remote_state = build_no_remote_state();
+    let (first_sender, first_receiver) = mpsc::channel::<RouterResult>();
+    let (second_sender, second_receiver) = mpsc::channel::<RouterResult>();
+    remote_state
+        .session_folder_service
+        .add_open_waiter("desk", first_sender);
+    remote_state
+        .session_folder_service
+        .add_open_waiter("desk", second_sender);
+    finish_session_folder_open(&mut remote_state, "desk", Ok(mounted_folder));
+    let expected = RouterResult::SessionFolderOpened {
+        mount_path: mount_path.clone(),
+    };
+    assert_eq!(
+        first_receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the first waiter answers"),
+        expected
+    );
+    assert_eq!(
+        second_receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the second waiter answers"),
+        expected
+    );
+    assert!(!remote_state
+        .session_folder_service
+        .has_open_in_progress("desk"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn session_folder_open_completion_answers_close_during_open() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = koshi_ipc::remote_servers::SavedServer {
+        server_name: Some("desk".to_string()),
+        server_address: "127.0.0.1:1".to_string(),
+        connection_token: ConnectionToken::generate(),
+        certificate_fingerprint: Some("aa".repeat(32)),
+        added_at: UNIX_EPOCH,
+        last_used_at: None,
+    };
+    let session_folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    let mount_path = state_directory.path().join("desk-mount");
+    let mounted_folder =
+        MountedSessionFolder::from_test_folder(Arc::new(session_folder), mount_path);
+    let mut remote_state = build_no_remote_state();
+    let (open_sender, open_receiver) = mpsc::channel::<RouterResult>();
+    let (close_sender, close_receiver) = mpsc::channel::<RouterResult>();
+    remote_state
+        .session_folder_service
+        .add_open_waiter("desk", open_sender);
+    remote_state
+        .session_folder_service
+        .add_close_waiter("desk", close_sender);
+    finish_session_folder_open(&mut remote_state, "desk", Ok(mounted_folder));
+    assert_eq!(
+        open_receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the open waiter answers"),
+        build_refused_result("the folder desk was closed while it opened".to_string())
+    );
+    assert_eq!(
+        close_receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the close waiter answers"),
+        RouterResult::SessionFolderClosed
+    );
+    assert!(!remote_state
+        .session_folder_service
+        .has_open_in_progress("desk"));
 }
