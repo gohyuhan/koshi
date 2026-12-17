@@ -89,11 +89,45 @@ fn write_pending_rename(path: &Path, pending_rename: &PendingRename) -> io::Resu
     let bytes = serde_json::to_vec(pending_rename)
         .map_err(|encode_error| io::Error::new(io::ErrorKind::InvalidData, encode_error))?;
     let temporary_path = path.with_extension("tmp");
-    std::fs::write(&temporary_path, bytes)?;
-    std::fs::File::open(&temporary_path)?.sync_all()?;
+    let mut create_options = std::fs::OpenOptions::new();
+    create_options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        create_options.mode(0o600);
+    }
+    let mut temporary_file = create_options.open(&temporary_path)?;
+    temporary_file.write_all(&bytes)?;
+    temporary_file.sync_all()?;
+    drop(temporary_file);
+    #[cfg(not(windows))]
     std::fs::rename(&temporary_path, path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let source: Vec<u16> = temporary_path
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let destination: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: Both paths are NUL-terminated and live through the call.
+        if unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
     if let Some(parent_path) = path.parent() {
-        std::fs::File::open(parent_path)?.sync_all()?;
+        spool::sync_directory(parent_path)?;
     }
     Ok(())
 }
@@ -106,7 +140,7 @@ fn clear_pending_rename(path: &Path) -> io::Result<()> {
         Err(remove_error) => return Err(remove_error),
     }
     if let Some(parent_path) = path.parent() {
-        std::fs::File::open(parent_path)?.sync_all()?;
+        spool::sync_directory(parent_path)?;
     }
     Ok(())
 }

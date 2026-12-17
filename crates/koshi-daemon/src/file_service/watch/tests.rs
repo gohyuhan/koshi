@@ -686,10 +686,14 @@ fn a_parent_watch_sees_a_watched_child_folder_change() {
         list_folder_watch_number(&server, &parent_names).expect("the parent number");
     let _child_number = list_folder_watch_number(&server, &child_names).expect("the child number");
     std::fs::rename(&child_path, parent_path.join("moved")).expect("the child renames");
+    #[cfg(target_os = "macos")]
+    let expected_change_kind = EntryChangeKind::Removed;
+    #[cfg(not(target_os = "macos"))]
+    let expected_change_kind = EntryChangeKind::Renamed;
     let record = read_watch_record_until(
         &mut watch_client,
         "the child folder change on the parent watch",
-        |record| matches!(record, FileServiceWatchRecord::EntryChanged { watch_number, entry_name, .. } if *watch_number == parent_number && entry_name == "child"),
+        |record| matches!(record, FileServiceWatchRecord::EntryChanged { watch_number, entry_name, change_kind, .. } if *watch_number == parent_number && entry_name == "child" && *change_kind == expected_change_kind),
     );
     match record {
         FileServiceWatchRecord::EntryChanged {
@@ -702,10 +706,6 @@ fn a_parent_watch_sees_a_watched_child_folder_change() {
             assert_eq!(seen_number, parent_number);
             assert_eq!(folder_path_names, parent_names);
             assert_eq!(entry_name, "child");
-            #[cfg(target_os = "macos")]
-            let expected_change_kind = EntryChangeKind::Removed;
-            #[cfg(not(target_os = "macos"))]
-            let expected_change_kind = EntryChangeKind::Renamed;
             assert_eq!(change_kind, expected_change_kind);
         }
         other_record => panic!("the record is {other_record:?}"),
