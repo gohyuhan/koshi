@@ -1995,7 +1995,7 @@ impl SessionFolder {
                 &attributes,
                 connection_generation,
                 started,
-                Some(outbox_reservation),
+                outbox_reservation,
             )?;
             self.clear_pending_rename_state()?;
             drop(_path_guards);
@@ -2201,6 +2201,7 @@ impl SessionFolder {
         let pending_rename_path = self.shared.state_folder_path.join("pending-rename.json");
         clear_pending_rename(&pending_rename_path).map_err(SessionFolderError::StateFolder)?;
         *lock(&self.shared.pending_rename) = None;
+        self.shared.wake_outbox_sender();
         Ok(())
     }
 
@@ -2284,7 +2285,7 @@ impl SessionFolder {
                     &attributes,
                     connection_generation,
                     started,
-                    Some(outbox_reservation),
+                    outbox_reservation,
                 )?;
                 drop(path_guards);
                 self.clear_pending_rename_state()?;
@@ -2331,19 +2332,8 @@ impl SessionFolder {
         attributes: &FileServiceAttributes,
         connection_generation: u64,
         started: u64,
-        outbox_reservation: Option<outbox::OutboxSubtreeReservation>,
+        outbox_reservation: outbox::OutboxSubtreeReservation,
     ) -> Result<(), SessionFolderError> {
-        let outbox_reservation = match outbox_reservation {
-            Some(reservation) => reservation,
-            None => self
-                .shared
-                .outbox
-                .reserve_rename(
-                    &pending_rename.from_path_names,
-                    &pending_rename.to_path_names,
-                )
-                .map_err(outbox_error_to_session)?,
-        };
         {
             let mut kept = lock(&self.shared.kept_entries);
             if kept.can_apply(
@@ -3430,24 +3420,26 @@ fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
         {
             break;
         }
-        let outbox_entries = shared.outbox.list_entries();
         let mut has_waiting_entry = false;
-        for outbox_entry in &outbox_entries {
-            if shared.is_closed.load(Ordering::SeqCst)
-                || shared.is_sender_closed.load(Ordering::SeqCst)
-            {
-                break;
-            }
-            if outbox_entry.outbox_state != OutboxEntryState::WaitingToSend {
-                continue;
-            }
-            has_waiting_entry = true;
-            if let Err(error) = send_one_outbox_entry(&shared, outbox_entry.entry_number) {
-                if !matches!(
-                    error,
-                    SessionFolderError::Unreachable | SessionFolderError::GrantRefused { .. }
-                ) {
-                    tracing::warn!("an outbox send stopped: {error}");
+        if lock(&shared.pending_rename).is_none() {
+            let outbox_entries = shared.outbox.list_entries();
+            for outbox_entry in &outbox_entries {
+                if shared.is_closed.load(Ordering::SeqCst)
+                    || shared.is_sender_closed.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                if outbox_entry.outbox_state != OutboxEntryState::WaitingToSend {
+                    continue;
+                }
+                has_waiting_entry = true;
+                if let Err(error) = send_one_outbox_entry(&shared, outbox_entry.entry_number) {
+                    if !matches!(
+                        error,
+                        SessionFolderError::Unreachable | SessionFolderError::GrantRefused { .. }
+                    ) {
+                        tracing::warn!("an outbox send stopped: {error}");
+                    }
                 }
             }
         }
@@ -3532,6 +3524,10 @@ fn send_one_outbox_entry(
     shared: &Arc<SharedSessionFolder>,
     entry_number: u64,
 ) -> Result<(), SessionFolderError> {
+    let rename_operation_guard = lock(&shared.rename_operation_lock);
+    if lock(&shared.pending_rename).is_some() {
+        return Ok(());
+    }
     let _send_claim = match shared.outbox.claim_send(entry_number) {
         Ok(claim) => claim,
         Err(OutboxError::NotFound)
@@ -3539,6 +3535,7 @@ fn send_one_outbox_entry(
         | Err(OutboxError::Sending) => return Ok(()),
         Err(other) => return Err(outbox_error_to_session(other)),
     };
+    drop(rename_operation_guard);
     let snapshot = shared
         .outbox
         .snapshot(entry_number)

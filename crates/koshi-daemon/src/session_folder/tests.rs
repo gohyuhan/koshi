@@ -406,6 +406,65 @@ fn store_kept_file_attributes(
 }
 
 #[test]
+fn send_one_outbox_entry_waits_while_a_pending_rename_exists() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let source_path = vec!["source.txt".to_string()];
+    let destination_path = vec!["destination.txt".to_string()];
+    let mut path_attributes = HashMap::new();
+    path_attributes.insert(source_path.clone(), None);
+    let fake_desk = spawn_fake_desk_with_path_attributes("version-2", path_attributes);
+    let saved_server = make_fake_desk_saved_server(&fake_desk);
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    let source_id = folder
+        .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
+        .expect("the source id assigns");
+    folder
+        .shared
+        .spool
+        .write(&source_path, "version-1", 4, 0, b"ABCD")
+        .expect("the source edit lands");
+    folder
+        .shared
+        .spool
+        .drain(|finished_write| {
+            folder
+                .shared
+                .outbox
+                .merge_finished_write(finished_write, OutboxEntryState::WaitingToSend)
+                .map(|_| ())
+                .map_err(|_| ())
+        })
+        .map_err(|_| ())
+        .expect("the spool drains");
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    *lock(&folder.shared.pending_rename) = Some(PendingRename {
+        entry_id: source_id,
+        new_parent_entry_id: ROOT_ENTRY_ID,
+        new_entry_name: "destination.txt".to_string(),
+        from_path_names: source_path.clone(),
+        to_path_names: destination_path,
+        replaced_entry_id: None,
+        source_entry_identity_key: "source-identity".to_string(),
+        replaced_spool_file_numbers: Vec::new(),
+        replaced_outbox_entry_numbers: Vec::new(),
+    });
+
+    send_one_outbox_entry(&folder.shared, entry_number)
+        .expect("the sender waits for the pending rename");
+    let outbox_entries = folder.list_outbox_entries();
+    assert_eq!(outbox_entries.len(), 1);
+    assert_eq!(
+        outbox_entries[0].outbox_state,
+        OutboxEntryState::WaitingToSend
+    );
+    assert_eq!(outbox_entries[0].path_names, source_path);
+    assert_eq!(fake_desk.range_read_count.load(Ordering::SeqCst), 0);
+    folder.close();
+}
+
+#[test]
 fn rename_entry_finishes_with_local_spool_edits_at_source_and_destination() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let fake_desk = spawn_fake_desk("version-2");
