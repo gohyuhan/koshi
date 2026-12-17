@@ -479,14 +479,16 @@ impl Spool {
                 }
             }
         }
-        for (_, new_path_names, spool_file) in &moved_files {
+        for (old_path_names, new_path_names, spool_file) in &moved_files {
             let mut meta = spool_file
                 .meta
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             let mut updated_meta = meta.clone();
             updated_meta.path_names = new_path_names.clone();
-            updated_meta.base_version = new_base_version.to_string();
+            if old_path_names.as_slice() == from_path_names {
+                updated_meta.base_version = new_base_version.to_string();
+            }
             write_meta_file(&spool_file.meta_file_path, &updated_meta)?;
             *meta = updated_meta;
         }

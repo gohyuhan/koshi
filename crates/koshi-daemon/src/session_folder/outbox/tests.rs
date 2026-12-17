@@ -743,6 +743,63 @@ fn outbox_reserved_rename_replaces_destination_and_reopens() {
 }
 
 #[test]
+fn outbox_reserved_rename_keeps_child_base_versions() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let source_folder = vec!["home".to_string(), "user".to_string(), "d".to_string()];
+    let destination_folder = vec!["home".to_string(), "user".to_string(), "e".to_string()];
+    let mut child_path = source_folder.clone();
+    child_path.push("note.txt".to_string());
+    let mut moved_child_path = destination_folder.clone();
+    moved_child_path.push("note.txt".to_string());
+    let (source_entry, _) = outbox
+        .merge_finished_write(
+            finished_write_at(temp_directory.path(), source_folder.clone()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the source entry lands");
+    let mut child_write = finished_write_at(temp_directory.path(), child_path.clone());
+    child_write.base_version = "child-version".to_string();
+    let (child_entry, _) = outbox
+        .merge_finished_write(child_write, OutboxEntryState::WaitingToSend)
+        .expect("the child entry lands");
+    let reservation = outbox
+        .reserve_rename(&source_folder, &destination_folder)
+        .expect("the rename reserves");
+    outbox
+        .apply_reserved_rename(
+            reservation,
+            &source_folder,
+            &destination_folder,
+            "renamed-version",
+        )
+        .expect("the rename applies");
+    assert_eq!(
+        outbox
+            .snapshot(source_entry)
+            .expect("the renamed folder entry remains")
+            .meta
+            .base_version,
+        "renamed-version"
+    );
+    assert_eq!(
+        outbox
+            .snapshot(child_entry)
+            .expect("the child entry remains")
+            .meta
+            .base_version,
+        "child-version"
+    );
+    assert_eq!(
+        outbox
+            .entry_meta_for_path(&moved_child_path)
+            .expect("the child path remains")
+            .base_version,
+        "child-version"
+    );
+}
+
+#[test]
 fn outbox_reservation_refuses_while_an_entry_claim_sends() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
     let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");

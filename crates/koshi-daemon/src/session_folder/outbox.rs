@@ -808,7 +808,9 @@ impl Outbox {
                 .unwrap_or_else(|poison| poison.into_inner());
             let mut updated_meta = meta.clone();
             updated_meta.path_names = new_path_names.clone();
-            updated_meta.base_version = new_base_version.to_string();
+            if old_path_names.as_slice() == from_path_names {
+                updated_meta.base_version = new_base_version.to_string();
+            }
             write_meta_file(&outbox_entry.meta_file_path, &updated_meta)?;
             *meta = updated_meta;
             drop(meta);

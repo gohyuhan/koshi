@@ -320,6 +320,19 @@ impl SessionFolderService {
         };
         // SAFETY: the descriptor is owned by this process after exec.
         let fuse_descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+        drop(fuse_descriptor);
+        let carried_mount_path = if carried_session_folder.mount_key.is_empty() {
+            None
+        } else {
+            validate_mount_key(&carried_session_folder.mount_key)?;
+            let mount_path = session_folder_mount_path(&carried_session_folder.mount_key)?;
+            crate::session_folder_fuse::unmount_carried_mount(&mount_path).map_err(
+                |unmount_error| {
+                    format!("the stale session folder mount could not be detached: {unmount_error}")
+                },
+            )?;
+            Some(mount_path)
+        };
         let server_store_path =
             koshi_ipc::remote_servers::resolve_server_store_path(data_directory);
         let server_store =
@@ -370,7 +383,20 @@ impl SessionFolderService {
             carried_session_folder.mount_key.clone()
         };
         validate_mount_key(&mount_key)?;
-        let mount_path = session_folder_mount_path(&mount_key)?;
+        let mount_path = match carried_mount_path {
+            Some(mount_path) => mount_path,
+            None => {
+                let mount_path = session_folder_mount_path(&mount_key)?;
+                crate::session_folder_fuse::unmount_carried_mount(&mount_path).map_err(
+                    |unmount_error| {
+                        format!(
+                            "the stale session folder mount could not be detached: {unmount_error}"
+                        )
+                    },
+                )?;
+                mount_path
+            }
+        };
         let session_folder = std::sync::Arc::new(
             crate::session_folder::SessionFolder::open_resumed_with_idle_minutes(
                 data_directory,
@@ -379,12 +405,14 @@ impl SessionFolderService {
             )
             .map_err(|open_error| format!("the session folder could not open: {open_error:?}"))?,
         );
-        let mut mounted_folder =
-            crate::session_folder_fuse::MountedSessionFolder::from_carried_fuse_descriptor(
-                mount_path,
-                session_folder,
-                fuse_descriptor,
-            );
+        let (watch_record_sender, watch_record_receiver) = std::sync::mpsc::channel();
+        session_folder.set_watch_record_sender(watch_record_sender);
+        let mut mounted_folder = crate::session_folder_fuse::mount_session_folder(
+            session_folder,
+            mount_path,
+            watch_record_receiver,
+        )
+        .map_err(|mount_error| format!("the session folder could not mount: {mount_error}"))?;
         mounted_folder.set_mount_identity(crate::session_folder_fuse::MountedFolderIdentity {
             mount_key: mount_key.clone(),
             server_identity: server_identity_of_saved_server(&saved_server),

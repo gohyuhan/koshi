@@ -52,6 +52,43 @@ fn spool_rename_replaces_destination_and_reopens() {
 }
 
 #[test]
+fn spool_rename_keeps_child_base_versions() {
+    let folder = tempfile::tempdir().unwrap();
+    let (spool, unreadable_spool_files) = Spool::open(folder.path()).unwrap();
+    assert!(unreadable_spool_files.is_empty());
+    let source_folder = stored_path_at("d");
+    let destination_folder = stored_path_at("e");
+    let mut child_path = source_folder.clone();
+    child_path.push("note.txt".to_string());
+    let mut moved_child_path = destination_folder.clone();
+    moved_child_path.push("note.txt".to_string());
+    spool
+        .write(&source_folder, "folder-version", 10, 0, b"root")
+        .unwrap();
+    spool
+        .write(&child_path, "child-version", 10, 0, b"child")
+        .unwrap();
+    spool
+        .rename_subtree(&source_folder, &destination_folder, "renamed-version")
+        .unwrap();
+    assert_eq!(
+        spool
+            .describe(&destination_folder)
+            .expect("the renamed folder spool stands")
+            .base_version,
+        "renamed-version"
+    );
+    assert_eq!(
+        spool
+            .describe(&moved_child_path)
+            .expect("the child spool stands")
+            .base_version,
+        "child-version"
+    );
+    assert_eq!(spool.describe(&child_path), None);
+}
+
+#[test]
 fn spool_rename_removes_destination_when_source_has_no_spool() {
     let folder = tempfile::tempdir().unwrap();
     let (spool, unreadable_spool_files) = Spool::open(folder.path()).unwrap();

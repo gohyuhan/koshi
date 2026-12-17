@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
@@ -54,23 +54,6 @@ pub struct MountedSessionFolder {
 }
 
 impl MountedSessionFolder {
-    /// Build the mounted folder record for a descriptor carried by the previous router.
-    pub fn from_carried_fuse_descriptor(
-        mount_path: PathBuf,
-        session_folder: Arc<SessionFolder>,
-        fuse_descriptor: OwnedFd,
-    ) -> Self {
-        session_folder.note_mounted(std::time::Instant::now());
-        Self {
-            mount_path,
-            session_folder,
-            mount_identity: None,
-            background: None,
-            watch_thread: None,
-            fuse_descriptor: Some(fuse_descriptor),
-        }
-    }
-
     /// Record the stable identity of the mounted folder.
     pub fn set_mount_identity(&mut self, mount_identity: MountedFolderIdentity) {
         self.mount_identity = Some(mount_identity);
@@ -165,6 +148,62 @@ impl std::fmt::Display for SessionFolderMountError {
 
 impl std::error::Error for SessionFolderMountError {}
 
+/// Detach a mount left by the previous router process.
+pub fn unmount_carried_mount(mount_path: &Path) -> io::Result<()> {
+    if !is_mount_point(mount_path)? {
+        return Ok(());
+    }
+    let command_status = std::process::Command::new("fusermount3")
+        .arg("-uz")
+        .arg(mount_path)
+        .status()
+        .map_err(io::Error::other)?;
+    if !command_status.success() {
+        return Err(io::Error::other(format!(
+            "fusermount3 exited with {command_status}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_mount_point(mount_path: &Path) -> io::Result<bool> {
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+    let mount_path_bytes = mount_path.as_os_str().as_bytes();
+    for mountinfo_line in mountinfo.lines() {
+        let Some(mount_point_field) = mountinfo_line.split_whitespace().nth(4) else {
+            continue;
+        };
+        if decode_mountinfo_path(mount_point_field).as_slice() == mount_path_bytes {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn decode_mountinfo_path(mount_point_field: &str) -> Vec<u8> {
+    let field_bytes = mount_point_field.as_bytes();
+    let mut decoded_bytes = Vec::with_capacity(field_bytes.len());
+    let mut byte_index = 0usize;
+    while byte_index < field_bytes.len() {
+        if field_bytes[byte_index] == b'\\' && byte_index + 3 < field_bytes.len() {
+            let octal_bytes = &field_bytes[byte_index + 1..byte_index + 4];
+            if octal_bytes.iter().all(|byte| (b'0'..=b'7').contains(byte)) {
+                let decoded_byte = (u16::from(octal_bytes[0] - b'0') << 6)
+                    | (u16::from(octal_bytes[1] - b'0') << 3)
+                    | u16::from(octal_bytes[2] - b'0');
+                if decoded_byte <= u16::from(u8::MAX) {
+                    decoded_bytes.push(decoded_byte as u8);
+                    byte_index += 4;
+                    continue;
+                }
+            }
+        }
+        decoded_bytes.push(field_bytes[byte_index]);
+        byte_index += 1;
+    }
+    decoded_bytes
+}
+
 /// Whether `fusermount3` can be found on the program-search path.
 pub fn has_fusermount3() -> bool {
     let Some(path_entries) = std::env::var_os("PATH") else {
@@ -198,12 +237,24 @@ pub fn mount_session_folder(
     session_folder
         .read_entry_attributes(ROOT_INODE)
         .map_err(SessionFolderMountError::RootAttributes)?;
+    let unlinked_file_directory = session_folder
+        .state_folder_path()
+        .join("unlinked-open-files");
+    match fs::remove_dir_all(&unlinked_file_directory) {
+        Ok(()) => {}
+        Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => {}
+        Err(remove_error) => return Err(SessionFolderMountError::Mount(remove_error)),
+    }
+    koshi_paths::ensure_private_directory(&unlinked_file_directory)
+        .map_err(SessionFolderMountError::Mount)?;
     let file_system = SessionFolderFileSystem {
         folder: Arc::clone(&session_folder),
         directory_entries_by_handle: Mutex::new(HashMap::new()),
         next_directory_handle: AtomicU64::new(1),
         file_handles_by_id: Mutex::new(HashMap::new()),
         next_file_handle: AtomicU64::new(1),
+        unlinked_file_directory,
+        next_unlinked_file_number: AtomicU64::new(1),
     };
     let mut config = Config::default();
     config.mount_options = vec![
@@ -279,10 +330,69 @@ struct DirectoryReplyEntry {
     entry_name: String,
 }
 
+struct UnlinkedFile {
+    backing_file: fs::File,
+    backing_path: PathBuf,
+}
+
+impl UnlinkedFile {
+    fn length_bytes(&self) -> io::Result<u64> {
+        self.backing_file.metadata().map(|metadata| metadata.len())
+    }
+
+    fn read_at(&self, offset: u64, max_size: u32) -> io::Result<Vec<u8>> {
+        let length_bytes = self.length_bytes()?;
+        if offset >= length_bytes {
+            return Ok(Vec::new());
+        }
+        let read_length = (length_bytes - offset).min(u64::from(max_size));
+        let mut bytes = vec![0u8; read_length as usize];
+        let mut read_total = 0usize;
+        while read_total < bytes.len() {
+            let read_count = self
+                .backing_file
+                .read_at(&mut bytes[read_total..], offset + read_total as u64)?;
+            if read_count == 0 {
+                break;
+            }
+            read_total += read_count;
+        }
+        bytes.truncate(read_total);
+        Ok(bytes)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let mut written_total = 0usize;
+        while written_total < data.len() {
+            let written_count = self
+                .backing_file
+                .write_at(&data[written_total..], offset + written_total as u64)?;
+            if written_count == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "the unlinked file accepted no bytes",
+                ));
+            }
+            written_total += written_count;
+        }
+        Ok(())
+    }
+
+    fn truncate(&self, new_size: u64) -> io::Result<()> {
+        self.backing_file.set_len(new_size)
+    }
+}
+
+impl Drop for UnlinkedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.backing_path);
+    }
+}
+
 struct OpenFileHandle {
     entry_id: u64,
     attributes: FileServiceAttributes,
-    unlinked_contents: Option<Arc<Mutex<Vec<u8>>>>,
+    unlinked_contents: Option<Arc<Mutex<UnlinkedFile>>>,
 }
 
 struct SessionFolderFileSystem {
@@ -291,6 +401,8 @@ struct SessionFolderFileSystem {
     next_directory_handle: AtomicU64,
     file_handles_by_id: Mutex<HashMap<u64, OpenFileHandle>>,
     next_file_handle: AtomicU64,
+    unlinked_file_directory: PathBuf,
+    next_unlinked_file_number: AtomicU64,
 }
 
 impl SessionFolderFileSystem {
@@ -310,7 +422,7 @@ impl SessionFolderFileSystem {
         FileHandle(file_handle)
     }
 
-    fn unlinked_contents(&self, file_handle: FileHandle) -> Option<Arc<Mutex<Vec<u8>>>> {
+    fn unlinked_contents(&self, file_handle: FileHandle) -> Option<Arc<Mutex<UnlinkedFile>>> {
         self.file_handles_by_id
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -326,7 +438,29 @@ impl SessionFolderFileSystem {
             .map(|open_file_handle| open_file_handle.attributes.clone())
     }
 
-    fn capture_open_file_contents(&self, entry_id: u64) -> Result<Option<Vec<u8>>, Errno> {
+    fn create_unlinked_file(&self) -> Result<UnlinkedFile, Errno> {
+        let file_number = self
+            .next_unlinked_file_number
+            .fetch_add(1, Ordering::Relaxed);
+        let backing_path = self
+            .unlinked_file_directory
+            .join(format!("unlinked-{file_number}"));
+        let mut create_options = fs::OpenOptions::new();
+        create_options.read(true).write(true).create_new(true);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            create_options.mode(0o600);
+        }
+        let file = create_options
+            .open(&backing_path)
+            .map_err(io_error_to_errno)?;
+        Ok(UnlinkedFile {
+            backing_file: file,
+            backing_path,
+        })
+    }
+
+    fn capture_open_file_contents(&self, entry_id: u64) -> Result<Option<UnlinkedFile>, Errno> {
         let has_handle = self
             .file_handles_by_id
             .lock()
@@ -343,24 +477,29 @@ impl SessionFolderFileSystem {
             .folder
             .read_entry_attributes(entry_id)
             .map_err(session_folder_error_to_errno)?;
-        let mut contents = Vec::new();
+        let unlinked_file = self.create_unlinked_file()?;
+        let mut chunk_bytes = Vec::new();
         let mut offset = 0u64;
         while offset < attributes.file_length_bytes {
             let chunk_length = (attributes.file_length_bytes - offset).min(1 << 20);
-            let previous_length = contents.len();
+            chunk_bytes.clear();
             self.folder
-                .read_file_range(entry_id, offset, chunk_length, &mut contents)
+                .read_file_range(entry_id, offset, chunk_length, &mut chunk_bytes)
                 .map_err(session_folder_error_to_errno)?;
-            let read_length = (contents.len() - previous_length) as u64;
+            let read_length = chunk_bytes.len() as u64;
             if read_length == 0 {
                 break;
             }
+            unlinked_file
+                .write_at(offset, &chunk_bytes)
+                .map_err(io_error_to_errno)?;
             offset += read_length;
         }
-        Ok(Some(contents))
+        unlinked_file.truncate(offset).map_err(io_error_to_errno)?;
+        Ok(Some(unlinked_file))
     }
 
-    fn mark_open_handles_unlinked(&self, entry_id: u64, contents: Option<Vec<u8>>) {
+    fn mark_open_handles_unlinked(&self, entry_id: u64, contents: Option<UnlinkedFile>) {
         let Some(contents) = contents else {
             return;
         };
@@ -491,6 +630,10 @@ fn file_attr(entry_id: u64, attributes: &FileServiceAttributes) -> FileAttr {
     }
 }
 
+fn io_error_to_errno(error: io::Error) -> Errno {
+    Errno::from_i32(error.raw_os_error().unwrap_or(libc::EIO))
+}
+
 fn current_user_id() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
@@ -565,10 +708,17 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn getattr(&self, _request: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         if let Some(contents) = fh.and_then(|file_handle| self.unlinked_contents(file_handle)) {
-            let file_length_bytes = contents
+            let file_length_bytes = match contents
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
-                .len() as u64;
+                .length_bytes()
+            {
+                Ok(file_length_bytes) => file_length_bytes,
+                Err(error) => {
+                    reply.error(io_error_to_errno(error));
+                    return;
+                }
+            };
             let Some(mut attributes) =
                 fh.and_then(|file_handle| self.file_handle_attributes(file_handle))
             else {
@@ -620,15 +770,20 @@ impl Filesystem for SessionFolderFileSystem {
             return;
         }
         if let Some(contents) = _fh.and_then(|file_handle| self.unlinked_contents(file_handle)) {
-            let mut contents = contents.lock().unwrap_or_else(|poison| poison.into_inner());
+            let contents = contents.lock().unwrap_or_else(|poison| poison.into_inner());
             if let Some(new_size) = size {
-                if new_size < contents.len() as u64 {
-                    contents.truncate(new_size as usize);
-                } else {
-                    contents.resize(new_size as usize, 0);
+                if let Err(error) = contents.truncate(new_size) {
+                    reply.error(io_error_to_errno(error));
+                    return;
                 }
             }
-            let file_length_bytes = contents.len() as u64;
+            let file_length_bytes = match contents.length_bytes() {
+                Ok(file_length_bytes) => file_length_bytes,
+                Err(error) => {
+                    reply.error(io_error_to_errno(error));
+                    return;
+                }
+            };
             drop(contents);
             let Some(mut attributes) =
                 _fh.and_then(|file_handle| self.file_handle_attributes(file_handle))
@@ -941,15 +1096,10 @@ impl Filesystem for SessionFolderFileSystem {
     ) {
         if let Some(contents) = self.unlinked_contents(fh) {
             let contents = contents.lock().unwrap_or_else(|poison| poison.into_inner());
-            let start_offset = usize::try_from(offset).unwrap_or(usize::MAX);
-            if start_offset >= contents.len() {
-                reply.data(&[]);
-                return;
+            match contents.read_at(offset, size) {
+                Ok(bytes) => reply.data(&bytes),
+                Err(error) => reply.error(io_error_to_errno(error)),
             }
-            let end_offset = start_offset
-                .saturating_add(size as usize)
-                .min(contents.len());
-            reply.data(&contents[start_offset..end_offset]);
             return;
         }
         let entry_id = self
@@ -982,26 +1132,18 @@ impl Filesystem for SessionFolderFileSystem {
         reply: ReplyWrite,
     ) {
         if let Some(contents) = self.unlinked_contents(fh) {
-            let mut contents = contents.lock().unwrap_or_else(|poison| poison.into_inner());
-            let start_offset = match usize::try_from(offset) {
-                Ok(start_offset) => start_offset,
-                Err(_) => {
-                    reply.error(Errno::EFBIG);
-                    return;
-                }
-            };
-            let end_offset = match start_offset.checked_add(data.len()) {
-                Some(end_offset) => end_offset,
-                None => {
-                    reply.error(Errno::EFBIG);
-                    return;
-                }
-            };
-            if contents.len() < end_offset {
-                contents.resize(end_offset, 0);
+            if !matches!(
+                offset.checked_add(data.len() as u64),
+                Some(end_offset) if end_offset <= i64::MAX as u64
+            ) {
+                reply.error(Errno::EFBIG);
+                return;
             }
-            contents[start_offset..end_offset].copy_from_slice(data);
-            reply.written(data.len() as u32);
+            let contents = contents.lock().unwrap_or_else(|poison| poison.into_inner());
+            match contents.write_at(offset, data) {
+                Ok(()) => reply.written(data.len() as u32),
+                Err(error) => reply.error(io_error_to_errno(error)),
+            }
             return;
         }
         let entry_id = self
@@ -1211,3 +1353,6 @@ impl Filesystem for SessionFolderFileSystem {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
