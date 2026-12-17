@@ -4,7 +4,7 @@ use super::*;
 use crate::session_folder::spool::{Spool, SpoolMeta};
 use crate::session_folder::write_log::{LogSnapshot, SnapshotRange};
 
-fn finished_write(folder_path: &Path) -> FinishedWrite {
+fn finished_write_at(folder_path: &Path, path_names: Vec<String>) -> FinishedWrite {
     static NEXT_NUMBER: AtomicU64 = AtomicU64::new(0);
     let data_file_path = folder_path.join(format!(
         "test-data-{}",
@@ -13,11 +13,7 @@ fn finished_write(folder_path: &Path) -> FinishedWrite {
     std::fs::write(&data_file_path, b"hi").expect("the source data writes");
     let data_file = std::fs::File::open(&data_file_path).expect("the source data opens");
     FinishedWrite {
-        path_names: vec![
-            "home".to_string(),
-            "user".to_string(),
-            "report.pdf".to_string(),
-        ],
+        path_names,
         base_version: "version-1".to_string(),
         base_file_length_bytes: 10,
         file_length_bytes: 12,
@@ -31,6 +27,17 @@ fn finished_write(folder_path: &Path) -> FinishedWrite {
         },
         data_file,
     }
+}
+
+fn finished_write(folder_path: &Path) -> FinishedWrite {
+    finished_write_at(
+        folder_path,
+        vec![
+            "home".to_string(),
+            "user".to_string(),
+            "report.pdf".to_string(),
+        ],
+    )
 }
 
 #[test]
@@ -665,4 +672,106 @@ fn outbox_discards_a_damaged_unreadable_entry() {
     assert!(!meta_file_path.exists());
     assert!(!data_file_path.exists());
     assert!(matches!(outbox.remove_entry(1), Err(OutboxError::NotFound)));
+}
+
+#[test]
+fn outbox_reserved_rename_replaces_destination_and_reopens() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let source_path = vec![
+        "home".to_string(),
+        "user".to_string(),
+        "report.pdf".to_string(),
+    ];
+    let destination_path = vec![
+        "home".to_string(),
+        "user".to_string(),
+        "notes.txt".to_string(),
+    ];
+    let (source_entry, _) = outbox
+        .merge_finished_write(
+            finished_write_at(temp_directory.path(), source_path.clone()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the source entry lands");
+    let (destination_entry, _) = outbox
+        .merge_finished_write(
+            finished_write_at(temp_directory.path(), destination_path.clone()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the destination entry lands");
+    let reservation = outbox
+        .reserve_rename(&source_path, &destination_path)
+        .expect("the rename reserves");
+    assert!(matches!(
+        outbox.claim_send(source_entry),
+        Err(OutboxError::Sending)
+    ));
+    assert!(matches!(
+        outbox.remove_entry(source_entry),
+        Err(OutboxError::Sending)
+    ));
+    outbox
+        .apply_reserved_rename(reservation, &source_path, &destination_path)
+        .expect("the rename applies");
+    assert_eq!(
+        outbox
+            .snapshot(source_entry)
+            .expect("the source entry remains")
+            .meta
+            .path_names,
+        destination_path
+    );
+    assert!(matches!(
+        outbox.snapshot(destination_entry),
+        Err(OutboxError::NotFound)
+    ));
+    assert_eq!(outbox.list_entries().len(), 1);
+    drop(outbox);
+
+    let reopened = Outbox::open(temp_directory.path()).expect("the outbox reopens");
+    assert_eq!(reopened.list_entries().len(), 1);
+    assert!(reopened.entry_meta_for_path(&source_path).is_none());
+    assert_eq!(
+        reopened
+            .entry_meta_for_path(&destination_path)
+            .expect("the moved entry remains")
+            .path_names,
+        destination_path
+    );
+    assert!(reopened.snapshot(source_entry).is_ok());
+}
+
+#[test]
+fn outbox_reservation_refuses_while_an_entry_claim_sends() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let path = vec![
+        "home".to_string(),
+        "user".to_string(),
+        "report.pdf".to_string(),
+    ];
+    let (entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the entry lands");
+    let claim = outbox.claim_send(entry_number).expect("the entry claims");
+    assert!(matches!(
+        outbox.reserve_remove_subtree(&path),
+        Err(OutboxError::Sending)
+    ));
+    assert!(matches!(
+        outbox.claim_send(entry_number),
+        Err(OutboxError::Sending)
+    ));
+    drop(claim);
+    let reservation = outbox
+        .reserve_remove_subtree(&path)
+        .expect("the removal reserves after the claim drops");
+    outbox
+        .apply_reserved_removal(reservation)
+        .expect("the removal applies");
+    assert!(outbox.is_empty());
 }

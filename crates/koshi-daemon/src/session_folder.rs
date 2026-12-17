@@ -1025,15 +1025,6 @@ impl SessionFolder {
         Some(current_id)
     }
 
-    /// Return the id of `entry_id` when the id table holds one.
-    pub fn known_entry_id(&self, entry_id: u64) -> Option<u64> {
-        let id_table = lock(&self.shared.id_table);
-        id_table
-            .get_path_names(entry_id)
-            .is_some()
-            .then_some(entry_id)
-    }
-
     /// Return the parent id of `entry_id`, when the table holds one.
     pub fn parent_entry_id(&self, entry_id: u64) -> Option<u64> {
         lock(&self.shared.id_table).parent_entry_id(entry_id)
@@ -1673,7 +1664,13 @@ impl SessionFolder {
                     continue;
                 }
             };
-            match connection.delete_entry(&path_names, &attributes.file_version) {
+            let outbox_reservation = self
+                .shared
+                .outbox
+                .reserve_remove_subtree(&path_names)
+                .map_err(outbox_error_to_session)?;
+            let delete_result = connection.delete_entry(&path_names, &attributes.file_version);
+            match delete_result {
                 Ok(()) => {
                     let _path_guards = self.shared.spool.lock_all_path_guards();
                     {
@@ -1688,7 +1685,7 @@ impl SessionFolder {
                         .map_err(SessionFolderError::StateFolder)?;
                     self.shared
                         .outbox
-                        .remove_subtree(&path_names)
+                        .apply_reserved_removal(outbox_reservation)
                         .map_err(outbox_error_to_session)?;
                     self.shared
                         .local_store
@@ -1701,6 +1698,7 @@ impl SessionFolder {
                     return Err(SessionFolderError::Refused(refusal));
                 }
                 Err(call_error) => {
+                    drop(outbox_reservation);
                     if let Some(session_error) = self.shared.handle_call_error(
                         call_error,
                         connection_generation,
@@ -1778,49 +1776,23 @@ impl SessionFolder {
                     continue;
                 }
             };
-            match connection.rename_entry(
+            let outbox_reservation = self
+                .shared
+                .outbox
+                .reserve_rename(&from_path_names, &to_path_names)
+                .map_err(outbox_error_to_session)?;
+            let rename_result = connection.rename_entry(
                 &from_path_names,
                 &to_path_names,
                 replaced_version.as_deref(),
-            ) {
-                Ok(attributes) => {
-                    let _path_guards = self.shared.spool.lock_all_path_guards();
-                    {
-                        let mut kept = lock(&self.shared.kept_entries);
-                        if kept.can_apply(&from_path_names, connection_generation, started) {
-                            kept.remove_entry(&from_path_names);
-                            kept.remove_entry(&to_path_names);
-                            kept.store_entry_attributes(&to_path_names, attributes.clone());
-                        }
-                    }
-                    self.shared
-                        .spool
-                        .rename_subtree(&from_path_names, &to_path_names)
-                        .map_err(SessionFolderError::StateFolder)?;
-                    self.shared
-                        .outbox
-                        .rename_subtree(&from_path_names, &to_path_names)
-                        .map_err(outbox_error_to_session)?;
-                    self.shared
-                        .local_store
-                        .rename_subtree(&from_path_names, &to_path_names)
-                        .map_err(local_store_error_to_session)?;
-                    self.move_entry_id(
-                        entry_id,
-                        new_parent_entry_id,
-                        new_entry_name,
-                        replaced_entry_id,
-                    )?;
-                    let presented = self.present_attributes(&to_path_names, attributes);
-                    return Ok(FoundEntry {
-                        entry_id,
-                        attributes: presented,
-                    });
-                }
+            );
+            let attributes = match rename_result {
+                Ok(attributes) => attributes,
                 Err(FileServiceCallError::Refused(refusal)) => {
                     return Err(SessionFolderError::Refused(refusal));
                 }
                 Err(call_error) => {
+                    drop(outbox_reservation);
                     if let Some(session_error) = self.shared.handle_call_error(
                         call_error,
                         connection_generation,
@@ -1828,8 +1800,43 @@ impl SessionFolder {
                     ) {
                         return Err(session_error);
                     }
+                    continue;
                 }
+            };
+            {
+                let _path_guards = self.shared.spool.lock_all_path_guards();
+                {
+                    let mut kept = lock(&self.shared.kept_entries);
+                    if kept.can_apply(&from_path_names, connection_generation, started) {
+                        kept.remove_entry(&from_path_names);
+                        kept.remove_entry(&to_path_names);
+                        kept.store_entry_attributes(&to_path_names, attributes.clone());
+                    }
+                }
+                self.shared
+                    .spool
+                    .rename_subtree(&from_path_names, &to_path_names)
+                    .map_err(SessionFolderError::StateFolder)?;
+                self.shared
+                    .outbox
+                    .apply_reserved_rename(outbox_reservation, &from_path_names, &to_path_names)
+                    .map_err(outbox_error_to_session)?;
+                self.shared
+                    .local_store
+                    .rename_subtree(&from_path_names, &to_path_names)
+                    .map_err(local_store_error_to_session)?;
+                self.move_entry_id(
+                    entry_id,
+                    new_parent_entry_id,
+                    new_entry_name,
+                    replaced_entry_id,
+                )?;
             }
+            let presented = self.present_attributes(&to_path_names, attributes);
+            return Ok(FoundEntry {
+                entry_id,
+                attributes: presented,
+            });
         }
     }
 
@@ -3277,7 +3284,9 @@ fn send_one_outbox_entry(
     let mut source = RangeSource::new(&snapshot.finished_write.data_file, &wire_ranges);
     let _send_claim = match shared.outbox.claim_send(entry_number) {
         Ok(claim) => claim,
-        Err(OutboxError::NotFound) | Err(OutboxError::WrongState { .. }) => return Ok(()),
+        Err(OutboxError::NotFound)
+        | Err(OutboxError::WrongState { .. })
+        | Err(OutboxError::Sending) => return Ok(()),
         Err(other) => return Err(outbox_error_to_session(other)),
     };
     let write_result = connection.write_session_file_streamed(

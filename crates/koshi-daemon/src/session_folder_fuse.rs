@@ -51,14 +51,6 @@ impl MountedSessionFolder {
         }
         Ok(())
     }
-
-    /// Join the FUSE thread after the mount has ended.
-    pub fn join(mut self) -> io::Result<()> {
-        if let Some(background) = self.background.take() {
-            background.join()?;
-        }
-        Ok(())
-    }
 }
 
 /// Why mounting a session folder failed.

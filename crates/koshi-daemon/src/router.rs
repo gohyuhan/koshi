@@ -3131,13 +3131,25 @@ fn finish_session_folder_open(
             }
             match mounted_folder.unmount_with_system_command(false) {
                 Ok(()) => {
+                    let cleanup_result = mounted_folder.session_folder.unmount();
                     for response_sender in open_waiters {
                         let _ = response_sender.send(build_refused_result(format!(
                             "the folder {mount_key} was closed while it opened"
                         )));
                     }
-                    for response_sender in close_waiters {
-                        let _ = response_sender.send(RouterResult::SessionFolderClosed);
+                    match cleanup_result {
+                        Ok(()) => {
+                            for response_sender in close_waiters {
+                                let _ = response_sender.send(RouterResult::SessionFolderClosed);
+                            }
+                        }
+                        Err(unmount_error) => {
+                            for response_sender in close_waiters {
+                                let _ = response_sender.send(build_refused_result(format!(
+                                    "the folder state could not be removed: {unmount_error:?}"
+                                )));
+                            }
+                        }
                     }
                 }
                 Err(unmount_error) => {
@@ -3177,7 +3189,10 @@ fn finish_session_folder_open(
 /// An attach lookup goes through [`start_attach_lookup`], and a session
 /// creation joins [`RouterSessions::queued_session_creations`]. While
 /// [`RouterSessions::is_restart_pending`] holds, both are refused with
-/// [`ROUTER_RESTARTING_MESSAGE`] instead. Every other request is
+/// [`ROUTER_RESTARTING_MESSAGE`] instead. An open session folder request
+/// joins the folder open waiters, and a close request joins the close
+/// waiters while an open runs. [`finish_session_folder_open`] answers those
+/// waiters on [`RouterEvent::SessionFolderOpened`]. Every other request is
 /// answered on `response_sender` before this returns. The dispatcher answers
 /// one request at a time.
 ///

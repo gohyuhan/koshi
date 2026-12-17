@@ -435,18 +435,19 @@ impl Spool {
         Ok(())
     }
 
-    /// Move every spool entry under `from_path_names` to `to_path_names`.
+    /// Move every spool entry under `from_path_names` to `to_path_names`
+    /// and remove spool entries at replaced destination paths.
     pub(crate) fn rename_subtree(
         &self,
         from_path_names: &[String],
         to_path_names: &[String],
     ) -> io::Result<()> {
-        let moved_files: Vec<(Vec<String>, Vec<String>, Arc<SpoolFile>)> = {
+        let (moved_files, replaced_files) = {
             let files_by_path = self
                 .files_by_path
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            files_by_path
+            let moved_files: Vec<_> = files_by_path
                 .iter()
                 .filter(|(path_names, _)| path_names.starts_with(from_path_names))
                 .map(|(path_names, spool_file)| {
@@ -454,10 +455,28 @@ impl Spool {
                         super::map_path_under(path_names, from_path_names, to_path_names);
                     (path_names.clone(), new_path_names, Arc::clone(spool_file))
                 })
-                .collect()
+                .collect();
+            let replaced_files: Vec<_> = files_by_path
+                .iter()
+                .filter(|(path_names, _)| {
+                    path_names.starts_with(to_path_names)
+                        && !path_names.starts_with(from_path_names)
+                })
+                .map(|(path_names, spool_file)| (path_names.clone(), Arc::clone(spool_file)))
+                .collect();
+            (moved_files, replaced_files)
         };
-        if moved_files.is_empty() {
+        if moved_files.is_empty() && replaced_files.is_empty() {
             return Ok(());
+        }
+        for (_, spool_file) in &replaced_files {
+            for file_path in [&spool_file.meta_file_path, &spool_file.data_file_path] {
+                if let Err(remove_error) = std::fs::remove_file(file_path) {
+                    if remove_error.kind() != io::ErrorKind::NotFound {
+                        return Err(remove_error);
+                    }
+                }
+            }
         }
         for (_, new_path_names, spool_file) in &moved_files {
             let mut meta = spool_file
@@ -473,10 +492,14 @@ impl Spool {
             .files_by_path
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        for (replaced_path_names, _) in replaced_files {
+            files_by_path.remove(&replaced_path_names);
+        }
         for (old_path_names, new_path_names, spool_file) in moved_files {
             files_by_path.remove(&old_path_names);
             files_by_path.insert(new_path_names, spool_file);
         }
+        drop(files_by_path);
         sync_directory(&self.folder_path)
     }
 

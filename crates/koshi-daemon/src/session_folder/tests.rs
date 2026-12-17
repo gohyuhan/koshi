@@ -135,6 +135,22 @@ fn serve_fake_desk_connection(
                                 },
                             );
                         }
+                        FileServiceCall::Rename { to_path_names, .. } => {
+                            let entry_name = to_path_names.last().cloned().unwrap_or_default();
+                            let _ = write_file_service_record(
+                                &mut stream_socket,
+                                &FileServiceAnswer::Attributes {
+                                    entry_name,
+                                    attributes: FileServiceAttributes {
+                                        entry_kind: FileEntryKind::RegularFile,
+                                        file_length_bytes: 4,
+                                        file_version: "version-2".to_string(),
+                                        unix_mode: 0o644,
+                                        modified_time_unix_ns: 1,
+                                    },
+                                },
+                            );
+                        }
                         FileServiceCall::ReadAttributes { path_names } => {
                             let (entry_name, entry_kind, file_length_bytes, unix_mode) =
                                 match path_names.last() {
@@ -337,6 +353,55 @@ fn store_kept_file_attributes(
     );
 }
 
+#[test]
+fn rename_entry_finishes_with_local_spool_edits_at_source_and_destination() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-2");
+    let saved_server = make_fake_desk_saved_server(&fake_desk);
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    let source_name = "report.txt";
+    let destination_name = "notes.txt";
+    let source_path = vec![source_name.to_string()];
+    let destination_path = vec![destination_name.to_string()];
+    let source_id = folder
+        .assign_entry_id(ROOT_ENTRY_ID, source_name)
+        .expect("the source id assigns");
+    folder
+        .assign_entry_id(ROOT_ENTRY_ID, destination_name)
+        .expect("the destination id assigns");
+    folder
+        .shared
+        .spool
+        .write(&source_path, "version-1", 4, 0, b"AB")
+        .expect("the source edit lands");
+    folder
+        .shared
+        .spool
+        .write(&destination_path, "version-1", 4, 0, b"CD")
+        .expect("the destination edit lands");
+
+    let renamed = folder
+        .rename_entry(source_id, ROOT_ENTRY_ID, destination_name)
+        .expect("the rename finishes");
+    assert_eq!(renamed.entry_id, source_id);
+    assert_eq!(renamed.attributes.file_length_bytes, 4);
+    assert_eq!(
+        folder
+            .resolve_entry_path_names(source_id)
+            .expect("the source path resolves"),
+        destination_path
+    );
+    assert_eq!(folder.shared.spool.describe(&source_path), None);
+    let destination_description = folder
+        .shared
+        .spool
+        .describe(&destination_path)
+        .expect("the destination spool stands");
+    assert_eq!(destination_description.base_version, "version-1");
+    folder.close();
+}
 #[test]
 fn a_read_fully_covered_by_local_edits_needs_no_desk() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
