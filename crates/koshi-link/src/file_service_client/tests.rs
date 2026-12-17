@@ -247,6 +247,7 @@ fn listed_entry(entry_name: String) -> FileServiceEntry {
             file_version: "v1".to_string(),
             unix_mode: 0,
             modified_time_unix_ns: 0,
+            entry_identity_key: "identity-1".to_string(),
         },
     }
 }

@@ -493,6 +493,12 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         RouterRequestKind::EnableRemote,
         RouterRequestKind::ListForwards,
         RouterRequestKind::CloseForward { forward_id: None },
+        RouterRequestKind::OpenSessionFolder {
+            server_reference: String::new(),
+        },
+        RouterRequestKind::CloseSessionFolder {
+            server_reference: String::new(),
+        },
     ];
     let results = [
         (
@@ -551,6 +557,13 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
             },
             "ForwardsClosed",
         ),
+        (
+            RouterResult::SessionFolderOpened {
+                mount_path: std::path::PathBuf::new(),
+            },
+            "SessionFolderOpened",
+        ),
+        (RouterResult::SessionFolderClosed, "SessionFolderClosed"),
         (
             RouterResult::Error(IpcErrorPayload {
                 code: IpcErrorCode::MalformedRequest,

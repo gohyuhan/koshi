@@ -12,6 +12,7 @@ use koshi::cli::{
 use koshi::config_command;
 use koshi::doctor;
 use koshi::file_transfer;
+use koshi::folder_cmd;
 use koshi::forward_cmd;
 use koshi::keymap::{self, KeymapView};
 use koshi::output;
@@ -255,6 +256,14 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             session_reference.as_ref(),
             command.as_ref(),
         );
+    }
+
+    if let Some(CliCommand::Folder {
+        server_reference,
+        should_close,
+    }) = &cli.command
+    {
+        return folder_cmd::run_folder_command(server_reference, *should_close);
     }
 
     if let Some(CliCommand::Download {

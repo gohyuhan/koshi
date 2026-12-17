@@ -911,6 +911,14 @@ pub enum CliCommand {
         #[command(subcommand)]
         command: Option<ForwardCommand>,
     },
+    /// Mount or unmount the session folder of a saved server.
+    Folder {
+        /// The saved server, by name or address.
+        server_reference: String,
+        /// Unmount the folder instead of mounting it.
+        #[arg(long)]
+        should_close: bool,
+    },
     /// Copy files and folders. In a pane: offer files of this machine to a
     /// terminal attached to the pane's session, which saves them to its
     /// download folder. With `--remote`: copy files of that server into this
@@ -1579,6 +1587,7 @@ impl CliCommand {
             | CliCommand::Share { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
+            | CliCommand::Folder { .. }
             | CliCommand::Download { .. }
             | CliCommand::Upload { .. }
             | CliCommand::Debug { .. }
@@ -1994,6 +2003,7 @@ impl CliCommand {
             | CliCommand::Share { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
+            | CliCommand::Folder { .. }
             | CliCommand::Download { .. }
             | CliCommand::Upload { .. }
             | CliCommand::Debug { .. }
@@ -2231,6 +2241,7 @@ impl CliCommand {
             | CliCommand::Share { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
+            | CliCommand::Folder { .. }
             | CliCommand::Download { .. }
             | CliCommand::Upload { .. }
             | CliCommand::Debug { .. }

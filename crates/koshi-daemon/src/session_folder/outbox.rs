@@ -140,7 +140,7 @@ pub(crate) enum OutboxError {
         /// The entry's state when the answer arrived.
         current_state: OutboxEntryState,
     },
-    /// The entry is streaming to desk and cannot be removed.
+    /// The entry is claimed by a send or a reservation and cannot be changed.
     Sending,
     /// The filesystem operation failed.
     Io(io::Error),
@@ -168,12 +168,12 @@ struct OutboxEntry {
     meta: Mutex<OutboxMeta>,
     log: Mutex<WriteLog>,
     revision: AtomicU64,
-    is_sending: AtomicBool,
+    is_claimed: AtomicBool,
     meta_file_path: PathBuf,
     data_file_path: PathBuf,
 }
 
-/// One send claim of an outbox entry. The claim holds `is_sending`
+/// One send claim of an outbox entry. The claim holds `is_claimed`
 /// true until it drops.
 pub(crate) struct OutboxSendClaim {
     outbox_entry: Arc<OutboxEntry>,
@@ -181,7 +181,44 @@ pub(crate) struct OutboxSendClaim {
 
 impl Drop for OutboxSendClaim {
     fn drop(&mut self) {
-        self.outbox_entry.is_sending.store(false, Ordering::SeqCst);
+        self.outbox_entry.is_claimed.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A reservation over the outbox entries a folder change touches.
+/// The reservation holds `is_claimed` true on each entry until it drops.
+pub(crate) struct OutboxSubtreeReservation {
+    entries: Vec<Arc<OutboxEntry>>,
+}
+
+impl OutboxSubtreeReservation {
+    /// The entry numbers in the reservation under `to_path_names` that
+    /// do not also lie under `from_path_names`.
+    pub(crate) fn destination_entry_numbers(
+        &self,
+        from_path_names: &[String],
+        to_path_names: &[String],
+    ) -> Vec<u64> {
+        self.entries
+            .iter()
+            .filter(|outbox_entry| {
+                let meta = outbox_entry
+                    .meta
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                meta.path_names.starts_with(to_path_names)
+                    && !meta.path_names.starts_with(from_path_names)
+            })
+            .map(|outbox_entry| outbox_entry.entry_number)
+            .collect()
+    }
+}
+
+impl Drop for OutboxSubtreeReservation {
+    fn drop(&mut self) {
+        for outbox_entry in &self.entries {
+            outbox_entry.is_claimed.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -284,7 +321,7 @@ impl Outbox {
                     meta: Mutex::new(meta),
                     log: Mutex::new(log),
                     revision: AtomicU64::new(1),
-                    is_sending: AtomicBool::new(false),
+                    is_claimed: AtomicBool::new(false),
                     meta_file_path,
                     data_file_path,
                 }),
@@ -435,7 +472,7 @@ impl Outbox {
             }),
             log: Mutex::new(log),
             revision: AtomicU64::new(0),
-            is_sending: AtomicBool::new(false),
+            is_claimed: AtomicBool::new(false),
             meta_file_path,
             data_file_path,
         });
@@ -686,9 +723,10 @@ impl Outbox {
     }
 
     /// Claim one waiting entry for a send. Returns [`OutboxError::NotFound`]
-    /// for an unknown entry number and [`OutboxError::WrongState`] when
-    /// the entry does not wait to send. The claim clears `is_sending`
-    /// when it drops.
+    /// for an unknown entry number, [`OutboxError::WrongState`] when the
+    /// entry does not wait to send, and [`OutboxError::Sending`] when
+    /// another send or reservation holds the entry. The claim clears
+    /// `is_claimed` when it drops.
     pub(crate) fn claim_send(&self, entry_number: u64) -> Result<OutboxSendClaim, OutboxError> {
         let _mutation_guard = self
             .mutation_lock
@@ -703,23 +741,172 @@ impl Outbox {
                 });
             }
         }
-        outbox_entry.is_sending.store(true, Ordering::SeqCst);
+        if outbox_entry.is_claimed.swap(true, Ordering::SeqCst) {
+            return Err(OutboxError::Sending);
+        }
         Ok(OutboxSendClaim { outbox_entry })
     }
 
     /// Remove one entry and its files. Returns [`OutboxError::Sending`]
-    /// while a send claim holds the entry.
+    /// while a send claim or reservation holds the entry.
     pub(crate) fn remove_entry(&self, entry_number: u64) -> Result<(), OutboxError> {
         let _mutation_guard = self
             .mutation_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if let Some(outbox_entry) = self.find_entry(entry_number) {
-            if outbox_entry.is_sending.load(Ordering::SeqCst) {
+            if outbox_entry.is_claimed.load(Ordering::SeqCst) {
                 return Err(OutboxError::Sending);
             }
         }
         self.remove_entry_unlocked(entry_number)
+    }
+
+    /// Reserve every outbox entry under `path_names` against sends.
+    /// Returns [`OutboxError::Sending`] when an affected entry already
+    /// has a claim or reservation.
+    pub(crate) fn reserve_remove_subtree(
+        &self,
+        path_names: &[String],
+    ) -> Result<OutboxSubtreeReservation, OutboxError> {
+        self.reserve_entries(|entry_path_names| entry_path_names.starts_with(path_names))
+    }
+
+    /// Reserve every outbox entry under `from_path_names` or
+    /// `to_path_names` against sends. Returns [`OutboxError::Sending`]
+    /// when an affected entry already has a claim or reservation.
+    pub(crate) fn reserve_rename(
+        &self,
+        from_path_names: &[String],
+        to_path_names: &[String],
+    ) -> Result<OutboxSubtreeReservation, OutboxError> {
+        self.reserve_entries(|entry_path_names| {
+            entry_path_names.starts_with(from_path_names)
+                || entry_path_names.starts_with(to_path_names)
+        })
+    }
+
+    /// Move reserved entries under `from_path_names` to
+    /// `to_path_names` and remove reserved destination entries. The
+    /// reservation keeps every touched entry claimed until this method
+    /// and the caller release it.
+    pub(crate) fn apply_reserved_rename(
+        &self,
+        reservation: OutboxSubtreeReservation,
+        from_path_names: &[String],
+        to_path_names: &[String],
+        new_base_version: &str,
+        replaced_entry_numbers: &[u64],
+    ) -> Result<(), OutboxError> {
+        let _mutation_guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if reservation.entries.is_empty() {
+            return Ok(());
+        }
+        let mut moved_entries = Vec::new();
+        for outbox_entry in &reservation.entries {
+            let path_names = outbox_entry
+                .meta
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .path_names
+                .clone();
+            if path_names.starts_with(from_path_names) {
+                let new_path_names =
+                    super::map_path_under(&path_names, from_path_names, to_path_names);
+                moved_entries.push((Arc::clone(outbox_entry), path_names, new_path_names));
+            }
+        }
+        for entry_number in replaced_entry_numbers {
+            if let Err(error) = self.remove_entry_unlocked(*entry_number) {
+                if !matches!(error, OutboxError::NotFound) {
+                    return Err(error);
+                }
+            }
+        }
+        for (outbox_entry, old_path_names, new_path_names) in &moved_entries {
+            let mut meta = outbox_entry
+                .meta
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut updated_meta = meta.clone();
+            updated_meta.path_names = new_path_names.clone();
+            if old_path_names.as_slice() == from_path_names {
+                updated_meta.base_version = new_base_version.to_string();
+            }
+            write_meta_file(&outbox_entry.meta_file_path, &updated_meta)?;
+            *meta = updated_meta;
+            drop(meta);
+            let mut index = self
+                .index
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            index.number_by_path.remove(old_path_names);
+            index
+                .number_by_path
+                .insert(new_path_names.clone(), outbox_entry.entry_number);
+        }
+        sync_directory(&self.folder_path)?;
+        Ok(())
+    }
+
+    /// Remove every entry in `reservation`.
+    pub(crate) fn apply_reserved_removal(
+        &self,
+        reservation: OutboxSubtreeReservation,
+    ) -> Result<(), OutboxError> {
+        let _mutation_guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for outbox_entry in &reservation.entries {
+            self.remove_entry_unlocked(outbox_entry.entry_number)?;
+        }
+        Ok(())
+    }
+
+    fn reserve_entries(
+        &self,
+        path_matches: impl Fn(&[String]) -> bool,
+    ) -> Result<OutboxSubtreeReservation, OutboxError> {
+        let _mutation_guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let matching_entries: Vec<Arc<OutboxEntry>> = {
+            let index = self
+                .index
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            index
+                .entries_by_number
+                .values()
+                .filter_map(|outbox_entry| {
+                    let matches = path_matches(
+                        &outbox_entry
+                            .meta
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .path_names,
+                    );
+                    matches.then(|| Arc::clone(outbox_entry))
+                })
+                .collect()
+        };
+        if matching_entries
+            .iter()
+            .any(|outbox_entry| outbox_entry.is_claimed.load(Ordering::SeqCst))
+        {
+            return Err(OutboxError::Sending);
+        }
+        for outbox_entry in &matching_entries {
+            outbox_entry.is_claimed.store(true, Ordering::SeqCst);
+        }
+        Ok(OutboxSubtreeReservation {
+            entries: matching_entries,
+        })
     }
 
     fn remove_entry_unlocked(&self, entry_number: u64) -> Result<(), OutboxError> {

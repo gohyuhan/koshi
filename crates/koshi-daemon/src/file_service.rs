@@ -302,12 +302,18 @@ fn dispatch_call(
             }
             write_result
         }
-        FileServiceCall::CreateFile { path_names } => serve_name_change_outcome(
-            write::serve_create_file_call(&server.write_context, path_names),
+        FileServiceCall::CreateFile {
+            path_names,
+            unix_mode,
+        } => serve_name_change_outcome(
+            write::serve_create_file_call(&server.write_context, path_names, *unix_mode),
             stream_socket,
         ),
-        FileServiceCall::CreateFolder { path_names } => serve_name_change_outcome(
-            write::serve_create_folder_call(&server.write_context, path_names),
+        FileServiceCall::CreateFolder {
+            path_names,
+            unix_mode,
+        } => serve_name_change_outcome(
+            write::serve_create_folder_call(&server.write_context, path_names, *unix_mode),
             stream_socket,
         ),
         FileServiceCall::CreateLink {
@@ -1461,6 +1467,7 @@ impl EntryStat {
             entry_kind: self.entry_kind,
             file_length_bytes: answered_file_length(self.entry_kind, self.file_length_bytes),
             file_version: self.file_version.clone(),
+            entry_identity_key: self.identity_key.clone(),
             unix_mode: answered_unix_mode(self.entry_kind, self.unix_mode),
             modified_time_unix_ns: self.modified_time_unix_ns,
         }
@@ -2162,6 +2169,10 @@ impl WindowsFolderEntries {
                 entry_kind,
                 file_length_bytes: answered_file_length(entry_kind, file_length_bytes),
                 file_version,
+                entry_identity_key: format!(
+                    "{}:{file_id_hex}:{birth_time_text}",
+                    file_identity.volume_serial_number
+                ),
                 unix_mode: answered_unix_mode(entry_kind, raw_mode),
                 modified_time_unix_ns: file_time_ticks_to_unix_ns(last_write_time),
             },

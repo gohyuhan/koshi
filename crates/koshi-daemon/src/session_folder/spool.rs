@@ -74,6 +74,7 @@ pub(crate) struct SpoolDescription {
 }
 
 struct SpoolFile {
+    file_number: u64,
     meta: Mutex<SpoolMeta>,
     log: Mutex<WriteLog>,
     meta_file_path: PathBuf,
@@ -156,6 +157,7 @@ impl Spool {
             files_by_path.insert(
                 meta.path_names.clone(),
                 Arc::new(SpoolFile {
+                    file_number,
                     meta: Mutex::new(meta),
                     log: Mutex::new(log),
                     meta_file_path,
@@ -175,6 +177,19 @@ impl Spool {
             },
             unreadable_spool_files,
         ))
+    }
+
+    /// Lock every path shard. The caller holds the guards until the
+    /// subtree state change ends.
+    pub(super) fn lock_all_path_guards(&self) -> Vec<MutexGuard<'_, ()>> {
+        self.path_guards
+            .iter()
+            .map(|path_guard| {
+                path_guard
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+            })
+            .collect()
     }
 
     pub(super) fn path_guard(&self, path_names: &[String]) -> MutexGuard<'_, ()> {
@@ -230,6 +245,7 @@ impl Spool {
             return Err(append_error);
         }
         let spool_file = Arc::new(SpoolFile {
+            file_number,
             meta: Mutex::new(meta),
             log: Mutex::new(log),
             meta_file_path,
@@ -420,6 +436,134 @@ impl Spool {
             self.finish_path(&path_names, &mut finish)?;
         }
         Ok(())
+    }
+
+    /// The file numbers of spool entries under `to_path_names` that
+    /// do not also lie under `from_path_names`.
+    pub(crate) fn destination_file_numbers(
+        &self,
+        from_path_names: &[String],
+        to_path_names: &[String],
+    ) -> Vec<u64> {
+        let files_by_path = self
+            .files_by_path
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        files_by_path
+            .iter()
+            .filter(|(path_names, _)| {
+                path_names.starts_with(to_path_names) && !path_names.starts_with(from_path_names)
+            })
+            .map(|(_, spool_file)| spool_file.file_number)
+            .collect()
+    }
+
+    /// Move every spool entry under `from_path_names` to `to_path_names`
+    /// and remove the destination spool entries named by
+    /// `replaced_file_numbers`.
+    pub(crate) fn rename_subtree(
+        &self,
+        from_path_names: &[String],
+        to_path_names: &[String],
+        new_base_version: &str,
+        replaced_file_numbers: &[u64],
+    ) -> io::Result<()> {
+        let (moved_files, replaced_files) = {
+            let files_by_path = self
+                .files_by_path
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let moved_files: Vec<_> = files_by_path
+                .iter()
+                .filter(|(path_names, _)| path_names.starts_with(from_path_names))
+                .map(|(path_names, spool_file)| {
+                    let new_path_names =
+                        super::map_path_under(path_names, from_path_names, to_path_names);
+                    (path_names.clone(), new_path_names, Arc::clone(spool_file))
+                })
+                .collect();
+            let replaced_files: Vec<_> = files_by_path
+                .iter()
+                .filter(|(path_names, spool_file)| {
+                    path_names.starts_with(to_path_names)
+                        && !path_names.starts_with(from_path_names)
+                        && replaced_file_numbers.contains(&spool_file.file_number)
+                })
+                .map(|(path_names, spool_file)| (path_names.clone(), Arc::clone(spool_file)))
+                .collect();
+            (moved_files, replaced_files)
+        };
+        if moved_files.is_empty() && replaced_files.is_empty() {
+            return Ok(());
+        }
+        for (_, spool_file) in &replaced_files {
+            for file_path in [&spool_file.meta_file_path, &spool_file.data_file_path] {
+                if let Err(remove_error) = std::fs::remove_file(file_path) {
+                    if remove_error.kind() != io::ErrorKind::NotFound {
+                        return Err(remove_error);
+                    }
+                }
+            }
+        }
+        for (old_path_names, new_path_names, spool_file) in &moved_files {
+            let mut meta = spool_file
+                .meta
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut updated_meta = meta.clone();
+            updated_meta.path_names = new_path_names.clone();
+            if old_path_names.as_slice() == from_path_names {
+                updated_meta.base_version = new_base_version.to_string();
+            }
+            write_meta_file(&spool_file.meta_file_path, &updated_meta)?;
+            *meta = updated_meta;
+        }
+        let mut files_by_path = self
+            .files_by_path
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for (replaced_path_names, _) in replaced_files {
+            files_by_path.remove(&replaced_path_names);
+        }
+        for (old_path_names, new_path_names, spool_file) in moved_files {
+            files_by_path.remove(&old_path_names);
+            files_by_path.insert(new_path_names, spool_file);
+        }
+        drop(files_by_path);
+        sync_directory(&self.folder_path)
+    }
+
+    /// Remove every spool entry under `path_names` from memory and disk.
+    pub(crate) fn remove_subtree(&self, path_names: &[String]) -> io::Result<()> {
+        let removed_files: Vec<(Vec<String>, Arc<SpoolFile>)> = {
+            let files_by_path = self
+                .files_by_path
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            files_by_path
+                .iter()
+                .filter(|(existing_path_names, _)| existing_path_names.starts_with(path_names))
+                .map(|(existing_path_names, spool_file)| {
+                    (existing_path_names.clone(), Arc::clone(spool_file))
+                })
+                .collect()
+        };
+        if removed_files.is_empty() {
+            return Ok(());
+        }
+        for (_, spool_file) in &removed_files {
+            std::fs::remove_file(&spool_file.meta_file_path)?;
+            std::fs::remove_file(&spool_file.data_file_path)?;
+        }
+        let mut files_by_path = self
+            .files_by_path
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for (existing_path_names, _) in removed_files {
+            files_by_path.remove(&existing_path_names);
+        }
+        drop(files_by_path);
+        sync_directory(&self.folder_path)
     }
 
     /// Remove the spool after the outbox has committed its copy.

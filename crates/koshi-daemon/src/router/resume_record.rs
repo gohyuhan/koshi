@@ -132,6 +132,12 @@ pub(super) struct RecordedSessionFolder {
     pub(super) state_folder_key: String,
     /// The saved server the folder mounts: its name, or its address.
     pub(super) server_reference: String,
+    /// The folder name under `~/koshi` at mount time.
+    #[serde(default)]
+    pub(super) mount_key: String,
+    /// The configured idle minutes of the folder.
+    #[serde(default)]
+    pub(super) idle_minutes: u32,
     /// The mount kind and its carried descriptor socket.
     pub(super) mount: RecordedSessionFolderMount,
 }
@@ -159,6 +165,10 @@ pub(super) struct RouterResumeSessionFolderInput {
     pub(super) state_folder_key: String,
     /// The saved server reference.
     pub(super) server_reference: String,
+    /// The folder name under `~/koshi` at mount time.
+    pub(super) mount_key: String,
+    /// The configured idle minutes of the folder.
+    pub(super) idle_minutes: u32,
     /// The mount kind.
     pub(super) mount_kind: SessionFolderMountKind,
     /// The carried descriptor socket.
@@ -175,11 +185,16 @@ pub(super) enum SessionFolderMountKind {
 }
 
 /// One session folder taken from a parsed record, with its descriptor socket.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) struct RebuiltSessionFolder {
     /// The state folder key.
     pub(super) state_folder_key: String,
     /// The saved server reference.
     pub(super) server_reference: String,
+    /// The folder name under `~/koshi` at mount time.
+    pub(super) mount_key: String,
+    /// The configured idle minutes of the folder.
+    pub(super) idle_minutes: u32,
     /// The mount kind.
     pub(super) mount_kind: SessionFolderMountKind,
     /// The carried descriptor socket.
@@ -406,6 +421,8 @@ impl ParsedRouterResume {
                 Some(carried_socket) => session_folders.push(RebuiltSessionFolder {
                     state_folder_key: recorded_folder.state_folder_key,
                     server_reference: recorded_folder.server_reference,
+                    mount_key: recorded_folder.mount_key,
+                    idle_minutes: recorded_folder.idle_minutes,
                     mount_kind,
                     carried_socket,
                 }),
@@ -555,6 +572,8 @@ pub(super) fn build_router_resume_file(
         recorded_session_folders.push(RecordedSessionFolder {
             state_folder_key: session_folder_input.state_folder_key,
             server_reference: session_folder_input.server_reference,
+            mount_key: session_folder_input.mount_key,
+            idle_minutes: session_folder_input.idle_minutes,
             mount,
         });
     }

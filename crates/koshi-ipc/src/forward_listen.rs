@@ -742,6 +742,13 @@ impl BoundForwardListener {
                         "a stream socket cannot rebuild a listener",
                     ));
                 }
+                CarriedSocket::UnixFuseDescriptor { .. } => {
+                    crate::forward_stream::close_carried_socket(&carried_socket);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a FUSE descriptor cannot rebuild a listener",
+                    ));
+                }
                 CarriedSocket::UnixListener {
                     descriptor,
                     socket_path_names,
