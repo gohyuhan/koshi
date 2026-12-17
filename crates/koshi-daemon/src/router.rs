@@ -3347,16 +3347,14 @@ fn serve_router_request(
                                     mount_key: worker_mount_key,
                                     outcome,
                                 };
-                                if let Err(std::sync::mpsc::SendError(event)) =
-                                    events_sender.send(event)
-                                {
-                                    if let RouterEvent::SessionFolderOpened {
+                                if let Err(std::sync::mpsc::SendError(
+                                    RouterEvent::SessionFolderOpened {
                                         outcome: Ok(mut mounted_folder),
                                         ..
-                                    } = event
-                                    {
-                                        let _ = mounted_folder.unmount_with_system_command(true);
-                                    }
+                                    },
+                                )) = events_sender.send(event)
+                                {
+                                    let _ = mounted_folder.unmount_with_system_command(true);
                                 }
                             });
                         if let Err(thread_start_error) = spawn_result {
