@@ -52,11 +52,11 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     koshi_host::standard_handles::clear_standard_handle_inheritance();
 
-    // A program file named after a clipboard tool, such as `xclip`, runs as
-    // that tool's stand-in and reads no koshi command line.
+    // A program file named after a viewer or clipboard tool, such as `xclip`,
+    // runs as that tool's stand-in and reads no koshi command line.
     #[cfg(unix)]
-    if let Some(clipboard_tool_name) = koshi::clipboard_tool::find_invoked_clipboard_tool() {
-        return koshi::clipboard_tool::run_clipboard_tool(clipboard_tool_name);
+    if let Some(viewer_tool_name) = koshi::viewer_tool::find_invoked_viewer_tool() {
+        return koshi::viewer_tool::run_viewer_tool(viewer_tool_name);
     }
 
     // Usage errors print through clap and exit 2; --help/--version exit 0.
@@ -264,6 +264,10 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     }) = &cli.command
     {
         return folder_cmd::run_folder_command(server_reference, *should_close);
+    }
+
+    if let Some(CliCommand::Open { targets, client_id }) = &cli.command {
+        return koshi::viewer_open::run_open_command(targets, *client_id);
     }
 
     if let Some(CliCommand::Download {

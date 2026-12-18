@@ -46,7 +46,7 @@ use koshi_core::ids::PaneId;
 use koshi_core::ids::SessionId;
 #[cfg(unix)]
 use koshi_ipc::endpoint::compute_socket_address;
-use koshi_ipc::endpoint::{resolve_clipboard_tool_directory_path, EndpointFile};
+use koshi_ipc::endpoint::{resolve_viewer_tool_directory_path, EndpointFile};
 #[cfg(unix)]
 use koshi_ipc::event::SessionEvent;
 #[cfg(unix)]
@@ -77,7 +77,7 @@ use common::{
 /// The folder of stand-ins, named as a session names its own.
 #[cfg(unix)]
 const CLIPBOARD_TOOL_DIRECTORY_NAME: &str =
-    "session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.clipboard-tools";
+    "session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.viewer-tools";
 
 /// The last command of a fake real tool that exits with code 3.
 #[cfg(unix)]
@@ -806,11 +806,17 @@ fn a_session_allowing_writes_puts_its_stand_ins_first_on_a_new_panes_path_until_
     let mut session =
         start_session_with_fake_tool("version 2\npane-clipboard-writes {\n    allow #true\n}\n");
     let clipboard_tool_directory =
-        resolve_clipboard_tool_directory_path(&session.runtime_directory, session.session_id);
+        resolve_viewer_tool_directory_path(&session.runtime_directory, session.session_id);
 
     assert_eq!(
         list_entry_names(&clipboard_tool_directory),
-        vec!["xclip".to_string()]
+        vec![
+            "open".to_string(),
+            "www-browser".to_string(),
+            "x-www-browser".to_string(),
+            "xclip".to_string(),
+            "xdg-open".to_string(),
+        ]
     );
     assert_eq!(
         std::fs::canonicalize(clipboard_tool_directory.join("xclip"))
@@ -841,18 +847,32 @@ fn a_session_allowing_writes_puts_its_stand_ins_first_on_a_new_panes_path_until_
 
 #[cfg(unix)]
 #[test]
-fn a_session_with_writes_off_makes_no_stand_ins_and_leaves_a_new_panes_path_alone() {
+fn a_session_with_writes_off_keeps_viewer_stand_ins_and_leaves_out_clipboard_stand_ins() {
     let mut session = start_session_with_fake_tool("version 2\n");
-    let clipboard_tool_directory =
-        resolve_clipboard_tool_directory_path(&session.runtime_directory, session.session_id);
+    let viewer_tool_directory =
+        resolve_viewer_tool_directory_path(&session.runtime_directory, session.session_id);
 
-    assert!(!clipboard_tool_directory.exists());
+    assert_eq!(
+        list_entry_names(&viewer_tool_directory),
+        vec![
+            "open".to_string(),
+            "www-browser".to_string(),
+            "x-www-browser".to_string(),
+            "xdg-open".to_string(),
+        ]
+    );
     assert_eq!(
         read_new_pane_path(&session),
-        session.tool_directory.display().to_string()
+        format!(
+            "{}:{}",
+            viewer_tool_directory.display(),
+            session.tool_directory.display()
+        )
     );
 
     kill_session(&mut session);
+
+    assert!(!viewer_tool_directory.exists());
 }
 
 #[cfg(windows)]
@@ -861,7 +881,7 @@ fn a_session_on_windows_allowing_writes_makes_no_stand_ins_and_puts_none_on_a_ne
     let mut session =
         start_session_with_fake_tool("version 2\npane-clipboard-writes {\n    allow #true\n}\n");
     let clipboard_tool_directory =
-        resolve_clipboard_tool_directory_path(&session.runtime_directory, session.session_id);
+        resolve_viewer_tool_directory_path(&session.runtime_directory, session.session_id);
 
     let pane_path = read_new_pane_path(&session);
 
@@ -873,4 +893,92 @@ fn a_session_on_windows_allowing_writes_makes_no_stand_ins_and_puts_none_on_a_ne
     );
 
     kill_session(&mut session);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unknown_xdg_open_option_without_a_real_tool_prints_the_flag_and_exits_one() {
+    let stand_in_fixture = build_stand_in_fixture("xdg-open", None);
+
+    let output = run_stand_in(
+        &stand_in_fixture,
+        &["--version"],
+        b"",
+        &stand_in_fixture.build_path_entries(),
+        &[],
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "xdg-open: --version is not a flag koshi can send to the laptop"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unknown_xdg_open_option_runs_the_real_tool_when_one_is_installed() {
+    let stand_in_fixture = build_stand_in_fixture("xdg-open", Some(EXIT_WITH_CODE_3_COMMAND));
+
+    let output = run_stand_in(
+        &stand_in_fixture,
+        &["--version"],
+        b"",
+        &stand_in_fixture.build_path_entries(),
+        &[],
+    );
+
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        stand_in_fixture.read_recorded_file("arguments.txt"),
+        Some(b"--version\n".to_vec())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_xdg_open_with_no_pane_and_no_real_tool_prints_the_refusal_and_exits_one() {
+    let test_directory = build_short_test_directory();
+    let viewer_tool_directory = test_directory.path().join(CLIPBOARD_TOOL_DIRECTORY_NAME);
+    std::fs::create_dir(&viewer_tool_directory).expect("the stand-in folder is made");
+    let stand_in_path = viewer_tool_directory.join("xdg-open");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_koshi"), &stand_in_path)
+        .expect("the stand-in link is made");
+    let target_path = test_directory.path().join("report.pdf");
+    std::fs::write(&target_path, b"report").expect("the file is written");
+    let path_entries = std::env::join_paths([&viewer_tool_directory]).expect("the PATH is made");
+
+    let output = Command::new(&stand_in_path)
+        .arg(&target_path)
+        .env_clear()
+        .env("PATH", &path_entries)
+        .output()
+        .expect("the stand-in runs");
+
+    assert_eq!(output.status.code(), Some(127));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "koshi: no xdg-open found on PATH outside koshi's stand-in folder"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn each_viewer_stand_in_name_runs_the_real_tool_without_a_pane() {
+    for tool_name in ["x-www-browser", "www-browser", "open"] {
+        let stand_in_fixture = build_stand_in_fixture(tool_name, Some(EXIT_WITH_CODE_3_COMMAND));
+        let output = run_stand_in(
+            &stand_in_fixture,
+            &["https://example.com"],
+            b"",
+            &stand_in_fixture.build_path_entries(),
+            &[],
+        );
+        assert_eq!(output.status.code(), Some(3), "{tool_name}");
+        assert_eq!(
+            stand_in_fixture.read_recorded_file("arguments.txt"),
+            Some(b"https://example.com\n".to_vec()),
+            "{tool_name}"
+        );
+    }
 }

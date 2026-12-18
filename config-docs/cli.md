@@ -2070,9 +2070,55 @@ user. On Linux and macOS that directory is `/tmp/koshi-<your user id>`, built
 from your user id and nothing else. On Windows it is `run` under your
 application data directory.
 
-On Linux and macOS, a session whose `pane-clipboard-writes` allows writes also
-keeps its folder of stand-in clipboard tools there:
-`session-<uuid>.clipboard-tools`. The folder goes when the session ends.
+On Linux and macOS, each session keeps its folder of stand-in viewer tools
+there: `session-<uuid>.viewer-tools`. The folder holds links for `xdg-open`,
+`x-www-browser`, `www-browser` and `open`, and, when `pane-clipboard-writes`
+allows writes, for the clipboard tools. The folder goes when the session ends. A
+session that starts on a runtime directory from an older release renames its
+old `session-<uuid>.clipboard-tools` folder to the new name. A link named
+`session-<uuid>.clipboard-tools` points at the new folder until the session
+ends, so panes that started before the update keep their old `PATH` entry.
+
+### Opening files and links
+
+`koshi open <path or url>...` in a pane opens each target on the terminal
+attached to that session, in order. It exits 0 when that terminal opened every
+target. Otherwise it exits 1 and prints the reason of the first failure.
+
+1. `--client <id>` names the terminal that receives. Without it, the terminal
+   that last typed in the pane receives, else the only terminal that can
+   receive. A terminal of the account that runs the session opens the targets
+   on that machine.
+2. A file or folder is checked before the request: a path that is not a file
+   or a folder fails with `/run/app.sock is not a file or a folder`. A URL is
+   sent as written.
+3. A refusal prints one line, such as `no attached terminal can open the
+   target`, `several terminals can open the target: client-<id>, client-<id>;
+   name one with --client <id>`, or `the receiving terminal does not allow
+   koshi to open on it; allow-remote-actions`.
+
+On Linux and macOS, the stand-ins in the session's viewer tools folder cover
+programs that look up `xdg-open`, `x-www-browser`, `www-browser` or `open` on
+`PATH`. Each pane also gets `BROWSER` naming the `xdg-open` stand-in unless the
+pane's environment already sets `BROWSER`. Example: `xdg-open
+https://example.com` in a pane opens the page on the terminal attached to the
+pane's session, not on the session machine.
+
+A stand-in passes an option it does not read to the real tool when one is
+installed, such as `xdg-open --version`. Without a real tool it prints
+`open: -x is not a flag koshi can send to the laptop` and exits 1. A socket, a
+FIFO and a device are refused, for example `koshi: xdg-open: /run/app.sock is
+not a file or a folder`. When the pane has no receiving terminal, the stand-in
+runs the real tool with its arguments unchanged.
+
+The open flow is partly supported. A program that calls the desktop of the
+session machine directly, such as `firefox https://example.com` or a call to
+the system's desktop API, opens a program of the session machine, not of the
+terminal on the other machine. A Windows session machine has no stand-ins:
+only `koshi open` sends a target to the terminal on the other machine. On a
+Windows viewer, an open of a file or folder answers `this Windows machine
+shows no folder of desk; koshi download report.pdf brings a copy`; URLs still
+open there.
 
 On Linux and macOS, while the router and each session server run, each one
 holds a shared `flock` on the directory, and every hour sets the access time of

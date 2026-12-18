@@ -4263,7 +4263,7 @@ fn a_changed_app_config_file_reaches_the_event_loop_once_with_its_new_warnings()
         last_app_config_reading: ConfigFileReading::Absent,
         last_config_warnings: Vec::new(),
         #[cfg(unix)]
-        clipboard_tool_directory: config_directory.path().join("clipboard-tools"),
+        viewer_tool_directory: config_directory.path().join("viewer-tools"),
         #[cfg(unix)]
         program_path: PathBuf::from("/usr/local/bin/koshi"),
         runtime_event_sender,
@@ -4292,7 +4292,82 @@ fn a_changed_app_config_file_reaches_the_event_loop_once_with_its_new_warnings()
         "a read equal to the last one sends nothing"
     );
     assert!(
-        !config_directory.path().join("clipboard-tools").exists(),
-        "a refused file refreshes no clipboard tool"
+        !config_directory.path().join("viewer-tools").exists(),
+        "a refused file refreshes no viewer tool"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_renames_the_clipboard_folder_and_links_its_old_name() {
+    use std::os::unix::fs::symlink;
+
+    let runtime_directory = tempfile::tempdir().expect("a test runtime directory");
+    let session_id = SessionId::new();
+    let legacy_directory =
+        resolve_legacy_clipboard_tool_directory_path(runtime_directory.path(), session_id);
+    let viewer_directory = resolve_viewer_tool_directory_path(runtime_directory.path(), session_id);
+    std::fs::create_dir(&legacy_directory).expect("the legacy folder is made");
+    symlink(
+        Path::new("/opt/koshi/bin/koshi"),
+        legacy_directory.join("xclip"),
+    )
+    .expect("the legacy link is made");
+
+    migrate_legacy_clipboard_tool_directory(runtime_directory.path(), session_id);
+
+    assert!(std::fs::symlink_metadata(&legacy_directory)
+        .expect("the legacy path is there")
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read_link(viewer_directory.join("xclip")).expect("the link moved"),
+        PathBuf::from("/opt/koshi/bin/koshi")
+    );
+    assert_eq!(
+        std::fs::read_link(&legacy_directory).expect("the legacy path is a link"),
+        viewer_directory
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_keeps_the_viewer_folder_when_both_folders_exist() {
+    let runtime_directory = tempfile::tempdir().expect("a test runtime directory");
+    let session_id = SessionId::new();
+    let legacy_directory =
+        resolve_legacy_clipboard_tool_directory_path(runtime_directory.path(), session_id);
+    let viewer_directory = resolve_viewer_tool_directory_path(runtime_directory.path(), session_id);
+    std::fs::create_dir(&legacy_directory).expect("the legacy folder is made");
+    std::fs::create_dir(&viewer_directory).expect("the viewer folder is made");
+    std::fs::write(viewer_directory.join("marker"), b"new").expect("the marker is written");
+
+    migrate_legacy_clipboard_tool_directory(runtime_directory.path(), session_id);
+
+    assert_eq!(
+        std::fs::read(viewer_directory.join("marker")).expect("the marker stays"),
+        b"new"
+    );
+    assert_eq!(
+        std::fs::read_link(&legacy_directory).expect("the legacy path is a link"),
+        viewer_directory
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_session_tools_drops_the_viewer_folder_and_the_legacy_link() {
+    let runtime_directory = tempfile::tempdir().expect("a test runtime directory");
+    let session_id = SessionId::new();
+    let legacy_directory =
+        resolve_legacy_clipboard_tool_directory_path(runtime_directory.path(), session_id);
+    let viewer_directory = resolve_viewer_tool_directory_path(runtime_directory.path(), session_id);
+    std::fs::create_dir(&viewer_directory).expect("the viewer folder is made");
+    std::fs::write(viewer_directory.join("xdg-open"), b"link").expect("the tool file is written");
+    std::os::unix::fs::symlink(&viewer_directory, &legacy_directory).expect("the link is made");
+
+    remove_session_viewer_tools(runtime_directory.path(), session_id);
+
+    assert!(std::fs::symlink_metadata(&viewer_directory).is_err());
+    assert!(std::fs::symlink_metadata(&legacy_directory).is_err());
 }

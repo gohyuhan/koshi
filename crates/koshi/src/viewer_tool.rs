@@ -1,10 +1,17 @@
-//! The stand-in clipboard tools: the koshi program run under the name of a
-//! clipboard tool, through a link in the folder of stand-ins that a session
+//! The stand-in viewer and clipboard tools: the koshi program run under the
+//! name of a tool, through a link in the folder of stand-ins that a session
 //! puts first on the `PATH` of its panes.
+//!
+//! The stand-ins for `xdg-open`, `x-www-browser`, `www-browser` and `open`
+//! send the targets they open to the pane's receiving terminal through the
+//! session's `OpenOnViewer` request. A call they do not read, a session that
+//! gives no answer, and a refusal run the real tool when one is installed.
+//! Without a real tool the stand-in prints the refusal or the unknown flag,
+//! and exits with code 1.
 //!
 //! A program in a pane that runs `pbcopy`, `xclip`, `xsel` or `wl-copy` runs
 //! the stand-in. The stand-in reads the arguments as the real tool reads them
-//! ([`parse_clipboard_tool_call`](crate::clipboard_tool::parse_clipboard_tool_call)):
+//! ([`parse_clipboard_tool_call`](crate::viewer_tool::parse_clipboard_tool_call)):
 //!
 //! - A copy of text goes to the pane's session part by part, as standard
 //!   input is read
@@ -23,9 +30,8 @@
 //!   `xclip -target image/png`, and every argument the stand-in does not
 //!   read.
 //!
-//! The real tool is the one
-//! [`find_real_clipboard_tool`](koshi_host::clipboard_tool::find_real_clipboard_tool)
-//! finds on `PATH`. A stand-in that finds none exits with code 127.
+//! The real tool is the one [`find_real_viewer_tool`](koshi_host::viewer_tools::find_real_viewer_tool) finds on `PATH`. A
+//! stand-in that finds none exits with code 127.
 //!
 //! Example: `printf hi | xclip -selection clipboard` in a pane that only a
 //! client on another machine focuses puts `hi` on that client's clipboard,
@@ -37,16 +43,20 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
-use koshi_host::clipboard_tool::{find_real_clipboard_tool, CLIPBOARD_TOOL_NAMES};
 use koshi_host::program_path::resolve_program_path;
-use koshi_ipc::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT;
+use koshi_host::viewer_tools::{find_real_viewer_tool, CLIPBOARD_TOOL_NAMES, VIEWER_TOOL_NAMES};
+use koshi_ipc::protocol::{
+    ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, MAX_CLIPBOARD_COPY_PART_BYTE_COUNT,
+};
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client::{
-    is_ended_by_image_replacement, open_clipboard_copy_exchange, ClipboardCopyAnswer,
-    SERVER_ANSWER_TIMEOUT_DURATION,
+    is_ended_by_image_replacement, open_clipboard_copy_exchange, submit_in_session_open_on_viewer,
+    ClipboardCopyAnswer, SERVER_ANSWER_TIMEOUT_DURATION,
 };
 use koshi_link::process::exec_and_keep_ignoring_sigpipe;
+
+use crate::viewer_open::{build_viewer_open_target, format_viewer_open_refusal};
 
 #[cfg(test)]
 mod tests;
@@ -115,21 +125,35 @@ pub enum CopySource {
     ArgumentText(String),
 }
 
-/// The clipboard tool this process runs as: the name in
+/// The tool this process runs as: the name in [`VIEWER_TOOL_NAMES`] or
 /// [`CLIPBOARD_TOOL_NAMES`] that is the file name of the program path
 /// ([`resolve_program_path`]). `None` for every other file name, and when the
 /// program path cannot be read.
 ///
-/// Example: the program path `/run/koshi/session-<uuid>.clipboard-tools/xclip`
+/// Example: the program path `/run/koshi/session-<uuid>.viewer-tools/xclip`
 /// gives `xclip`, and `/usr/local/bin/koshi` gives `None`.
 #[must_use]
-pub fn find_invoked_clipboard_tool() -> Option<&'static str> {
+pub fn find_invoked_viewer_tool() -> Option<&'static str> {
     let program_path = resolve_program_path().ok()?;
     let program_file_name = program_path.file_name()?;
-    CLIPBOARD_TOOL_NAMES
+    VIEWER_TOOL_NAMES
         .iter()
+        .chain(CLIPBOARD_TOOL_NAMES.iter())
         .copied()
         .find(|tool_name| program_file_name == OsStr::new(tool_name))
+}
+
+/// Run as the stand-in for `tool_name`, a name that
+/// [`find_invoked_viewer_tool`] gives, and hand back the exit code.
+///
+/// A clipboard tool runs [`run_clipboard_tool`]. A viewer tool runs
+/// [`run_open_tool`].
+#[must_use]
+pub fn run_viewer_tool(tool_name: &str) -> ExitCode {
+    if CLIPBOARD_TOOL_NAMES.contains(&tool_name) {
+        return run_clipboard_tool(tool_name);
+    }
+    run_open_tool(tool_name)
 }
 
 /// Run as the stand-in for `tool_name`, a name in [`CLIPBOARD_TOOL_NAMES`],
@@ -157,7 +181,7 @@ pub fn find_invoked_clipboard_tool() -> Option<&'static str> {
 /// 5. A failed read of standard input prints the failure and exits with
 ///    code 1, also after the real tool ran.
 ///
-/// The real tool is the first `tool_name` that [`find_real_clipboard_tool`]
+/// The real tool is the first `tool_name` that [`find_real_viewer_tool`]
 /// finds on this process's `PATH`. When it finds none, the stand-in prints a
 /// message and exits with code 127. A real tool that does not start prints
 /// the failure, and the stand-in exits with code 126.
@@ -801,7 +825,7 @@ fn classify_copy_failure(copy_error: CliError) -> CopyRouting {
     }
 }
 
-/// Run the real `tool_name`, found by [`find_real_clipboard_tool`] on this
+/// Run the real `tool_name`, found by [`find_real_viewer_tool`] on this
 /// process's `PATH`, with `tool_arguments` and the program name
 /// `invoked_name`, and hand back the exit code.
 ///
@@ -824,7 +848,7 @@ fn run_real_clipboard_tool(
     copy_input: Option<CopyInput<StdinLock<'static>>>,
 ) -> ExitCode {
     let Some(real_tool_path) =
-        find_real_clipboard_tool(tool_name, std::env::var_os("PATH").as_deref())
+        find_real_viewer_tool(tool_name, std::env::var_os("PATH").as_deref())
     else {
         eprintln!("koshi: no {tool_name} found on PATH outside koshi's stand-in folder");
         return ExitCode::from(MISSING_CLIPBOARD_TOOL_EXIT_CODE);
@@ -867,4 +891,220 @@ fn run_real_clipboard_tool(
         return ExitCode::FAILURE;
     }
     exit_code
+}
+
+/// What one run of a stand-in viewer tool does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenToolCall {
+    /// Open `targets` on the pane's receiving terminal with `options`.
+    Open {
+        /// The target arguments in order.
+        targets: Vec<String>,
+        /// How the viewer opens each target.
+        options: ViewerOpenOptions,
+    },
+    /// Run the real tool with the same arguments. `unknown_option` names the
+    /// first option the stand-in does not read.
+    RunRealTool {
+        /// The first option the stand-in does not read, when one exists.
+        unknown_option: Option<String>,
+    },
+}
+
+/// Read `tool_arguments`, the arguments after `tool_name`, as the stand-in
+/// for a viewer tool reads them.
+///
+/// - `open` reads `-a <application>`, `-R`, `-n` and `-g` before the first
+///   target. The option `-a` takes the next argument as `application_name`.
+///   `--` ends the options.
+/// - `xdg-open`, `x-www-browser` and `www-browser` read `--` as the end of the
+///   options.
+/// - An option the stand-in does not read makes the call
+///   [`OpenToolCall::RunRealTool`], with `unknown_option` naming it.
+/// - No target makes the call [`OpenToolCall::RunRealTool`] with no
+///   `unknown_option`.
+#[must_use]
+pub fn parse_open_tool_call(tool_name: &str, tool_arguments: &[OsString]) -> OpenToolCall {
+    let mut targets: Vec<String> = Vec::new();
+    let mut options = ViewerOpenOptions::default();
+    let mut argument_index = 0;
+    let mut has_option_end = false;
+    while let Some(tool_argument) = tool_arguments.get(argument_index) {
+        let Some(tool_argument_text) = tool_argument.to_str() else {
+            return OpenToolCall::RunRealTool {
+                unknown_option: None,
+            };
+        };
+        argument_index += 1;
+        if !has_option_end && tool_argument_text == "--" {
+            has_option_end = true;
+            continue;
+        }
+        if !has_option_end && tool_argument_text.starts_with('-') && tool_argument_text != "-" {
+            if tool_name == "open" {
+                match tool_argument_text {
+                    "-a" => {
+                        let Some(application_name) = tool_arguments
+                            .get(argument_index)
+                            .and_then(|value| value.to_str())
+                        else {
+                            return OpenToolCall::RunRealTool {
+                                unknown_option: Some("-a".to_string()),
+                            };
+                        };
+                        options.application_name = Some(application_name.to_string());
+                        argument_index += 1;
+                        continue;
+                    }
+                    "-R" => {
+                        options.is_revealed = true;
+                        continue;
+                    }
+                    "-n" => {
+                        options.is_new_instance = true;
+                        continue;
+                    }
+                    "-g" => {
+                        options.is_in_background = true;
+                        continue;
+                    }
+                    unknown_option => {
+                        return OpenToolCall::RunRealTool {
+                            unknown_option: Some(unknown_option.to_string()),
+                        };
+                    }
+                }
+            }
+            return OpenToolCall::RunRealTool {
+                unknown_option: Some(tool_argument_text.to_string()),
+            };
+        }
+        targets.push(tool_argument_text.to_string());
+        has_option_end = true;
+    }
+    if targets.is_empty() {
+        return OpenToolCall::RunRealTool {
+            unknown_option: None,
+        };
+    }
+    OpenToolCall::Open { targets, options }
+}
+
+/// Run as the stand-in for the viewer tool `tool_name` with this process's
+/// arguments, and hand back the exit code.
+///
+/// A call [`parse_open_tool_call`] returns as
+/// [`OpenToolCall::RunRealTool`] runs the real tool. An unknown option with no
+/// real tool prints that option and exits with code 1.
+///
+/// An [`OpenToolCall::Open`] sends its targets to the pane's session
+/// ([`submit_in_session_open_on_viewer`]). `Ok(Opened)` exits with code 0.
+/// A refusal, a missing pane environment, and a failed request run the real
+/// tool when one is installed. Without a real tool the stand-in prints the
+/// reason and exits with code 1.
+#[must_use]
+pub fn run_open_tool(tool_name: &str) -> ExitCode {
+    let mut invocation_arguments = std::env::args_os();
+    let invoked_name = invocation_arguments
+        .next()
+        .unwrap_or_else(|| OsString::from(tool_name));
+    let tool_arguments: Vec<OsString> = invocation_arguments.collect();
+    match parse_open_tool_call(tool_name, &tool_arguments) {
+        OpenToolCall::RunRealTool { unknown_option } => {
+            if let Some(unknown_option) = unknown_option {
+                if find_real_viewer_tool(tool_name, std::env::var_os("PATH").as_deref()).is_none() {
+                    eprintln!(
+                        "{tool_name}: {unknown_option} is not a flag koshi can send to the laptop"
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+            run_real_viewer_tool_in_place(tool_name, &invoked_name, &tool_arguments)
+        }
+        OpenToolCall::Open { targets, options } => {
+            let viewer_targets = match targets
+                .iter()
+                .map(|target| build_viewer_open_target(target))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(viewer_targets) => viewer_targets,
+                Err(failure_detail) => {
+                    eprintln!("koshi: {tool_name}: {failure_detail}");
+                    return ExitCode::from(1);
+                }
+            };
+            let in_session_context = match InSessionContext::from_env() {
+                Ok(Some(in_session_context)) => in_session_context,
+                Ok(None) | Err(_) => {
+                    return run_real_viewer_tool_in_place(tool_name, &invoked_name, &tool_arguments)
+                }
+            };
+            match submit_in_session_open_on_viewer(
+                &in_session_context,
+                in_session_context.pane_id,
+                None,
+                viewer_targets,
+                options,
+            ) {
+                Ok(ViewerOpenOutcome::Opened) => ExitCode::SUCCESS,
+                Ok(ViewerOpenOutcome::Refused {
+                    failed_target,
+                    refusal,
+                }) => {
+                    if find_real_viewer_tool(tool_name, std::env::var_os("PATH").as_deref())
+                        .is_some()
+                    {
+                        return run_real_viewer_tool_in_place(
+                            tool_name,
+                            &invoked_name,
+                            &tool_arguments,
+                        );
+                    }
+                    let reason = if refusal == ViewerOpenRefusal::HandledLocally {
+                        format!("no real {tool_name} found on PATH outside koshi's stand-in folder")
+                    } else {
+                        format_viewer_open_refusal(&failed_target, &refusal)
+                    };
+                    eprintln!("koshi: {tool_name}: {reason}");
+                    ExitCode::from(1)
+                }
+                Err(cli_error) => {
+                    if find_real_viewer_tool(tool_name, std::env::var_os("PATH").as_deref())
+                        .is_some()
+                    {
+                        return run_real_viewer_tool_in_place(
+                            tool_name,
+                            &invoked_name,
+                            &tool_arguments,
+                        );
+                    }
+                    eprintln!("koshi: {tool_name}: {cli_error}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+    }
+}
+
+/// Run the real `tool_name` in place of this process with `tool_arguments` and
+/// program name `invoked_name`.
+///
+/// No real tool found prints a message and gives code 127. A real tool that
+/// does not start prints the failure and gives code 126.
+fn run_real_viewer_tool_in_place(
+    tool_name: &str,
+    invoked_name: &OsStr,
+    tool_arguments: &[OsString],
+) -> ExitCode {
+    let Some(real_tool_path) =
+        find_real_viewer_tool(tool_name, std::env::var_os("PATH").as_deref())
+    else {
+        eprintln!("koshi: no {tool_name} found on PATH outside koshi's stand-in folder");
+        return ExitCode::from(MISSING_CLIPBOARD_TOOL_EXIT_CODE);
+    };
+    let mut real_tool_command = Command::new(&real_tool_path);
+    real_tool_command.arg0(invoked_name).args(tool_arguments);
+    let exec_error = exec_and_keep_ignoring_sigpipe(&mut real_tool_command);
+    eprintln!("koshi: {}: {exec_error}", real_tool_path.display());
+    ExitCode::from(UNSTARTABLE_CLIPBOARD_TOOL_EXIT_CODE)
 }

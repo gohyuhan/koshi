@@ -1,5 +1,5 @@
-//! Tests for the stand-in clipboard tools: the search for the real tool on
-//! `PATH`, and the refresh of one session's folder of stand-ins.
+//! Tests for the stand-in viewer and clipboard tools: the search for the real
+//! tool on `PATH`, and the refresh of one session's folder of stand-ins.
 
 use super::*;
 
@@ -66,7 +66,7 @@ fn the_real_tool_is_the_first_runnable_file_in_path_order() {
     ]);
 
     assert_eq!(
-        find_real_clipboard_tool("xclip", Some(&path_entries)),
+        find_real_viewer_tool("xclip", Some(&path_entries)),
         Some(first_runnable_path)
     );
 }
@@ -89,7 +89,7 @@ fn the_real_tool_is_never_in_a_folder_of_stand_ins() {
         real_directory,
     ]);
     assert_eq!(
-        find_real_clipboard_tool("pbcopy", Some(&path_entries)),
+        find_real_viewer_tool("pbcopy", Some(&path_entries)),
         Some(real_tool_path)
     );
 
@@ -97,10 +97,7 @@ fn the_real_tool_is_never_in_a_folder_of_stand_ins() {
     // the same way.
     let mut stand_in_entry = stand_in_directory.into_os_string();
     stand_in_entry.push("/");
-    assert_eq!(
-        find_real_clipboard_tool("pbcopy", Some(&stand_in_entry)),
-        None
-    );
+    assert_eq!(find_real_viewer_tool("pbcopy", Some(&stand_in_entry)), None);
 }
 
 #[test]
@@ -118,11 +115,11 @@ fn the_real_tool_is_never_the_program_this_process_runs() {
 
     let path_entries = build_path_entries(&[alias_directory.clone(), real_directory]);
     assert_eq!(
-        find_real_clipboard_tool("wl-copy", Some(&path_entries)),
+        find_real_viewer_tool("wl-copy", Some(&path_entries)),
         Some(real_tool_path)
     );
     assert_eq!(
-        find_real_clipboard_tool("wl-copy", Some(alias_directory.as_os_str())),
+        find_real_viewer_tool("wl-copy", Some(alias_directory.as_os_str())),
         None
     );
 }
@@ -133,9 +130,9 @@ fn no_path_and_a_path_without_the_tool_find_no_real_tool() {
     let real_directory = test_root.path().join("bin");
     write_tool_file(&real_directory, "xsel", 0o755);
 
-    assert_eq!(find_real_clipboard_tool("xsel", None), None);
+    assert_eq!(find_real_viewer_tool("xsel", None), None);
     assert_eq!(
-        find_real_clipboard_tool("xclip", Some(real_directory.as_os_str())),
+        find_real_viewer_tool("xclip", Some(real_directory.as_os_str())),
         None
     );
 }
@@ -149,10 +146,11 @@ fn a_refresh_makes_a_private_folder_holding_one_link_per_tool_found() {
     write_tool_file(&real_directory, "xsel", 0o644);
     let clipboard_tool_directory = test_root.path().join("session-5000.clipboard-tools");
 
-    refresh_clipboard_tool_directory(
+    refresh_viewer_tool_directory(
         &clipboard_tool_directory,
         Path::new(TEST_PROGRAM_PATH),
         Some(real_directory.as_os_str()),
+        true,
     )
     .expect("the folder is refreshed");
 
@@ -164,8 +162,15 @@ fn a_refresh_makes_a_private_folder_holding_one_link_per_tool_found() {
     assert_eq!(
         list_tool_links(&clipboard_tool_directory),
         vec![
+            ("open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
             ("wl-copy".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+            ("www-browser".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+            (
+                "x-www-browser".to_string(),
+                PathBuf::from(TEST_PROGRAM_PATH)
+            ),
             ("xclip".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+            ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
         ]
     );
 }
@@ -181,10 +186,11 @@ fn a_refresh_keeps_the_mode_of_a_folder_already_there() {
     )
     .expect("the mode is set");
 
-    refresh_clipboard_tool_directory(
+    refresh_viewer_tool_directory(
         &clipboard_tool_directory,
         Path::new(TEST_PROGRAM_PATH),
         None,
+        true,
     )
     .expect("the folder is refreshed");
 
@@ -217,38 +223,133 @@ fn a_refresh_removes_every_entry_but_the_links_of_the_tools_found() {
     std::fs::write(clipboard_tool_directory.join("notes.txt"), b"notes")
         .expect("the stray file is written");
 
-    refresh_clipboard_tool_directory(
+    refresh_viewer_tool_directory(
         &clipboard_tool_directory,
         Path::new(TEST_PROGRAM_PATH),
         Some(real_directory.as_os_str()),
+        true,
     )
     .expect("the folder is refreshed");
 
     assert_eq!(
         list_tool_links(&clipboard_tool_directory),
         vec![
+            ("open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
             ("pbcopy".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+            ("www-browser".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+            (
+                "x-www-browser".to_string(),
+                PathBuf::from(TEST_PROGRAM_PATH)
+            ),
             ("xclip".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+            ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
         ]
     );
 }
 
 #[test]
-fn a_refresh_with_no_path_leaves_the_folder_empty() {
+fn a_refresh_with_no_path_leaves_only_the_viewer_links() {
     let test_root = tempfile::tempdir().expect("a test folder");
     let clipboard_tool_directory = test_root.path().join("session-5000.clipboard-tools");
     std::fs::create_dir(&clipboard_tool_directory).expect("the folder is made");
     std::os::unix::fs::symlink(TEST_PROGRAM_PATH, clipboard_tool_directory.join("pbcopy"))
         .expect("the pbcopy link is made");
 
-    refresh_clipboard_tool_directory(
+    refresh_viewer_tool_directory(
         &clipboard_tool_directory,
         Path::new(TEST_PROGRAM_PATH),
         None,
+        true,
     )
     .expect("the folder is refreshed");
 
-    assert_eq!(list_tool_links(&clipboard_tool_directory), Vec::new());
+    assert_eq!(
+        list_tool_links(&clipboard_tool_directory),
+        vec![
+            ("open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+            ("www-browser".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+            (
+                "x-www-browser".to_string(),
+                PathBuf::from(TEST_PROGRAM_PATH)
+            ),
+            ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        ]
+    );
+}
+
+#[test]
+fn a_refresh_without_clipboard_writes_links_no_clipboard_tool() {
+    let test_root = tempfile::tempdir().expect("a test folder");
+    let real_directory = test_root.path().join("bin");
+    write_tool_file(&real_directory, "xclip", 0o755);
+    let viewer_tool_directory = test_root.path().join("session-5000.viewer-tools");
+
+    refresh_viewer_tool_directory(
+        &viewer_tool_directory,
+        Path::new(TEST_PROGRAM_PATH),
+        Some(real_directory.as_os_str()),
+        false,
+    )
+    .expect("the folder is refreshed");
+
+    assert_eq!(
+        list_tool_links(&viewer_tool_directory),
+        vec![
+            ("open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+            ("www-browser".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+            (
+                "x-www-browser".to_string(),
+                PathBuf::from(TEST_PROGRAM_PATH)
+            ),
+            ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        ]
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_refresh_leaves_out_the_open_tool_when_a_real_open_is_on_path() {
+    let test_root = tempfile::tempdir().expect("a test folder");
+    let real_directory = test_root.path().join("bin");
+    write_tool_file(&real_directory, "open", 0o755);
+    let viewer_tool_directory = test_root.path().join("session-5000.viewer-tools");
+
+    refresh_viewer_tool_directory(
+        &viewer_tool_directory,
+        Path::new(TEST_PROGRAM_PATH),
+        Some(real_directory.as_os_str()),
+        false,
+    )
+    .expect("the folder is refreshed");
+
+    assert_eq!(
+        list_tool_links(&viewer_tool_directory),
+        vec![
+            ("www-browser".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+            (
+                "x-www-browser".to_string(),
+                PathBuf::from(TEST_PROGRAM_PATH)
+            ),
+            ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        ]
+    );
+}
+
+#[test]
+fn the_real_tool_is_never_in_a_legacy_clipboard_tool_folder() {
+    let test_root = tempfile::tempdir().expect("a test folder");
+    let legacy_directory = test_root
+        .path()
+        .join("session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.clipboard-tools");
+    write_tool_file(&legacy_directory, "xclip", 0o755);
+    let real_directory = test_root.path().join("bin");
+    let real_tool_path = write_tool_file(&real_directory, "xclip", 0o755);
+
+    let path_entries = build_path_entries(&[legacy_directory, real_directory]);
+    assert_eq!(
+        find_real_viewer_tool("xclip", Some(&path_entries)),
+        Some(real_tool_path)
+    );
 }
 
 #[test]
@@ -257,10 +358,11 @@ fn a_refresh_over_a_file_in_the_folders_place_fails() {
     let clipboard_tool_directory = test_root.path().join("session-5000.clipboard-tools");
     std::fs::write(&clipboard_tool_directory, b"").expect("a file stands in the folder's place");
 
-    let refresh_error = refresh_clipboard_tool_directory(
+    let refresh_error = refresh_viewer_tool_directory(
         &clipboard_tool_directory,
         Path::new(TEST_PROGRAM_PATH),
         None,
+        true,
     )
     .expect_err("a file is no folder");
 

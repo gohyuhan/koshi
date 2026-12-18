@@ -6,8 +6,9 @@
 
 use std::sync::mpsc;
 
+use crate::viewer_open::build_viewer_open_target;
 use koshi_core::ids::{PaneId, SessionId};
-use koshi_ipc::protocol::{IpcRequestKind, IpcResult};
+use koshi_ipc::protocol::{IpcRequestKind, IpcResult, ViewerOpenTarget};
 use koshi_test_support::fixtures::{
     build_restarting_refusal, build_test_runtime_directory, spawn_session_replacing_its_image,
 };
@@ -992,5 +993,121 @@ fn a_copy_whose_second_part_meets_the_session_replacing_its_image_goes_again_fro
     assert_eq!(
         new_image_part_receiver.try_iter().collect::<Vec<usize>>(),
         vec![MAX_CLIPBOARD_COPY_PART_BYTE_COUNT, 1]
+    );
+}
+
+#[test]
+fn open_reads_its_known_options_before_the_first_target() {
+    let tool_arguments: Vec<OsString> = [
+        "-a",
+        "Preview",
+        "-R",
+        "-n",
+        "-g",
+        "report.pdf",
+        "https://example.com",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    assert_eq!(
+        parse_open_tool_call("open", &tool_arguments),
+        OpenToolCall::Open {
+            targets: vec!["report.pdf".to_string(), "https://example.com".to_string()],
+            options: ViewerOpenOptions {
+                application_name: Some("Preview".to_string()),
+                is_revealed: true,
+                is_new_instance: true,
+                is_in_background: true,
+            },
+        }
+    );
+}
+
+#[test]
+fn an_xdg_open_option_the_stand_in_does_not_read_runs_the_real_tool() {
+    let tool_arguments: Vec<OsString> = ["--version"].into_iter().map(OsString::from).collect();
+    assert_eq!(
+        parse_open_tool_call("xdg-open", &tool_arguments),
+        OpenToolCall::RunRealTool {
+            unknown_option: Some("--version".to_string()),
+        }
+    );
+}
+
+#[test]
+fn an_open_call_with_no_target_runs_the_real_tool() {
+    assert_eq!(
+        parse_open_tool_call("xdg-open", &[]),
+        OpenToolCall::RunRealTool {
+            unknown_option: None,
+        }
+    );
+}
+
+#[test]
+fn a_file_a_folder_and_a_url_become_viewer_open_targets() {
+    let test_root = tempfile::tempdir().expect("a test folder");
+    let file_path = test_root.path().join("report.pdf");
+    std::fs::write(&file_path, b"report").expect("the file is written");
+    let folder_path = test_root.path().join("folder");
+    std::fs::create_dir(&folder_path).expect("the folder is made");
+
+    assert_eq!(
+        build_viewer_open_target("https://example.com"),
+        Ok(ViewerOpenTarget::Url {
+            url: "https://example.com".to_string(),
+        })
+    );
+    assert_eq!(
+        build_viewer_open_target(file_path.to_str().expect("the path is UTF-8")),
+        Ok(ViewerOpenTarget::File {
+            path_names: file_path
+                .components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect(),
+        })
+    );
+    assert_eq!(
+        build_viewer_open_target(folder_path.to_str().expect("the path is UTF-8")),
+        Ok(ViewerOpenTarget::Folder {
+            path_names: folder_path
+                .components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect(),
+        })
+    );
+}
+
+#[test]
+fn a_missing_target_is_not_a_file_or_a_folder() {
+    let test_root = tempfile::tempdir().expect("a test folder");
+    let missing_path = test_root.path().join("missing");
+    let failure_detail =
+        build_viewer_open_target(missing_path.to_str().expect("the path is UTF-8"))
+            .expect_err("a missing path is refused");
+    assert!(
+        failure_detail.contains("is not a file or a folder"),
+        "{failure_detail}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_socket_target_is_not_a_file_or_a_folder() {
+    let test_root = tempfile::tempdir().expect("a test folder");
+    let socket_path = test_root.path().join("app.sock");
+    let _socket = std::os::unix::net::UnixListener::bind(&socket_path).expect("the socket binds");
+    let failure_detail = build_viewer_open_target(socket_path.to_str().expect("the path is UTF-8"))
+        .expect_err("a socket is refused");
+    assert_eq!(
+        failure_detail,
+        format!("{} is not a file or a folder", socket_path.display())
     );
 }

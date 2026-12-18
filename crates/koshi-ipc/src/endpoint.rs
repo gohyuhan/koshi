@@ -35,8 +35,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use koshi_core::ids::SessionId;
-use koshi_host::clipboard_tool::CLIPBOARD_TOOL_DIRECTORY_SUFFIX;
 use koshi_host::process_tree::{find_process_record, ProcessRecord};
+use koshi_host::viewer_tools::{
+    LEGACY_CLIPBOARD_TOOL_DIRECTORY_SUFFIX, VIEWER_TOOL_DIRECTORY_SUFFIX,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::IpcError;
@@ -118,15 +120,28 @@ pub fn resolve_resume_file_path(runtime_directory: &Path, session_id: SessionId)
     runtime_directory.join(format!("{session_id}{RESUME_SUFFIX}"))
 }
 
-/// Where the folder of stand-in clipboard tools for `session_id` lives:
-/// `session-<uuid>.clipboard-tools`, directly beside that session's endpoint
-/// file inside `runtime_directory`.
+/// Where the folder of stand-in viewer tools for `session_id` lives:
+/// `session-<uuid>.viewer-tools`, directly beside that session's endpoint file
+/// inside `runtime_directory`.
 #[must_use]
-pub fn resolve_clipboard_tool_directory_path(
+pub fn resolve_viewer_tool_directory_path(
     runtime_directory: &Path,
     session_id: SessionId,
 ) -> PathBuf {
-    runtime_directory.join(format!("{session_id}{CLIPBOARD_TOOL_DIRECTORY_SUFFIX}"))
+    runtime_directory.join(format!("{session_id}{VIEWER_TOOL_DIRECTORY_SUFFIX}"))
+}
+
+/// Where the folder of stand-in viewer tools lived before the rename:
+/// `session-<uuid>.clipboard-tools`, directly beside that session's endpoint
+/// file inside `runtime_directory`.
+#[must_use]
+pub fn resolve_legacy_clipboard_tool_directory_path(
+    runtime_directory: &Path,
+    session_id: SessionId,
+) -> PathBuf {
+    runtime_directory.join(format!(
+        "{session_id}{LEGACY_CLIPBOARD_TOOL_DIRECTORY_SUFFIX}"
+    ))
 }
 
 /// Whether `session_id` is replacing its own process image right now: its

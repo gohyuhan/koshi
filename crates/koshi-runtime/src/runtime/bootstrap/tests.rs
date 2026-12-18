@@ -402,7 +402,6 @@ fn bootstrap_session_injects_the_in_session_identity_env() {
         None,
         pane_id,
         koshi_paths::resolve_runtime_directory().as_deref(),
-        false,
     );
     assert_eq!(
         fake_pty_backend.get_spawn_spec(pane_id).unwrap(),
@@ -482,7 +481,6 @@ fn profile_panes_carry_the_in_session_identity_env() {
             None,
             pane_id,
             koshi_paths::resolve_runtime_directory().as_deref(),
-            false,
         );
         assert_eq!(
             fake_pty_backend.get_spawn_spec(pane_id).unwrap(),

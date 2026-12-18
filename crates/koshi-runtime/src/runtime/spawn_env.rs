@@ -5,9 +5,9 @@
 //! address of its session. A `koshi` CLI run inside the pane reads them to
 //! tell it is in a koshi session and to reach that session's socket.
 //! [`add_koshi_environment`] adds that set to the spec's environment overlay
-//! right before launch. On Linux and macOS, while `pane-clipboard-writes`
-//! allows writes, it also puts the session's folder of stand-in clipboard
-//! tools first on the pane's `PATH`.
+//! right before launch. On Linux and macOS, it also puts the session's folder
+//! of stand-in viewer tools first on the pane's `PATH`, and sets `BROWSER` to
+//! the folder's `xdg-open` when the overlay names no `BROWSER`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,7 +15,7 @@ use std::path::Path;
 use koshi_core::ids::{ClientId, PaneId, SessionId};
 use koshi_ipc::endpoint::compute_socket_address;
 #[cfg(unix)]
-use koshi_ipc::endpoint::resolve_clipboard_tool_directory_path;
+use koshi_ipc::endpoint::resolve_viewer_tool_directory_path;
 
 /// Add the `KOSHI_*` identity variables for one pane spawn to
 /// `environment_variables`, the spawn spec's environment overlay.
@@ -29,11 +29,14 @@ use koshi_ipc::endpoint::resolve_clipboard_tool_directory_path;
 /// none). Ids render in their prefixed `Display` form
 /// (`session-<uuid>`, `client-<uuid>`, `pane-<uuid>`).
 ///
-/// On Linux and macOS, `should_add_clipboard_tools` set to `true` and a known
-/// `runtime_directory_path` also put the session's stand-in clipboard tool
-/// folder ([`resolve_clipboard_tool_directory_path`]) first on the `PATH` in
-/// `environment_variables`, as [`put_clipboard_tool_directory_first_on_path`]
-/// states. On Windows, `should_add_clipboard_tools` changes nothing.
+/// On Linux and macOS, a known `runtime_directory_path` also puts the
+/// session's stand-in viewer tool folder
+/// ([`resolve_viewer_tool_directory_path`]) first on the `PATH` in
+/// `environment_variables`, as
+/// [`put_viewer_tool_directory_first_on_path`] states. The same call sets
+/// `BROWSER` to `<viewer tool folder>/xdg-open` when `environment_variables`
+/// holds no `BROWSER`. On Windows, a `runtime_directory_path` changes no
+/// `PATH` and no `BROWSER`.
 ///
 /// The values are fixed at spawn: a client that detaches afterwards leaves the
 /// variable holding the spawn-time id.
@@ -43,7 +46,6 @@ pub(crate) fn add_koshi_environment(
     client_id: Option<ClientId>,
     pane_id: PaneId,
     runtime_directory_path: Option<&Path>,
-    #[cfg_attr(not(unix), allow(unused_variables))] should_add_clipboard_tools: bool,
 ) {
     environment_variables.insert("KOSHI".to_string(), "1".to_string());
     environment_variables.insert("KOSHI_SESSION_ID".to_string(), session_id.to_string());
@@ -59,32 +61,39 @@ pub(crate) fn add_koshi_environment(
         compute_socket_address(runtime_directory_path, session_id),
     );
     #[cfg(unix)]
-    if should_add_clipboard_tools {
-        put_clipboard_tool_directory_first_on_path(
-            environment_variables,
-            &resolve_clipboard_tool_directory_path(runtime_directory_path, session_id),
-        );
+    {
+        let viewer_tool_directory =
+            resolve_viewer_tool_directory_path(runtime_directory_path, session_id);
+        put_viewer_tool_directory_first_on_path(environment_variables, &viewer_tool_directory);
+        if !environment_variables.contains_key("BROWSER") {
+            if let Some(viewer_tool_directory) = viewer_tool_directory.to_str() {
+                environment_variables.insert(
+                    "BROWSER".to_string(),
+                    format!("{viewer_tool_directory}/xdg-open"),
+                );
+            }
+        }
     }
 }
 
-/// Put `clipboard_tool_directory` first on the `PATH` in
+/// Put `viewer_tool_directory` first on the `PATH` in
 /// `environment_variables`: in front of the `PATH` that
 /// `environment_variables` holds, else in front of this process's `PATH`.
 ///
 /// `PATH` stays as it is when that `PATH` is not set, is empty, or is not
-/// UTF-8, and when `clipboard_tool_directory` is not UTF-8 or holds a `:`.
+/// UTF-8, and when `viewer_tool_directory` is not UTF-8 or holds a `:`.
 ///
-/// Example: `/run/koshi/session-<uuid>.clipboard-tools` and the `PATH`
-/// `/usr/bin:/bin` give `/run/koshi/session-<uuid>.clipboard-tools:/usr/bin:/bin`.
+/// Example: `/run/koshi/session-<uuid>.viewer-tools` and the `PATH`
+/// `/usr/bin:/bin` give `/run/koshi/session-<uuid>.viewer-tools:/usr/bin:/bin`.
 #[cfg(unix)]
-fn put_clipboard_tool_directory_first_on_path(
+fn put_viewer_tool_directory_first_on_path(
     environment_variables: &mut BTreeMap<String, String>,
-    clipboard_tool_directory: &Path,
+    viewer_tool_directory: &Path,
 ) {
-    let Some(clipboard_tool_directory) = clipboard_tool_directory.to_str() else {
+    let Some(viewer_tool_directory) = viewer_tool_directory.to_str() else {
         return;
     };
-    if clipboard_tool_directory.contains(':') {
+    if viewer_tool_directory.contains(':') {
         return;
     }
     let base_path = match environment_variables.get("PATH") {
@@ -99,7 +108,7 @@ fn put_clipboard_tool_directory_first_on_path(
     }
     environment_variables.insert(
         "PATH".to_string(),
-        format!("{clipboard_tool_directory}:{base_path}"),
+        format!("{viewer_tool_directory}:{base_path}"),
     );
 }
 

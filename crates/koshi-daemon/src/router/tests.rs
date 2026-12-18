@@ -48,8 +48,8 @@ use koshi_link::remote_client::{self, DIAL_TIMEOUT_DURATION};
 use koshi_test_support::child_exit::wait_until_child_has_exited;
 use koshi_test_support::fixtures::{
     build_accepted_hello_result, build_test_runtime_directory, count_program_runs,
-    spawn_session_listening_before_it_advertises, write_clipboard_tool_directory,
-    write_koshi_0_1_0_window_endpoint_file, write_printing_program, NO_SUCH_PROCESS_ID,
+    spawn_session_listening_before_it_advertises, write_koshi_0_1_0_window_endpoint_file,
+    write_printing_program, write_viewer_tool_directory, NO_SUCH_PROCESS_ID,
 };
 use koshi_test_support::tcp_link::build_tcp_link_halves;
 
@@ -700,7 +700,7 @@ fn removing_a_session_takes_its_resume_program_and_clipboard_tool_files_with_it(
         PAST_RESTART_WINDOW_DURATION,
     );
     let clipboard_tool_directory =
-        write_clipboard_tool_directory(runtime_directory.path(), gone_session_id);
+        write_viewer_tool_directory(runtime_directory.path(), gone_session_id);
 
     let mut session_registry = build_session_registry(&[(gone_session_id, "S-quiet-lake")]);
     assert_eq!(
@@ -745,7 +745,7 @@ fn removing_a_session_that_is_replacing_its_image_leaves_it_and_its_files_alone(
         INSIDE_RESTART_WINDOW_DURATION,
     );
     let clipboard_tool_directory =
-        write_clipboard_tool_directory(runtime_directory.path(), replacing_session_id);
+        write_viewer_tool_directory(runtime_directory.path(), replacing_session_id);
 
     let mut session_registry = build_session_registry(&[(replacing_session_id, "S-quiet-lake")]);
     assert_eq!(

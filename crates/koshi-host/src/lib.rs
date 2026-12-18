@@ -5,12 +5,11 @@
 //! [`host_addresses`] reads the network addresses another machine can connect
 //! to. [`program_path`] reads the path of the koshi program this process runs.
 //! [`detached_process`] sets a command to start a process that outlives this
-//! one. [`clipboard_tool`] names the clipboard tools that koshi stands in for
+//! one. [`viewer_tools`] names the viewer tools that koshi stands in for
 //! inside a pane. On Unix, `execute_permission` asks the kernel whether this
 //! user may run a file. On Windows, `standard_handles` keeps the standard
 //! handles of this process from passing to a child process by inheritance.
 
-pub mod clipboard_tool;
 pub mod detached_process;
 #[cfg(unix)]
 pub mod execute_permission;
@@ -20,3 +19,4 @@ pub mod program_path;
 pub mod socket_table;
 #[cfg(windows)]
 pub mod standard_handles;
+pub mod viewer_tools;

@@ -92,7 +92,7 @@ fn a_pass_sets_each_kept_access_time_and_keeps_every_modification_time() {
         .expect("set the endpoint file's modification time");
     let socket_path = runtime_directory.path().join("session-1.sock");
     let _socket_listener = UnixListener::bind(&socket_path).expect("bind the socket");
-    let clipboard_tool_directory_path = runtime_directory.path().join("session-1.clipboard-tools");
+    let clipboard_tool_directory_path = runtime_directory.path().join("session-1.viewer-tools");
     std::fs::create_dir(&clipboard_tool_directory_path).expect("create the tool folder");
     let tool_link_path = clipboard_tool_directory_path.join("pbcopy");
     std::os::unix::fs::symlink("/nonexistent/koshi", &tool_link_path).expect("create the link");

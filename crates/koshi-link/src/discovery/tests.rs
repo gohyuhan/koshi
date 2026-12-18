@@ -17,7 +17,7 @@ use koshi_ipc::protocol::{ConnectionToken, IpcRequest, IpcRequestKind, IpcResult
 use koshi_ipc::transport::Listener;
 use koshi_test_support::fixtures::{
     build_restarting_refusal, build_test_runtime_directory, close_connection_after_peer_hangs_up,
-    send_ipc_reply, spawn_session_replacing_its_image, write_clipboard_tool_directory,
+    send_ipc_reply, spawn_session_replacing_its_image, write_viewer_tool_directory,
     NO_SUCH_PROCESS_ID,
 };
 
@@ -1310,7 +1310,7 @@ fn a_session_that_is_gone_loses_its_folder_of_stand_in_clipboard_tools() {
         koshi_ipc::endpoint::compute_socket_address(runtime_directory.path(), session_id),
     );
     let clipboard_tool_directory =
-        write_clipboard_tool_directory(runtime_directory.path(), session_id);
+        write_viewer_tool_directory(runtime_directory.path(), session_id);
 
     let discovery = fetch_all_session_overviews(runtime_directory.path(), None);
 
@@ -1339,7 +1339,7 @@ fn a_session_restarting_keeps_its_folder_of_stand_in_clipboard_tools() {
     );
     write_aged_resume_file(runtime_directory.path(), session_id, Duration::ZERO);
     let clipboard_tool_directory =
-        write_clipboard_tool_directory(runtime_directory.path(), session_id);
+        write_viewer_tool_directory(runtime_directory.path(), session_id);
 
     let discovery = fetch_all_session_overviews(runtime_directory.path(), None);
 

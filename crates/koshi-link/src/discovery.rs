@@ -30,8 +30,8 @@ use koshi_core::ids::{ClientId, FloatingPaneId, LayoutAreaId, PaneId, SessionId,
 use koshi_core::redact::redact_command_argv;
 use koshi_core::text::{format_counted_noun, sanitize_reported_text};
 use koshi_ipc::endpoint::{
-    is_refusal_from_live_session, is_replacing_its_image, resolve_clipboard_tool_directory_path,
-    EndpointFile,
+    is_refusal_from_live_session, is_replacing_its_image,
+    resolve_legacy_clipboard_tool_directory_path, resolve_viewer_tool_directory_path, EndpointFile,
 };
 use koshi_ipc::error::IpcError;
 use koshi_ipc::validate::reclaim_stale_socket;
@@ -808,7 +808,11 @@ fn delete_stale_session_files(
         });
     }
     let _ = reclaim_stale_socket(&current_endpoint_file.socket_address);
-    let _ = std::fs::remove_dir_all(resolve_clipboard_tool_directory_path(
+    let _ = std::fs::remove_file(resolve_legacy_clipboard_tool_directory_path(
+        runtime_directory,
+        session_id,
+    ));
+    let _ = std::fs::remove_dir_all(resolve_viewer_tool_directory_path(
         runtime_directory,
         session_id,
     ));

@@ -128,8 +128,8 @@ use koshi_core::ids::SessionId;
 use koshi_core::naming::{generate_name, NameKind};
 use koshi_ipc::endpoint::{
     compute_socket_address, delete_socket_file, is_refusal_from_live_session,
-    is_replacing_its_image, resolve_clipboard_tool_directory_path, resolve_resume_file_path,
-    EndpointFile, ServerProgramFile,
+    is_replacing_its_image, resolve_legacy_clipboard_tool_directory_path, resolve_resume_file_path,
+    resolve_viewer_tool_directory_path, EndpointFile, ServerProgramFile,
 };
 use koshi_ipc::error::{IpcError, RemoteFile};
 use koshi_ipc::forward_stream::{ForwardStreamEngine, ForwardStreamRole};
@@ -6009,7 +6009,8 @@ fn remove_session_from_registry(
 
 /// Drop `session_id` from the list and remove every file it left, with no
 /// check: its program file, its endpoint file, its resume file, its folder of
-/// stand-in clipboard tools with every link in it, and on Unix its socket file
+/// stand-in viewer tools with every link in it, its old-name clipboard link,
+/// and on Unix its socket file
 /// in `runtime_directory`. Those five paths come from the id: an entry that was
 /// never in the list is cleaned the same way.
 ///
@@ -6033,7 +6034,17 @@ fn delete_session_files(
         session_id,
     ));
     let _ = std::fs::remove_file(resolve_resume_file_path(runtime_directory, session_id));
-    let _ = std::fs::remove_dir_all(resolve_clipboard_tool_directory_path(
+    let legacy_clipboard_tool_directory =
+        resolve_legacy_clipboard_tool_directory_path(runtime_directory, session_id);
+    if legacy_clipboard_tool_directory
+        .symlink_metadata()
+        .is_ok_and(|legacy_metadata| legacy_metadata.is_dir())
+    {
+        let _ = std::fs::remove_dir_all(&legacy_clipboard_tool_directory);
+    } else {
+        let _ = std::fs::remove_file(&legacy_clipboard_tool_directory);
+    }
+    let _ = std::fs::remove_dir_all(resolve_viewer_tool_directory_path(
         runtime_directory,
         session_id,
     ));
