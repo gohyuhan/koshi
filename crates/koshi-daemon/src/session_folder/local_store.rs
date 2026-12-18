@@ -66,6 +66,7 @@ pub(crate) struct LocalStore {
 pub(crate) fn is_viewer_own_name(entry_name: &str) -> bool {
     entry_name.starts_with("._")
         || entry_name.eq_ignore_ascii_case(".ds_store")
+        || entry_name.eq_ignore_ascii_case(".metadata_never_index")
         || entry_name.eq_ignore_ascii_case("desktop.ini")
         || entry_name.eq_ignore_ascii_case("thumbs.db")
 }

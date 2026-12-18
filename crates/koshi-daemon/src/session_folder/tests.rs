@@ -2045,3 +2045,111 @@ fn a_mounted_session_folder_reads_a_locally_written_file() {
         .unmount_with_system_command(false)
         .expect("the folder unmounts");
 }
+
+#[test]
+fn viewer_link_target_inside_root_is_kept() {
+    let parent_names = vec!["folder".to_string(), "child".to_string()];
+    let target_names = vec!["..".to_string(), "peer".to_string()];
+    assert_eq!(
+        contained_viewer_link_target_names(&parent_names, &target_names),
+        Some(target_names)
+    );
+}
+
+#[test]
+fn viewer_link_target_above_root_is_refused() {
+    let parent_names = vec!["folder".to_string()];
+    let target_names = vec!["..".to_string(), "..".to_string(), "outside".to_string()];
+    assert_eq!(
+        contained_viewer_link_target_names(&parent_names, &target_names),
+        None
+    );
+}
+
+#[test]
+fn viewer_link_target_with_separator_or_dot_is_refused() {
+    let parent_names = vec!["folder".to_string()];
+    assert_eq!(
+        contained_viewer_link_target_names(&parent_names, &["../peer".to_string()]),
+        None
+    );
+    assert_eq!(
+        contained_viewer_link_target_names(&parent_names, &[".".to_string()]),
+        None
+    );
+}
+
+#[test]
+fn remove_entry_subtree_id_removes_descendant_ids_and_their_verifiers() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    let folder_entry_id = folder
+        .assign_entry_id(ROOT_ENTRY_ID, "folder")
+        .expect("the folder id assigns");
+    let child_entry_id = folder
+        .assign_entry_id(folder_entry_id, "child.txt")
+        .expect("the child id assigns");
+    folder
+        .store_exclusive_create_verifier(folder_entry_id, 76)
+        .expect("the folder verifier stores");
+    folder
+        .store_exclusive_create_verifier(child_entry_id, 77)
+        .expect("the child verifier stores");
+    folder
+        .remove_entry_subtree_id(folder_entry_id)
+        .expect("the subtree removes");
+    assert_eq!(folder.parent_entry_id(child_entry_id), None);
+    assert_eq!(folder.parent_entry_id(folder_entry_id), None);
+    for removed_entry_id in [folder_entry_id, child_entry_id] {
+        assert!(!folder
+            .state_folder_path()
+            .join("nfs-create-verifiers")
+            .join(removed_entry_id.to_string())
+            .exists());
+    }
+}
+
+#[test]
+fn replacing_rename_removes_replaced_exclusive_create_verifier() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    let source_id = folder
+        .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
+        .expect("the source id assigns");
+    let replaced_id = folder
+        .assign_entry_id(ROOT_ENTRY_ID, "destination.txt")
+        .expect("the destination id assigns");
+    let replaced_child_id = folder
+        .assign_entry_id(replaced_id, "stale.txt")
+        .expect("the replaced child id assigns");
+    folder
+        .store_exclusive_create_verifier(replaced_id, 88)
+        .expect("the verifier stores");
+    folder
+        .store_exclusive_create_verifier(replaced_child_id, 89)
+        .expect("the child verifier stores");
+    folder
+        .move_entry_id(
+            source_id,
+            ROOT_ENTRY_ID,
+            "destination.txt",
+            Some(replaced_id),
+        )
+        .expect("the entry moves");
+    assert_eq!(folder.parent_entry_id(replaced_child_id), None);
+    for removed_entry_id in [replaced_id, replaced_child_id] {
+        assert!(!folder
+            .state_folder_path()
+            .join("nfs-create-verifiers")
+            .join(removed_entry_id.to_string())
+            .exists());
+    }
+}

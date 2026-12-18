@@ -534,7 +534,7 @@ impl SharedSessionFolder {
             Err(io_error) if io_error.kind() == io::ErrorKind::NotFound => {}
             Err(io_error) => return Err(SessionFolderError::StateFolder(io_error)),
         }
-        for folder_name in ["cache", "spool", "local-store"] {
+        for folder_name in ["cache", "spool", "local-store", "nfs-create-verifiers"] {
             let folder_path = self.state_folder_path.join(folder_name);
             match std::fs::remove_dir_all(&folder_path) {
                 Ok(()) => {}
@@ -1145,6 +1145,39 @@ impl SessionFolder {
         &self.shared.state_folder_path
     }
 
+    fn exclusive_create_verifier_path(&self, entry_id: u64) -> PathBuf {
+        self.shared
+            .state_folder_path
+            .join("nfs-create-verifiers")
+            .join(entry_id.to_string())
+    }
+
+    /// Store the verifier of an NFS EXCLUSIVE create for `entry_id`.
+    pub fn store_exclusive_create_verifier(
+        &self,
+        entry_id: u64,
+        verifier: u64,
+    ) -> std::io::Result<()> {
+        let verifier_path = self.exclusive_create_verifier_path(entry_id);
+        if let Some(verifier_directory) = verifier_path.parent() {
+            std::fs::create_dir_all(verifier_directory)?;
+        }
+        std::fs::write(verifier_path, verifier.to_be_bytes())
+    }
+
+    /// Whether `verifier` is the stored EXCLUSIVE create verifier of `entry_id`.
+    pub fn exclusive_create_verifier_matches(&self, entry_id: u64, verifier: u64) -> bool {
+        match std::fs::read(self.exclusive_create_verifier_path(entry_id)) {
+            Ok(bytes) => bytes.len() == 8 && bytes == verifier.to_be_bytes(),
+            Err(_) => false,
+        }
+    }
+
+    /// Remove the stored EXCLUSIVE create verifier of `entry_id`.
+    pub fn remove_exclusive_create_verifier(&self, entry_id: u64) {
+        let _ = std::fs::remove_file(self.exclusive_create_verifier_path(entry_id));
+    }
+
     /// Return the known id of the entry `path_names` names, without a desk call.
     pub fn known_entry_id_for_path(&self, path_names: &[String]) -> Option<u64> {
         let id_table = lock(&self.shared.id_table);
@@ -1376,7 +1409,19 @@ impl SessionFolder {
                 &path_names,
                 call_start + UNREACHABLE_READ_WAIT_DURATION,
             ) {
-                Ok(link_target_names) => return Ok(link_target_names),
+                Ok(Some(link_target_names)) => {
+                    let link_parent_names = &path_names[..path_names.len().saturating_sub(1)];
+                    return match contained_viewer_link_target_names(
+                        link_parent_names,
+                        &link_target_names,
+                    ) {
+                        Some(contained_names) => Ok(Some(contained_names)),
+                        None => Err(SessionFolderError::Refused(
+                            FileServiceRefusal::LinkTargetNotContained,
+                        )),
+                    };
+                }
+                Ok(None) => return Ok(None),
                 Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
                     return Err(SessionFolderError::Refused(FileServiceRefusal::NotFound));
                 }
@@ -1761,7 +1806,7 @@ impl SessionFolder {
                 .local_store
                 .remove(&path_names)
                 .map_err(local_store_error_to_session)?;
-            self.remove_entry_id(entry_id)?;
+            self.remove_entry_subtree_id(entry_id)?;
             lock(&self.shared.kept_entries).remove_entry(&path_names);
             return Ok(());
         }
@@ -2320,30 +2365,17 @@ impl SessionFolder {
         }
     }
 
-    /// Remove `entry_id` from the id table and persist the leave line.
-    fn remove_entry_id(&self, entry_id: u64) -> Result<(), SessionFolderError> {
-        self.check_id_state()?;
-        let mut writer = lock(&self.shared.id_append_lock);
-        let changed = lock(&self.shared.id_table).remove_entry_id(entry_id);
-        if !changed {
-            return Err(SessionFolderError::StaleEntryId);
-        }
-        self.persist_pending_id_lines_locked(&mut writer)
-    }
-
-    /// Remove `entry_id` and every descendant from the id table and
-    /// persist the leave lines.
+    /// Remove `entry_id` and every descendant from the id table, delete
+    /// their exclusive-create verifiers, and persist the leave lines.
     fn remove_entry_subtree_id(&self, entry_id: u64) -> Result<(), SessionFolderError> {
         self.check_id_state()?;
         let mut writer = lock(&self.shared.id_append_lock);
-        {
-            let mut table = lock(&self.shared.id_table);
-            for descendant_entry_id in table.descendant_entry_ids(entry_id) {
-                table.remove_entry_id(descendant_entry_id);
-            }
-            if !table.remove_entry_id(entry_id) {
-                return Err(SessionFolderError::StaleEntryId);
-            }
+        let removed_entry_ids = lock(&self.shared.id_table).remove_entry_subtree(entry_id);
+        if removed_entry_ids.is_empty() {
+            return Err(SessionFolderError::StaleEntryId);
+        }
+        for removed_entry_id in removed_entry_ids {
+            self.remove_exclusive_create_verifier(removed_entry_id);
         }
         self.persist_pending_id_lines_locked(&mut writer)
     }
@@ -2403,7 +2435,8 @@ impl SessionFolder {
         )
     }
 
-    /// Move `entry_id` in the id table, dropping a replaced id, and persist
+    /// Move `entry_id` in the id table, remove a replaced id with its
+    /// descendants, delete their exclusive-create verifiers, and persist
     /// the lines.
     fn move_entry_id(
         &self,
@@ -2414,19 +2447,25 @@ impl SessionFolder {
     ) -> Result<(), SessionFolderError> {
         self.check_id_state()?;
         let mut writer = lock(&self.shared.id_append_lock);
-        {
+        let removed_entry_ids = {
             let mut table = lock(&self.shared.id_table);
             if table.find_entry_id(new_parent_entry_id, new_entry_name) == Some(entry_id) {
                 return Ok(());
             }
-            if let Some(replaced) = replaced_entry_id {
-                if replaced != entry_id {
-                    table.remove_entry_id(replaced);
-                }
-            }
-            if !table.move_entry_id(entry_id, new_parent_entry_id, new_entry_name) {
+            let mut removed_entry_ids = match replaced_entry_id {
+                Some(replaced) if replaced != entry_id => table.remove_entry_subtree(replaced),
+                _ => Vec::new(),
+            };
+            let Some(standing_replaced_entry_ids) =
+                table.move_entry_id(entry_id, new_parent_entry_id, new_entry_name)
+            else {
                 return Err(SessionFolderError::StaleEntryId);
-            }
+            };
+            removed_entry_ids.extend(standing_replaced_entry_ids);
+            removed_entry_ids
+        };
+        for removed_entry_id in removed_entry_ids {
+            self.remove_exclusive_create_verifier(removed_entry_id);
         }
         self.persist_pending_id_lines_locked(&mut writer)
     }
@@ -3942,4 +3981,30 @@ impl ComparingRangeWriter<'_> {
             Err(call_error) => Err(call_error),
         }
     }
+}
+
+fn contained_viewer_link_target_names(
+    parent_path_names: &[String],
+    target_names: &[String],
+) -> Option<Vec<String>> {
+    let mut depth = parent_path_names.len() as i64;
+    for name in target_names {
+        if name.is_empty()
+            || name == "."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return None;
+        }
+        if name == ".." {
+            depth -= 1;
+            if depth < 0 {
+                return None;
+            }
+        } else {
+            depth += 1;
+        }
+    }
+    Some(target_names.to_vec())
 }

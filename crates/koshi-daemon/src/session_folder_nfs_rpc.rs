@@ -1,0 +1,1641 @@
+//! NFSv3 protocol encoding, decoding, and call handling for a session folder.
+//!
+//! The macOS mount code in `session_folder_nfs` serves these replies over TCP.
+
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use koshi_ipc::file_service::{
+    CreatedLinkTarget, FileEntryKind, FileServiceAttributes, FileServiceRefusal,
+};
+
+use crate::session_folder::{SessionFolder, SessionFolderError, ROOT_ENTRY_ID};
+
+const RPC_VERSION: u32 = 2;
+const NFS_PROGRAM: u32 = 100_003;
+const MOUNT_PROGRAM: u32 = 100_005;
+const PORTMAP_PROGRAM: u32 = 100_000;
+const NFS_VERSION: u32 = 3;
+const MOUNT_VERSION: u32 = 3;
+const PORTMAP_VERSION: u32 = 2;
+
+const NFS3_OK: u32 = 0;
+const NFS3ERR_PERM: u32 = 1;
+const NFS3ERR_NOENT: u32 = 2;
+const NFS3ERR_IO: u32 = 5;
+const NFS3ERR_ACCES: u32 = 13;
+const NFS3ERR_EXIST: u32 = 17;
+const NFS3ERR_XDEV: u32 = 18;
+const NFS3ERR_NOTDIR: u32 = 20;
+const NFS3ERR_INVAL: u32 = 22;
+const NFS3ERR_NOSPC: u32 = 28;
+const NFS3ERR_ROFS: u32 = 30;
+const NFS3ERR_NAMETOOLONG: u32 = 63;
+const NFS3ERR_NOTEMPTY: u32 = 66;
+const NFS3ERR_STALE: u32 = 70;
+const NFS3ERR_ISDIR: u32 = 21;
+const NFS3ERR_NOT_SYNC: u32 = 10002;
+const NFS3ERR_NOTSUPP: u32 = 10004;
+
+pub(crate) const MAX_RECORD_BYTE_COUNT: usize = 4 * 1024 * 1024;
+const FILE_HANDLE_BYTES: usize = 8;
+const FSINFO_MAX_TRANSFER_BYTE_COUNT: u32 = 65536;
+const REPLAY_MARK_LIFETIME: Duration = Duration::from_secs(2);
+const MAX_REPLAY_MARK_COUNT: usize = 1024;
+
+pub(crate) struct SharedServer {
+    pub(crate) folder: Arc<SessionFolder>,
+    pub(crate) port: u32,
+    pub(crate) write_verifier: u64,
+    replay_marks: Mutex<Vec<StoredReplayMark>>,
+}
+
+impl SharedServer {
+    pub(crate) fn new(folder: Arc<SessionFolder>, port: u32, write_verifier: u64) -> Self {
+        Self {
+            folder,
+            port,
+            write_verifier,
+            replay_marks: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+struct StoredReplayMark {
+    mark: ReplayMark,
+    added_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReplayMark {
+    SetattrSize {
+        entry_id: u64,
+        size: u64,
+    },
+    SetattrTimes {
+        entry_id: u64,
+        atime: Option<(u32, u32)>,
+        mtime: Option<(u32, u32)>,
+    },
+    SetattrMode {
+        entry_id: u64,
+        mode: u32,
+    },
+    Create {
+        parent_entry_id: u64,
+        entry_name: String,
+    },
+    Delete {
+        parent_entry_id: u64,
+        entry_name: String,
+    },
+}
+
+fn prune_expired_replay_marks(marks: &mut Vec<StoredReplayMark>) {
+    let now = Instant::now();
+    marks.retain(|stored| now.duration_since(stored.added_at) < REPLAY_MARK_LIFETIME);
+}
+
+pub(crate) fn take_replay_mark(
+    shared: &SharedServer,
+    matches: impl Fn(&ReplayMark) -> bool,
+) -> bool {
+    let mut marks = shared
+        .replay_marks
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner());
+    prune_expired_replay_marks(&mut marks);
+    if let Some(mark_index) = marks.iter().position(|stored| matches(&stored.mark)) {
+        marks.remove(mark_index);
+        return true;
+    }
+    false
+}
+
+pub(crate) fn add_replay_mark(shared: &SharedServer, mark: ReplayMark) {
+    let mut marks = shared
+        .replay_marks
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner());
+    prune_expired_replay_marks(&mut marks);
+    if let Some(mark_index) = marks.iter().position(|stored| stored.mark == mark) {
+        marks.remove(mark_index);
+    }
+    while marks.len() >= MAX_REPLAY_MARK_COUNT {
+        marks.remove(0);
+    }
+    marks.push(StoredReplayMark {
+        mark,
+        added_at: Instant::now(),
+    });
+}
+
+pub(crate) fn remove_replay_mark(shared: &SharedServer, mark: &ReplayMark) {
+    let mut marks = shared
+        .replay_marks
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner());
+    prune_expired_replay_marks(&mut marks);
+    marks.retain(|stored| &stored.mark != mark);
+}
+
+pub(crate) fn nfs_time_pair(modified_time_unix_ns: u64) -> (u32, u32) {
+    let seconds = u32::try_from(modified_time_unix_ns / 1_000_000_000).unwrap_or(u32::MAX);
+    let nanoseconds = (modified_time_unix_ns % 1_000_000_000) as u32;
+    (seconds, nanoseconds)
+}
+
+pub(crate) fn load_or_create_write_verifier(state_folder_path: &Path) -> u64 {
+    let verifier_path = state_folder_path.join("nfs-write-verifier");
+    if let Ok(bytes) = fs::read(&verifier_path) {
+        if bytes.len() == 8 {
+            let mut verifier_bytes = [0u8; 8];
+            verifier_bytes.copy_from_slice(&bytes);
+            return u64::from_be_bytes(verifier_bytes);
+        }
+    }
+    let mut verifier_bytes = [0u8; 8];
+    if getrandom::fill(&mut verifier_bytes).is_err() {
+        return 0;
+    }
+    if fs::write(&verifier_path, verifier_bytes).is_err() {
+        return 0;
+    }
+    u64::from_be_bytes(verifier_bytes)
+}
+
+pub(crate) fn handle_rpc_record(record_bytes: &[u8], shared: &SharedServer) -> Option<Vec<u8>> {
+    let mut reader = XdrReader::new(record_bytes);
+    let transaction_id = reader.read_u32().ok()?;
+    let message_type = reader.read_u32().ok()?;
+    if message_type != 0 {
+        return None;
+    }
+    let rpc_version = reader.read_u32().ok()?;
+    let program = reader.read_u32().ok()?;
+    let version = reader.read_u32().ok()?;
+    let procedure = reader.read_u32().ok()?;
+    let caller_user_id = read_auth_user_id(&mut reader)?;
+    skip_auth(&mut reader).ok()?;
+    if rpc_version != RPC_VERSION {
+        return Some(encode_reply_error(transaction_id, 1));
+    }
+    let account_user_id = current_user_id();
+    if caller_user_id != account_user_id {
+        return Some(encode_reply_auth_error(transaction_id));
+    }
+    let expected_version = match program {
+        NFS_PROGRAM => NFS_VERSION,
+        MOUNT_PROGRAM => MOUNT_VERSION,
+        PORTMAP_PROGRAM => PORTMAP_VERSION,
+        _ => {
+            return Some(encode_program_unavailable(transaction_id));
+        }
+    };
+    if version != expected_version {
+        return Some(encode_program_mismatch(
+            transaction_id,
+            expected_version,
+            expected_version,
+        ));
+    }
+    let result_bytes = match program {
+        NFS_PROGRAM => handle_nfs_call(procedure, &mut reader, shared),
+        MOUNT_PROGRAM => handle_mount_call(procedure, &mut reader, shared),
+        PORTMAP_PROGRAM => handle_portmap_call(procedure, &mut reader, shared),
+        _ => return Some(encode_program_unavailable(transaction_id)),
+    };
+    match result_bytes {
+        Some(result_bytes) => Some(encode_success_reply(transaction_id, &result_bytes)),
+        None => Some(encode_reply_garbage_args(transaction_id)),
+    }
+}
+
+fn read_auth_user_id(reader: &mut XdrReader) -> Option<u32> {
+    let flavor = reader.read_u32().ok()?;
+    if flavor != 1 {
+        return None;
+    }
+    let body_bytes = reader.read_opaque().ok()?;
+    let mut body_reader = XdrReader::new(&body_bytes);
+    body_reader.read_u32().ok()?;
+    let _machine_name = body_reader.read_string().ok()?;
+    body_reader.read_u32().ok()
+}
+
+fn encode_reply_auth_error(transaction_id: u32) -> Vec<u8> {
+    let mut writer = XdrWriter::new();
+    writer.write_u32(transaction_id);
+    writer.write_u32(1);
+    writer.write_u32(1);
+    writer.write_u32(1);
+    writer.into_bytes()
+}
+
+fn skip_auth(reader: &mut XdrReader) -> Result<(), ()> {
+    let _flavor = reader.read_u32().map_err(|_| ())?;
+    let body_byte_count = reader.read_u32().map_err(|_| ())? as usize;
+    reader.skip_padded(body_byte_count).map_err(|_| ())
+}
+
+fn encode_reply_error(transaction_id: u32, reply_stat: u32) -> Vec<u8> {
+    let mut writer = XdrWriter::new();
+    writer.write_u32(transaction_id);
+    writer.write_u32(1);
+    writer.write_u32(reply_stat);
+    writer.into_bytes()
+}
+
+fn encode_program_unavailable(transaction_id: u32) -> Vec<u8> {
+    encode_accepted_reply(transaction_id, 1)
+}
+
+fn encode_program_mismatch(transaction_id: u32, low: u32, high: u32) -> Vec<u8> {
+    let mut writer = XdrWriter::new();
+    writer.write_u32(transaction_id);
+    writer.write_u32(1);
+    writer.write_u32(0);
+    writer.write_u32(0);
+    writer.write_u32(0);
+    writer.write_u32(2);
+    writer.write_u32(low);
+    writer.write_u32(high);
+    writer.into_bytes()
+}
+
+fn encode_reply_garbage_args(transaction_id: u32) -> Vec<u8> {
+    encode_accepted_reply(transaction_id, 4)
+}
+
+fn encode_accepted_reply(transaction_id: u32, accept_stat: u32) -> Vec<u8> {
+    let mut writer = XdrWriter::new();
+    writer.write_u32(transaction_id);
+    writer.write_u32(1);
+    writer.write_u32(0);
+    writer.write_u32(0);
+    writer.write_u32(0);
+    writer.write_u32(accept_stat);
+    writer.into_bytes()
+}
+
+fn encode_success_reply(transaction_id: u32, result_bytes: &[u8]) -> Vec<u8> {
+    let mut writer = XdrWriter::new();
+    writer.write_u32(transaction_id);
+    writer.write_u32(1);
+    writer.write_u32(0);
+    writer.write_u32(0);
+    writer.write_u32(0);
+    writer.write_u32(0);
+    writer.bytes.extend_from_slice(result_bytes);
+    writer.into_bytes()
+}
+
+fn handle_portmap_call(
+    procedure: u32,
+    reader: &mut XdrReader,
+    shared: &SharedServer,
+) -> Option<Vec<u8>> {
+    match procedure {
+        0 => Some(Vec::new()),
+        1 | 2 => {
+            let _mapping = reader.read_u32().ok()?;
+            let _port = reader.read_u32().ok()?;
+            let mut writer = XdrWriter::new();
+            writer.write_bool(true);
+            Some(writer.into_bytes())
+        }
+        3 => {
+            let program = reader.read_u32().ok()?;
+            let version = reader.read_u32().ok()?;
+            let protocol = reader.read_u32().ok()?;
+            let _port = reader.read_u32().ok()?;
+            let is_served_service = (program == NFS_PROGRAM || program == MOUNT_PROGRAM)
+                && version == 3
+                && protocol == 6;
+            let mut writer = XdrWriter::new();
+            writer.write_u32(if is_served_service { shared.port } else { 0 });
+            Some(writer.into_bytes())
+        }
+        4 => {
+            let mut writer = XdrWriter::new();
+            writer.write_bool(false);
+            Some(writer.into_bytes())
+        }
+        _ => None,
+    }
+}
+
+fn handle_mount_call(
+    procedure: u32,
+    reader: &mut XdrReader,
+    shared: &SharedServer,
+) -> Option<Vec<u8>> {
+    match procedure {
+        0 => Some(Vec::new()),
+        1 => {
+            let path = reader.read_string().ok()?;
+            let mut writer = XdrWriter::new();
+            if path != "/" {
+                writer.write_u32(NFS3ERR_NOENT);
+                return Some(writer.into_bytes());
+            }
+            writer.write_u32(NFS3_OK);
+            writer.write_fh(ROOT_ENTRY_ID);
+            writer.write_u32(1);
+            writer.write_u32(1);
+            let _ = shared;
+            Some(writer.into_bytes())
+        }
+        2 => {
+            let mut writer = XdrWriter::new();
+            writer.write_bool(false);
+            Some(writer.into_bytes())
+        }
+        3 => {
+            let _path = reader.read_string().ok()?;
+            Some(Vec::new())
+        }
+        4 => Some(Vec::new()),
+        5 => {
+            let mut writer = XdrWriter::new();
+            writer.write_bool(true);
+            writer.write_string("/");
+            writer.write_bool(false);
+            writer.write_bool(false);
+            Some(writer.into_bytes())
+        }
+        _ => None,
+    }
+}
+
+fn handle_nfs_call(
+    procedure: u32,
+    reader: &mut XdrReader,
+    shared: &SharedServer,
+) -> Option<Vec<u8>> {
+    let folder = &shared.folder;
+    match procedure {
+        0 => Some(Vec::new()),
+        1 => {
+            let entry_id = reader.read_fh().ok()?;
+            let mut writer = XdrWriter::new();
+            match read_attributes(folder, entry_id) {
+                Ok(attributes) => {
+                    writer.write_u32(NFS3_OK);
+                    writer.write_fattr3(entry_id, &attributes);
+                }
+                Err(status) => writer.write_u32(status),
+            }
+            Some(writer.into_bytes())
+        }
+        2 => {
+            let entry_id = reader.read_fh().ok()?;
+            let sattr = reader.read_sattr3().ok()?;
+            let has_guard = reader.read_bool().ok()?;
+            let guard_time = if has_guard {
+                Some((reader.read_u32().ok()?, reader.read_u32().ok()?))
+            } else {
+                None
+            };
+            let mut writer = XdrWriter::new();
+            let before_attributes = match read_attributes(folder, entry_id) {
+                Ok(attributes) => attributes,
+                Err(status) => {
+                    writer.write_u32(status);
+                    writer.write_wcc(None, None);
+                    return Some(writer.into_bytes());
+                }
+            };
+            if let Some(guard_time) = guard_time {
+                let current_time = nfs_time_pair(before_attributes.modified_time_unix_ns);
+                if current_time != guard_time {
+                    writer.write_u32(NFS3ERR_NOT_SYNC);
+                    writer.write_wcc(Some(&before_attributes), None);
+                    return Some(writer.into_bytes());
+                }
+            }
+            if sattr.sets_unsupported_attribute() {
+                writer.write_u32(NFS3ERR_NOTSUPP);
+                writer.write_wcc(Some(&before_attributes), None);
+                return Some(writer.into_bytes());
+            }
+            if let Some(new_mode) = sattr.mode {
+                let is_replayed = take_replay_mark(shared, |mark| {
+                    *mark
+                        == ReplayMark::SetattrMode {
+                            entry_id,
+                            mode: new_mode,
+                        }
+                });
+                if !is_replayed {
+                    writer.write_u32(NFS3ERR_NOTSUPP);
+                    writer.write_wcc(Some(&before_attributes), None);
+                    return Some(writer.into_bytes());
+                }
+            }
+            let has_time_change =
+                sattr.atime != TimeSetting::DontChange || sattr.mtime != TimeSetting::DontChange;
+            if has_time_change {
+                let atime_pair = match sattr.atime {
+                    TimeSetting::ClientTime(pair) => Some(pair),
+                    _ => None,
+                };
+                let mtime_pair = match sattr.mtime {
+                    TimeSetting::ClientTime(pair) => Some(pair),
+                    _ => None,
+                };
+                let can_replay = !matches!(sattr.atime, TimeSetting::ServerTime)
+                    && !matches!(sattr.mtime, TimeSetting::ServerTime);
+                let is_replayed = can_replay
+                    && take_replay_mark(shared, |mark| {
+                        *mark
+                            == ReplayMark::SetattrTimes {
+                                entry_id,
+                                atime: atime_pair,
+                                mtime: mtime_pair,
+                            }
+                    });
+                if !is_replayed {
+                    writer.write_u32(NFS3ERR_NOTSUPP);
+                    writer.write_wcc(Some(&before_attributes), None);
+                    return Some(writer.into_bytes());
+                }
+            }
+            if let Some(new_size) = sattr.size {
+                let is_replayed = take_replay_mark(shared, |mark| {
+                    *mark
+                        == ReplayMark::SetattrSize {
+                            entry_id,
+                            size: new_size,
+                        }
+                });
+                if !is_replayed {
+                    if let Err(error) = folder.truncate_file(entry_id, new_size) {
+                        writer.write_u32(session_folder_error_status(&error));
+                        writer.write_wcc(Some(&before_attributes), None);
+                        return Some(writer.into_bytes());
+                    }
+                }
+            }
+            match read_attributes(folder, entry_id) {
+                Ok(attributes) => {
+                    writer.write_u32(NFS3_OK);
+                    writer.write_wcc(Some(&before_attributes), Some((entry_id, &attributes)));
+                }
+                Err(status) => {
+                    writer.write_u32(status);
+                    writer.write_wcc(Some(&before_attributes), None);
+                }
+            }
+            Some(writer.into_bytes())
+        }
+        3 => {
+            let parent_entry_id = reader.read_fh().ok()?;
+            let entry_name = reader.read_string().ok()?;
+            let mut writer = XdrWriter::new();
+            let lookup_result = lookup_child(folder, parent_entry_id, &entry_name);
+            match lookup_result {
+                Ok(found) => {
+                    writer.write_u32(NFS3_OK);
+                    writer.write_fh(found.entry_id);
+                    writer.write_post_op_attr(found.entry_id, Some(&found.attributes));
+                    writer.write_post_op_attr_for_entry(folder, parent_entry_id);
+                }
+                Err(status) => {
+                    writer.write_u32(status);
+                    writer.write_post_op_attr_for_entry(folder, parent_entry_id);
+                }
+            }
+            Some(writer.into_bytes())
+        }
+        4 => {
+            let entry_id = reader.read_fh().ok()?;
+            let requested_access = reader.read_u32().ok()?;
+            let mut writer = XdrWriter::new();
+            match read_attributes(folder, entry_id) {
+                Ok(attributes) => {
+                    let allowed = allowed_access_bits(&attributes);
+                    writer.write_u32(NFS3_OK);
+                    writer.write_post_op_attr(entry_id, Some(&attributes));
+                    writer.write_u32(requested_access & allowed);
+                }
+                Err(status) => {
+                    writer.write_u32(status);
+                    writer.write_post_op_attr_for_entry(folder, entry_id);
+                }
+            }
+            Some(writer.into_bytes())
+        }
+        5 => {
+            let entry_id = reader.read_fh().ok()?;
+            let mut writer = XdrWriter::new();
+            let attributes = match read_attributes(folder, entry_id) {
+                Ok(attributes) => attributes,
+                Err(status) => {
+                    writer.write_u32(status);
+                    writer.write_post_op_attr_for_entry(folder, entry_id);
+                    return Some(writer.into_bytes());
+                }
+            };
+            let target_names = match folder.read_link(entry_id) {
+                Ok(Some(target_names)) => target_names,
+                Ok(None) => {
+                    writer.write_u32(NFS3ERR_INVAL);
+                    writer.write_post_op_attr(entry_id, Some(&attributes));
+                    return Some(writer.into_bytes());
+                }
+                Err(error) => {
+                    writer.write_u32(session_folder_error_status(&error));
+                    writer.write_post_op_attr(entry_id, Some(&attributes));
+                    return Some(writer.into_bytes());
+                }
+            };
+            let target_text = if target_names.is_empty() {
+                ".".to_string()
+            } else {
+                target_names.join("/")
+            };
+            writer.write_u32(NFS3_OK);
+            writer.write_post_op_attr(entry_id, Some(&attributes));
+            writer.write_string(&target_text);
+            Some(writer.into_bytes())
+        }
+        6 => {
+            let entry_id = reader.read_fh().ok()?;
+            let offset = reader.read_u64().ok()?;
+            let requested_byte_count =
+                u64::from(reader.read_u32().ok()?).min(u64::from(FSINFO_MAX_TRANSFER_BYTE_COUNT));
+            let mut writer = XdrWriter::new();
+            let attributes = match read_attributes(folder, entry_id) {
+                Ok(attributes) => attributes,
+                Err(status) => {
+                    writer.write_u32(status);
+                    writer.write_post_op_attr_for_entry(folder, entry_id);
+                    return Some(writer.into_bytes());
+                }
+            };
+            let mut output_bytes = Vec::new();
+            match folder.read_file_range(entry_id, offset, requested_byte_count, &mut output_bytes)
+            {
+                Ok(()) => {
+                    let eof = offset.saturating_add(output_bytes.len() as u64)
+                        >= attributes.file_length_bytes;
+                    writer.write_u32(NFS3_OK);
+                    writer.write_post_op_attr(entry_id, Some(&attributes));
+                    writer.write_u32(output_bytes.len() as u32);
+                    writer.write_bool(eof);
+                    writer.write_opaque(&output_bytes);
+                }
+                Err(error) => {
+                    writer.write_u32(session_folder_error_status(&error));
+                    writer.write_post_op_attr(entry_id, Some(&attributes));
+                }
+            }
+            Some(writer.into_bytes())
+        }
+        7 => {
+            let entry_id = reader.read_fh().ok()?;
+            let offset = reader.read_u64().ok()?;
+            let _requested_byte_count = reader.read_u32().ok()?;
+            let stable_how = reader.read_u32().ok()?;
+            let data_bytes = reader.read_opaque().ok()?;
+            let mut writer = XdrWriter::new();
+            let before_attributes = read_attributes(folder, entry_id).ok();
+            if stable_how > 2 {
+                writer.write_u32(NFS3ERR_INVAL);
+                writer.write_wcc(before_attributes.as_ref(), None);
+                return Some(writer.into_bytes());
+            }
+            match folder.write_file_range(entry_id, offset, &data_bytes) {
+                Ok(()) => {
+                    let committed_level = if stable_how == 0 { 0 } else { stable_how };
+                    if stable_how != 0 {
+                        if let Err(error) = folder.sync_file(entry_id) {
+                            writer.write_u32(session_folder_error_status(&error));
+                            writer.write_wcc(before_attributes.as_ref(), None);
+                            return Some(writer.into_bytes());
+                        }
+                    }
+                    let after_attributes = read_attributes(folder, entry_id).ok();
+                    writer.write_u32(NFS3_OK);
+                    writer.write_wcc(
+                        before_attributes.as_ref(),
+                        after_attributes
+                            .as_ref()
+                            .map(|attributes| (entry_id, attributes)),
+                    );
+                    writer.write_u32(data_bytes.len() as u32);
+                    writer.write_u32(committed_level);
+                    writer.write_u64(shared.write_verifier);
+                }
+                Err(error) => {
+                    let status = session_folder_error_status(&error);
+                    writer.write_u32(status);
+                    writer.write_wcc(before_attributes.as_ref(), None);
+                }
+            }
+            Some(writer.into_bytes())
+        }
+        8 => {
+            let parent_entry_id = reader.read_fh().ok()?;
+            let entry_name = reader.read_string().ok()?;
+            let create_how = reader.read_u32().ok()?;
+            let mut exclusive_verifier = None;
+            let sattr = match create_how {
+                0 | 1 => reader.read_sattr3().ok()?,
+                2 => {
+                    exclusive_verifier = Some(reader.read_u64().ok()?);
+                    Sattr3::default()
+                }
+                _ => return None,
+            };
+            let unix_mode = sattr.mode.unwrap_or(0o644);
+            let mut writer = XdrWriter::new();
+            let parent_before = read_attributes(folder, parent_entry_id).ok();
+            let is_replayed = take_replay_mark(shared, |mark| {
+                *mark
+                    == ReplayMark::Create {
+                        parent_entry_id,
+                        entry_name: entry_name.clone(),
+                    }
+            });
+            if is_replayed {
+                match lookup_child(folder, parent_entry_id, &entry_name) {
+                    Ok(found) => write_create_success(
+                        &mut writer,
+                        folder,
+                        parent_entry_id,
+                        parent_before.as_ref(),
+                        found.entry_id,
+                        &found.attributes,
+                    ),
+                    Err(status) => {
+                        write_create_failure(&mut writer, status, parent_before.as_ref())
+                    }
+                }
+                return Some(writer.into_bytes());
+            }
+            let existing = lookup_child(folder, parent_entry_id, &entry_name);
+            let mut reused_entry = None;
+            match create_how {
+                0 => match existing {
+                    Ok(found) => {
+                        if found.attributes.entry_kind == FileEntryKind::Directory {
+                            write_create_failure(
+                                &mut writer,
+                                NFS3ERR_ISDIR,
+                                parent_before.as_ref(),
+                            );
+                            return Some(writer.into_bytes());
+                        }
+                        if found.attributes.entry_kind != FileEntryKind::RegularFile {
+                            write_create_failure(
+                                &mut writer,
+                                NFS3ERR_EXIST,
+                                parent_before.as_ref(),
+                            );
+                            return Some(writer.into_bytes());
+                        }
+                        reused_entry = Some(found);
+                    }
+                    Err(NFS3ERR_NOENT) => {}
+                    Err(status) => {
+                        write_create_failure(&mut writer, status, parent_before.as_ref());
+                        return Some(writer.into_bytes());
+                    }
+                },
+                1 => match existing {
+                    Ok(_) => {
+                        write_create_failure(&mut writer, NFS3ERR_EXIST, parent_before.as_ref());
+                        return Some(writer.into_bytes());
+                    }
+                    Err(NFS3ERR_NOENT) => {}
+                    Err(status) => {
+                        write_create_failure(&mut writer, status, parent_before.as_ref());
+                        return Some(writer.into_bytes());
+                    }
+                },
+                2 => match existing {
+                    Ok(found) => {
+                        let verifier = exclusive_verifier.unwrap_or(0);
+                        let is_same_create = found.attributes.entry_kind
+                            == FileEntryKind::RegularFile
+                            && folder.exclusive_create_verifier_matches(found.entry_id, verifier);
+                        if !is_same_create {
+                            write_create_failure(
+                                &mut writer,
+                                NFS3ERR_EXIST,
+                                parent_before.as_ref(),
+                            );
+                            return Some(writer.into_bytes());
+                        }
+                        reused_entry = Some(found);
+                    }
+                    Err(NFS3ERR_NOENT) => {}
+                    Err(status) => {
+                        write_create_failure(&mut writer, status, parent_before.as_ref());
+                        return Some(writer.into_bytes());
+                    }
+                },
+                _ => return None,
+            }
+            if let Some(found) = reused_entry {
+                if create_how == 0 {
+                    if let Some(new_size) = sattr.size {
+                        if let Err(error) = folder.truncate_file(found.entry_id, new_size) {
+                            write_create_failure(
+                                &mut writer,
+                                session_folder_error_status(&error),
+                                parent_before.as_ref(),
+                            );
+                            return Some(writer.into_bytes());
+                        }
+                    }
+                }
+                let child_attributes =
+                    read_attributes(folder, found.entry_id).unwrap_or(found.attributes);
+                write_create_success(
+                    &mut writer,
+                    folder,
+                    parent_entry_id,
+                    parent_before.as_ref(),
+                    found.entry_id,
+                    &child_attributes,
+                );
+                return Some(writer.into_bytes());
+            }
+            let create_result = folder.create_file(parent_entry_id, &entry_name, unix_mode);
+            match create_result {
+                Ok(found) => {
+                    if create_how == 2 {
+                        let verifier = exclusive_verifier.unwrap_or(0);
+                        if folder
+                            .store_exclusive_create_verifier(found.entry_id, verifier)
+                            .is_err()
+                        {
+                            write_create_failure(&mut writer, NFS3ERR_IO, parent_before.as_ref());
+                            return Some(writer.into_bytes());
+                        }
+                    }
+                    if let Some(new_size) = sattr.size {
+                        if let Err(error) = folder.truncate_file(found.entry_id, new_size) {
+                            write_create_failure(
+                                &mut writer,
+                                session_folder_error_status(&error),
+                                parent_before.as_ref(),
+                            );
+                            return Some(writer.into_bytes());
+                        }
+                    }
+                    let child_attributes =
+                        read_attributes(folder, found.entry_id).unwrap_or(found.attributes);
+                    write_create_success(
+                        &mut writer,
+                        folder,
+                        parent_entry_id,
+                        parent_before.as_ref(),
+                        found.entry_id,
+                        &child_attributes,
+                    );
+                }
+                Err(error) => {
+                    write_create_failure(
+                        &mut writer,
+                        session_folder_error_status(&error),
+                        parent_before.as_ref(),
+                    );
+                }
+            }
+            Some(writer.into_bytes())
+        }
+        9 => {
+            let parent_entry_id = reader.read_fh().ok()?;
+            let entry_name = reader.read_string().ok()?;
+            let sattr = reader.read_sattr3().ok()?;
+            let unix_mode = sattr.mode.unwrap_or(0o755);
+            let mut writer = XdrWriter::new();
+            let parent_before = read_attributes(folder, parent_entry_id).ok();
+            let is_replayed = take_replay_mark(shared, |mark| {
+                *mark
+                    == ReplayMark::Create {
+                        parent_entry_id,
+                        entry_name: entry_name.clone(),
+                    }
+            });
+            if is_replayed {
+                match lookup_child(folder, parent_entry_id, &entry_name) {
+                    Ok(found) => write_create_success(
+                        &mut writer,
+                        folder,
+                        parent_entry_id,
+                        parent_before.as_ref(),
+                        found.entry_id,
+                        &found.attributes,
+                    ),
+                    Err(status) => {
+                        write_create_failure(&mut writer, status, parent_before.as_ref())
+                    }
+                }
+                return Some(writer.into_bytes());
+            }
+            let create_result = folder.create_folder(parent_entry_id, &entry_name, unix_mode);
+            match create_result {
+                Ok(found) => write_create_success(
+                    &mut writer,
+                    folder,
+                    parent_entry_id,
+                    parent_before.as_ref(),
+                    found.entry_id,
+                    &found.attributes,
+                ),
+                Err(error) => write_create_failure(
+                    &mut writer,
+                    session_folder_error_status(&error),
+                    parent_before.as_ref(),
+                ),
+            }
+            Some(writer.into_bytes())
+        }
+        10 => {
+            let parent_entry_id = reader.read_fh().ok()?;
+            let entry_name = reader.read_string().ok()?;
+            let _sattr = reader.read_sattr3().ok()?;
+            let target_text = reader.read_string().ok()?;
+            let link_target = if let Some(absolute_target) = target_text.strip_prefix('/') {
+                CreatedLinkTarget::SessionMachinePath {
+                    path_names: split_link_names(absolute_target),
+                }
+            } else {
+                CreatedLinkTarget::Relative {
+                    target_names: split_link_names(&target_text),
+                }
+            };
+            let mut writer = XdrWriter::new();
+            let parent_before = read_attributes(folder, parent_entry_id).ok();
+            let is_replayed = take_replay_mark(shared, |mark| {
+                *mark
+                    == ReplayMark::Create {
+                        parent_entry_id,
+                        entry_name: entry_name.clone(),
+                    }
+            });
+            if is_replayed {
+                match lookup_child(folder, parent_entry_id, &entry_name) {
+                    Ok(found) => write_create_success(
+                        &mut writer,
+                        folder,
+                        parent_entry_id,
+                        parent_before.as_ref(),
+                        found.entry_id,
+                        &found.attributes,
+                    ),
+                    Err(status) => {
+                        write_create_failure(&mut writer, status, parent_before.as_ref())
+                    }
+                }
+                return Some(writer.into_bytes());
+            }
+            let create_result = folder.create_link(parent_entry_id, &entry_name, &link_target);
+            match create_result {
+                Ok(found) => write_create_success(
+                    &mut writer,
+                    folder,
+                    parent_entry_id,
+                    parent_before.as_ref(),
+                    found.entry_id,
+                    &found.attributes,
+                ),
+                Err(error) => write_create_failure(
+                    &mut writer,
+                    session_folder_error_status(&error),
+                    parent_before.as_ref(),
+                ),
+            }
+            Some(writer.into_bytes())
+        }
+        12 | 13 => {
+            let parent_entry_id = reader.read_fh().ok()?;
+            let entry_name = reader.read_string().ok()?;
+            let mut writer = XdrWriter::new();
+            let before_attributes = read_attributes(folder, parent_entry_id).ok();
+            let is_replayed = take_replay_mark(shared, |mark| {
+                *mark
+                    == ReplayMark::Delete {
+                        parent_entry_id,
+                        entry_name: entry_name.clone(),
+                    }
+            });
+            if is_replayed {
+                let after_attributes = read_attributes(folder, parent_entry_id).ok();
+                writer.write_u32(NFS3_OK);
+                writer.write_wcc(
+                    before_attributes.as_ref(),
+                    after_attributes
+                        .as_ref()
+                        .map(|attributes| (parent_entry_id, attributes)),
+                );
+                return Some(writer.into_bytes());
+            }
+            let child = lookup_child(folder, parent_entry_id, &entry_name);
+            match child {
+                Ok(found) => match folder.delete_entry(found.entry_id) {
+                    Ok(()) => {
+                        let after_attributes = read_attributes(folder, parent_entry_id).ok();
+                        writer.write_u32(NFS3_OK);
+                        writer.write_wcc(
+                            before_attributes.as_ref(),
+                            after_attributes
+                                .as_ref()
+                                .map(|attributes| (parent_entry_id, attributes)),
+                        );
+                    }
+                    Err(error) => {
+                        writer.write_u32(session_folder_error_status(&error));
+                        writer.write_wcc(before_attributes.as_ref(), None);
+                    }
+                },
+                Err(status) => {
+                    writer.write_u32(status);
+                    writer.write_wcc(before_attributes.as_ref(), None);
+                }
+            }
+            Some(writer.into_bytes())
+        }
+        14 => {
+            let old_parent_entry_id = reader.read_fh().ok()?;
+            let old_entry_name = reader.read_string().ok()?;
+            let new_parent_entry_id = reader.read_fh().ok()?;
+            let new_entry_name = reader.read_string().ok()?;
+            let mut writer = XdrWriter::new();
+            let old_before = read_attributes(folder, old_parent_entry_id).ok();
+            let new_before = read_attributes(folder, new_parent_entry_id).ok();
+            match lookup_child(folder, old_parent_entry_id, &old_entry_name) {
+                Ok(found) => {
+                    match folder.rename_entry(found.entry_id, new_parent_entry_id, &new_entry_name)
+                    {
+                        Ok(_) => {
+                            let old_after = read_attributes(folder, old_parent_entry_id).ok();
+                            let new_after = read_attributes(folder, new_parent_entry_id).ok();
+                            writer.write_u32(NFS3_OK);
+                            writer.write_wcc(
+                                old_before.as_ref(),
+                                old_after
+                                    .as_ref()
+                                    .map(|attributes| (old_parent_entry_id, attributes)),
+                            );
+                            writer.write_wcc(
+                                new_before.as_ref(),
+                                new_after
+                                    .as_ref()
+                                    .map(|attributes| (new_parent_entry_id, attributes)),
+                            );
+                        }
+                        Err(error) => {
+                            writer.write_u32(session_folder_error_status(&error));
+                            writer.write_wcc(old_before.as_ref(), None);
+                            writer.write_wcc(new_before.as_ref(), None);
+                        }
+                    }
+                }
+                Err(status) => {
+                    writer.write_u32(status);
+                    writer.write_wcc(old_before.as_ref(), None);
+                    writer.write_wcc(new_before.as_ref(), None);
+                }
+            }
+            Some(writer.into_bytes())
+        }
+        15 => {
+            let file_entry_id = reader.read_fh().ok()?;
+            let parent_entry_id = reader.read_fh().ok()?;
+            let _entry_name = reader.read_string().ok()?;
+            let mut writer = XdrWriter::new();
+            let file_attributes = read_attributes(folder, file_entry_id).ok();
+            let parent_before = read_attributes(folder, parent_entry_id).ok();
+            writer.write_u32(NFS3ERR_NOTSUPP);
+            writer.write_post_op_attr(file_entry_id, file_attributes.as_ref());
+            writer.write_wcc(parent_before.as_ref(), None);
+            Some(writer.into_bytes())
+        }
+        16 | 17 => {
+            let folder_entry_id = reader.read_fh().ok()?;
+            let cookie = reader.read_u64().ok()?;
+            let _cookieverifier = reader.read_u64().ok()?;
+            let count = reader.read_u32().ok()? as usize;
+            let is_plus = procedure == 17;
+            let mut writer = XdrWriter::new();
+            let folder_attributes = match read_attributes(folder, folder_entry_id) {
+                Ok(attributes) => attributes,
+                Err(status) => {
+                    writer.write_u32(status);
+                    writer.write_post_op_attr_for_entry(folder, folder_entry_id);
+                    return Some(writer.into_bytes());
+                }
+            };
+            let listing = match folder.list_folder(folder_entry_id) {
+                Ok(listing) => listing,
+                Err(error) => {
+                    writer.write_u32(session_folder_error_status(&error));
+                    writer.write_post_op_attr(folder_entry_id, Some(&folder_attributes));
+                    return Some(writer.into_bytes());
+                }
+            };
+            let entry_names: Vec<String> = listing
+                .entries
+                .iter()
+                .map(|entry| entry.entry_name.clone())
+                .collect();
+            let entry_ids = match folder.assign_listed_entry_ids(folder_entry_id, &entry_names) {
+                Ok(entry_ids) => entry_ids,
+                Err(error) => {
+                    writer.write_u32(session_folder_error_status(&error));
+                    writer.write_post_op_attr(folder_entry_id, Some(&folder_attributes));
+                    return Some(writer.into_bytes());
+                }
+            };
+            let mut directory_entries: Vec<(u64, String, FileServiceAttributes)> = listing
+                .entries
+                .into_iter()
+                .zip(entry_ids)
+                .map(|(entry, entry_id)| (entry_id, entry.entry_name, entry.attributes))
+                .collect();
+            directory_entries.sort_by_key(|(entry_id, _, _)| *entry_id);
+            writer.write_u32(NFS3_OK);
+            writer.write_post_op_attr(folder_entry_id, Some(&folder_attributes));
+            writer.write_u64(0);
+            let mut used_bytes = 0usize;
+            let mut wrote_entry = false;
+            let mut is_eof = true;
+            for (entry_id, entry_name, attributes) in directory_entries {
+                if entry_id <= cookie {
+                    continue;
+                }
+                let entry_byte_count =
+                    24 + padded_length(entry_name.len()) + if is_plus { 24 + 128 } else { 0 };
+                if wrote_entry && used_bytes + entry_byte_count > count {
+                    is_eof = false;
+                    break;
+                }
+                used_bytes += entry_byte_count;
+                wrote_entry = true;
+                writer.write_bool(true);
+                writer.write_u64(entry_id);
+                writer.write_string(&entry_name);
+                writer.write_u64(entry_id);
+                if is_plus {
+                    writer.write_post_op_attr(entry_id, Some(&attributes));
+                    writer.write_post_op_fh(Some(entry_id));
+                }
+            }
+            writer.write_bool(false);
+            writer.write_bool(is_eof);
+            Some(writer.into_bytes())
+        }
+        18 => {
+            let entry_id = reader.read_fh().ok()?;
+            let mut writer = XdrWriter::new();
+            match read_attributes(folder, entry_id) {
+                Ok(attributes) => {
+                    let (total_bytes, free_bytes, available_bytes) =
+                        folder_space(folder.state_folder_path());
+                    writer.write_u32(NFS3_OK);
+                    writer.write_post_op_attr(entry_id, Some(&attributes));
+                    writer.write_u64(total_bytes);
+                    writer.write_u64(free_bytes);
+                    writer.write_u64(available_bytes);
+                    writer.write_u64(1_000_000);
+                    writer.write_u64(1_000_000);
+                    writer.write_u64(1_000_000);
+                    writer.write_u32(0);
+                }
+                Err(status) => {
+                    writer.write_u32(status);
+                    writer.write_post_op_attr_for_entry(folder, entry_id);
+                }
+            }
+            Some(writer.into_bytes())
+        }
+        19 => {
+            let entry_id = reader.read_fh().ok()?;
+            let mut writer = XdrWriter::new();
+            match read_attributes(folder, entry_id) {
+                Ok(attributes) => {
+                    writer.write_u32(NFS3_OK);
+                    writer.write_post_op_attr(entry_id, Some(&attributes));
+                    writer.write_u32(FSINFO_MAX_TRANSFER_BYTE_COUNT);
+                    writer.write_u32(FSINFO_MAX_TRANSFER_BYTE_COUNT);
+                    writer.write_u32(4096);
+                    writer.write_u32(FSINFO_MAX_TRANSFER_BYTE_COUNT);
+                    writer.write_u32(FSINFO_MAX_TRANSFER_BYTE_COUNT);
+                    writer.write_u32(4096);
+                    writer.write_u32(8192);
+                    writer.write_u64(i64::MAX as u64);
+                    writer.write_u32(1);
+                    writer.write_u32(0);
+                    writer.write_u32(0x0002 | 0x0008);
+                }
+                Err(status) => {
+                    writer.write_u32(status);
+                    writer.write_post_op_attr_for_entry(folder, entry_id);
+                }
+            }
+            Some(writer.into_bytes())
+        }
+        20 => {
+            let entry_id = reader.read_fh().ok()?;
+            let mut writer = XdrWriter::new();
+            match read_attributes(folder, entry_id) {
+                Ok(attributes) => {
+                    writer.write_u32(NFS3_OK);
+                    writer.write_post_op_attr(entry_id, Some(&attributes));
+                    writer.write_u32(1);
+                    writer.write_u32(255);
+                    writer.write_bool(true);
+                    writer.write_bool(false);
+                    writer.write_bool(false);
+                    writer.write_bool(true);
+                }
+                Err(status) => {
+                    writer.write_u32(status);
+                    writer.write_post_op_attr_for_entry(folder, entry_id);
+                }
+            }
+            Some(writer.into_bytes())
+        }
+        21 => {
+            let entry_id = reader.read_fh().ok()?;
+            let _offset = reader.read_u64().ok()?;
+            let _count = reader.read_u32().ok()?;
+            let mut writer = XdrWriter::new();
+            match folder.sync_file(entry_id) {
+                Ok(()) => match read_attributes(folder, entry_id) {
+                    Ok(attributes) => {
+                        writer.write_u32(NFS3_OK);
+                        writer.write_wcc(None, Some((entry_id, &attributes)));
+                        writer.write_u64(shared.write_verifier);
+                    }
+                    Err(status) => {
+                        writer.write_u32(status);
+                        writer.write_wcc(None, None);
+                    }
+                },
+                Err(error) => {
+                    writer.write_u32(session_folder_error_status(&error));
+                    writer.write_wcc(None, None);
+                }
+            }
+            Some(writer.into_bytes())
+        }
+        _ => None,
+    }
+}
+
+fn write_create_success(
+    writer: &mut XdrWriter,
+    folder: &SessionFolder,
+    parent_entry_id: u64,
+    parent_before: Option<&FileServiceAttributes>,
+    entry_id: u64,
+    child_attributes: &FileServiceAttributes,
+) {
+    let parent_after = read_attributes(folder, parent_entry_id).ok();
+    writer.write_u32(NFS3_OK);
+    writer.write_post_op_fh(Some(entry_id));
+    writer.write_post_op_attr(entry_id, Some(child_attributes));
+    writer.write_wcc(
+        parent_before,
+        parent_after
+            .as_ref()
+            .map(|attributes| (parent_entry_id, attributes)),
+    );
+}
+
+fn write_create_failure(
+    writer: &mut XdrWriter,
+    status: u32,
+    parent_before: Option<&FileServiceAttributes>,
+) {
+    writer.write_u32(status);
+    writer.write_wcc(parent_before, None);
+}
+
+fn read_attributes(folder: &SessionFolder, entry_id: u64) -> Result<FileServiceAttributes, u32> {
+    folder
+        .read_entry_attributes(entry_id)
+        .map_err(|error| session_folder_error_status(&error))
+}
+
+fn lookup_child(
+    folder: &SessionFolder,
+    parent_entry_id: u64,
+    entry_name: &str,
+) -> Result<crate::session_folder::FoundEntry, u32> {
+    if entry_name.is_empty() || entry_name.contains('/') || entry_name.contains('\0') {
+        return Err(NFS3ERR_INVAL);
+    }
+    if entry_name.len() > 255 {
+        return Err(NFS3ERR_NAMETOOLONG);
+    }
+    if entry_name == "." {
+        let attributes = read_attributes(folder, parent_entry_id)?;
+        return Ok(crate::session_folder::FoundEntry {
+            entry_id: parent_entry_id,
+            attributes,
+        });
+    }
+    if entry_name == ".." {
+        let parent_id = folder
+            .parent_entry_id(parent_entry_id)
+            .unwrap_or(ROOT_ENTRY_ID);
+        let attributes = read_attributes(folder, parent_id)?;
+        return Ok(crate::session_folder::FoundEntry {
+            entry_id: parent_id,
+            attributes,
+        });
+    }
+    folder
+        .lookup_entry(parent_entry_id, entry_name)
+        .map_err(|error| session_folder_error_status(&error))
+}
+
+fn session_folder_error_status(error: &SessionFolderError) -> u32 {
+    match error {
+        SessionFolderError::Refused(refusal) => refusal_status(refusal),
+        SessionFolderError::StaleEntryId => NFS3ERR_STALE,
+        SessionFolderError::NoCertificateFingerprint
+        | SessionFolderError::UnknownStateFormat { .. }
+        | SessionFolderError::StateFolder(_)
+        | SessionFolderError::MalformedAnswer { .. }
+        | SessionFolderError::OutboxEntryNotFound
+        | SessionFolderError::OutboxEntrySending
+        | SessionFolderError::LocalFileNotFound => NFS3ERR_IO,
+        SessionFolderError::Unreachable => NFS3ERR_IO,
+        SessionFolderError::GrantRefused { .. } => NFS3ERR_ACCES,
+        SessionFolderError::NoSpaceOnViewerDisk => NFS3ERR_NOSPC,
+    }
+}
+
+fn refusal_status(refusal: &FileServiceRefusal) -> u32 {
+    match refusal {
+        FileServiceRefusal::InvalidName => NFS3ERR_INVAL,
+        FileServiceRefusal::NotFound => NFS3ERR_NOENT,
+        FileServiceRefusal::NotFolder => NFS3ERR_NOTDIR,
+        FileServiceRefusal::NotRegularFile => NFS3ERR_INVAL,
+        FileServiceRefusal::NotLink => NFS3ERR_INVAL,
+        FileServiceRefusal::Changed => NFS3ERR_STALE,
+        FileServiceRefusal::Exists => NFS3ERR_EXIST,
+        FileServiceRefusal::NotEmpty => NFS3ERR_NOTEMPTY,
+        FileServiceRefusal::CrossDevice => NFS3ERR_XDEV,
+        FileServiceRefusal::RenameUnsupportedByFileSystem => NFS3ERR_NOTSUPP,
+        FileServiceRefusal::NotWritable { reason } => match reason {
+            koshi_ipc::file_service::NotWritableReason::NoWriteAccess => NFS3ERR_ACCES,
+            koshi_ipc::file_service::NotWritableReason::ReadOnlyFileSystem => NFS3ERR_ROFS,
+            koshi_ipc::file_service::NotWritableReason::NoSpace => NFS3ERR_NOSPC,
+            koshi_ipc::file_service::NotWritableReason::HeldOpenByAnotherProgram => NFS3ERR_PERM,
+            koshi_ipc::file_service::NotWritableReason::RestorePending => NFS3ERR_PERM,
+        },
+        FileServiceRefusal::InvalidWrittenRanges => NFS3ERR_INVAL,
+        FileServiceRefusal::LinkTargetNotContained => NFS3ERR_INVAL,
+        FileServiceRefusal::PermissionDenied => NFS3ERR_PERM,
+        FileServiceRefusal::IoError { .. } => NFS3ERR_IO,
+    }
+}
+
+fn allowed_access_bits(attributes: &FileServiceAttributes) -> u32 {
+    let mut allowed = 1 | 4 | 8 | 16;
+    if attributes.entry_kind == FileEntryKind::Directory {
+        allowed |= 2;
+    }
+    if attributes.unix_mode & 0o111 != 0 || attributes.entry_kind == FileEntryKind::Directory {
+        allowed |= 32;
+    }
+    allowed
+}
+
+fn split_link_names(target_text: &str) -> Vec<String> {
+    if target_text.is_empty() {
+        return Vec::new();
+    }
+    target_text
+        .split('/')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn current_user_id() -> u32 {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+fn current_user_group_id() -> u32 {
+    #[cfg(unix)]
+    {
+        // SAFETY: getegid has no preconditions.
+        unsafe { libc::getegid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+fn convert_block_count_to_u64<BlockCount: Into<u64>>(block_count: BlockCount) -> u64 {
+    block_count.into()
+}
+
+fn folder_space(path: &Path) -> (u64, u64, u64) {
+    #[cfg(unix)]
+    {
+        let path_bytes = match std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+            Ok(bytes) => bytes,
+            Err(_) => return (0, 0, 0),
+        };
+        let mut statistics = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: path_bytes and statistics point to valid values for this call.
+        let status = unsafe { libc::statvfs(path_bytes.as_ptr(), statistics.as_mut_ptr()) };
+        if status != 0 {
+            return (0, 0, 0);
+        }
+        // SAFETY: statvfs returned success and initialized statistics.
+        let statistics = unsafe { statistics.assume_init() };
+        let block_size = statistics.f_frsize;
+        let total_blocks = convert_block_count_to_u64(statistics.f_blocks);
+        let free_blocks = convert_block_count_to_u64(statistics.f_bfree);
+        let available_blocks = convert_block_count_to_u64(statistics.f_bavail);
+        (
+            total_blocks.saturating_mul(block_size),
+            free_blocks.saturating_mul(block_size),
+            available_blocks.saturating_mul(block_size),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        (0, 0, 0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TimeSetting {
+    #[default]
+    DontChange,
+    ServerTime,
+    ClientTime((u32, u32)),
+}
+
+#[derive(Debug, Clone, Default)]
+struct Sattr3 {
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    size: Option<u64>,
+    atime: TimeSetting,
+    mtime: TimeSetting,
+}
+
+impl Sattr3 {
+    fn sets_unsupported_attribute(&self) -> bool {
+        self.uid.is_some() || self.gid.is_some()
+    }
+}
+
+fn padded_length(byte_count: usize) -> usize {
+    (byte_count + 3) & !3
+}
+
+struct XdrReader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> XdrReader<'a> {
+    fn new(bytes: &'a [u8]) -> XdrReader<'a> {
+        XdrReader { bytes, position: 0 }
+    }
+
+    fn read_u32(&mut self) -> Result<u32, ()> {
+        let slice = self.take(4)?;
+        Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, ()> {
+        let high = self.read_u32()? as u64;
+        let low = self.read_u32()? as u64;
+        Ok((high << 32) | low)
+    }
+
+    fn read_bool(&mut self) -> Result<bool, ()> {
+        Ok(self.read_u32()? != 0)
+    }
+
+    fn take(&mut self, byte_count: usize) -> Result<&'a [u8], ()> {
+        let end_position = self.position.checked_add(byte_count).ok_or(())?;
+        if end_position > self.bytes.len() {
+            return Err(());
+        }
+        let slice = &self.bytes[self.position..end_position];
+        self.position = end_position;
+        Ok(slice)
+    }
+
+    fn skip_padded(&mut self, byte_count: usize) -> Result<(), ()> {
+        let padded_byte_count = padded_length(byte_count);
+        self.take(padded_byte_count).map(|_| ())
+    }
+
+    fn read_opaque(&mut self) -> Result<Vec<u8>, ()> {
+        let byte_count = self.read_u32()? as usize;
+        let slice = self.take(byte_count)?;
+        let padding_byte_count = padded_length(byte_count) - byte_count;
+        self.take(padding_byte_count)?;
+        Ok(slice.to_vec())
+    }
+
+    fn read_string(&mut self) -> Result<String, ()> {
+        let bytes = self.read_opaque()?;
+        String::from_utf8(bytes).map_err(|_| ())
+    }
+
+    fn read_fh(&mut self) -> Result<u64, ()> {
+        let handle_bytes = self.read_opaque()?;
+        if handle_bytes.len() != FILE_HANDLE_BYTES {
+            return Err(());
+        }
+        let mut handle_id_bytes = [0u8; 8];
+        handle_id_bytes.copy_from_slice(&handle_bytes);
+        Ok(u64::from_be_bytes(handle_id_bytes))
+    }
+
+    fn read_sattr3(&mut self) -> Result<Sattr3, ()> {
+        let mut sattr = Sattr3::default();
+        if self.read_bool()? {
+            sattr.mode = Some(self.read_u32()? & 0o7777);
+        }
+        if self.read_bool()? {
+            sattr.uid = Some(self.read_u32()?);
+        }
+        if self.read_bool()? {
+            sattr.gid = Some(self.read_u32()?);
+        }
+        if self.read_bool()? {
+            sattr.size = Some(self.read_u64()?);
+        }
+        sattr.atime = self.read_time_setting()?;
+        sattr.mtime = self.read_time_setting()?;
+        Ok(sattr)
+    }
+
+    fn read_time_setting(&mut self) -> Result<TimeSetting, ()> {
+        match self.read_u32()? {
+            0 => Ok(TimeSetting::DontChange),
+            1 => Ok(TimeSetting::ServerTime),
+            2 => {
+                let seconds = self.read_u32()?;
+                let nanoseconds = self.read_u32()?;
+                Ok(TimeSetting::ClientTime((seconds, nanoseconds)))
+            }
+            _ => Err(()),
+        }
+    }
+}
+
+struct XdrWriter {
+    bytes: Vec<u8>,
+}
+
+impl XdrWriter {
+    fn new() -> XdrWriter {
+        XdrWriter { bytes: Vec::new() }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    fn write_u32(&mut self, encoded_number: u32) {
+        self.bytes.extend_from_slice(&encoded_number.to_be_bytes());
+    }
+
+    fn write_u64(&mut self, encoded_number: u64) {
+        self.bytes.extend_from_slice(&encoded_number.to_be_bytes());
+    }
+
+    fn write_bool(&mut self, encoded_flag: bool) {
+        self.write_u32(u32::from(encoded_flag));
+    }
+
+    fn write_opaque(&mut self, opaque_bytes: &[u8]) {
+        self.write_u32(opaque_bytes.len() as u32);
+        self.bytes.extend_from_slice(opaque_bytes);
+        let padding_byte_count = padded_length(opaque_bytes.len()) - opaque_bytes.len();
+        self.bytes
+            .extend(std::iter::repeat_n(0u8, padding_byte_count));
+    }
+
+    fn write_string(&mut self, string_text: &str) {
+        self.write_opaque(string_text.as_bytes());
+    }
+
+    fn write_fh(&mut self, entry_id: u64) {
+        self.write_opaque(&entry_id.to_be_bytes());
+    }
+
+    fn write_post_op_fh(&mut self, entry_id: Option<u64>) {
+        match entry_id {
+            Some(entry_id) => {
+                self.write_bool(true);
+                self.write_fh(entry_id);
+            }
+            None => self.write_bool(false),
+        }
+    }
+
+    fn write_post_op_attr(&mut self, entry_id: u64, attributes: Option<&FileServiceAttributes>) {
+        match attributes {
+            Some(attributes) => {
+                self.write_bool(true);
+                self.write_fattr3(entry_id, attributes);
+            }
+            None => self.write_bool(false),
+        }
+    }
+
+    fn write_fattr3(&mut self, entry_id: u64, attributes: &FileServiceAttributes) {
+        let (file_type, mode_type_bits) = match attributes.entry_kind {
+            FileEntryKind::RegularFile => (1u32, 0o100000),
+            FileEntryKind::Directory => (2, 0o040000),
+            FileEntryKind::SymbolicLink => (5, 0o120000),
+            FileEntryKind::Socket => (6, 0o140000),
+            FileEntryKind::Fifo => (7, 0o010000),
+            FileEntryKind::Device | FileEntryKind::Other => (3, 0o020000),
+        };
+        let uid = current_user_id();
+        let gid = current_user_group_id();
+        let modified_seconds = attributes.modified_time_unix_ns / 1_000_000_000;
+        let modified_nanoseconds = attributes.modified_time_unix_ns % 1_000_000_000;
+        self.write_u32(file_type);
+        self.write_u32(mode_type_bits | (attributes.unix_mode & 0o7777));
+        self.write_u32(1);
+        self.write_u32(uid);
+        self.write_u32(gid);
+        self.write_u64(attributes.file_length_bytes);
+        self.write_u64(attributes.file_length_bytes);
+        self.write_u32(0);
+        self.write_u32(0);
+        self.write_u64(0);
+        self.write_u64(entry_id);
+        self.write_u32(modified_seconds as u32);
+        self.write_u32(modified_nanoseconds as u32);
+        self.write_u32(modified_seconds as u32);
+        self.write_u32(modified_nanoseconds as u32);
+        self.write_u32(modified_seconds as u32);
+        self.write_u32(modified_nanoseconds as u32);
+    }
+
+    fn write_post_op_attr_for_entry(&mut self, folder: &SessionFolder, entry_id: u64) {
+        match read_attributes(folder, entry_id) {
+            Ok(attributes) => self.write_post_op_attr(entry_id, Some(&attributes)),
+            Err(_) => self.write_post_op_attr(entry_id, None),
+        }
+    }
+
+    fn write_wcc(
+        &mut self,
+        before: Option<&FileServiceAttributes>,
+        after: Option<(u64, &FileServiceAttributes)>,
+    ) {
+        match before {
+            Some(attributes) => {
+                self.write_bool(true);
+                self.write_u64(attributes.file_length_bytes);
+                let (modified_seconds, modified_nanoseconds) =
+                    nfs_time_pair(attributes.modified_time_unix_ns);
+                self.write_u32(modified_seconds);
+                self.write_u32(modified_nanoseconds);
+                self.write_u32(modified_seconds);
+                self.write_u32(modified_nanoseconds);
+            }
+            None => self.write_bool(false),
+        }
+        match after {
+            Some((entry_id, attributes)) => {
+                self.write_bool(true);
+                self.write_fattr3(entry_id, attributes);
+            }
+            None => self.write_bool(false),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

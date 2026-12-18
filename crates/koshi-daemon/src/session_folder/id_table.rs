@@ -331,7 +331,9 @@ impl IdTable {
         self.next_use_stamp += 1;
     }
 
-    /// Remove one record and its index entries. Returns the removed
+    /// Remove one record, its name index entry, its use stamp, and its
+    /// place in its parent's child set. A parent child set left empty is
+    /// removed. The record's own child set stays. Returns the removed
     /// record.
     fn remove_record(&mut self, entry_id: u64) -> Option<IdRecord> {
         let record = self.record_by_entry_id.remove(&entry_id)?;
@@ -342,8 +344,11 @@ impl IdTable {
             .get_mut(&record.parent_entry_id)
         {
             child_entry_ids.remove(&entry_id);
+            if child_entry_ids.is_empty() {
+                self.child_entry_ids_by_parent_entry_id
+                    .remove(&record.parent_entry_id);
+            }
         }
-        self.child_entry_ids_by_parent_entry_id.remove(&entry_id);
         if let Some(previous_stamp) = self.use_stamp_by_entry_id.remove(&entry_id) {
             self.entry_id_by_use_stamp.remove(&previous_stamp);
         }
@@ -480,38 +485,43 @@ impl IdTable {
         entry_id
     }
 
-    /// Remove `entry_id` from the table and queue its leave line.
-    pub(crate) fn remove_entry_id(&mut self, entry_id: u64) -> bool {
-        if entry_id == ROOT_ENTRY_ID || self.remove_record(entry_id).is_none() {
-            return false;
+    /// Remove `entry_id` and every descendant id from the table and
+    /// queue a leave line for each. Returns the removed ids: the
+    /// descendants, then `entry_id`. Empty when `entry_id` is the root
+    /// or the table holds no such id.
+    pub(crate) fn remove_entry_subtree(&mut self, entry_id: u64) -> Vec<u64> {
+        if entry_id == ROOT_ENTRY_ID || !self.record_by_entry_id.contains_key(&entry_id) {
+            return Vec::new();
         }
-        let leave_line = LeaveLine {
-            left_entry_id: entry_id,
-        };
-        self.pending_append_lines.push(format!(
-            "{}\n",
-            serde_json::to_string(&leave_line).unwrap_or_default()
-        ));
-        true
+        let mut removed_entry_ids = self.descendant_entry_ids(entry_id);
+        removed_entry_ids.push(entry_id);
+        for removed_entry_id in &removed_entry_ids {
+            self.remove_record(*removed_entry_id);
+            let leave_line = LeaveLine {
+                left_entry_id: *removed_entry_id,
+            };
+            self.pending_append_lines.push(format!(
+                "{}\n",
+                serde_json::to_string(&leave_line).unwrap_or_default()
+            ));
+        }
+        removed_entry_ids
     }
 
-    /// Move `entry_id` under `new_parent_entry_id` with `new_entry_name`,
-    /// replacing the record already there. Returns `true` when the record
-    /// exists.
+    /// Move `entry_id` and its descendants under `new_parent_entry_id`
+    /// with `new_entry_name`. A different id at that name is removed with
+    /// its descendants. Returns the removed ids, or `None` when
+    /// `entry_id` is the root or the table holds no such id.
     pub(crate) fn move_entry_id(
         &mut self,
         entry_id: u64,
         new_parent_entry_id: u64,
         new_entry_name: &str,
-    ) -> bool {
+    ) -> Option<Vec<u64>> {
         if entry_id == ROOT_ENTRY_ID || !self.record_by_entry_id.contains_key(&entry_id) {
-            return false;
+            return None;
         }
-        if let Some(replaced_id) = self.find_entry_id(new_parent_entry_id, new_entry_name) {
-            if replaced_id != entry_id {
-                self.remove_entry_id(replaced_id);
-            }
-        }
+        let standing_entry_id = self.find_entry_id(new_parent_entry_id, new_entry_name);
         self.remove_record(entry_id);
         let leave_line = LeaveLine {
             left_entry_id: entry_id,
@@ -520,15 +530,13 @@ impl IdTable {
             "{}\n",
             serde_json::to_string(&leave_line).unwrap_or_default()
         ));
+        let replaced_entry_ids = match standing_entry_id {
+            Some(replaced_entry_id) if replaced_entry_id != entry_id => {
+                self.remove_entry_subtree(replaced_entry_id)
+            }
+            _ => Vec::new(),
+        };
         self.insert_record(entry_id, new_parent_entry_id, new_entry_name);
-        let child_ids: Vec<u64> = self
-            .record_by_entry_id
-            .iter()
-            .filter(|(_, record)| record.parent_entry_id == entry_id)
-            .map(|(child_id, _)| *child_id)
-            .collect();
-        self.child_entry_ids_by_parent_entry_id
-            .insert(entry_id, child_ids.into_iter().collect());
         let assign_line = AssignLine {
             entry_id,
             parent_entry_id: new_parent_entry_id,
@@ -539,7 +547,7 @@ impl IdTable {
             serde_json::to_string(&assign_line).unwrap_or_default()
         ));
         self.touch_entry(entry_id);
-        true
+        Some(replaced_entry_ids)
     }
 
     /// The leaf (never the root) with the smallest use stamp:

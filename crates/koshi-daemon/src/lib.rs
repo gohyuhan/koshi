@@ -60,7 +60,19 @@ pub mod session_folder;
 /// The Linux FUSE file system over one session folder.
 #[cfg(target_os = "linux")]
 pub mod session_folder_fuse;
-#[cfg(target_os = "linux")]
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod session_folder_mount;
+/// The koshi session folder mounts in the text of the macOS mount table.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod session_folder_mount_table;
+/// The macOS NFSv3 file system over one session folder.
+#[cfg(target_os = "macos")]
+pub mod session_folder_nfs;
+/// The NFSv3 protocol over one session folder.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod session_folder_nfs_rpc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod session_folder_service;
 
 /// The per-session server process: one session's panes and PTYs, served

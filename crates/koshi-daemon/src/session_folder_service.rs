@@ -1,13 +1,13 @@
 //! The router's session folder mounts.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::mpsc::Sender;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use koshi_ipc::router::RouterResult;
 
 /// One mounted session folder carried to the next router process.
@@ -33,24 +33,24 @@ struct MountedFolderRecord {
     server_identity: String,
     server_address: String,
     saved_server_name: Option<String>,
-    mounted_folder: crate::session_folder_fuse::MountedSessionFolder,
+    mounted_folder: crate::session_folder_mount::MountedSessionFolder,
 }
 
 /// The router's session folder service.
 #[derive(Default)]
 pub struct SessionFolderService {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     mounted_folder_by_mount_key: std::collections::HashMap<String, MountedFolderRecord>,
     /// Requests waiting for a folder open in progress, by mount name.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     open_waiters_by_server_name: std::collections::HashMap<String, Vec<Sender<RouterResult>>>,
     /// Close requests waiting for a folder open in progress, by mount name.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     close_waiters_by_server_name: std::collections::HashMap<String, Vec<Sender<RouterResult>>>,
 }
 
 /// What opening a saved server's session folder does next.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub enum FolderOpenPlan {
     /// The folder is already mounted at this path.
     AlreadyMounted(PathBuf),
@@ -59,7 +59,7 @@ pub enum FolderOpenPlan {
 }
 
 /// The inputs one worker thread needs to mount a saved server's folder.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct PreparedFolderMount {
     /// The folder name under `~/koshi`.
     pub mount_key: String,
@@ -74,7 +74,7 @@ pub struct PreparedFolderMount {
 
 impl SessionFolderService {
     /// Decide how opening `server_reference`'s folder proceeds.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn plan_open_folder(
         &self,
         data_directory: &Path,
@@ -103,8 +103,8 @@ impl SessionFolderService {
                     mounted_folder_record.mounted_folder.mount_path.clone(),
                 ));
             }
-            if !crate::session_folder_fuse::has_fusermount3() {
-                return Err(missing_fusermount3_message(&mount_key));
+            if !crate::session_folder_mount::has_mount_tool() {
+                return Err(missing_mount_tool_message(&mount_key));
             }
             let idle_minutes =
                 saved_server_idle_minutes(config_directory, server_reference, &saved_server);
@@ -118,11 +118,11 @@ impl SessionFolderService {
     }
 
     /// Register a folder the worker thread mounted.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn register_mounted_folder(
         &mut self,
         mount_key: String,
-        mounted_folder: crate::session_folder_fuse::MountedSessionFolder,
+        mounted_folder: crate::session_folder_mount::MountedSessionFolder,
     ) {
         let (server_identity, server_address, saved_server_name) =
             match mounted_folder.mount_identity() {
@@ -150,7 +150,7 @@ impl SessionFolderService {
     }
 
     /// Add `response_sender` to the open requests waiting under `mount_key`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn add_open_waiter(&mut self, mount_key: &str, response_sender: Sender<RouterResult>) {
         self.open_waiters_by_server_name
             .entry(mount_key.to_string())
@@ -159,13 +159,13 @@ impl SessionFolderService {
     }
 
     /// Whether a folder open is in progress under `mount_key`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn has_open_in_progress(&self, mount_key: &str) -> bool {
         self.open_waiters_by_server_name.contains_key(mount_key)
     }
 
     /// Queue a close request behind an open request that is still running.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn add_close_waiter(&mut self, mount_key: &str, response_sender: Sender<RouterResult>) {
         self.close_waiters_by_server_name
             .entry(mount_key.to_string())
@@ -174,7 +174,7 @@ impl SessionFolderService {
     }
 
     /// Remove every waiter for `mount_key` when its open request finishes.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn take_folder_waiters(
         &mut self,
         mount_key: &str,
@@ -190,7 +190,7 @@ impl SessionFolderService {
     }
 
     /// The mount name a saved server's folder uses.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn resolve_mount_key(
         &self,
         data_directory: &Path,
@@ -242,7 +242,7 @@ impl SessionFolderService {
     }
 
     /// Export every mounted folder descriptor for the next router process.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn export_carried_session_folders(
         &self,
         reader_process_id: u32,
@@ -250,10 +250,10 @@ impl SessionFolderService {
         self.mounted_folder_by_mount_key
             .values()
             .filter_map(|mounted_folder_record| {
-                let carried_socket = match mounted_folder_record
-                    .mounted_folder
-                    .export_carried_fuse_descriptor(reader_process_id)
-                {
+                let carried_socket = match crate::session_folder_mount::export_carried_descriptor(
+                    &mounted_folder_record.mounted_folder,
+                    reader_process_id,
+                ) {
                     Ok(carried_socket) => carried_socket,
                     Err(export_error) => {
                         tracing::warn!(
@@ -291,7 +291,7 @@ impl SessionFolderService {
     }
 
     /// Rebuild mounted folders from descriptors carried by the previous router.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn restore_carried_session_folders(
         &mut self,
         data_directory: &Path,
@@ -304,33 +304,71 @@ impl SessionFolderService {
                 tracing::warn!(%restore_error, "a carried session folder could not be restored");
             }
         }
+        #[cfg(target_os = "macos")]
+        self.detach_stale_session_folder_mounts();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
+    fn detach_stale_session_folder_mounts(&self) {
+        let restored_mount_paths: std::collections::HashSet<PathBuf> = self
+            .mounted_folder_by_mount_key
+            .values()
+            .map(|record| record.mounted_folder.mount_path.clone())
+            .collect();
+        let mounted_session_folder_paths =
+            match crate::session_folder_mount::list_mounted_session_folder_paths() {
+                Ok(mounted_session_folder_paths) => mounted_session_folder_paths,
+                Err(list_error) => {
+                    tracing::warn!(%list_error, "the session folder mounts could not be listed");
+                    return;
+                }
+            };
+        for mount_path in mounted_session_folder_paths {
+            if restored_mount_paths.contains(&mount_path) {
+                continue;
+            }
+            if let Err(unmount_error) =
+                crate::session_folder_mount::unmount_carried_mount(&mount_path)
+            {
+                tracing::warn!(
+                    %unmount_error,
+                    mount_path = %mount_path.display(),
+                    "a stale session folder mount could not be detached"
+                );
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn restore_carried_session_folder(
         &mut self,
         data_directory: &Path,
         carried_session_folder: CarriedSessionFolder,
     ) -> Result<(), String> {
         use std::os::fd::{FromRawFd, OwnedFd};
-        let koshi_ipc::forward_stream::CarriedSocket::UnixFuseDescriptor { descriptor } =
-            carried_session_folder.carried_socket
-        else {
-            return Err("the carried session folder does not hold a FUSE descriptor".to_string());
+        let carried_listener: Option<OwnedFd> = match carried_session_folder.carried_socket {
+            #[cfg(target_os = "linux")]
+            koshi_ipc::forward_stream::CarriedSocket::UnixFuseDescriptor { descriptor } => {
+                // SAFETY: the descriptor is owned by this process after exec.
+                let fuse_descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+                drop(fuse_descriptor);
+                None
+            }
+            #[cfg(target_os = "macos")]
+            koshi_ipc::forward_stream::CarriedSocket::UnixNfsListener { descriptor } => {
+                // SAFETY: the descriptor is owned by this process after exec.
+                Some(unsafe { OwnedFd::from_raw_fd(descriptor) })
+            }
+            _ => {
+                return Err("the carried session folder does not hold a mount listener".to_string());
+            }
         };
-        // SAFETY: the descriptor is owned by this process after exec.
-        let fuse_descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
-        drop(fuse_descriptor);
+        let should_unmount_stale = cfg!(target_os = "linux") || carried_listener.is_none();
         let carried_mount_path = if carried_session_folder.mount_key.is_empty() {
             None
         } else {
             validate_mount_key(&carried_session_folder.mount_key)?;
             let mount_path = session_folder_mount_path(&carried_session_folder.mount_key)?;
-            crate::session_folder_fuse::unmount_carried_mount(&mount_path).map_err(
-                |unmount_error| {
-                    format!("the stale session folder mount could not be detached: {unmount_error}")
-                },
-            )?;
             Some(mount_path)
         };
         let server_store_path =
@@ -351,20 +389,17 @@ impl SessionFolderService {
             carried_session_folder.mount_key.clone()
         };
         validate_mount_key(&mount_key)?;
-        let mount_path = match carried_mount_path {
-            Some(mount_path) => mount_path,
-            None => {
-                let mount_path = session_folder_mount_path(&mount_key)?;
-                crate::session_folder_fuse::unmount_carried_mount(&mount_path).map_err(
-                    |unmount_error| {
-                        format!(
-                            "the stale session folder mount could not be detached: {unmount_error}"
-                        )
-                    },
-                )?;
-                mount_path
-            }
+        let (mount_path, should_unmount_target) = match carried_mount_path {
+            Some(mount_path) => (mount_path, false),
+            None => (session_folder_mount_path(&mount_key)?, true),
         };
+        if should_unmount_target || should_unmount_stale {
+            crate::session_folder_mount::unmount_carried_mount(&mount_path).map_err(
+                |unmount_error| {
+                    format!("the stale session folder mount could not be detached: {unmount_error}")
+                },
+            )?;
+        }
         let session_folder = std::sync::Arc::new(
             crate::session_folder::SessionFolder::open_resumed_with_idle_minutes(
                 data_directory,
@@ -375,13 +410,31 @@ impl SessionFolderService {
         );
         let (watch_record_sender, watch_record_receiver) = std::sync::mpsc::channel();
         session_folder.set_watch_record_sender(watch_record_sender);
-        let mut mounted_folder = crate::session_folder_fuse::mount_session_folder(
+        #[cfg(target_os = "linux")]
+        let mounted_folder_result = crate::session_folder_mount::mount_session_folder(
             session_folder,
             mount_path,
             watch_record_receiver,
-        )
-        .map_err(|mount_error| format!("the session folder could not mount: {mount_error}"))?;
-        mounted_folder.set_mount_identity(crate::session_folder_fuse::MountedFolderIdentity {
+        );
+        #[cfg(target_os = "macos")]
+        let mounted_folder_result = match carried_listener {
+            Some(listener_descriptor) => {
+                crate::session_folder_mount::mount_session_folder_with_descriptor(
+                    session_folder,
+                    mount_path,
+                    listener_descriptor,
+                    watch_record_receiver,
+                )
+            }
+            None => crate::session_folder_mount::mount_session_folder(
+                session_folder,
+                mount_path,
+                watch_record_receiver,
+            ),
+        };
+        let mut mounted_folder = mounted_folder_result
+            .map_err(|mount_error| format!("the session folder could not mount: {mount_error}"))?;
+        mounted_folder.set_mount_identity(crate::session_folder_mount::MountedFolderIdentity {
             mount_key: mount_key.clone(),
             server_identity: server_identity_of_saved_server(&saved_server),
             server_address: saved_server.server_address.clone(),
@@ -392,7 +445,7 @@ impl SessionFolderService {
     }
 
     /// Unmount every mounted folder whose idle deadline passed.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn unmount_idle_folders(&mut self, now: std::time::Instant) {
         let idle_mount_keys: Vec<String> = self
             .mounted_folder_by_mount_key
@@ -413,13 +466,13 @@ impl SessionFolderService {
     }
 
     /// Whether any folder is mounted or opening.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn has_active_folders(&self) -> bool {
         !self.mounted_folder_by_mount_key.is_empty() || !self.open_waiters_by_server_name.is_empty()
     }
 
     /// The earliest idle-unmount deadline of a mounted folder.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn next_idle_unmount_at(&self) -> Option<std::time::Instant> {
         self.mounted_folder_by_mount_key
             .values()
@@ -433,7 +486,7 @@ impl SessionFolderService {
     }
 
     /// Unmount the folder registered under `mount_key`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn close_folder_with_mount_key(&mut self, mount_key: &str) -> Result<(), String> {
         {
             let Some(mut mounted_folder_record) =
@@ -471,7 +524,7 @@ impl SessionFolderService {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn saved_server_for_carried_folder(
     server_store: &koshi_ipc::remote_servers::ServerStore,
     server_reference: &str,
@@ -505,7 +558,7 @@ fn saved_server_for_carried_folder(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn state_folder_key_of_saved_server(
     saved_server: &koshi_ipc::remote_servers::SavedServer,
 ) -> Option<String> {
@@ -519,7 +572,7 @@ fn state_folder_key_of_saved_server(
         })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn saved_server_for_reference(
     server_store: &koshi_ipc::remote_servers::ServerStore,
     server_reference: &str,
@@ -537,7 +590,7 @@ fn saved_server_for_reference(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn mount_key_of_saved_server(saved_server: &koshi_ipc::remote_servers::SavedServer) -> String {
     saved_server
         .server_name
@@ -545,7 +598,7 @@ fn mount_key_of_saved_server(saved_server: &koshi_ipc::remote_servers::SavedServ
         .unwrap_or_else(|| saved_server.server_address.clone())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn server_identity_of_saved_server(
     saved_server: &koshi_ipc::remote_servers::SavedServer,
 ) -> String {
@@ -556,11 +609,11 @@ fn server_identity_of_saved_server(
 }
 
 /// Mount one prepared session folder on a worker thread.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn open_prepared_folder(
     data_directory: &Path,
     prepared_folder_mount: PreparedFolderMount,
-) -> Result<crate::session_folder_fuse::MountedSessionFolder, String> {
+) -> Result<crate::session_folder_mount::MountedSessionFolder, String> {
     let session_folder = std::sync::Arc::new(
         crate::session_folder::SessionFolder::open_with_idle_minutes(
             data_directory,
@@ -573,13 +626,13 @@ pub fn open_prepared_folder(
     ensure_mount_path_is_directory(&mount_path)?;
     let (watch_record_sender, watch_record_receiver) = std::sync::mpsc::channel();
     session_folder.set_watch_record_sender(watch_record_sender);
-    let mut mounted_folder = crate::session_folder_fuse::mount_session_folder(
+    let mut mounted_folder = crate::session_folder_mount::mount_session_folder(
         session_folder,
         mount_path,
         watch_record_receiver,
     )
     .map_err(|mount_error| mount_error.to_string())?;
-    mounted_folder.set_mount_identity(crate::session_folder_fuse::MountedFolderIdentity {
+    mounted_folder.set_mount_identity(crate::session_folder_mount::MountedFolderIdentity {
         mount_key: prepared_folder_mount.mount_key,
         server_identity: prepared_folder_mount.server_identity,
         server_address: prepared_folder_mount.saved_server.server_address,
@@ -588,14 +641,14 @@ pub fn open_prepared_folder(
     Ok(mounted_folder)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn validate_mount_key(mount_key: &str) -> Result<(), String> {
     koshi_ipc::file_service::validate_path_names(&[mount_key.to_string()], false)
         .map_err(|_| format!("the saved server name {mount_key:?} is not a valid folder name"))?;
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ensure_mount_path_is_directory(mount_path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(mount_path) {
         Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
@@ -613,7 +666,7 @@ fn ensure_mount_path_is_directory(mount_path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn session_folder_mount_path(mount_key: &str) -> Result<PathBuf, String> {
     let home_directory = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -621,12 +674,12 @@ fn session_folder_mount_path(mount_key: &str) -> Result<PathBuf, String> {
     Ok(home_directory.join("koshi").join(mount_key))
 }
 
-#[cfg(target_os = "linux")]
-fn missing_fusermount3_message(server_name: &str) -> String {
-    format!("this machine has no fusermount3, so {server_name}'s folder does not show here")
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn missing_mount_tool_message(server_name: &str) -> String {
+    format!("this machine has no session folder mount tool, so {server_name}'s folder does not show here")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn saved_server_idle_minutes(
     config_directory: Option<&Path>,
     server_reference: &str,

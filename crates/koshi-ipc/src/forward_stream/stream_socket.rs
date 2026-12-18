@@ -526,6 +526,13 @@ pub enum CarriedSocket {
         /// The descriptor number.
         descriptor: i32,
     },
+    /// A listening loopback TCP descriptor for a session folder's NFS
+    /// server. Unix only.
+    #[cfg(unix)]
+    UnixNfsListener {
+        /// The descriptor number.
+        descriptor: i32,
+    },
     /// A listening Unix descriptor with the socket file it created.
     /// Unix only.
     #[cfg(unix)]
@@ -573,6 +580,7 @@ impl CarriedSocket {
             match self {
                 CarriedSocket::UnixStream { descriptor, .. }
                 | CarriedSocket::UnixFuseDescriptor { descriptor }
+                | CarriedSocket::UnixNfsListener { descriptor }
                 | CarriedSocket::UnixListener { descriptor, .. } => vec![*descriptor],
             }
         }
@@ -611,10 +619,11 @@ impl CarriedSocket {
                         "a listener descriptor cannot wrap as a stream",
                     ));
                 }
-                CarriedSocket::UnixFuseDescriptor { .. } => {
+                CarriedSocket::UnixFuseDescriptor { .. }
+                | CarriedSocket::UnixNfsListener { .. } => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "a FUSE descriptor cannot wrap as a stream",
+                        "this descriptor cannot wrap as a stream",
                     ));
                 }
                 #[cfg(windows)]
