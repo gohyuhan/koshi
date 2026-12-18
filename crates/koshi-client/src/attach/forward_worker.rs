@@ -27,6 +27,7 @@ use super::automatic_forward::{
     build_automatic_listen_end, AutomaticForwardBook, AutomaticForwardTrigger, AutomaticStartStep,
     ForwardNotice,
 };
+use super::viewer_open_request::ViewerOpenAccessTicket;
 use super::Incoming;
 
 #[cfg(test)]
@@ -77,6 +78,8 @@ pub(super) enum ForwardWorkerJob {
         connection_index: u64,
         /// The loopback ports, ascending.
         ports: Vec<u16>,
+        /// The access state and connection the request was accepted under.
+        access_ticket: ViewerOpenAccessTicket,
     },
     /// Restore the carrier on a returned attach link, close the router
     /// records whose close failed, then reconcile the automatic forwards.
@@ -134,6 +137,9 @@ pub(super) enum ForwardWorkerReport {
         /// as `localhost:3000 is in use on this machine; …`, or `None` once
         /// every port is forwarded.
         forward_refusal_message: Option<String>,
+        /// Whether the request's access ticket was invalid, so the worker
+        /// started no forward.
+        is_access_denied: bool,
     },
 }
 
@@ -303,12 +309,19 @@ impl ForwardWorker {
                     open_on_viewer_request_id,
                     connection_index,
                     ports,
+                    access_ticket,
                 } => {
-                    let forward_refusal_message = self.start_open_forwards(&ports);
+                    let start_result =
+                        access_ticket.run_if_valid(|| self.start_open_forwards(&ports));
+                    let (forward_refusal_message, is_access_denied) = match start_result {
+                        Some(forward_refusal_message) => (forward_refusal_message, false),
+                        None => (None, true),
+                    };
                     self.send_report(ForwardWorkerReport::OpenForwardsSettled {
                         open_on_viewer_request_id,
                         connection_index,
                         forward_refusal_message,
+                        is_access_denied,
                     });
                 }
                 ForwardWorkerJob::RestoreLink { credential } => {

@@ -313,4 +313,14 @@ fn parse_file_url_splits_the_host_and_decodes_the_path() {
     assert_eq!(parse_file_url("file://desk"), None);
     assert_eq!(parse_file_url("https://desk/x"), None);
     assert_eq!(parse_file_url("file:///bad%2"), None);
+    assert_eq!(
+        parse_file_url("FILE://desk/home/user/my%20notes.md"),
+        Some(("desk", "/home/user/my notes.md".to_string()))
+    );
+    assert_eq!(
+        parse_file_url("file://desk/home/user/report.pdf?download=1#page=2"),
+        Some(("desk", "/home/user/report.pdf".to_string()))
+    );
+    assert_eq!(parse_file_url("file://desk?query/home/user"), None);
+    assert_eq!(parse_file_url("file://desk#fragment/home/user"), None);
 }

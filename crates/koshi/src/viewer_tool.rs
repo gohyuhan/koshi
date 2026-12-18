@@ -5,9 +5,12 @@
 //! The stand-ins for `xdg-open`, `x-www-browser`, `www-browser` and `open`
 //! send the targets they open to the pane's receiving terminal through the
 //! session's `OpenOnViewer` request. A call they do not read, a session that
-//! gives no answer, and a refusal run the real tool when one is installed.
-//! Without a real tool the stand-in prints the refusal or the unknown flag,
-//! and exits with code 1.
+//! gives no answer, and a `HandledLocally`, `NoReceivingTerminal` or
+//! `AmbiguousReceivingTerminal` refusal run the real tool when one is
+//! installed. Another refusal prints the reason and exits with code 1 without
+//! running the real tool. Without a real tool the stand-in prints the reason
+//! or the unknown flag, and exits with code 1; a call with no target prints
+//! that no real tool exists and exits with code 127.
 //!
 //! A program in a pane that runs `pbcopy`, `xclip`, `xsel` or `wl-copy` runs
 //! the stand-in. The stand-in reads the arguments as the real tool reads them
@@ -909,6 +912,8 @@ pub enum OpenToolCall {
         /// The first option the stand-in does not read, when one exists.
         unknown_option: Option<String>,
     },
+    /// Refuse a target that is not UTF-8 without running the real tool.
+    InvalidTarget,
 }
 
 /// Read `tool_arguments`, the arguments after `tool_name`, as the stand-in
@@ -921,6 +926,8 @@ pub enum OpenToolCall {
 ///   options.
 /// - An option the stand-in does not read makes the call
 ///   [`OpenToolCall::RunRealTool`], with `unknown_option` naming it.
+/// - A target or option argument that is not valid UTF-8 makes the call
+///   [`OpenToolCall::InvalidTarget`].
 /// - No target makes the call [`OpenToolCall::RunRealTool`] with no
 ///   `unknown_option`.
 #[must_use]
@@ -931,9 +938,7 @@ pub fn parse_open_tool_call(tool_name: &str, tool_arguments: &[OsString]) -> Ope
     let mut has_option_end = false;
     while let Some(tool_argument) = tool_arguments.get(argument_index) {
         let Some(tool_argument_text) = tool_argument.to_str() else {
-            return OpenToolCall::RunRealTool {
-                unknown_option: None,
-            };
+            return OpenToolCall::InvalidTarget;
         };
         argument_index += 1;
         if !has_option_end && tool_argument_text == "--" {
@@ -994,17 +999,24 @@ pub fn parse_open_tool_call(tool_name: &str, tool_arguments: &[OsString]) -> Ope
 /// arguments, and hand back the exit code.
 ///
 /// A call [`parse_open_tool_call`] returns as
-/// [`OpenToolCall::RunRealTool`] runs the real tool. An unknown option with no
-/// real tool prints that option and exits with code 1.
+/// [`OpenToolCall::RunRealTool`] runs the real tool; with no real tool it
+/// prints its failure and exits with code 127. An unknown option with no real
+/// tool prints that option and exits with code 1.
+///
+/// An [`OpenToolCall::InvalidTarget`] prints that a target is not valid UTF-8
+/// and exits with code 1 without running the real tool.
 ///
 /// An [`OpenToolCall::Open`] sends its targets to the pane's session
-/// ([`submit_in_session_open_on_viewer`]). `Ok(Opened)` exits with code 0.
-/// A refusal, a missing pane environment, and a failed request run the real
-/// tool when one is installed. Without a real tool the stand-in prints the
-/// reason and exits with code 1. A [`ViewerOpenRefusal::DeclinedByViewer`]
-/// never runs the real tool: it prints
-/// `the person at the receiving terminal denied the open` and exits with
-/// code 1.
+/// ([`submit_in_session_open_on_viewer`]). `Ok(Opened)` exits with code 0. A
+/// `HandledLocally`, `NoReceivingTerminal` or `AmbiguousReceivingTerminal`
+/// refusal runs the real tool when one is installed. Another refusal prints
+/// the reason and exits with code 1 without running the real tool. A missing
+/// pane environment or a failed request runs the real tool when one is
+/// installed, or prints the failure and exits with code 1. A target that
+/// cannot be converted prints its detail and exits with code 1 without
+/// running the real tool. A
+/// [`ViewerOpenRefusal::DeclinedByViewer`] prints
+/// `the person at the receiving terminal denied the open`.
 #[must_use]
 pub fn run_open_tool(tool_name: &str) -> ExitCode {
     let mut invocation_arguments = std::env::args_os();
@@ -1023,6 +1035,10 @@ pub fn run_open_tool(tool_name: &str) -> ExitCode {
                 }
             }
             run_real_viewer_tool_in_place(tool_name, &invoked_name, &tool_arguments)
+        }
+        OpenToolCall::InvalidTarget => {
+            eprintln!("koshi: {tool_name}: a target argument is not valid UTF-8");
+            ExitCode::from(1)
         }
         OpenToolCall::Open { targets, options } => {
             let viewer_targets = match targets
@@ -1051,7 +1067,7 @@ pub fn run_open_tool(tool_name: &str) -> ExitCode {
             ) {
                 Ok(ViewerOpenOutcome::Opened) => ExitCode::SUCCESS,
                 Ok(ViewerOpenOutcome::Refused { refusal, .. }) => {
-                    let should_run_real_tool = refusal != ViewerOpenRefusal::DeclinedByViewer
+                    let should_run_real_tool = refusal_runs_real_tool(&refusal)
                         && find_real_viewer_tool(tool_name, std::env::var_os("PATH").as_deref())
                             .is_some();
                     if should_run_real_tool {
@@ -1085,6 +1101,17 @@ pub fn run_open_tool(tool_name: &str) -> ExitCode {
             }
         }
     }
+}
+
+/// Whether a refusal means no receiving terminal handled the request, so the
+/// stand-in may run the real tool.
+fn refusal_runs_real_tool(refusal: &ViewerOpenRefusal) -> bool {
+    matches!(
+        refusal,
+        ViewerOpenRefusal::HandledLocally
+            | ViewerOpenRefusal::NoReceivingTerminal
+            | ViewerOpenRefusal::AmbiguousReceivingTerminal { .. }
+    )
 }
 
 /// Run the real `tool_name` in place of this process with `tool_arguments` and

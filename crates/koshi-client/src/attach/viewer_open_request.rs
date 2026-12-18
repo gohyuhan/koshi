@@ -25,6 +25,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -53,8 +54,13 @@ const VIEWER_OPEN_WORKER_THREAD_COUNT: usize = 4;
 /// with [`ViewerOpenRefusal::OpenFailed`].
 const VIEWER_OPEN_QUEUED_REQUEST_LIMIT: usize = 16;
 
+/// The open requests one attachment accepts at once: those that ask, wait
+/// for forwards, queue, or open. A request above this count is refused with
+/// [`ViewerOpenRefusal::OpenFailed`].
+const VIEWER_OPEN_REQUEST_LIMIT: usize = 20;
+
 /// One request an opener worker opens.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ViewerOpenJob {
     /// The number the session gave the request.
     open_on_viewer_request_id: u64,
@@ -70,6 +76,81 @@ struct ViewerOpenJob {
     /// The URL scheme the worker adds to `open-url-schemes` before it opens,
     /// after an `Always` answer.
     url_scheme_to_trust: Option<String>,
+    /// The access state and connection the request was accepted under.
+    access_ticket: ViewerOpenAccessTicket,
+    /// The shared open request slot this request holds.
+    active_open_slot: ViewerOpenActiveSlot,
+}
+
+/// The access state and connection a viewer open request was accepted under.
+#[derive(Debug, Clone)]
+pub(super) struct ViewerOpenAccessTicket {
+    /// The state shared by the attach loop, forward worker and opener workers.
+    shared_access: Arc<Mutex<ViewerOpenAccessState>>,
+    /// The connection the request arrived on.
+    connection_index: u64,
+    /// The access state revision at acceptance.
+    revision: u64,
+}
+
+impl ViewerOpenAccessTicket {
+    /// Run `action` while the access state still matches this ticket. Returns
+    /// `None` without running `action` when permission was revoked, the
+    /// connection changed, or the attachment ended.
+    pub(super) fn run_if_valid<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        let access = match self.shared_access.lock() {
+            Ok(access) => access,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let is_valid = access.connection_index == self.connection_index
+            && access.can_server_act_on_viewer
+            && access.revision == self.revision;
+        is_valid.then(action)
+    }
+
+    /// Whether the access state still matches this ticket.
+    fn is_valid(&self) -> bool {
+        self.run_if_valid(|| ()).is_some()
+    }
+}
+
+/// The access state shared by every pending viewer open request.
+#[derive(Debug)]
+struct ViewerOpenAccessState {
+    /// The connection that owns pending requests.
+    connection_index: u64,
+    /// Whether the session may act on this terminal.
+    can_server_act_on_viewer: bool,
+    /// Bumped when the connection, permission, or attachment changes.
+    revision: u64,
+}
+
+/// One accepted viewer open request. Dropping it frees its shared slot.
+#[derive(Debug)]
+struct ViewerOpenActiveSlot {
+    /// The count of accepted open requests.
+    active_open_count: Arc<AtomicUsize>,
+}
+
+impl ViewerOpenActiveSlot {
+    /// Take one shared slot while fewer than
+    /// [`VIEWER_OPEN_REQUEST_LIMIT`] requests are accepted.
+    fn try_acquire(active_open_count: &Arc<AtomicUsize>) -> Option<Self> {
+        active_open_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < VIEWER_OPEN_REQUEST_LIMIT).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| ViewerOpenActiveSlot {
+                active_open_count: Arc::clone(active_open_count),
+            })
+    }
+}
+
+impl Drop for ViewerOpenActiveSlot {
+    fn drop(&mut self) {
+        self.active_open_count.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// One request that waits before an opener worker takes it.
@@ -110,6 +191,11 @@ pub(super) struct ViewerOpenRequests {
     viewer_open_job_sender: Option<mpsc::SyncSender<ViewerOpenJob>>,
     /// The requests that wait, by request number.
     waiting_open_by_request_id: BTreeMap<u64, WaitingViewerOpen>,
+    /// The access state shared by pending requests and workers.
+    shared_access: Arc<Mutex<ViewerOpenAccessState>>,
+    /// The number of accepted open requests, including those that ask, wait
+    /// for forwards, queue, or open.
+    active_open_count: Arc<AtomicUsize>,
 }
 
 impl ViewerOpenRequests {
@@ -128,15 +214,72 @@ impl ViewerOpenRequests {
             config_directory,
             viewer_open_job_sender: None,
             waiting_open_by_request_id: BTreeMap::new(),
+            shared_access: Arc::new(Mutex::new(ViewerOpenAccessState {
+                connection_index: u64::MAX,
+                can_server_act_on_viewer: false,
+                revision: 0,
+            })),
+            active_open_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Record the session's permission to act on this terminal for
+    /// `connection_index`. A revoked permission sends `Denied` to every
+    /// waiting request and removes its question. A changed connection drops
+    /// every waiting request. Every change invalidates prior tickets.
+    pub(super) fn update_viewer_access(
+        &mut self,
+        uplink: &mut Uplink,
+        client: &mut Client,
+        connection_index: u64,
+        can_server_act_on_viewer: bool,
+    ) {
+        let (did_connection_change, did_permission_revoke) = {
+            let mut access = match self.shared_access.lock() {
+                Ok(access) => access,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let did_connection_change = access.connection_index != connection_index;
+            let did_permission_revoke =
+                access.can_server_act_on_viewer && !can_server_act_on_viewer;
+            let did_permission_change = access.can_server_act_on_viewer != can_server_act_on_viewer;
+            if did_connection_change || did_permission_change {
+                access.revision = access.revision.wrapping_add(1);
+            }
+            access.connection_index = connection_index;
+            access.can_server_act_on_viewer = can_server_act_on_viewer;
+            (did_connection_change, did_permission_revoke)
+        };
+        if did_connection_change {
+            self.drop_waiting_opens(client);
+        } else if did_permission_revoke {
+            self.deny_waiting_opens(uplink, client);
+        }
+    }
+
+    /// Send `Denied` for every waiting request and remove its question.
+    fn deny_waiting_opens(&mut self, uplink: &mut Uplink, client: &mut Client) {
+        for (open_on_viewer_request_id, waiting_open) in
+            std::mem::take(&mut self.waiting_open_by_request_id)
+        {
+            if let ViewerOpenWaitingStep::Asking { .. } = waiting_open.waiting_step {
+                client.remove_open_request_notification(open_on_viewer_request_id);
+            }
+            send_viewer_open_refusal(
+                uplink,
+                open_on_viewer_request_id,
+                first_target_of(&waiting_open.viewer_open_job),
+                ViewerOpenRefusal::Denied,
+            );
         }
     }
 
     /// Take the open request `open_on_viewer_request_id` of `targets` with
     /// `options`, which arrived on the connection `connection_index` of the
-    /// attachment to `home`, as the module's steps 1 to 5 state. A request
-    /// that asks while 256 questions wait
-    /// ([`Client::has_room_for_question`]) is refused with
-    /// [`ViewerOpenRefusal::OpenFailed`].
+    /// attachment to `home`, as the module's steps 1 to 5 state. The request
+    /// takes one of [`VIEWER_OPEN_REQUEST_LIMIT`] shared slots and, when it
+    /// asks, a question entry ([`Client::has_room_for_question`]). A refused
+    /// request answers [`ViewerOpenRefusal::OpenFailed`].
     #[allow(clippy::too_many_arguments)]
     pub(super) fn take_open_request(
         &mut self,
@@ -151,7 +294,9 @@ impl ViewerOpenRequests {
         let Some(first_target) = targets.first().cloned() else {
             return;
         };
-        if !uplink.sent_viewer_consent.can_server_act_on_viewer {
+        let can_server_act_on_viewer = uplink.sent_viewer_consent.can_server_act_on_viewer;
+        self.update_viewer_access(uplink, client, connection_index, can_server_act_on_viewer);
+        if !can_server_act_on_viewer {
             send_viewer_open_refusal(
                 uplink,
                 open_on_viewer_request_id,
@@ -179,6 +324,27 @@ impl ViewerOpenRequests {
             open_question,
             loopback_ports,
         } = viewer_open_plan;
+        let Some(active_open_slot) = ViewerOpenActiveSlot::try_acquire(&self.active_open_count)
+        else {
+            send_viewer_open_refusal(
+                uplink,
+                open_on_viewer_request_id,
+                first_target,
+                ViewerOpenRefusal::OpenFailed,
+            );
+            return;
+        };
+        let access_ticket = {
+            let access = match self.shared_access.lock() {
+                Ok(access) => access,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            ViewerOpenAccessTicket {
+                shared_access: Arc::clone(&self.shared_access),
+                connection_index: access.connection_index,
+                revision: access.revision,
+            }
+        };
         let viewer_open_job = ViewerOpenJob {
             open_on_viewer_request_id,
             connection_index,
@@ -186,6 +352,8 @@ impl ViewerOpenRequests {
             options,
             server_address: find_server_address(home).map(str::to_owned),
             url_scheme_to_trust: None,
+            access_ticket,
+            active_open_slot,
         };
         let Some(open_question) = open_question else {
             self.continue_open(uplink, viewer_open_job, loopback_ports);
@@ -254,6 +422,15 @@ impl ViewerOpenRequests {
                 );
                 continue;
             }
+            if !waiting_open.viewer_open_job.access_ticket.is_valid() {
+                send_viewer_open_refusal(
+                    uplink,
+                    open_on_viewer_request_id,
+                    first_target_of(&waiting_open.viewer_open_job),
+                    ViewerOpenRefusal::Denied,
+                );
+                continue;
+            }
             waiting_open.viewer_open_job.url_scheme_to_trust = url_scheme_to_trust;
             self.continue_open(
                 uplink,
@@ -265,8 +442,10 @@ impl ViewerOpenRequests {
 
     /// Take the forward worker's word on the loopback forwards of the request
     /// `open_on_viewer_request_id` from the connection `connection_index`:
-    /// with no `forward_refusal_message` the request goes to an opener worker,
-    /// and with one it is refused with
+    /// with no `forward_refusal_message` and `is_access_denied` false the
+    /// request goes to an opener worker, with `is_access_denied` true or an
+    /// invalid access ticket it is refused with [`ViewerOpenRefusal::Denied`],
+    /// and with a `forward_refusal_message` it is refused with
     /// [`ViewerOpenRefusal::ForwardUnavailable`] and the message posts as a
     /// `Warning` on `client`. A word about a request that does not wait for
     /// its forwards changes nothing.
@@ -276,6 +455,7 @@ impl ViewerOpenRequests {
         client: &mut Client,
         open_on_viewer_request_id: u64,
         forward_refusal_message: Option<String>,
+        is_access_denied: bool,
     ) {
         let is_forwarding = self
             .waiting_open_by_request_id
@@ -292,6 +472,15 @@ impl ViewerOpenRequests {
         else {
             return;
         };
+        if is_access_denied || !waiting_open.viewer_open_job.access_ticket.is_valid() {
+            send_viewer_open_refusal(
+                uplink,
+                open_on_viewer_request_id,
+                first_target_of(&waiting_open.viewer_open_job),
+                ViewerOpenRefusal::Denied,
+            );
+            return;
+        }
         if let Some(forward_refusal_message) = forward_refusal_message {
             client.post_core_notification(
                 NotificationSeverity::Warning,
@@ -310,9 +499,16 @@ impl ViewerOpenRequests {
         self.queue_viewer_open_job(uplink, waiting_open.viewer_open_job);
     }
 
-    /// Drop every waiting request, and the question entry of each one that
-    /// asks: their connection ended.
+    /// Drop every waiting request, the question entry of each one that asks,
+    /// and every pending access ticket: their connection ended.
     pub(super) fn drop_waiting_opens(&mut self, client: &mut Client) {
+        {
+            let mut access = match self.shared_access.lock() {
+                Ok(access) => access,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            access.revision = access.revision.wrapping_add(1);
+        }
         for (open_on_viewer_request_id, waiting_open) in
             std::mem::take(&mut self.waiting_open_by_request_id)
         {
@@ -325,13 +521,23 @@ impl ViewerOpenRequests {
     /// Forward `loopback_ports` first when there are any, then hand
     /// `viewer_open_job` to an opener worker. A terminal with no server
     /// address, or whose forward worker cannot start, refuses the request
-    /// with [`ViewerOpenRefusal::ForwardUnavailable`].
+    /// with [`ViewerOpenRefusal::ForwardUnavailable`]. A request whose access
+    /// ticket is no longer valid is refused with [`ViewerOpenRefusal::Denied`].
     fn continue_open(
         &mut self,
         uplink: &mut Uplink,
         viewer_open_job: ViewerOpenJob,
         loopback_ports: Vec<u16>,
     ) {
+        if !viewer_open_job.access_ticket.is_valid() {
+            send_viewer_open_refusal(
+                uplink,
+                viewer_open_job.open_on_viewer_request_id,
+                first_target_of(&viewer_open_job),
+                ViewerOpenRefusal::Denied,
+            );
+            return;
+        }
         if loopback_ports.is_empty() {
             self.queue_viewer_open_job(uplink, viewer_open_job);
             return;
@@ -354,6 +560,7 @@ impl ViewerOpenRequests {
             open_on_viewer_request_id,
             connection_index: viewer_open_job.connection_index,
             ports: loopback_ports.clone(),
+            access_ticket: viewer_open_job.access_ticket.clone(),
         });
         self.waiting_open_by_request_id.insert(
             open_on_viewer_request_id,
@@ -367,10 +574,20 @@ impl ViewerOpenRequests {
 
     /// Hand `viewer_open_job` to an opener worker, starting the workers at
     /// the first job. A full queue refuses the request with
-    /// [`ViewerOpenRefusal::OpenFailed`].
+    /// [`ViewerOpenRefusal::OpenFailed`]. A request whose access ticket is no
+    /// longer valid is refused with [`ViewerOpenRefusal::Denied`].
     fn queue_viewer_open_job(&mut self, uplink: &mut Uplink, viewer_open_job: ViewerOpenJob) {
         let open_on_viewer_request_id = viewer_open_job.open_on_viewer_request_id;
         let first_target = first_target_of(&viewer_open_job);
+        if !viewer_open_job.access_ticket.is_valid() {
+            send_viewer_open_refusal(
+                uplink,
+                open_on_viewer_request_id,
+                first_target,
+                ViewerOpenRefusal::Denied,
+            );
+            return;
+        }
         let open_viewer_targets = self.open_viewer_targets;
         let incoming_sender = &self.incoming_sender;
         let config_directory = &self.config_directory;
@@ -436,24 +653,33 @@ fn start_viewer_open_workers(
                 let Ok(viewer_open_job) = received_job else {
                     break;
                 };
-                let trust_failure_detail =
-                    viewer_open_job
-                        .url_scheme_to_trust
-                        .as_deref()
-                        .and_then(|url_scheme| {
-                            add_url_scheme_to_trust(config_directory.as_deref(), url_scheme)
-                        });
-                let outcome = open_viewer_targets(
-                    &viewer_open_job.targets,
-                    &viewer_open_job.options,
-                    viewer_open_job.server_address.as_deref(),
-                );
+                let mut trust_failure_detail = None;
+                let outcome = viewer_open_job
+                    .access_ticket
+                    .run_if_valid(|| {
+                        trust_failure_detail = viewer_open_job
+                            .url_scheme_to_trust
+                            .as_deref()
+                            .and_then(|url_scheme| {
+                                add_url_scheme_to_trust(config_directory.as_deref(), url_scheme)
+                            });
+                        open_viewer_targets(
+                            &viewer_open_job.targets,
+                            &viewer_open_job.options,
+                            viewer_open_job.server_address.as_deref(),
+                        )
+                    })
+                    .unwrap_or_else(|| ViewerOpenOutcome::Refused {
+                        failed_target: first_target_of(&viewer_open_job),
+                        refusal: ViewerOpenRefusal::Denied,
+                    });
                 let _ = incoming_sender.send(Incoming::ViewerOpenFinished {
                     connection_index: viewer_open_job.connection_index,
                     open_on_viewer_request_id: viewer_open_job.open_on_viewer_request_id,
                     outcome,
                     trust_failure_detail,
                 });
+                drop(viewer_open_job.active_open_slot);
             });
         if let Err(spawn_error) = spawn_result {
             tracing::warn!(%spawn_error, "could not start a viewer opener worker thread");

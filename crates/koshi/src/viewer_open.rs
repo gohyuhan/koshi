@@ -7,8 +7,8 @@ use std::path::{Component, Path, PathBuf};
 
 use koshi_core::text::parse_file_url;
 use koshi_host::viewer_opener::{
-    open_target_with_system_viewer, SystemViewerOpenError, SystemViewerOpenOptions,
-    SystemViewerTarget,
+    find_unsupported_viewer_open_option, open_target_with_system_viewer, SystemViewerOpenError,
+    SystemViewerOpenOptions, SystemViewerTarget,
 };
 use koshi_ipc::protocol::{
     find_url_scheme, ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
@@ -175,7 +175,8 @@ fn is_valid_path_names_start(path_names: &[String]) -> bool {
 /// A Windows drive prefix becomes its upper-case drive letter.
 ///
 /// # Errors
-/// The target's text when a path component is not valid UTF-8.
+/// The target's text when a path component is not valid UTF-8, or when a
+/// Windows path has a prefix other than a drive name.
 fn build_path_names(path: &Path) -> Result<Vec<String>, String> {
     let mut path_names: Vec<String> = Vec::new();
     for component in path.components() {
@@ -184,13 +185,14 @@ fn build_path_names(path: &Path) -> Result<Vec<String>, String> {
                 let prefix_text = prefix_component.as_os_str().to_string_lossy();
                 let drive_text = prefix_text.strip_prefix("\\\\?\\").unwrap_or(&prefix_text);
                 let mut drive_text_characters = drive_text.chars();
-                if let (Some(drive_letter), Some(':')) =
-                    (drive_text_characters.next(), drive_text_characters.next())
+                let drive_name = match (drive_text_characters.next(), drive_text_characters.next())
                 {
-                    if drive_text_characters.next().is_none() {
-                        path_names.push(drive_letter.to_ascii_uppercase().to_string());
+                    (Some(drive_letter), Some(':')) if drive_text_characters.next().is_none() => {
+                        drive_letter.to_ascii_uppercase().to_string()
                     }
-                }
+                    _ => return Err(format!("{} has an unsupported path prefix", path.display())),
+                };
+                path_names.push(drive_name);
             }
             Component::RootDir | Component::CurDir => {}
             Component::ParentDir => {
@@ -243,6 +245,9 @@ pub fn format_viewer_open_refusal(refusal: &ViewerOpenRefusal) -> String {
             "the receiving terminal cannot open a file or a folder; run koshi download to bring a copy"
                 .to_string()
         }
+        ViewerOpenRefusal::UnsupportedOption { option_name } => {
+            format!("the receiving terminal cannot apply the open option {option_name}")
+        }
         ViewerOpenRefusal::OpenFailed => {
             "the receiving terminal could not open the target".to_string()
         }
@@ -287,6 +292,13 @@ fn run_local_opener_with_path(
         is_new_instance: options.is_new_instance,
         is_in_background: options.is_in_background,
     };
+    if !targets.is_empty() {
+        if let Some(option_name) = find_unsupported_viewer_open_option(&system_options) {
+            return Err(CliError::Runtime {
+                detail: format!("the local opener cannot apply the open option {option_name}"),
+            });
+        }
+    }
     for target in targets {
         let system_target = match target {
             ViewerOpenTarget::Url { url } => SystemViewerTarget::Url(url.clone()),

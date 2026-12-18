@@ -2786,6 +2786,7 @@ impl Uplink {
                 open_on_viewer_request_id,
                 connection_index,
                 forward_refusal_message,
+                is_access_denied,
             } => {
                 if connection_index == current_connection_index {
                     viewer_open_requests.note_open_forwards_settled(
@@ -2793,6 +2794,7 @@ impl Uplink {
                         client,
                         open_on_viewer_request_id,
                         forward_refusal_message,
+                        is_access_denied,
                     );
                 }
             }
@@ -4681,6 +4683,12 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                             .should_show_system_notifications,
                     );
                     uplink.send_viewer_consent(viewer_consent);
+                    viewer_open_requests.update_viewer_access(
+                        uplink,
+                        client,
+                        current_connection_index,
+                        viewer_consent.can_server_act_on_viewer,
+                    );
                 }
                 Incoming::ViewerOpenFinished {
                     connection_index,
@@ -4866,14 +4874,21 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                 is_viewer_local_input_mode_on,
                 joined_session.attach_viewer_consent,
             );
-            uplink.send_viewer_consent(compute_viewer_consent_for_home(
+            let viewer_consent = compute_viewer_consent_for_home(
                 home,
                 &client.get_client_config().remote_servers,
                 client
                     .get_client_config()
                     .notifications
                     .should_show_system_notifications,
-            ));
+            );
+            uplink.send_viewer_consent(viewer_consent);
+            viewer_open_requests.update_viewer_access(
+                uplink,
+                client,
+                current_connection_index,
+                viewer_consent.can_server_act_on_viewer,
+            );
             let locally_measured_cell_size = terminal::read_local_cell_size();
             report_terminal_size_with_cell_size(
                 client,

@@ -254,7 +254,10 @@ fn a_loopback_url_and_a_loopback_redirect_uri_name_their_ports() {
             &[],
         ),
         Ok(ViewerOpenPlan {
-            open_question: None,
+            open_question: Some(ViewerOpenQuestion {
+                question_text: "work asks to open https://github.com/login?redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb&x=1, http://localhost:5173/app, http://[::1]:8080/again and forward localhost ports 5173, 8080 on this machine".to_string(),
+                trusted_url_scheme: None,
+            }),
             loopback_ports: vec![5173, 8080],
         })
     );
@@ -291,7 +294,7 @@ fn an_untrusted_scheme_asks_and_offers_to_trust_it() {
         ),
         Ok(ViewerOpenPlan {
             open_question: Some(ViewerOpenQuestion {
-                question_text: "work asks to open zoommtg://join?id=1 and 2 more".to_string(),
+                question_text: "work asks to open https://example.com, zoommtg://join?id=1, ZOOMMTG://join?id=2".to_string(),
                 trusted_url_scheme: Some("zoommtg".to_string()),
             }),
             loopback_ports: Vec::new(),
@@ -313,7 +316,7 @@ fn two_untrusted_schemes_ask_with_no_offer_to_trust() {
         ),
         Ok(ViewerOpenPlan {
             open_question: Some(ViewerOpenQuestion {
-                question_text: "work asks to open zoommtg://join?id=1 and 1 more".to_string(),
+                question_text: "work asks to open zoommtg://join?id=1, vscode://file/x".to_string(),
                 trusted_url_scheme: None,
             }),
             loopback_ports: Vec::new(),
@@ -321,7 +324,7 @@ fn two_untrusted_schemes_ask_with_no_offer_to_trust() {
     );
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 #[test]
 fn a_file_with_an_application_asks_and_names_the_application() {
     assert_eq!(
@@ -336,7 +339,7 @@ fn a_file_with_an_application_asks_and_names_the_application() {
         ),
         Ok(ViewerOpenPlan {
             open_question: Some(ViewerOpenQuestion {
-                question_text: "work asks to open /home/user/run.sh and 1 more in Terminal"
+                question_text: "work asks to open /home/user/run.sh, zoommtg://x in Terminal"
                     .to_string(),
                 trusted_url_scheme: None,
             }),
@@ -371,6 +374,7 @@ fn a_file_or_a_folder_always_asks() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn an_https_url_with_an_application_asks() {
     assert_eq!(
@@ -433,4 +437,93 @@ fn a_windows_viewer_refuses_a_file_or_folder_target() {
             ViewerOpenRefusal::WrongTargetKind
         ))
     );
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn options_this_platform_cannot_apply_are_refused() {
+    let url_target = build_url_target("https://example.com");
+    let options = [
+        (
+            ViewerOpenOptions {
+                application_name: Some("Preview".to_string()),
+                ..ViewerOpenOptions::default()
+            },
+            "application_name",
+        ),
+        (
+            ViewerOpenOptions {
+                is_new_instance: true,
+                ..ViewerOpenOptions::default()
+            },
+            "is_new_instance",
+        ),
+        (
+            ViewerOpenOptions {
+                is_in_background: true,
+                ..ViewerOpenOptions::default()
+            },
+            "is_in_background",
+        ),
+    ];
+    for (open_options, option_name) in options {
+        assert_eq!(
+            build_viewer_open_plan("work", &[url_target.clone()], &open_options, &[]),
+            Err(refused_outcome(
+                &url_target,
+                ViewerOpenRefusal::UnsupportedOption {
+                    option_name: option_name.to_string(),
+                },
+            )),
+            "{option_name}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_open_options_are_refused() {
+    let url_target = build_url_target("https://example.com");
+    let options = [
+        (
+            ViewerOpenOptions {
+                application_name: Some("Preview".to_string()),
+                ..ViewerOpenOptions::default()
+            },
+            "application_name",
+        ),
+        (
+            ViewerOpenOptions {
+                is_revealed: true,
+                ..ViewerOpenOptions::default()
+            },
+            "is_revealed",
+        ),
+        (
+            ViewerOpenOptions {
+                is_new_instance: true,
+                ..ViewerOpenOptions::default()
+            },
+            "is_new_instance",
+        ),
+        (
+            ViewerOpenOptions {
+                is_in_background: true,
+                ..ViewerOpenOptions::default()
+            },
+            "is_in_background",
+        ),
+    ];
+    for (open_options, option_name) in options {
+        assert_eq!(
+            build_viewer_open_plan("work", &[url_target.clone()], &open_options, &[]),
+            Err(refused_outcome(
+                &url_target,
+                ViewerOpenRefusal::UnsupportedOption {
+                    option_name: option_name.to_string(),
+                },
+            )),
+            "{option_name}"
+        );
+    }
 }

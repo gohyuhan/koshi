@@ -35,9 +35,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::{Arc, Mutex, PoisonError};
 
-#[cfg(unix)]
-use koshi_config::app_config::parse_app_config;
-use koshi_config::app_config::AppConfigFile;
+use koshi_config::app_config::{parse_app_config, AppConfigFile};
 use koshi_config::error::ConfigError;
 use koshi_config::keybinding::{parse_keybindings, KeybindingParseError};
 use koshi_config::layer::{
@@ -1045,6 +1043,7 @@ pub fn take_config_write_lock(config_directory: &Path) -> Result<Option<fs::File
 /// # Errors
 /// [`CliError::Config`] with `create <folder>: <error>`,
 /// `read <path>: <error>`, `<path> is not KDL; add open-url-schemes by hand`,
+/// `<path> is invalid: <error>`, `<path> does not list <scheme>`,
 /// `write <path>: <error>`, or the lock's error.
 pub fn add_open_url_scheme_to_config(
     config_directory: &Path,
@@ -1061,13 +1060,14 @@ pub fn add_open_url_scheme_to_config(
     let config_path = config_directory.join(APP_CONFIG_FILE_NAME);
     let config_write_path =
         resolve_config_write_path(&config_path).map_err(|detail| CliError::Config { detail })?;
-    let (config_write_path, updated_config_text) = match config_write_path {
+    let (config_write_path, updated_config_text, is_changed) = match config_write_path {
         None => (
             config_path,
             format!(
                 "version {}\nopen-url-schemes \"{url_scheme}\"\n",
                 koshi_config::types::SCHEMA_VERSION
             ),
+            true,
         ),
         Some(config_write_path) => {
             let config_text =
@@ -1075,8 +1075,8 @@ pub fn add_open_url_scheme_to_config(
                     detail: format!("read {}: {read_error}", config_write_path.display()),
                 })?;
             match add_open_url_scheme_to_config_text(&config_text, url_scheme) {
-                Ok(Some(updated_config_text)) => (config_write_path, updated_config_text),
-                Ok(None) => return Ok(()),
+                Ok(Some(updated_config_text)) => (config_write_path, updated_config_text, true),
+                Ok(None) => (config_write_path, config_text, false),
                 Err(()) => {
                     return Err(CliError::Config {
                         detail: format!(
@@ -1088,6 +1088,32 @@ pub fn add_open_url_scheme_to_config(
             }
         }
     };
+    let app_config_file =
+        parse_app_config(&config_write_path, &updated_config_text).map_err(|parse_error| {
+            CliError::Config {
+                detail: format!("{} is invalid: {parse_error}", config_write_path.display()),
+            }
+        })?;
+    if !app_config_file
+        .layer
+        .open_url_schemes
+        .as_deref()
+        .is_some_and(|schemes| {
+            schemes
+                .iter()
+                .any(|scheme| scheme.eq_ignore_ascii_case(url_scheme))
+        })
+    {
+        return Err(CliError::Config {
+            detail: format!(
+                "{} does not list open-url-schemes {url_scheme}",
+                config_write_path.display()
+            ),
+        });
+    }
+    if !is_changed {
+        return Ok(());
+    }
     koshi_storage::atomic::write_atomic(&config_write_path, updated_config_text.as_bytes()).map_err(
         |write_error| CliError::Config {
             detail: format!("write {}: {write_error}", config_write_path.display()),

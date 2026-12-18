@@ -1035,6 +1035,45 @@ fn an_xdg_open_option_the_stand_in_does_not_read_runs_the_real_tool() {
 }
 
 #[test]
+fn a_non_utf8_target_is_refused_without_running_the_real_tool() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let tool_arguments = vec![OsString::from_vec(vec![0xff])];
+        assert_eq!(
+            parse_open_tool_call("xdg-open", &tool_arguments),
+            OpenToolCall::InvalidTarget
+        );
+    }
+}
+
+#[test]
+fn only_refusals_with_no_receiving_terminal_run_the_real_tool() {
+    for refusal in [
+        ViewerOpenRefusal::HandledLocally,
+        ViewerOpenRefusal::NoReceivingTerminal,
+        ViewerOpenRefusal::AmbiguousReceivingTerminal {
+            candidate_client_ids: Vec::new(),
+        },
+    ] {
+        assert!(refusal_runs_real_tool(&refusal), "{refusal:?}");
+    }
+    for refusal in [
+        ViewerOpenRefusal::Denied,
+        ViewerOpenRefusal::DeclinedByViewer,
+        ViewerOpenRefusal::ReceivingTerminalDisconnected,
+        ViewerOpenRefusal::MissingOpener,
+        ViewerOpenRefusal::OpenFailed,
+        ViewerOpenRefusal::InvalidUrl,
+        ViewerOpenRefusal::UnsupportedOption {
+            option_name: "application_name".to_string(),
+        },
+    ] {
+        assert!(!refusal_runs_real_tool(&refusal), "{refusal:?}");
+    }
+}
+
+#[test]
 fn an_open_call_with_no_target_runs_the_real_tool() {
     assert_eq!(
         parse_open_tool_call("xdg-open", &[]),

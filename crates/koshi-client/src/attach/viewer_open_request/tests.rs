@@ -17,6 +17,47 @@ static VIEWER_OPEN_WORKERS_STARTED_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static VIEWER_OPEN_WORKERS_RELEASED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static REVOKED_VIEWER_OPEN_CALL_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn counting_viewer_open_targets(
+    _targets: &[ViewerOpenTarget],
+    _options: &ViewerOpenOptions,
+    _server_address: Option<&str>,
+) -> ViewerOpenOutcome {
+    REVOKED_VIEWER_OPEN_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ViewerOpenOutcome::Opened
+}
+
+fn build_active_open_slot_for_test() -> ViewerOpenActiveSlot {
+    let active_open_count = Arc::new(AtomicUsize::new(0));
+    ViewerOpenActiveSlot::try_acquire(&active_open_count).expect("one free open request slot")
+}
+
+fn build_valid_access_ticket() -> ViewerOpenAccessTicket {
+    let state = ViewerOpenAccessState {
+        connection_index: INITIAL_CONNECTION_INDEX,
+        can_server_act_on_viewer: true,
+        revision: 1,
+    };
+    ViewerOpenAccessTicket {
+        shared_access: Arc::new(Mutex::new(state)),
+        connection_index: INITIAL_CONNECTION_INDEX,
+        revision: 1,
+    }
+}
+
+fn capture_access_ticket(viewer_open_requests: &ViewerOpenRequests) -> ViewerOpenAccessTicket {
+    let access = match viewer_open_requests.shared_access.lock() {
+        Ok(access) => access,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    ViewerOpenAccessTicket {
+        shared_access: Arc::clone(&viewer_open_requests.shared_access),
+        connection_index: access.connection_index,
+        revision: access.revision,
+    }
+}
 
 fn blocking_viewer_open_targets(
     _targets: &[ViewerOpenTarget],
@@ -53,6 +94,8 @@ fn a_full_viewer_open_queue_refuses_the_next_request_as_open_failed() {
         options: ViewerOpenOptions::default(),
         server_address: None,
         url_scheme_to_trust: None,
+        access_ticket: build_valid_access_ticket(),
+        active_open_slot: build_active_open_slot_for_test(),
     };
     for open_on_viewer_request_id in 0..4 {
         request_sender
@@ -476,7 +519,7 @@ fn always_on_a_question_that_offers_no_always_trusts_nothing() {
     assert_eq!(
         test_viewer_open.list_entries(),
         vec![build_question_entry(
-            "work asks to open zoommtg://join?id=1 and 1 more",
+            "work asks to open zoommtg://join?id=1, vscode://file/x",
             7,
             false
         )]
@@ -522,6 +565,13 @@ fn a_loopback_url_with_no_server_address_is_refused_as_forward_unavailable() {
 /// Hold the request `open_on_viewer_request_id` as one that waits for its
 /// forward of port `5173`.
 fn hold_forwarding_open(test_viewer_open: &mut TestViewerOpen, open_on_viewer_request_id: u64) {
+    test_viewer_open.viewer_open_requests.update_viewer_access(
+        &mut test_viewer_open.uplink,
+        &mut test_viewer_open.client,
+        INITIAL_CONNECTION_INDEX,
+        true,
+    );
+    let access_ticket = capture_access_ticket(&test_viewer_open.viewer_open_requests);
     test_viewer_open
         .viewer_open_requests
         .waiting_open_by_request_id
@@ -535,6 +585,8 @@ fn hold_forwarding_open(test_viewer_open: &mut TestViewerOpen, open_on_viewer_re
                     options: ViewerOpenOptions::default(),
                     server_address: Some("host:7654".to_string()),
                     url_scheme_to_trust: None,
+                    access_ticket,
+                    active_open_slot: build_active_open_slot_for_test(),
                 },
                 loopback_ports: vec![5173],
                 waiting_step: ViewerOpenWaitingStep::Forwarding,
@@ -554,6 +606,7 @@ fn settled_forwards_open_the_request() {
             &mut test_viewer_open.client,
             7,
             None,
+            false,
         );
 
     assert_eq!(
@@ -575,6 +628,7 @@ fn a_refused_forward_warns_and_refuses_the_request() {
             &mut test_viewer_open.client,
             7,
             Some("port 5173 is in use on this machine".to_string()),
+            false,
         );
 
     assert_eq!(
@@ -612,6 +666,7 @@ fn a_forward_word_about_a_request_that_asks_changes_nothing() {
             &mut test_viewer_open.client,
             7,
             None,
+            false,
         );
 
     assert!(test_viewer_open.has_no_finished_open());
@@ -680,4 +735,140 @@ fn a_question_while_256_questions_wait_is_refused_as_open_failed() {
         .viewer_open_requests
         .waiting_open_by_request_id
         .is_empty());
+}
+
+#[test]
+fn active_open_requests_are_limited_to_twenty_including_questions() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    let target = build_url_target("zoommtg://join?id=1");
+    for open_on_viewer_request_id in 0..VIEWER_OPEN_REQUEST_LIMIT as u64 {
+        test_viewer_open.take_open_request(
+            &build_local_home(),
+            open_on_viewer_request_id,
+            vec![target.clone()],
+        );
+    }
+    assert_eq!(
+        test_viewer_open
+            .viewer_open_requests
+            .waiting_open_by_request_id
+            .len(),
+        VIEWER_OPEN_REQUEST_LIMIT
+    );
+
+    test_viewer_open.take_open_request(
+        &build_local_home(),
+        VIEWER_OPEN_REQUEST_LIMIT as u64,
+        vec![target.clone()],
+    );
+
+    assert_eq!(
+        test_viewer_open.take_sent_request_kinds(),
+        vec![build_refusal_kind(
+            VIEWER_OPEN_REQUEST_LIMIT as u64,
+            target.clone(),
+            ViewerOpenRefusal::OpenFailed
+        )]
+    );
+    test_viewer_open.answer(0, ViewerOpenAnswer::Deny);
+    test_viewer_open.take_sent_request_kinds();
+    test_viewer_open.take_open_request(
+        &build_local_home(),
+        VIEWER_OPEN_REQUEST_LIMIT as u64 + 1,
+        vec![target],
+    );
+    assert_eq!(
+        test_viewer_open
+            .viewer_open_requests
+            .waiting_open_by_request_id
+            .len(),
+        VIEWER_OPEN_REQUEST_LIMIT
+    );
+    assert!(test_viewer_open.take_sent_request_kinds().is_empty());
+}
+
+#[test]
+fn permission_revocation_denies_and_removes_waiting_questions() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    let target = build_url_target("zoommtg://join?id=1");
+    test_viewer_open.take_open_request(&build_local_home(), 7, vec![target.clone()]);
+    assert_eq!(test_viewer_open.list_entries().len(), 1);
+
+    test_viewer_open.viewer_open_requests.update_viewer_access(
+        &mut test_viewer_open.uplink,
+        &mut test_viewer_open.client,
+        INITIAL_CONNECTION_INDEX,
+        false,
+    );
+
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .waiting_open_by_request_id
+        .is_empty());
+    assert!(test_viewer_open.list_entries().is_empty());
+    assert_eq!(
+        test_viewer_open.take_sent_request_kinds(),
+        vec![build_refusal_kind(7, target, ViewerOpenRefusal::Denied)]
+    );
+}
+
+#[test]
+fn a_worker_refuses_a_queued_request_after_permission_revocation() {
+    REVOKED_VIEWER_OPEN_CALL_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+    let shared_access = Arc::new(Mutex::new(ViewerOpenAccessState {
+        connection_index: INITIAL_CONNECTION_INDEX,
+        can_server_act_on_viewer: true,
+        revision: 1,
+    }));
+    let access_ticket = ViewerOpenAccessTicket {
+        shared_access: Arc::clone(&shared_access),
+        connection_index: INITIAL_CONNECTION_INDEX,
+        revision: 1,
+    };
+    let target = build_url_target("https://example.com/page");
+    let job = ViewerOpenJob {
+        open_on_viewer_request_id: 7,
+        connection_index: INITIAL_CONNECTION_INDEX,
+        targets: vec![target.clone()],
+        options: ViewerOpenOptions::default(),
+        server_address: None,
+        url_scheme_to_trust: None,
+        access_ticket,
+        active_open_slot: build_active_open_slot_for_test(),
+    };
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    let request_sender =
+        start_viewer_open_workers(counting_viewer_open_targets, &incoming_sender, &None);
+    {
+        let mut access = shared_access.lock().expect("access state lock");
+        access.can_server_act_on_viewer = false;
+        access.revision = 2;
+    }
+    request_sender
+        .try_send(job)
+        .expect("the worker queue accepts one job");
+    let incoming = incoming_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the worker answers the invalid request");
+    match incoming {
+        Incoming::ViewerOpenFinished {
+            open_on_viewer_request_id,
+            outcome,
+            ..
+        } => {
+            assert_eq!(open_on_viewer_request_id, 7);
+            assert_eq!(
+                outcome,
+                ViewerOpenOutcome::Refused {
+                    failed_target: target,
+                    refusal: ViewerOpenRefusal::Denied,
+                }
+            );
+        }
+        _ => panic!("a viewer opener worker sends only its answer"),
+    }
+    assert_eq!(
+        REVOKED_VIEWER_OPEN_CALL_COUNT.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
 }

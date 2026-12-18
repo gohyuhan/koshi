@@ -2020,3 +2020,28 @@ fn adding_a_scheme_to_a_file_that_is_not_kdl_changes_nothing() {
         "version 2\npane {\n"
     );
 }
+
+#[test]
+fn adding_a_scheme_checks_the_parsed_config_and_its_final_scheme_list() {
+    let invalid_config_directory = tempfile::tempdir().expect("a test directory");
+    let invalid_config_path = invalid_config_directory.path().join(APP_CONFIG_FILE_NAME);
+    let invalid_config_text = "version 999\nopen-url-schemes \"zoommtg\"\n";
+    fs::write(&invalid_config_path, invalid_config_text).expect("the file is written");
+
+    assert!(add_open_url_scheme_to_config(invalid_config_directory.path(), "zoommtg").is_err());
+    assert_eq!(
+        fs::read_to_string(&invalid_config_path).expect("the file reads"),
+        invalid_config_text
+    );
+
+    let ignored_scheme_directory = tempfile::tempdir().expect("a test directory");
+    let ignored_scheme_path = ignored_scheme_directory.path().join(APP_CONFIG_FILE_NAME);
+    let ignored_scheme_text = "version 2\nopen-url-schemes 123\n";
+    fs::write(&ignored_scheme_path, ignored_scheme_text).expect("the file is written");
+
+    assert!(add_open_url_scheme_to_config(ignored_scheme_directory.path(), "zoommtg").is_err());
+    assert_eq!(
+        fs::read_to_string(&ignored_scheme_path).expect("the file reads"),
+        ignored_scheme_text
+    );
+}

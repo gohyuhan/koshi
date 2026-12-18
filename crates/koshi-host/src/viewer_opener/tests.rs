@@ -162,3 +162,87 @@ fn a_failing_opener_reports_its_exit_status() {
         })
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_supports_every_open_option() {
+    assert_eq!(
+        super::find_unsupported_viewer_open_option(&super::SystemViewerOpenOptions {
+            application_name: Some("Preview".to_string()),
+            is_revealed: true,
+            is_new_instance: true,
+            is_in_background: true,
+        }),
+        None
+    );
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn unix_supports_is_revealed_and_names_each_other_option() {
+    assert_eq!(
+        super::find_unsupported_viewer_open_option(&super::SystemViewerOpenOptions {
+            is_revealed: true,
+            ..super::SystemViewerOpenOptions::default()
+        }),
+        None
+    );
+    assert_eq!(
+        super::find_unsupported_viewer_open_option(&super::SystemViewerOpenOptions {
+            application_name: Some("Preview".to_string()),
+            ..super::SystemViewerOpenOptions::default()
+        }),
+        Some("application_name")
+    );
+    assert_eq!(
+        super::find_unsupported_viewer_open_option(&super::SystemViewerOpenOptions {
+            is_new_instance: true,
+            ..super::SystemViewerOpenOptions::default()
+        }),
+        Some("is_new_instance")
+    );
+    assert_eq!(
+        super::find_unsupported_viewer_open_option(&super::SystemViewerOpenOptions {
+            is_in_background: true,
+            ..super::SystemViewerOpenOptions::default()
+        }),
+        Some("is_in_background")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_supports_no_open_option() {
+    assert_eq!(
+        super::find_unsupported_viewer_open_option(&super::SystemViewerOpenOptions::default()),
+        None
+    );
+    assert_eq!(
+        super::find_unsupported_viewer_open_option(&super::SystemViewerOpenOptions {
+            application_name: Some("Preview".to_string()),
+            ..super::SystemViewerOpenOptions::default()
+        }),
+        Some("application_name")
+    );
+    assert_eq!(
+        super::find_unsupported_viewer_open_option(&super::SystemViewerOpenOptions {
+            is_revealed: true,
+            ..super::SystemViewerOpenOptions::default()
+        }),
+        Some("is_revealed")
+    );
+    assert_eq!(
+        super::find_unsupported_viewer_open_option(&super::SystemViewerOpenOptions {
+            is_new_instance: true,
+            ..super::SystemViewerOpenOptions::default()
+        }),
+        Some("is_new_instance")
+    );
+    assert_eq!(
+        super::find_unsupported_viewer_open_option(&super::SystemViewerOpenOptions {
+            is_in_background: true,
+            ..super::SystemViewerOpenOptions::default()
+        }),
+        Some("is_in_background")
+    );
+}

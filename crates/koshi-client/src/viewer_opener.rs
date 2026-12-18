@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 
 use koshi_core::text::{decode_percent_escapes, sanitize_reported_text};
 use koshi_host::viewer_opener::{
-    open_target_with_system_viewer, SystemViewerOpenError, SystemViewerOpenOptions,
-    SystemViewerTarget,
+    find_unsupported_viewer_open_option, open_target_with_system_viewer, SystemViewerOpenError,
+    SystemViewerOpenOptions, SystemViewerTarget,
 };
 use koshi_ipc::forward_stream::find_loopback_url_port;
 use koshi_ipc::protocol::{
@@ -55,8 +55,12 @@ pub struct ViewerOpenQuestion {
 /// - A URL whose scheme `open_url_schemes` lists opens with no question.
 /// - A URL of any other scheme, a file, a folder, and any request that names
 ///   an application ask.
-/// - `Always` is offered when every target that asks is a URL of one scheme
-///   and the request names no application.
+/// - `Always` is offered when every target that asks is a URL of one scheme,
+///   no application option is set, and there are no loopback ports to forward.
+/// - Any target other than a URL scheme trusted above asks the person.
+/// - An application option or loopback ports make the plan ask the person.
+/// - An open option this platform's opener cannot apply is refused with
+///   [`ViewerOpenRefusal::UnsupportedOption`].
 ///
 /// Example: `zoommtg://join?id=1` from `work` asks
 /// `work asks to open zoommtg://join?id=1` with `Always` for `zoommtg`.
@@ -64,15 +68,17 @@ pub struct ViewerOpenQuestion {
 /// # Errors
 /// The refusal of the first target that cannot open:
 /// [`ViewerOpenRefusal::InvalidUrl`] for a URL with no scheme or the `file`
-/// scheme, and [`ViewerOpenRefusal::WrongTargetKind`] for a file or a folder
-/// on a Windows viewer, which shows no session folder.
+/// scheme, [`ViewerOpenRefusal::WrongTargetKind`] for a file or a folder
+/// on a Windows viewer, which shows no session folder, and
+/// [`ViewerOpenRefusal::UnsupportedOption`] when an open option cannot apply
+/// on this platform.
 pub fn build_viewer_open_plan(
     session_name: &str,
     targets: &[ViewerOpenTarget],
     options: &ViewerOpenOptions,
     open_url_schemes: &[String],
 ) -> Result<ViewerOpenPlan, ViewerOpenOutcome> {
-    let mut first_asking_target: Option<&ViewerOpenTarget> = None;
+    let mut has_asking_target = false;
     let mut asking_url_schemes: Vec<String> = Vec::new();
     let mut has_asking_path = false;
     let mut loopback_ports: Vec<u16> = Vec::new();
@@ -90,7 +96,7 @@ pub fn build_viewer_open_plan(
                     "http" | "https" => loopback_ports.extend(list_loopback_url_ports(url)),
                     _ if open_url_schemes.contains(&url_scheme) => {}
                     _ => {
-                        first_asking_target.get_or_insert(target);
+                        has_asking_target = true;
                         if !asking_url_schemes.contains(&url_scheme) {
                             asking_url_schemes.push(url_scheme);
                         }
@@ -101,26 +107,46 @@ pub fn build_viewer_open_plan(
                 if cfg!(windows) {
                     return Err(refusal_outcome(target, ViewerOpenRefusal::WrongTargetKind));
                 }
-                first_asking_target.get_or_insert(target);
+                has_asking_target = true;
                 has_asking_path = true;
             }
         }
     }
+    if targets.is_empty() {
+        return Ok(ViewerOpenPlan {
+            open_question: None,
+            loopback_ports,
+        });
+    }
     loopback_ports.sort_unstable();
     loopback_ports.dedup();
     let application_name = options.application_name.as_deref();
-    let question_target = match (first_asking_target, application_name, targets.first()) {
-        (Some(asking_target), _, _) => asking_target,
-        (None, Some(_), Some(first_target)) => first_target,
-        (None, _, _) => {
-            return Ok(ViewerOpenPlan {
-                open_question: None,
-                loopback_ports,
-            })
-        }
+    let system_options = SystemViewerOpenOptions {
+        application_name: options.application_name.clone(),
+        is_revealed: options.is_revealed,
+        is_new_instance: options.is_new_instance,
+        is_in_background: options.is_in_background,
     };
+    if let Some(option_name) = find_unsupported_viewer_open_option(&system_options) {
+        return Err(refusal_outcome(
+            &targets[0],
+            ViewerOpenRefusal::UnsupportedOption {
+                option_name: option_name.to_string(),
+            },
+        ));
+    }
+    let is_question_needed =
+        has_asking_target || application_name.is_some() || !loopback_ports.is_empty();
+    if !is_question_needed {
+        return Ok(ViewerOpenPlan {
+            open_question: None,
+            loopback_ports,
+        });
+    }
     let trusted_url_scheme = match asking_url_schemes.as_slice() {
-        [only_url_scheme] if !has_asking_path && application_name.is_none() => {
+        [only_url_scheme]
+            if !has_asking_path && application_name.is_none() && loopback_ports.is_empty() =>
+        {
             Some(only_url_scheme.clone())
         }
         _ => None,
@@ -129,8 +155,8 @@ pub fn build_viewer_open_plan(
         open_question: Some(ViewerOpenQuestion {
             question_text: format_viewer_open_question_text(
                 session_name,
-                question_target,
-                targets.len(),
+                targets,
+                &loopback_ports,
                 application_name,
             ),
             trusted_url_scheme,
@@ -157,8 +183,8 @@ fn list_loopback_url_ports(url: &str) -> Vec<u16> {
         let query_value = query_pair
             .split_once('=')
             .map_or(query_pair, |(_, query_value)| query_value);
-        if let Some(loopback_port) =
-            decode_percent_escapes(query_value).and_then(|value| find_loopback_url_port(&value))
+        if let Some(loopback_port) = decode_percent_escapes(query_value)
+            .and_then(|decoded_query_value| find_loopback_url_port(&decoded_query_value))
         {
             loopback_ports.push(loopback_port);
         }
@@ -166,31 +192,45 @@ fn list_loopback_url_ports(url: &str) -> Vec<u16> {
     loopback_ports
 }
 
-/// The text of the question about an open request of `target_count`
-/// targets from the session `session_name`: `question_target` names the
-/// first target that asks, the other targets count as `and <n> more`, and
-/// `application_name` follows as `in <application>`. Each part from the
+/// The text of the question about an open request of `targets` from the
+/// session `session_name`: every target follows as a sanitized value, then
+/// the application name and forwarded loopback ports. Every part from the
 /// session is sanitized ([`sanitize_reported_text`]).
 ///
-/// Example: `work asks to open /home/user/tmp/run.sh and 1 more in Terminal`.
+/// Example: `work asks to open https://example.com and /home/user/run.sh`
 fn format_viewer_open_question_text(
     session_name: &str,
-    question_target: &ViewerOpenTarget,
-    target_count: usize,
+    targets: &[ViewerOpenTarget],
+    loopback_ports: &[u16],
     application_name: Option<&str>,
 ) -> String {
-    let target_text = match question_target {
-        ViewerOpenTarget::Url { url } => sanitize_reported_text(url),
-        ViewerOpenTarget::File { path_names } | ViewerOpenTarget::Folder { path_names } => {
-            sanitize_reported_text(&format!("/{}", path_names.join("/")))
-        }
-    };
-    let mut question_text = format!("{session_name} asks to open {target_text}");
-    if target_count > 1 {
-        question_text.push_str(&format!(" and {} more", target_count - 1));
-    }
+    let target_texts: Vec<String> = targets
+        .iter()
+        .map(|target| match target {
+            ViewerOpenTarget::Url { url } => sanitize_reported_text(url),
+            ViewerOpenTarget::File { path_names } | ViewerOpenTarget::Folder { path_names } => {
+                sanitize_reported_text(&format!("/{}", path_names.join("/")))
+            }
+        })
+        .collect();
+    let mut question_text = format!("{session_name} asks to open {}", target_texts.join(", "));
     if let Some(application_name) = application_name {
         question_text.push_str(&format!(" in {}", sanitize_reported_text(application_name)));
+    }
+    if !loopback_ports.is_empty() {
+        let port_texts: Vec<String> = loopback_ports
+            .iter()
+            .map(|loopback_port| loopback_port.to_string())
+            .collect();
+        let port_word = if loopback_ports.len() == 1 {
+            "port"
+        } else {
+            "ports"
+        };
+        question_text.push_str(&format!(
+            " and forward localhost {port_word} {} on this machine",
+            port_texts.join(", ")
+        ));
     }
     question_text
 }
@@ -228,6 +268,16 @@ fn open_on_viewer_with_path(
         is_new_instance: options.is_new_instance,
         is_in_background: options.is_in_background,
     };
+    if let Some(first_target) = targets.first() {
+        if let Some(option_name) = find_unsupported_viewer_open_option(&system_options) {
+            return refusal_outcome(
+                first_target,
+                ViewerOpenRefusal::UnsupportedOption {
+                    option_name: option_name.to_string(),
+                },
+            );
+        }
+    }
     let mut resolved_mount_path: Option<PathBuf> = None;
     for target in targets {
         let system_target = match target {
@@ -258,7 +308,10 @@ fn open_on_viewer_with_path(
         {
             let refusal = match open_error {
                 SystemViewerOpenError::MissingOpener { .. } => ViewerOpenRefusal::MissingOpener,
-                SystemViewerOpenError::OpenFailed { .. } => ViewerOpenRefusal::OpenFailed,
+                SystemViewerOpenError::OpenFailed { tool_name, detail } => {
+                    tracing::warn!(tool_name, %detail, "viewer opener failed");
+                    ViewerOpenRefusal::OpenFailed
+                }
             };
             return refusal_outcome(target, refusal);
         }

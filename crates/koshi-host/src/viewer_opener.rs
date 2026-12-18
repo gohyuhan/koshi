@@ -25,6 +25,47 @@ pub struct SystemViewerOpenOptions {
     pub is_in_background: bool,
 }
 
+/// Name of the first option in `options` this platform's opener cannot apply.
+///
+/// macOS supports every option. Unix openers other than macOS support
+/// `is_revealed` alone. Windows supports none of the options.
+#[must_use]
+pub fn find_unsupported_viewer_open_option(
+    options: &SystemViewerOpenOptions,
+) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = options;
+        None
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if options.application_name.is_some() {
+            Some("application_name")
+        } else if options.is_new_instance {
+            Some("is_new_instance")
+        } else if options.is_in_background {
+            Some("is_in_background")
+        } else {
+            None
+        }
+    }
+    #[cfg(windows)]
+    {
+        if options.application_name.is_some() {
+            Some("application_name")
+        } else if options.is_revealed {
+            Some("is_revealed")
+        } else if options.is_new_instance {
+            Some("is_new_instance")
+        } else if options.is_in_background {
+            Some("is_in_background")
+        } else {
+            None
+        }
+    }
+}
+
 /// Why this machine did not open a target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemViewerOpenError {

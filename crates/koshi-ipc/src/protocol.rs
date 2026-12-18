@@ -1642,6 +1642,11 @@ pub enum ViewerOpenRefusal {
     OpenFailed,
     /// The target kind is not supported by the viewer.
     WrongTargetKind,
+    /// This terminal cannot apply one requested open option.
+    UnsupportedOption {
+        /// The option the terminal cannot apply.
+        option_name: String,
+    },
     /// The session folder needed to resolve the path is unavailable.
     SessionFolderUnavailable,
     /// The forward needed to reach the viewer is unavailable.

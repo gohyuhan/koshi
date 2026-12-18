@@ -153,6 +153,12 @@ fn refusals_use_the_documented_text() {
         "the receiving terminal cannot open a file or a folder; run koshi download to bring a copy"
     );
     assert_eq!(
+        format_viewer_open_refusal(&ViewerOpenRefusal::UnsupportedOption {
+            option_name: "is_new_instance".to_string(),
+        }),
+        "the receiving terminal cannot apply the open option is_new_instance"
+    );
+    assert_eq!(
         format_viewer_open_refusal(&ViewerOpenRefusal::OpenFailed),
         "the receiving terminal could not open the target"
     );
@@ -299,5 +305,15 @@ fn a_socket_target_is_not_a_file_or_a_folder() {
     assert_eq!(
         failure_detail,
         format!("{} is not a file or a folder", socket_path.display())
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_path_with_a_prefix_other_than_a_drive_name_is_refused() {
+    let path = Path::new("\\\\server\\share\\report.pdf");
+    assert_eq!(
+        build_path_names(path),
+        Err(format!("{} has an unsupported path prefix", path.display()))
     );
 }

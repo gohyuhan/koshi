@@ -153,13 +153,30 @@ pub fn decode_percent_escapes(encoded_text: &str) -> Option<String> {
 /// not start with `file://`, a URL with no `/` after its host, and a path
 /// that does not decode.
 ///
+/// The `file:` scheme is ASCII case-insensitive. A `?` or `#` before the
+/// first path `/` gives `None`. A `?` or `#` in the path ends it before
+/// percent-decoding.
+///
 /// Example: `file://desk/home/user/my%20notes.md` gives `desk` and
-/// `/home/user/my notes.md`, and `file:///C:/Users/x` gives an empty host and
-/// `/C:/Users/x`.
+/// `/home/user/my notes.md`, `FILE:///C:/Users/x` gives an empty host and
+/// `/C:/Users/x`, and `file://desk/home/user/report.pdf?download=1` gives
+/// `desk` and `/home/user/report.pdf`.
 #[must_use]
 pub fn parse_file_url(url_text: &str) -> Option<(&str, String)> {
-    let url_rest = url_text.strip_prefix("file://")?;
+    let scheme_prefix = url_text.get(.."file://".len())?;
+    if !scheme_prefix.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let url_rest = &url_text["file://".len()..];
     let path_start = url_rest.find('/')?;
-    let decoded_path = decode_percent_escapes(&url_rest[path_start..])?;
-    Some((&url_rest[..path_start], decoded_path))
+    let host = &url_rest[..path_start];
+    if host.contains(['?', '#']) {
+        return None;
+    }
+    let path_with_suffix = &url_rest[path_start..];
+    let path = path_with_suffix
+        .find(['?', '#'])
+        .map_or(path_with_suffix, |path_end| &path_with_suffix[..path_end]);
+    let decoded_path = decode_percent_escapes(path)?;
+    Some((host, decoded_path))
 }
