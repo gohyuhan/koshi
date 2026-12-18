@@ -1806,7 +1806,7 @@ impl SessionFolder {
                 .local_store
                 .remove(&path_names)
                 .map_err(local_store_error_to_session)?;
-            self.remove_entry_id(entry_id)?;
+            self.remove_entry_subtree_id(entry_id)?;
             lock(&self.shared.kept_entries).remove_entry(&path_names);
             return Ok(());
         }
@@ -2365,32 +2365,15 @@ impl SessionFolder {
         }
     }
 
-    /// Remove `entry_id` from the id table and persist the leave line.
-    fn remove_entry_id(&self, entry_id: u64) -> Result<(), SessionFolderError> {
-        self.check_id_state()?;
-        let mut writer = lock(&self.shared.id_append_lock);
-        let changed = lock(&self.shared.id_table).remove_entry_id(entry_id);
-        if !changed {
-            return Err(SessionFolderError::StaleEntryId);
-        }
-        self.remove_exclusive_create_verifier(entry_id);
-        self.persist_pending_id_lines_locked(&mut writer)
-    }
-
-    /// Remove `entry_id` and every descendant from the id table and
-    /// persist the leave lines.
+    /// Remove `entry_id` and every descendant from the id table, delete
+    /// their exclusive-create verifiers, and persist the leave lines.
     fn remove_entry_subtree_id(&self, entry_id: u64) -> Result<(), SessionFolderError> {
         self.check_id_state()?;
         let mut writer = lock(&self.shared.id_append_lock);
-        let removed_entry_ids = {
-            let mut table = lock(&self.shared.id_table);
-            let mut removed_entry_ids = table.descendant_entry_ids(entry_id);
-            if !table.remove_entry_id(entry_id) {
-                return Err(SessionFolderError::StaleEntryId);
-            }
-            removed_entry_ids.push(entry_id);
-            removed_entry_ids
-        };
+        let removed_entry_ids = lock(&self.shared.id_table).remove_entry_subtree(entry_id);
+        if removed_entry_ids.is_empty() {
+            return Err(SessionFolderError::StaleEntryId);
+        }
         for removed_entry_id in removed_entry_ids {
             self.remove_exclusive_create_verifier(removed_entry_id);
         }
@@ -2452,7 +2435,8 @@ impl SessionFolder {
         )
     }
 
-    /// Move `entry_id` in the id table, dropping a replaced id, and persist
+    /// Move `entry_id` in the id table, remove a replaced id with its
+    /// descendants, delete their exclusive-create verifiers, and persist
     /// the lines.
     fn move_entry_id(
         &self,
@@ -2463,24 +2447,25 @@ impl SessionFolder {
     ) -> Result<(), SessionFolderError> {
         self.check_id_state()?;
         let mut writer = lock(&self.shared.id_append_lock);
-        {
+        let removed_entry_ids = {
             let mut table = lock(&self.shared.id_table);
             if table.find_entry_id(new_parent_entry_id, new_entry_name) == Some(entry_id) {
                 return Ok(());
             }
-            if let Some(replaced) = replaced_entry_id {
-                if replaced != entry_id {
-                    table.remove_entry_id(replaced);
-                }
-            }
-            if !table.move_entry_id(entry_id, new_parent_entry_id, new_entry_name) {
+            let mut removed_entry_ids = match replaced_entry_id {
+                Some(replaced) if replaced != entry_id => table.remove_entry_subtree(replaced),
+                _ => Vec::new(),
+            };
+            let Some(standing_replaced_entry_ids) =
+                table.move_entry_id(entry_id, new_parent_entry_id, new_entry_name)
+            else {
                 return Err(SessionFolderError::StaleEntryId);
-            }
-        }
-        if let Some(replaced_entry_id) = replaced_entry_id {
-            if replaced_entry_id != entry_id {
-                self.remove_exclusive_create_verifier(replaced_entry_id);
-            }
+            };
+            removed_entry_ids.extend(standing_replaced_entry_ids);
+            removed_entry_ids
+        };
+        for removed_entry_id in removed_entry_ids {
+            self.remove_exclusive_create_verifier(removed_entry_id);
         }
         self.persist_pending_id_lines_locked(&mut writer)
     }

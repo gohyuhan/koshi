@@ -282,3 +282,98 @@ fn find_entry_id_answers_the_standing_id_and_queues_no_line() {
         Vec::<String>::new()
     );
 }
+
+#[test]
+fn remove_entry_subtree_removes_descendants_and_reload_keeps_other_ids() {
+    let mut saved = open_test_table();
+    let folder_id = saved.table.assign_entry_id(ROOT_ENTRY_ID, "folder");
+    let child_id = saved.table.assign_entry_id(folder_id, "child.txt");
+    let other_id = saved.table.assign_entry_id(ROOT_ENTRY_ID, "other.txt");
+    assert_eq!(
+        saved.table.remove_entry_subtree(folder_id),
+        vec![child_id, folder_id]
+    );
+    assert_eq!(saved.table.get_path_names(child_id), None);
+    assert_eq!(saved.table.get_path_names(folder_id), None);
+    append_pending_lines(
+        &saved.ids_file_path,
+        &saved.table.take_pending_append_lines(),
+    );
+    let reloaded = IdTable::open(&saved.ids_file_path).expect("the table reopens");
+    assert_eq!(
+        reloaded.get_path_names(other_id),
+        Some(vec!["other.txt".to_string()])
+    );
+    assert_eq!(reloaded.get_path_names(child_id), None);
+}
+
+#[test]
+fn remove_entry_subtree_of_root_or_unknown_id_removes_nothing() {
+    let mut test_table = open_test_table();
+    let file_id = test_table.table.assign_entry_id(ROOT_ENTRY_ID, "file.txt");
+    let _ = test_table.table.take_pending_append_lines();
+    assert_eq!(
+        test_table.table.remove_entry_subtree(ROOT_ENTRY_ID),
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        test_table.table.remove_entry_subtree(file_id + 1),
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        test_table.table.take_pending_append_lines(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        test_table.table.get_path_names(file_id),
+        Some(vec!["file.txt".to_string()])
+    );
+}
+
+#[test]
+fn moved_folder_keeps_its_children_before_and_after_reload() {
+    let mut saved = open_test_table();
+    let folder_id = saved.table.assign_entry_id(ROOT_ENTRY_ID, "folder");
+    let child_id = saved.table.assign_entry_id(folder_id, "child.txt");
+    assert_eq!(
+        saved
+            .table
+            .move_entry_id(folder_id, ROOT_ENTRY_ID, "renamed"),
+        Some(Vec::new())
+    );
+    assert_eq!(saved.table.descendant_entry_ids(folder_id), vec![child_id]);
+    append_pending_lines(
+        &saved.ids_file_path,
+        &saved.table.take_pending_append_lines(),
+    );
+    let reloaded = IdTable::open(&saved.ids_file_path).expect("the table reopens");
+    assert_eq!(reloaded.descendant_entry_ids(folder_id), vec![child_id]);
+    assert_eq!(
+        reloaded.get_path_names(child_id),
+        Some(vec!["renamed".to_string(), "child.txt".to_string()])
+    );
+}
+
+#[test]
+fn move_over_a_folder_removes_the_replaced_subtree_and_reload_keeps_the_moved_id() {
+    let mut saved = open_test_table();
+    let source_id = saved.table.assign_entry_id(ROOT_ENTRY_ID, "source");
+    let replaced_id = saved.table.assign_entry_id(ROOT_ENTRY_ID, "destination");
+    let replaced_child_id = saved.table.assign_entry_id(replaced_id, "stale.txt");
+    assert_eq!(
+        saved
+            .table
+            .move_entry_id(source_id, ROOT_ENTRY_ID, "destination"),
+        Some(vec![replaced_child_id, replaced_id])
+    );
+    append_pending_lines(
+        &saved.ids_file_path,
+        &saved.table.take_pending_append_lines(),
+    );
+    let reloaded = IdTable::open(&saved.ids_file_path).expect("the table reopens");
+    assert_eq!(
+        reloaded.get_path_names(source_id),
+        Some(vec!["destination".to_string()])
+    );
+    assert_eq!(reloaded.get_path_names(replaced_child_id), None);
+}

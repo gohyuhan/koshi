@@ -1,4 +1,4 @@
-//! Tests for macOS NFS session folder mount helpers.
+//! Tests for the session folder mount table parser.
 
 use super::*;
 

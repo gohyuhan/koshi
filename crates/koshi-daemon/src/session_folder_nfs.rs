@@ -24,7 +24,8 @@ use koshi_ipc::file_service::{
     FileServiceWatchRecord,
 };
 
-use crate::session_folder::{SessionFolder, SessionFolderError, ROOT_ENTRY_ID};
+use crate::session_folder::{SessionFolder, ROOT_ENTRY_ID};
+use crate::session_folder_mount_table::parse_mounted_session_folder_paths;
 use crate::session_folder_nfs_rpc::{
     add_replay_mark, handle_rpc_record, load_or_create_write_verifier, nfs_time_pair,
     remove_replay_mark, ReplayMark, SharedServer, MAX_RECORD_BYTE_COUNT,
@@ -146,11 +147,6 @@ impl MountedSessionFolder {
         Ok(())
     }
 
-    /// Unmount the folder state after the system detached the mount.
-    pub fn unmount(&self) -> Result<(), SessionFolderError> {
-        self.session_folder.unmount()
-    }
-
     /// Wait for the watch thread after the session folder closed its
     /// watch stream.
     pub fn join_watch_thread(&mut self) -> io::Result<()> {
@@ -189,26 +185,6 @@ pub fn list_mounted_session_folder_paths() -> io::Result<Vec<PathBuf>> {
         &mount_text,
         &home_directory,
     ))
-}
-
-fn parse_mounted_session_folder_paths(mount_text: &str, home_directory: &Path) -> Vec<PathBuf> {
-    let koshi_mount_root = home_directory.join("koshi");
-    let mount_source = "127.0.0.1:/ on ";
-    let mut mount_paths = Vec::new();
-    for mount_line in mount_text.lines() {
-        let Some(source_start) = mount_line.find(mount_source) else {
-            continue;
-        };
-        let mount_description = &mount_line[source_start + mount_source.len()..];
-        let Some(options_start) = mount_description.rfind(" (") else {
-            continue;
-        };
-        let mount_path = PathBuf::from(&mount_description[..options_start]);
-        if mount_path.starts_with(&koshi_mount_root) {
-            mount_paths.push(mount_path);
-        }
-    }
-    mount_paths
 }
 
 /// Detach a mount left by the previous router process.
@@ -982,6 +958,3 @@ fn read_exact_record_bytes(
     }
     true
 }
-
-#[cfg(test)]
-mod tests;
