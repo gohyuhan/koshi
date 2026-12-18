@@ -1375,6 +1375,10 @@ fn current_user_group_id() -> u32 {
     }
 }
 
+fn convert_block_count_to_u64<BlockCount: Into<u64>>(block_count: BlockCount) -> u64 {
+    block_count.into()
+}
+
 fn folder_space(path: &Path) -> (u64, u64, u64) {
     #[cfg(unix)]
     {
@@ -1391,9 +1395,9 @@ fn folder_space(path: &Path) -> (u64, u64, u64) {
         // SAFETY: statvfs returned success and initialized statistics.
         let statistics = unsafe { statistics.assume_init() };
         let block_size = statistics.f_frsize;
-        let total_blocks = u64::from(statistics.f_blocks);
-        let free_blocks = u64::from(statistics.f_bfree);
-        let available_blocks = u64::from(statistics.f_bavail);
+        let total_blocks = convert_block_count_to_u64(statistics.f_blocks);
+        let free_blocks = convert_block_count_to_u64(statistics.f_bfree);
+        let available_blocks = convert_block_count_to_u64(statistics.f_bavail);
         (
             total_blocks.saturating_mul(block_size),
             free_blocks.saturating_mul(block_size),
