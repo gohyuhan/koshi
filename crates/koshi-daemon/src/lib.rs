@@ -67,6 +67,7 @@ pub mod session_folder_mount;
 #[cfg(target_os = "macos")]
 pub mod session_folder_nfs;
 /// The NFSv3 protocol over one session folder.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod session_folder_nfs_rpc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod session_folder_service;

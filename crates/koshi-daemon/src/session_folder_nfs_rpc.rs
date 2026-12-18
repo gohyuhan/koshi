@@ -1391,9 +1391,9 @@ fn folder_space(path: &Path) -> (u64, u64, u64) {
         // SAFETY: statvfs returned success and initialized statistics.
         let statistics = unsafe { statistics.assume_init() };
         let block_size = statistics.f_frsize;
-        let total_blocks = statistics.f_blocks as u64;
-        let free_blocks = statistics.f_bfree as u64;
-        let available_blocks = statistics.f_bavail as u64;
+        let total_blocks = u64::from(statistics.f_blocks);
+        let free_blocks = u64::from(statistics.f_bfree);
+        let available_blocks = u64::from(statistics.f_bavail);
         (
             total_blocks.saturating_mul(block_size),
             free_blocks.saturating_mul(block_size),
