@@ -166,9 +166,9 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 #[cfg(unix)]
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -2280,6 +2280,9 @@ enum Incoming {
     ImageOutputReady,
     /// One answer of the viewer opener worker, ready for the session.
     ViewerOpenFinished {
+        /// Which connection the worker received the open request on, as
+        /// [`Incoming::Frame`] numbers it.
+        connection_index: u64,
         /// Which open request this answers.
         open_on_viewer_request_id: u64,
         /// What opening the targets ended with.
@@ -4155,6 +4158,83 @@ fn run_attachment<B: Backend, W: Write>(
     )
 }
 
+type ViewerOpenTargetOpener =
+    fn(&[ViewerOpenTarget], &ViewerOpenOptions, Option<&str>) -> ViewerOpenOutcome;
+
+const VIEWER_OPEN_WORKER_THREAD_COUNT: usize = 4;
+const VIEWER_OPEN_QUEUED_REQUEST_LIMIT: usize = 16;
+
+struct ViewerOpenJob {
+    open_on_viewer_request_id: u64,
+    connection_index: u64,
+    targets: Vec<ViewerOpenTarget>,
+    options: ViewerOpenOptions,
+    server_address: Option<String>,
+}
+
+fn start_viewer_open_workers(
+    open_viewer_targets: ViewerOpenTargetOpener,
+    incoming_sender: &mpsc::SyncSender<Incoming>,
+) -> mpsc::SyncSender<ViewerOpenJob> {
+    let (request_sender, request_receiver) =
+        mpsc::sync_channel::<ViewerOpenJob>(VIEWER_OPEN_QUEUED_REQUEST_LIMIT);
+    let shared_request_receiver = Arc::new(Mutex::new(request_receiver));
+    for worker_index in 0..VIEWER_OPEN_WORKER_THREAD_COUNT {
+        let request_receiver = Arc::clone(&shared_request_receiver);
+        let incoming_sender = incoming_sender.clone();
+        let thread_name = format!("koshi-viewer-opener-{worker_index}");
+        let spawn_result = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || loop {
+                let job = {
+                    let receiver = match request_receiver.lock() {
+                        Ok(receiver) => receiver,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    receiver.recv()
+                };
+                let Ok(job) = job else {
+                    break;
+                };
+                let outcome =
+                    open_viewer_targets(&job.targets, &job.options, job.server_address.as_deref());
+                let _ = incoming_sender.send(Incoming::ViewerOpenFinished {
+                    connection_index: job.connection_index,
+                    open_on_viewer_request_id: job.open_on_viewer_request_id,
+                    outcome,
+                });
+            });
+        if let Err(spawn_error) = spawn_result {
+            tracing::warn!(%spawn_error, "could not start a viewer opener worker thread");
+        }
+    }
+    request_sender
+}
+
+fn viewer_open_server_address(home: &Home) -> Option<&str> {
+    match home {
+        Home::Local { .. } => None,
+        Home::Remote { server_address } => Some(server_address.as_str()),
+    }
+}
+
+fn send_viewer_open_refusal(
+    uplink: &mut Uplink,
+    open_on_viewer_request_id: u64,
+    failed_target: Option<ViewerOpenTarget>,
+    refusal: ViewerOpenRefusal,
+) {
+    if let Some(failed_target) = failed_target {
+        uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
+            open_on_viewer_request_id,
+            outcome: ViewerOpenOutcome::Refused {
+                failed_target,
+                refusal,
+            },
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_attachment_with_opener<B: Backend, W: Write>(
     home: &Home,
@@ -4170,12 +4250,13 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
     terminal_writer: &mut W,
     incoming_sender: mpsc::SyncSender<Incoming>,
     incoming_receiver: mpsc::Receiver<Incoming>,
-    open_viewer_targets: fn(&[ViewerOpenTarget], &ViewerOpenOptions) -> ViewerOpenOutcome,
+    open_viewer_targets: ViewerOpenTargetOpener,
 ) -> AttachmentEnding {
     // Which connection the loop is reading. Coming back after the session
     // replaces its own process image counts up, and the loop drops every frame
     // that does not carry this number.
     let mut current_connection_index: u64 = INITIAL_CONNECTION_INDEX;
+    let mut viewer_open_request_sender: Option<mpsc::SyncSender<ViewerOpenJob>> = None;
     let mut last_mouse_frame: Option<MouseFrame> = None;
     let mut image_cache = paint::ImageCache::new();
     let mut deferred_incoming_event = None;
@@ -4552,27 +4633,40 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                             options,
                             ..
                         }) => {
-                            let failed_target = targets.first().cloned();
-                            let incoming_sender = incoming_sender.clone();
-                            let spawn_result = std::thread::Builder::new()
-                                .name("koshi-viewer-opener".to_string())
-                                .spawn(move || {
-                                    let outcome = open_viewer_targets(&targets, &options);
-                                    let _ = incoming_sender.send(Incoming::ViewerOpenFinished {
-                                        open_on_viewer_request_id,
-                                        outcome,
+                            if !uplink.sent_viewer_consent.can_server_act_on_viewer {
+                                send_viewer_open_refusal(
+                                    uplink,
+                                    open_on_viewer_request_id,
+                                    targets.first().cloned(),
+                                    ViewerOpenRefusal::Denied,
+                                );
+                            } else {
+                                let failed_target = targets.first().cloned();
+                                let request_sender =
+                                    viewer_open_request_sender.get_or_insert_with(|| {
+                                        start_viewer_open_workers(
+                                            open_viewer_targets,
+                                            &incoming_sender,
+                                        )
                                     });
-                                });
-                            if let Err(spawn_error) = spawn_result {
-                                tracing::warn!(%spawn_error, "could not start the viewer opener thread");
-                                if let Some(failed_target) = failed_target {
-                                    uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
+                                let job = ViewerOpenJob {
+                                    open_on_viewer_request_id,
+                                    connection_index: current_connection_index,
+                                    targets,
+                                    options,
+                                    server_address: viewer_open_server_address(home)
+                                        .map(str::to_owned),
+                                };
+                                if request_sender.try_send(job).is_err() {
+                                    tracing::warn!(
+                                        "the viewer opener request queue refused a request"
+                                    );
+                                    send_viewer_open_refusal(
+                                        uplink,
                                         open_on_viewer_request_id,
-                                        outcome: ViewerOpenOutcome::Refused {
-                                            failed_target,
-                                            refusal: ViewerOpenRefusal::OpenFailed,
-                                        },
-                                    });
+                                        failed_target,
+                                        ViewerOpenRefusal::OpenFailed,
+                                    );
                                 }
                             }
                         }
@@ -4650,13 +4744,16 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                     uplink.send_viewer_consent(viewer_consent);
                 }
                 Incoming::ViewerOpenFinished {
+                    connection_index,
                     open_on_viewer_request_id,
                     outcome,
                 } => {
-                    uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
-                        open_on_viewer_request_id,
-                        outcome,
-                    });
+                    if connection_index == current_connection_index {
+                        uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
+                            open_on_viewer_request_id,
+                            outcome,
+                        });
+                    }
                 }
                 // The pass ends with the refresh that paints the result.
                 Incoming::ImageOutputReady => {}

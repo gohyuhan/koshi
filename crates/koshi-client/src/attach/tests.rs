@@ -10271,23 +10271,92 @@ fn run_attachment_until_first_request(
     AttachmentEnding,
     Result<IpcRequestKind, mpsc::RecvTimeoutError>,
 ) {
+    run_attachment_until_first_request_with_opener(
+        &build_local_home(),
+        client,
+        screen,
+        vec![first_incoming],
+        false,
+        |_, _, _| ViewerOpenOutcome::Opened,
+        |_| true,
+    )
+}
+
+fn is_open_on_viewer_answer(request_kind: &IpcRequestKind) -> bool {
+    matches!(request_kind, IpcRequestKind::OpenOnViewerAnswer { .. })
+}
+
+fn is_clipboard_read_answer(request_kind: &IpcRequestKind) -> bool {
+    matches!(request_kind, IpcRequestKind::ClipboardReadAnswer { .. })
+}
+
+static VIEWER_OPEN_WORKERS_STARTED_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static VIEWER_OPEN_WORKERS_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn blocking_viewer_open_targets(
+    _targets: &[ViewerOpenTarget],
+    _options: &ViewerOpenOptions,
+    _server_address: Option<&str>,
+) -> ViewerOpenOutcome {
+    VIEWER_OPEN_WORKERS_STARTED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    while !VIEWER_OPEN_WORKERS_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
+        thread::yield_now();
+    }
+    ViewerOpenOutcome::Opened
+}
+
+struct ViewerOpenWorkersReleaseGuard;
+
+impl Drop for ViewerOpenWorkersReleaseGuard {
+    fn drop(&mut self) {
+        VIEWER_OPEN_WORKERS_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn run_attachment_until_first_request_with_opener(
+    home: &Home,
+    client: &mut Client,
+    screen: &mut Screen<TestBackend>,
+    incoming_events: Vec<Incoming>,
+    can_server_act_on_viewer: bool,
+    open_viewer_targets: ViewerOpenTargetOpener,
+    first_request_is_wanted: fn(&IpcRequestKind) -> bool,
+) -> (
+    AttachmentEnding,
+    Result<IpcRequestKind, mpsc::RecvTimeoutError>,
+) {
     let client_id = client.get_client_id();
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
+    uplink.sent_viewer_consent.can_server_act_on_viewer = can_server_act_on_viewer;
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     let producer_sender = incoming_sender.clone();
     let producer_thread = thread::spawn(move || {
-        producer_sender
-            .send(first_incoming)
-            .expect("the attachment loop accepts the frame");
-        let first_request = request_receiver.recv_timeout(Duration::from_secs(5));
+        for incoming_event in incoming_events {
+            producer_sender
+                .send(incoming_event)
+                .expect("the attachment loop accepts the incoming event");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first_request = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match request_receiver.recv_timeout(remaining) {
+                Ok(request) if first_request_is_wanted(&request.request_kind) => {
+                    break Ok(request.request_kind)
+                }
+                Ok(_) => {}
+                Err(error) => break Err(error),
+            }
+        };
         producer_sender
             .send(build_input_incoming(RuntimeEvent::Quit, Instant::now()))
             .expect("the attachment loop accepts the terminal end");
-        first_request.map(|first_request| first_request.request_kind)
+        first_request
     });
     let attachment_ending = run_attachment_with_opener(
-        &build_local_home(),
+        home,
         SessionId::new(),
         client_id,
         ConnectionToken::generate(),
@@ -10300,7 +10369,7 @@ fn run_attachment_until_first_request(
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
-        |_, _| ViewerOpenOutcome::Opened,
+        open_viewer_targets,
     );
     let first_request_kind = producer_thread.join().expect("the producer finished");
     (attachment_ending, first_request_kind)
@@ -10353,7 +10422,7 @@ fn a_painted_frame_that_no_longer_draws_a_captured_pane_sends_its_release() {
 }
 
 #[test]
-fn a_viewer_open_request_is_answered_with_the_opened_outcome() {
+fn a_viewer_open_request_without_permission_is_refused_as_denied() {
     let target = ViewerOpenTarget::Url {
         url: "https://example.com".to_string(),
     };
@@ -10373,7 +10442,139 @@ fn a_viewer_open_request_is_answered_with_the_opened_outcome() {
         first_request_kind,
         Ok(IpcRequestKind::OpenOnViewerAnswer {
             open_on_viewer_request_id: 41,
+            outcome: ViewerOpenOutcome::Refused {
+                failed_target: target,
+                refusal: ViewerOpenRefusal::Denied,
+            },
+        })
+    );
+}
+
+#[test]
+fn a_viewer_open_request_with_permission_is_answered_with_the_opened_outcome() {
+    let target = ViewerOpenTarget::Url {
+        url: "https://example.com".to_string(),
+    };
+    let (attachment_ending, first_request_kind) = run_attachment_until_first_request_with_opener(
+        &build_remote_home(),
+        &mut build_test_client(),
+        &mut build_test_screen(),
+        vec![build_session_event_incoming(
+            SessionEvent::OpenOnViewerRequested {
+                open_on_viewer_request_id: 41,
+                pane_id: PaneId::new(),
+                targets: vec![target],
+                options: ViewerOpenOptions::default(),
+            },
+        )],
+        true,
+        |_, _, _| ViewerOpenOutcome::Opened,
+        is_open_on_viewer_answer,
+    );
+
+    assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
+    assert_eq!(
+        first_request_kind,
+        Ok(IpcRequestKind::OpenOnViewerAnswer {
+            open_on_viewer_request_id: 41,
             outcome: ViewerOpenOutcome::Opened,
+        })
+    );
+}
+
+#[test]
+fn a_full_viewer_open_queue_refuses_the_next_request_as_open_failed() {
+    VIEWER_OPEN_WORKERS_STARTED_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+    VIEWER_OPEN_WORKERS_RELEASED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let release_guard = ViewerOpenWorkersReleaseGuard;
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    let request_sender = start_viewer_open_workers(blocking_viewer_open_targets, &incoming_sender);
+    let build_job = |open_on_viewer_request_id| ViewerOpenJob {
+        open_on_viewer_request_id,
+        connection_index: INITIAL_CONNECTION_INDEX,
+        targets: Vec::new(),
+        options: ViewerOpenOptions::default(),
+        server_address: None,
+    };
+    for open_on_viewer_request_id in 0..4 {
+        request_sender
+            .try_send(build_job(open_on_viewer_request_id))
+            .expect("each blocking worker accepts one job");
+    }
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    while VIEWER_OPEN_WORKERS_STARTED_COUNT.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+        assert!(
+            Instant::now() < start_deadline,
+            "all workers enter the opener"
+        );
+        thread::yield_now();
+    }
+    for open_on_viewer_request_id in 4..20 {
+        request_sender
+            .try_send(build_job(open_on_viewer_request_id))
+            .expect("the queue accepts a job before it is full");
+    }
+    match request_sender.try_send(build_job(20)) {
+        Err(mpsc::TrySendError::Full(refused_job)) => {
+            assert_eq!(refused_job.open_on_viewer_request_id, 20);
+        }
+        _ => panic!("a full viewer open queue refuses the job"),
+    }
+
+    drop(release_guard);
+    drop(request_sender);
+    let mut completed_request_ids = Vec::new();
+    for _ in 0..20 {
+        let incoming = incoming_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("each accepted job finishes");
+        match incoming {
+            Incoming::ViewerOpenFinished {
+                open_on_viewer_request_id,
+                outcome,
+                ..
+            } => {
+                assert_eq!(outcome, ViewerOpenOutcome::Opened);
+                completed_request_ids.push(open_on_viewer_request_id);
+            }
+            _ => panic!("a viewer opener worker sends only its answer"),
+        }
+    }
+    completed_request_ids.sort_unstable();
+    assert_eq!(completed_request_ids, (0..20).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_viewer_open_answer_from_another_connection_is_discarded() {
+    let mut client = build_test_client();
+    let (attachment_ending, first_request_kind) = run_attachment_until_first_request_with_opener(
+        &build_remote_home(),
+        &mut client,
+        &mut build_test_screen(),
+        vec![
+            Incoming::ViewerOpenFinished {
+                connection_index: INITIAL_CONNECTION_INDEX + 1,
+                open_on_viewer_request_id: 41,
+                outcome: ViewerOpenOutcome::Opened,
+            },
+            build_session_event_incoming(SessionEvent::ClipboardReadRequested {
+                clipboard_read_request_id: 19,
+                pane_id: PaneId::new(),
+            }),
+        ],
+        true,
+        |_, _, _| ViewerOpenOutcome::Opened,
+        is_clipboard_read_answer,
+    );
+
+    assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
+    assert_eq!(
+        first_request_kind,
+        Ok(IpcRequestKind::ClipboardReadAnswer {
+            clipboard_read_request_id: 19,
+            outcome: ClipboardReadOutcome::Refused {
+                refusal: ClipboardReadRefusal::ReadFailed,
+            },
         })
     );
 }

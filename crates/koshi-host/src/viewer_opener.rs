@@ -151,7 +151,7 @@ pub fn open_target_with_system_viewer(
     };
     // SAFETY: the operation and target buffers are NUL-terminated UTF-16
     // strings that live through this call.
-    let result = unsafe {
+    let shell_execute_result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             operation.as_ptr(),
@@ -161,13 +161,13 @@ pub fn open_target_with_system_viewer(
             SW_SHOWNORMAL,
         )
     };
-    let result_code = result as isize;
-    if result_code > 32 {
+    let shell_execute_code = shell_execute_result as isize;
+    if shell_execute_code > 32 {
         return Ok(());
     }
     Err(SystemViewerOpenError::OpenFailed {
         tool_name: "ShellExecuteW",
-        detail: format!("ShellExecuteW returned {result_code}"),
+        detail: format!("ShellExecuteW returned {shell_execute_code}"),
     })
 }
 
