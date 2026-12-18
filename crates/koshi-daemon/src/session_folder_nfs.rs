@@ -178,6 +178,39 @@ pub fn has_mount_tool() -> bool {
     std::path::Path::new("/sbin/mount_nfs").is_file()
 }
 
+/// List the loopback NFS session folder mounts under `~/koshi`.
+pub fn list_mounted_session_folder_paths() -> io::Result<Vec<PathBuf>> {
+    let mount_output = std::process::Command::new("/sbin/mount").output()?;
+    let mount_text = String::from_utf8_lossy(&mount_output.stdout);
+    let Some(home_directory) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Ok(Vec::new());
+    };
+    Ok(parse_mounted_session_folder_paths(
+        &mount_text,
+        &home_directory,
+    ))
+}
+
+fn parse_mounted_session_folder_paths(mount_text: &str, home_directory: &Path) -> Vec<PathBuf> {
+    let koshi_mount_root = home_directory.join("koshi");
+    let mount_source = "127.0.0.1:/ on ";
+    let mut mount_paths = Vec::new();
+    for mount_line in mount_text.lines() {
+        let Some(source_start) = mount_line.find(mount_source) else {
+            continue;
+        };
+        let mount_description = &mount_line[source_start + mount_source.len()..];
+        let Some(options_start) = mount_description.rfind(" (") else {
+            continue;
+        };
+        let mount_path = PathBuf::from(&mount_description[..options_start]);
+        if mount_path.starts_with(&koshi_mount_root) {
+            mount_paths.push(mount_path);
+        }
+    }
+    mount_paths
+}
+
 /// Detach a mount left by the previous router process.
 pub fn unmount_carried_mount(mount_path: &Path) -> io::Result<()> {
     let mount_output = std::process::Command::new("/sbin/mount").output()?;
@@ -238,7 +271,8 @@ pub fn mount_session_folder(
         listener,
         u32::from(port),
         write_verifier,
-    );
+    )
+    .map_err(|server_error| format!("the NFS server could not start: {server_error}"))?;
     let mount_status = std::process::Command::new("/sbin/mount_nfs")
         .args([
             "-o",
@@ -311,7 +345,8 @@ pub fn mount_session_folder_with_descriptor(
         listener,
         u32::from(port),
         write_verifier,
-    );
+    )
+    .map_err(|server_error| format!("the NFS server could not start: {server_error}"))?;
     let watch_folder = Arc::clone(&session_folder);
     let watch_shared = Arc::clone(&server.shared);
     let watch_mount_path = mount_path.clone();
@@ -725,70 +760,84 @@ fn start_nfs_server(
     listener: TcpListener,
     port: u32,
     write_verifier: u64,
-) -> NfsServerHandle {
+) -> io::Result<NfsServerHandle> {
     let is_shutdown = Arc::new(AtomicBool::new(false));
     let thread_shutdown = Arc::clone(&is_shutdown);
     let shared = Arc::new(SharedServer::new(folder, port, write_verifier));
-    // SAFETY: try_clone returns a new descriptor owned by this map closure.
-    let listener_descriptor = listener
-        .try_clone()
-        .ok()
-        .map(|listener_clone| unsafe { OwnedFd::from_raw_fd(listener_clone.into_raw_fd()) });
+    let listener_clone = listener.try_clone()?;
+    // SAFETY: try_clone returns a new descriptor owned by this wrapper.
+    let listener_descriptor = Some(unsafe { OwnedFd::from_raw_fd(listener_clone.into_raw_fd()) });
     if let Some(listener_descriptor) = listener_descriptor.as_ref() {
-        let _ = koshi_ipc::forward_stream::set_descriptor_close_on_exec(
+        koshi_ipc::forward_stream::set_descriptor_close_on_exec(
             listener_descriptor.as_raw_fd(),
             true,
-        );
+        )?;
     }
-    let (wake_sender, wake_receiver) = UnixStream::pair().expect("the NFS wake socket must open");
+    let (wake_sender, wake_receiver) = UnixStream::pair()?;
     for wake_descriptor in [wake_sender.as_raw_fd(), wake_receiver.as_raw_fd()] {
         // SAFETY: wake_descriptor is an open descriptor from UnixStream::pair.
         unsafe {
             libc::fcntl(wake_descriptor, libc::F_SETFD, libc::FD_CLOEXEC);
         }
     }
-    let thread_shared = Arc::clone(&shared);
-    let accept_thread = std::thread::Builder::new()
+    let (check_sender, check_receiver) = sync_channel::<TcpStream>(NFS_CHECK_QUEUE_CAPACITY);
+    let check_receiver = Arc::new(Mutex::new(check_receiver));
+    let check_threads = Arc::new(Mutex::new(Vec::<JoinHandle<()>>::new()));
+    for _worker_index in 0..NFS_CHECK_WORKER_COUNT {
+        let worker_receiver = Arc::clone(&check_receiver);
+        let worker_shared = Arc::clone(&shared);
+        let worker_shutdown = Arc::clone(&thread_shutdown);
+        let check_thread = match std::thread::Builder::new()
+            .name("koshi-session-folder-nfs-check".to_string())
+            .spawn(move || loop {
+                let received = {
+                    let receiver = worker_receiver
+                        .lock()
+                        .unwrap_or_else(|poison_error| poison_error.into_inner());
+                    receiver.recv()
+                };
+                let Ok(stream) = received else {
+                    break;
+                };
+                if worker_shutdown.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if !koshi_host::socket_table::is_tcp_peer_owned_by_current_user(&stream) {
+                    continue;
+                }
+                let connection_shared = Arc::clone(&worker_shared);
+                let connection_shutdown = Arc::clone(&worker_shutdown);
+                let _ = std::thread::Builder::new()
+                    .name("koshi-session-folder-nfs-client".to_string())
+                    .spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        serve_connection(stream, connection_shared, connection_shutdown);
+                    });
+            }) {
+            Ok(check_thread) => check_thread,
+            Err(spawn_error) => {
+                is_shutdown.store(true, Ordering::SeqCst);
+                drop(check_sender);
+                let spawned_check_threads = std::mem::take(
+                    &mut *check_threads
+                        .lock()
+                        .unwrap_or_else(|poison_error| poison_error.into_inner()),
+                );
+                for check_thread in spawned_check_threads {
+                    let _ = check_thread.join();
+                }
+                return Err(spawn_error);
+            }
+        };
+        check_threads
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .push(check_thread);
+    }
+    let accept_check_threads = Arc::clone(&check_threads);
+    let accept_thread = match std::thread::Builder::new()
         .name("koshi-session-folder-nfs".to_string())
         .spawn(move || {
-            let (check_sender, check_receiver) =
-                sync_channel::<TcpStream>(NFS_CHECK_QUEUE_CAPACITY);
-            let check_receiver = Arc::new(Mutex::new(check_receiver));
-            let mut check_threads = Vec::new();
-            for _worker_index in 0..NFS_CHECK_WORKER_COUNT {
-                let worker_receiver = Arc::clone(&check_receiver);
-                let worker_shared = Arc::clone(&thread_shared);
-                let worker_shutdown = Arc::clone(&thread_shutdown);
-                let check_thread = std::thread::Builder::new()
-                    .name("koshi-session-folder-nfs-check".to_string())
-                    .spawn(move || loop {
-                        let received = {
-                            let receiver = worker_receiver
-                                .lock()
-                                .unwrap_or_else(|poison_error| poison_error.into_inner());
-                            receiver.recv()
-                        };
-                        let Ok(stream) = received else {
-                            break;
-                        };
-                        if worker_shutdown.load(Ordering::SeqCst) {
-                            continue;
-                        }
-                        if !koshi_host::socket_table::is_tcp_peer_owned_by_current_user(&stream) {
-                            continue;
-                        }
-                        let connection_shared = Arc::clone(&worker_shared);
-                        let connection_shutdown = Arc::clone(&worker_shutdown);
-                        let _ = std::thread::Builder::new()
-                            .name("koshi-session-folder-nfs-client".to_string())
-                            .spawn(move || {
-                                let _ = stream.set_nonblocking(false);
-                                serve_connection(stream, connection_shared, connection_shutdown);
-                            });
-                    })
-                    .expect("the NFS check thread must start");
-                check_threads.push(check_thread);
-            }
             let listener_fd = listener.as_raw_fd();
             let wake_read_fd = wake_receiver.as_raw_fd();
             loop {
@@ -838,18 +887,36 @@ fn start_nfs_server(
                 }
             }
             drop(check_sender);
-            for check_thread in check_threads {
+            let joined_check_threads = std::mem::take(
+                &mut *accept_check_threads
+                    .lock()
+                    .unwrap_or_else(|poison_error| poison_error.into_inner()),
+            );
+            for check_thread in joined_check_threads {
                 let _ = check_thread.join();
             }
-        })
-        .expect("the NFS accept thread must start");
-    NfsServerHandle {
+        }) {
+        Ok(accept_thread) => accept_thread,
+        Err(spawn_error) => {
+            is_shutdown.store(true, Ordering::SeqCst);
+            let joined_check_threads = std::mem::take(
+                &mut *check_threads
+                    .lock()
+                    .unwrap_or_else(|poison_error| poison_error.into_inner()),
+            );
+            for check_thread in joined_check_threads {
+                let _ = check_thread.join();
+            }
+            return Err(spawn_error);
+        }
+    };
+    Ok(NfsServerHandle {
         is_shutdown,
         accept_thread: Some(accept_thread),
         listener_descriptor,
         wake_sender: Some(wake_sender),
         shared,
-    }
+    })
 }
 
 fn serve_connection(
@@ -915,3 +982,6 @@ fn read_exact_record_bytes(
     }
     true
 }
+
+#[cfg(test)]
+mod tests;

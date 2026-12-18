@@ -534,7 +534,7 @@ impl SharedSessionFolder {
             Err(io_error) if io_error.kind() == io::ErrorKind::NotFound => {}
             Err(io_error) => return Err(SessionFolderError::StateFolder(io_error)),
         }
-        for folder_name in ["cache", "spool", "local-store"] {
+        for folder_name in ["cache", "spool", "local-store", "nfs-create-verifiers"] {
             let folder_path = self.state_folder_path.join(folder_name);
             match std::fs::remove_dir_all(&folder_path) {
                 Ok(()) => {}
@@ -1143,6 +1143,39 @@ impl SessionFolder {
     /// The state folder of this mounted folder.
     pub fn state_folder_path(&self) -> &Path {
         &self.shared.state_folder_path
+    }
+
+    fn exclusive_create_verifier_path(&self, entry_id: u64) -> PathBuf {
+        self.shared
+            .state_folder_path
+            .join("nfs-create-verifiers")
+            .join(entry_id.to_string())
+    }
+
+    /// Store the verifier of an NFS EXCLUSIVE create for `entry_id`.
+    pub fn store_exclusive_create_verifier(
+        &self,
+        entry_id: u64,
+        verifier: u64,
+    ) -> std::io::Result<()> {
+        let verifier_path = self.exclusive_create_verifier_path(entry_id);
+        if let Some(verifier_directory) = verifier_path.parent() {
+            std::fs::create_dir_all(verifier_directory)?;
+        }
+        std::fs::write(verifier_path, verifier.to_be_bytes())
+    }
+
+    /// Whether `verifier` is the stored EXCLUSIVE create verifier of `entry_id`.
+    pub fn exclusive_create_verifier_matches(&self, entry_id: u64, verifier: u64) -> bool {
+        match std::fs::read(self.exclusive_create_verifier_path(entry_id)) {
+            Ok(bytes) => bytes.len() == 8 && bytes == verifier.to_be_bytes(),
+            Err(_) => false,
+        }
+    }
+
+    /// Remove the stored EXCLUSIVE create verifier of `entry_id`.
+    pub fn remove_exclusive_create_verifier(&self, entry_id: u64) {
+        let _ = std::fs::remove_file(self.exclusive_create_verifier_path(entry_id));
     }
 
     /// Return the known id of the entry `path_names` names, without a desk call.
@@ -2340,6 +2373,7 @@ impl SessionFolder {
         if !changed {
             return Err(SessionFolderError::StaleEntryId);
         }
+        self.remove_exclusive_create_verifier(entry_id);
         self.persist_pending_id_lines_locked(&mut writer)
     }
 
@@ -2348,14 +2382,17 @@ impl SessionFolder {
     fn remove_entry_subtree_id(&self, entry_id: u64) -> Result<(), SessionFolderError> {
         self.check_id_state()?;
         let mut writer = lock(&self.shared.id_append_lock);
-        {
+        let removed_entry_ids = {
             let mut table = lock(&self.shared.id_table);
-            for descendant_entry_id in table.descendant_entry_ids(entry_id) {
-                table.remove_entry_id(descendant_entry_id);
-            }
+            let mut removed_entry_ids = table.descendant_entry_ids(entry_id);
             if !table.remove_entry_id(entry_id) {
                 return Err(SessionFolderError::StaleEntryId);
             }
+            removed_entry_ids.push(entry_id);
+            removed_entry_ids
+        };
+        for removed_entry_id in removed_entry_ids {
+            self.remove_exclusive_create_verifier(removed_entry_id);
         }
         self.persist_pending_id_lines_locked(&mut writer)
     }
@@ -2438,6 +2475,11 @@ impl SessionFolder {
             }
             if !table.move_entry_id(entry_id, new_parent_entry_id, new_entry_name) {
                 return Err(SessionFolderError::StaleEntryId);
+            }
+        }
+        if let Some(replaced_entry_id) = replaced_entry_id {
+            if replaced_entry_id != entry_id {
+                self.remove_exclusive_create_verifier(replaced_entry_id);
             }
         }
         self.persist_pending_id_lines_locked(&mut writer)

@@ -8,8 +8,9 @@ pub use crate::session_folder_fuse::{
 
 #[cfg(target_os = "macos")]
 pub use crate::session_folder_nfs::{
-    has_mount_tool, mount_session_folder, mount_session_folder_with_descriptor,
-    unmount_carried_mount, MountedFolderIdentity, MountedSessionFolder,
+    has_mount_tool, list_mounted_session_folder_paths, mount_session_folder,
+    mount_session_folder_with_descriptor, unmount_carried_mount, MountedFolderIdentity,
+    MountedSessionFolder,
 };
 
 /// Export the mount's listener descriptor for the next router process.

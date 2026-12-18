@@ -184,11 +184,37 @@ fn sattr3_rejects_unknown_time_selector() {
 fn exclusive_verifier_round_trips_for_one_entry() {
     let directory = make_temp_directory();
     let shared = make_shared(&directory, 42);
-    store_exclusive_verifier(&shared.folder, 7, 99).expect("verifier stores");
-    assert!(exclusive_verifier_matches(&shared.folder, 7, 99));
-    assert!(!exclusive_verifier_matches(&shared.folder, 7, 98));
-    remove_exclusive_verifier(&shared.folder, 7);
-    assert!(!exclusive_verifier_matches(&shared.folder, 7, 99));
+    shared
+        .folder
+        .store_exclusive_create_verifier(7, 99)
+        .expect("verifier stores");
+    assert!(shared
+        .folder
+        .state_folder_path()
+        .join("nfs-create-verifiers")
+        .join("7")
+        .is_file());
+    assert!(shared.folder.exclusive_create_verifier_matches(7, 99));
+    assert!(!shared.folder.exclusive_create_verifier_matches(7, 98));
+    shared.folder.remove_exclusive_create_verifier(7);
+    assert!(!shared.folder.exclusive_create_verifier_matches(7, 99));
+    fs::remove_dir_all(directory).expect("remove temp directory");
+}
+
+#[test]
+fn unmount_removes_exclusive_create_verifiers() {
+    let directory = make_temp_directory();
+    let shared = make_shared(&directory, 42);
+    shared
+        .folder
+        .store_exclusive_create_verifier(7, 99)
+        .expect("verifier stores");
+    shared.folder.unmount().expect("folder unmounts");
+    assert!(!shared
+        .folder
+        .state_folder_path()
+        .join("nfs-create-verifiers")
+        .exists());
     fs::remove_dir_all(directory).expect("remove temp directory");
 }
 

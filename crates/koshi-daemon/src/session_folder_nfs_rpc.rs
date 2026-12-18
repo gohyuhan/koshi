@@ -722,7 +722,7 @@ fn handle_nfs_call(
                         let verifier = exclusive_verifier.unwrap_or(0);
                         let is_same_create = found.attributes.entry_kind
                             == FileEntryKind::RegularFile
-                            && exclusive_verifier_matches(folder, found.entry_id, verifier);
+                            && folder.exclusive_create_verifier_matches(found.entry_id, verifier);
                         if !is_same_create {
                             write_create_failure(
                                 &mut writer,
@@ -771,7 +771,10 @@ fn handle_nfs_call(
                 Ok(found) => {
                     if create_how == 2 {
                         let verifier = exclusive_verifier.unwrap_or(0);
-                        if store_exclusive_verifier(folder, found.entry_id, verifier).is_err() {
+                        if folder
+                            .store_exclusive_create_verifier(found.entry_id, verifier)
+                            .is_err()
+                        {
                             write_create_failure(&mut writer, NFS3ERR_IO, parent_before.as_ref());
                             return Some(writer.into_bytes());
                         }
@@ -939,7 +942,6 @@ fn handle_nfs_call(
             match child {
                 Ok(found) => match folder.delete_entry(found.entry_id) {
                     Ok(()) => {
-                        remove_exclusive_verifier(folder, found.entry_id);
                         let after_attributes = read_attributes(folder, parent_entry_id).ok();
                         writer.write_u32(NFS3_OK);
                         writer.write_wcc(
@@ -1217,34 +1219,6 @@ fn write_create_failure(
 ) {
     writer.write_u32(status);
     writer.write_wcc(parent_before, None);
-}
-
-fn exclusive_verifier_path(folder: &SessionFolder, entry_id: u64) -> std::path::PathBuf {
-    folder
-        .state_folder_path()
-        .join(format!("nfs-create-verifier-{entry_id}"))
-}
-
-fn store_exclusive_verifier(
-    folder: &SessionFolder,
-    entry_id: u64,
-    verifier: u64,
-) -> std::io::Result<()> {
-    fs::write(
-        exclusive_verifier_path(folder, entry_id),
-        verifier.to_be_bytes(),
-    )
-}
-
-fn exclusive_verifier_matches(folder: &SessionFolder, entry_id: u64, verifier: u64) -> bool {
-    match fs::read(exclusive_verifier_path(folder, entry_id)) {
-        Ok(bytes) => bytes.len() == 8 && bytes == verifier.to_be_bytes(),
-        Err(_) => false,
-    }
-}
-
-fn remove_exclusive_verifier(folder: &SessionFolder, entry_id: u64) {
-    let _ = fs::remove_file(exclusive_verifier_path(folder, entry_id));
 }
 
 fn read_attributes(folder: &SessionFolder, entry_id: u64) -> Result<FileServiceAttributes, u32> {

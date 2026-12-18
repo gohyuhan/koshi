@@ -304,6 +304,39 @@ impl SessionFolderService {
                 tracing::warn!(%restore_error, "a carried session folder could not be restored");
             }
         }
+        #[cfg(target_os = "macos")]
+        self.detach_stale_session_folder_mounts();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn detach_stale_session_folder_mounts(&self) {
+        let restored_mount_paths: std::collections::HashSet<PathBuf> = self
+            .mounted_folder_by_mount_key
+            .values()
+            .map(|record| record.mounted_folder.mount_path.clone())
+            .collect();
+        let mounted_session_folder_paths =
+            match crate::session_folder_mount::list_mounted_session_folder_paths() {
+                Ok(mounted_session_folder_paths) => mounted_session_folder_paths,
+                Err(list_error) => {
+                    tracing::warn!(%list_error, "the session folder mounts could not be listed");
+                    return;
+                }
+            };
+        for mount_path in mounted_session_folder_paths {
+            if restored_mount_paths.contains(&mount_path) {
+                continue;
+            }
+            if let Err(unmount_error) =
+                crate::session_folder_mount::unmount_carried_mount(&mount_path)
+            {
+                tracing::warn!(
+                    %unmount_error,
+                    mount_path = %mount_path.display(),
+                    "a stale session folder mount could not be detached"
+                );
+            }
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
