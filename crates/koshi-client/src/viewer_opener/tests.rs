@@ -468,7 +468,12 @@ fn options_this_platform_cannot_apply_are_refused() {
     ];
     for (open_options, option_name) in options {
         assert_eq!(
-            build_viewer_open_plan("work", &[url_target.clone()], &open_options, &[]),
+            build_viewer_open_plan(
+                "work",
+                std::slice::from_ref(&url_target),
+                &open_options,
+                &[]
+            ),
             Err(refused_outcome(
                 &url_target,
                 ViewerOpenRefusal::UnsupportedOption {
@@ -516,7 +521,12 @@ fn windows_open_options_are_refused() {
     ];
     for (open_options, option_name) in options {
         assert_eq!(
-            build_viewer_open_plan("work", &[url_target.clone()], &open_options, &[]),
+            build_viewer_open_plan(
+                "work",
+                std::slice::from_ref(&url_target),
+                &open_options,
+                &[]
+            ),
             Err(refused_outcome(
                 &url_target,
                 ViewerOpenRefusal::UnsupportedOption {
