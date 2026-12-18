@@ -19,4 +19,5 @@ pub mod program_path;
 pub mod socket_table;
 #[cfg(windows)]
 pub mod standard_handles;
+pub mod viewer_opener;
 pub mod viewer_tools;

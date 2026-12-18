@@ -7,9 +7,10 @@
 //! [`add_koshi_environment`] adds that set to the spec's environment overlay
 //! right before launch. On Linux and macOS, it also puts the session's folder
 //! of stand-in viewer tools first on the pane's `PATH`, and sets `BROWSER` to
-//! the folder's `xdg-open` when the overlay names no `BROWSER`.
+//! the folder's `xdg-open` when the overlay and this process set no `BROWSER`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::Path;
 
 use koshi_core::ids::{ClientId, PaneId, SessionId};
@@ -35,7 +36,8 @@ use koshi_ipc::endpoint::resolve_viewer_tool_directory_path;
 /// `environment_variables`, as
 /// [`put_viewer_tool_directory_first_on_path`] states. The same call sets
 /// `BROWSER` to `<viewer tool folder>/xdg-open` when `environment_variables`
-/// holds no `BROWSER`. On Windows, a `runtime_directory_path` changes no
+/// holds no `BROWSER` and `inherited_browser` is `None`. On Windows, a
+/// `runtime_directory_path` changes no
 /// `PATH` and no `BROWSER`.
 ///
 /// The values are fixed at spawn: a client that detaches afterwards leaves the
@@ -46,6 +48,7 @@ pub(crate) fn add_koshi_environment(
     client_id: Option<ClientId>,
     pane_id: PaneId,
     runtime_directory_path: Option<&Path>,
+    #[cfg_attr(windows, allow(unused_variables))] inherited_browser: Option<&OsStr>,
 ) {
     environment_variables.insert("KOSHI".to_string(), "1".to_string());
     environment_variables.insert("KOSHI_SESSION_ID".to_string(), session_id.to_string());
@@ -65,7 +68,7 @@ pub(crate) fn add_koshi_environment(
         let viewer_tool_directory =
             resolve_viewer_tool_directory_path(runtime_directory_path, session_id);
         put_viewer_tool_directory_first_on_path(environment_variables, &viewer_tool_directory);
-        if !environment_variables.contains_key("BROWSER") {
+        if !environment_variables.contains_key("BROWSER") && inherited_browser.is_none() {
             if let Some(viewer_tool_directory) = viewer_tool_directory.to_str() {
                 environment_variables.insert(
                     "BROWSER".to_string(),

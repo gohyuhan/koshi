@@ -2072,10 +2072,12 @@ application data directory.
 
 On Linux and macOS, each session keeps its folder of stand-in viewer tools
 there: `session-<uuid>.viewer-tools`. The folder holds links for `xdg-open`,
-`x-www-browser`, `www-browser` and `open`, and, when `pane-clipboard-writes`
-allows writes, for the clipboard tools. The folder goes when the session ends. A
-session that starts on a runtime directory from an older release renames its
-old `session-<uuid>.clipboard-tools` folder to the new name. A link named
+`x-www-browser` and `www-browser`, and for `open` on macOS. On Linux it holds
+an `open` link when `PATH` has no real `open`, and, when
+`pane-clipboard-writes` allows writes, links for the clipboard tools. The
+folder goes when the session ends. A session that starts on a runtime
+directory from an older release renames its old
+`session-<uuid>.clipboard-tools` folder to the new name. A link named
 `session-<uuid>.clipboard-tools` points at the new folder until the session
 ends, so panes that started before the update keep their old `PATH` entry.
 
@@ -2099,10 +2101,10 @@ target. Otherwise it exits 1 and prints the reason of the first failure.
 
 On Linux and macOS, the stand-ins in the session's viewer tools folder cover
 programs that look up `xdg-open`, `x-www-browser`, `www-browser` or `open` on
-`PATH`. Each pane also gets `BROWSER` naming the `xdg-open` stand-in unless the
-pane's environment already sets `BROWSER`. Example: `xdg-open
-https://example.com` in a pane opens the page on the terminal attached to the
-pane's session, not on the session machine.
+`PATH`. Each pane also gets `BROWSER` naming the `xdg-open` stand-in when the
+pane's environment and the session's environment set no `BROWSER`. Example:
+`xdg-open https://example.com` in a pane opens the page on the terminal
+attached to the pane's session, not on the session machine.
 
 A stand-in passes an option it does not read to the real tool when one is
 installed, such as `xdg-open --version`. Without a real tool it prints
@@ -2116,8 +2118,8 @@ session machine directly, such as `firefox https://example.com` or a call to
 the system's desktop API, opens a program of the session machine, not of the
 terminal on the other machine. A Windows session machine has no stand-ins:
 only `koshi open` sends a target to the terminal on the other machine. On a
-Windows viewer, an open of a file or folder answers `this Windows machine
-shows no folder of desk; koshi download report.pdf brings a copy`; URLs still
+Windows viewer, an open of a file or folder answers `the receiving terminal
+cannot open a file or a folder; run koshi download to bring a copy`; URLs still
 open there.
 
 On Linux and macOS, while the router and each session server run, each one

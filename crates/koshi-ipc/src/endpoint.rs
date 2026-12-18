@@ -144,6 +144,26 @@ pub fn resolve_legacy_clipboard_tool_directory_path(
     ))
 }
 
+/// Remove the stand-in viewer tool folder of `session_id` in
+/// `runtime_directory`, and its old `session-<uuid>.clipboard-tools` folder or
+/// link. A path that is not there, or that cannot be removed, stays as it is.
+pub fn remove_viewer_tool_directories(runtime_directory: &Path, session_id: SessionId) {
+    let legacy_clipboard_tool_directory =
+        resolve_legacy_clipboard_tool_directory_path(runtime_directory, session_id);
+    if legacy_clipboard_tool_directory
+        .symlink_metadata()
+        .is_ok_and(|legacy_metadata| legacy_metadata.is_dir())
+    {
+        let _ = std::fs::remove_dir_all(&legacy_clipboard_tool_directory);
+    } else {
+        let _ = std::fs::remove_file(&legacy_clipboard_tool_directory);
+    }
+    let _ = std::fs::remove_dir_all(resolve_viewer_tool_directory_path(
+        runtime_directory,
+        session_id,
+    ));
+}
+
 /// Whether `session_id` is replacing its own process image right now: its
 /// resume file in `runtime_directory` exists and is younger than
 /// [`RESTART_WINDOW_DURATION`]. A file stamped ahead of this machine's clock

@@ -3853,6 +3853,7 @@ fn viewer_open_refusal_reasons_all_survive_a_round_trip() {
         ViewerOpenRefusal::ReceivingTerminalDisconnected,
         ViewerOpenRefusal::Denied,
         ViewerOpenRefusal::MissingOpener,
+        ViewerOpenRefusal::OpenFailed,
         ViewerOpenRefusal::WrongTargetKind,
         ViewerOpenRefusal::SessionFolderUnavailable,
         ViewerOpenRefusal::ForwardUnavailable,

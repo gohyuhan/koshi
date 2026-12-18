@@ -387,6 +387,7 @@ impl Server {
             designated_client_id,
             new_pane_id,
             koshi_paths::resolve_runtime_directory().as_deref(),
+            std::env::var_os("BROWSER").as_deref(),
         );
         Self::spawn_child(pty_backend, new_pane_id, spawn_spec, pty_size)?;
         Ok(new_pane_spec)

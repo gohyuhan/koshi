@@ -1638,6 +1638,8 @@ pub enum ViewerOpenRefusal {
     Denied,
     /// No viewer application can open the target.
     MissingOpener,
+    /// A viewer application exists but could not open the target.
+    OpenFailed,
     /// The target kind is not supported by the viewer.
     WrongTargetKind,
     /// The session folder needed to resolve the path is unavailable.

@@ -2,9 +2,13 @@
 //! pane's receiving terminal, and open them on this machine when the session
 //! handles them locally.
 
-use std::path::{Component, Path};
-use std::process::Command;
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 
+use koshi_host::viewer_opener::{
+    open_target_with_system_viewer, SystemViewerOpenError, SystemViewerOpenOptions,
+    SystemViewerTarget,
+};
 use koshi_ipc::protocol::{
     ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
 };
@@ -37,23 +41,22 @@ pub fn run_open_command(
         .map(|target_argument| build_viewer_open_target(target_argument))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|detail| CliError::Runtime { detail })?;
+    let options = ViewerOpenOptions::default();
+    let targets_for_local = targets.clone();
     match submit_in_session_open_on_viewer(
         &in_session_context,
         in_session_context.pane_id,
         client_id,
         targets,
-        ViewerOpenOptions::default(),
+        options.clone(),
     )? {
         ViewerOpenOutcome::Opened => Ok(()),
         ViewerOpenOutcome::Refused {
             refusal: ViewerOpenRefusal::HandledLocally,
             ..
-        } => run_local_opener(target_arguments),
-        ViewerOpenOutcome::Refused {
-            failed_target,
-            refusal,
-        } => Err(CliError::Runtime {
-            detail: format_viewer_open_refusal(&failed_target, &refusal),
+        } => run_local_opener(&targets_for_local, &options),
+        ViewerOpenOutcome::Refused { refusal, .. } => Err(CliError::Runtime {
+            detail: format_viewer_open_refusal(&refusal),
         }),
     }
 }
@@ -70,22 +73,29 @@ pub fn build_viewer_open_target(target_argument: &str) -> Result<ViewerOpenTarge
             url: target_argument.to_string(),
         });
     }
-    let absolute_path = std::path::absolute(target_argument)
-        .map_err(|io_error| format!("{target_argument} cannot be resolved: {io_error}"))?;
-    let metadata = std::fs::metadata(&absolute_path).map_err(|metadata_error| {
+    build_viewer_open_target_from_path(Path::new(target_argument))
+}
+
+fn build_viewer_open_target_from_path(target_path: &Path) -> Result<ViewerOpenTarget, String> {
+    let absolute_path = std::path::absolute(target_path)
+        .map_err(|io_error| format!("{} cannot be resolved: {io_error}", target_path.display()))?;
+    let canonical_path = std::fs::canonicalize(&absolute_path).map_err(|canonicalize_error| {
         format!(
-            "{} is not a file or a folder: {metadata_error}",
+            "{} is not a file or a folder: {canonicalize_error}",
             absolute_path.display()
         )
     })?;
-    let path_names = path_names_of(&absolute_path);
-    let is_valid = path_names
-        .first()
-        .is_some_and(|path_name| is_valid_path_names_start(path_name));
-    if !is_valid {
+    let metadata = std::fs::metadata(&canonical_path).map_err(|metadata_error| {
+        format!(
+            "{} is not a file or a folder: {metadata_error}",
+            canonical_path.display()
+        )
+    })?;
+    let path_names = build_path_names(&canonical_path)?;
+    if !is_valid_path_names_start(&path_names) {
         return Err(format!(
             "{} is not a file or a folder",
-            absolute_path.display()
+            canonical_path.display()
         ));
     }
     if metadata.is_file() {
@@ -119,17 +129,23 @@ fn is_url(target_argument: &str) -> bool {
         })
 }
 
-fn is_valid_path_names_start(path_name: &str) -> bool {
+fn is_valid_path_names_start(path_names: &[String]) -> bool {
     if cfg!(windows) {
-        path_name.len() == 1 && path_name.as_bytes()[0].is_ascii_alphabetic()
+        path_names.first().is_some_and(|path_name| {
+            path_name.len() == 1 && path_name.as_bytes()[0].is_ascii_alphabetic()
+        })
     } else {
-        !path_name.is_empty()
+        true
     }
 }
 
-/// The root-relative path components of `path`, with `.` dropped and `..`
-/// applied. A Windows drive prefix becomes its upper-case drive letter.
-fn path_names_of(path: &Path) -> Vec<String> {
+/// The root-relative path components of `path`.
+///
+/// A Windows drive prefix becomes its upper-case drive letter.
+///
+/// # Errors
+/// The target's text when a path component is not valid UTF-8.
+fn build_path_names(path: &Path) -> Result<Vec<String>, String> {
     let mut path_names: Vec<String> = Vec::new();
     for component in path.components() {
         match component {
@@ -152,19 +168,18 @@ fn path_names_of(path: &Path) -> Vec<String> {
                 }
             }
             Component::Normal(name) => {
-                path_names.push(name.to_string_lossy().into_owned());
+                let Some(name_text) = name.to_str() else {
+                    return Err(format!("{} is not valid UTF-8", path.display()));
+                };
+                path_names.push(name_text.to_string());
             }
         }
     }
-    path_names
+    Ok(path_names)
 }
 
-/// The reason text for a refused open: `failed_target` and `refusal` describe
-/// the outcome.
-pub fn format_viewer_open_refusal(
-    failed_target: &ViewerOpenTarget,
-    refusal: &ViewerOpenRefusal,
-) -> String {
+/// The reason text for a refusal: `refusal` describes the outcome.
+pub fn format_viewer_open_refusal(refusal: &ViewerOpenRefusal) -> String {
     match refusal {
         ViewerOpenRefusal::NoReceivingTerminal => {
             "no attached terminal can open the target".to_string()
@@ -194,7 +209,11 @@ pub fn format_viewer_open_refusal(
             "the receiving terminal has no program that opens links (xdg-open)".to_string()
         }
         ViewerOpenRefusal::WrongTargetKind => {
-            format!("{} is not a file or a folder", format_target(failed_target))
+            "the receiving terminal cannot open a file or a folder; run koshi download to bring a copy"
+                .to_string()
+        }
+        ViewerOpenRefusal::OpenFailed => {
+            "the receiving terminal could not open the target".to_string()
         }
         ViewerOpenRefusal::SessionFolderUnavailable => {
             "the session folder is unavailable".to_string()
@@ -208,69 +227,70 @@ pub fn format_viewer_open_refusal(
     }
 }
 
-/// The text of `target` for a message: the URL, or the absolute path.
-fn format_target(target: &ViewerOpenTarget) -> String {
-    match target {
-        ViewerOpenTarget::Url { url } => url.clone(),
-        ViewerOpenTarget::File { path_names } | ViewerOpenTarget::Folder { path_names } => {
-            if cfg!(windows) {
-                let mut path_names = path_names.iter();
-                let Some(root_name) = path_names.next() else {
-                    return String::new();
-                };
-                let rest_text = path_names.cloned().collect::<Vec<_>>().join("\\");
-                if rest_text.is_empty() {
-                    format!("{root_name}:\\")
-                } else {
-                    format!("{root_name}:\\{rest_text}")
-                }
-            } else {
-                format!("/{}", path_names.join("/"))
-            }
-        }
-    }
-}
-
-/// Open `target_arguments` with the default opener of this machine.
+/// Open every `targets` entry in order with the desktop opener of this machine.
 ///
 /// # Errors
-/// The failure text when the opener cannot start or exits with a non-zero
-/// status.
-pub fn run_local_opener(target_arguments: &[String]) -> Result<(), CliError> {
-    let failure_detail = |detail: String| CliError::Runtime { detail };
-    if cfg!(target_os = "macos") {
-        let status = Command::new("open")
-            .args(target_arguments)
-            .status()
-            .map_err(|open_error| failure_detail(format!("open failed: {open_error}")))?;
-        if !status.success() {
-            return Err(failure_detail("open failed".to_string()));
-        }
-        return Ok(());
-    }
-    if cfg!(windows) {
-        for target_argument in target_arguments {
-            let status = Command::new("cmd")
-                .arg("/C")
-                .arg("start")
-                .arg("")
-                .arg(target_argument)
-                .status()
-                .map_err(|open_error| failure_detail(format!("start failed: {open_error}")))?;
-            if !status.success() {
-                return Err(failure_detail("start failed".to_string()));
+/// [`CliError::Runtime`] when the opener cannot start or exits unsuccessfully.
+pub fn run_local_opener(
+    targets: &[ViewerOpenTarget],
+    options: &ViewerOpenOptions,
+) -> Result<(), CliError> {
+    run_local_opener_with_path(targets, options, std::env::var_os("PATH").as_deref())
+}
+
+fn run_local_opener_with_path(
+    targets: &[ViewerOpenTarget],
+    options: &ViewerOpenOptions,
+    path_entries: Option<&OsStr>,
+) -> Result<(), CliError> {
+    let system_options = SystemViewerOpenOptions {
+        application_name: options.application_name.clone(),
+        is_revealed: options.is_revealed,
+        is_new_instance: options.is_new_instance,
+        is_in_background: options.is_in_background,
+    };
+    for target in targets {
+        let system_target = match target {
+            ViewerOpenTarget::Url { url } => SystemViewerTarget::Url(url.clone()),
+            ViewerOpenTarget::File { path_names } | ViewerOpenTarget::Folder { path_names } => {
+                SystemViewerTarget::Path(build_local_path(path_names)?)
             }
-        }
-        return Ok(());
-    }
-    for target_argument in target_arguments {
-        let status = Command::new("xdg-open")
-            .arg(target_argument)
-            .status()
-            .map_err(|open_error| failure_detail(format!("xdg-open failed: {open_error}")))?;
-        if !status.success() {
-            return Err(failure_detail("xdg-open failed".to_string()));
-        }
+        };
+        open_target_with_system_viewer(&system_target, &system_options, path_entries)
+            .map_err(format_local_opener_error)?;
     }
     Ok(())
 }
+
+fn build_local_path(path_names: &[String]) -> Result<PathBuf, CliError> {
+    if cfg!(windows) {
+        let Some((drive_name, rest_names)) = path_names.split_first() else {
+            return Err(CliError::Runtime {
+                detail: "the path names no drive".to_string(),
+            });
+        };
+        let mut path = PathBuf::from(format!("{drive_name}:\\"));
+        for path_name in rest_names {
+            path.push(path_name);
+        }
+        return Ok(path);
+    }
+    let mut path = PathBuf::from("/");
+    for path_name in path_names {
+        path.push(path_name);
+    }
+    Ok(path)
+}
+
+fn format_local_opener_error(open_error: SystemViewerOpenError) -> CliError {
+    let detail = match open_error {
+        SystemViewerOpenError::MissingOpener { tool_name } => {
+            format!("{tool_name} was not found on PATH")
+        }
+        SystemViewerOpenError::OpenFailed { detail, .. } => detail,
+    };
+    CliError::Runtime { detail }
+}
+
+#[cfg(test)]
+mod tests;

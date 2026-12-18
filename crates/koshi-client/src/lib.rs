@@ -35,6 +35,7 @@ mod notification_center;
 mod notification_history;
 mod notification_toast;
 mod paste_classifier;
+mod viewer_opener;
 
 /// The outer terminal an attached client owns: its viewer, its input thread,
 /// and painting frames into it.

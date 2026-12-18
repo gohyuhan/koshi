@@ -36,6 +36,7 @@ fn build_identity_environment(
         client_id,
         pane_id,
         runtime_directory_path,
+        None,
     );
     environment_variables
 }
@@ -220,6 +221,7 @@ fn build_environment_with_viewer_tools(
         Some(client_id),
         pane_id,
         runtime_directory_path,
+        None,
     );
     environment_variables
 }
@@ -321,11 +323,28 @@ fn a_pane_browser_variable_stays_as_it_is() {
         Some(client_id),
         pane_id,
         Some(Path::new("/run/koshi")),
+        None,
     );
     assert_eq!(
         environment_variables.get("BROWSER").map(String::as_str),
         Some("firefox")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_inherited_browser_variable_stays_as_it_is() {
+    let (session_id, client_id, pane_id) = build_test_identifiers();
+    let mut environment_variables = BTreeMap::new();
+    add_koshi_environment(
+        &mut environment_variables,
+        session_id,
+        Some(client_id),
+        pane_id,
+        Some(Path::new("/run/koshi")),
+        Some(OsStr::new("firefox")),
+    );
+    assert!(!environment_variables.contains_key("BROWSER"));
 }
 
 #[cfg(unix)]

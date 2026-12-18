@@ -489,7 +489,9 @@ An `OSC 52` request to read the clipboard gets no answer.
 
 On Linux and macOS, every pane has the session's viewer tools folder first on
 `PATH`: `session-<uuid>.viewer-tools`. The folder holds stand-ins for
-`xdg-open`, `x-www-browser`, `www-browser` and `open` ([cli.md](cli.md#opening-files-and-links)).
+`xdg-open`, `x-www-browser` and `www-browser`, and for `open` on macOS. On
+Linux it holds an `open` stand-in when the session's `PATH` has no real
+`open` ([cli.md](cli.md#opening-files-and-links)).
 With `allow #true`, the folder also holds a stand-in for each of `pbcopy`,
 `xclip`, `xsel` and `wl-copy` that the session finds on its own `PATH` when it
 starts. A copy made through a stand-in
@@ -536,10 +538,7 @@ No stand-in sees these copies:
 - a tool in a folder that a shell startup file puts in front of the stand-ins
   on `PATH`;
 - a tool installed after the session started, until the session restarts into
-  a new build;
-- a copy in a pane started before `allow #true` took effect; the viewer tools
-  folder is on every new pane's `PATH`, and a clipboard stand-in appears in it
-  after the session reads `allow #true`.
+  a new build.
 
 Example: on macOS, a login shell, such as `zsh -l`, reads `/etc/zprofile`, and
 that file runs `path_helper`. `path_helper` puts the folders that `/etc/paths`

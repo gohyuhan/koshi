@@ -128,8 +128,8 @@ use koshi_core::ids::SessionId;
 use koshi_core::naming::{generate_name, NameKind};
 use koshi_ipc::endpoint::{
     compute_socket_address, delete_socket_file, is_refusal_from_live_session,
-    is_replacing_its_image, resolve_legacy_clipboard_tool_directory_path, resolve_resume_file_path,
-    resolve_viewer_tool_directory_path, EndpointFile, ServerProgramFile,
+    is_replacing_its_image, remove_viewer_tool_directories, resolve_resume_file_path, EndpointFile,
+    ServerProgramFile,
 };
 use koshi_ipc::error::{IpcError, RemoteFile};
 use koshi_ipc::forward_stream::{ForwardStreamEngine, ForwardStreamRole};
@@ -6034,20 +6034,7 @@ fn delete_session_files(
         session_id,
     ));
     let _ = std::fs::remove_file(resolve_resume_file_path(runtime_directory, session_id));
-    let legacy_clipboard_tool_directory =
-        resolve_legacy_clipboard_tool_directory_path(runtime_directory, session_id);
-    if legacy_clipboard_tool_directory
-        .symlink_metadata()
-        .is_ok_and(|legacy_metadata| legacy_metadata.is_dir())
-    {
-        let _ = std::fs::remove_dir_all(&legacy_clipboard_tool_directory);
-    } else {
-        let _ = std::fs::remove_file(&legacy_clipboard_tool_directory);
-    }
-    let _ = std::fs::remove_dir_all(resolve_viewer_tool_directory_path(
-        runtime_directory,
-        session_id,
-    ));
+    remove_viewer_tool_directories(runtime_directory, session_id);
     delete_socket_file(&compute_socket_address(runtime_directory, session_id));
     if let Some(advertised_endpoint_file) = advertised_endpoint_file {
         delete_shared_session_advertisement(session_id, &advertised_endpoint_file.socket_address);

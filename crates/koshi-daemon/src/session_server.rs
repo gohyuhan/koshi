@@ -71,8 +71,12 @@ use koshi_core::process::{ExitStatus, KillPolicy, PtySize};
 #[cfg(unix)]
 use koshi_host::viewer_tools::refresh_viewer_tool_directory;
 use koshi_ipc::endpoint::{
-    resolve_legacy_clipboard_tool_directory_path, resolve_resume_file_path,
-    resolve_viewer_tool_directory_path, wait_for_update_lock_release, RESTART_WINDOW_DURATION,
+    remove_viewer_tool_directories, resolve_resume_file_path, wait_for_update_lock_release,
+    RESTART_WINDOW_DURATION,
+};
+#[cfg(unix)]
+use koshi_ipc::endpoint::{
+    resolve_legacy_clipboard_tool_directory_path, resolve_viewer_tool_directory_path,
 };
 use koshi_ipc::error::IpcError;
 use koshi_ipc::protocol::ConnectionToken;
@@ -773,20 +777,7 @@ fn start_session_file_keeper(
 /// `session-<uuid>.clipboard-tools`. A folder or link that is not there, or
 /// that cannot be removed, stays as it is.
 fn remove_session_viewer_tools(runtime_directory: &Path, session_id: SessionId) {
-    let legacy_clipboard_tool_directory =
-        resolve_legacy_clipboard_tool_directory_path(runtime_directory, session_id);
-    if legacy_clipboard_tool_directory
-        .symlink_metadata()
-        .is_ok_and(|legacy_metadata| legacy_metadata.is_dir())
-    {
-        let _ = std::fs::remove_dir_all(&legacy_clipboard_tool_directory);
-    } else {
-        let _ = std::fs::remove_file(&legacy_clipboard_tool_directory);
-    }
-    let _ = std::fs::remove_dir_all(resolve_viewer_tool_directory_path(
-        runtime_directory,
-        session_id,
-    ));
+    remove_viewer_tool_directories(runtime_directory, session_id);
 }
 
 /// Seed the one session this process serves, from `loaded_profile`.

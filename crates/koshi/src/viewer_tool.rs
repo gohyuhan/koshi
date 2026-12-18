@@ -946,7 +946,7 @@ pub fn parse_open_tool_call(tool_name: &str, tool_arguments: &[OsString]) -> Ope
                     "-a" => {
                         let Some(application_name) = tool_arguments
                             .get(argument_index)
-                            .and_then(|value| value.to_str())
+                            .and_then(|argument_text| argument_text.to_str())
                         else {
                             return OpenToolCall::RunRealTool {
                                 unknown_option: Some("-a".to_string()),
@@ -1047,10 +1047,7 @@ pub fn run_open_tool(tool_name: &str) -> ExitCode {
                 options,
             ) {
                 Ok(ViewerOpenOutcome::Opened) => ExitCode::SUCCESS,
-                Ok(ViewerOpenOutcome::Refused {
-                    failed_target,
-                    refusal,
-                }) => {
+                Ok(ViewerOpenOutcome::Refused { refusal, .. }) => {
                     if find_real_viewer_tool(tool_name, std::env::var_os("PATH").as_deref())
                         .is_some()
                     {
@@ -1063,7 +1060,7 @@ pub fn run_open_tool(tool_name: &str) -> ExitCode {
                     let reason = if refusal == ViewerOpenRefusal::HandledLocally {
                         format!("no real {tool_name} found on PATH outside koshi's stand-in folder")
                     } else {
-                        format_viewer_open_refusal(&failed_target, &refusal)
+                        format_viewer_open_refusal(&refusal)
                     };
                     eprintln!("koshi: {tool_name}: {reason}");
                     ExitCode::from(1)

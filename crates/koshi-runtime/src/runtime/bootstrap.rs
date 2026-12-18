@@ -67,6 +67,7 @@ impl Server {
             None,
             pane_id,
             koshi_paths::resolve_runtime_directory().as_deref(),
+            std::env::var_os("BROWSER").as_deref(),
         );
         pty_backend.spawn_pane(pane_id, spawn_spec, root_pane_pty_size)?;
 
@@ -241,6 +242,7 @@ impl Server {
                     None,
                     *pane_id,
                     runtime_directory_path.as_deref(),
+                    std::env::var_os("BROWSER").as_deref(),
                 );
                 match pty_backend.spawn_pane(*pane_id, pane_spawn_spec, pane_pty_size) {
                     Ok(()) => spawned_pane_pty_sizes.push((*pane_id, pane_pty_size)),

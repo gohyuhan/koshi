@@ -210,7 +210,7 @@ use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::{
     ClientActionRefusal, ClipboardReadOutcome, ClipboardReadRefusal, ConnectionToken, FiredAction,
     IncomingResponse, IpcRequest, IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent,
-    ViewerOpenOutcome, ViewerOpenRefusal, WireMouseAction,
+    ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget, WireMouseAction,
 };
 use koshi_ipc::remote_servers::SavedServer;
 use koshi_ipc::remote_wire::RemoteSessionRow;
@@ -2278,6 +2278,13 @@ enum Incoming {
     /// sender drops this event when the channel is full; the events that fill
     /// the channel each end a pass the same way.
     ImageOutputReady,
+    /// One answer of the viewer opener worker, ready for the session.
+    ViewerOpenFinished {
+        /// Which open request this answers.
+        open_on_viewer_request_id: u64,
+        /// What opening the targets ended with.
+        outcome: ViewerOpenOutcome,
+    },
     /// The last part of a painted update the session wrote, applied by the
     /// connection's reader.
     Painted {
@@ -4118,6 +4125,40 @@ fn is_other_account(owner_user_id: u32) -> bool {
 fn run_attachment<B: Backend, W: Write>(
     home: &Home,
     session_id: SessionId,
+    client_id: ClientId,
+    connection_token: ConnectionToken,
+    resume_token: Option<ConnectionToken>,
+    client: &mut Client,
+    screen: &mut Screen<B>,
+    uplink: &mut Uplink,
+    attach_settings: AttachSettings,
+    cell_size_query: &mut terminal::CellSizeQuery,
+    terminal_writer: &mut W,
+    incoming_sender: mpsc::SyncSender<Incoming>,
+    incoming_receiver: mpsc::Receiver<Incoming>,
+) -> AttachmentEnding {
+    run_attachment_with_opener(
+        home,
+        session_id,
+        client_id,
+        connection_token,
+        resume_token,
+        client,
+        screen,
+        uplink,
+        attach_settings,
+        cell_size_query,
+        terminal_writer,
+        incoming_sender,
+        incoming_receiver,
+        crate::viewer_opener::open_on_viewer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_attachment_with_opener<B: Backend, W: Write>(
+    home: &Home,
+    session_id: SessionId,
     mut client_id: ClientId,
     mut connection_token: ConnectionToken,
     mut resume_token: Option<ConnectionToken>,
@@ -4129,6 +4170,7 @@ fn run_attachment<B: Backend, W: Write>(
     terminal_writer: &mut W,
     incoming_sender: mpsc::SyncSender<Incoming>,
     incoming_receiver: mpsc::Receiver<Incoming>,
+    open_viewer_targets: fn(&[ViewerOpenTarget], &ViewerOpenOptions) -> ViewerOpenOutcome,
 ) -> AttachmentEnding {
     // Which connection the loop is reading. Coming back after the session
     // replaces its own process image counts up, and the loop drops every frame
@@ -4502,22 +4544,36 @@ fn run_attachment<B: Backend, W: Write>(
                         Ok(SessionEvent::PaneRemoved { pane_id }) => {
                             client.apply_notification_pane_removal(pane_id);
                         }
-                        // A pane asked this terminal to open targets. This terminal
-                        // has no opener, so the first target is refused with
-                        // `MissingOpener`.
+                        // A pane asked this terminal to open targets. One worker
+                        // opens them and reports its answer on the incoming channel.
                         Ok(SessionEvent::OpenOnViewerRequested {
                             open_on_viewer_request_id,
                             targets,
+                            options,
                             ..
                         }) => {
-                            if let Some(failed_target) = targets.into_iter().next() {
-                                uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
-                                    open_on_viewer_request_id,
-                                    outcome: ViewerOpenOutcome::Refused {
-                                        failed_target,
-                                        refusal: ViewerOpenRefusal::MissingOpener,
-                                    },
+                            let failed_target = targets.first().cloned();
+                            let incoming_sender = incoming_sender.clone();
+                            let spawn_result = std::thread::Builder::new()
+                                .name("koshi-viewer-opener".to_string())
+                                .spawn(move || {
+                                    let outcome = open_viewer_targets(&targets, &options);
+                                    let _ = incoming_sender.send(Incoming::ViewerOpenFinished {
+                                        open_on_viewer_request_id,
+                                        outcome,
+                                    });
                                 });
+                            if let Err(spawn_error) = spawn_result {
+                                tracing::warn!(%spawn_error, "could not start the viewer opener thread");
+                                if let Some(failed_target) = failed_target {
+                                    uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
+                                        open_on_viewer_request_id,
+                                        outcome: ViewerOpenOutcome::Refused {
+                                            failed_target,
+                                            refusal: ViewerOpenRefusal::OpenFailed,
+                                        },
+                                    });
+                                }
                             }
                         }
                         // A pane asked this terminal to read its clipboard. This
@@ -4592,6 +4648,15 @@ fn run_attachment<B: Backend, W: Write>(
                             .should_show_system_notifications,
                     );
                     uplink.send_viewer_consent(viewer_consent);
+                }
+                Incoming::ViewerOpenFinished {
+                    open_on_viewer_request_id,
+                    outcome,
+                } => {
+                    uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
+                        open_on_viewer_request_id,
+                        outcome,
+                    });
                 }
                 // The pass ends with the refresh that paints the result.
                 Incoming::ImageOutputReady => {}
@@ -4913,7 +4978,8 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::DownloadAttemptEnded(_)
         | Incoming::ForwardWorkerReport(_)
         | Incoming::ConfigFilesRead(_)
-        | Incoming::ImageOutputReady => 0,
+        | Incoming::ImageOutputReady
+        | Incoming::ViewerOpenFinished { .. } => 0,
     }
 }
 
@@ -6044,6 +6110,8 @@ fn run_without_link<B: Backend, W: Write>(
             Incoming::Frame { .. } | Incoming::Painted { .. } | Incoming::ImageChunk { .. } => {}
             // The next iteration starts with the refresh that paints the result.
             Incoming::ImageOutputReady => {}
+            // No link stands to carry an answer to the session.
+            Incoming::ViewerOpenFinished { .. } => {}
             Incoming::PasteUpload(paste_upload_event) => {
                 uplink.handle_paste_upload_event(client, paste_upload_event);
             }

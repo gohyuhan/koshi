@@ -10286,7 +10286,7 @@ fn run_attachment_until_first_request(
             .expect("the attachment loop accepts the terminal end");
         first_request.map(|first_request| first_request.request_kind)
     });
-    let attachment_ending = run_attachment(
+    let attachment_ending = run_attachment_with_opener(
         &build_local_home(),
         SessionId::new(),
         client_id,
@@ -10300,6 +10300,7 @@ fn run_attachment_until_first_request(
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        |_, _| ViewerOpenOutcome::Opened,
     );
     let first_request_kind = producer_thread.join().expect("the producer finished");
     (attachment_ending, first_request_kind)
@@ -10352,7 +10353,7 @@ fn a_painted_frame_that_no_longer_draws_a_captured_pane_sends_its_release() {
 }
 
 #[test]
-fn a_viewer_open_request_without_an_opener_is_refused_with_its_first_target() {
+fn a_viewer_open_request_is_answered_with_the_opened_outcome() {
     let target = ViewerOpenTarget::Url {
         url: "https://example.com".to_string(),
     };
@@ -10372,10 +10373,7 @@ fn a_viewer_open_request_without_an_opener_is_refused_with_its_first_target() {
         first_request_kind,
         Ok(IpcRequestKind::OpenOnViewerAnswer {
             open_on_viewer_request_id: 41,
-            outcome: ViewerOpenOutcome::Refused {
-                failed_target: target,
-                refusal: ViewerOpenRefusal::MissingOpener,
-            },
+            outcome: ViewerOpenOutcome::Opened,
         })
     );
 }
