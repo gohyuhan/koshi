@@ -66,6 +66,8 @@ pub mod session_folder_mount;
 /// The macOS NFSv3 file system over one session folder.
 #[cfg(target_os = "macos")]
 pub mod session_folder_nfs;
+/// The NFSv3 protocol over one session folder.
+mod session_folder_nfs_rpc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod session_folder_service;
 

@@ -1376,7 +1376,19 @@ impl SessionFolder {
                 &path_names,
                 call_start + UNREACHABLE_READ_WAIT_DURATION,
             ) {
-                Ok(link_target_names) => return Ok(link_target_names),
+                Ok(Some(link_target_names)) => {
+                    let link_parent_names = &path_names[..path_names.len().saturating_sub(1)];
+                    return match contained_viewer_link_target_names(
+                        link_parent_names,
+                        &link_target_names,
+                    ) {
+                        Some(contained_names) => Ok(Some(contained_names)),
+                        None => Err(SessionFolderError::Refused(
+                            FileServiceRefusal::LinkTargetNotContained,
+                        )),
+                    };
+                }
+                Ok(None) => return Ok(None),
                 Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
                     return Err(SessionFolderError::Refused(FileServiceRefusal::NotFound));
                 }
@@ -3942,4 +3954,30 @@ impl ComparingRangeWriter<'_> {
             Err(call_error) => Err(call_error),
         }
     }
+}
+
+fn contained_viewer_link_target_names(
+    parent_path_names: &[String],
+    target_names: &[String],
+) -> Option<Vec<String>> {
+    let mut depth = parent_path_names.len() as i64;
+    for name in target_names {
+        if name.is_empty()
+            || name == "."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return None;
+        }
+        if name == ".." {
+            depth -= 1;
+            if depth < 0 {
+                return None;
+            }
+        } else {
+            depth += 1;
+        }
+    }
+    Some(target_names.to_vec())
 }

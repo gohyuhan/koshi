@@ -2045,3 +2045,36 @@ fn a_mounted_session_folder_reads_a_locally_written_file() {
         .unmount_with_system_command(false)
         .expect("the folder unmounts");
 }
+
+#[test]
+fn viewer_link_target_inside_root_is_kept() {
+    let parent_names = vec!["folder".to_string(), "child".to_string()];
+    let target_names = vec!["..".to_string(), "peer".to_string()];
+    assert_eq!(
+        contained_viewer_link_target_names(&parent_names, &target_names),
+        Some(target_names)
+    );
+}
+
+#[test]
+fn viewer_link_target_above_root_is_refused() {
+    let parent_names = vec!["folder".to_string()];
+    let target_names = vec!["..".to_string(), "..".to_string(), "outside".to_string()];
+    assert_eq!(
+        contained_viewer_link_target_names(&parent_names, &target_names),
+        None
+    );
+}
+
+#[test]
+fn viewer_link_target_with_separator_or_dot_is_refused() {
+    let parent_names = vec!["folder".to_string()];
+    assert_eq!(
+        contained_viewer_link_target_names(&parent_names, &["../peer".to_string()]),
+        None
+    );
+    assert_eq!(
+        contained_viewer_link_target_names(&parent_names, &[".".to_string()]),
+        None
+    );
+}

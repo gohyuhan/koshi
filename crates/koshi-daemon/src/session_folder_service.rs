@@ -313,7 +313,7 @@ impl SessionFolderService {
         carried_session_folder: CarriedSessionFolder,
     ) -> Result<(), String> {
         use std::os::fd::{FromRawFd, OwnedFd};
-        let carried_listener = match carried_session_folder.carried_socket {
+        let carried_listener: Option<OwnedFd> = match carried_session_folder.carried_socket {
             #[cfg(target_os = "linux")]
             koshi_ipc::forward_stream::CarriedSocket::UnixFuseDescriptor { descriptor } => {
                 // SAFETY: the descriptor is owned by this process after exec.
