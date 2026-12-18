@@ -151,9 +151,9 @@ pub(crate) fn load_or_create_write_verifier(state_folder_path: &Path) -> u64 {
     let verifier_path = state_folder_path.join("nfs-write-verifier");
     if let Ok(bytes) = fs::read(&verifier_path) {
         if bytes.len() == 8 {
-            let mut value_bytes = [0u8; 8];
-            value_bytes.copy_from_slice(&bytes);
-            return u64::from_be_bytes(value_bytes);
+            let mut verifier_bytes = [0u8; 8];
+            verifier_bytes.copy_from_slice(&bytes);
+            return u64::from_be_bytes(verifier_bytes);
         }
     }
     let mut verifier_bytes = [0u8; 8];
