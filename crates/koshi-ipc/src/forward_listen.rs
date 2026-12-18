@@ -742,11 +742,12 @@ impl BoundForwardListener {
                         "a stream socket cannot rebuild a listener",
                     ));
                 }
-                CarriedSocket::UnixFuseDescriptor { .. } => {
+                CarriedSocket::UnixFuseDescriptor { .. }
+                | CarriedSocket::UnixNfsListener { .. } => {
                     crate::forward_stream::close_carried_socket(&carried_socket);
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "a FUSE descriptor cannot rebuild a listener",
+                        "a session folder descriptor cannot rebuild a listener",
                     ));
                 }
                 CarriedSocket::UnixListener {

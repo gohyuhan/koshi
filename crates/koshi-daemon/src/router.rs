@@ -715,12 +715,12 @@ pub(crate) enum RouterEvent {
     /// A question from a remote connection the listener is holding.
     Admission(AdmissionAsk),
     /// A session folder finished opening on its worker thread.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     SessionFolderOpened {
         /// The folder name under `~/koshi`.
         mount_key: String,
         /// The mounted folder, or why the mount failed.
-        outcome: Result<crate::session_folder_fuse::MountedSessionFolder, String>,
+        outcome: Result<crate::session_folder_mount::MountedSessionFolder, String>,
     },
 }
 
@@ -865,7 +865,7 @@ struct RemoteState {
     /// The router-wide file service write context.
     file_service_write_context: Arc<crate::file_service::write::FileServiceWriteContext>,
     /// The mounted session folders of saved servers.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     session_folder_service: crate::session_folder_service::SessionFolderService,
 }
 
@@ -1893,10 +1893,10 @@ pub fn run_router(
         }
     };
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut restored_session_folder_service =
         crate::session_folder_service::SessionFolderService::default();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(data_directory) = data_directory.as_deref() {
         let carried_session_folders = carried_session_folders
             .into_iter()
@@ -1919,7 +1919,7 @@ pub fn run_router(
         restored_session_folder_service
             .restore_carried_session_folders(data_directory, carried_session_folders);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = carried_session_folders;
 
     let mut remote_state = RemoteState {
@@ -1941,7 +1941,7 @@ pub fn run_router(
             write_journal,
             router_events_sender.clone(),
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         session_folder_service: restored_session_folder_service,
     };
     open_remote_listener(&mut remote_state, &executable_watch, &router_events_sender);
@@ -2607,7 +2607,7 @@ fn build_router_resume_for_restart(
         .forward_records
         .list_carried_router_listeners(reader_process_id, &kept_record_ids);
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let carried_session_folder_inputs: Vec<resume_record::RouterResumeSessionFolderInput> =
         remote_state
             .session_folder_service
@@ -2619,12 +2619,16 @@ fn build_router_resume_for_restart(
                     server_reference: session_folder_export.server_reference,
                     mount_key: session_folder_export.mount_key,
                     idle_minutes: session_folder_export.idle_minutes,
-                    mount_kind: resume_record::SessionFolderMountKind::Fuse,
+                    mount_kind: if cfg!(target_os = "linux") {
+                        resume_record::SessionFolderMountKind::Fuse
+                    } else {
+                        resume_record::SessionFolderMountKind::Nfs
+                    },
                     carried_socket: session_folder_export.carried_socket,
                 },
             )
             .collect();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let carried_session_folder_inputs: Vec<resume_record::RouterResumeSessionFolderInput> =
         Vec::new();
     BuiltRouterResumeForRestart {
@@ -2880,7 +2884,7 @@ fn run_dispatch_loop(
 ) -> RouterExit {
     let mut next_liveness_check_at = Instant::now() + liveness_check_interval;
     let router_exit = loop {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         remote_state
             .session_folder_service
             .unmount_idle_folders(Instant::now());
@@ -2944,14 +2948,14 @@ fn run_dispatch_loop(
         let has_unwaited_child = !router_sessions.unwaited_child_process_ids.is_empty();
         #[cfg(not(unix))]
         let has_unwaited_child = false;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let has_active_folders = remote_state.session_folder_service.has_active_folders();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let has_active_folders = false;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let next_session_folder_idle_wake_at =
             remote_state.session_folder_service.next_idle_unmount_at();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let next_session_folder_idle_wake_at = None;
         let next_away_wake_at = remote_state.forward_registry.find_next_away_deadline();
         let next_record_wake_at = remote_state.forward_records.next_record_deadline();
@@ -3149,7 +3153,7 @@ fn serve_router_event(
                 admission_question,
             );
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         RouterEvent::SessionFolderOpened { mount_key, outcome } => {
             finish_session_folder_open(remote_state, &mount_key, outcome);
         }
@@ -3158,11 +3162,11 @@ fn serve_router_event(
 
 /// Register a mounted session folder and answer the requests that waited for
 /// it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn finish_session_folder_open(
     remote_state: &mut RemoteState,
     mount_key: &str,
-    outcome: Result<crate::session_folder_fuse::MountedSessionFolder, String>,
+    outcome: Result<crate::session_folder_mount::MountedSessionFolder, String>,
 ) {
     let (open_waiters, close_waiters) = remote_state
         .session_folder_service
@@ -3376,7 +3380,7 @@ fn serve_router_request(
             }
         }
         RouterRequestKind::OpenSessionFolder { server_reference } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 let Some(data_directory) = remote_state.data_directory.clone() else {
                     let _ = response_sender.send(build_refused_result(
@@ -3448,17 +3452,17 @@ fn serve_router_request(
                     }
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 let _ = server_reference;
                 let _ = response_sender.send(build_refused_result(
-                    "session folders are available on Linux only".to_string(),
+                    "session folders are not available on this machine".to_string(),
                 ));
             }
             return;
         }
         RouterRequestKind::CloseSessionFolder { server_reference } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 let close_folder_result = match remote_state.data_directory.clone() {
                     Some(data_directory) => {
@@ -3490,11 +3494,11 @@ fn serve_router_request(
                     Err(refusal_message) => build_refused_result(refusal_message),
                 });
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 let _ = server_reference;
                 let _ = response_sender.send(build_refused_result(
-                    "session folders are available on Linux only".to_string(),
+                    "session folders are not available on this machine".to_string(),
                 ));
             }
             return;

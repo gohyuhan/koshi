@@ -1734,7 +1734,7 @@ fn build_no_remote_state() -> RemoteState {
             None,
             mpsc::channel().0,
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         session_folder_service: crate::session_folder_service::SessionFolderService::default(),
     }
 }
@@ -7893,7 +7893,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
                 None,
                 mpsc::channel().0,
             ),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             session_folder_service: crate::session_folder_service::SessionFolderService::default(),
         };
         run_dispatch_loop(
@@ -8642,7 +8642,7 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
                 None,
                 mpsc::channel().0,
             ),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             session_folder_service: crate::session_folder_service::SessionFolderService::default(),
         };
         run_dispatch_loop(
@@ -9316,7 +9316,7 @@ fn switching_remote_access_on_while_this_router_serves_answers_with_the_served_c
             None,
             mpsc::channel().0,
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         session_folder_service: crate::session_folder_service::SessionFolderService::default(),
     };
 
@@ -9391,7 +9391,7 @@ fn the_start_up_open_takes_no_port_until_the_operator_has_said_yes() {
             None,
             mpsc::channel().0,
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         session_folder_service: crate::session_folder_service::SessionFolderService::default(),
     };
 
@@ -9443,7 +9443,7 @@ fn the_start_up_open_takes_the_port_again_once_the_answer_is_written_down() {
             None,
             mpsc::channel().0,
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         session_folder_service: crate::session_folder_service::SessionFolderService::default(),
     };
 
@@ -9509,7 +9509,7 @@ fn an_address_that_cannot_be_taken_writes_no_record_of_the_answer() {
             None,
             mpsc::channel().0,
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         session_folder_service: crate::session_folder_service::SessionFolderService::default(),
     };
 
@@ -9569,7 +9569,7 @@ fn a_certificate_that_cannot_be_read_refuses_the_switch_on_and_names_the_address
             None,
             mpsc::channel().0,
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         session_folder_service: crate::session_folder_service::SessionFolderService::default(),
     };
 
@@ -9619,7 +9619,7 @@ fn taking_the_address_writes_the_record_and_serves_on_it() {
             None,
             mpsc::channel().0,
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         session_folder_service: crate::session_folder_service::SessionFolderService::default(),
     };
 
@@ -9691,7 +9691,7 @@ fn the_status_separates_the_answer_given_from_the_port_being_open() {
             None,
             mpsc::channel().0,
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         session_folder_service: crate::session_folder_service::SessionFolderService::default(),
     };
 
@@ -9738,7 +9738,7 @@ fn the_status_names_the_served_certificate_the_connection_count_and_the_config_f
             None,
             mpsc::channel().0,
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         session_folder_service: crate::session_folder_service::SessionFolderService::default(),
     };
     let _served_streams: Vec<TcpStream> = (0..3u64)

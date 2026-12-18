@@ -1,18 +1,17 @@
 //! Tests for the router's session folder service.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::*;
 
-#[cfg(target_os = "linux")]
 #[test]
-fn a_machine_without_fusermount3_reads_the_install_text() {
+fn a_machine_without_a_mount_tool_reads_the_missing_tool_text() {
     assert_eq!(
-        missing_fusermount3_message("desk"),
-        "this machine has no fusermount3, so desk's folder does not show here"
+        missing_mount_tool_message("desk"),
+        "this machine has no session folder mount tool, so desk's folder does not show here"
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn build_saved_server(
     server_name: Option<&str>,
     server_address: &str,
@@ -28,12 +27,12 @@ fn build_saved_server(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn state_folder_key_for_fingerprint(certificate_fingerprint: &str) -> String {
     crate::file_service::write_journal::compute_fnv1a_64_hex(certificate_fingerprint.as_bytes())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn carried_folder_restores_the_server_with_its_state_key_after_a_name_swap() {
     let first_fingerprint = "aa".repeat(32);
@@ -60,7 +59,7 @@ fn carried_folder_restores_the_server_with_its_state_key_after_a_name_swap() {
     assert_eq!(selected_server.server_address, "first.server:7654");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn carried_folder_restores_the_named_server_when_its_key_matches() {
     let fingerprint = "aa".repeat(32);
@@ -79,7 +78,7 @@ fn carried_folder_restores_the_named_server_when_its_key_matches() {
     assert_eq!(selected_server.server_address, "desk.server:7654");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn carried_folder_refuses_restore_when_no_saved_server_holds_its_key() {
     let mut store = koshi_ipc::remote_servers::ServerStore::new();
@@ -98,7 +97,7 @@ fn carried_folder_refuses_restore_when_no_saved_server_holds_its_key() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn carried_folder_refuses_restore_when_two_saved_servers_hold_its_key() {
     let fingerprint = "aa".repeat(32);
@@ -126,7 +125,7 @@ fn carried_folder_refuses_restore_when_two_saved_servers_hold_its_key() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn close_waiters_are_taken_with_open_waiters() {
     let mut service = SessionFolderService::default();
