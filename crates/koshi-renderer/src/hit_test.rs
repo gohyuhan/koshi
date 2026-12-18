@@ -59,7 +59,7 @@ use crate::floating_pane_tray::{
 use crate::keybinding_hint_popup::find_keybinding_hint_popup_layout;
 use crate::notification::{
     find_drawn_notification_center_layout, find_drawn_notification_toast_layout,
-    NotificationCenterLayout,
+    NotificationCenterLayout, QuestionAnswer,
 };
 use crate::render::{
     compute_content_rect, compute_pane_area, find_region_area, is_placement_handle_shown,
@@ -193,12 +193,13 @@ pub enum HitRegion {
     /// The focus control ` ↗ ` on the top border of the viewer's toast about
     /// a pane; clicking it takes the viewer to that pane.
     NotificationToastFocusPane,
-    /// The save control ` Save` on the top border of the viewer's toast
-    /// about a download offer; clicking it saves the download.
-    NotificationToastSaveDownload,
-    /// The decline control ` Decline` on the top border of the viewer's
-    /// toast about a download offer; clicking it declines the download.
-    NotificationToastDeclineDownload,
+    /// An answer control on the top border of the viewer's toast about a
+    /// question, such as ` Save` on a download offer; clicking it gives that
+    /// answer.
+    NotificationToastQuestionAnswer {
+        /// The answer the control gives.
+        question_answer: QuestionAnswer,
+    },
     /// A cell of the viewer's toast, where this frame draws it, off its
     /// controls; clicking it opens the notification center on the toast's
     /// entry.
@@ -301,7 +302,7 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
     }
 
     // The toast draws over every other part of the pane area: its close,
-    // focus, save and decline controls, then every other cell it draws.
+    // focus and answer controls, then every other cell it draws.
     if let Some(toast_layout) = find_drawn_notification_toast_layout(frame_layout) {
         if toast_layout
             .close_rect
@@ -315,19 +316,13 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
         {
             return HitRegion::NotificationToastFocusPane;
         }
-        if toast_layout
-            .save_download_rect
-            .is_some_and(|save_download_rect| save_download_rect.is_point_inside(screen_point))
+        if let Some((question_answer, _)) = toast_layout
+            .question_answer_rects
+            .into_iter()
+            .flatten()
+            .find(|(_, answer_rect)| answer_rect.is_point_inside(screen_point))
         {
-            return HitRegion::NotificationToastSaveDownload;
-        }
-        if toast_layout
-            .decline_download_rect
-            .is_some_and(|decline_download_rect| {
-                decline_download_rect.is_point_inside(screen_point)
-            })
-        {
-            return HitRegion::NotificationToastDeclineDownload;
+            return HitRegion::NotificationToastQuestionAnswer { question_answer };
         }
         if toast_layout.drawn_rect.is_point_inside(screen_point) {
             return HitRegion::NotificationToast;

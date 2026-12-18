@@ -1001,7 +1001,10 @@ pub fn parse_open_tool_call(tool_name: &str, tool_arguments: &[OsString]) -> Ope
 /// ([`submit_in_session_open_on_viewer`]). `Ok(Opened)` exits with code 0.
 /// A refusal, a missing pane environment, and a failed request run the real
 /// tool when one is installed. Without a real tool the stand-in prints the
-/// reason and exits with code 1.
+/// reason and exits with code 1. A [`ViewerOpenRefusal::DeclinedByViewer`]
+/// never runs the real tool: it prints
+/// `the person at the receiving terminal denied the open` and exits with
+/// code 1.
 #[must_use]
 pub fn run_open_tool(tool_name: &str) -> ExitCode {
     let mut invocation_arguments = std::env::args_os();
@@ -1048,9 +1051,10 @@ pub fn run_open_tool(tool_name: &str) -> ExitCode {
             ) {
                 Ok(ViewerOpenOutcome::Opened) => ExitCode::SUCCESS,
                 Ok(ViewerOpenOutcome::Refused { refusal, .. }) => {
-                    if find_real_viewer_tool(tool_name, std::env::var_os("PATH").as_deref())
-                        .is_some()
-                    {
+                    let should_run_real_tool = refusal != ViewerOpenRefusal::DeclinedByViewer
+                        && find_real_viewer_tool(tool_name, std::env::var_os("PATH").as_deref())
+                            .is_some();
+                    if should_run_real_tool {
                         return run_real_viewer_tool_in_place(
                             tool_name,
                             &invoked_name,

@@ -91,6 +91,15 @@ pub enum NotificationSubject {
         /// The 32 bytes of the offer's id.
         download_id_bytes: [u8; 32],
     },
+    /// An open request sent to this viewer that it has not answered. Only a
+    /// viewer's own queue holds it.
+    OpenRequest {
+        /// The number the session gave the request.
+        open_on_viewer_request_id: u64,
+        /// Whether the question offers `Always`: every target of the request
+        /// that asks is a URL of one scheme the viewer does not trust.
+        can_trust_url_scheme: bool,
+    },
 }
 
 /// One run of a queue owner: a new value each time an owner starts a queue
@@ -149,7 +158,8 @@ pub struct NotificationEntry {
     pub repeat_count: u32,
     /// What the entry reports on: `Client` for a join or leave notice,
     /// `Pane` for an attention raise of a pane, `DownloadOffer` for a pane
-    /// download this viewer has not answered, and `None` for every other
+    /// download this viewer has not answered, `OpenRequest` for an open
+    /// request this viewer has not answered, and `None` for every other
     /// entry.
     pub subject: Option<NotificationSubject>,
 }
@@ -162,7 +172,11 @@ impl NotificationEntry {
     pub fn find_subject_pane_id(&self) -> Option<PaneId> {
         match self.subject {
             Some(NotificationSubject::Pane { pane_id, .. }) => Some(pane_id),
-            Some(NotificationSubject::Client(_) | NotificationSubject::DownloadOffer { .. })
+            Some(
+                NotificationSubject::Client(_)
+                | NotificationSubject::DownloadOffer { .. }
+                | NotificationSubject::OpenRequest { .. },
+            )
             | None => None,
         }
     }

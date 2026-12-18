@@ -25,7 +25,7 @@ use koshi_ipc::transfer::TransferId;
 use koshi_renderer::notification::{
     compute_notification_panel_column_count, find_drawn_notification_center_layout,
     find_notification_card_at, find_notification_card_row_range, CardButton,
-    NotificationCenterLayout, ToastControl,
+    NotificationCenterLayout, QuestionAnswer, ToastControl,
 };
 use koshi_renderer::snapshot::{
     CommittedRegions, DrawnNotifications, FrameLayout, LinkStatus, MouseFrame, NotificationButton,
@@ -39,7 +39,7 @@ use crate::mouse::{
 };
 use crate::notification_history::NotificationTakeError;
 use crate::notification_toast::ToastTiming;
-use crate::{Client, DownloadAnswer};
+use crate::{Client, DownloadAnswer, ViewerOpenAnswer};
 
 impl Client {
     /// Post `text` from koshi at `severity` `post_count` times in a row to
@@ -281,10 +281,82 @@ impl Client {
     }
 
     /// Whether the history can take one more question about a download offer
-    /// ([`NotificationHistory::has_room_for_download_question`](crate::notification_history::NotificationHistory::has_room_for_download_question)).
+    /// ([`NotificationHistory::has_room_for_question`](crate::notification_history::NotificationHistory::has_room_for_question)).
     #[must_use]
-    pub(crate) fn has_room_for_download_question(&self) -> bool {
-        self.notification_history.has_room_for_download_question()
+    pub(crate) fn has_room_for_question(&self) -> bool {
+        self.notification_history.has_room_for_question()
+    }
+
+    /// Post `text` from koshi at `Info` to this viewer's own queue as the
+    /// question about the open request `open_on_viewer_request_id`, arriving
+    /// at `created_at`, with `Always` when `can_trust_url_scheme`
+    /// ([`NotificationHistory::post_open_request_entry`](crate::notification_history::NotificationHistory::post_open_request_entry)).
+    /// The entry queues a toast preview while toasts are on and the center is
+    /// closed.
+    pub(crate) fn post_open_request_notification(
+        &mut self,
+        text: &str,
+        open_on_viewer_request_id: u64,
+        can_trust_url_scheme: bool,
+        created_at: SystemTime,
+    ) {
+        let should_show_toasts = self.client_config.notifications.should_show_toasts;
+        self.notification_history.post_open_request_entry(
+            text,
+            open_on_viewer_request_id,
+            can_trust_url_scheme,
+            created_at,
+            should_show_toasts,
+        );
+    }
+
+    /// Remove the entry that asks about the open request
+    /// `open_on_viewer_request_id`
+    /// ([`NotificationHistory::remove_open_request_entry`](crate::notification_history::NotificationHistory::remove_open_request_entry)).
+    pub(crate) fn remove_open_request_notification(&mut self, open_on_viewer_request_id: u64) {
+        self.notification_history
+            .remove_open_request_entry(open_on_viewer_request_id);
+    }
+
+    /// Take the open request answers queued since the last take, oldest
+    /// first.
+    pub(crate) fn take_viewer_open_answers(&mut self) -> Vec<(u64, ViewerOpenAnswer)> {
+        std::mem::take(&mut self.queued_viewer_open_answers)
+    }
+
+    /// Give `question_answer` to the question the entry `notification_id`
+    /// asks, and remove the entry: `SaveDownload` and `DeclineDownload`
+    /// queue a download answer ([`answer_download_entry`](Self::answer_download_entry)),
+    /// and `Open`, `AlwaysOpen` and `DenyOpen` queue an open request answer.
+    /// An answer that the entry's question does not offer does nothing.
+    fn answer_question_entry(
+        &mut self,
+        notification_id: NotificationId,
+        question_answer: QuestionAnswer,
+    ) {
+        let viewer_open_answer = match question_answer {
+            QuestionAnswer::SaveDownload => {
+                self.answer_download_entry(notification_id, DownloadAnswer::Save);
+                return;
+            }
+            QuestionAnswer::DeclineDownload => {
+                self.answer_download_entry(notification_id, DownloadAnswer::Decline);
+                return;
+            }
+            QuestionAnswer::Open => ViewerOpenAnswer::Open,
+            QuestionAnswer::AlwaysOpen => ViewerOpenAnswer::AlwaysOpen,
+            QuestionAnswer::DenyOpen => ViewerOpenAnswer::Deny,
+        };
+        let Some(open_on_viewer_request_id) = self
+            .notification_history
+            .find_entry_open_request_id(notification_id)
+        else {
+            return;
+        };
+        self.queued_viewer_open_answers
+            .push((open_on_viewer_request_id, viewer_open_answer));
+        self.notification_history
+            .dismiss_merged_entry(notification_id);
     }
 
     /// Queue `download_answer` for the download offer the entry
@@ -521,8 +593,7 @@ impl Client {
             hit_region,
             HitRegion::NotificationToastClose
                 | HitRegion::NotificationToastFocusPane
-                | HitRegion::NotificationToastSaveDownload
-                | HitRegion::NotificationToastDeclineDownload
+                | HitRegion::NotificationToastQuestionAnswer { .. }
                 | HitRegion::NotificationToast
         ) {
             return None;
@@ -535,7 +606,7 @@ impl Client {
         if self.notification_history.find_shown_toast_number() != Some(toast_number) {
             return Some(Vec::new());
         }
-        let toast_download_answer = match hit_region {
+        let toast_question_answer = match hit_region {
             HitRegion::NotificationToastClose => {
                 self.notification_history
                     .request_toast_withdraw(toast_number);
@@ -551,16 +622,14 @@ impl Client {
                 }
                 return Some(Vec::new());
             }
-            HitRegion::NotificationToastSaveDownload => Some(DownloadAnswer::Save),
-            HitRegion::NotificationToastDeclineDownload => Some(DownloadAnswer::Decline),
+            HitRegion::NotificationToastQuestionAnswer { question_answer } => Some(question_answer),
             _ => None,
         };
-        if let Some(download_answer) = toast_download_answer {
-            if let Some(download_id) = self.notification_history.find_toast_download_id() {
-                self.queued_download_answers
-                    .push((download_id, download_answer));
-                self.notification_history
-                    .remove_download_offer_entry(download_id);
+        if let Some(question_answer) = toast_question_answer {
+            if let Some(toast_notification_id) =
+                self.notification_history.find_toast_notification_id()
+            {
+                self.answer_question_entry(toast_notification_id, question_answer);
             }
             return Some(Vec::new());
         }
@@ -715,11 +784,8 @@ impl Client {
                 self.notification_history
                     .dismiss_merged_entry(card_hit.notification_id);
             }
-            Some(CardButton::DeclineDownload) => {
-                self.answer_download_entry(card_hit.notification_id, DownloadAnswer::Decline);
-            }
-            Some(CardButton::SaveDownload) => {
-                self.answer_download_entry(card_hit.notification_id, DownloadAnswer::Save);
+            Some(CardButton::QuestionAnswer(question_answer)) => {
+                self.answer_question_entry(card_hit.notification_id, question_answer);
             }
             Some(CardButton::FocusPane(_)) => {
                 let Some(focus_pane_id) = self
@@ -862,8 +928,8 @@ impl Client {
     /// The controls the shown toast draws: the focus control while the
     /// toast's entry names a pane the session holds
     /// ([`NotificationHistory::find_toast_focus_pane_id`](crate::notification_history::NotificationHistory::find_toast_focus_pane_id)),
-    /// the save and decline controls while it asks about a download offer
-    /// ([`NotificationHistory::find_toast_download_id`](crate::notification_history::NotificationHistory::find_toast_download_id)),
+    /// the answer controls while it asks a question
+    /// ([`NotificationHistory::find_toast_question_kind`](crate::notification_history::NotificationHistory::find_toast_question_kind)),
     /// and `None` otherwise.
     fn find_toast_control(&self) -> Option<ToastControl> {
         if self
@@ -874,8 +940,8 @@ impl Client {
             return Some(ToastControl::FocusPane);
         }
         self.notification_history
-            .find_toast_download_id()
-            .map(|_| ToastControl::DownloadAnswer)
+            .find_toast_question_kind()
+            .map(ToastControl::QuestionAnswers)
     }
 
     /// The phase lengths this viewer's settings give the toast:

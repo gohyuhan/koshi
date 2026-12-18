@@ -156,6 +156,73 @@ fn refusals_use_the_documented_text() {
         format_viewer_open_refusal(&ViewerOpenRefusal::OpenFailed),
         "the receiving terminal could not open the target"
     );
+    assert_eq!(
+        format_viewer_open_refusal(&ViewerOpenRefusal::InvalidUrl),
+        "the receiving terminal opens no such link; a file:// link opens with its path"
+    );
+    assert_eq!(
+        format_viewer_open_refusal(&ViewerOpenRefusal::DeclinedByViewer),
+        "the person at the receiving terminal denied the open"
+    );
+}
+
+#[test]
+fn a_file_url_of_this_machine_gives_its_decoded_path() {
+    for file_url in [
+        "file:///home/user/my%20notes.md",
+        "file://localhost/home/user/my%20notes.md",
+        "file://desk/home/user/my%20notes.md",
+        "file://DESK/home/user/my%20notes.md",
+    ] {
+        assert_eq!(
+            parse_local_file_url_path(file_url, Some("desk")),
+            Ok("/home/user/my notes.md".to_string()),
+            "{file_url}"
+        );
+    }
+}
+
+#[test]
+fn a_file_url_of_another_machine_or_with_no_path_is_refused() {
+    assert_eq!(
+        parse_local_file_url_path("file://laptop/home/user/notes.md", Some("desk")),
+        Err(
+            "file://laptop/home/user/notes.md names the machine laptop; koshi open opens files \
+             of this machine"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        parse_local_file_url_path("file://desk", Some("desk")),
+        Err("file://desk is not a file URL".to_string())
+    );
+    assert_eq!(
+        parse_local_file_url_path("file:///bad%2", None),
+        Err("file:///bad%2 is not a file URL".to_string())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_url_target_names_the_file_it_points_at() {
+    let target_directory = tempfile::tempdir().expect("a test directory");
+    let file_path = target_directory.path().join("my notes.md");
+    std::fs::write(&file_path, "notes").expect("the file is written");
+    let canonical_file_path = std::fs::canonicalize(&file_path).expect("the file resolves");
+    let file_url = format!(
+        "file://{}",
+        canonical_file_path
+            .display()
+            .to_string()
+            .replace(' ', "%20")
+    );
+
+    assert_eq!(
+        build_viewer_open_target(&file_url),
+        Ok(ViewerOpenTarget::File {
+            path_names: expected_viewer_path_names(&canonical_file_path),
+        })
+    );
 }
 
 fn expected_viewer_path_names(path: &std::path::Path) -> Vec<String> {

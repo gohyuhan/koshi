@@ -2092,12 +2092,23 @@ target. Otherwise it exits 1 and prints the reason of the first failure.
    receive. A terminal of the account that runs the session opens the targets
    on that machine.
 2. A file or folder is checked before the request: a path that is not a file
-   or a folder fails with `/run/app.sock is not a file or a folder`. A URL is
-   sent as written.
-3. A refusal prints one line, such as `no attached terminal can open the
+   or a folder fails with `/run/app.sock is not a file or a folder`. A
+   `file://` link opens as its path, such as
+   `file:///home/user/my%20notes.md` as `/home/user/my notes.md`. Its host
+   is empty, `localhost` or the name of the session machine. Another host
+   fails with `file://desk/notes.md names the machine desk; koshi open opens
+   files of this machine`. Every other URL is sent as written.
+3. The receiving terminal checks each target before it opens any of them
+   ([koshi.md](koshi.md#open-url-schemes)). An `http` or `https` link, and
+   a link whose scheme `open-url-schemes` names, open at once. Every other
+   link, every file and folder, and a request that names an app ask the
+   person at that terminal first.
+4. A refusal prints one line, such as `no attached terminal can open the
    target`, `several terminals can open the target: client-<id>, client-<id>;
-   name one with --client <id>`, or `the receiving terminal does not allow
-   koshi to open on it; allow-remote-actions`.
+   name one with --client <id>`, `the receiving terminal does not allow
+   koshi to open on it; allow-remote-actions`, `the person at the receiving
+   terminal denied the open`, or `the receiving terminal opens no such link;
+   a file:// link opens with its path`.
 
 On Linux and macOS, the stand-ins in the session's viewer tools folder cover
 programs that look up `xdg-open`, `x-www-browser`, `www-browser` or `open` on
@@ -2111,7 +2122,9 @@ installed, such as `xdg-open --version`. Without a real tool it prints
 `open: -x is not a flag koshi can send to the laptop` and exits 1. A socket, a
 FIFO and a device are refused, for example `koshi: xdg-open: /run/app.sock is
 not a file or a folder`. When the pane has no receiving terminal, the stand-in
-runs the real tool with its arguments unchanged.
+runs the real tool with its arguments unchanged. After `Deny` at the
+receiving terminal, the stand-in prints the refusal and exits 1, and the real
+tool does not run.
 
 The open flow is partly supported. A program that calls the desktop of the
 session machine directly, such as `firefox https://example.com` or a call to

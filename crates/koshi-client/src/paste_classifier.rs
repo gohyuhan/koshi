@@ -12,6 +12,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
+use koshi_core::text::parse_file_url;
 use koshi_ipc::transfer::OsFamily;
 
 /// The longest paste read as a possible drop: 64 KiB.
@@ -254,13 +255,10 @@ fn resolve_word_path(pasted_word: &PastedWord, os_family: OsFamily) -> Option<St
     if pasted_word.word_quoting != WordQuoting::FileUrl {
         return Some(pasted_word.word_text.clone());
     }
-    let url_rest = pasted_word.word_text.strip_prefix("file://")?;
-    let path_start = url_rest.find('/')?;
-    let url_host = &url_rest[..path_start];
+    let (url_host, decoded_path) = parse_file_url(&pasted_word.word_text)?;
     if !url_host.is_empty() && !url_host.eq_ignore_ascii_case("localhost") {
         return None;
     }
-    let decoded_path = decode_percent_escapes(&url_rest[path_start..])?;
     let is_drive_path = decoded_path.len() >= 3
         && decoded_path.as_bytes()[1].is_ascii_alphabetic()
         && decoded_path.as_bytes()[2] == b':';
@@ -286,25 +284,6 @@ fn is_absolute_path(path_text: &str, os_family: OsFamily) -> bool {
             is_drive_root_path || path_text.starts_with("\\\\")
         }
     }
-}
-
-/// `encoded_text` with each `%XX` replaced by the byte `XX` names. `None` for a
-/// `%` not followed by two hex digits and for bytes that are not UTF-8.
-fn decode_percent_escapes(encoded_text: &str) -> Option<String> {
-    let encoded_bytes = encoded_text.as_bytes();
-    let mut decoded_bytes = Vec::with_capacity(encoded_bytes.len());
-    let mut byte_index = 0;
-    while byte_index < encoded_bytes.len() {
-        if encoded_bytes[byte_index] != b'%' {
-            decoded_bytes.push(encoded_bytes[byte_index]);
-            byte_index += 1;
-            continue;
-        }
-        let hex_digits = encoded_text.get(byte_index + 1..byte_index + 3)?;
-        decoded_bytes.push(u8::from_str_radix(hex_digits, 16).ok()?);
-        byte_index += 3;
-    }
-    String::from_utf8(decoded_bytes).ok()
 }
 
 /// Whether `pasted_text` is the clipboard text `clipboard_text`: equal once each

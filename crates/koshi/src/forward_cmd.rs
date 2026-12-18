@@ -13,6 +13,7 @@ use koshi_core::forward::{
     ForwardConnectEnd, ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRecordState,
 };
 use koshi_core::ids::{OwnedSessionId, PaneId};
+use koshi_ipc::forward_stream::find_loopback_url_port;
 use koshi_ipc::protocol::{format_no_such_pane_message, IpcRequestKind, IpcResult};
 use koshi_ipc::remote_wire::ForwardCredential;
 use koshi_ipc::router::{RouterRequestKind, RouterResult};
@@ -318,56 +319,6 @@ fn parse_unix_socket_path_names(path_text: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(socket_path_names)
-}
-
-/// The port a loopback URL names: its explicit port, else 80 for
-/// `http` and 443 for `https`. `None` when the scheme is not http or
-/// https, the port is `0`, or the host is not `localhost`, `127.0.0.1`
-/// or `[::1]`: the hosts the default forward listener binds.
-///
-/// Example — `http://127.0.0.1:8080/callback` gives `8080`, and
-/// `http://127.5.0.9:8080/` gives `None`.
-#[must_use]
-pub fn find_loopback_url_port(url_text: &str) -> Option<u16> {
-    let (scheme_text, authority_and_rest) = url_text.split_once("://")?;
-    let default_port = match scheme_text.to_ascii_lowercase().as_str() {
-        "http" => 80,
-        "https" => 443,
-        _ => return None,
-    };
-    let authority_end = authority_and_rest
-        .find(['/', '?', '#'])
-        .unwrap_or(authority_and_rest.len());
-    let authority = &authority_and_rest[..authority_end];
-    let host_and_port = authority.rsplit('@').next()?;
-    let (host_text, explicit_port) = if let Some(bracketed) = host_and_port.strip_prefix('[') {
-        let (inside_brackets, after_brackets) = bracketed.split_once(']')?;
-        if !after_brackets.is_empty() && !after_brackets.starts_with(':') {
-            return None;
-        }
-        let port = if after_brackets.len() > 1 {
-            after_brackets[1..].parse::<u16>().ok()?
-        } else {
-            default_port
-        };
-        (inside_brackets.to_string(), port)
-    } else if let Some((host_text, port_text)) = host_and_port.rsplit_once(':') {
-        (host_text.to_string(), port_text.parse::<u16>().ok()?)
-    } else {
-        (host_and_port.to_string(), default_port)
-    };
-    let is_default_listener_host = host_text.eq_ignore_ascii_case("localhost")
-        || host_text
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip_address| {
-                ip_address == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-                    || ip_address == std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-            });
-    if is_default_listener_host && explicit_port != 0 {
-        Some(explicit_port)
-    } else {
-        None
-    }
 }
 
 /// Classify one `koshi forward open` target.

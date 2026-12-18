@@ -210,7 +210,7 @@ use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::{
     ClientActionRefusal, ClipboardReadOutcome, ClipboardReadRefusal, ConnectionToken, FiredAction,
     IncomingResponse, IpcRequest, IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent,
-    ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget, WireMouseAction,
+    ViewerOpenOutcome, WireMouseAction,
 };
 use koshi_ipc::remote_servers::SavedServer;
 use koshi_ipc::remote_wire::RemoteSessionRow;
@@ -270,6 +270,7 @@ pub mod paint;
 mod pane_download;
 mod paste_upload;
 mod viewer_config_watch;
+mod viewer_open_request;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -2287,6 +2288,10 @@ enum Incoming {
         open_on_viewer_request_id: u64,
         /// What opening the targets ended with.
         outcome: ViewerOpenOutcome,
+        /// Why the URL scheme an `Always` answer trusts was not added to
+        /// `open-url-schemes`, or `None` when none was to be added or it was
+        /// added.
+        trust_failure_detail: Option<String>,
     },
     /// The last part of a painted update the session wrote, applied by the
     /// connection's reader.
@@ -2763,13 +2768,34 @@ impl Uplink {
     }
 
     /// Apply one forward worker report: a pane forward answer goes to the
-    /// session, and a notice posts on `client`.
+    /// session, a notice posts on `client`, and the forwards of an open
+    /// request from the connection `current_connection_index` go to
+    /// `viewer_open_requests`
+    /// ([`ViewerOpenRequests::note_open_forwards_settled`](viewer_open_request::ViewerOpenRequests::note_open_forwards_settled)).
+    /// The forwards of an open request from an earlier connection change
+    /// nothing.
     fn handle_forward_worker_report(
         &mut self,
         client: &mut Client,
+        viewer_open_requests: &mut viewer_open_request::ViewerOpenRequests,
+        current_connection_index: u64,
         forward_worker_report: forward_worker::ForwardWorkerReport,
     ) {
         match forward_worker_report {
+            forward_worker::ForwardWorkerReport::OpenForwardsSettled {
+                open_on_viewer_request_id,
+                connection_index,
+                forward_refusal_message,
+            } => {
+                if connection_index == current_connection_index {
+                    viewer_open_requests.note_open_forwards_settled(
+                        self,
+                        client,
+                        open_on_viewer_request_id,
+                        forward_refusal_message,
+                    );
+                }
+            }
             forward_worker::ForwardWorkerReport::PaneForwardStartAnswer {
                 forward_start_request_id,
                 outcome,
@@ -3990,6 +4016,7 @@ fn attach_once(
         &mut terminal_writer,
         incoming_sender,
         incoming_receiver,
+        config_directory,
     );
 
     // The terminal is restored before the ending message is printed, and the
@@ -4124,6 +4151,10 @@ fn is_other_account(owner_user_id: u32) -> bool {
 /// bytes, in one `write_all`. A new connection drops the parts held from the
 /// connection before it. Example: the parts `ab` and `cd`, then `HostWrite`
 /// `ef`, write `abcdef` once.
+///
+/// `config_directory` is the folder of this user's `koshi.kdl`, where an
+/// `Always` answer to an open request's question adds its URL scheme
+/// (`viewer_open_request`).
 #[allow(clippy::too_many_arguments)]
 fn run_attachment<B: Backend, W: Write>(
     home: &Home,
@@ -4139,6 +4170,7 @@ fn run_attachment<B: Backend, W: Write>(
     terminal_writer: &mut W,
     incoming_sender: mpsc::SyncSender<Incoming>,
     incoming_receiver: mpsc::Receiver<Incoming>,
+    config_directory: Option<&Path>,
 ) -> AttachmentEnding {
     run_attachment_with_opener(
         home,
@@ -4154,85 +4186,9 @@ fn run_attachment<B: Backend, W: Write>(
         terminal_writer,
         incoming_sender,
         incoming_receiver,
+        config_directory,
         crate::viewer_opener::open_on_viewer,
     )
-}
-
-type ViewerOpenTargetOpener =
-    fn(&[ViewerOpenTarget], &ViewerOpenOptions, Option<&str>) -> ViewerOpenOutcome;
-
-const VIEWER_OPEN_WORKER_THREAD_COUNT: usize = 4;
-const VIEWER_OPEN_QUEUED_REQUEST_LIMIT: usize = 16;
-
-struct ViewerOpenJob {
-    open_on_viewer_request_id: u64,
-    connection_index: u64,
-    targets: Vec<ViewerOpenTarget>,
-    options: ViewerOpenOptions,
-    server_address: Option<String>,
-}
-
-fn start_viewer_open_workers(
-    open_viewer_targets: ViewerOpenTargetOpener,
-    incoming_sender: &mpsc::SyncSender<Incoming>,
-) -> mpsc::SyncSender<ViewerOpenJob> {
-    let (request_sender, request_receiver) =
-        mpsc::sync_channel::<ViewerOpenJob>(VIEWER_OPEN_QUEUED_REQUEST_LIMIT);
-    let shared_request_receiver = Arc::new(Mutex::new(request_receiver));
-    for worker_index in 0..VIEWER_OPEN_WORKER_THREAD_COUNT {
-        let request_receiver = Arc::clone(&shared_request_receiver);
-        let incoming_sender = incoming_sender.clone();
-        let thread_name = format!("koshi-viewer-opener-{worker_index}");
-        let spawn_result = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || loop {
-                let job = {
-                    let receiver = match request_receiver.lock() {
-                        Ok(receiver) => receiver,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    receiver.recv()
-                };
-                let Ok(job) = job else {
-                    break;
-                };
-                let outcome =
-                    open_viewer_targets(&job.targets, &job.options, job.server_address.as_deref());
-                let _ = incoming_sender.send(Incoming::ViewerOpenFinished {
-                    connection_index: job.connection_index,
-                    open_on_viewer_request_id: job.open_on_viewer_request_id,
-                    outcome,
-                });
-            });
-        if let Err(spawn_error) = spawn_result {
-            tracing::warn!(%spawn_error, "could not start a viewer opener worker thread");
-        }
-    }
-    request_sender
-}
-
-fn viewer_open_server_address(home: &Home) -> Option<&str> {
-    match home {
-        Home::Local { .. } => None,
-        Home::Remote { server_address } => Some(server_address.as_str()),
-    }
-}
-
-fn send_viewer_open_refusal(
-    uplink: &mut Uplink,
-    open_on_viewer_request_id: u64,
-    failed_target: Option<ViewerOpenTarget>,
-    refusal: ViewerOpenRefusal,
-) {
-    if let Some(failed_target) = failed_target {
-        uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
-            open_on_viewer_request_id,
-            outcome: ViewerOpenOutcome::Refused {
-                failed_target,
-                refusal,
-            },
-        });
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4250,13 +4206,18 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
     terminal_writer: &mut W,
     incoming_sender: mpsc::SyncSender<Incoming>,
     incoming_receiver: mpsc::Receiver<Incoming>,
-    open_viewer_targets: ViewerOpenTargetOpener,
+    config_directory: Option<&Path>,
+    open_viewer_targets: viewer_open_request::ViewerOpenTargetOpener,
 ) -> AttachmentEnding {
     // Which connection the loop is reading. Coming back after the session
     // replaces its own process image counts up, and the loop drops every frame
     // that does not carry this number.
     let mut current_connection_index: u64 = INITIAL_CONNECTION_INDEX;
-    let mut viewer_open_request_sender: Option<mpsc::SyncSender<ViewerOpenJob>> = None;
+    let mut viewer_open_requests = viewer_open_request::ViewerOpenRequests::new(
+        open_viewer_targets,
+        incoming_sender.clone(),
+        config_directory.map(Path::to_path_buf),
+    );
     let mut last_mouse_frame: Option<MouseFrame> = None;
     let mut image_cache = paint::ImageCache::new();
     let mut deferred_incoming_event = None;
@@ -4625,50 +4586,23 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                         Ok(SessionEvent::PaneRemoved { pane_id }) => {
                             client.apply_notification_pane_removal(pane_id);
                         }
-                        // A pane asked this terminal to open targets. One worker
-                        // opens them and reports its answer on the incoming channel.
+                        // A pane asked this terminal to open targets
+                        // (`viewer_open_request`).
                         Ok(SessionEvent::OpenOnViewerRequested {
                             open_on_viewer_request_id,
                             targets,
                             options,
                             ..
                         }) => {
-                            if !uplink.sent_viewer_consent.can_server_act_on_viewer {
-                                send_viewer_open_refusal(
-                                    uplink,
-                                    open_on_viewer_request_id,
-                                    targets.first().cloned(),
-                                    ViewerOpenRefusal::Denied,
-                                );
-                            } else {
-                                let failed_target = targets.first().cloned();
-                                let request_sender =
-                                    viewer_open_request_sender.get_or_insert_with(|| {
-                                        start_viewer_open_workers(
-                                            open_viewer_targets,
-                                            &incoming_sender,
-                                        )
-                                    });
-                                let job = ViewerOpenJob {
-                                    open_on_viewer_request_id,
-                                    connection_index: current_connection_index,
-                                    targets,
-                                    options,
-                                    server_address: viewer_open_server_address(home)
-                                        .map(str::to_owned),
-                                };
-                                if request_sender.try_send(job).is_err() {
-                                    tracing::warn!(
-                                        "the viewer opener request queue refused a request"
-                                    );
-                                    send_viewer_open_refusal(
-                                        uplink,
-                                        open_on_viewer_request_id,
-                                        failed_target,
-                                        ViewerOpenRefusal::OpenFailed,
-                                    );
-                                }
-                            }
+                            viewer_open_requests.take_open_request(
+                                uplink,
+                                client,
+                                home,
+                                current_connection_index,
+                                open_on_viewer_request_id,
+                                targets,
+                                options,
+                            );
                         }
                         // A pane asked this terminal to read its clipboard. This
                         // terminal runs no clipboard read, so it refuses the read.
@@ -4729,7 +4663,12 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                     uplink.handle_ended_download_attempt(client, *ended_download_attempt);
                 }
                 Incoming::ForwardWorkerReport(forward_worker_report) => {
-                    uplink.handle_forward_worker_report(client, *forward_worker_report);
+                    uplink.handle_forward_worker_report(
+                        client,
+                        &mut viewer_open_requests,
+                        current_connection_index,
+                        *forward_worker_report,
+                    );
                 }
                 Incoming::ConfigFilesRead(config_files_read) => {
                     viewer_config_watch::apply_config_files_read(client, *config_files_read);
@@ -4747,7 +4686,12 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                     connection_index,
                     open_on_viewer_request_id,
                     outcome,
+                    trust_failure_detail,
                 } => {
+                    viewer_open_request::post_trust_failure(
+                        client,
+                        trust_failure_detail.as_deref(),
+                    );
                     if connection_index == current_connection_index {
                         uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
                             open_on_viewer_request_id,
@@ -4765,6 +4709,9 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
             // link. The local input modes still on after that are the ones the
             // next Attach names.
             client.close_link_bound_input_modes();
+            // The session refused every open request of this connection when
+            // its client record went.
+            viewer_open_requests.drop_waiting_opens(client);
             let placement_preview_target = client.find_placement_preview_target();
             let painted_input_view = client.get_painted_input_view();
             let is_viewer_local_input_mode_on = client.find_viewer_local_input_mode().is_some();
@@ -4988,6 +4935,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
         }
         uplink.note_session_name(last_mouse_frame.as_ref());
         uplink.apply_download_answers(client);
+        viewer_open_requests.apply_viewer_open_answers(uplink, client);
         // The placement target and the local input mode are read after the
         // refresh. A waiting frame that the refresh paints can end a local
         // input mode.
@@ -6207,8 +6155,14 @@ fn run_without_link<B: Backend, W: Write>(
             Incoming::Frame { .. } | Incoming::Painted { .. } | Incoming::ImageChunk { .. } => {}
             // The next iteration starts with the refresh that paints the result.
             Incoming::ImageOutputReady => {}
-            // No link stands to carry an answer to the session.
-            Incoming::ViewerOpenFinished { .. } => {}
+            // No link stands to carry an answer to the session; a scheme
+            // that could not be trusted still posts.
+            Incoming::ViewerOpenFinished {
+                trust_failure_detail,
+                ..
+            } => {
+                viewer_open_request::post_trust_failure(client, trust_failure_detail.as_deref());
+            }
             Incoming::PasteUpload(paste_upload_event) => {
                 uplink.handle_paste_upload_event(client, paste_upload_event);
             }

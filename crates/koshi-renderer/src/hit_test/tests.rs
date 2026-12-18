@@ -2586,7 +2586,9 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
     let download_toast_frame_layout = render_snapshot.build_painted_frame_layout(
         ViewerChrome {
             notification_toast: Some(NotificationToast {
-                toast_control: Some(crate::notification::ToastControl::DownloadAnswer),
+                toast_control: Some(crate::notification::ToastControl::QuestionAnswers(
+                    crate::notification::QuestionKind::Download,
+                )),
                 toast_position: ToastPosition::TopRight,
                 text_row_count: 2,
                 hidden_per_mille: 0,
@@ -2598,19 +2600,27 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
     for (screen_point, expected_hit_region) in [
         (
             build_screen_point(62, 1),
-            HitRegion::NotificationToastSaveDownload,
+            HitRegion::NotificationToastQuestionAnswer {
+                question_answer: QuestionAnswer::SaveDownload,
+            },
         ),
         (
             build_screen_point(66, 1),
-            HitRegion::NotificationToastSaveDownload,
+            HitRegion::NotificationToastQuestionAnswer {
+                question_answer: QuestionAnswer::SaveDownload,
+            },
         ),
         (
             build_screen_point(67, 1),
-            HitRegion::NotificationToastDeclineDownload,
+            HitRegion::NotificationToastQuestionAnswer {
+                question_answer: QuestionAnswer::DeclineDownload,
+            },
         ),
         (
             build_screen_point(74, 1),
-            HitRegion::NotificationToastDeclineDownload,
+            HitRegion::NotificationToastQuestionAnswer {
+                question_answer: QuestionAnswer::DeclineDownload,
+            },
         ),
         (build_screen_point(75, 1), HitRegion::NotificationToastClose),
         (build_screen_point(61, 1), HitRegion::NotificationToast),

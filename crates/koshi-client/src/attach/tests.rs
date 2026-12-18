@@ -71,7 +71,7 @@ use koshi_ipc::frame::{
 };
 use koshi_ipc::protocol::{
     ConnectionToken, FiredAction, IpcErrorCode, IpcErrorPayload, IpcResponse, IpcResult,
-    PaintedInputView, ProcessImageId, ViewerOpenOptions, ViewerOpenTarget,
+    PaintedInputView, ProcessImageId, ViewerOpenOptions, ViewerOpenRefusal, ViewerOpenTarget,
 };
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame};
 use koshi_ipc::router::{
@@ -3173,6 +3173,7 @@ fn run_local_attachment_through_restart<B: Backend>(
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
     (attachment_ending, client)
 }
@@ -8827,6 +8828,7 @@ fn assert_attachment_commits_pane_swap_without_waiting_for_resize(
         &mut terminal_mode_bytes,
         incoming_sender,
         incoming_receiver,
+        None,
     );
     let (is_expected_request, command_id) = producer_thread
         .join()
@@ -10112,6 +10114,7 @@ fn attachment_skips_a_redraw_after_paste_when_viewer_paint_is_unchanged() {
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
     producer_thread.join().expect("the producer finished");
 
@@ -10231,6 +10234,7 @@ fn a_frame_painted_on_retry_reports_the_local_modes_it_ended_in_the_same_pass() 
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
 
     assert!(
@@ -10290,38 +10294,13 @@ fn is_clipboard_read_answer(request_kind: &IpcRequestKind) -> bool {
     matches!(request_kind, IpcRequestKind::ClipboardReadAnswer { .. })
 }
 
-static VIEWER_OPEN_WORKERS_STARTED_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-static VIEWER_OPEN_WORKERS_RELEASED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn blocking_viewer_open_targets(
-    _targets: &[ViewerOpenTarget],
-    _options: &ViewerOpenOptions,
-    _server_address: Option<&str>,
-) -> ViewerOpenOutcome {
-    VIEWER_OPEN_WORKERS_STARTED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    while !VIEWER_OPEN_WORKERS_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
-        thread::yield_now();
-    }
-    ViewerOpenOutcome::Opened
-}
-
-struct ViewerOpenWorkersReleaseGuard;
-
-impl Drop for ViewerOpenWorkersReleaseGuard {
-    fn drop(&mut self) {
-        VIEWER_OPEN_WORKERS_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 fn run_attachment_until_first_request_with_opener(
     home: &Home,
     client: &mut Client,
     screen: &mut Screen<TestBackend>,
     incoming_events: Vec<Incoming>,
     can_server_act_on_viewer: bool,
-    open_viewer_targets: ViewerOpenTargetOpener,
+    open_viewer_targets: viewer_open_request::ViewerOpenTargetOpener,
     first_request_is_wanted: fn(&IpcRequestKind) -> bool,
 ) -> (
     AttachmentEnding,
@@ -10369,6 +10348,7 @@ fn run_attachment_until_first_request_with_opener(
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
         open_viewer_targets,
     );
     let first_request_kind = producer_thread.join().expect("the producer finished");
@@ -10483,68 +10463,6 @@ fn a_viewer_open_request_with_permission_is_answered_with_the_opened_outcome() {
 }
 
 #[test]
-fn a_full_viewer_open_queue_refuses_the_next_request_as_open_failed() {
-    VIEWER_OPEN_WORKERS_STARTED_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
-    VIEWER_OPEN_WORKERS_RELEASED.store(false, std::sync::atomic::Ordering::SeqCst);
-    let release_guard = ViewerOpenWorkersReleaseGuard;
-    let (incoming_sender, incoming_receiver) = build_incoming_channel();
-    let request_sender = start_viewer_open_workers(blocking_viewer_open_targets, &incoming_sender);
-    let build_job = |open_on_viewer_request_id| ViewerOpenJob {
-        open_on_viewer_request_id,
-        connection_index: INITIAL_CONNECTION_INDEX,
-        targets: Vec::new(),
-        options: ViewerOpenOptions::default(),
-        server_address: None,
-    };
-    for open_on_viewer_request_id in 0..4 {
-        request_sender
-            .try_send(build_job(open_on_viewer_request_id))
-            .expect("each blocking worker accepts one job");
-    }
-    let start_deadline = Instant::now() + Duration::from_secs(5);
-    while VIEWER_OPEN_WORKERS_STARTED_COUNT.load(std::sync::atomic::Ordering::SeqCst) < 4 {
-        assert!(
-            Instant::now() < start_deadline,
-            "all workers enter the opener"
-        );
-        thread::yield_now();
-    }
-    for open_on_viewer_request_id in 4..20 {
-        request_sender
-            .try_send(build_job(open_on_viewer_request_id))
-            .expect("the queue accepts a job before it is full");
-    }
-    match request_sender.try_send(build_job(20)) {
-        Err(mpsc::TrySendError::Full(refused_job)) => {
-            assert_eq!(refused_job.open_on_viewer_request_id, 20);
-        }
-        _ => panic!("a full viewer open queue refuses the job"),
-    }
-
-    drop(release_guard);
-    drop(request_sender);
-    let mut completed_request_ids = Vec::new();
-    for _ in 0..20 {
-        let incoming = incoming_receiver
-            .recv_timeout(Duration::from_secs(5))
-            .expect("each accepted job finishes");
-        match incoming {
-            Incoming::ViewerOpenFinished {
-                open_on_viewer_request_id,
-                outcome,
-                ..
-            } => {
-                assert_eq!(outcome, ViewerOpenOutcome::Opened);
-                completed_request_ids.push(open_on_viewer_request_id);
-            }
-            _ => panic!("a viewer opener worker sends only its answer"),
-        }
-    }
-    completed_request_ids.sort_unstable();
-    assert_eq!(completed_request_ids, (0..20).collect::<Vec<_>>());
-}
-
-#[test]
 fn a_viewer_open_answer_from_another_connection_is_discarded() {
     let mut client = build_test_client();
     let (attachment_ending, first_request_kind) = run_attachment_until_first_request_with_opener(
@@ -10556,6 +10474,7 @@ fn a_viewer_open_answer_from_another_connection_is_discarded() {
                 connection_index: INITIAL_CONNECTION_INDEX + 1,
                 open_on_viewer_request_id: 41,
                 outcome: ViewerOpenOutcome::Opened,
+                trust_failure_detail: None,
             },
             build_session_event_incoming(SessionEvent::ClipboardReadRequested {
                 clipboard_read_request_id: 19,
@@ -10677,6 +10596,7 @@ fn a_failed_shift_mouse_request_ends_the_attachment() {
         &mut terminal_mode_bytes,
         incoming_sender,
         incoming_receiver,
+        None,
     );
 
     assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
@@ -11487,6 +11407,7 @@ fn losing_the_outer_terminals_focus_ends_a_local_mode() {
             &mut terminal_mode_bytes,
             incoming_sender,
             incoming_receiver,
+            None,
         );
 
         assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
@@ -13179,6 +13100,7 @@ fn the_quit_keybinding_ends_a_linked_attachment_at_once_as_detached() {
             &mut Vec::new(),
             incoming_sender,
             incoming_receiver,
+            None,
         );
         let sent_request_kinds: Vec<IpcRequestKind> = request_receiver
             .try_iter()
@@ -13233,6 +13155,7 @@ fn a_remote_viewer_with_reconnect_off_ends_at_once_when_its_link_breaks() {
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
 
     assert_eq!(attachment_ending, AttachmentEnding::ConnectionDied);
@@ -13274,6 +13197,7 @@ fn run_attachment_over_image_events(
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
 
     assert_eq!(attachment_ending, AttachmentEnding::Detached);
@@ -14465,6 +14389,7 @@ fn run_attachment_with_committed_swap_notice(
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
     producer_thread
         .join()
@@ -15220,6 +15145,7 @@ fn start_test_attachment(
             &mut Vec::new(),
             loop_incoming_sender,
             incoming_receiver,
+            None,
         );
         let _ = attachment_ending_sender.send(attachment_ending);
     });
@@ -16921,6 +16847,7 @@ fn an_attached_viewer_redraws_an_undock_slide_with_no_new_session_frame() {
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
     producer_thread
         .join()
@@ -17898,6 +17825,7 @@ fn run_painted_attachment_over_notification_events(
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
 
     assert_eq!(attachment_ending, AttachmentEnding::Detached);

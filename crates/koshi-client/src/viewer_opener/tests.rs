@@ -201,25 +201,236 @@ fn a_remote_folder_without_a_mounted_session_folder_is_refused_as_session_folder
     );
 }
 
+/// A URL target of `url`.
+fn build_url_target(url: &str) -> ViewerOpenTarget {
+    ViewerOpenTarget::Url {
+        url: url.to_string(),
+    }
+}
+
+/// A file target of `/home/user/<file_name>`.
+fn build_file_target(file_name: &str) -> ViewerOpenTarget {
+    ViewerOpenTarget::File {
+        path_names: vec![
+            "home".to_string(),
+            "user".to_string(),
+            file_name.to_string(),
+        ],
+    }
+}
+
+#[test]
+fn http_and_https_urls_open_with_no_question() {
+    assert_eq!(
+        build_viewer_open_plan(
+            "work",
+            &[
+                build_url_target("https://example.com"),
+                build_url_target("HTTP://example.com/a")
+            ],
+            &ViewerOpenOptions::default(),
+            &[],
+        ),
+        Ok(ViewerOpenPlan {
+            open_question: None,
+            loopback_ports: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn a_loopback_url_and_a_loopback_redirect_uri_name_their_ports() {
+    assert_eq!(
+        build_viewer_open_plan(
+            "work",
+            &[
+                build_url_target(
+                    "https://github.com/login?redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb&x=1"
+                ),
+                build_url_target("http://localhost:5173/app"),
+                build_url_target("http://[::1]:8080/again"),
+            ],
+            &ViewerOpenOptions::default(),
+            &[],
+        ),
+        Ok(ViewerOpenPlan {
+            open_question: None,
+            loopback_ports: vec![5173, 8080],
+        })
+    );
+}
+
+#[test]
+fn a_trusted_scheme_opens_with_no_question() {
+    assert_eq!(
+        build_viewer_open_plan(
+            "work",
+            &[build_url_target("ZoomMtg://join?id=1")],
+            &ViewerOpenOptions::default(),
+            &["zoommtg".to_string()],
+        ),
+        Ok(ViewerOpenPlan {
+            open_question: None,
+            loopback_ports: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn an_untrusted_scheme_asks_and_offers_to_trust_it() {
+    assert_eq!(
+        build_viewer_open_plan(
+            "work",
+            &[
+                build_url_target("https://example.com"),
+                build_url_target("zoommtg://join?id=1"),
+                build_url_target("ZOOMMTG://join?id=2"),
+            ],
+            &ViewerOpenOptions::default(),
+            &["vscode".to_string()],
+        ),
+        Ok(ViewerOpenPlan {
+            open_question: Some(ViewerOpenQuestion {
+                question_text: "work asks to open zoommtg://join?id=1 and 2 more".to_string(),
+                trusted_url_scheme: Some("zoommtg".to_string()),
+            }),
+            loopback_ports: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn two_untrusted_schemes_ask_with_no_offer_to_trust() {
+    assert_eq!(
+        build_viewer_open_plan(
+            "work",
+            &[
+                build_url_target("zoommtg://join?id=1"),
+                build_url_target("vscode://file/x"),
+            ],
+            &ViewerOpenOptions::default(),
+            &[],
+        ),
+        Ok(ViewerOpenPlan {
+            open_question: Some(ViewerOpenQuestion {
+                question_text: "work asks to open zoommtg://join?id=1 and 1 more".to_string(),
+                trusted_url_scheme: None,
+            }),
+            loopback_ports: Vec::new(),
+        })
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn a_file_with_an_application_asks_and_names_the_application() {
+    assert_eq!(
+        build_viewer_open_plan(
+            "work",
+            &[build_file_target("run.sh"), build_url_target("zoommtg://x")],
+            &ViewerOpenOptions {
+                application_name: Some("Terminal".to_string()),
+                ..ViewerOpenOptions::default()
+            },
+            &[],
+        ),
+        Ok(ViewerOpenPlan {
+            open_question: Some(ViewerOpenQuestion {
+                question_text: "work asks to open /home/user/run.sh and 1 more in Terminal"
+                    .to_string(),
+                trusted_url_scheme: None,
+            }),
+            loopback_ports: Vec::new(),
+        })
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn a_file_or_a_folder_always_asks() {
+    let folder_target = ViewerOpenTarget::Folder {
+        path_names: vec!["home".to_string(), "user".to_string()],
+    };
+    for (target, question_text) in [
+        (
+            build_file_target("report.pdf"),
+            "work asks to open /home/user/report.pdf",
+        ),
+        (folder_target, "work asks to open /home/user"),
+    ] {
+        assert_eq!(
+            build_viewer_open_plan("work", &[target], &ViewerOpenOptions::default(), &[]),
+            Ok(ViewerOpenPlan {
+                open_question: Some(ViewerOpenQuestion {
+                    question_text: question_text.to_string(),
+                    trusted_url_scheme: None,
+                }),
+                loopback_ports: Vec::new(),
+            })
+        );
+    }
+}
+
+#[test]
+fn an_https_url_with_an_application_asks() {
+    assert_eq!(
+        build_viewer_open_plan(
+            "work",
+            &[build_url_target("https://example.com")],
+            &ViewerOpenOptions {
+                application_name: Some("Script\u{1b}[2J Editor".to_string()),
+                ..ViewerOpenOptions::default()
+            },
+            &[],
+        ),
+        Ok(ViewerOpenPlan {
+            open_question: Some(ViewerOpenQuestion {
+                question_text: "work asks to open https://example.com in Script[2J Editor"
+                    .to_string(),
+                trusted_url_scheme: None,
+            }),
+            loopback_ports: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn a_text_with_no_scheme_and_a_file_url_are_refused_before_anything_opens() {
+    for url in [
+        "C:\\Windows\\System32\\cmd.exe",
+        "calc.exe",
+        "\\\\host\\share\\run.exe",
+        "file:///System/Applications/Calculator.app",
+        "FILE:///bin/sh",
+    ] {
+        let target = build_url_target(url);
+        assert_eq!(
+            build_viewer_open_plan(
+                "work",
+                &[build_url_target("https://example.com"), target.clone()],
+                &ViewerOpenOptions::default(),
+                &["file".to_string()],
+            ),
+            Err(refused_outcome(&target, ViewerOpenRefusal::InvalidUrl)),
+            "{url}"
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn a_windows_viewer_refuses_a_file_or_folder_target() {
-    let temporary_directory = tempfile::tempdir().expect("a test directory");
-    let file_target = ViewerOpenTarget::File {
-        path_names: vec![
-            "Users".to_string(),
-            "user".to_string(),
-            "report.pdf".to_string(),
-        ],
-    };
+    let file_target = build_file_target("report.pdf");
     assert_eq!(
-        open_on_viewer_with_path(
-            std::slice::from_ref(&file_target),
+        build_viewer_open_plan(
+            "work",
+            &[build_url_target("https://example.com"), file_target.clone()],
             &ViewerOpenOptions::default(),
-            Some("host:7654"),
-            Some(temporary_directory.path().as_os_str()),
-            &|_| Ok(PathBuf::from("/home/user/koshi/laptop")),
+            &[],
         ),
-        refused_outcome(&file_target, ViewerOpenRefusal::WrongTargetKind)
+        Err(refused_outcome(
+            &file_target,
+            ViewerOpenRefusal::WrongTargetKind
+        ))
     );
 }

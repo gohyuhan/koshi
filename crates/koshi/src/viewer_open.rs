@@ -5,12 +5,13 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+use koshi_core::text::parse_file_url;
 use koshi_host::viewer_opener::{
     open_target_with_system_viewer, SystemViewerOpenError, SystemViewerOpenOptions,
     SystemViewerTarget,
 };
 use koshi_ipc::protocol::{
-    ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
+    find_url_scheme, ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
 };
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
@@ -61,19 +62,68 @@ pub fn run_open_command(
     }
 }
 
-/// The [`ViewerOpenTarget`] for one command-line target: a URL, or the file
-/// or folder at `target_argument` on this machine.
+/// The [`ViewerOpenTarget`] for one command-line target: a URL
+/// ([`find_url_scheme`]), or the file or folder at `target_argument` on this
+/// machine. A `file://` URL names the file or folder at its percent-decoded
+/// path. Its host is empty, `localhost` or the name of this machine.
 ///
 /// # Errors
 /// The reason text when `target_argument` is not a URL and names no file or
-/// folder, or is not valid UTF-8.
+/// folder, is not valid UTF-8, or is a `file` URL with no path, a path that
+/// does not decode, or another host.
 pub fn build_viewer_open_target(target_argument: &str) -> Result<ViewerOpenTarget, String> {
-    if is_url(target_argument) {
-        return Ok(ViewerOpenTarget::Url {
-            url: target_argument.to_string(),
-        });
+    let Some(url_scheme) = find_url_scheme(target_argument) else {
+        return build_viewer_open_target_from_path(Path::new(target_argument));
+    };
+    if url_scheme.eq_ignore_ascii_case("file") {
+        let file_path_text = parse_local_file_url_path(
+            target_argument,
+            koshi_pty::working_directory::get_local_hostname().as_deref(),
+        )?;
+        return build_viewer_open_target_from_path(Path::new(&file_path_text));
     }
-    build_viewer_open_target_from_path(Path::new(target_argument))
+    Ok(ViewerOpenTarget::Url {
+        url: target_argument.to_string(),
+    })
+}
+
+/// The path of the `file://` URL `file_url` on this machine, percent-decoded
+/// ([`parse_file_url`]): its host is empty, `localhost`, or
+/// `local_hostname`, the name of this machine. On Windows a path such as
+/// `/C:/Users/x` gives `C:/Users/x`.
+///
+/// Example: `file://desk/home/user/my%20notes.md` on the machine `desk` gives
+/// `/home/user/my notes.md`.
+///
+/// # Errors
+/// `<url> is not a file URL` for a URL with no path or a path that does not
+/// decode, and `<url> names the machine <host>; koshi open opens files of this
+/// machine` for another host.
+fn parse_local_file_url_path(
+    file_url: &str,
+    local_hostname: Option<&str>,
+) -> Result<String, String> {
+    let Some((url_host, decoded_path)) = parse_file_url(file_url) else {
+        return Err(format!("{file_url} is not a file URL"));
+    };
+    let is_local_host = url_host.is_empty()
+        || url_host.eq_ignore_ascii_case("localhost")
+        || local_hostname
+            .is_some_and(|local_hostname| url_host.eq_ignore_ascii_case(local_hostname));
+    if !is_local_host {
+        return Err(format!(
+            "{file_url} names the machine {url_host}; koshi open opens files of this machine"
+        ));
+    }
+    let decoded_path_bytes = decoded_path.as_bytes();
+    let is_drive_path = cfg!(windows)
+        && decoded_path_bytes.len() >= 3
+        && decoded_path_bytes[1].is_ascii_alphabetic()
+        && decoded_path_bytes[2] == b':';
+    if is_drive_path {
+        return Ok(decoded_path[1..].to_string());
+    }
+    Ok(decoded_path)
 }
 
 fn build_viewer_open_target_from_path(target_path: &Path) -> Result<ViewerOpenTarget, String> {
@@ -108,25 +158,6 @@ fn build_viewer_open_target_from_path(target_path: &Path) -> Result<ViewerOpenTa
             absolute_path.display()
         ))
     }
-}
-
-/// Whether `target_argument` starts with a URL scheme: one ASCII letter
-/// followed by zero or more ASCII letters, digits, `+`, `-` or `.`, then `:`.
-/// A single-letter scheme is not a URL, so `C:\folder` is a path.
-fn is_url(target_argument: &str) -> bool {
-    let Some((scheme, _rest)) = target_argument.split_once(':') else {
-        return false;
-    };
-    if scheme.len() < 2 {
-        return false;
-    }
-    let mut scheme_characters = scheme.chars();
-    scheme_characters
-        .next()
-        .is_some_and(|first_character| first_character.is_ascii_alphabetic())
-        && scheme_characters.all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
-        })
 }
 
 fn is_valid_path_names_start(path_names: &[String]) -> bool {
@@ -223,6 +254,13 @@ pub fn format_viewer_open_refusal(refusal: &ViewerOpenRefusal) -> String {
         }
         ViewerOpenRefusal::InvalidPathNames => {
             "the path is not valid on the session machine".to_string()
+        }
+        ViewerOpenRefusal::InvalidUrl => {
+            "the receiving terminal opens no such link; a file:// link opens with its path"
+                .to_string()
+        }
+        ViewerOpenRefusal::DeclinedByViewer => {
+            "the person at the receiving terminal denied the open".to_string()
         }
     }
 }

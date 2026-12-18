@@ -1,0 +1,509 @@
+//! The open requests a pane sends this terminal
+//! (`SessionEvent::OpenOnViewerRequested`): the check of each request
+//! ([`build_viewer_open_plan`]), the question the person answers, the
+//! loopback forwards, and the opener workers.
+//!
+//! 1. A request is refused with [`ViewerOpenRefusal::Denied`] while this
+//!    terminal's `allow-remote-actions` is off for the server.
+//! 2. The plan refuses a target that cannot open, asks a question, or lets the
+//!    request go on.
+//! 3. A request that asks waits for `Open`, `Always` or `Deny`. `Deny`
+//!    answers [`ViewerOpenRefusal::DeclinedByViewer`].
+//! 4. A request whose URLs name loopback ports waits for the forward worker to
+//!    forward each port at the same number. A port that cannot be forwarded
+//!    answers [`ViewerOpenRefusal::ForwardUnavailable`].
+//! 5. One of [`VIEWER_OPEN_WORKER_THREAD_COUNT`] workers opens the targets.
+//!
+//! A request that waits belongs to the connection it arrived on. A new
+//! connection drops every waiting request and its question: the session
+//! refused them when the old connection's client record went.
+//!
+//! Example: `xdg-open zoommtg://join?id=1` in a pane of `work` shows
+//! `work asks to open zoommtg://join?id=1` with ` Open`, ` Always` and
+//! ` Deny`. `Always` adds `zoommtg` to `open-url-schemes` and opens the link.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::SystemTime;
+
+use koshi_core::notification::NotificationSeverity;
+use koshi_ipc::protocol::{
+    IpcRequestKind, ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
+};
+
+use super::forward_worker::ForwardWorkerJob;
+use super::{Home, Incoming, Uplink};
+use crate::viewer_opener::{build_viewer_open_plan, ViewerOpenPlan};
+use crate::{Client, ViewerOpenAnswer};
+
+/// Opens the targets of one request on this terminal and returns the outcome:
+/// `targets`, `options`, and the address of the server the terminal is
+/// attached to.
+pub(super) type ViewerOpenTargetOpener =
+    fn(&[ViewerOpenTarget], &ViewerOpenOptions, Option<&str>) -> ViewerOpenOutcome;
+
+/// The opener worker threads of one attachment.
+const VIEWER_OPEN_WORKER_THREAD_COUNT: usize = 4;
+
+/// The requests that wait for an opener worker before a new one is refused
+/// with [`ViewerOpenRefusal::OpenFailed`].
+const VIEWER_OPEN_QUEUED_REQUEST_LIMIT: usize = 16;
+
+/// One request an opener worker opens.
+#[derive(Debug, Clone)]
+struct ViewerOpenJob {
+    /// The number the session gave the request.
+    open_on_viewer_request_id: u64,
+    /// The connection the request arrived on, as [`Incoming::Frame`] numbers
+    /// it.
+    connection_index: u64,
+    /// The targets, in order.
+    targets: Vec<ViewerOpenTarget>,
+    /// How the targets open.
+    options: ViewerOpenOptions,
+    /// The address of the server this terminal is attached to.
+    server_address: Option<String>,
+    /// The URL scheme the worker adds to `open-url-schemes` before it opens,
+    /// after an `Always` answer.
+    url_scheme_to_trust: Option<String>,
+}
+
+/// One request that waits before an opener worker takes it.
+#[derive(Debug)]
+struct WaitingViewerOpen {
+    /// The request, as a worker takes it.
+    viewer_open_job: ViewerOpenJob,
+    /// The loopback ports forwarded before the request opens.
+    loopback_ports: Vec<u16>,
+    /// What the request waits for.
+    waiting_step: ViewerOpenWaitingStep,
+}
+
+/// What a waiting request waits for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ViewerOpenWaitingStep {
+    /// The person's answer to its question. `trusted_url_scheme` is the
+    /// scheme that `Always` trusts, or `None` when the question offers no
+    /// `Always`.
+    Asking { trusted_url_scheme: Option<String> },
+    /// The forward worker's word on its loopback forwards.
+    Forwarding,
+}
+
+/// The open requests of one attachment: the ones that wait for an answer or
+/// for their forwards, and the opener workers, started at the first request
+/// that opens.
+pub(super) struct ViewerOpenRequests {
+    /// Opens the targets of one request.
+    open_viewer_targets: ViewerOpenTargetOpener,
+    /// The attach loop's incoming queue, where workers send their outcome.
+    incoming_sender: mpsc::SyncSender<Incoming>,
+    /// The folder of this user's `koshi.kdl`, where an `Always` answer adds
+    /// its scheme, or `None` when this machine has none.
+    config_directory: Option<PathBuf>,
+    /// The queue of the opener workers, or `None` before the first request
+    /// that opens.
+    viewer_open_job_sender: Option<mpsc::SyncSender<ViewerOpenJob>>,
+    /// The requests that wait, by request number.
+    waiting_open_by_request_id: BTreeMap<u64, WaitingViewerOpen>,
+}
+
+impl ViewerOpenRequests {
+    /// No waiting request and no worker: `open_viewer_targets` opens each
+    /// request, the workers send outcomes to `incoming_sender`, and an
+    /// `Always` answer adds its scheme to the `koshi.kdl` in
+    /// `config_directory`.
+    pub(super) fn new(
+        open_viewer_targets: ViewerOpenTargetOpener,
+        incoming_sender: mpsc::SyncSender<Incoming>,
+        config_directory: Option<PathBuf>,
+    ) -> Self {
+        ViewerOpenRequests {
+            open_viewer_targets,
+            incoming_sender,
+            config_directory,
+            viewer_open_job_sender: None,
+            waiting_open_by_request_id: BTreeMap::new(),
+        }
+    }
+
+    /// Take the open request `open_on_viewer_request_id` of `targets` with
+    /// `options`, which arrived on the connection `connection_index` of the
+    /// attachment to `home`, as the module's steps 1 to 5 state. A request
+    /// that asks while 256 questions wait
+    /// ([`Client::has_room_for_question`]) is refused with
+    /// [`ViewerOpenRefusal::OpenFailed`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn take_open_request(
+        &mut self,
+        uplink: &mut Uplink,
+        client: &mut Client,
+        home: &Home,
+        connection_index: u64,
+        open_on_viewer_request_id: u64,
+        targets: Vec<ViewerOpenTarget>,
+        options: ViewerOpenOptions,
+    ) {
+        let Some(first_target) = targets.first().cloned() else {
+            return;
+        };
+        if !uplink.sent_viewer_consent.can_server_act_on_viewer {
+            send_viewer_open_refusal(
+                uplink,
+                open_on_viewer_request_id,
+                first_target,
+                ViewerOpenRefusal::Denied,
+            );
+            return;
+        }
+        let viewer_open_plan = match build_viewer_open_plan(
+            &uplink.session_name,
+            &targets,
+            &options,
+            &client.get_client_config().open_url_schemes,
+        ) {
+            Ok(viewer_open_plan) => viewer_open_plan,
+            Err(outcome) => {
+                uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
+                    open_on_viewer_request_id,
+                    outcome,
+                });
+                return;
+            }
+        };
+        let ViewerOpenPlan {
+            open_question,
+            loopback_ports,
+        } = viewer_open_plan;
+        let viewer_open_job = ViewerOpenJob {
+            open_on_viewer_request_id,
+            connection_index,
+            targets,
+            options,
+            server_address: find_server_address(home).map(str::to_owned),
+            url_scheme_to_trust: None,
+        };
+        let Some(open_question) = open_question else {
+            self.continue_open(uplink, viewer_open_job, loopback_ports);
+            return;
+        };
+        if !client.has_room_for_question() {
+            send_viewer_open_refusal(
+                uplink,
+                open_on_viewer_request_id,
+                first_target,
+                ViewerOpenRefusal::OpenFailed,
+            );
+            return;
+        }
+        client.post_open_request_notification(
+            &open_question.question_text,
+            open_on_viewer_request_id,
+            open_question.trusted_url_scheme.is_some(),
+            SystemTime::now(),
+        );
+        self.waiting_open_by_request_id.insert(
+            open_on_viewer_request_id,
+            WaitingViewerOpen {
+                viewer_open_job,
+                loopback_ports,
+                waiting_step: ViewerOpenWaitingStep::Asking {
+                    trusted_url_scheme: open_question.trusted_url_scheme,
+                },
+            },
+        );
+    }
+
+    /// Apply the answers `client` queued since the last call, oldest first
+    /// ([`Client::take_viewer_open_answers`]): `Open` lets the request go on,
+    /// `AlwaysOpen` also has the worker add the trusted scheme to
+    /// `open-url-schemes`, and `Deny` answers
+    /// [`ViewerOpenRefusal::DeclinedByViewer`]. An answer to a request that
+    /// does not ask changes nothing.
+    pub(super) fn apply_viewer_open_answers(&mut self, uplink: &mut Uplink, client: &mut Client) {
+        for (open_on_viewer_request_id, viewer_open_answer) in client.take_viewer_open_answers() {
+            let Some(WaitingViewerOpen {
+                waiting_step: ViewerOpenWaitingStep::Asking { trusted_url_scheme },
+                ..
+            }) = self
+                .waiting_open_by_request_id
+                .get(&open_on_viewer_request_id)
+            else {
+                continue;
+            };
+            let url_scheme_to_trust = match viewer_open_answer {
+                ViewerOpenAnswer::AlwaysOpen => trusted_url_scheme.clone(),
+                ViewerOpenAnswer::Open | ViewerOpenAnswer::Deny => None,
+            };
+            let Some(mut waiting_open) = self
+                .waiting_open_by_request_id
+                .remove(&open_on_viewer_request_id)
+            else {
+                continue;
+            };
+            if viewer_open_answer == ViewerOpenAnswer::Deny {
+                send_viewer_open_refusal(
+                    uplink,
+                    open_on_viewer_request_id,
+                    first_target_of(&waiting_open.viewer_open_job),
+                    ViewerOpenRefusal::DeclinedByViewer,
+                );
+                continue;
+            }
+            waiting_open.viewer_open_job.url_scheme_to_trust = url_scheme_to_trust;
+            self.continue_open(
+                uplink,
+                waiting_open.viewer_open_job,
+                waiting_open.loopback_ports,
+            );
+        }
+    }
+
+    /// Take the forward worker's word on the loopback forwards of the request
+    /// `open_on_viewer_request_id` from the connection `connection_index`:
+    /// with no `forward_refusal_message` the request goes to an opener worker,
+    /// and with one it is refused with
+    /// [`ViewerOpenRefusal::ForwardUnavailable`] and the message posts as a
+    /// `Warning` on `client`. A word about a request that does not wait for
+    /// its forwards changes nothing.
+    pub(super) fn note_open_forwards_settled(
+        &mut self,
+        uplink: &mut Uplink,
+        client: &mut Client,
+        open_on_viewer_request_id: u64,
+        forward_refusal_message: Option<String>,
+    ) {
+        let is_forwarding = self
+            .waiting_open_by_request_id
+            .get(&open_on_viewer_request_id)
+            .is_some_and(|waiting_open| {
+                waiting_open.waiting_step == ViewerOpenWaitingStep::Forwarding
+            });
+        if !is_forwarding {
+            return;
+        }
+        let Some(waiting_open) = self
+            .waiting_open_by_request_id
+            .remove(&open_on_viewer_request_id)
+        else {
+            return;
+        };
+        if let Some(forward_refusal_message) = forward_refusal_message {
+            client.post_core_notification(
+                NotificationSeverity::Warning,
+                &forward_refusal_message,
+                NonZeroU32::MIN,
+                SystemTime::now(),
+            );
+            send_viewer_open_refusal(
+                uplink,
+                open_on_viewer_request_id,
+                first_target_of(&waiting_open.viewer_open_job),
+                ViewerOpenRefusal::ForwardUnavailable,
+            );
+            return;
+        }
+        self.queue_viewer_open_job(uplink, waiting_open.viewer_open_job);
+    }
+
+    /// Drop every waiting request, and the question entry of each one that
+    /// asks: their connection ended.
+    pub(super) fn drop_waiting_opens(&mut self, client: &mut Client) {
+        for (open_on_viewer_request_id, waiting_open) in
+            std::mem::take(&mut self.waiting_open_by_request_id)
+        {
+            if let ViewerOpenWaitingStep::Asking { .. } = waiting_open.waiting_step {
+                client.remove_open_request_notification(open_on_viewer_request_id);
+            }
+        }
+    }
+
+    /// Forward `loopback_ports` first when there are any, then hand
+    /// `viewer_open_job` to an opener worker. A terminal with no server
+    /// address, or whose forward worker cannot start, refuses the request
+    /// with [`ViewerOpenRefusal::ForwardUnavailable`].
+    fn continue_open(
+        &mut self,
+        uplink: &mut Uplink,
+        viewer_open_job: ViewerOpenJob,
+        loopback_ports: Vec<u16>,
+    ) {
+        if loopback_ports.is_empty() {
+            self.queue_viewer_open_job(uplink, viewer_open_job);
+            return;
+        }
+        let open_on_viewer_request_id = viewer_open_job.open_on_viewer_request_id;
+        let can_forward = viewer_open_job
+            .server_address
+            .as_deref()
+            .is_some_and(|server_address| uplink.ensure_forward_worker(server_address).is_ok());
+        if !can_forward {
+            send_viewer_open_refusal(
+                uplink,
+                open_on_viewer_request_id,
+                first_target_of(&viewer_open_job),
+                ViewerOpenRefusal::ForwardUnavailable,
+            );
+            return;
+        }
+        uplink.queue_forward_job(ForwardWorkerJob::StartOpenForwards {
+            open_on_viewer_request_id,
+            connection_index: viewer_open_job.connection_index,
+            ports: loopback_ports.clone(),
+        });
+        self.waiting_open_by_request_id.insert(
+            open_on_viewer_request_id,
+            WaitingViewerOpen {
+                viewer_open_job,
+                loopback_ports,
+                waiting_step: ViewerOpenWaitingStep::Forwarding,
+            },
+        );
+    }
+
+    /// Hand `viewer_open_job` to an opener worker, starting the workers at
+    /// the first job. A full queue refuses the request with
+    /// [`ViewerOpenRefusal::OpenFailed`].
+    fn queue_viewer_open_job(&mut self, uplink: &mut Uplink, viewer_open_job: ViewerOpenJob) {
+        let open_on_viewer_request_id = viewer_open_job.open_on_viewer_request_id;
+        let first_target = first_target_of(&viewer_open_job);
+        let open_viewer_targets = self.open_viewer_targets;
+        let incoming_sender = &self.incoming_sender;
+        let config_directory = &self.config_directory;
+        let viewer_open_job_sender = self.viewer_open_job_sender.get_or_insert_with(|| {
+            start_viewer_open_workers(open_viewer_targets, incoming_sender, config_directory)
+        });
+        if viewer_open_job_sender.try_send(viewer_open_job).is_err() {
+            tracing::warn!("the viewer opener request queue refused a request");
+            send_viewer_open_refusal(
+                uplink,
+                open_on_viewer_request_id,
+                first_target,
+                ViewerOpenRefusal::OpenFailed,
+            );
+        }
+    }
+}
+
+/// Post `trust_failure_detail` on `client` as a `Warning`
+/// `open-url-schemes was not saved: <detail>`, when the worker could not add
+/// a trusted scheme.
+pub(super) fn post_trust_failure(client: &mut Client, trust_failure_detail: Option<&str>) {
+    if let Some(trust_failure_detail) = trust_failure_detail {
+        client.post_core_notification(
+            NotificationSeverity::Warning,
+            &format!("open-url-schemes was not saved: {trust_failure_detail}"),
+            NonZeroU32::MIN,
+            SystemTime::now(),
+        );
+    }
+}
+
+/// Start [`VIEWER_OPEN_WORKER_THREAD_COUNT`] opener workers over one queue
+/// of [`VIEWER_OPEN_QUEUED_REQUEST_LIMIT`] jobs, and return the queue. Each
+/// worker adds the job's trusted scheme to `open-url-schemes` in the
+/// `koshi.kdl` of `config_directory` first
+/// ([`koshi_link::config::add_open_url_scheme_to_config`]), then opens the
+/// targets with `open_viewer_targets`, and sends
+/// [`Incoming::ViewerOpenFinished`] on `incoming_sender`. A trusted scheme
+/// that cannot be added does not stop the open.
+fn start_viewer_open_workers(
+    open_viewer_targets: ViewerOpenTargetOpener,
+    incoming_sender: &mpsc::SyncSender<Incoming>,
+    config_directory: &Option<PathBuf>,
+) -> mpsc::SyncSender<ViewerOpenJob> {
+    let (viewer_open_job_sender, viewer_open_job_receiver) =
+        mpsc::sync_channel::<ViewerOpenJob>(VIEWER_OPEN_QUEUED_REQUEST_LIMIT);
+    let shared_job_receiver = Arc::new(Mutex::new(viewer_open_job_receiver));
+    for worker_index in 0..VIEWER_OPEN_WORKER_THREAD_COUNT {
+        let job_receiver = Arc::clone(&shared_job_receiver);
+        let incoming_sender = incoming_sender.clone();
+        let config_directory = config_directory.clone();
+        let spawn_result = thread::Builder::new()
+            .name(format!("koshi-viewer-opener-{worker_index}"))
+            .spawn(move || loop {
+                let received_job = {
+                    let job_receiver = match job_receiver.lock() {
+                        Ok(job_receiver) => job_receiver,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    job_receiver.recv()
+                };
+                let Ok(viewer_open_job) = received_job else {
+                    break;
+                };
+                let trust_failure_detail =
+                    viewer_open_job
+                        .url_scheme_to_trust
+                        .as_deref()
+                        .and_then(|url_scheme| {
+                            add_url_scheme_to_trust(config_directory.as_deref(), url_scheme)
+                        });
+                let outcome = open_viewer_targets(
+                    &viewer_open_job.targets,
+                    &viewer_open_job.options,
+                    viewer_open_job.server_address.as_deref(),
+                );
+                let _ = incoming_sender.send(Incoming::ViewerOpenFinished {
+                    connection_index: viewer_open_job.connection_index,
+                    open_on_viewer_request_id: viewer_open_job.open_on_viewer_request_id,
+                    outcome,
+                    trust_failure_detail,
+                });
+            });
+        if let Err(spawn_error) = spawn_result {
+            tracing::warn!(%spawn_error, "could not start a viewer opener worker thread");
+        }
+    }
+    viewer_open_job_sender
+}
+
+/// Add `url_scheme` to `open-url-schemes` in the `koshi.kdl` of
+/// `config_directory`, and return the failure text, or `None` once it is
+/// there. No `config_directory` gives `this machine has no config folder`.
+fn add_url_scheme_to_trust(config_directory: Option<&Path>, url_scheme: &str) -> Option<String> {
+    let Some(config_directory) = config_directory else {
+        return Some("this machine has no config folder".to_string());
+    };
+    koshi_link::config::add_open_url_scheme_to_config(config_directory, url_scheme)
+        .err()
+        .map(|config_error| config_error.to_string())
+}
+
+/// The address of the server the attachment to `home` reaches, or `None`
+/// for a session on this machine.
+fn find_server_address(home: &Home) -> Option<&str> {
+    match home {
+        Home::Local { .. } => None,
+        Home::Remote { server_address } => Some(server_address.as_str()),
+    }
+}
+
+/// The first target of `viewer_open_job`, which an open request always has.
+fn first_target_of(viewer_open_job: &ViewerOpenJob) -> ViewerOpenTarget {
+    viewer_open_job.targets[0].clone()
+}
+
+/// Answer the request `open_on_viewer_request_id` with `refusal` for
+/// `failed_target`.
+fn send_viewer_open_refusal(
+    uplink: &mut Uplink,
+    open_on_viewer_request_id: u64,
+    failed_target: ViewerOpenTarget,
+    refusal: ViewerOpenRefusal,
+) {
+    uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
+        open_on_viewer_request_id,
+        outcome: ViewerOpenOutcome::Refused {
+            failed_target,
+            refusal,
+        },
+    });
+}
+
+#[cfg(test)]
+mod tests;

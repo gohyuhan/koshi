@@ -327,6 +327,9 @@ pub struct PartialKoshiConfig {
     /// Remote server blocks. The outer `Option` is whether this layer sets
     /// any block; the vector replaces the viewer's blocks whole.
     pub remote_servers: Option<Vec<RemoteServerConfig>>,
+    /// `open-url-schemes` override: the list replaces the viewer's list
+    /// whole.
+    pub open_url_schemes: Option<Vec<String>>,
 }
 
 impl PartialKoshiConfig {
@@ -436,6 +439,9 @@ impl PartialKoshiConfig {
         );
         if let Some(file_transfer) = self.file_transfer {
             file_transfer.apply_to_file_transfer_config(&mut client_config.file_transfer);
+        }
+        if let Some(open_url_schemes) = self.open_url_schemes {
+            client_config.open_url_schemes = open_url_schemes;
         }
         if let Some(remote_servers) = self.remote_servers {
             client_config.remote_servers = remote_servers;

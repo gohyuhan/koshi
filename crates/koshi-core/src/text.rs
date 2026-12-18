@@ -1,5 +1,6 @@
 //! Short strings: bounding and filtering the ones koshi takes from something it
-//! does not control, and counting a noun in the ones it prints.
+//! does not control, checking a URL scheme, and counting a noun in the ones it
+//! prints.
 //!
 //! Reported text is what a pane's own program reports about itself through
 //! `OSC 0/1/2`, `OSC 7`, the notifications of `OSC 9`, `OSC 777` and `OSC 99`,
@@ -11,6 +12,24 @@
 /// one is cut at the last character boundary that fits. 512 bytes holds 512
 /// ASCII characters, or 170 three-byte characters such as `日`.
 pub const MAX_REPORTED_TEXT_BYTE_COUNT: usize = 512;
+
+/// Whether `scheme_text` is a URL scheme: one ASCII letter followed by one or
+/// more ASCII letters, digits, `+`, `-` or `.`. A one-letter text is not a
+/// scheme, so the drive letter of a Windows path is not one.
+///
+/// Example: `zoommtg` and `svn+ssh` are schemes, and `C`, `1http` and
+/// `ht tp` are not.
+#[must_use]
+pub fn is_url_scheme(scheme_text: &str) -> bool {
+    let mut scheme_characters = scheme_text.chars();
+    scheme_text.len() >= 2
+        && scheme_characters
+            .next()
+            .is_some_and(|first_character| first_character.is_ascii_alphabetic())
+        && scheme_characters.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+        })
+}
 
 /// Whether [`sanitize_reported_text`] removes `character`.
 ///
@@ -105,3 +124,42 @@ pub fn format_counted_noun(quantity: usize, singular_noun: &str, plural_noun: &s
 
 #[cfg(test)]
 mod tests;
+
+/// `encoded_text` with each `%XX` replaced by the byte `XX` names. `None` for a
+/// `%` not followed by two hex digits and for bytes that are not UTF-8.
+///
+/// Example: `/home/user/my%20notes.md` gives `/home/user/my notes.md`.
+#[must_use]
+pub fn decode_percent_escapes(encoded_text: &str) -> Option<String> {
+    let encoded_bytes = encoded_text.as_bytes();
+    let mut decoded_bytes = Vec::with_capacity(encoded_bytes.len());
+    let mut byte_index = 0;
+    while byte_index < encoded_bytes.len() {
+        if encoded_bytes[byte_index] != b'%' {
+            decoded_bytes.push(encoded_bytes[byte_index]);
+            byte_index += 1;
+            continue;
+        }
+        let hex_digits = encoded_text.get(byte_index + 1..byte_index + 3)?;
+        decoded_bytes.push(u8::from_str_radix(hex_digits, 16).ok()?);
+        byte_index += 3;
+    }
+    String::from_utf8(decoded_bytes).ok()
+}
+
+/// The host and the percent-decoded path ([`decode_percent_escapes`]) of the
+/// `file://` URL `url_text`: the host is the text between `file://` and the
+/// next `/`, and the path starts at that `/`. `None` for a text that does
+/// not start with `file://`, a URL with no `/` after its host, and a path
+/// that does not decode.
+///
+/// Example: `file://desk/home/user/my%20notes.md` gives `desk` and
+/// `/home/user/my notes.md`, and `file:///C:/Users/x` gives an empty host and
+/// `/C:/Users/x`.
+#[must_use]
+pub fn parse_file_url(url_text: &str) -> Option<(&str, String)> {
+    let url_rest = url_text.strip_prefix("file://")?;
+    let path_start = url_rest.find('/')?;
+    let decoded_path = decode_percent_escapes(&url_rest[path_start..])?;
+    Some((&url_rest[..path_start], decoded_path))
+}

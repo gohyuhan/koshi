@@ -167,34 +167,6 @@ fn breaking_specs_are_invalid_arguments() {
 }
 
 #[test]
-fn loopback_urls_name_their_port() {
-    assert_eq!(
-        find_loopback_url_port("http://localhost:5173/app"),
-        Some(5173)
-    );
-    assert_eq!(
-        find_loopback_url_port("http://127.0.0.1:38121/oauth"),
-        Some(38121)
-    );
-    assert_eq!(find_loopback_url_port("http://[::1]:3000/"), Some(3000));
-    assert_eq!(
-        find_loopback_url_port("https://localhost/callback"),
-        Some(443)
-    );
-    assert_eq!(find_loopback_url_port("http://localhost/"), Some(80));
-}
-
-#[test]
-fn non_loopback_urls_name_no_port() {
-    assert_eq!(find_loopback_url_port("https://example.com:5173/"), None);
-    assert_eq!(find_loopback_url_port("ftp://localhost:21/"), None);
-    assert_eq!(find_loopback_url_port("http://128.0.0.1:5173/"), None);
-    assert_eq!(find_loopback_url_port("localhost:5173"), None);
-    assert_eq!(find_loopback_url_port("http://127.5.0.9:8080/"), None);
-    assert_eq!(find_loopback_url_port("http://localhost:0/"), None);
-}
-
-#[test]
 fn started_lines_name_the_listen_place_first() {
     assert_eq!(
         format_started_line(

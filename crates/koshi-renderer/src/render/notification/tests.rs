@@ -842,19 +842,19 @@ fn a_download_offer_card_draws_save_and_decline_in_place_of_a_dismiss_button() {
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 4, 56..80),
-        "│┌─── Save Decline ───┐│"
+        "│┌───── Save Decline ─┐│"
     );
 }
 
 #[test]
-fn a_download_offer_card_narrower_than_20_columns_draws_neither_word_nor_a_dismiss_button() {
-    let twenty_column_size = Size {
-        column_count: 20,
+fn a_download_offer_card_narrower_than_18_columns_draws_neither_word_nor_a_dismiss_button() {
+    let nineteen_column_size = Size {
+        column_count: 19,
         row_count: 24,
     };
     let notification_entries = VecDeque::from([build_test_download_entry()]);
     let render_buffer = render_notification_frame(
-        &build_tray_test_render_snapshot(twenty_column_size, &[]),
+        &build_tray_test_render_snapshot(nineteen_column_size, &[]),
         build_open_center_viewer_chrome(0),
         NotificationView {
             center_entries: &build_center_entries(&notification_entries),
@@ -864,8 +864,33 @@ fn a_download_offer_card_narrower_than_20_columns_draws_neither_word_nor_a_dismi
     );
 
     assert_eq!(
-        format_rendered_cells(&render_buffer, 4, 0..20),
-        "│┌────────────────┐│"
+        format_rendered_cells(&render_buffer, 4, 0..19),
+        "│┌───────────────┐│"
+    );
+}
+
+#[test]
+fn an_open_request_card_that_offers_always_draws_its_three_words_on_an_80_column_viewport() {
+    let notification_entries = VecDeque::from([NotificationEntry {
+        subject: Some(koshi_core::notification::NotificationSubject::OpenRequest {
+            open_on_viewer_request_id: 7,
+            can_trust_url_scheme: true,
+        }),
+        ..build_test_pane_notification_entry(0, PaneId::new())
+    }]);
+    let render_buffer = render_notification_frame(
+        &build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &[]),
+        build_open_center_viewer_chrome(0),
+        NotificationView {
+            center_entries: &build_center_entries(&notification_entries),
+            dropped_entry_count: 0,
+            shown_toast: None,
+        },
+    );
+
+    assert_eq!(
+        format_rendered_cells(&render_buffer, 4, 56..80),
+        "│┌─ Open Always Deny ─┐│"
     );
 }
 
@@ -874,7 +899,10 @@ fn a_toast_about_a_download_offer_draws_save_and_decline_left_of_its_close_contr
     let notification_entries = VecDeque::from([build_test_download_entry()]);
     let mut viewer_chrome = build_top_right_toast_viewer_chrome(2, 0);
     if let Some(notification_toast) = viewer_chrome.notification_toast.as_mut() {
-        notification_toast.toast_control = Some(crate::notification::ToastControl::DownloadAnswer);
+        notification_toast.toast_control =
+            Some(crate::notification::ToastControl::QuestionAnswers(
+                crate::notification::QuestionKind::Download,
+            ));
     }
     let render_buffer = render_notification_frame(
         &build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &[]),
