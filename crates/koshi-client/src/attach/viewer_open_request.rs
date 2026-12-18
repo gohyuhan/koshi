@@ -441,7 +441,7 @@ impl ViewerOpenRequests {
     }
 
     /// Take the forward worker's word on the loopback forwards of the request
-    /// `open_on_viewer_request_id` from the connection `connection_index`:
+    /// `open_on_viewer_request_id`:
     /// with no `forward_refusal_message` and `is_access_denied` false the
     /// request goes to an opener worker, with `is_access_denied` true or an
     /// invalid access ticket it is refused with [`ViewerOpenRefusal::Denied`],

@@ -13,7 +13,7 @@ fn urls_keep_their_text_and_single_letter_schemes_are_paths() {
             url: "https://example.com/report.pdf".to_string(),
         })
     );
-    assert!(build_viewer_open_target("C:\\folder").is_err());
+    assert!(find_url_scheme("C:\\folder").is_none());
 }
 
 #[cfg(unix)]
