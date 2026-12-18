@@ -166,7 +166,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 #[cfg(unix)]
 use std::sync::{LazyLock, PoisonError};
 use std::thread;
@@ -7361,7 +7361,7 @@ static TERMINATION_SIGNAL_ACTIONS: LazyLock<TerminationSignalActions> =
     LazyLock::new(|| TerminationSignalActions {
         should_run_default_action: Arc::new(AtomicBool::new(true)),
         received_termination_signal: Arc::new(AtomicI32::new(0)),
-        registered_signals: Mutex::new(Vec::new()),
+        registered_signals: std::sync::Mutex::new(Vec::new()),
     });
 
 /// The two actions of each termination signal on Linux and macOS: the first
@@ -7376,7 +7376,7 @@ struct TerminationSignalActions {
     /// [`take_received_termination_signal`] last ran, or `0`.
     received_termination_signal: Arc<AtomicI32>,
     /// The termination signals whose two actions are registered.
-    registered_signals: Mutex<Vec<libc::c_int>>,
+    registered_signals: std::sync::Mutex<Vec<libc::c_int>>,
 }
 
 #[cfg(unix)]
