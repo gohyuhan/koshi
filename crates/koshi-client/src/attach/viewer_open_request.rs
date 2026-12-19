@@ -94,23 +94,15 @@ pub(super) struct ViewerOpenAccessTicket {
 }
 
 impl ViewerOpenAccessTicket {
-    /// Run `action` while the access state still matches this ticket. Returns
-    /// `None` without running `action` when permission was revoked, the
-    /// connection changed, or the attachment ended.
-    pub(super) fn run_if_valid<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+    /// Whether the access state still matches this ticket.
+    pub(super) fn is_valid(&self) -> bool {
         let access = match self.shared_access.lock() {
             Ok(access) => access,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let is_valid = access.connection_index == self.connection_index
+        access.connection_index == self.connection_index
             && access.can_server_act_on_viewer
-            && access.revision == self.revision;
-        is_valid.then(action)
-    }
-
-    /// Whether the access state still matches this ticket.
-    fn is_valid(&self) -> bool {
-        self.run_if_valid(|| ()).is_some()
+            && access.revision == self.revision
     }
 }
 
@@ -137,9 +129,14 @@ impl ViewerOpenActiveSlot {
     /// [`VIEWER_OPEN_REQUEST_LIMIT`] requests are accepted.
     fn try_acquire(active_open_count: &Arc<AtomicUsize>) -> Option<Self> {
         active_open_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < VIEWER_OPEN_REQUEST_LIMIT).then_some(count + 1)
-            })
+            .fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |active_open_request_count| {
+                    (active_open_request_count < VIEWER_OPEN_REQUEST_LIMIT)
+                        .then_some(active_open_request_count + 1)
+                },
+            )
             .ok()
             .map(|_| ViewerOpenActiveSlot {
                 active_open_count: Arc::clone(active_open_count),
@@ -654,25 +651,26 @@ fn start_viewer_open_workers(
                     break;
                 };
                 let mut trust_failure_detail = None;
-                let outcome = viewer_open_job
-                    .access_ticket
-                    .run_if_valid(|| {
-                        trust_failure_detail = viewer_open_job
+                let outcome = if !viewer_open_job.access_ticket.is_valid() {
+                    denied_viewer_open_outcome(&viewer_open_job)
+                } else {
+                    trust_failure_detail =
+                        viewer_open_job
                             .url_scheme_to_trust
                             .as_deref()
                             .and_then(|url_scheme| {
                                 add_url_scheme_to_trust(config_directory.as_deref(), url_scheme)
                             });
+                    if viewer_open_job.access_ticket.is_valid() {
                         open_viewer_targets(
                             &viewer_open_job.targets,
                             &viewer_open_job.options,
                             viewer_open_job.server_address.as_deref(),
                         )
-                    })
-                    .unwrap_or_else(|| ViewerOpenOutcome::Refused {
-                        failed_target: first_target_of(&viewer_open_job),
-                        refusal: ViewerOpenRefusal::Denied,
-                    });
+                    } else {
+                        denied_viewer_open_outcome(&viewer_open_job)
+                    }
+                };
                 let _ = incoming_sender.send(Incoming::ViewerOpenFinished {
                     connection_index: viewer_open_job.connection_index,
                     open_on_viewer_request_id: viewer_open_job.open_on_viewer_request_id,
@@ -714,6 +712,14 @@ fn first_target_of(viewer_open_job: &ViewerOpenJob) -> ViewerOpenTarget {
     viewer_open_job.targets[0].clone()
 }
 
+/// The refusal of `viewer_open_job` for an invalid access ticket.
+fn denied_viewer_open_outcome(viewer_open_job: &ViewerOpenJob) -> ViewerOpenOutcome {
+    ViewerOpenOutcome::Refused {
+        failed_target: first_target_of(viewer_open_job),
+        refusal: ViewerOpenRefusal::Denied,
+    }
+}
+
 /// Answer the request `open_on_viewer_request_id` with `refusal` for
 /// `failed_target`.
 fn send_viewer_open_refusal(
@@ -729,6 +735,23 @@ fn send_viewer_open_refusal(
             refusal,
         },
     });
+}
+
+#[cfg(test)]
+impl ViewerOpenAccessTicket {
+    /// An access ticket over an access state with permission off.
+    pub(super) fn build_denied_for_test(connection_index: u64) -> Self {
+        let revision = 1;
+        ViewerOpenAccessTicket {
+            shared_access: Arc::new(Mutex::new(ViewerOpenAccessState {
+                connection_index,
+                can_server_act_on_viewer: false,
+                revision,
+            })),
+            connection_index,
+            revision,
+        }
+    }
 }
 
 #[cfg(test)]

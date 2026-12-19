@@ -476,21 +476,26 @@ The terminal checks every target of an open request before it opens any of
 them. With `allow-remote-actions #false` for the server
 ([`remote-server`](#remote-server)), it refuses the request. Otherwise:
 
-1. An `http` or `https` link opens with no question.
+1. An `http` or `https` link opens with no question, unless it names a
+   loopback port to forward.
 2. A link whose scheme this list names opens with no question.
-3. A link of any other scheme, a file, a folder, and a request that names an
-   app ask first. The question names the session, the first target that
-   asks, the count of the other targets, and the app, such as
-   `desk asks to open /home/user/run.sh and 1 more in Terminal`.
+3. A link of any other scheme, a file, a folder, a request that names an
+   app, and a request that forwards a loopback port ask first. The question
+   names the session, every target, and the app, such as
+   `desk asks to open /home/user/run.sh, zoommtg://x in Terminal`. For a
+   request that forwards loopback ports, the question also names the ports,
+   such as `work asks to open http://localhost:5173/app and forward
+   localhost port 5173 on this machine`.
 4. A target with no scheme, such as `C:\Windows\System32\cmd.exe`, and a
    `file` link are refused. Nothing in the request opens.
 
 A question shows ` Open` and ` Deny` on its toast and on its card in the
-notification center. When every target that asks is a link of one scheme and
-the request names no app, it shows ` Always` too. `Always` adds that scheme
-to `open-url-schemes` in this terminal's `koshi.kdl`, then opens the
-request. If the file cannot be written, the request still opens, and a toast
-reads `open-url-schemes was not saved: <reason>`. A question waits until you
+notification center. When every target that asks is a link of one scheme,
+the request names no app, and it forwards no loopback port, the question
+shows ` Always` too. `Always` adds that scheme to `open-url-schemes` in this
+terminal's `koshi.kdl`, then opens the request. If the file cannot be
+written, the request still opens, and a toast reads
+`open-url-schemes was not saved: <reason>`. A question waits until you
 answer it, or until this terminal's connection to the session ends. At most
 256 questions wait at once, and the next request that asks is refused.
 
@@ -498,9 +503,10 @@ Before an `http` or `https` link opens, each port it names on `localhost`,
 `127.0.0.1` or `[::1]` is forwarded from this machine to the same port on
 the session machine. A loopback link in the query, such as
 `redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb` of a sign-in page, is
-forwarded too. A port that this terminal already forwards stays as it is. If
-a port cannot be forwarded, a toast gives the reason and the request is
-refused.
+forwarded too. The request asks first, and the question names each port.
+After `Open`, the terminal forwards each port. A port that this terminal
+already forwards stays as it is. If a port cannot be forwarded, a toast
+gives the reason and the request is refused.
 
 A scheme is one ASCII letter, then letters, digits, `+`, `-` or `.`, two
 characters at least. Letter case is ignored. A value that is not a scheme

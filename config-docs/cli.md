@@ -2101,8 +2101,8 @@ target. Otherwise it exits 1 and prints the reason of the first failure.
 3. The receiving terminal checks each target before it opens any of them
    ([koshi.md](koshi.md#open-url-schemes)). An `http` or `https` link, and
    a link whose scheme `open-url-schemes` names, open at once. Every other
-   link, every file and folder, and a request that names an app ask the
-   person at that terminal first.
+   link, every file and folder, a request that names an app, and a request
+   that forwards a loopback port ask the person at that terminal first.
 4. A refusal prints one line, such as `no attached terminal can open the
    target`, `several terminals can open the target: client-<id>, client-<id>;
    name one with --client <id>`, `the receiving terminal does not allow

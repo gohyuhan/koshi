@@ -19,6 +19,10 @@ static VIEWER_OPEN_WORKERS_RELEASED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static REVOKED_VIEWER_OPEN_CALL_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static VIEWER_OPEN_LOCK_TEST_OPENER_ENTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static VIEWER_OPEN_LOCK_TEST_OPENER_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn counting_viewer_open_targets(
     _targets: &[ViewerOpenTarget],
@@ -35,13 +39,13 @@ fn build_active_open_slot_for_test() -> ViewerOpenActiveSlot {
 }
 
 fn build_valid_access_ticket() -> ViewerOpenAccessTicket {
-    let state = ViewerOpenAccessState {
+    let viewer_open_access_state = ViewerOpenAccessState {
         connection_index: INITIAL_CONNECTION_INDEX,
         can_server_act_on_viewer: true,
         revision: 1,
     };
     ViewerOpenAccessTicket {
-        shared_access: Arc::new(Mutex::new(state)),
+        shared_access: Arc::new(Mutex::new(viewer_open_access_state)),
         connection_index: INITIAL_CONNECTION_INDEX,
         revision: 1,
     }
@@ -71,11 +75,31 @@ fn blocking_viewer_open_targets(
     ViewerOpenOutcome::Opened
 }
 
+fn blocking_lock_test_viewer_open_targets(
+    _targets: &[ViewerOpenTarget],
+    _options: &ViewerOpenOptions,
+    _server_address: Option<&str>,
+) -> ViewerOpenOutcome {
+    VIEWER_OPEN_LOCK_TEST_OPENER_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
+    while !VIEWER_OPEN_LOCK_TEST_OPENER_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
+        thread::yield_now();
+    }
+    ViewerOpenOutcome::Opened
+}
+
 struct ViewerOpenWorkersReleaseGuard;
 
 impl Drop for ViewerOpenWorkersReleaseGuard {
     fn drop(&mut self) {
         VIEWER_OPEN_WORKERS_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct ViewerOpenLockTestReleaseGuard;
+
+impl Drop for ViewerOpenLockTestReleaseGuard {
+    fn drop(&mut self) {
+        VIEWER_OPEN_LOCK_TEST_OPENER_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -826,7 +850,7 @@ fn a_worker_refuses_a_queued_request_after_permission_revocation() {
         revision: 1,
     };
     let target = build_url_target("https://example.com/page");
-    let job = ViewerOpenJob {
+    let viewer_open_job = ViewerOpenJob {
         open_on_viewer_request_id: 7,
         connection_index: INITIAL_CONNECTION_INDEX,
         targets: vec![target.clone()],
@@ -845,7 +869,7 @@ fn a_worker_refuses_a_queued_request_after_permission_revocation() {
         access.revision = 2;
     }
     request_sender
-        .try_send(job)
+        .try_send(viewer_open_job)
         .expect("the worker queue accepts one job");
     let incoming = incoming_receiver
         .recv_timeout(Duration::from_secs(5))
@@ -871,4 +895,51 @@ fn a_worker_refuses_a_queued_request_after_permission_revocation() {
         REVOKED_VIEWER_OPEN_CALL_COUNT.load(std::sync::atomic::Ordering::SeqCst),
         0
     );
+}
+
+#[test]
+fn an_opener_worker_releases_the_access_lock_while_it_opens() {
+    VIEWER_OPEN_LOCK_TEST_OPENER_ENTERED.store(false, std::sync::atomic::Ordering::SeqCst);
+    VIEWER_OPEN_LOCK_TEST_OPENER_RELEASED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _release_guard = ViewerOpenLockTestReleaseGuard;
+    let shared_access = Arc::new(Mutex::new(ViewerOpenAccessState {
+        connection_index: INITIAL_CONNECTION_INDEX,
+        can_server_act_on_viewer: true,
+        revision: 1,
+    }));
+    let access_ticket = ViewerOpenAccessTicket {
+        shared_access: Arc::clone(&shared_access),
+        connection_index: INITIAL_CONNECTION_INDEX,
+        revision: 1,
+    };
+    let (incoming_sender, _incoming_receiver) = build_incoming_channel();
+    let viewer_open_job_sender = start_viewer_open_workers(
+        blocking_lock_test_viewer_open_targets,
+        &incoming_sender,
+        &None,
+    );
+    viewer_open_job_sender
+        .try_send(ViewerOpenJob {
+            open_on_viewer_request_id: 7,
+            connection_index: INITIAL_CONNECTION_INDEX,
+            targets: vec![build_url_target("https://example.com")],
+            options: ViewerOpenOptions::default(),
+            server_address: None,
+            url_scheme_to_trust: None,
+            access_ticket,
+            active_open_slot: build_active_open_slot_for_test(),
+        })
+        .expect("the worker queue accepts one job");
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    while !VIEWER_OPEN_LOCK_TEST_OPENER_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            Instant::now() < start_deadline,
+            "the worker enters the opener"
+        );
+        thread::yield_now();
+    }
+    let access = shared_access
+        .try_lock()
+        .expect("the opener holds no access lock");
+    drop(access);
 }

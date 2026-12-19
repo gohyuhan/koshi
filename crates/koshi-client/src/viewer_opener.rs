@@ -3,10 +3,11 @@
 //!
 //! [`build_viewer_open_plan`] reads every target before anything opens: a URL
 //! whose scheme is `http`, `https` or one of `open-url-schemes` opens with no
-//! question; every other URL scheme, every file and folder, and every request
-//! that names an application asks the person first. A text with no URL scheme
-//! and a `file` URL are refused. [`open_on_viewer`] then opens the targets in
-//! order.
+//! question, unless an `http` or `https` URL names a loopback port to
+//! forward; every other URL scheme, every file and folder, every request that
+//! names an application, and every request that forwards a loopback port asks
+//! the person first. A text with no URL scheme and a `file` URL are refused.
+//! [`open_on_viewer`] then opens the targets in order.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -49,9 +50,10 @@ pub struct ViewerOpenQuestion {
 /// session `session_name`, with `open_url_schemes` the schemes this viewer
 /// trusts:
 ///
-/// - A URL whose scheme is `http` or `https` opens with no question. Its
-///   loopback port, and the loopback port of every URL its query holds, such
-///   as an OAuth `redirect_uri`, are forwarded first.
+/// - A URL whose scheme is `http` or `https` opens with no question unless
+///   it names a loopback port to forward. Its loopback port, and the loopback
+///   port of every URL its query holds, such as an OAuth `redirect_uri`, are
+///   forwarded after the person answers, before it opens.
 /// - A URL whose scheme `open_url_schemes` lists opens with no question.
 /// - A URL of any other scheme, a file, a folder, and any request that names
 ///   an application ask.

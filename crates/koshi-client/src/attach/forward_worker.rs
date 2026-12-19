@@ -115,6 +115,15 @@ pub(super) enum ForwardWorkerJob {
     },
 }
 
+/// What starting the loopback forwards of one open request ended with.
+enum OpenForwardsStart {
+    /// The access ticket was invalid before a port forward started.
+    AccessDenied,
+    /// Every port was forwarded or the first port that could not start
+    /// refused; `refusal_message` is that port's sentence.
+    Settled { refusal_message: Option<String> },
+}
+
 /// One report the worker sends the attach loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ForwardWorkerReport {
@@ -137,8 +146,8 @@ pub(super) enum ForwardWorkerReport {
         /// as `localhost:3000 is in use on this machine; …`, or `None` once
         /// every port is forwarded.
         forward_refusal_message: Option<String>,
-        /// Whether the request's access ticket was invalid, so the worker
-        /// started no forward.
+        /// Whether the worker stopped because the request's access ticket
+        /// was invalid.
         is_access_denied: bool,
     },
 }
@@ -311,11 +320,11 @@ impl ForwardWorker {
                     ports,
                     access_ticket,
                 } => {
-                    let start_result =
-                        access_ticket.run_if_valid(|| self.start_open_forwards(&ports));
-                    let (forward_refusal_message, is_access_denied) = match start_result {
-                        Some(forward_refusal_message) => (forward_refusal_message, false),
-                        None => (None, true),
+                    let (forward_refusal_message, is_access_denied) = match self
+                        .start_open_forwards(&ports, &access_ticket)
+                    {
+                        OpenForwardsStart::Settled { refusal_message } => (refusal_message, false),
+                        OpenForwardsStart::AccessDenied => (None, true),
                     };
                     self.send_report(ForwardWorkerReport::OpenForwardsSettled {
                         open_on_viewer_request_id,
@@ -409,10 +418,19 @@ impl ForwardWorker {
     /// Forward each of `ports` at the same number from this machine's
     /// `localhost` to the session machine's `localhost`, in order, as a pane
     /// forward does ([`start_pane_forward`](Self::start_pane_forward)). A
-    /// port this terminal already listens on is skipped. Returns the refusal
-    /// message of the first port that does not start, or `None` once every
-    /// port is forwarded.
-    fn start_open_forwards(&self, ports: &[u16]) -> Option<String> {
+    /// port this terminal already listens on is skipped. Returns
+    /// [`OpenForwardsStart::AccessDenied`] before a port when `access_ticket`
+    /// no longer matches the access state. Every other outcome is
+    /// [`OpenForwardsStart::Settled`] with the refusal message of the first
+    /// port that does not start, or `None` once every port is forwarded.
+    fn start_open_forwards(
+        &self,
+        ports: &[u16],
+        access_ticket: &ViewerOpenAccessTicket,
+    ) -> OpenForwardsStart {
+        if !access_ticket.is_valid() {
+            return OpenForwardsStart::AccessDenied;
+        }
         let held_listen_ends = self.carrier.list_viewer_listen_ends();
         for port in ports.iter().copied() {
             let is_port_held = held_listen_ends.iter().any(|held_listen_end| {
@@ -420,6 +438,9 @@ impl ForwardWorker {
             });
             if is_port_held {
                 continue;
+            }
+            if !access_ticket.is_valid() {
+                return OpenForwardsStart::AccessDenied;
             }
             let outcome = self.start_pane_forward(
                 ForwardDirection::ViewerListen,
@@ -433,10 +454,14 @@ impl ForwardWorker {
                 },
             );
             if let ForwardStartOutcome::Refused { message } = outcome {
-                return Some(message);
+                return OpenForwardsStart::Settled {
+                    refusal_message: Some(message),
+                };
             }
         }
-        None
+        OpenForwardsStart::Settled {
+            refusal_message: None,
+        }
     }
 
     /// Reconcile the automatic forwards for `trigger`, then schedule the
