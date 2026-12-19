@@ -2782,11 +2782,11 @@ fn stream_events(
             IpcRequestKind::Ping => continue,
             IpcRequestKind::ViewerSocketAnswer {
                 viewer_socket_request_id,
-                accepted,
+                is_accepted,
             } => RuntimeEvent::ViewerSocketAnswer {
                 client_id,
                 viewer_socket_request_id,
-                accepted,
+                is_accepted,
             },
             IpcRequestKind::AttachAnswerReceived => {
                 has_attach_answer_arrived = true;

@@ -137,8 +137,10 @@ fn spawn_spec_roundtrips() {
     let mut environment_variables = BTreeMap::new();
     environment_variables.insert("TERM".to_string(), "xterm-256color".to_string());
     environment_variables.insert("LANG".to_string(), "en_US.UTF-8".to_string());
+    let mut environment_variable_removals = BTreeSet::new();
+    environment_variable_removals.insert("SSH_AUTH_SOCK".to_string());
     let spawn_spec = SpawnSpec {
-        environment_variable_removals: Default::default(),
+        environment_variable_removals,
         program: PathBuf::from("/bin/zsh"),
         arguments: vec!["-l".to_string()],
         working_directory: Some(PathBuf::from("/home/u")),
@@ -149,6 +151,19 @@ fn spawn_spec_roundtrips() {
     let deserialized_spawn_spec: SpawnSpec =
         serde_json::from_str(&spawn_spec_json).expect("deserialize");
     assert_eq!(spawn_spec, deserialized_spawn_spec);
+}
+
+#[test]
+fn spawn_spec_without_environment_variable_removals_deserializes_with_empty_set() {
+    let spawn_spec_json = r#"{
+        "program": "/bin/zsh",
+        "arguments": [],
+        "working_directory": null,
+        "environment_variables": {},
+        "shell_kind": "Zsh"
+    }"#;
+    let spawn_spec: SpawnSpec = serde_json::from_str(spawn_spec_json).expect("deserialize");
+    assert!(spawn_spec.environment_variable_removals.is_empty());
 }
 
 #[test]
@@ -414,7 +429,7 @@ fn spawn_spec_serializes_with_its_field_names_and_sorted_env() {
     };
     assert_eq!(
         serde_json::to_string(&spawn_spec).expect("serialize"),
-        r#"{"program":"/bin/zsh","arguments":["-l"],"working_directory":"/home/u","environment_variables":{"LANG":"en_US.UTF-8","TERM":"xterm-256color"},"shell_kind":"Zsh"}"#
+        r#"{"program":"/bin/zsh","arguments":["-l"],"working_directory":"/home/u","environment_variables":{"LANG":"en_US.UTF-8","TERM":"xterm-256color"},"environment_variable_removals":[],"shell_kind":"Zsh"}"#
     );
 }
 
@@ -423,7 +438,7 @@ fn spawn_spec_with_no_cwd_serializes_cwd_as_null() {
     let spawn_spec = SpawnSpec::from_shell_program(PathBuf::from("/bin/sh"), None, BTreeMap::new());
     assert_eq!(
         serde_json::to_string(&spawn_spec).expect("serialize"),
-        r#"{"program":"/bin/sh","arguments":[],"working_directory":null,"environment_variables":{},"shell_kind":{"Other":"sh"}}"#
+        r#"{"program":"/bin/sh","arguments":[],"working_directory":null,"environment_variables":{},"environment_variable_removals":[],"shell_kind":{"Other":"sh"}}"#
     );
 }
 

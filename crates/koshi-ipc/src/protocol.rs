@@ -919,7 +919,7 @@ pub enum IpcRequestKind {
         /// The number the request carried.
         viewer_socket_request_id: u64,
         /// Whether the terminal opened its local socket for this stream.
-        accepted: bool,
+        is_accepted: bool,
     },
     /// Find the link at one cell of `pane_id`'s visible content.
     FindPaneLink {

@@ -705,7 +705,7 @@ pub enum RuntimeEvent {
         /// The request number the answer carries.
         viewer_socket_request_id: u64,
         /// Whether the client will carry the socket.
-        accepted: bool,
+        is_accepted: bool,
     },
     /// Bytes read from a program connected to a viewer socket.
     ViewerSocketProgramBytes {
@@ -718,6 +718,12 @@ pub enum RuntimeEvent {
     },
     /// The program side of a viewer socket closed its writing direction.
     ViewerSocketProgramEnded {
+        /// The stream's request id.
+        viewer_socket_request_id: u64,
+    },
+    /// The session's writer thread closed a viewer socket relay after it
+    /// drained the queued bytes.
+    ViewerSocketRelayWriterFinished {
         /// The stream's request id.
         viewer_socket_request_id: u64,
     },
@@ -805,7 +811,8 @@ impl RuntimeEvent {
             | RuntimeEvent::QueuedFrameTaken
             | RuntimeEvent::ViewerSocketAccepted { .. }
             | RuntimeEvent::ViewerSocketProgramBytes { .. }
-            | RuntimeEvent::ViewerSocketProgramEnded { .. } => None,
+            | RuntimeEvent::ViewerSocketProgramEnded { .. }
+            | RuntimeEvent::ViewerSocketRelayWriterFinished { .. } => None,
         }
     }
 }

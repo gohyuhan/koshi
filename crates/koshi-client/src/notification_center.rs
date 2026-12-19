@@ -336,9 +336,15 @@ impl Client {
         created_at: SystemTime,
     ) {
         let pane_label = pane_id.format_short_label();
-        let text = format!(
-            "{pane_label} on {server_reference} asks to use your ssh agent ({variable_name})"
-        );
+        let text = if variable_name == "SSH_AUTH_SOCK" {
+            format!(
+                "{pane_label} on {server_reference} asks to use your ssh agent ({variable_name})"
+            )
+        } else {
+            format!(
+                "{pane_label} on {server_reference} asks to use your local socket ({variable_name})"
+            )
+        };
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
         self.notification_history.post_viewer_socket_request_entry(
             &text,

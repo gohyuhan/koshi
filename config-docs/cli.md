@@ -1796,8 +1796,8 @@ connection waits for `Allow once`, `Always for desk` or `Deny`. `Always for
 desk` writes the variable into `share-sockets` for that server.
 [`koshi.kdl`](koshi.md#viewer-socket-variables)
 describes the fixed path that panes see and the refusal a denied connection
-gets. No key bytes leave this terminal, and the agent answers only while the
-person at this terminal is the last typist of the pane.
+gets. No key bytes leave this terminal. Each new connection selects the agent
+of the pane's last typist; existing connections keep their selected agent.
 
 The command needs a saved server. It fails with `koshi forward needs a saved
 server; save desk with koshi remote new first` when the server is not saved.

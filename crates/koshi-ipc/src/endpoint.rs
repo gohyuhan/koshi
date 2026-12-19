@@ -674,6 +674,22 @@ impl ServerProgramFile {
     }
 }
 
+/// The local socket address this terminal's environment names for
+/// `variable_name`, or the Windows OpenSSH agent pipe when `SSH_AUTH_SOCK`
+/// is absent.
+#[must_use]
+pub fn find_local_viewer_socket_address(variable_name: &str) -> Option<String> {
+    let environment_value = std::env::var(variable_name)
+        .ok()
+        .filter(|environment_value| !environment_value.is_empty());
+    match environment_value {
+        Some(environment_value) => Some(environment_value),
+        #[cfg(windows)]
+        None if variable_name == "SSH_AUTH_SOCK" => Some(r"\\.\pipe\openssh-ssh-agent".to_string()),
+        None => None,
+    }
+}
+
 /// The marker file `koshi forward ssh-agent` holds a shared lock on for
 /// `server_reference` under `runtime_directory`.
 #[must_use]

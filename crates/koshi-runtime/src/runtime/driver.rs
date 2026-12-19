@@ -722,9 +722,9 @@ impl Server {
             RuntimeEvent::ViewerSocketAnswer {
                 client_id,
                 viewer_socket_request_id,
-                accepted,
+                is_accepted,
             } => {
-                self.handle_viewer_socket_answer(client_id, viewer_socket_request_id, accepted);
+                self.handle_viewer_socket_answer(client_id, viewer_socket_request_id, is_accepted);
             }
             RuntimeEvent::ViewerSocketProgramBytes {
                 viewer_socket_request_id,
@@ -738,6 +738,11 @@ impl Server {
                 viewer_socket_request_id,
             } => {
                 self.handle_viewer_socket_program_ended(viewer_socket_request_id);
+            }
+            RuntimeEvent::ViewerSocketRelayWriterFinished {
+                viewer_socket_request_id,
+            } => {
+                self.handle_viewer_socket_relay_writer_finished(viewer_socket_request_id);
             }
             RuntimeEvent::ViewerSocketClientFrame { client_id, frame } => {
                 let viewer_socket_request_id = match &frame {

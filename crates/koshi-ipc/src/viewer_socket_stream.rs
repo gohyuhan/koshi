@@ -56,23 +56,24 @@ pub fn build_viewer_socket_frame_head(viewer_socket_request_id: u64, is_end: boo
     head
 }
 
-/// Decodes a binary frame payload that starts with a viewer socket frame head.
+/// Decodes a binary frame that starts with a viewer socket frame head.
 ///
 /// # Errors
-/// Returns [`ViewerSocketFrameError`] when the payload has the wrong shape.
+/// Returns [`ViewerSocketFrameError`] when the frame bytes have the wrong
+/// shape.
 pub fn decode_viewer_socket_frame(
-    payload: &[u8],
+    frame_bytes: &[u8],
 ) -> Result<ViewerSocketFrame, ViewerSocketFrameError> {
-    if payload.len() < VIEWER_SOCKET_FRAME_HEAD_BYTE_COUNT {
+    if frame_bytes.len() < VIEWER_SOCKET_FRAME_HEAD_BYTE_COUNT {
         return Err(ViewerSocketFrameError::TooShort);
     }
-    if payload[0] != VIEWER_SOCKET_FRAME_KIND {
+    if frame_bytes[0] != VIEWER_SOCKET_FRAME_KIND {
         return Err(ViewerSocketFrameError::WrongKind);
     }
-    let request_bytes: [u8; 8] = payload[1..9].try_into().expect("eight bytes");
+    let request_bytes: [u8; 8] = frame_bytes[1..9].try_into().expect("eight bytes");
     let viewer_socket_request_id = u64::from_be_bytes(request_bytes);
-    let bytes = &payload[VIEWER_SOCKET_FRAME_HEAD_BYTE_COUNT..];
-    match payload[9] {
+    let bytes = &frame_bytes[VIEWER_SOCKET_FRAME_HEAD_BYTE_COUNT..];
+    match frame_bytes[9] {
         0 => {
             if bytes.len() > MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT {
                 return Err(ViewerSocketFrameError::ChunkTooLarge);

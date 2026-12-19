@@ -180,13 +180,6 @@ impl QuestionAnswer {
             QuestionAnswer::DenyShareSocket => " Deny",
         }
     }
-
-    /// The columns [`get_control_text`](Self::get_control_text) takes: `5`
-    /// for ` Save`.
-    #[must_use]
-    pub fn compute_control_column_count(self) -> u16 {
-        self.get_control_text().len() as u16
-    }
 }
 
 /// What a question's card or toast asks, which sets its answers.
@@ -234,35 +227,14 @@ impl QuestionKind {
         }
     }
 
-    /// The text of `question_answer`'s control without a column limit.
-    #[must_use]
-    pub fn get_answer_control_text(
-        &self,
-        question_answer: QuestionAnswer,
-    ) -> std::borrow::Cow<'static, str> {
-        self.get_answer_control_text_for_column_count(question_answer, u16::MAX)
-    }
-
     fn uses_compact_viewer_socket_answers(&self, available_column_count: u16) -> bool {
         let QuestionKind::ViewerSocket { server_reference } = self else {
             return false;
         };
-        let full_column_count = QuestionAnswer::AllowOnce.get_control_text().len()
-            + format!(" Always for {server_reference}").len()
-            + QuestionAnswer::DenyShareSocket.get_control_text().len();
-        full_column_count > usize::from(available_column_count)
-    }
-
-    /// The columns [`get_answer_control_text_for_column_count`](Self::get_answer_control_text_for_column_count)
-    /// takes for `question_answer`.
-    #[must_use]
-    pub fn compute_answer_control_column_count(
-        &self,
-        question_answer: QuestionAnswer,
-        available_column_count: u16,
-    ) -> u16 {
-        self.get_answer_control_text_for_column_count(question_answer, available_column_count)
-            .len() as u16
+        let full_column_count = get_text_width(QuestionAnswer::AllowOnce.get_control_text())
+            + get_text_width(&format!(" Always for {server_reference}"))
+            + get_text_width(QuestionAnswer::DenyShareSocket.get_control_text());
+        full_column_count > available_column_count
     }
 
     /// The answers, left to right: `SaveDownload` and `DeclineDownload` for
@@ -317,7 +289,8 @@ impl QuestionKind {
                 )
             })
             .collect();
-        let controls_column_count: u16 = labels.iter().map(|(_, label)| label.len() as u16).sum();
+        let controls_column_count: u16 =
+            labels.iter().map(|(_, label)| get_text_width(label)).sum();
         let first_start_column = controls_end_column.checked_sub(controls_column_count);
         let is_visible = matches!(
             first_start_column,
@@ -331,7 +304,7 @@ impl QuestionKind {
             .into_iter()
             .map(|(question_answer, label)| {
                 let start_column = next_start_column;
-                next_start_column += label.len() as u16;
+                next_start_column += get_text_width(&label);
                 (question_answer, start_column, label)
             })
             .collect()
@@ -1929,7 +1902,7 @@ pub(crate) fn list_card_question_answer_columns(
         .list_answer_controls(body_rect.origin.column, controls_end_column)
         .into_iter()
         .map(move |(question_answer, start_column, label)| {
-            let column_count = label.len() as u16;
+            let column_count = get_text_width(&label);
             (
                 question_answer,
                 start_column + 1..start_column + column_count,
@@ -1956,7 +1929,7 @@ pub(crate) fn list_toast_question_answer_rects(
         .list_answer_controls(toast_rect.origin.column, close_rect.origin.column)
         .into_iter()
         .map(move |(question_answer, start_column, label)| {
-            let column_count = label.len() as u16;
+            let column_count = get_text_width(&label);
             (
                 question_answer,
                 build_row_rect(start_column, toast_rect.origin.row, column_count),

@@ -60,7 +60,7 @@ fn insert_active_viewer_socket(
         ActiveViewerSocket {
             client_id,
             subscriber_id: SubscriberId::new(),
-            writer_sender,
+            writer_sender: Some(writer_sender),
             connection_closer,
         },
     );
@@ -453,4 +453,94 @@ fn viewer_socket_request_ids_are_distinct_across_servers() {
     let _second_runtime = build_runtime();
     let second_request_id = Server::allocate_viewer_socket_request_id();
     assert_ne!(first_request_id, second_request_id);
+}
+
+#[test]
+fn finish_viewer_socket_stream_keeps_the_stream_until_the_writer_finishes() {
+    let mut runtime = build_runtime();
+    let writer_receiver = insert_active_viewer_socket(&mut runtime, ClientId::new(), 301);
+
+    runtime.finish_viewer_socket_stream(301);
+
+    let active = runtime
+        .viewer_sockets
+        .active_by_request_id
+        .get(&301)
+        .expect("the stream waits for its writer thread");
+    assert!(active.writer_sender.is_none());
+    assert_eq!(
+        writer_receiver.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+
+    runtime.handle_viewer_socket_relay_writer_finished(301);
+    assert!(runtime.viewer_sockets.active_by_request_id.is_empty());
+}
+
+#[test]
+fn stopping_listeners_closes_fallback_proxy_connections() {
+    let runtime_directory = create_runtime_directory();
+    let socket_address =
+        compute_viewer_socket_address(runtime_directory.path(), SessionId::new(), "SSH_AUTH_SOCK");
+    let listener = Listener::bind(&socket_address).expect("bind the original socket");
+    let accept_thread = std::thread::spawn(move || listener.accept().expect("accept the proxy"));
+    let (server_connection, program_connection) = connect_test_socket_pair();
+    let mut runtime = build_runtime();
+    runtime
+        .viewer_sockets
+        .original_socket_by_variable
+        .insert("SSH_AUTH_SOCK".to_string(), Some(socket_address.clone()));
+
+    runtime.proxy_viewer_socket_connection(server_connection, "SSH_AUTH_SOCK");
+    let target_connection = accept_thread.join().expect("the proxy connects");
+    let (mut program_reader, mut program_writer) = program_connection.split_raw();
+    let (mut target_reader, target_writer) = target_connection.split_raw();
+    program_writer
+        .write_all(b"ready")
+        .expect("write the proxy readiness byte");
+    let mut readiness = [0u8; 5];
+    target_reader
+        .read_exact(&mut readiness)
+        .expect("the proxy relays the readiness byte");
+    assert_eq!(&readiness, b"ready");
+
+    runtime.stop_viewer_socket_listeners();
+
+    let mut program_end = [0u8; 1];
+    assert_eq!(
+        program_reader
+            .read(&mut program_end)
+            .expect("read the program end"),
+        0
+    );
+    let mut target_end = [0u8; 1];
+    assert_eq!(
+        target_reader
+            .read(&mut target_end)
+            .expect("read the target end"),
+        0
+    );
+    drop(target_writer);
+    let _ = std::fs::remove_file(&socket_address);
+}
+
+#[test]
+fn a_late_viewer_socket_answer_tells_the_viewer_the_stream_ended() {
+    let (mut runtime, client_id, _pane_id, delivery_receiver) =
+        build_remote_viewer_runtime(true, true);
+    while delivery_receiver.try_recv().is_ok() {}
+
+    runtime.handle_viewer_socket_answer(client_id, 377, true);
+
+    assert_eq!(
+        delivery_receiver
+            .try_recv()
+            .expect("the late answer sends an End to the viewer"),
+        Delivery::ViewerSocketFrame {
+            viewer_socket_request_id: 377,
+            frame: ViewerSocketFrame::End {
+                viewer_socket_request_id: 377,
+            },
+        }
+    );
 }

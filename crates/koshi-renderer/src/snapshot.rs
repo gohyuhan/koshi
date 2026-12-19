@@ -933,11 +933,7 @@ impl<'a> FrameLayout<'a> {
         &self,
     ) -> impl DoubleEndedIterator<Item = DrawnFloatingPaneSlot<'a>> + 'a {
         let frame_layout = self.clone();
-        let active_tab_layout_area = frame_layout
-            .session_snapshot
-            .active_tab_snapshot
-            .layout_area
-            .clone();
+        let active_tab_layout_area = &self.session_snapshot.active_tab_snapshot.layout_area;
         let filter_frame_layout = frame_layout.clone();
         frame_layout
             .session_snapshot
@@ -946,7 +942,7 @@ impl<'a> FrameLayout<'a> {
             .filter(move |floating_pane_slot| {
                 filter_frame_layout
                     .viewer_chrome
-                    .is_floating_pane_slot_drawn(&active_tab_layout_area, floating_pane_slot)
+                    .is_floating_pane_slot_drawn(active_tab_layout_area, floating_pane_slot)
             })
             .map(move |floating_pane_slot| {
                 let outer_rect = match frame_layout.viewer_chrome.floating_pane_move_draft.as_ref()

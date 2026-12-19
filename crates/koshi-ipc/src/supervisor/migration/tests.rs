@@ -72,6 +72,7 @@ fn serialize_previous_spawn_write_resize_and_kill_preserves_payloads() {
                     "args": ["/C", "echo"],
                     "cwd": "C:\\work",
                     "env": {"KOSHI_TEST": "yes"},
+                    "environment_variable_removals": [],
                     "shell_kind": {"Other": "cmd"}
                 },
                 "size": {"cols": 80, "rows": 24}

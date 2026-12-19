@@ -13,19 +13,19 @@ fn build_viewer_socket_frame_head_writes_kind_id_and_flag() {
 
 #[test]
 fn decode_viewer_socket_frame_returns_data_and_end() {
-    let mut payload = Vec::from(build_viewer_socket_frame_head(9, false));
-    payload.extend_from_slice(b"agent");
+    let mut data_frame_bytes = Vec::from(build_viewer_socket_frame_head(9, false));
+    data_frame_bytes.extend_from_slice(b"agent");
     assert_eq!(
-        decode_viewer_socket_frame(&payload),
+        decode_viewer_socket_frame(&data_frame_bytes),
         Ok(ViewerSocketFrame::Data {
             viewer_socket_request_id: 9,
             bytes: b"agent".to_vec(),
         })
     );
 
-    let end_payload = build_viewer_socket_frame_head(9, true);
+    let end_frame_bytes = build_viewer_socket_frame_head(9, true);
     assert_eq!(
-        decode_viewer_socket_frame(&end_payload),
+        decode_viewer_socket_frame(&end_frame_bytes),
         Ok(ViewerSocketFrame::End {
             viewer_socket_request_id: 9,
         })
@@ -34,12 +34,12 @@ fn decode_viewer_socket_frame_returns_data_and_end() {
 
 #[test]
 fn decode_viewer_socket_frame_accepts_the_maximum_chunk() {
-    let mut payload = Vec::from(build_viewer_socket_frame_head(1, false));
-    payload.resize(
+    let mut data_frame_bytes = Vec::from(build_viewer_socket_frame_head(1, false));
+    data_frame_bytes.resize(
         VIEWER_SOCKET_FRAME_HEAD_BYTE_COUNT + MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT,
         0xab,
     );
-    match decode_viewer_socket_frame(&payload) {
+    match decode_viewer_socket_frame(&data_frame_bytes) {
         Ok(ViewerSocketFrame::Data { bytes, .. }) => {
             assert_eq!(bytes.len(), MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT);
         }
@@ -48,7 +48,7 @@ fn decode_viewer_socket_frame_accepts_the_maximum_chunk() {
 }
 
 #[test]
-fn decode_viewer_socket_frame_refuses_each_malformed_payload() {
+fn decode_viewer_socket_frame_refuses_each_malformed_frame() {
     assert_eq!(
         decode_viewer_socket_frame(&[3, 0, 0]),
         Err(ViewerSocketFrameError::TooShort)

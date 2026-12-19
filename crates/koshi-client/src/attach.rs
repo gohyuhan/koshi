@@ -2328,6 +2328,8 @@ enum Incoming {
         viewer_socket_request_id: u64,
         /// The bytes the agent wrote.
         bytes: Vec<u8>,
+        /// The writer's room for those bytes while they queue.
+        byte_permit: ViewerSocketBytePermit,
     },
     /// The end of the local agent socket of one viewer socket stream.
     ViewerSocketLocalEnded {
@@ -2335,6 +2337,20 @@ enum Incoming {
         connection_index: u64,
         /// Which viewer socket request owns the stream.
         viewer_socket_request_id: u64,
+    },
+    /// The local socket writer thread of one viewer socket stream closed
+    /// its connection.
+    ViewerSocketLocalWriterFinished {
+        /// Which connection owns the stream.
+        connection_index: u64,
+        /// Which viewer socket request owns the stream.
+        viewer_socket_request_id: u64,
+    },
+    /// The result of saving one `Always` viewer socket answer's
+    /// `share-sockets` config write.
+    ViewerSocketShareSaveFinished {
+        /// Why `share-sockets` was not saved, or `None` when it was saved.
+        share_socket_save_failure_detail: Option<String>,
     },
     /// The result of opening the local agent socket of one viewer socket
     /// request.
@@ -2505,7 +2521,96 @@ enum UplinkFrame {
     ViewerSocketBinary {
         frame_head: [u8; koshi_ipc::viewer_socket_stream::VIEWER_SOCKET_FRAME_HEAD_BYTE_COUNT],
         frame_body: Vec<u8>,
+        byte_permit: Option<ViewerSocketBytePermit>,
     },
+}
+
+/// The most queued viewer socket payload bytes one attachment holds.
+const MAX_QUEUED_VIEWER_SOCKET_BYTE_COUNT: usize = 1024 * 1024;
+
+/// Queued viewer socket payload bytes shared by one attachment's streams.
+#[derive(Default)]
+struct ViewerSocketByteBudget {
+    queued_byte_count: std::sync::Mutex<usize>,
+    room_released: std::sync::Condvar,
+}
+
+/// Room in a [`ViewerSocketByteBudget`] for one queued frame, returned on
+/// drop after the writer finishes the frame.
+struct ViewerSocketBytePermit {
+    byte_budget: Arc<ViewerSocketByteBudget>,
+    byte_count: usize,
+}
+
+impl Drop for ViewerSocketBytePermit {
+    fn drop(&mut self) {
+        let mut queued_byte_count = self
+            .byte_budget
+            .queued_byte_count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *queued_byte_count = queued_byte_count.saturating_sub(self.byte_count);
+        drop(queued_byte_count);
+        self.byte_budget.room_released.notify_all();
+    }
+}
+
+/// Cancels one viewer socket stream's reader and wakes it from the shared
+/// byte budget wait.
+struct ViewerSocketStreamCancellation {
+    is_cancelled: AtomicBool,
+    byte_budget: Arc<ViewerSocketByteBudget>,
+}
+
+impl ViewerSocketStreamCancellation {
+    fn new(byte_budget: Arc<ViewerSocketByteBudget>) -> Self {
+        ViewerSocketStreamCancellation {
+            is_cancelled: AtomicBool::new(false),
+            byte_budget,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.is_cancelled.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) {
+        self.is_cancelled.store(true, Ordering::SeqCst);
+        let _queued_byte_count = self
+            .byte_budget
+            .queued_byte_count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.byte_budget.room_released.notify_all();
+    }
+
+    fn acquire_byte_permit(&self, byte_count: usize) -> Option<ViewerSocketBytePermit> {
+        let mut queued_byte_count = self
+            .byte_budget
+            .queued_byte_count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if self.is_cancelled() {
+                return None;
+            }
+            if *queued_byte_count == 0
+                || (*queued_byte_count).saturating_add(byte_count)
+                    <= MAX_QUEUED_VIEWER_SOCKET_BYTE_COUNT
+            {
+                *queued_byte_count += byte_count;
+                return Some(ViewerSocketBytePermit {
+                    byte_budget: Arc::clone(&self.byte_budget),
+                    byte_count,
+                });
+            }
+            queued_byte_count = self
+                .byte_budget
+                .room_released
+                .wait(queued_byte_count)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
 }
 
 /// One writer thread [`spawn_uplink_writer`] started: the queue it writes from,
@@ -2571,6 +2676,7 @@ impl Uplink {
     fn send_viewer_socket_frame(
         &mut self,
         viewer_socket_frame: koshi_ipc::viewer_socket_stream::ViewerSocketFrame,
+        byte_permit: Option<ViewerSocketBytePermit>,
     ) {
         let Some(uplink_writer) = &self.uplink_writer else {
             return;
@@ -2596,6 +2702,7 @@ impl Uplink {
             .send(UplinkFrame::ViewerSocketBinary {
                 frame_head,
                 frame_body,
+                byte_permit,
             });
     }
 
@@ -4443,6 +4550,9 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                 | Incoming::ViewerSocketLocalEnded {
                     connection_index, ..
                 }
+                | Incoming::ViewerSocketLocalWriterFinished {
+                    connection_index, ..
+                }
                 | Incoming::ViewerSocketLocalConnectFinished {
                     connection_index, ..
                 } if connection_index != current_connection_index => {}
@@ -4516,12 +4626,14 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                     connection_index,
                     viewer_socket_request_id,
                     bytes,
+                    byte_permit,
                 } => {
                     viewer_socket_requests.handle_local_socket_bytes(
                         uplink,
                         connection_index,
                         viewer_socket_request_id,
                         bytes,
+                        byte_permit,
                     );
                 }
                 Incoming::ViewerSocketLocalEnded {
@@ -4529,6 +4641,16 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                     viewer_socket_request_id,
                 } => {
                     viewer_socket_requests.handle_local_socket_ended(
+                        uplink,
+                        connection_index,
+                        viewer_socket_request_id,
+                    );
+                }
+                Incoming::ViewerSocketLocalWriterFinished {
+                    connection_index,
+                    viewer_socket_request_id,
+                } => {
+                    viewer_socket_requests.handle_local_socket_writer_finished(
                         uplink,
                         connection_index,
                         viewer_socket_request_id,
@@ -4544,6 +4666,15 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                         connection_index,
                         viewer_socket_request_id,
                         local_connection_result,
+                    );
+                }
+                Incoming::ViewerSocketShareSaveFinished {
+                    share_socket_save_failure_detail,
+                    ..
+                } => {
+                    viewer_socket_request::post_share_socket_save_failure(
+                        client,
+                        share_socket_save_failure_detail.as_deref(),
                     );
                 }
                 Incoming::Frame {
@@ -5115,6 +5246,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
         }
         let current_time = Instant::now();
         viewer_socket_requests.expire_viewer_socket_questions(uplink, client, current_time);
+        viewer_socket_requests.expire_ended_forward_ssh_agent_streams(uplink, current_time);
         if next_ping_at.is_some_and(|ping_due_at| current_time >= ping_due_at) {
             uplink.send_request(IpcRequestKind::Ping);
             next_ping_at = Some(current_time + ping_interval);
@@ -5245,6 +5377,8 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::ViewerSocketFrame { .. }
         | Incoming::ViewerSocketLocalBytes { .. }
         | Incoming::ViewerSocketLocalEnded { .. }
+        | Incoming::ViewerSocketLocalWriterFinished { .. }
+        | Incoming::ViewerSocketShareSaveFinished { .. }
         | Incoming::ViewerSocketLocalConnectFinished { .. } => 0,
     }
 }
@@ -6379,7 +6513,17 @@ fn run_without_link<B: Backend, W: Write>(
             | Incoming::ViewerSocketFrame { .. }
             | Incoming::ViewerSocketLocalBytes { .. }
             | Incoming::ViewerSocketLocalEnded { .. }
+            | Incoming::ViewerSocketLocalWriterFinished { .. }
             | Incoming::ViewerSocketLocalConnectFinished { .. } => {}
+            Incoming::ViewerSocketShareSaveFinished {
+                share_socket_save_failure_detail,
+                ..
+            } => {
+                viewer_socket_request::post_share_socket_save_failure(
+                    client,
+                    share_socket_save_failure_detail.as_deref(),
+                );
+            }
             // The next iteration starts with the refresh that paints the result.
             Incoming::ImageOutputReady => {}
             // No link stands to carry an answer to the session; a scheme
@@ -7537,6 +7681,7 @@ fn spawn_uplink_writer(mut writer: FrameWriter) -> UplinkWriter {
                     UplinkFrame::ViewerSocketBinary {
                         frame_head,
                         frame_body,
+                        byte_permit: _byte_permit,
                     } => match writer.send_binary_with_head(&frame_head, &frame_body) {
                         Ok(()) => {}
                         Err(write_error) => {

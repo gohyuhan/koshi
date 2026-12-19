@@ -112,7 +112,7 @@ pub struct SpawnSpec {
     /// Environment overrides, sorted for deterministic serialization.
     pub environment_variables: BTreeMap<String, String>,
     /// Inherited environment variables the child must not receive.
-    #[serde(skip)]
+    #[serde(default)]
     pub environment_variable_removals: BTreeSet<String>,
     /// Which shell this spawn targets.
     pub shell_kind: ShellKind,

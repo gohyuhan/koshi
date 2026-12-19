@@ -43,6 +43,56 @@ const VIEWER_SOCKET_ACK_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// The most byte chunks the relay queues for one socket's writer thread.
 const VIEWER_SOCKET_QUEUE_CHUNK_COUNT: usize = 16;
 
+/// One fallback proxy connection that a listener restart closes.
+struct ViewerSocketProxyConnection {
+    proxy_connection_id: u64,
+    accepted_connection_closer: Arc<ConnectionCloser>,
+    target_connection_closer: Arc<ConnectionCloser>,
+}
+
+/// Fallback proxy connections one server has open, closed before a restart
+/// binds its listeners.
+#[derive(Default)]
+struct ViewerSocketProxyRegistry {
+    next_proxy_connection_id: u64,
+    is_stopped: bool,
+    connections: Vec<ViewerSocketProxyConnection>,
+}
+
+impl ViewerSocketProxyRegistry {
+    fn register(
+        &mut self,
+        accepted_connection_closer: Arc<ConnectionCloser>,
+        target_connection_closer: Arc<ConnectionCloser>,
+    ) -> Option<u64> {
+        if self.is_stopped {
+            return None;
+        }
+        self.next_proxy_connection_id += 1;
+        let proxy_connection_id = self.next_proxy_connection_id;
+        self.connections.push(ViewerSocketProxyConnection {
+            proxy_connection_id,
+            accepted_connection_closer,
+            target_connection_closer,
+        });
+        Some(proxy_connection_id)
+    }
+
+    fn unregister(&mut self, proxy_connection_id: u64) {
+        self.connections
+            .retain(|connection| connection.proxy_connection_id != proxy_connection_id);
+    }
+
+    fn stop(&mut self) {
+        self.is_stopped = true;
+        let connections = std::mem::take(&mut self.connections);
+        for connection in connections {
+            connection.accepted_connection_closer.close();
+            connection.target_connection_closer.close();
+        }
+    }
+}
+
 /// Viewer socket state owned by one session server.
 #[derive(Default)]
 pub(crate) struct ViewerSockets {
@@ -74,6 +124,8 @@ pub(crate) struct ViewerSockets {
     pub(crate) waiting_by_request_id: HashMap<u64, WaitingViewerSocket>,
     /// Relayed connections whose program end is open.
     pub(crate) active_by_request_id: HashMap<u64, ActiveViewerSocket>,
+    /// Fallback proxy connections that a listener restart closes.
+    proxy_registry: Arc<Mutex<ViewerSocketProxyRegistry>>,
 }
 
 /// An accepted program connection waiting for its viewer's answer.
@@ -91,7 +143,7 @@ pub(crate) struct WaitingViewerSocket {
 pub(crate) struct ActiveViewerSocket {
     pub(crate) client_id: ClientId,
     pub(crate) subscriber_id: SubscriberId,
-    pub(crate) writer_sender: SyncSender<Vec<u8>>,
+    pub(crate) writer_sender: Option<SyncSender<Vec<u8>>>,
     pub(crate) connection_closer: Arc<ConnectionCloser>,
 }
 
@@ -108,6 +160,7 @@ impl Server {
             return;
         }
         self.stop_viewer_socket_listeners();
+        self.viewer_sockets.proxy_registry = Default::default();
         self.viewer_sockets.listener_generation =
             NEXT_VIEWER_SOCKET_LISTENER_GENERATION.fetch_add(1, Ordering::Relaxed);
         self.viewer_sockets.is_started = true;
@@ -119,7 +172,8 @@ impl Server {
         let variable_names = self.config.viewer_socket_variables.clone();
         self.viewer_sockets.configured_variable_names = variable_names.clone();
         for variable_name in variable_names {
-            let original_socket = std::env::var(&variable_name).ok();
+            let original_socket =
+                koshi_ipc::endpoint::find_local_viewer_socket_address(&variable_name);
             self.viewer_sockets
                 .original_socket_by_variable
                 .insert(variable_name.clone(), original_socket);
@@ -158,7 +212,8 @@ impl Server {
             {
                 continue;
             }
-            let original_socket = std::env::var(&variable_name).ok();
+            let original_socket =
+                koshi_ipc::endpoint::find_local_viewer_socket_address(&variable_name);
             self.viewer_sockets
                 .original_socket_by_variable
                 .insert(variable_name.clone(), original_socket);
@@ -293,6 +348,11 @@ impl Server {
 
     /// Stop every viewer socket listener thread and remove its path.
     pub fn stop_viewer_socket_listeners(&mut self) {
+        self.viewer_sockets
+            .proxy_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stop();
         self.viewer_sockets
             .listener_shutdown_flag
             .store(true, Ordering::SeqCst);
@@ -439,13 +499,18 @@ impl Server {
         &mut self,
         client_id: ClientId,
         viewer_socket_request_id: u64,
-        accepted: bool,
+        is_accepted: bool,
     ) {
         let Some(waiting) = self
             .viewer_sockets
             .waiting_by_request_id
             .remove(&viewer_socket_request_id)
         else {
+            if is_accepted {
+                if let Some(subscriber_id) = self.find_subscriber_id_by_client_id(client_id) {
+                    self.notify_viewer_socket_stream_ended(subscriber_id, viewer_socket_request_id);
+                }
+            }
             return;
         };
         if waiting.client_id != client_id {
@@ -454,7 +519,7 @@ impl Server {
                 .insert(viewer_socket_request_id, waiting);
             return;
         }
-        if !accepted {
+        if !is_accepted {
             let variable_name = waiting.variable_name;
             send_viewer_socket_protocol_refusal(waiting.connection, &variable_name);
             return;
@@ -528,7 +593,9 @@ impl Server {
                 viewer_socket_request_id: _,
                 bytes,
             } => {
-                let writer_sender = active.writer_sender.clone();
+                let Some(writer_sender) = active.writer_sender.clone() else {
+                    return;
+                };
                 if writer_sender.try_send(bytes).is_err() {
                     self.close_viewer_socket_stream(viewer_socket_request_id, true);
                 }
@@ -554,6 +621,9 @@ impl Server {
         else {
             return;
         };
+        if active.writer_sender.is_none() {
+            return;
+        }
         let subscriber_id = active.subscriber_id;
         let sent = self.event_bus.try_send_viewer_socket_frame(
             subscriber_id,
@@ -571,6 +641,28 @@ impl Server {
     /// Close a relayed stream after its program socket ended.
     pub(crate) fn handle_viewer_socket_program_ended(&mut self, viewer_socket_request_id: u64) {
         self.close_viewer_socket_stream(viewer_socket_request_id, true);
+    }
+
+    /// Remove a relay whose writer thread drained every queued byte.
+    pub(crate) fn handle_viewer_socket_relay_writer_finished(
+        &mut self,
+        viewer_socket_request_id: u64,
+    ) {
+        let Some(is_active_to_viewer) = self
+            .viewer_sockets
+            .active_by_request_id
+            .get(&viewer_socket_request_id)
+            .map(|active| active.writer_sender.is_some())
+        else {
+            return;
+        };
+        if is_active_to_viewer {
+            self.close_viewer_socket_stream(viewer_socket_request_id, true);
+        } else {
+            self.viewer_sockets
+                .active_by_request_id
+                .remove(&viewer_socket_request_id);
+        }
     }
 
     /// The earliest deadline of a viewer socket request that waits for an
@@ -601,6 +693,10 @@ impl Server {
             {
                 let variable_name = waiting.variable_name;
                 send_viewer_socket_protocol_refusal(waiting.connection, &variable_name);
+                self.notify_viewer_socket_stream_ended(
+                    waiting.subscriber_id,
+                    viewer_socket_request_id,
+                );
             }
         }
     }
@@ -668,6 +764,7 @@ impl Server {
         let writer_connection_closer = Arc::clone(&connection_closer);
         let raw_writer_holder = Arc::new(Mutex::new(Some(raw_writer)));
         let worker_raw_writer_holder = Arc::clone(&raw_writer_holder);
+        let writer_finished_inbox_sender = inbox_sender.clone();
         let writer_spawn_result = thread::Builder::new()
             .name("koshi-viewer-socket-writer".to_string())
             .spawn(move || {
@@ -675,18 +772,20 @@ impl Server {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
-                let Some(raw_writer) = raw_writer.as_mut() else {
-                    writer_connection_closer.close();
-                    return;
-                };
-                while let Ok(bytes) = writer_receiver.recv() {
-                    if raw_writer.write_all(&bytes).is_err() {
-                        writer_connection_closer.close();
-                        return;
+                if let Some(raw_writer) = raw_writer.as_mut() {
+                    while let Ok(bytes) = writer_receiver.recv() {
+                        if raw_writer.write_all(&bytes).is_err() {
+                            break;
+                        }
+                        let _ = raw_writer.flush();
                     }
-                    let _ = raw_writer.flush();
                 }
                 writer_connection_closer.close();
+                let _ = writer_finished_inbox_sender.send(
+                    RuntimeEvent::ViewerSocketRelayWriterFinished {
+                        viewer_socket_request_id,
+                    },
+                );
             });
         if writer_spawn_result.is_err() {
             let raw_writer = raw_writer_holder
@@ -709,17 +808,17 @@ impl Server {
         let reader_spawn_result = thread::Builder::new()
             .name("koshi-viewer-socket-reader".to_string())
             .spawn(move || {
-                let mut buffer = vec![0u8; MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT];
+                let mut socket_chunk_bytes = vec![0u8; MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT];
                 let (acknowledgement_sender, acknowledgement_receiver) =
                     mpsc::sync_channel::<()>(1);
                 loop {
-                    match raw_reader.read(&mut buffer) {
+                    match raw_reader.read(&mut socket_chunk_bytes) {
                         Ok(0) => break,
                         Ok(byte_count) => {
                             if inbox_sender
                                 .send(RuntimeEvent::ViewerSocketProgramBytes {
                                     viewer_socket_request_id,
-                                    bytes: buffer[..byte_count].to_vec(),
+                                    bytes: socket_chunk_bytes[..byte_count].to_vec(),
                                     acknowledgement_sender: acknowledgement_sender.clone(),
                                 })
                                 .is_err()
@@ -756,7 +855,7 @@ impl Server {
             ActiveViewerSocket {
                 client_id: waiting.client_id,
                 subscriber_id: waiting.subscriber_id,
-                writer_sender,
+                writer_sender: Some(writer_sender),
                 connection_closer,
             },
         );
@@ -768,11 +867,13 @@ impl Server {
         let Some(active) = self
             .viewer_sockets
             .active_by_request_id
-            .remove(&viewer_socket_request_id)
+            .get_mut(&viewer_socket_request_id)
         else {
             return;
         };
-        drop(active.writer_sender);
+        if let Some(writer_sender) = active.writer_sender.take() {
+            drop(writer_sender);
+        }
     }
 
     fn close_viewer_socket_stream(
@@ -787,17 +888,25 @@ impl Server {
         else {
             return;
         };
-        if should_notify_viewer_end {
-            let _ = self.event_bus.try_send_viewer_socket_frame(
-                active.subscriber_id,
-                viewer_socket_request_id,
-                ViewerSocketFrame::End {
-                    viewer_socket_request_id,
-                },
-            );
+        if should_notify_viewer_end && active.writer_sender.is_some() {
+            self.notify_viewer_socket_stream_ended(active.subscriber_id, viewer_socket_request_id);
         }
         active.connection_closer.close();
         drop(active.writer_sender);
+    }
+
+    fn notify_viewer_socket_stream_ended(
+        &mut self,
+        subscriber_id: SubscriberId,
+        viewer_socket_request_id: u64,
+    ) {
+        let _ = self.event_bus.try_send_viewer_socket_frame(
+            subscriber_id,
+            viewer_socket_request_id,
+            ViewerSocketFrame::End {
+                viewer_socket_request_id,
+            },
+        );
     }
 
     fn proxy_viewer_socket_connection(&self, connection: Connection, variable_name: &str) {
@@ -814,6 +923,7 @@ impl Server {
         let connection_slot = Arc::new(Mutex::new(Some(connection)));
         let worker_connection_slot = Arc::clone(&connection_slot);
         let refused_variable_name = variable_name.clone();
+        let proxy_registry = Arc::clone(&self.viewer_sockets.proxy_registry);
         let spawn_result = thread::Builder::new()
             .name("koshi-viewer-socket-proxy".to_string())
             .spawn(move || {
@@ -824,7 +934,12 @@ impl Server {
                 let Some(connection) = connection else {
                     return;
                 };
-                proxy_viewer_socket_connection(connection, &variable_name, &target_address);
+                proxy_viewer_socket_connection(
+                    connection,
+                    &variable_name,
+                    &target_address,
+                    proxy_registry,
+                );
             });
         if spawn_result.is_err() {
             let connection = connection_slot
@@ -842,6 +957,7 @@ fn proxy_viewer_socket_connection(
     connection: Connection,
     variable_name: &str,
     target_address: &str,
+    proxy_registry: Arc<Mutex<ViewerSocketProxyRegistry>>,
 ) {
     let Ok(target_connection) = Connection::connect(target_address) else {
         send_viewer_socket_protocol_refusal(connection, variable_name);
@@ -857,6 +973,24 @@ fn proxy_viewer_socket_connection(
     };
     let connection_closer = Arc::new(connection_closer);
     let target_connection_closer = Arc::new(target_connection_closer);
+    let proxy_connection_id = proxy_registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .register(
+            Arc::clone(&connection_closer),
+            Arc::clone(&target_connection_closer),
+        );
+    let Some(proxy_connection_id) = proxy_connection_id else {
+        connection_closer.close();
+        target_connection_closer.close();
+        return;
+    };
+    let unregister_proxy_connection = || {
+        proxy_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unregister(proxy_connection_id);
+    };
     let (accepted_reader, accepted_writer) = connection.split_raw();
     let (target_reader, target_writer) = target_connection.split_raw();
     let first_connection_closer = Arc::clone(&connection_closer);
@@ -871,6 +1005,7 @@ fn proxy_viewer_socket_connection(
     if first_direction.is_err() {
         connection_closer.close();
         target_connection_closer.close();
+        unregister_proxy_connection();
         return;
     }
     let second_connection_closer = Arc::clone(&connection_closer);
@@ -886,7 +1021,19 @@ fn proxy_viewer_socket_connection(
         // The first direction sees its closed sockets and exits.
         connection_closer.close();
         target_connection_closer.close();
+        if let Ok(first_direction) = first_direction {
+            let _ = first_direction.join();
+        }
+        unregister_proxy_connection();
+        return;
     }
+    if let Ok(first_direction) = first_direction {
+        let _ = first_direction.join();
+    }
+    if let Ok(second_direction) = second_direction {
+        let _ = second_direction.join();
+    }
+    unregister_proxy_connection();
 }
 
 fn send_viewer_socket_protocol_refusal(connection: Connection, variable_name: &str) {
@@ -938,12 +1085,12 @@ fn viewer_socket_transport_address(socket_path: &str) -> &str {
 }
 
 fn copy_viewer_socket_direction(mut reader: impl Read, mut writer: impl Write) {
-    let mut buffer = vec![0u8; MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT];
+    let mut socket_chunk_bytes = vec![0u8; MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT];
     loop {
-        match reader.read(&mut buffer) {
+        match reader.read(&mut socket_chunk_bytes) {
             Ok(0) => break,
             Ok(byte_count) => {
-                if writer.write_all(&buffer[..byte_count]).is_err() {
+                if writer.write_all(&socket_chunk_bytes[..byte_count]).is_err() {
                     break;
                 }
                 let _ = writer.flush();

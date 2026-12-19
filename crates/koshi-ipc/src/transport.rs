@@ -1145,7 +1145,7 @@ impl Connection {
             // SAFETY: The call writes one `pid_t` to `peer_pid` and sets
             // `peer_pid_size` to the bytes written. `duplicated_socket` is a
             // live Unix socket descriptor for the duration of the call.
-            let result = unsafe {
+            let peer_pid_query_result = unsafe {
                 libc::getsockopt(
                     duplicated_socket.as_raw_fd(),
                     libc::SOL_LOCAL,
@@ -1154,7 +1154,7 @@ impl Connection {
                     &mut peer_pid_size,
                 )
             };
-            if result != 0 || peer_pid <= 0 {
+            if peer_pid_query_result != 0 || peer_pid <= 0 {
                 return None;
             }
             u32::try_from(peer_pid).ok()

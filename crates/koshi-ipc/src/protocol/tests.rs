@@ -447,7 +447,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         },
         IpcRequestKind::ViewerSocketAnswer {
             viewer_socket_request_id: 7,
-            accepted: true,
+            is_accepted: true,
         },
         IpcRequestKind::ClipboardRead {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
@@ -972,6 +972,7 @@ fn the_submit_command_wire_shape_belongs_to_this_protocol_version() {
                                     "arguments": ["-l"],
                                     "working_directory": "/home/user",
                                     "environment_variables": { "KOSHI_PANE_ID": "pane-1" },
+                                    "environment_variable_removals": [],
                                     "shell_kind": "Zsh"
                                 },
                                 "client_id": "00000000-0000-0000-0000-000000000001"
