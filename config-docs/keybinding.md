@@ -773,8 +773,8 @@ counts notifications opens the center with the newest one selected. The toast
 takes no key, so a key typed for the pane never answers it. A question stays in the center until it is
 answered or its sender stops. The center holds 256 notifications, and a full
 center removes its oldest notification that asks no question. While 256
-questions wait, a new download is declined with `256 download questions wait
-in this terminal`, and any other new notification only adds 1 to the
+questions wait, a new download or open request is declined with `256 questions
+wait in this terminal`, and any other new notification only adds 1 to the
 dropped count. Opening the
 center removes every toast. A notification that arrives while the center is
 open shows no toast.

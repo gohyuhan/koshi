@@ -325,6 +325,10 @@ pub struct ClientConfig {
     pub file_transfer: FileTransferConfig,
     /// The viewer's `remote-server "<server>"` blocks, in file order.
     pub remote_servers: Vec<RemoteServerConfig>,
+    /// The `open-url-schemes` key: the URL schemes beyond `http` and `https`
+    /// that an open request from a pane opens with no question, lower-case.
+    /// Empty by default.
+    pub open_url_schemes: Vec<String>,
 }
 
 impl Default for ClientConfig {
@@ -348,6 +352,7 @@ impl Default for ClientConfig {
             max_frames_per_second: DEFAULT_MAX_FRAMES_PER_SECOND,
             file_transfer: FileTransferConfig::default(),
             remote_servers: Vec::new(),
+            open_url_schemes: Vec::new(),
         }
     }
 }

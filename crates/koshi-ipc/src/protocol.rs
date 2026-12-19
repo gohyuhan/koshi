@@ -1638,14 +1638,39 @@ pub enum ViewerOpenRefusal {
     Denied,
     /// No viewer application can open the target.
     MissingOpener,
+    /// A viewer application exists but could not open the target.
+    OpenFailed,
     /// The target kind is not supported by the viewer.
     WrongTargetKind,
+    /// This terminal cannot apply one requested open option.
+    UnsupportedOption {
+        /// The option the terminal cannot apply.
+        option_name: String,
+    },
     /// The session folder needed to resolve the path is unavailable.
     SessionFolderUnavailable,
     /// The forward needed to reach the viewer is unavailable.
     ForwardUnavailable,
     /// The path names failed validation on the session OS.
     InvalidPathNames,
+    /// The URL text names no scheme ([`find_url_scheme`]), or names the
+    /// `file` scheme.
+    InvalidUrl,
+    /// The person at the receiving terminal answered the open question with
+    /// `Deny`.
+    DeclinedByViewer,
+}
+
+/// The scheme of `url_text`: the text before its first `:`, when that text
+/// is a URL scheme ([`koshi_core::text::is_url_scheme`]). `None` for every
+/// other text, so a Windows path names none.
+///
+/// Example: `zoommtg://join?id=1` gives `zoommtg`, and `C:\\folder`,
+/// `report.pdf` and `1http://host` give `None`.
+#[must_use]
+pub fn find_url_scheme(url_text: &str) -> Option<&str> {
+    let (scheme, _rest) = url_text.split_once(':')?;
+    koshi_core::text::is_url_scheme(scheme).then_some(scheme)
 }
 
 /// The result of one `ClipboardRead` or the viewer's answer to one.

@@ -1,7 +1,8 @@
-//! Unit tests for [`add_koshi_environment`]: the full variable set, the prefixed id
-//! forms, the omitted-variable cases (no designated client, no runtime
-//! directory), and the stand-in clipboard tool folder on `PATH` on Linux and
-//! macOS. On Windows the folder does not go on `PATH`.
+//! Unit tests for [`add_koshi_environment`]: the full variable set, the prefixed
+//! id forms, the omitted-variable cases (no designated client, no runtime
+//! directory), the stand-in viewer tool folder on `PATH`, and `BROWSER` on
+//! Linux and macOS. On Windows the folder goes on no `PATH` and `BROWSER` is
+//! not added.
 
 use super::*;
 
@@ -35,13 +36,13 @@ fn build_identity_environment(
         client_id,
         pane_id,
         runtime_directory_path,
-        false,
+        None,
     );
     environment_variables
 }
 
 #[test]
-fn all_five_variables_with_a_client_and_a_runtime_directory() {
+fn all_variables_with_a_client_and_a_runtime_directory() {
     let (session_id, client_id, pane_id) = build_test_identifiers();
     let environment_variables = build_identity_environment(
         session_id,
@@ -50,32 +51,48 @@ fn all_five_variables_with_a_client_and_a_runtime_directory() {
         Some(Path::new("/run/koshi")),
     );
 
-    let expected_environment_variables: BTreeMap<String, String> = [
-        ("KOSHI", "1"),
-        (
-            "KOSHI_SESSION_ID",
-            "session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
-        ),
-        (
-            "KOSHI_CLIENT_ID",
-            "client-11111111-2222-3333-4444-555555555555",
-        ),
-        ("KOSHI_PANE_ID", "pane-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
-        (
-            "KOSHI_SOCKET",
-            compute_socket_address(Path::new("/run/koshi"), session_id).as_str(),
-        ),
-    ]
-    .into_iter()
-    .map(|(environment_variable_name, environment_variable_value)| {
-        (
-            environment_variable_name.to_string(),
-            environment_variable_value.to_string(),
-        )
-    })
-    .collect();
-
-    assert_eq!(environment_variables, expected_environment_variables);
+    assert_eq!(
+        environment_variables.get("KOSHI").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        environment_variables
+            .get("KOSHI_SESSION_ID")
+            .map(String::as_str),
+        Some("session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")
+    );
+    assert_eq!(
+        environment_variables
+            .get("KOSHI_CLIENT_ID")
+            .map(String::as_str),
+        Some("client-11111111-2222-3333-4444-555555555555")
+    );
+    assert_eq!(
+        environment_variables
+            .get("KOSHI_PANE_ID")
+            .map(String::as_str),
+        Some("pane-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    );
+    assert_eq!(
+        environment_variables
+            .get("KOSHI_SOCKET")
+            .map(String::as_str),
+        Some(compute_socket_address(Path::new("/run/koshi"), session_id).as_str())
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            environment_variables.get("BROWSER").map(String::as_str),
+            Some("/run/koshi/session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.viewer-tools/xdg-open")
+        );
+        assert!(environment_variables.get("PATH").is_some_and(|path| path
+            .starts_with("/run/koshi/session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.viewer-tools:")));
+    }
+    #[cfg(windows)]
+    {
+        assert!(!environment_variables.contains_key("BROWSER"));
+        assert!(!environment_variables.contains_key("PATH"));
+    }
 }
 
 #[cfg(unix)]
@@ -121,10 +138,24 @@ fn no_designated_client_omits_the_client_variable() {
         build_identity_environment(session_id, None, pane_id, Some(Path::new("/run/koshi")));
 
     assert!(!environment_variables.contains_key("KOSHI_CLIENT_ID"));
+    #[cfg(windows)]
     assert_eq!(
         environment_variables.keys().collect::<Vec<_>>(),
         ["KOSHI", "KOSHI_PANE_ID", "KOSHI_SESSION_ID", "KOSHI_SOCKET"]
     );
+    #[cfg(unix)]
+    {
+        let mut expected_keys = vec!["KOSHI", "KOSHI_PANE_ID", "KOSHI_SESSION_ID", "KOSHI_SOCKET"];
+        expected_keys.push("BROWSER");
+        if std::env::var("PATH").is_ok_and(|process_path| !process_path.is_empty()) {
+            expected_keys.push("PATH");
+        }
+        expected_keys.sort_unstable();
+        assert_eq!(
+            environment_variables.keys().collect::<Vec<_>>(),
+            expected_keys
+        );
+    }
 }
 
 #[test]
@@ -168,12 +199,14 @@ fn no_runtime_directory_omits_the_socket_variable() {
             "KOSHI_SESSION_ID"
         ]
     );
+    assert!(!environment_variables.contains_key("PATH"));
+    assert!(!environment_variables.contains_key("BROWSER"));
 }
 
 /// The overlay of a spec whose own `PATH` is `spec_path`, after
-/// [`add_koshi_environment`] with the stand-in clipboard tools on and the
-/// runtime directory `runtime_directory_path`.
-fn build_environment_with_clipboard_tools(
+/// [`add_koshi_environment`] with the runtime directory
+/// `runtime_directory_path`.
+fn build_environment_with_viewer_tools(
     spec_path: Option<&str>,
     runtime_directory_path: Option<&Path>,
 ) -> BTreeMap<String, String> {
@@ -188,34 +221,30 @@ fn build_environment_with_clipboard_tools(
         Some(client_id),
         pane_id,
         runtime_directory_path,
-        true,
+        None,
     );
     environment_variables
 }
 
 #[cfg(unix)]
 #[test]
-fn clipboard_tools_put_the_session_folder_in_front_of_the_spec_path() {
-    let environment_variables = build_environment_with_clipboard_tools(
-        Some("/usr/bin:/bin"),
-        Some(Path::new("/run/koshi")),
-    );
+fn viewer_tools_put_the_session_folder_in_front_of_the_spec_path() {
+    let environment_variables =
+        build_environment_with_viewer_tools(Some("/usr/bin:/bin"), Some(Path::new("/run/koshi")));
     assert_eq!(
         environment_variables.get("PATH").map(String::as_str),
-        Some(
-            "/run/koshi/session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.clipboard-tools:/usr/bin:/bin"
-        )
+        Some("/run/koshi/session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.viewer-tools:/usr/bin:/bin")
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn clipboard_tools_put_the_session_folder_in_front_of_the_process_path_when_the_spec_has_none() {
+fn viewer_tools_put_the_session_folder_in_front_of_the_process_path_when_the_spec_has_none() {
     let environment_variables =
-        build_environment_with_clipboard_tools(None, Some(Path::new("/run/koshi")));
+        build_environment_with_viewer_tools(None, Some(Path::new("/run/koshi")));
     let expected_path = match std::env::var("PATH") {
         Ok(process_path) if !process_path.is_empty() => Some(format!(
-            "/run/koshi/session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.clipboard-tools:{process_path}"
+            "/run/koshi/session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.viewer-tools:{process_path}"
         )),
         _ => None,
     };
@@ -224,8 +253,8 @@ fn clipboard_tools_put_the_session_folder_in_front_of_the_process_path_when_the_
 
 #[cfg(windows)]
 #[test]
-fn clipboard_tools_leave_the_path_as_it_is_on_windows() {
-    let environment_variables = build_environment_with_clipboard_tools(
+fn viewer_tools_leave_the_path_as_it_is_on_windows() {
+    let environment_variables = build_environment_with_viewer_tools(
         Some(r"C:\Windows\System32"),
         Some(Path::new(r"C:\unused")),
     );
@@ -237,9 +266,9 @@ fn clipboard_tools_leave_the_path_as_it_is_on_windows() {
 
 #[cfg(unix)]
 #[test]
-fn clipboard_tools_leave_an_empty_spec_path_as_it_is() {
+fn viewer_tools_leave_an_empty_spec_path_as_it_is() {
     let environment_variables =
-        build_environment_with_clipboard_tools(Some(""), Some(Path::new("/run/koshi")));
+        build_environment_with_viewer_tools(Some(""), Some(Path::new("/run/koshi")));
     assert_eq!(
         environment_variables.get("PATH").map(String::as_str),
         Some("")
@@ -248,11 +277,9 @@ fn clipboard_tools_leave_an_empty_spec_path_as_it_is() {
 
 #[cfg(unix)]
 #[test]
-fn clipboard_tools_leave_the_path_as_it_is_for_a_runtime_directory_that_holds_a_colon() {
-    let environment_variables = build_environment_with_clipboard_tools(
-        Some("/usr/bin:/bin"),
-        Some(Path::new("/run/ko:shi")),
-    );
+fn viewer_tools_leave_the_path_as_it_is_for_a_runtime_directory_that_holds_a_colon() {
+    let environment_variables =
+        build_environment_with_viewer_tools(Some("/usr/bin:/bin"), Some(Path::new("/run/ko:shi")));
     assert_eq!(
         environment_variables.get("PATH").map(String::as_str),
         Some("/usr/bin:/bin")
@@ -261,10 +288,10 @@ fn clipboard_tools_leave_the_path_as_it_is_for_a_runtime_directory_that_holds_a_
 
 #[cfg(unix)]
 #[test]
-fn clipboard_tools_leave_the_path_as_it_is_for_a_runtime_directory_that_is_not_utf8() {
+fn viewer_tools_leave_the_path_as_it_is_for_a_runtime_directory_that_is_not_utf8() {
     use std::os::unix::ffi::OsStrExt;
 
-    let environment_variables = build_environment_with_clipboard_tools(
+    let environment_variables = build_environment_with_viewer_tools(
         Some("/usr/bin:/bin"),
         Some(Path::new(std::ffi::OsStr::from_bytes(b"/run/ko\xffshi"))),
     );
@@ -276,29 +303,53 @@ fn clipboard_tools_leave_the_path_as_it_is_for_a_runtime_directory_that_is_not_u
 
 #[cfg(unix)]
 #[test]
-fn clipboard_tools_add_no_path_without_a_runtime_directory() {
-    let environment_variables = build_environment_with_clipboard_tools(Some("/usr/bin:/bin"), None);
+fn viewer_tools_add_no_path_without_a_runtime_directory() {
+    let environment_variables = build_environment_with_viewer_tools(Some("/usr/bin:/bin"), None);
     assert_eq!(
         environment_variables.get("PATH").map(String::as_str),
         Some("/usr/bin:/bin")
     );
 }
 
+#[cfg(unix)]
 #[test]
-fn clipboard_tools_off_leave_the_spec_path_as_it_is() {
+fn a_pane_browser_variable_stays_as_it_is() {
     let (session_id, client_id, pane_id) = build_test_identifiers();
     let mut environment_variables =
-        BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+        BTreeMap::from([("BROWSER".to_string(), "firefox".to_string())]);
     add_koshi_environment(
         &mut environment_variables,
         session_id,
         Some(client_id),
         pane_id,
         Some(Path::new("/run/koshi")),
-        false,
+        None,
     );
     assert_eq!(
-        environment_variables.get("PATH").map(String::as_str),
-        Some("/usr/bin:/bin")
+        environment_variables.get("BROWSER").map(String::as_str),
+        Some("firefox")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_inherited_browser_variable_stays_as_it_is() {
+    let (session_id, client_id, pane_id) = build_test_identifiers();
+    let mut environment_variables = BTreeMap::new();
+    add_koshi_environment(
+        &mut environment_variables,
+        session_id,
+        Some(client_id),
+        pane_id,
+        Some(Path::new("/run/koshi")),
+        Some(OsStr::new("firefox")),
+    );
+    assert!(!environment_variables.contains_key("BROWSER"));
+}
+
+#[cfg(unix)]
+#[test]
+fn viewer_tools_add_no_browser_without_a_runtime_directory() {
+    let environment_variables = build_environment_with_viewer_tools(Some("/usr/bin:/bin"), None);
+    assert!(!environment_variables.contains_key("BROWSER"));
 }

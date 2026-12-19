@@ -71,7 +71,7 @@ use koshi_ipc::frame::{
 };
 use koshi_ipc::protocol::{
     ConnectionToken, FiredAction, IpcErrorCode, IpcErrorPayload, IpcResponse, IpcResult,
-    PaintedInputView, ProcessImageId, ViewerOpenOptions, ViewerOpenTarget,
+    PaintedInputView, ProcessImageId, ViewerOpenOptions, ViewerOpenRefusal, ViewerOpenTarget,
 };
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame};
 use koshi_ipc::router::{
@@ -3173,6 +3173,7 @@ fn run_local_attachment_through_restart<B: Backend>(
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
     (attachment_ending, client)
 }
@@ -8827,6 +8828,7 @@ fn assert_attachment_commits_pane_swap_without_waiting_for_resize(
         &mut terminal_mode_bytes,
         incoming_sender,
         incoming_receiver,
+        None,
     );
     let (is_expected_request, command_id) = producer_thread
         .join()
@@ -10112,6 +10114,7 @@ fn attachment_skips_a_redraw_after_paste_when_viewer_paint_is_unchanged() {
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
     producer_thread.join().expect("the producer finished");
 
@@ -10231,6 +10234,7 @@ fn a_frame_painted_on_retry_reports_the_local_modes_it_ended_in_the_same_pass() 
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
 
     assert!(
@@ -10271,23 +10275,67 @@ fn run_attachment_until_first_request(
     AttachmentEnding,
     Result<IpcRequestKind, mpsc::RecvTimeoutError>,
 ) {
+    run_attachment_until_first_request_with_opener(
+        &build_local_home(),
+        client,
+        screen,
+        vec![first_incoming],
+        false,
+        |_, _, _| ViewerOpenOutcome::Opened,
+        |_| true,
+    )
+}
+
+fn is_open_on_viewer_answer(request_kind: &IpcRequestKind) -> bool {
+    matches!(request_kind, IpcRequestKind::OpenOnViewerAnswer { .. })
+}
+
+fn is_clipboard_read_answer(request_kind: &IpcRequestKind) -> bool {
+    matches!(request_kind, IpcRequestKind::ClipboardReadAnswer { .. })
+}
+
+fn run_attachment_until_first_request_with_opener(
+    home: &Home,
+    client: &mut Client,
+    screen: &mut Screen<TestBackend>,
+    incoming_events: Vec<Incoming>,
+    can_server_act_on_viewer: bool,
+    open_viewer_targets: viewer_open_request::ViewerOpenTargetOpener,
+    first_request_is_wanted: fn(&IpcRequestKind) -> bool,
+) -> (
+    AttachmentEnding,
+    Result<IpcRequestKind, mpsc::RecvTimeoutError>,
+) {
     let client_id = client.get_client_id();
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
+    uplink.sent_viewer_consent.can_server_act_on_viewer = can_server_act_on_viewer;
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     let producer_sender = incoming_sender.clone();
     let producer_thread = thread::spawn(move || {
-        producer_sender
-            .send(first_incoming)
-            .expect("the attachment loop accepts the frame");
-        let first_request = request_receiver.recv_timeout(Duration::from_secs(5));
+        for incoming_event in incoming_events {
+            producer_sender
+                .send(incoming_event)
+                .expect("the attachment loop accepts the incoming event");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first_request = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match request_receiver.recv_timeout(remaining) {
+                Ok(request) if first_request_is_wanted(&request.request_kind) => {
+                    break Ok(request.request_kind)
+                }
+                Ok(_) => {}
+                Err(error) => break Err(error),
+            }
+        };
         producer_sender
             .send(build_input_incoming(RuntimeEvent::Quit, Instant::now()))
             .expect("the attachment loop accepts the terminal end");
-        first_request.map(|first_request| first_request.request_kind)
+        first_request
     });
-    let attachment_ending = run_attachment(
-        &build_local_home(),
+    let attachment_ending = run_attachment_with_opener(
+        home,
         SessionId::new(),
         client_id,
         ConnectionToken::generate(),
@@ -10300,6 +10348,8 @@ fn run_attachment_until_first_request(
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
+        open_viewer_targets,
     );
     let first_request_kind = producer_thread.join().expect("the producer finished");
     (attachment_ending, first_request_kind)
@@ -10352,7 +10402,7 @@ fn a_painted_frame_that_no_longer_draws_a_captured_pane_sends_its_release() {
 }
 
 #[test]
-fn a_viewer_open_request_without_an_opener_is_refused_with_its_first_target() {
+fn a_viewer_open_request_without_permission_is_refused_as_denied() {
     let target = ViewerOpenTarget::Url {
         url: "https://example.com".to_string(),
     };
@@ -10374,7 +10424,75 @@ fn a_viewer_open_request_without_an_opener_is_refused_with_its_first_target() {
             open_on_viewer_request_id: 41,
             outcome: ViewerOpenOutcome::Refused {
                 failed_target: target,
-                refusal: ViewerOpenRefusal::MissingOpener,
+                refusal: ViewerOpenRefusal::Denied,
+            },
+        })
+    );
+}
+
+#[test]
+fn a_viewer_open_request_with_permission_is_answered_with_the_opened_outcome() {
+    let target = ViewerOpenTarget::Url {
+        url: "https://example.com".to_string(),
+    };
+    let (attachment_ending, first_request_kind) = run_attachment_until_first_request_with_opener(
+        &build_remote_home(),
+        &mut build_test_client(),
+        &mut build_test_screen(),
+        vec![build_session_event_incoming(
+            SessionEvent::OpenOnViewerRequested {
+                open_on_viewer_request_id: 41,
+                pane_id: PaneId::new(),
+                targets: vec![target],
+                options: ViewerOpenOptions::default(),
+            },
+        )],
+        true,
+        |_, _, _| ViewerOpenOutcome::Opened,
+        is_open_on_viewer_answer,
+    );
+
+    assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
+    assert_eq!(
+        first_request_kind,
+        Ok(IpcRequestKind::OpenOnViewerAnswer {
+            open_on_viewer_request_id: 41,
+            outcome: ViewerOpenOutcome::Opened,
+        })
+    );
+}
+
+#[test]
+fn a_viewer_open_answer_from_another_connection_is_discarded() {
+    let mut client = build_test_client();
+    let (attachment_ending, first_request_kind) = run_attachment_until_first_request_with_opener(
+        &build_remote_home(),
+        &mut client,
+        &mut build_test_screen(),
+        vec![
+            Incoming::ViewerOpenFinished {
+                connection_index: INITIAL_CONNECTION_INDEX + 1,
+                open_on_viewer_request_id: 41,
+                outcome: ViewerOpenOutcome::Opened,
+                trust_failure_detail: None,
+            },
+            build_session_event_incoming(SessionEvent::ClipboardReadRequested {
+                clipboard_read_request_id: 19,
+                pane_id: PaneId::new(),
+            }),
+        ],
+        true,
+        |_, _, _| ViewerOpenOutcome::Opened,
+        is_clipboard_read_answer,
+    );
+
+    assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
+    assert_eq!(
+        first_request_kind,
+        Ok(IpcRequestKind::ClipboardReadAnswer {
+            clipboard_read_request_id: 19,
+            outcome: ClipboardReadOutcome::Refused {
+                refusal: ClipboardReadRefusal::ReadFailed,
             },
         })
     );
@@ -10478,6 +10596,7 @@ fn a_failed_shift_mouse_request_ends_the_attachment() {
         &mut terminal_mode_bytes,
         incoming_sender,
         incoming_receiver,
+        None,
     );
 
     assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
@@ -11288,6 +11407,7 @@ fn losing_the_outer_terminals_focus_ends_a_local_mode() {
             &mut terminal_mode_bytes,
             incoming_sender,
             incoming_receiver,
+            None,
         );
 
         assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
@@ -12980,6 +13100,7 @@ fn the_quit_keybinding_ends_a_linked_attachment_at_once_as_detached() {
             &mut Vec::new(),
             incoming_sender,
             incoming_receiver,
+            None,
         );
         let sent_request_kinds: Vec<IpcRequestKind> = request_receiver
             .try_iter()
@@ -13034,6 +13155,7 @@ fn a_remote_viewer_with_reconnect_off_ends_at_once_when_its_link_breaks() {
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
 
     assert_eq!(attachment_ending, AttachmentEnding::ConnectionDied);
@@ -13075,6 +13197,7 @@ fn run_attachment_over_image_events(
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
 
     assert_eq!(attachment_ending, AttachmentEnding::Detached);
@@ -14266,6 +14389,7 @@ fn run_attachment_with_committed_swap_notice(
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
     producer_thread
         .join()
@@ -15021,6 +15145,7 @@ fn start_test_attachment(
             &mut Vec::new(),
             loop_incoming_sender,
             incoming_receiver,
+            None,
         );
         let _ = attachment_ending_sender.send(attachment_ending);
     });
@@ -16722,6 +16847,7 @@ fn an_attached_viewer_redraws_an_undock_slide_with_no_new_session_frame() {
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
     producer_thread
         .join()
@@ -17699,6 +17825,7 @@ fn run_painted_attachment_over_notification_events(
         &mut Vec::new(),
         incoming_sender,
         incoming_receiver,
+        None,
     );
 
     assert_eq!(attachment_ending, AttachmentEnding::Detached);

@@ -254,7 +254,6 @@ impl Server {
             new_pane_target.session_id,
             designated_client_id,
             new_pane_pty_size,
-            self.config.pane_clipboard_writes.should_allow_writes,
         )?;
 
         // The child is live — commit all session state through the pure op: it
@@ -361,9 +360,9 @@ impl Server {
     /// itself when `command_args` names a spawn specification; it keeps the
     /// caller's own environment variables. The launched child also receives
     /// koshi's in-session environment for `session_id`,
-    /// `designated_client_id` and `new_pane_id`, with the stand-in clipboard
-    /// tools when `should_add_clipboard_tools` is `true`
-    /// ([`add_koshi_environment`]). A launch failure is
+    /// `designated_client_id` and `new_pane_id`, with the session's stand-in
+    /// viewer tools on its `PATH` ([`add_koshi_environment`]). A launch failure
+    /// is
     /// [`Self::spawn_child`]'s rejection.
     #[allow(clippy::too_many_arguments)]
     fn launch_new_pane_child(
@@ -374,7 +373,6 @@ impl Server {
         session_id: SessionId,
         designated_client_id: Option<ClientId>,
         pty_size: PtySize,
-        should_add_clipboard_tools: bool,
     ) -> Result<NewPaneSpec, Rejection> {
         let new_pane_spec = NewPaneSpec {
             working_directory: spawn_spec.working_directory.clone(),
@@ -389,7 +387,7 @@ impl Server {
             designated_client_id,
             new_pane_id,
             koshi_paths::resolve_runtime_directory().as_deref(),
-            should_add_clipboard_tools,
+            std::env::var_os("BROWSER").as_deref(),
         );
         Self::spawn_child(pty_backend, new_pane_id, spawn_spec, pty_size)?;
         Ok(new_pane_spec)
@@ -459,7 +457,6 @@ impl Server {
             session_id,
             new_floating_pane_target.designated_client_id,
             new_floating_pane_target.pty_size,
-            self.config.pane_clipboard_writes.should_allow_writes,
         )?;
 
         let mut emitted_events = match pane_ops::commit_new_floating_pane(

@@ -1324,6 +1324,7 @@ version = "0.7.0"
 dependencies = [
  "crossterm",
  "fs4",
+ "kdl",
  "koshi-beta",
  "koshi-config",
  "koshi-core",
@@ -1333,6 +1334,7 @@ dependencies = [
  "koshi-observability",
  "koshi-paths",
  "koshi-runtime",
+ "koshi-storage",
  "koshi-test-support",
  "libc",
  "notify",

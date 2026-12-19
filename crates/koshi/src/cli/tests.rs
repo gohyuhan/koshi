@@ -1153,6 +1153,7 @@ fn the_command_tree_lists_exactly_the_declared_subcommands() {
         "new-pane",
         "new-tab",
         "next-tab",
+        "open",
         "pin-pane",
         "place-pane",
         "previous-tab",

@@ -175,8 +175,8 @@ impl Uplink {
     /// With `ask-before-download #true`, the offer's entry asks
     /// `desk sends report.pdf (2.1 MB) to /home/user/Downloads`. With
     /// `#false`, the save starts at once. While 256 entries already ask
-    /// ([`Client::has_room_for_download_question`]), the offer fails with
-    /// `the receiving terminal stopped: 256 download questions wait in this
+    /// ([`Client::has_room_for_question`]), the offer fails with
+    /// `the receiving terminal stopped: 256 questions wait in this
     /// terminal` and asks nothing
     /// ([`fail_download`](Self::fail_download)). A viewer of a session on its own
     /// machine declines the offer with
@@ -232,13 +232,13 @@ impl Uplink {
             self.save_download(client, download_id);
             return;
         }
-        if !client.has_room_for_download_question() {
+        if !client.has_room_for_question() {
             self.fail_download(
                 client,
                 download_id,
                 DownloadReceiving::for_offered_download(None, download_id),
                 TransferFailure::ReceiverStopped {
-                    error_detail: "256 download questions wait in this terminal".to_string(),
+                    error_detail: "256 questions wait in this terminal".to_string(),
                 },
             );
             return;

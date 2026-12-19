@@ -2740,3 +2740,59 @@ fn a_non_boolean_or_unknown_file_transfer_entry_is_skipped_with_a_warning() {
         ]
     );
 }
+
+#[test]
+fn open_url_schemes_keeps_each_scheme_once_in_lower_case() {
+    assert_eq!(
+        parse_config(r#"open-url-schemes "Zoommtg" "vscode" "zoommtg""#).open_url_schemes,
+        Some(vec!["zoommtg".to_string(), "vscode".to_string()])
+    );
+    assert_eq!(
+        parse_config("open-url-schemes").open_url_schemes,
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn open_url_schemes_with_a_bad_argument_is_ignored_with_a_warning() {
+    for (config_source_text, expected_warning) in [
+        (
+            r#"open-url-schemes "zoom mtg""#,
+            "line 2, column 1: ignored `open-url-schemes`: `zoom mtg` is not a URL scheme",
+        ),
+        (
+            r#"open-url-schemes "FILE""#,
+            "line 2, column 1: ignored `open-url-schemes`: `file` links never open from a pane",
+        ),
+        (
+            "open-url-schemes 7",
+            "line 2, column 1: ignored `open-url-schemes`: expected URL schemes as strings, \
+             such as \"zoommtg\"",
+        ),
+        (
+            r#"open-url-schemes scheme="zoommtg""#,
+            "line 2, column 1: ignored `open-url-schemes`: expected URL schemes as strings, \
+             such as \"zoommtg\"",
+        ),
+    ] {
+        let (partial_koshi_config, parse_warnings) = parse_with_warnings(config_source_text);
+        assert_eq!(
+            partial_koshi_config.open_url_schemes, None,
+            "{config_source_text}"
+        );
+        assert_eq!(parse_warnings, vec![expected_warning.to_string()]);
+    }
+}
+
+#[test]
+fn open_url_schemes_reaches_the_client_config() {
+    assert_eq!(
+        ClientConfig::default().open_url_schemes,
+        Vec::<String>::new()
+    );
+    let client_config = crate::layer::merge_client(
+        ClientConfig::default(),
+        vec![parse_config(r#"open-url-schemes "zoommtg""#)],
+    );
+    assert_eq!(client_config.open_url_schemes, vec!["zoommtg".to_string()]);
+}

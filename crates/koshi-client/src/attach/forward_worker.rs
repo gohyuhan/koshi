@@ -27,6 +27,7 @@ use super::automatic_forward::{
     build_automatic_listen_end, AutomaticForwardBook, AutomaticForwardTrigger, AutomaticStartStep,
     ForwardNotice,
 };
+use super::viewer_open_request::ViewerOpenAccessTicket;
 use super::Incoming;
 
 #[cfg(test)]
@@ -67,6 +68,19 @@ pub(super) enum ForwardWorkerJob {
         /// The end a connection through the forward connects to.
         connect_end: ForwardConnectEnd,
     },
+    /// Forward each loopback port of an open request at the same number,
+    /// then report [`ForwardWorkerReport::OpenForwardsSettled`]. A port this
+    /// terminal already forwards stays as it is.
+    StartOpenForwards {
+        /// The number the session gave the open request.
+        open_on_viewer_request_id: u64,
+        /// The connection the open request arrived on.
+        connection_index: u64,
+        /// The loopback ports, ascending.
+        ports: Vec<u16>,
+        /// The access state and connection the request was accepted under.
+        access_ticket: ViewerOpenAccessTicket,
+    },
     /// Restore the carrier on a returned attach link, close the router
     /// records whose close failed, then reconcile the automatic forwards.
     RestoreLink {
@@ -101,6 +115,15 @@ pub(super) enum ForwardWorkerJob {
     },
 }
 
+/// What starting the loopback forwards of one open request ended with.
+enum OpenForwardsStart {
+    /// The access ticket was invalid before a port forward started.
+    AccessDenied,
+    /// Every port was forwarded or the first port that could not start
+    /// refused; `refusal_message` is that port's sentence.
+    Settled { refusal_message: Option<String> },
+}
+
 /// One report the worker sends the attach loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ForwardWorkerReport {
@@ -113,6 +136,20 @@ pub(super) enum ForwardWorkerReport {
     },
     /// One notice for the person at this terminal.
     Notice(ForwardNotice),
+    /// The loopback forwards of an open request settled.
+    OpenForwardsSettled {
+        /// The number the session gave the open request.
+        open_on_viewer_request_id: u64,
+        /// The connection the open request arrived on.
+        connection_index: u64,
+        /// The refusal of the first port that could not be forwarded, such
+        /// as `localhost:3000 is in use on this machine; …`, or `None` once
+        /// every port is forwarded.
+        forward_refusal_message: Option<String>,
+        /// Whether the worker stopped because the request's access ticket
+        /// was invalid.
+        is_access_denied: bool,
+    },
 }
 
 /// The next transport retry: its wait and when it is due.
@@ -277,6 +314,25 @@ impl ForwardWorker {
                         outcome,
                     });
                 }
+                ForwardWorkerJob::StartOpenForwards {
+                    open_on_viewer_request_id,
+                    connection_index,
+                    ports,
+                    access_ticket,
+                } => {
+                    let (forward_refusal_message, is_access_denied) = match self
+                        .start_open_forwards(&ports, &access_ticket)
+                    {
+                        OpenForwardsStart::Settled { refusal_message } => (refusal_message, false),
+                        OpenForwardsStart::AccessDenied => (None, true),
+                    };
+                    self.send_report(ForwardWorkerReport::OpenForwardsSettled {
+                        open_on_viewer_request_id,
+                        connection_index,
+                        forward_refusal_message,
+                        is_access_denied,
+                    });
+                }
                 ForwardWorkerJob::RestoreLink { credential } => {
                     self.is_attach_link_up = true;
                     if let Err(carrier_error) = self.carrier.note_link_restored(credential) {
@@ -356,6 +412,55 @@ impl ForwardWorker {
             Err(carrier_error) => ForwardStartOutcome::Refused {
                 message: carrier_error.to_string(),
             },
+        }
+    }
+
+    /// Forward each of `ports` at the same number from this machine's
+    /// `localhost` to the session machine's `localhost`, in order, as a pane
+    /// forward does ([`start_pane_forward`](Self::start_pane_forward)). A
+    /// port this terminal already listens on is skipped. Returns
+    /// [`OpenForwardsStart::AccessDenied`] before a port when `access_ticket`
+    /// no longer matches the access state. Every other outcome is
+    /// [`OpenForwardsStart::Settled`] with the refusal message of the first
+    /// port that does not start, or `None` once every port is forwarded.
+    fn start_open_forwards(
+        &self,
+        ports: &[u16],
+        access_ticket: &ViewerOpenAccessTicket,
+    ) -> OpenForwardsStart {
+        if !access_ticket.is_valid() {
+            return OpenForwardsStart::AccessDenied;
+        }
+        let held_listen_ends = self.carrier.list_viewer_listen_ends();
+        for port in ports.iter().copied() {
+            let is_port_held = held_listen_ends.iter().any(|held_listen_end| {
+                matches!(held_listen_end, ForwardListenEnd::Tcp { port: held_port, .. } if *held_port == port)
+            });
+            if is_port_held {
+                continue;
+            }
+            if !access_ticket.is_valid() {
+                return OpenForwardsStart::AccessDenied;
+            }
+            let outcome = self.start_pane_forward(
+                ForwardDirection::ViewerListen,
+                &ForwardListenEnd::Tcp {
+                    bind_address: None,
+                    port,
+                },
+                &ForwardConnectEnd::Tcp {
+                    host: "localhost".to_string(),
+                    port,
+                },
+            );
+            if let ForwardStartOutcome::Refused { message } = outcome {
+                return OpenForwardsStart::Settled {
+                    refusal_message: Some(message),
+                };
+            }
+        }
+        OpenForwardsStart::Settled {
+            refusal_message: None,
         }
     }
 

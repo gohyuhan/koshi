@@ -119,7 +119,7 @@ impl Server {
             Some(tab_target.client_id),
             new_pane_id,
             koshi_paths::resolve_runtime_directory().as_deref(),
-            self.config.pane_clipboard_writes.should_allow_writes,
+            std::env::var_os("BROWSER").as_deref(),
         );
 
         // Launch the child BEFORE committing any state. A failure returns

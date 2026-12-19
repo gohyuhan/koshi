@@ -35,6 +35,7 @@ mod notification_center;
 mod notification_history;
 mod notification_toast;
 mod paste_classifier;
+mod viewer_opener;
 
 /// The outer terminal an attached client owns: its viewer, its input thread,
 /// and painting frames into it.
@@ -382,6 +383,18 @@ pub(crate) enum DownloadAnswer {
     Decline,
 }
 
+/// How this viewer answers an open request's question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewerOpenAnswer {
+    /// Open the request's targets once.
+    Open,
+    /// Open the request's targets, and add their URL scheme to
+    /// `open-url-schemes`.
+    AlwaysOpen,
+    /// Refuse the request.
+    Deny,
+}
+
 /// One attached terminal's view side: its id, its own terminal size, its event
 /// feed from the session, the settings it read from its own config, the chrome
 /// colors and keymap resolved from them, and the outer-terminal restore guard.
@@ -554,6 +567,9 @@ pub struct Client {
     /// since the attachment last took them, oldest first
     /// ([`take_download_answers`](Self::take_download_answers)).
     queued_download_answers: Vec<(TransferId, DownloadAnswer)>,
+    /// The answers to open request questions queued since the attach loop
+    /// last took them, oldest first: the request number and the answer.
+    queued_viewer_open_answers: Vec<(u64, ViewerOpenAnswer)>,
     /// The keyboard focus the outer terminal last reported: `Some(true)` after
     /// `CSI I`, `Some(false)` after `CSI O`, and `None` before its first
     /// report.
@@ -626,6 +642,7 @@ impl Client {
             file_upload_card: None,
             notification_history: NotificationHistory::from_client_id(client_id),
             queued_download_answers: Vec::new(),
+            queued_viewer_open_answers: Vec::new(),
             reported_is_terminal_focused: None,
             is_output_terminal: false,
             _terminal_cleanup_guard: terminal_cleanup_guard,

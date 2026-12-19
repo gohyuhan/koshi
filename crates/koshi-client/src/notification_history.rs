@@ -53,8 +53,9 @@ use koshi_core::notification::{
 use koshi_core::text::sanitize_text_to_byte_count;
 use koshi_ipc::transfer::TransferId;
 use koshi_renderer::notification::{
-    NotificationCenterEntries, NotificationCenterEntry, NotificationToastContent,
-    NotificationToastView, NotificationView, ToastTextRowCache,
+    find_question_kind, NotificationCenterEntries, NotificationCenterEntry,
+    NotificationToastContent, NotificationToastView, NotificationView, QuestionKind,
+    ToastTextRowCache,
 };
 use koshi_renderer::snapshot::NotificationCenter;
 
@@ -513,7 +514,7 @@ impl NotificationHistory {
         self.notification_toast.remove_previews(notification_id);
     }
 
-    /// Remove every entry but the entries that ask about a download offer,
+    /// Remove every entry but the entries that ask a question,
     /// remove the dropped count and the unread count, and drop every toast
     /// preview. An open center selects no entry and scrolls to its top. The marks on the viewer's own queue and on the session's queue
     /// stay: a queue or post of the same epoch that arrives after the clear
@@ -524,7 +525,7 @@ impl NotificationHistory {
     /// entry of the same queue is the only entry the center lists.
     pub(crate) fn clear_merged_entries(&mut self) {
         self.merged_entries.retain_center_entries(|center_entry| {
-            find_subject_download_id(center_entry.get_notification_entry()).is_some()
+            is_question_entry(center_entry.get_notification_entry())
         });
         self.dropped_entry_count = 0;
         self.unread_entry_count = 0;
@@ -1045,22 +1046,87 @@ impl NotificationHistory {
         Some(shown_entry.notification_id)
     }
 
-    /// The download offer the shown toast asks about, or `None` while no
-    /// toast shows, for a summary, and for an entry about anything else.
+    /// The question the shown toast asks
+    /// ([`find_question_kind`]), or `None` while no toast shows, for a
+    /// summary, and for an entry that asks nothing.
     #[must_use]
-    pub(crate) fn find_toast_download_id(&self) -> Option<TransferId> {
-        self.find_entry_download_id(self.find_toast_notification_id()?)
+    pub(crate) fn find_toast_question_kind(&self) -> Option<QuestionKind> {
+        let toast_notification_id = self.find_toast_notification_id()?;
+        let toast_entry = self
+            .list_merged_entries()
+            .find(|merged_entry| merged_entry.notification_id == toast_notification_id)?;
+        find_question_kind(toast_entry.subject?)
     }
 
-    /// Whether the history can take one more entry that asks about a download
-    /// offer: fewer than [`MAX_MERGED_NOTIFICATION_COUNT`] of its entries ask
-    /// about one.
+    /// Whether the history can take one more entry that asks a question:
+    /// fewer than [`MAX_MERGED_NOTIFICATION_COUNT`] of its entries ask one.
     #[must_use]
-    pub(crate) fn has_room_for_download_question(&self) -> bool {
+    pub(crate) fn has_room_for_question(&self) -> bool {
         self.list_merged_entries()
-            .filter(|merged_entry| find_subject_download_id(merged_entry).is_some())
+            .filter(|merged_entry| is_question_entry(merged_entry))
             .count()
             < MAX_MERGED_NOTIFICATION_COUNT
+    }
+
+    /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
+    /// the viewer's own queue as the question about the open request
+    /// `open_on_viewer_request_id`, and take the entry as the newest arrival.
+    /// `can_trust_url_scheme` says whether the question offers `Always`.
+    /// With `should_show_toasts`, the arrival queues a toast preview while the
+    /// center is closed. Two requests never merge: each entry's subject names
+    /// its own request.
+    pub(crate) fn post_open_request_entry(
+        &mut self,
+        text: &str,
+        open_on_viewer_request_id: u64,
+        can_trust_url_scheme: bool,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) {
+        let posted_entry = self
+            .client_queue
+            .post_core_entry(
+                NotificationSeverity::Info,
+                text,
+                Some(NotificationSubject::OpenRequest {
+                    open_on_viewer_request_id,
+                    can_trust_url_scheme,
+                }),
+                NonZeroU32::MIN,
+                created_at,
+            )
+            .clone();
+        let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
+        self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
+    }
+
+    /// The open request the entry `notification_id` asks about, or `None`
+    /// for an entry the history does not hold and an entry about anything
+    /// else.
+    #[must_use]
+    pub(crate) fn find_entry_open_request_id(
+        &self,
+        notification_id: NotificationId,
+    ) -> Option<u64> {
+        self.list_merged_entries()
+            .find(|merged_entry| merged_entry.notification_id == notification_id)
+            .and_then(find_subject_open_request_id)
+    }
+
+    /// Remove the entry that asks about the open request
+    /// `open_on_viewer_request_id`
+    /// ([`dismiss_merged_entry`](Self::dismiss_merged_entry)). Does nothing
+    /// when no entry asks about it.
+    pub(crate) fn remove_open_request_entry(&mut self, open_on_viewer_request_id: u64) {
+        let request_notification_id = self
+            .list_merged_entries()
+            .find(|merged_entry| {
+                find_subject_open_request_id(merged_entry) == Some(open_on_viewer_request_id)
+            })
+            .map(|merged_entry| merged_entry.notification_id);
+        if let Some(request_notification_id) = request_notification_id {
+            self.dismiss_merged_entry(request_notification_id);
+        }
     }
 
     /// Remove the entry that asks about the download offer `download_id`
@@ -1260,14 +1326,14 @@ impl NotificationHistory {
         self.revision += 1;
     }
 
-    /// Evict the oldest entry that does not ask about a download offer: the
-    /// dropped count adds 1, and its toast previews go
+    /// Evict the oldest entry that asks no question: the dropped count adds
+    /// 1, and its toast previews go
     /// ([`NotificationToastQueue::remove_previews`]). Returns `false`, and
-    /// evicts nothing, when every entry asks about a download offer.
+    /// evicts nothing, when every entry asks a question.
     fn evict_oldest_entry(&mut self) -> bool {
         let Some(evicted_entry_index) = self
             .list_merged_entries()
-            .position(|merged_entry| find_subject_download_id(merged_entry).is_none())
+            .position(|merged_entry| !is_question_entry(merged_entry))
         else {
             return false;
         };
@@ -1378,8 +1444,32 @@ fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<Tr
         NotificationSubject::DownloadOffer { download_id_bytes } => {
             Some(TransferId::from_bytes(download_id_bytes))
         }
-        NotificationSubject::Client(_) | NotificationSubject::Pane { .. } => None,
+        NotificationSubject::Client(_)
+        | NotificationSubject::Pane { .. }
+        | NotificationSubject::OpenRequest { .. } => None,
     }
+}
+
+/// The open request `notification_entry` asks about, or `None` for an entry
+/// about anything else.
+fn find_subject_open_request_id(notification_entry: &NotificationEntry) -> Option<u64> {
+    match notification_entry.subject? {
+        NotificationSubject::OpenRequest {
+            open_on_viewer_request_id,
+            ..
+        } => Some(open_on_viewer_request_id),
+        NotificationSubject::Client(_)
+        | NotificationSubject::Pane { .. }
+        | NotificationSubject::DownloadOffer { .. } => None,
+    }
+}
+
+/// Whether `notification_entry` asks a question: a download offer or an open
+/// request ([`find_question_kind`]).
+fn is_question_entry(notification_entry: &NotificationEntry) -> bool {
+    notification_entry
+        .subject
+        .is_some_and(|notification_subject| find_question_kind(notification_subject).is_some())
 }
 
 /// `received_entry` with its text stripped of every character

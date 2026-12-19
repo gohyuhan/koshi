@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 crossterm.workspace = true
 fs4.workspace = true
+kdl.workspace = true
 koshi-beta.workspace = true
 koshi-config.workspace = true
 koshi-core.workspace = true
@@ -16,6 +17,7 @@ koshi-layout.workspace = true
 koshi-observability.workspace = true
 koshi-paths.workspace = true
 koshi-runtime.workspace = true
+koshi-storage.workspace = true
 notify = "9.0.0"
 semver.workspace = true
 serde.workspace = true

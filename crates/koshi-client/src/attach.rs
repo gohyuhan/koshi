@@ -168,7 +168,7 @@ use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 #[cfg(unix)]
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -210,7 +210,7 @@ use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::{
     ClientActionRefusal, ClipboardReadOutcome, ClipboardReadRefusal, ConnectionToken, FiredAction,
     IncomingResponse, IpcRequest, IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent,
-    ViewerOpenOutcome, ViewerOpenRefusal, WireMouseAction,
+    ViewerOpenOutcome, WireMouseAction,
 };
 use koshi_ipc::remote_servers::SavedServer;
 use koshi_ipc::remote_wire::RemoteSessionRow;
@@ -270,6 +270,7 @@ pub mod paint;
 mod pane_download;
 mod paste_upload;
 mod viewer_config_watch;
+mod viewer_open_request;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -2278,6 +2279,20 @@ enum Incoming {
     /// sender drops this event when the channel is full; the events that fill
     /// the channel each end a pass the same way.
     ImageOutputReady,
+    /// One answer of the viewer opener worker, ready for the session.
+    ViewerOpenFinished {
+        /// Which connection the worker received the open request on, as
+        /// [`Incoming::Frame`] numbers it.
+        connection_index: u64,
+        /// Which open request this answers.
+        open_on_viewer_request_id: u64,
+        /// What opening the targets ended with.
+        outcome: ViewerOpenOutcome,
+        /// Why the URL scheme an `Always` answer trusts was not added to
+        /// `open-url-schemes`, or `None` when none was to be added or it was
+        /// added.
+        trust_failure_detail: Option<String>,
+    },
     /// The last part of a painted update the session wrote, applied by the
     /// connection's reader.
     Painted {
@@ -2753,13 +2768,36 @@ impl Uplink {
     }
 
     /// Apply one forward worker report: a pane forward answer goes to the
-    /// session, and a notice posts on `client`.
+    /// session, a notice posts on `client`, and the forwards of an open
+    /// request from the connection `current_connection_index` go to
+    /// `viewer_open_requests`
+    /// ([`ViewerOpenRequests::note_open_forwards_settled`](viewer_open_request::ViewerOpenRequests::note_open_forwards_settled)).
+    /// The forwards of an open request from an earlier connection change
+    /// nothing.
     fn handle_forward_worker_report(
         &mut self,
         client: &mut Client,
+        viewer_open_requests: &mut viewer_open_request::ViewerOpenRequests,
+        current_connection_index: u64,
         forward_worker_report: forward_worker::ForwardWorkerReport,
     ) {
         match forward_worker_report {
+            forward_worker::ForwardWorkerReport::OpenForwardsSettled {
+                open_on_viewer_request_id,
+                connection_index,
+                forward_refusal_message,
+                is_access_denied,
+            } => {
+                if connection_index == current_connection_index {
+                    viewer_open_requests.note_open_forwards_settled(
+                        self,
+                        client,
+                        open_on_viewer_request_id,
+                        forward_refusal_message,
+                        is_access_denied,
+                    );
+                }
+            }
             forward_worker::ForwardWorkerReport::PaneForwardStartAnswer {
                 forward_start_request_id,
                 outcome,
@@ -3980,6 +4018,7 @@ fn attach_once(
         &mut terminal_writer,
         incoming_sender,
         incoming_receiver,
+        config_directory,
     );
 
     // The terminal is restored before the ending message is printed, and the
@@ -4114,8 +4153,48 @@ fn is_other_account(owner_user_id: u32) -> bool {
 /// bytes, in one `write_all`. A new connection drops the parts held from the
 /// connection before it. Example: the parts `ab` and `cd`, then `HostWrite`
 /// `ef`, write `abcdef` once.
+///
+/// `config_directory` is the folder of this user's `koshi.kdl`, where an
+/// `Always` answer to an open request's question adds its URL scheme
+/// (`viewer_open_request`).
 #[allow(clippy::too_many_arguments)]
 fn run_attachment<B: Backend, W: Write>(
+    home: &Home,
+    session_id: SessionId,
+    client_id: ClientId,
+    connection_token: ConnectionToken,
+    resume_token: Option<ConnectionToken>,
+    client: &mut Client,
+    screen: &mut Screen<B>,
+    uplink: &mut Uplink,
+    attach_settings: AttachSettings,
+    cell_size_query: &mut terminal::CellSizeQuery,
+    terminal_writer: &mut W,
+    incoming_sender: mpsc::SyncSender<Incoming>,
+    incoming_receiver: mpsc::Receiver<Incoming>,
+    config_directory: Option<&Path>,
+) -> AttachmentEnding {
+    run_attachment_with_opener(
+        home,
+        session_id,
+        client_id,
+        connection_token,
+        resume_token,
+        client,
+        screen,
+        uplink,
+        attach_settings,
+        cell_size_query,
+        terminal_writer,
+        incoming_sender,
+        incoming_receiver,
+        config_directory,
+        crate::viewer_opener::open_on_viewer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_attachment_with_opener<B: Backend, W: Write>(
     home: &Home,
     session_id: SessionId,
     mut client_id: ClientId,
@@ -4129,11 +4208,18 @@ fn run_attachment<B: Backend, W: Write>(
     terminal_writer: &mut W,
     incoming_sender: mpsc::SyncSender<Incoming>,
     incoming_receiver: mpsc::Receiver<Incoming>,
+    config_directory: Option<&Path>,
+    open_viewer_targets: viewer_open_request::ViewerOpenTargetOpener,
 ) -> AttachmentEnding {
     // Which connection the loop is reading. Coming back after the session
     // replaces its own process image counts up, and the loop drops every frame
     // that does not carry this number.
     let mut current_connection_index: u64 = INITIAL_CONNECTION_INDEX;
+    let mut viewer_open_requests = viewer_open_request::ViewerOpenRequests::new(
+        open_viewer_targets,
+        incoming_sender.clone(),
+        config_directory.map(Path::to_path_buf),
+    );
     let mut last_mouse_frame: Option<MouseFrame> = None;
     let mut image_cache = paint::ImageCache::new();
     let mut deferred_incoming_event = None;
@@ -4502,23 +4588,23 @@ fn run_attachment<B: Backend, W: Write>(
                         Ok(SessionEvent::PaneRemoved { pane_id }) => {
                             client.apply_notification_pane_removal(pane_id);
                         }
-                        // A pane asked this terminal to open targets. This terminal
-                        // has no opener, so the first target is refused with
-                        // `MissingOpener`.
+                        // A pane asked this terminal to open targets
+                        // (`viewer_open_request`).
                         Ok(SessionEvent::OpenOnViewerRequested {
                             open_on_viewer_request_id,
                             targets,
+                            options,
                             ..
                         }) => {
-                            if let Some(failed_target) = targets.into_iter().next() {
-                                uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
-                                    open_on_viewer_request_id,
-                                    outcome: ViewerOpenOutcome::Refused {
-                                        failed_target,
-                                        refusal: ViewerOpenRefusal::MissingOpener,
-                                    },
-                                });
-                            }
+                            viewer_open_requests.take_open_request(
+                                uplink,
+                                client,
+                                home,
+                                current_connection_index,
+                                open_on_viewer_request_id,
+                                targets,
+                                options,
+                            );
                         }
                         // A pane asked this terminal to read its clipboard. This
                         // terminal runs no clipboard read, so it refuses the read.
@@ -4579,7 +4665,12 @@ fn run_attachment<B: Backend, W: Write>(
                     uplink.handle_ended_download_attempt(client, *ended_download_attempt);
                 }
                 Incoming::ForwardWorkerReport(forward_worker_report) => {
-                    uplink.handle_forward_worker_report(client, *forward_worker_report);
+                    uplink.handle_forward_worker_report(
+                        client,
+                        &mut viewer_open_requests,
+                        current_connection_index,
+                        *forward_worker_report,
+                    );
                 }
                 Incoming::ConfigFilesRead(config_files_read) => {
                     viewer_config_watch::apply_config_files_read(client, *config_files_read);
@@ -4592,6 +4683,29 @@ fn run_attachment<B: Backend, W: Write>(
                             .should_show_system_notifications,
                     );
                     uplink.send_viewer_consent(viewer_consent);
+                    viewer_open_requests.update_viewer_access(
+                        uplink,
+                        client,
+                        current_connection_index,
+                        viewer_consent.can_server_act_on_viewer,
+                    );
+                }
+                Incoming::ViewerOpenFinished {
+                    connection_index,
+                    open_on_viewer_request_id,
+                    outcome,
+                    trust_failure_detail,
+                } => {
+                    viewer_open_request::post_trust_failure(
+                        client,
+                        trust_failure_detail.as_deref(),
+                    );
+                    if connection_index == current_connection_index {
+                        uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
+                            open_on_viewer_request_id,
+                            outcome,
+                        });
+                    }
                 }
                 // The pass ends with the refresh that paints the result.
                 Incoming::ImageOutputReady => {}
@@ -4603,6 +4717,9 @@ fn run_attachment<B: Backend, W: Write>(
             // link. The local input modes still on after that are the ones the
             // next Attach names.
             client.close_link_bound_input_modes();
+            // The session refused every open request of this connection when
+            // its client record went.
+            viewer_open_requests.drop_waiting_opens(client);
             let placement_preview_target = client.find_placement_preview_target();
             let painted_input_view = client.get_painted_input_view();
             let is_viewer_local_input_mode_on = client.find_viewer_local_input_mode().is_some();
@@ -4757,14 +4874,21 @@ fn run_attachment<B: Backend, W: Write>(
                 is_viewer_local_input_mode_on,
                 joined_session.attach_viewer_consent,
             );
-            uplink.send_viewer_consent(compute_viewer_consent_for_home(
+            let viewer_consent = compute_viewer_consent_for_home(
                 home,
                 &client.get_client_config().remote_servers,
                 client
                     .get_client_config()
                     .notifications
                     .should_show_system_notifications,
-            ));
+            );
+            uplink.send_viewer_consent(viewer_consent);
+            viewer_open_requests.update_viewer_access(
+                uplink,
+                client,
+                current_connection_index,
+                viewer_consent.can_server_act_on_viewer,
+            );
             let locally_measured_cell_size = terminal::read_local_cell_size();
             report_terminal_size_with_cell_size(
                 client,
@@ -4826,6 +4950,7 @@ fn run_attachment<B: Backend, W: Write>(
         }
         uplink.note_session_name(last_mouse_frame.as_ref());
         uplink.apply_download_answers(client);
+        viewer_open_requests.apply_viewer_open_answers(uplink, client);
         // The placement target and the local input mode are read after the
         // refresh. A waiting frame that the refresh paints can end a local
         // input mode.
@@ -4913,7 +5038,8 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::DownloadAttemptEnded(_)
         | Incoming::ForwardWorkerReport(_)
         | Incoming::ConfigFilesRead(_)
-        | Incoming::ImageOutputReady => 0,
+        | Incoming::ImageOutputReady
+        | Incoming::ViewerOpenFinished { .. } => 0,
     }
 }
 
@@ -6044,6 +6170,14 @@ fn run_without_link<B: Backend, W: Write>(
             Incoming::Frame { .. } | Incoming::Painted { .. } | Incoming::ImageChunk { .. } => {}
             // The next iteration starts with the refresh that paints the result.
             Incoming::ImageOutputReady => {}
+            // No link stands to carry an answer to the session; a scheme
+            // that could not be trusted still posts.
+            Incoming::ViewerOpenFinished {
+                trust_failure_detail,
+                ..
+            } => {
+                viewer_open_request::post_trust_failure(client, trust_failure_detail.as_deref());
+            }
             Incoming::PasteUpload(paste_upload_event) => {
                 uplink.handle_paste_upload_event(client, paste_upload_event);
             }
@@ -7242,7 +7376,7 @@ static TERMINATION_SIGNAL_ACTIONS: LazyLock<TerminationSignalActions> =
     LazyLock::new(|| TerminationSignalActions {
         should_run_default_action: Arc::new(AtomicBool::new(true)),
         received_termination_signal: Arc::new(AtomicI32::new(0)),
-        registered_signals: Mutex::new(Vec::new()),
+        registered_signals: std::sync::Mutex::new(Vec::new()),
     });
 
 /// The two actions of each termination signal on Linux and macOS: the first
@@ -7257,7 +7391,7 @@ struct TerminationSignalActions {
     /// [`take_received_termination_signal`] last ran, or `0`.
     received_termination_signal: Arc<AtomicI32>,
     /// The termination signals whose two actions are registered.
-    registered_signals: Mutex<Vec<libc::c_int>>,
+    registered_signals: std::sync::Mutex<Vec<libc::c_int>>,
 }
 
 #[cfg(unix)]

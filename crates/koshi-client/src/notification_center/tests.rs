@@ -27,6 +27,7 @@ use koshi_core::key::{
 use koshi_core::lock::LockMode;
 use koshi_core::mouse::{MouseKind, ScrollDirection};
 use koshi_core::notification::{NotificationQueueOwner, NotificationSeverity, NotificationSubject};
+use koshi_renderer::notification::{QuestionAnswer, QuestionKind};
 use koshi_renderer::snapshot::{NotificationButton, NotificationToast, Reconnecting};
 
 use super::*;
@@ -39,7 +40,10 @@ use crate::mouse::tests::{
 };
 use crate::tests::build_test_client;
 use crate::tests::{build_core_fired_action, build_input_read_stamp, TEST_VIEWPORT_SIZE};
-use crate::{LinkStatus, PaneMoveMode, PlacementInputAction, PlacementMode, PlacementModeLifetime};
+use crate::{
+    LinkStatus, PaneMoveMode, PlacementInputAction, PlacementMode, PlacementModeLifetime,
+    ViewerOpenAnswer,
+};
 
 /// A cell of the open center's body below its cards.
 const CENTER_BODY_CELL: Point = Point {
@@ -1991,7 +1995,7 @@ fn a_history_full_of_download_offers_keeps_them_and_drops_the_arrival() {
             SystemTime::UNIX_EPOCH,
         );
     }
-    assert!(client.has_room_for_download_question());
+    assert!(client.has_room_for_question());
     client.post_download_offer_notification(
         "desk sends a.pdf (1.5 kB) to your Downloads folder",
         TransferId::from_bytes([255; 32]),
@@ -2005,7 +2009,7 @@ fn a_history_full_of_download_offers_keeps_them_and_drops_the_arrival() {
         SystemTime::UNIX_EPOCH,
     );
 
-    assert!(!client.has_room_for_download_question());
+    assert!(!client.has_room_for_question());
     assert_eq!(
         list_test_download_offer_ids(&client),
         (0..=255)
@@ -2040,12 +2044,12 @@ fn a_shown_download_offer_toast_draws_the_download_answer_controls() {
     );
 
     assert_eq!(
-        client.get_notification_history().find_toast_download_id(),
-        Some(TransferId::from_bytes([1; 32]))
+        client.get_notification_history().find_toast_question_kind(),
+        Some(QuestionKind::Download)
     );
     assert_eq!(
         client.find_toast_control(),
-        Some(ToastControl::DownloadAnswer)
+        Some(ToastControl::QuestionAnswers(QuestionKind::Download))
     );
 }
 
@@ -2089,7 +2093,9 @@ fn a_left_press_on_the_toast_save_control_queues_save_and_removes_the_offer() {
     let (mut client, painted_mouse_frame, _) = build_download_offer_toast_client();
     let save_cell = find_region_cell(
         &painted_mouse_frame,
-        HitRegion::NotificationToastSaveDownload,
+        HitRegion::NotificationToastQuestionAnswer {
+            question_answer: QuestionAnswer::SaveDownload,
+        },
     );
 
     let press_answer = client
@@ -2108,7 +2114,9 @@ fn a_left_press_on_the_toast_decline_control_queues_decline_and_removes_the_offe
     let (mut client, painted_mouse_frame, _) = build_download_offer_toast_client();
     let decline_cell = find_region_cell(
         &painted_mouse_frame,
-        HitRegion::NotificationToastDeclineDownload,
+        HitRegion::NotificationToastQuestionAnswer {
+            question_answer: QuestionAnswer::DeclineDownload,
+        },
     );
 
     let press_answer = client.handle_notification_toast_mouse(
@@ -2129,7 +2137,9 @@ fn a_right_press_on_the_toast_save_control_answers_nothing() {
     let (mut client, painted_mouse_frame, _) = build_download_offer_toast_client();
     let save_cell = find_region_cell(
         &painted_mouse_frame,
-        HitRegion::NotificationToastSaveDownload,
+        HitRegion::NotificationToastQuestionAnswer {
+            question_answer: QuestionAnswer::SaveDownload,
+        },
     );
 
     let press_answer = client
@@ -2173,4 +2183,130 @@ pub(crate) fn list_test_download_offer_ids(client: &Client) -> Vec<TransferId> {
                 .find_entry_download_id(notification_entry.notification_id)
         })
         .collect()
+}
+
+/// The question text of the open request every open test here posts.
+const OPEN_REQUEST_QUESTION_TEXT: &str = "work asks to open zoommtg://join?id=1";
+
+/// Every open request an entry of `client` asks about, oldest entry first.
+fn list_test_open_request_ids(client: &Client) -> Vec<u64> {
+    client
+        .get_notification_history()
+        .list_merged_entries()
+        .filter_map(|notification_entry| match notification_entry.subject {
+            Some(NotificationSubject::OpenRequest {
+                open_on_viewer_request_id,
+                ..
+            }) => Some(open_on_viewer_request_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A client whose toast shows the open request `7`, offering `Always` when
+/// `can_trust_url_scheme`, and the frame that client paints with that
+/// toast slid fully in.
+fn build_open_request_toast_client(can_trust_url_scheme: bool) -> (Client, MouseFrame, Instant) {
+    let (mut client, mouse_frame) = build_sliding_center_client();
+    client.post_open_request_notification(
+        OPEN_REQUEST_QUESTION_TEXT,
+        7,
+        can_trust_url_scheme,
+        SystemTime::UNIX_EPOCH,
+    );
+    let start = Instant::now();
+    client.advance_notification_clocks(start, false, &|_| false);
+    client.advance_notification_clocks(
+        compute_instant_after_milliseconds(start, 1000),
+        false,
+        &|_| false,
+    );
+    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    (client, painted_mouse_frame, start)
+}
+
+#[test]
+fn a_shown_open_request_toast_draws_the_answers_its_question_offers() {
+    let (client, _, _) = build_open_request_toast_client(true);
+    assert_eq!(
+        client.find_toast_control(),
+        Some(ToastControl::QuestionAnswers(
+            QuestionKind::OpenOrTrustScheme
+        ))
+    );
+
+    let (client, _, _) = build_open_request_toast_client(false);
+    assert_eq!(
+        client.find_toast_control(),
+        Some(ToastControl::QuestionAnswers(QuestionKind::Open))
+    );
+}
+
+#[test]
+fn a_left_press_on_each_open_request_toast_answer_queues_it_and_removes_the_question() {
+    for (question_answer, viewer_open_answer) in [
+        (QuestionAnswer::Open, ViewerOpenAnswer::Open),
+        (QuestionAnswer::AlwaysOpen, ViewerOpenAnswer::AlwaysOpen),
+        (QuestionAnswer::DenyOpen, ViewerOpenAnswer::Deny),
+    ] {
+        let (mut client, painted_mouse_frame, _) = build_open_request_toast_client(true);
+        let answer_cell = find_region_cell(
+            &painted_mouse_frame,
+            HitRegion::NotificationToastQuestionAnswer { question_answer },
+        );
+
+        let press_answer = client.handle_notification_toast_mouse(
+            build_left_mouse_press(answer_cell),
+            &painted_mouse_frame,
+        );
+
+        assert_eq!(press_answer, Some(Vec::new()));
+        assert_eq!(
+            client.take_viewer_open_answers(),
+            vec![(7, viewer_open_answer)]
+        );
+        assert_eq!(list_test_open_request_ids(&client), Vec::<u64>::new());
+        assert_eq!(client.take_download_answers(), Vec::new());
+    }
+}
+
+#[test]
+fn enter_and_delete_typed_while_the_open_request_toast_shows_reach_the_pane_and_answer_nothing() {
+    let (mut client, _, start) = build_open_request_toast_client(true);
+
+    for named_key in [NamedKey::Enter, NamedKey::Delete] {
+        let key_chord = KeyChord::from_parts(BindingModifierFlags::NONE, Key::Named(named_key));
+        assert_eq!(
+            client.resolve_key(key_chord, build_input_read_stamp(start)),
+            KeyOutcome::PassThrough(key_chord)
+        );
+    }
+
+    assert_eq!(client.take_viewer_open_answers(), Vec::new());
+    assert_eq!(list_test_open_request_ids(&client), vec![7]);
+}
+
+#[test]
+fn a_left_press_on_always_on_an_open_request_card_queues_always_and_removes_the_question() {
+    let (mut client, mouse_frame) = build_center_client();
+    client.post_open_request_notification(
+        OPEN_REQUEST_QUESTION_TEXT,
+        7,
+        true,
+        SystemTime::UNIX_EPOCH,
+    );
+    open_center(&mut client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+
+    let press_answer = client.handle_notification_center_mouse(
+        build_left_mouse_press(Point { column: 66, row: 4 }),
+        &painted_mouse_frame,
+    );
+
+    assert_eq!(press_answer, Some(Vec::new()));
+    assert_eq!(
+        client.take_viewer_open_answers(),
+        vec![(7, ViewerOpenAnswer::AlwaysOpen)]
+    );
+    assert_eq!(list_test_open_request_ids(&client), Vec::<u64>::new());
 }

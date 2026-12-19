@@ -219,6 +219,7 @@ stay-in-pane-placement-mode-after-placement #false
 remote-reconnect #false
 remote-link-timeout-ms 45000
 max-frames-per-second 120
+open-url-schemes "zoommtg"
 pane {
     min-cols 3
     min-rows 2
@@ -368,6 +369,7 @@ update {
                     upload_cleanup_days: Some(Some(7)),
                 }),
                 remote_servers: None,
+                open_url_schemes: Some(vec!["zoommtg".to_string()]),
             },
             theme_name: Some("midnight".to_string()),
             parse_warnings: Vec::new(),

@@ -19,10 +19,14 @@
 /// Command-line grammar: root parser, root flags, subcommand tree.
 pub mod cli;
 
-/// The stand-in clipboard tools: koshi run as `pbcopy`, `xclip`, `xsel` or
-/// `wl-copy` inside a pane.
+/// The stand-in viewer and clipboard tools: koshi run as `xdg-open`, `open`,
+/// `pbcopy`, `xclip`, `xsel` or `wl-copy` inside a pane.
 #[cfg(unix)]
-pub mod clipboard_tool;
+pub mod viewer_tool;
+
+/// `koshi open`: check the targets and ask the pane's session to open them on
+/// the pane's receiving terminal.
+pub mod viewer_open;
 
 /// Local config path, explanation, validation, and migration commands.
 pub mod config_command;

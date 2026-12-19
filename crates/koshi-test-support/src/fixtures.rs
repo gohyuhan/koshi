@@ -16,7 +16,7 @@ use koshi_core::key::{
 use koshi_core::notification::{NotificationQueue, NotificationQueueOwner};
 use koshi_core::process::{ShellKind, SpawnSpec};
 use koshi_ipc::endpoint::{
-    compute_socket_address, resolve_clipboard_tool_directory_path, EndpointFile,
+    compute_socket_address, resolve_viewer_tool_directory_path, EndpointFile,
 };
 use koshi_ipc::handshake::{Handshake, Peer};
 use koshi_ipc::image_chunk::{build_image_chunk_frame_head, ImageChunkFrame};
@@ -230,12 +230,11 @@ pub fn build_test_runtime_directory() -> TempDir {
 /// # Panics
 ///
 /// Panics when the folder or the file cannot be written.
-pub fn write_clipboard_tool_directory(runtime_directory: &Path, session_id: SessionId) -> PathBuf {
-    let clipboard_tool_directory =
-        resolve_clipboard_tool_directory_path(runtime_directory, session_id);
-    std::fs::create_dir(&clipboard_tool_directory).expect("the folder is made");
-    std::fs::write(clipboard_tool_directory.join("xclip"), b"").expect("the stand-in is written");
-    clipboard_tool_directory
+pub fn write_viewer_tool_directory(runtime_directory: &Path, session_id: SessionId) -> PathBuf {
+    let viewer_tool_directory = resolve_viewer_tool_directory_path(runtime_directory, session_id);
+    std::fs::create_dir(&viewer_tool_directory).expect("the folder is made");
+    std::fs::write(viewer_tool_directory.join("xclip"), b"").expect("the stand-in is written");
+    viewer_tool_directory
 }
 
 /// Write a program named `program_stem` into `program_directory` that adds

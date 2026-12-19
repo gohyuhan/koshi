@@ -663,7 +663,7 @@ fn an_offer_that_arrives_while_256_questions_wait_is_declined_and_asks_nothing()
         test_pane_download.take_sent_request_kinds(),
         vec![build_decline_request_kind(Some(
             TransferFailure::ReceiverStopped {
-                error_detail: "256 download questions wait in this terminal".to_string(),
+                error_detail: "256 questions wait in this terminal".to_string(),
             }
         ))]
     );

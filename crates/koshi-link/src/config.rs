@@ -35,9 +35,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::{Arc, Mutex, PoisonError};
 
-#[cfg(unix)]
-use koshi_config::app_config::parse_app_config;
-use koshi_config::app_config::AppConfigFile;
+use koshi_config::app_config::{parse_app_config, AppConfigFile};
 use koshi_config::error::ConfigError;
 use koshi_config::keybinding::{parse_keybindings, KeybindingParseError};
 use koshi_config::layer::{
@@ -52,6 +50,8 @@ use koshi_layout::template::ProfileTemplate;
 use koshi_observability::logging::{LogFileOwner, LoggingParameters};
 #[cfg(unix)]
 use koshi_runtime::ipc_server::{OtherUsers, OtherUsersSetting};
+
+use crate::error::CliError;
 
 #[cfg(test)]
 mod tests;
@@ -942,4 +942,231 @@ fn is_plain_file_name(file_name: &str) -> bool {
         .file_name()
         .and_then(|file_name_component| file_name_component.to_str())
         == Some(file_name)
+}
+
+/// The path a migration writes `config_path` through: the link target for a
+/// symbolic link, and `config_path` itself otherwise. `Ok(None)` when nothing
+/// is at `config_path`. `read <path>: <error>` when the path cannot be
+/// inspected or a link cannot be followed, and
+/// `read <path>: expected a regular file` when the path, or the link target,
+/// is not a regular file.
+pub fn resolve_config_write_path(config_path: &Path) -> Result<Option<PathBuf>, String> {
+    let link_metadata = match fs::symlink_metadata(config_path) {
+        Ok(link_metadata) => link_metadata,
+        Err(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(io_error) => return Err(format!("read {}: {io_error}", config_path.display())),
+    };
+    let (config_file_metadata, config_write_path) = if link_metadata.file_type().is_symlink() {
+        let config_write_path = fs::canonicalize(config_path)
+            .map_err(|io_error| format!("read {}: {io_error}", config_path.display()))?;
+        let config_file_metadata = fs::metadata(config_path)
+            .map_err(|io_error| format!("read {}: {io_error}", config_path.display()))?;
+        (config_file_metadata, config_write_path)
+    } else {
+        (link_metadata, config_path.to_path_buf())
+    };
+    if !config_file_metadata.is_file() {
+        return Err(format!(
+            "read {}: expected a regular file",
+            config_path.display()
+        ));
+    }
+    Ok(Some(config_write_path))
+}
+
+/// Opens `<config_directory>/.migration.lock`, creating it with mode `0600` on
+/// Unix, and takes its exclusive lock. A config migration and
+/// [`add_open_url_scheme_to_config`] each hold it while they write. `Ok(None)` when `config_directory`
+/// does not exist.
+///
+/// # Errors
+/// Returns [`CliError::Config`] with `<directory> is not a directory`,
+/// `read <directory>: <error>`, `open <lock path>: <error>`, or
+/// `lock <lock path>: <error>`.
+pub fn take_config_write_lock(config_directory: &Path) -> Result<Option<fs::File>, CliError> {
+    match fs::metadata(config_directory) {
+        Ok(directory_metadata) if directory_metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(CliError::Config {
+                detail: format!("{} is not a directory", config_directory.display()),
+            });
+        }
+        Err(read_error) if read_error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(read_error) => {
+            return Err(CliError::Config {
+                detail: format!("read {}: {read_error}", config_directory.display()),
+            });
+        }
+    }
+    let migration_lock_path = config_directory.join(".migration.lock");
+    let mut migration_lock_options = fs::File::options();
+    migration_lock_options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        migration_lock_options.mode(0o600);
+    }
+    let migration_lock_file =
+        migration_lock_options
+            .open(&migration_lock_path)
+            .map_err(|open_error| CliError::Config {
+                detail: format!("open {}: {open_error}", migration_lock_path.display()),
+            })?;
+    migration_lock_file
+        .lock()
+        .map_err(|lock_error| CliError::Config {
+            detail: format!("lock {}: {lock_error}", migration_lock_path.display()),
+        })?;
+    Ok(Some(migration_lock_file))
+}
+
+/// Add `url_scheme`, a lower-case URL scheme other than `file`, to the
+/// `open-url-schemes` line of the `koshi.kdl` in `config_directory`, while
+/// it holds the config write lock ([`take_config_write_lock`]):
+///
+/// 1. A missing folder is created, and a missing file is written as
+///    `version <schema>` and `open-url-schemes "<scheme>"`.
+/// 2. A file with no `open-url-schemes` line gains that line at its end.
+/// 3. A line that lacks the scheme gains ` "<scheme>"` after its last
+///    argument. Every other byte of the file stays.
+/// 4. A line that holds the scheme leaves the file as it is.
+///
+/// The file is replaced atomically, through a symbolic link's target
+/// ([`resolve_config_write_path`]).
+///
+/// # Errors
+/// [`CliError::Config`] with `create <folder>: <error>`,
+/// `read <path>: <error>`, `<path> is not KDL; add open-url-schemes by hand`,
+/// `<path> is invalid: <error>`, `<path> does not list <scheme>`,
+/// `write <path>: <error>`, or the lock's error.
+pub fn add_open_url_scheme_to_config(
+    config_directory: &Path,
+    url_scheme: &str,
+) -> Result<(), CliError> {
+    fs::create_dir_all(config_directory).map_err(|create_error| CliError::Config {
+        detail: format!("create {}: {create_error}", config_directory.display()),
+    })?;
+    let Some(_config_write_lock) = take_config_write_lock(config_directory)? else {
+        return Err(CliError::Config {
+            detail: format!("create {}: the folder is gone", config_directory.display()),
+        });
+    };
+    let config_path = config_directory.join(APP_CONFIG_FILE_NAME);
+    let config_write_path =
+        resolve_config_write_path(&config_path).map_err(|detail| CliError::Config { detail })?;
+    let (config_write_path, updated_config_text, is_changed) = match config_write_path {
+        None => (
+            config_path,
+            format!(
+                "version {}\nopen-url-schemes \"{url_scheme}\"\n",
+                koshi_config::types::SCHEMA_VERSION
+            ),
+            true,
+        ),
+        Some(config_write_path) => {
+            let config_text =
+                fs::read_to_string(&config_write_path).map_err(|read_error| CliError::Config {
+                    detail: format!("read {}: {read_error}", config_write_path.display()),
+                })?;
+            match add_open_url_scheme_to_config_text(&config_text, url_scheme) {
+                Ok(Some(updated_config_text)) => (config_write_path, updated_config_text, true),
+                Ok(None) => (config_write_path, config_text, false),
+                Err(()) => {
+                    return Err(CliError::Config {
+                        detail: format!(
+                            "{} is not KDL; add open-url-schemes by hand",
+                            config_write_path.display()
+                        ),
+                    })
+                }
+            }
+        }
+    };
+    let app_config_file =
+        parse_app_config(&config_write_path, &updated_config_text).map_err(|parse_error| {
+            CliError::Config {
+                detail: format!("{} is invalid: {parse_error}", config_write_path.display()),
+            }
+        })?;
+    if !app_config_file
+        .layer
+        .open_url_schemes
+        .as_deref()
+        .is_some_and(|schemes| {
+            schemes
+                .iter()
+                .any(|scheme| scheme.eq_ignore_ascii_case(url_scheme))
+        })
+    {
+        return Err(CliError::Config {
+            detail: format!(
+                "{} does not list open-url-schemes {url_scheme}",
+                config_write_path.display()
+            ),
+        });
+    }
+    if !is_changed {
+        return Ok(());
+    }
+    koshi_storage::atomic::write_atomic(&config_write_path, updated_config_text.as_bytes()).map_err(
+        |write_error| CliError::Config {
+            detail: format!("write {}: {write_error}", config_write_path.display()),
+        },
+    )
+}
+
+/// `config_text` with `url_scheme` added to its first top-level
+/// `open-url-schemes` line, or with `open-url-schemes "<scheme>"` as a new last
+/// line when it has none. `Ok(None)` when the line already names the scheme,
+/// in any case. Every other byte stays.
+///
+/// Example: `version 2\nopen-url-schemes "vscode" // apps\n` and `zoommtg` give
+/// `version 2\nopen-url-schemes "vscode" "zoommtg" // apps\n`.
+///
+/// # Errors
+/// `Err(())` for a text that is not KDL.
+fn add_open_url_scheme_to_config_text(
+    config_text: &str,
+    url_scheme: &str,
+) -> Result<Option<String>, ()> {
+    let config_document: kdl::KdlDocument = config_text.parse().map_err(|_| ())?;
+    let added_argument_text = format!(" \"{url_scheme}\"");
+    let Some(schemes_node) = config_document
+        .nodes()
+        .iter()
+        .find(|config_node| config_node.name().value() == "open-url-schemes")
+    else {
+        let line_break = if config_text.is_empty() || config_text.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        return Ok(Some(format!(
+            "{config_text}{line_break}open-url-schemes{added_argument_text}\n"
+        )));
+    };
+    let has_url_scheme = schemes_node.entries().iter().any(|scheme_entry| {
+        scheme_entry.name().is_none()
+            && scheme_entry
+                .value()
+                .as_string()
+                .is_some_and(|scheme_text| scheme_text.eq_ignore_ascii_case(url_scheme))
+    });
+    if has_url_scheme {
+        return Ok(None);
+    }
+    let last_span = schemes_node.entries().last().map_or_else(
+        || schemes_node.name().span(),
+        |scheme_entry| scheme_entry.span(),
+    );
+    let insert_offset = last_span.offset() + last_span.len();
+    let mut updated_config_text = config_text.to_string();
+    updated_config_text.insert_str(insert_offset, &added_argument_text);
+    Ok(Some(updated_config_text))
 }

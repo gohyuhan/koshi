@@ -69,10 +69,14 @@ use koshi_core::ids::{PaneId, SessionId};
 use koshi_core::notification::NotificationSeverity;
 use koshi_core::process::{ExitStatus, KillPolicy, PtySize};
 #[cfg(unix)]
-use koshi_host::clipboard_tool::refresh_clipboard_tool_directory;
+use koshi_host::viewer_tools::refresh_viewer_tool_directory;
 use koshi_ipc::endpoint::{
-    resolve_clipboard_tool_directory_path, resolve_resume_file_path, wait_for_update_lock_release,
+    remove_viewer_tool_directories, resolve_resume_file_path, wait_for_update_lock_release,
     RESTART_WINDOW_DURATION,
+};
+#[cfg(unix)]
+use koshi_ipc::endpoint::{
+    resolve_legacy_clipboard_tool_directory_path, resolve_viewer_tool_directory_path,
 };
 use koshi_ipc::error::IpcError;
 use koshi_ipc::protocol::ConnectionToken;
@@ -314,9 +318,9 @@ enum ServeOutcome {
 /// previous image left, and deletes the resume file. A session that moved to a
 /// new image ends nothing.
 ///
-/// On Linux and macOS, while `pane-clipboard-writes` allows writes, the
-/// session fills its folder of stand-in clipboard tools before its first pane
-/// starts: one link to the koshi program for each clipboard tool installed on
+/// On Linux and macOS, the session fills its folder of stand-in viewer tools
+/// before its first pane starts: one link to the koshi program for each
+/// viewer tool, and for each clipboard tool installed on
 /// this process's `PATH`. A session that ends in this process removes that
 /// folder, in each case listed above and on a resume run whose program path
 /// cannot be resolved. A session that moved to a new image keeps it.
@@ -325,7 +329,7 @@ enum ServeOutcome {
 /// until the socket stops, the session holds a shared `flock` on each folder
 /// that holds one of its runtime files, and every hour sets the access time of
 /// its endpoint file, program file, socket file, and folder of stand-in
-/// clipboard tools with every link in it, to 30 days after the clock. A swap
+/// viewer tools with every link in it, to 30 days after the clock. A swap
 /// that does not happen sets them again, with the socket the session serves
 /// after it.
 ///
@@ -451,7 +455,7 @@ pub fn run_session_server(
                     Arc::clone(&pty_sink),
                 );
                 let _ = std::fs::remove_file(resume_file_path);
-                remove_session_clipboard_tools(runtime_directory, session_id);
+                remove_session_viewer_tools(runtime_directory, session_id);
             }
             return Err(program_path_error.into());
         }
@@ -469,10 +473,12 @@ pub fn run_session_server(
         supervisor_token: supervisor_token.cloned(),
         supervisor_process_id,
     };
-    // The stand-in clipboard tools are in place before the first pane starts.
+    // The stand-in viewer tools are in place before the first pane starts.
     #[cfg(unix)]
-    refresh_session_clipboard_tools(
-        &resolve_clipboard_tool_directory_path(runtime_directory, session_id),
+    migrate_legacy_clipboard_tool_directory(runtime_directory, session_id);
+    #[cfg(unix)]
+    refresh_session_viewer_tools(
+        &resolve_viewer_tool_directory_path(runtime_directory, session_id),
         session_start.executable_watch.get_executable_path(),
         app_config_layer.as_ref(),
     );
@@ -513,7 +519,7 @@ pub fn run_session_server(
     let (mut session_server, pty_owner, mut ipc_server) = match started_session {
         Ok(started_session) => started_session,
         Err(start_error) => {
-            remove_session_clipboard_tools(runtime_directory, session_id);
+            remove_session_viewer_tools(runtime_directory, session_id);
             return Err(start_error);
         }
     };
@@ -571,7 +577,7 @@ pub fn run_session_server(
                     tracing::error!(
                         "the session could neither swap nor be put back; every pane is ended"
                     );
-                    remove_session_clipboard_tools(runtime_directory, session_id);
+                    remove_session_viewer_tools(runtime_directory, session_id);
                     return Err(swap_error);
                 }
             },
@@ -589,21 +595,44 @@ pub fn run_session_server(
     ipc_server.shutdown();
     session_server.shutdown();
     end_every_pane(&pty_owner);
-    remove_session_clipboard_tools(runtime_directory, session_id);
+    remove_session_viewer_tools(runtime_directory, session_id);
     Ok(())
 }
 
-/// Make the folder of stand-in clipboard tools at `clipboard_tool_directory`
-/// hold one link to `program_path` for each clipboard tool installed on this
-/// process's `PATH`, as [`refresh_clipboard_tool_directory`] states, while
+/// Turn the folder `session-<uuid>.clipboard-tools` into the folder
+/// `session-<uuid>.viewer-tools`, then put a symbolic link named
+/// `session-<uuid>.clipboard-tools` beside it that points to the viewer tool
+/// folder.
+#[cfg(unix)]
+fn migrate_legacy_clipboard_tool_directory(runtime_directory: &Path, session_id: SessionId) {
+    let viewer_tool_directory = resolve_viewer_tool_directory_path(runtime_directory, session_id);
+    let legacy_clipboard_tool_directory =
+        resolve_legacy_clipboard_tool_directory_path(runtime_directory, session_id);
+    match std::fs::symlink_metadata(&legacy_clipboard_tool_directory) {
+        Ok(legacy_metadata) if legacy_metadata.is_dir() => {
+            if !viewer_tool_directory.exists() {
+                let _ = std::fs::rename(&legacy_clipboard_tool_directory, &viewer_tool_directory);
+            }
+            let _ = std::fs::remove_dir_all(&legacy_clipboard_tool_directory);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(&legacy_clipboard_tool_directory);
+        }
+        Err(_) => {}
+    }
+    let _ = std::os::unix::fs::symlink(&viewer_tool_directory, &legacy_clipboard_tool_directory);
+}
+
+/// Make the folder of stand-in viewer tools at `viewer_tool_directory` hold
+/// one link to `program_path` for each stand-in tool, as
+/// [`refresh_viewer_tool_directory`] states. Clipboard tools hold a link while
 /// `pane-clipboard-writes` in `app_config` allows writes.
 ///
-/// While it does not allow writes, nothing changes: a folder already there
-/// stays as it is. A failure is logged at warn level, and the session runs
-/// with the links that were made before it.
+/// A failure is logged at warn level, and the session runs with the links that
+/// were made before it.
 #[cfg(unix)]
-fn refresh_session_clipboard_tools(
-    clipboard_tool_directory: &Path,
+fn refresh_session_viewer_tools(
+    viewer_tool_directory: &Path,
     program_path: &Path,
     app_config: Option<&PartialKoshiConfig>,
 ) {
@@ -611,18 +640,13 @@ fn refresh_session_clipboard_tools(
         ServerConfig::default(),
         app_config.cloned().into_iter().collect(),
     );
-    if !server_config.pane_clipboard_writes.should_allow_writes {
-        return;
-    }
-    if let Err(refresh_error) = refresh_clipboard_tool_directory(
-        clipboard_tool_directory,
+    if let Err(refresh_error) = refresh_viewer_tool_directory(
+        viewer_tool_directory,
         program_path,
         std::env::var_os("PATH").as_deref(),
+        server_config.pane_clipboard_writes.should_allow_writes,
     ) {
-        tracing::warn!(
-            %refresh_error,
-            "the stand-in clipboard tools could not be set up"
-        );
+        tracing::warn!(%refresh_error, "the stand-in viewer tools could not be set up");
     }
 }
 
@@ -635,10 +659,10 @@ struct SessionConfigFiles {
     /// The warnings of the last read, with the texts of the watches that
     /// could not be placed.
     last_config_warnings: Vec<String>,
-    /// The folder of stand-in clipboard tools of the session.
+    /// The folder of stand-in viewer tools of the session.
     #[cfg(unix)]
-    clipboard_tool_directory: PathBuf,
-    /// The program file the stand-in clipboard tools link to.
+    viewer_tool_directory: PathBuf,
+    /// The program file the stand-in viewer and clipboard tools link to.
     #[cfg(unix)]
     program_path: PathBuf,
     /// The session's event loop.
@@ -654,8 +678,8 @@ impl WatchedConfigFiles for SessionConfigFiles {
     /// warnings and `watch_failure_texts` included, goes to the event loop
     /// as one [`RuntimeEvent::AppConfigFileRead`] that carries the warnings
     /// the last read did not give. On Unix, a file that parsed first
-    /// refreshes the stand-in clipboard tools
-    /// ([`refresh_session_clipboard_tools`]).
+    /// refreshes the stand-in viewer tools
+    /// ([`refresh_session_viewer_tools`]).
     fn reload_config_files(&mut self, watch_failure_texts: Vec<String>) -> bool {
         let (app_config_reading, _, mut config_warnings) =
             load_app_config_file(Some(&self.config_directory)).into_app_config_reading();
@@ -669,8 +693,8 @@ impl WatchedConfigFiles for SessionConfigFiles {
             list_new_config_warnings(&self.last_config_warnings, &config_warnings);
         #[cfg(unix)]
         if let ConfigFileReading::Parsed(app_config_layer) = &app_config_reading {
-            refresh_session_clipboard_tools(
-                &self.clipboard_tool_directory,
+            refresh_session_viewer_tools(
+                &self.viewer_tool_directory,
                 &self.program_path,
                 Some(app_config_layer),
             );
@@ -709,7 +733,7 @@ fn start_session_config_watch(
         last_app_config_reading: startup_app_config_reading,
         last_config_warnings: startup_config_warnings,
         #[cfg(unix)]
-        clipboard_tool_directory: resolve_clipboard_tool_directory_path(
+        viewer_tool_directory: resolve_viewer_tool_directory_path(
             &session_start.runtime_directory,
             session_start.session_id,
         ),
@@ -731,8 +755,8 @@ fn start_session_config_watch(
 
 /// Start the keeper of the runtime files of `session_start`'s session, as
 /// [`RuntimeFileKeeper::start`] states: its endpoint file, its program file,
-/// the socket file `ipc_server` serves on, and its folder of stand-in
-/// clipboard tools with every link in it.
+/// the socket file `ipc_server` serves on, and its folder of stand-in viewer
+/// tools with every link in it.
 #[cfg(unix)]
 fn start_session_file_keeper(
     session_start: &SessionStart,
@@ -744,18 +768,16 @@ fn start_session_file_keeper(
         EndpointFile::resolve_endpoint_file_path(runtime_directory, session_id),
         ServerProgramFile::resolve_session_program_file_path(runtime_directory, session_id),
         PathBuf::from(ipc_server.get_socket_address()),
-        resolve_clipboard_tool_directory_path(runtime_directory, session_id),
+        resolve_viewer_tool_directory_path(runtime_directory, session_id),
     ])
 }
 
-/// Remove the folder of stand-in clipboard tools of the session `session_id`
-/// in `runtime_directory`, with every link in it. A folder that is not there,
-/// or that cannot be removed, stays as it is.
-fn remove_session_clipboard_tools(runtime_directory: &Path, session_id: SessionId) {
-    let _ = std::fs::remove_dir_all(resolve_clipboard_tool_directory_path(
-        runtime_directory,
-        session_id,
-    ));
+/// Remove the folder of stand-in viewer tools of the session `session_id` in
+/// `runtime_directory`, with every link in it, and its old-name link
+/// `session-<uuid>.clipboard-tools`. A folder or link that is not there, or
+/// that cannot be removed, stays as it is.
+fn remove_session_viewer_tools(runtime_directory: &Path, session_id: SessionId) {
+    remove_viewer_tool_directories(runtime_directory, session_id);
 }
 
 /// Seed the one session this process serves, from `loaded_profile`.

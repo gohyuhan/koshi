@@ -6688,7 +6688,7 @@ fn new_pane_without_command_spawns_the_default_shell() {
         Some(client_id),
         new_pane_id,
         koshi_paths::resolve_runtime_directory().as_deref(),
-        false,
+        std::env::var_os("BROWSER").as_deref(),
     );
     assert_eq!(
         fake_pty_backend.get_spawn_spec(new_pane_id).unwrap(),
@@ -6731,7 +6731,7 @@ fn new_pane_with_command_spawns_that_command() {
         Some(client_id),
         new_pane_id,
         koshi_paths::resolve_runtime_directory().as_deref(),
-        false,
+        std::env::var_os("BROWSER").as_deref(),
     );
     assert_eq!(
         fake_pty_backend.get_spawn_spec(new_pane_id).unwrap(),
@@ -13268,7 +13268,7 @@ fn new_tab_root_pane_carries_the_in_session_identity_env() {
         Some(client_id),
         new_pane_id,
         koshi_paths::resolve_runtime_directory().as_deref(),
-        false,
+        std::env::var_os("BROWSER").as_deref(),
     );
     assert_eq!(
         fake_pty_backend.get_spawn_spec(new_pane_id).unwrap(),

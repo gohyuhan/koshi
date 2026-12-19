@@ -3853,6 +3853,7 @@ fn viewer_open_refusal_reasons_all_survive_a_round_trip() {
         ViewerOpenRefusal::ReceivingTerminalDisconnected,
         ViewerOpenRefusal::Denied,
         ViewerOpenRefusal::MissingOpener,
+        ViewerOpenRefusal::OpenFailed,
         ViewerOpenRefusal::WrongTargetKind,
         ViewerOpenRefusal::SessionFolderUnavailable,
         ViewerOpenRefusal::ForwardUnavailable,
@@ -4288,4 +4289,22 @@ fn malformed_and_unknown_new_requests_and_events_are_refused_or_unknown() {
             "{malformed_outcome}"
         );
     }
+}
+
+#[test]
+fn find_url_scheme_reads_a_scheme_of_two_or_more_characters() {
+    assert_eq!(find_url_scheme("https://example.com"), Some("https"));
+    assert_eq!(find_url_scheme("zoommtg://join?id=1"), Some("zoommtg"));
+    assert_eq!(find_url_scheme("svn+ssh://host/repo"), Some("svn+ssh"));
+    assert_eq!(find_url_scheme("mailto:user@example.com"), Some("mailto"));
+}
+
+#[test]
+fn find_url_scheme_finds_none_in_a_path_or_a_malformed_scheme() {
+    assert_eq!(find_url_scheme("C:\\Windows\\System32\\cmd.exe"), None);
+    assert_eq!(find_url_scheme("report.pdf"), None);
+    assert_eq!(find_url_scheme("/home/user/report.pdf"), None);
+    assert_eq!(find_url_scheme("1http://host"), None);
+    assert_eq!(find_url_scheme("ht tp://host"), None);
+    assert_eq!(find_url_scheme(":rest"), None);
 }

@@ -276,3 +276,51 @@ fn sanitizing_to_a_byte_count_removes_refused_characters_and_cuts_at_a_character
         "a".repeat(4096)
     );
 }
+
+#[test]
+fn is_url_scheme_takes_a_letter_then_scheme_characters() {
+    assert!(is_url_scheme("zoommtg"));
+    assert!(is_url_scheme("svn+ssh"));
+    assert!(is_url_scheme("x-apple.systempreferences"));
+    assert!(!is_url_scheme("C"));
+    assert!(!is_url_scheme("1http"));
+    assert!(!is_url_scheme("ht tp"));
+    assert!(!is_url_scheme(""));
+}
+
+#[test]
+fn decode_percent_escapes_decodes_utf8_and_refuses_a_broken_escape() {
+    assert_eq!(
+        decode_percent_escapes("/home/user/my%20notes.md"),
+        Some("/home/user/my notes.md".to_string())
+    );
+    assert_eq!(decode_percent_escapes("%E6%97%A5"), Some("日".to_string()));
+    assert_eq!(decode_percent_escapes("%2"), None);
+    assert_eq!(decode_percent_escapes("%zz"), None);
+    assert_eq!(decode_percent_escapes("%ff"), None);
+}
+
+#[test]
+fn parse_file_url_splits_the_host_and_decodes_the_path() {
+    assert_eq!(
+        parse_file_url("file://desk/home/user/my%20notes.md"),
+        Some(("desk", "/home/user/my notes.md".to_string()))
+    );
+    assert_eq!(
+        parse_file_url("file:///C:/Users/x"),
+        Some(("", "/C:/Users/x".to_string()))
+    );
+    assert_eq!(parse_file_url("file://desk"), None);
+    assert_eq!(parse_file_url("https://desk/x"), None);
+    assert_eq!(parse_file_url("file:///bad%2"), None);
+    assert_eq!(
+        parse_file_url("FILE://desk/home/user/my%20notes.md"),
+        Some(("desk", "/home/user/my notes.md".to_string()))
+    );
+    assert_eq!(
+        parse_file_url("file://desk/home/user/report.pdf?download=1#page=2"),
+        Some(("desk", "/home/user/report.pdf".to_string()))
+    );
+    assert_eq!(parse_file_url("file://desk?query/home/user"), None);
+    assert_eq!(parse_file_url("file://desk#fragment/home/user"), None);
+}

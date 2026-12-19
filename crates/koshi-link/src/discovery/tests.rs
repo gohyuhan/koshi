@@ -17,7 +17,7 @@ use koshi_ipc::protocol::{ConnectionToken, IpcRequest, IpcRequestKind, IpcResult
 use koshi_ipc::transport::Listener;
 use koshi_test_support::fixtures::{
     build_restarting_refusal, build_test_runtime_directory, close_connection_after_peer_hangs_up,
-    send_ipc_reply, spawn_session_replacing_its_image, write_clipboard_tool_directory,
+    send_ipc_reply, spawn_session_replacing_its_image, write_viewer_tool_directory,
     NO_SUCH_PROCESS_ID,
 };
 
@@ -1310,7 +1310,7 @@ fn a_session_that_is_gone_loses_its_folder_of_stand_in_clipboard_tools() {
         koshi_ipc::endpoint::compute_socket_address(runtime_directory.path(), session_id),
     );
     let clipboard_tool_directory =
-        write_clipboard_tool_directory(runtime_directory.path(), session_id);
+        write_viewer_tool_directory(runtime_directory.path(), session_id);
 
     let discovery = fetch_all_session_overviews(runtime_directory.path(), None);
 
@@ -1327,6 +1327,32 @@ fn a_session_that_is_gone_loses_its_folder_of_stand_in_clipboard_tools() {
 }
 
 #[test]
+fn a_session_that_is_gone_loses_its_old_clipboard_tool_folder() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    write_endpoint_file(
+        runtime_directory.path(),
+        session_id,
+        koshi_ipc::endpoint::compute_socket_address(runtime_directory.path(), session_id),
+    );
+    let legacy_tool_directory = koshi_ipc::endpoint::resolve_legacy_clipboard_tool_directory_path(
+        runtime_directory.path(),
+        session_id,
+    );
+    std::fs::create_dir_all(&legacy_tool_directory).expect("the old clipboard tool folder");
+    std::fs::write(legacy_tool_directory.join("xclip"), b"tool")
+        .expect("a tool in the old clipboard tool folder");
+
+    let discovery = fetch_all_session_overviews(runtime_directory.path(), None);
+
+    assert_eq!(discovery.sessions, Vec::new());
+    assert!(
+        !legacy_tool_directory.exists(),
+        "the old clipboard tool folder of a session that is gone is removed"
+    );
+}
+
+#[test]
 fn a_session_restarting_keeps_its_folder_of_stand_in_clipboard_tools() {
     // The resume file was written just now, and the endpoint file names a
     // socket nothing listens on.
@@ -1339,7 +1365,7 @@ fn a_session_restarting_keeps_its_folder_of_stand_in_clipboard_tools() {
     );
     write_aged_resume_file(runtime_directory.path(), session_id, Duration::ZERO);
     let clipboard_tool_directory =
-        write_clipboard_tool_directory(runtime_directory.path(), session_id);
+        write_viewer_tool_directory(runtime_directory.path(), session_id);
 
     let discovery = fetch_all_session_overviews(runtime_directory.path(), None);
 

@@ -24,7 +24,8 @@ use koshi_storage::{atomic::write_atomic, error::StorageError};
 use crate::cli::{CliCommand, ConfigCommand};
 use koshi_link::config::{
     build_loaded_app_config, load_app_config_file, load_app_config_file_for_migration,
-    load_profile_file, AppConfigOutcome, LoadedAppConfig, LoadedProfile,
+    load_profile_file, resolve_config_write_path, take_config_write_lock, AppConfigOutcome,
+    LoadedAppConfig, LoadedProfile,
 };
 use koshi_link::error::CliError;
 
@@ -251,6 +252,13 @@ const CONFIG_FIELD_HELP: &[ConfigFieldHelp] = &[
         "koshi.kdl",
         "#true",
         "Send native image output (Kitty, iTerm2, or Sixel) to this terminal.",
+    ),
+    build_config_field_help(
+        "koshi.open-url-schemes",
+        "koshi.kdl",
+        "none",
+        "URL schemes beyond http and https that an open request from a pane opens with no \
+         question, such as \"zoommtg\". [Always] on an open question adds its scheme.",
     ),
     build_config_field_help(
         "koshi.reduced-motion",
@@ -831,13 +839,13 @@ fn run_config_command_in_directory(
 ///
 /// A `config_directory` that does not exist gives the one report line
 /// `no config files found in <directory>` and no file. A lock that cannot be
-/// taken, as [`take_migration_lock`] states, gives its error and the source
+/// taken, as [`take_config_write_lock`] states, gives its error and the source
 /// file of every migration in `earlier_config_migrations`.
 fn migrate_config_directory_with_lock(
     config_directory: &Path,
     earlier_config_migrations: Vec<ConfigFileMigration>,
 ) -> ConfigMigrationReport {
-    match take_migration_lock(config_directory) {
+    match take_config_write_lock(config_directory) {
         // `_migration_lock_file` holds the lock until the migration returns.
         Ok(Some(_migration_lock_file)) => migrate_config_directory_with(
             config_directory,
@@ -857,57 +865,6 @@ fn migrate_config_directory_with_lock(
             config_files: list_source_config_files(earlier_config_migrations),
         },
     }
-}
-
-/// Opens `<config_directory>/.migration.lock`, creating it with mode `0600` on
-/// Unix, and takes its exclusive lock. `Ok(None)` when `config_directory`
-/// does not exist.
-///
-/// # Errors
-/// Returns [`CliError::Config`] with `<directory> is not a directory`,
-/// `read <directory>: <error>`, `open <lock path>: <error>`, or
-/// `lock <lock path>: <error>`.
-fn take_migration_lock(config_directory: &Path) -> Result<Option<fs::File>, CliError> {
-    match fs::metadata(config_directory) {
-        Ok(directory_metadata) if directory_metadata.is_dir() => {}
-        Ok(_) => {
-            return Err(CliError::Config {
-                detail: format!("{} is not a directory", config_directory.display()),
-            });
-        }
-        Err(read_error) if read_error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(read_error) => {
-            return Err(CliError::Config {
-                detail: format!("read {}: {read_error}", config_directory.display()),
-            });
-        }
-    }
-    let migration_lock_path = config_directory.join(".migration.lock");
-    let mut migration_lock_options = fs::File::options();
-    migration_lock_options
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        migration_lock_options.mode(0o600);
-    }
-    let migration_lock_file =
-        migration_lock_options
-            .open(&migration_lock_path)
-            .map_err(|open_error| CliError::Config {
-                detail: format!("open {}: {open_error}", migration_lock_path.display()),
-            })?;
-    migration_lock_file
-        .lock()
-        .map_err(|lock_error| CliError::Config {
-            detail: format!("lock {}: {lock_error}", migration_lock_path.display()),
-        })?;
-    Ok(Some(migration_lock_file))
 }
 
 fn explain_config_key(config_key: &str) -> Result<String, CliError> {
@@ -1267,36 +1224,6 @@ fn validate_app_config_outcome(
         config_path,
         app_config_result,
     )))
-}
-
-/// The path a migration writes `config_path` through: the link target for a
-/// symbolic link, and `config_path` itself otherwise. `Ok(None)` when nothing
-/// is at `config_path`. `read <path>: <error>` when the path cannot be
-/// inspected or a link cannot be followed, and
-/// `read <path>: expected a regular file` when the path, or the link target,
-/// is not a regular file.
-fn resolve_config_write_path(config_path: &Path) -> Result<Option<PathBuf>, String> {
-    let link_metadata = match fs::symlink_metadata(config_path) {
-        Ok(link_metadata) => link_metadata,
-        Err(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(io_error) => return Err(format!("read {}: {io_error}", config_path.display())),
-    };
-    let (config_file_metadata, config_write_path) = if link_metadata.file_type().is_symlink() {
-        let config_write_path = fs::canonicalize(config_path)
-            .map_err(|io_error| format!("read {}: {io_error}", config_path.display()))?;
-        let config_file_metadata = fs::metadata(config_path)
-            .map_err(|io_error| format!("read {}: {io_error}", config_path.display()))?;
-        (config_file_metadata, config_write_path)
-    } else {
-        (link_metadata, config_path.to_path_buf())
-    };
-    if !config_file_metadata.is_file() {
-        return Err(format!(
-            "read {}: expected a regular file",
-            config_path.display()
-        ));
-    }
-    Ok(Some(config_write_path))
 }
 
 fn append_kdl_file_paths(

@@ -21,8 +21,8 @@ launch.
 Settings use blocks. `theme`, `image-support`, `reduced-motion`,
 `stay-in-pane-placement-mode-after-placement`, `allow-beta-features`, `allow-other-users`,
 `remote-listen`, `remote-reconnect`, `remote-link-timeout-ms`,
-`max-frames-per-second`, `shared-sessions-dir` and `auto-close-session` are
-top-level.
+`max-frames-per-second`, `shared-sessions-dir`, `auto-close-session` and
+`open-url-schemes` are top-level.
 
 **Changes apply while koshi runs:** each terminal reads its own `koshi.kdl`,
 the theme it names, and `keybinding.kdl` again each time one of them changes,
@@ -460,6 +460,65 @@ connects to next, and to each connection this terminal already holds.
 | `auto-forward-ports` | boolean — forward a port a pane program of this server listens on to this machine | `#false` | ≥ 0.8.0 |
 | `session-folder-idle-minutes` | integer, `1` to `10080` — minutes without an attached terminal before the session folder unmounts | `10` | ≥ 0.8.0 |
 
+## `open-url-schemes`
+
+Each terminal reads this for itself. It lists the URL schemes that open on
+this terminal with no question when a pane of a session on another machine
+asks this terminal to open a link ([cli.md](cli.md#opening-files-and-links)).
+The scheme is the part of a URL before the first `:`, such as `zoommtg` in
+`zoommtg://zoom.us/join?confno=1`.
+
+```kdl
+open-url-schemes "zoommtg" "vscode"
+```
+
+The terminal checks every target of an open request before it opens any of
+them. With `allow-remote-actions #false` for the server
+([`remote-server`](#remote-server)), it refuses the request. Otherwise:
+
+1. An `http` or `https` link opens with no question, unless it names a
+   loopback port to forward.
+2. A link whose scheme this list names opens with no question.
+3. A link of any other scheme, a file, a folder, a request that names an
+   app, and a request that forwards a loopback port ask first. The question
+   names the session, every target, and the app, such as
+   `desk asks to open /home/user/run.sh, zoommtg://x in Terminal`. For a
+   request that forwards loopback ports, the question also names the ports,
+   such as `work asks to open http://localhost:5173/app and forward
+   localhost port 5173 on this machine`.
+4. A target with no scheme, such as `C:\Windows\System32\cmd.exe`, and a
+   `file` link are refused. Nothing in the request opens.
+
+A question shows ` Open` and ` Deny` on its toast and on its card in the
+notification center. When every target that asks is a link of one scheme,
+the request names no app, and it forwards no loopback port, the question
+shows ` Always` too. `Always` adds that scheme to `open-url-schemes` in this
+terminal's `koshi.kdl`, then opens the request. If the file cannot be
+written, the request still opens, and a toast reads
+`open-url-schemes was not saved: <reason>`. A question waits until you
+answer it, or until this terminal's connection to the session ends. At most
+256 questions wait at once, and the next request that asks is refused.
+
+Before an `http` or `https` link opens, each port it names on `localhost`,
+`127.0.0.1` or `[::1]` is forwarded from this machine to the same port on
+the session machine. A loopback link in the query, such as
+`redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb` of a sign-in page, is
+forwarded too. The request asks first, and the question names each port.
+After `Open`, the terminal forwards each port. A port that this terminal
+already forwards stays as it is. If a port cannot be forwarded, a toast
+gives the reason and the request is refused.
+
+A scheme is one ASCII letter, then letters, digits, `+`, `-` or `.`, two
+characters at least. Letter case is ignored. A value that is not a scheme
+ignores the key with a warning, such as
+``ignored \`open-url-schemes\`: \`zoom mtg\` is not a URL scheme``. `file` ignores
+the key with ``ignored \`open-url-schemes\`: \`file\` links never open from a
+pane``.
+
+| Key | Value / type | Default | Since |
+|---|---|---|---|
+| `open-url-schemes` | strings — URL schemes that open on this terminal with no question | none | ≥ 0.8.0 |
+
 ## `pane-clipboard-writes`
 
 A program in a pane can copy text to the clipboard in two ways:
@@ -487,10 +546,14 @@ decoded bytes unchanged, UTF-8 text or not: `ESC ] 52 ; c ; /w== BEL` copies
 the one byte `0xff`. A copy longer than `max-copy-bytes` reaches no terminal.
 An `OSC 52` request to read the clipboard gets no answer.
 
-On Linux and macOS, `allow #true` also puts a folder of stand-in clipboard
-tools first on the `PATH` of each pane started while it is on. The folder holds
-one stand-in for each of `pbcopy`, `xclip`, `xsel` and `wl-copy` that the
-session finds on its own `PATH` when it starts. A copy made through a stand-in
+On Linux and macOS, every pane has the session's viewer tools folder first on
+`PATH`: `session-<uuid>.viewer-tools`. The folder holds stand-ins for
+`xdg-open`, `x-www-browser` and `www-browser`, and for `open` on macOS. On
+Linux it holds an `open` stand-in when the session's `PATH` has no real
+`open` ([cli.md](cli.md#opening-files-and-links)).
+With `allow #true`, the folder also holds a stand-in for each of `pbcopy`,
+`xclip`, `xsel` and `wl-copy` that the session finds on its own `PATH` when it
+starts. A copy made through a stand-in
 goes to the terminal of each client on another machine, a terminal that joined
 with `koshi attach --remote`, whose focused pane is that pane. The real tool
 runs too, with the same arguments and the same input, unless every client that
@@ -534,8 +597,7 @@ No stand-in sees these copies:
 - a tool in a folder that a shell startup file puts in front of the stand-ins
   on `PATH`;
 - a tool installed after the session started, until the session restarts into
-  a new build;
-- a copy in a pane started before `allow #true` took effect.
+  a new build.
 
 Example: on macOS, a login shell, such as `zsh -l`, reads `/etc/zprofile`, and
 that file runs `path_helper`. `path_helper` puts the folders that `/etc/paths`
@@ -1359,6 +1421,8 @@ file-transfer {
 // remote-server "desk" {
 //     allow-remote-actions #false
 // }
+
+// open-url-schemes "zoommtg"
 
 terminal {
     term "xterm-256color"

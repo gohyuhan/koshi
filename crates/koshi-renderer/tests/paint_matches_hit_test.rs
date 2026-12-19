@@ -494,8 +494,7 @@ fn every_cell_classifies_as_what_was_painted() {
                 | HitRegion::NotificationCenter
                 | HitRegion::NotificationToastClose
                 | HitRegion::NotificationToastFocusPane
-                | HitRegion::NotificationToastSaveDownload
-                | HitRegion::NotificationToastDeclineDownload
+                | HitRegion::NotificationToastQuestionAnswer { .. }
                 | HitRegion::NotificationToast => {
                     panic!(
                         "notification region at ({column_index}, {row_index}) in a frame with no notification"

@@ -384,8 +384,7 @@ fn a_toast_in_place_sits_in_each_corner_of_the_pane_area() {
             ),
             Some(NotificationToastLayout {
                 focus_pane_rect: None,
-                save_download_rect: None,
-                decline_download_rect: None,
+                question_answer_rects: [None; MAX_QUESTION_ANSWER_COUNT],
                 toast_rect,
                 drawn_rect: toast_rect,
                 first_drawn_box_column: 0,
@@ -407,8 +406,7 @@ fn a_half_hidden_right_toast_draws_its_left_columns_and_no_close_control() {
         ),
         Some(NotificationToastLayout {
             focus_pane_rect: None,
-            save_download_rect: None,
-            decline_download_rect: None,
+            question_answer_rects: [None; MAX_QUESTION_ANSWER_COUNT],
             toast_rect: build_test_rect(56, 1, 24, 3),
             drawn_rect: build_test_rect(68, 1, 12, 3),
             first_drawn_box_column: 0,
@@ -428,8 +426,7 @@ fn a_half_hidden_left_toast_draws_its_right_columns_and_its_close_control() {
         ),
         Some(NotificationToastLayout {
             focus_pane_rect: None,
-            save_download_rect: None,
-            decline_download_rect: None,
+            question_answer_rects: [None; MAX_QUESTION_ANSWER_COUNT],
             toast_rect: build_test_rect(0, 20, 24, 3),
             drawn_rect: build_test_rect(0, 20, 12, 3),
             first_drawn_box_column: 12,
@@ -450,8 +447,7 @@ fn a_toast_hidden_by_one_column_keeps_its_close_control_at_the_moved_columns() {
         ),
         Some(NotificationToastLayout {
             focus_pane_rect: None,
-            save_download_rect: None,
-            decline_download_rect: None,
+            question_answer_rects: [None; MAX_QUESTION_ANSWER_COUNT],
             toast_rect: build_test_rect(56, 1, 24, 3),
             drawn_rect: build_test_rect(57, 1, 23, 3),
             first_drawn_box_column: 0,
@@ -1615,7 +1611,7 @@ fn a_toast_about_a_download_offer_puts_save_then_decline_left_of_its_close_contr
             &render_snapshot,
             ViewerChrome {
                 notification_toast: Some(NotificationToast {
-                    toast_control: Some(ToastControl::DownloadAnswer),
+                    toast_control: Some(ToastControl::QuestionAnswers(QuestionKind::Download)),
                     toast_position: ToastPosition::TopRight,
                     text_row_count: 2,
                     hidden_per_mille,
@@ -1625,8 +1621,7 @@ fn a_toast_about_a_download_offer_puts_save_then_decline_left_of_its_close_contr
         )
         .expect("the toast is drawn");
         (
-            toast_layout.save_download_rect,
-            toast_layout.decline_download_rect,
+            toast_layout.question_answer_rects,
             toast_layout.close_rect,
             toast_layout.focus_pane_rect,
         )
@@ -1635,44 +1630,152 @@ fn a_toast_about_a_download_offer_puts_save_then_decline_left_of_its_close_contr
     assert_eq!(
         find_control_rects(0),
         (
-            Some(build_test_row_rect(62, 1, 5)),
-            Some(build_test_row_rect(67, 1, 8)),
+            [
+                Some((QuestionAnswer::SaveDownload, build_test_row_rect(62, 1, 5))),
+                Some((
+                    QuestionAnswer::DeclineDownload,
+                    build_test_row_rect(67, 1, 8)
+                )),
+                None
+            ],
             Some(build_test_row_rect(75, 1, 3)),
             None
         )
     );
     assert_eq!(
         find_control_rects(250),
-        (Some(build_test_row_rect(68, 1, 5)), None, None, None),
+        (
+            [
+                Some((QuestionAnswer::SaveDownload, build_test_row_rect(68, 1, 5))),
+                None,
+                None
+            ],
+            None,
+            None
+        ),
         "a toast hidden by 6 columns draws only the controls that fit"
     );
 }
 
+/// Each answer control of `question_kind` on the top border of a toast
+/// whose box is `toast_rect`, left to right.
+fn list_test_toast_answer_rects(
+    toast_rect: Rect,
+    question_kind: QuestionKind,
+) -> Vec<(QuestionAnswer, Rect)> {
+    list_toast_question_answer_rects(toast_rect, question_kind).collect()
+}
+
+/// Each answer word of `question_kind` on the top border of a card that
+/// spans `body_rect`'s columns, left to right.
+fn list_test_card_answer_columns(
+    body_rect: Rect,
+    question_kind: QuestionKind,
+) -> Vec<(QuestionAnswer, std::ops::Range<u16>)> {
+    list_card_question_answer_columns(body_rect, question_kind).collect()
+}
+
 #[test]
-fn the_download_answer_controls_fit_only_a_box_of_20_columns_or_more() {
+fn the_download_answer_controls_fit_a_toast_of_20_columns_and_a_card_of_18() {
     assert_eq!(
-        compute_toast_download_answer_rects(build_test_rect(56, 1, 24, 4)),
-        Some((build_test_row_rect(62, 1, 5), build_test_row_rect(67, 1, 8)))
+        list_test_toast_answer_rects(build_test_rect(56, 1, 24, 4), QuestionKind::Download),
+        vec![
+            (QuestionAnswer::SaveDownload, build_test_row_rect(62, 1, 5)),
+            (
+                QuestionAnswer::DeclineDownload,
+                build_test_row_rect(67, 1, 8)
+            ),
+        ]
     );
     assert_eq!(
-        compute_toast_download_answer_rects(build_test_rect(0, 1, 20, 4)),
-        Some((build_test_row_rect(2, 1, 5), build_test_row_rect(7, 1, 8)))
+        list_test_toast_answer_rects(build_test_rect(0, 1, 20, 4), QuestionKind::Download),
+        vec![
+            (QuestionAnswer::SaveDownload, build_test_row_rect(2, 1, 5)),
+            (
+                QuestionAnswer::DeclineDownload,
+                build_test_row_rect(7, 1, 8)
+            ),
+        ]
     );
     assert_eq!(
-        compute_toast_download_answer_rects(build_test_rect(0, 1, 19, 4)),
-        None
+        list_test_toast_answer_rects(build_test_rect(0, 1, 19, 4), QuestionKind::Download),
+        Vec::new()
     );
     assert_eq!(
-        compute_card_download_answer_columns(build_test_rect(57, 4, 22, 17)),
-        Some((62..66, 67..74))
+        list_test_card_answer_columns(build_test_rect(57, 4, 22, 17), QuestionKind::Download),
+        vec![
+            (QuestionAnswer::SaveDownload, 64..68),
+            (QuestionAnswer::DeclineDownload, 69..76),
+        ]
     );
     assert_eq!(
-        compute_card_download_answer_columns(build_test_rect(1, 4, 20, 17)),
-        Some((4..8, 9..16))
+        list_test_card_answer_columns(build_test_rect(1, 4, 18, 17), QuestionKind::Download),
+        vec![
+            (QuestionAnswer::SaveDownload, 4..8),
+            (QuestionAnswer::DeclineDownload, 9..16),
+        ]
     );
     assert_eq!(
-        compute_card_download_answer_columns(build_test_rect(1, 4, 19, 17)),
-        None
+        list_test_card_answer_columns(build_test_rect(1, 4, 17, 17), QuestionKind::Download),
+        Vec::new()
+    );
+}
+
+#[test]
+fn the_open_answer_controls_fit_a_toast_and_a_card_of_the_center_s_narrowest_body() {
+    assert_eq!(
+        list_test_toast_answer_rects(build_test_rect(56, 1, 24, 4), QuestionKind::Open),
+        vec![
+            (QuestionAnswer::Open, build_test_row_rect(65, 1, 5)),
+            (QuestionAnswer::DenyOpen, build_test_row_rect(70, 1, 5)),
+        ]
+    );
+    assert_eq!(
+        list_test_toast_answer_rects(
+            build_test_rect(56, 1, 24, 4),
+            QuestionKind::OpenOrTrustScheme
+        ),
+        vec![
+            (QuestionAnswer::Open, build_test_row_rect(58, 1, 5)),
+            (QuestionAnswer::AlwaysOpen, build_test_row_rect(63, 1, 7)),
+            (QuestionAnswer::DenyOpen, build_test_row_rect(70, 1, 5)),
+        ]
+    );
+    assert_eq!(
+        list_test_toast_answer_rects(
+            build_test_rect(0, 1, 23, 4),
+            QuestionKind::OpenOrTrustScheme
+        ),
+        Vec::new()
+    );
+    assert_eq!(
+        list_test_card_answer_columns(
+            build_test_rect(57, 4, 22, 17),
+            QuestionKind::OpenOrTrustScheme
+        ),
+        vec![
+            (QuestionAnswer::Open, 60..64),
+            (QuestionAnswer::AlwaysOpen, 65..71),
+            (QuestionAnswer::DenyOpen, 72..76),
+        ]
+    );
+    assert_eq!(
+        list_test_card_answer_columns(
+            build_test_rect(57, 4, 21, 17),
+            QuestionKind::OpenOrTrustScheme
+        ),
+        Vec::new()
+    );
+    assert_eq!(
+        list_test_card_answer_columns(build_test_rect(57, 4, 15, 17), QuestionKind::Open),
+        vec![
+            (QuestionAnswer::Open, 60..64),
+            (QuestionAnswer::DenyOpen, 65..69)
+        ]
+    );
+    assert_eq!(
+        list_test_card_answer_columns(build_test_rect(57, 4, 14, 17), QuestionKind::Open),
+        Vec::new()
     );
 }
 
@@ -1683,7 +1786,7 @@ fn a_download_offer_card_names_its_save_and_decline_words_and_no_pane() {
 
     assert_eq!(
         center_entries[0].find_card_control(),
-        Some(CardControl::DownloadAnswer)
+        Some(CardControl::QuestionAnswers(QuestionKind::Download))
     );
     assert_eq!(center_entries[0].find_focus_pane_id(), None);
     assert_eq!(notification_entries[0].find_subject_pane_id(), None);
@@ -1698,7 +1801,8 @@ fn the_drawn_download_card_under_its_words_names_save_and_decline() {
     let notification_id = build_test_download_notification_entry(1, 7).notification_id;
     let card_rows = [true, false].map(|is_top_border| {
         Some(NotificationCardRow {
-            card_control: is_top_border.then_some(CardControl::DownloadAnswer),
+            card_control: is_top_border
+                .then_some(CardControl::QuestionAnswers(QuestionKind::Download)),
             notification_id,
             is_top_border,
         })
@@ -1710,34 +1814,36 @@ fn the_drawn_download_card_under_its_words_names_save_and_decline() {
     };
 
     assert_eq!(center_layout.body_rect, build_test_rect(57, 4, 22, 17));
-    assert_eq!(find_pressed_button(61, 4), None, "the space left of Save");
-    assert_eq!(find_pressed_button(62, 4), Some(CardButton::SaveDownload));
-    assert_eq!(find_pressed_button(65, 4), Some(CardButton::SaveDownload));
+    assert_eq!(find_pressed_button(63, 4), None, "the space left of Save");
     assert_eq!(
-        find_pressed_button(66, 4),
+        find_pressed_button(64, 4),
+        Some(CardButton::QuestionAnswer(QuestionAnswer::SaveDownload))
+    );
+    assert_eq!(
+        find_pressed_button(67, 4),
+        Some(CardButton::QuestionAnswer(QuestionAnswer::SaveDownload))
+    );
+    assert_eq!(
+        find_pressed_button(68, 4),
         None,
         "the space between the words"
     );
     assert_eq!(
-        find_pressed_button(67, 4),
-        Some(CardButton::DeclineDownload)
+        find_pressed_button(69, 4),
+        Some(CardButton::QuestionAnswer(QuestionAnswer::DeclineDownload))
     );
     assert_eq!(
-        find_pressed_button(73, 4),
-        Some(CardButton::DeclineDownload)
+        find_pressed_button(75, 4),
+        Some(CardButton::QuestionAnswer(QuestionAnswer::DeclineDownload)),
+        "a download offer's card has no dismiss button"
     );
     assert_eq!(
-        find_pressed_button(74, 4),
+        find_pressed_button(76, 4),
         None,
         "the space right of Decline"
     );
     assert_eq!(
-        find_pressed_button(75, 4),
-        None,
-        "a download offer's card has no dismiss button"
-    );
-    assert_eq!(
-        find_pressed_button(62, 5),
+        find_pressed_button(64, 5),
         None,
         "the header row under Save is the card, not the button"
     );

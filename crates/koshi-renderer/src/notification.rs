@@ -7,10 +7,11 @@
 //! entry, newest first, and its last content row holds the label
 //! `Clear all`. Each card's top border holds its dismiss button `✕`, and
 //! the card of an entry about a pane holds `↗` left of it while the session
-//! holds the pane, or `pane closed` once it is gone. The card of a download
-//! offer holds ` Save` and ` Decline` in place of `✕`, drawn only on a card
-//! at least [`MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT`] columns wide:
-//! `┌─── Save Decline ───┐`. A `24`-column center:
+//! holds the pane, or `pane closed` once it is gone. The card of a question
+//! holds the controls of its answers in place of `✕`
+//! ([`QuestionKind::list_answers`]), drawn only when they fit after the
+//! corner and one `─`: a 22-column download offer reads
+//! `┌───── Save Decline ─┐`. A `24`-column center:
 //!
 //! ```text
 //! ┌──────────────────────┐   top border
@@ -33,8 +34,9 @@
 //!
 //! The toast is a box of the same width in one corner of the pane area. Its
 //! top border holds the close control, with the focus control ` ↗ ` left of
-//! it for an entry about a pane the session holds, or the save and decline
-//! controls ` Save` and ` Decline` for a download offer. Its first body row holds
+//! it for an entry about a pane the session holds, or the controls of a
+//! question's answers, such as ` Save` and ` Decline` for a download offer.
+//! Its first body row holds
 //! the entry's header, and up to [`MAX_TOAST_TEXT_ROW_COUNT`] rows of its
 //! text sit under that row:
 //!
@@ -136,23 +138,111 @@ const NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_COLUMN_COUNT: u16 = 3;
 /// with one blank column between them.
 const CARD_FOCUS_PANE_BUTTON_DISMISS_COLUMN_OFFSET: u16 = 2;
 
-/// The save control on the top border of a card or a toast about a download
-/// offer, left of the decline control.
-pub(crate) const DOWNLOAD_SAVE_CONTROL_TEXT: &str = " Save";
+/// The most answers one question offers.
+pub const MAX_QUESTION_ANSWER_COUNT: usize = 3;
 
-/// The columns [`DOWNLOAD_SAVE_CONTROL_TEXT`] takes.
-const DOWNLOAD_SAVE_CONTROL_COLUMN_COUNT: u16 = 5;
+/// One answer control on the top border of a question's card or toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionAnswer {
+    /// ` Save`: save the download offer.
+    SaveDownload,
+    /// ` Decline`: decline the download offer.
+    DeclineDownload,
+    /// ` Open`: open the targets of the open request once.
+    Open,
+    /// ` Always`: open the targets of the open request, and trust their URL
+    /// scheme from then on.
+    AlwaysOpen,
+    /// ` Deny`: refuse the open request.
+    DenyOpen,
+}
 
-/// The decline control on the top border of a card or a toast about a
-/// download offer, left of the dismiss or close control.
-pub(crate) const DOWNLOAD_DECLINE_CONTROL_TEXT: &str = " Decline";
+impl QuestionAnswer {
+    /// The text of the answer's control, one blank column first: ` Save`,
+    /// ` Decline`, ` Open`, ` Always` or ` Deny`.
+    #[must_use]
+    pub fn get_control_text(self) -> &'static str {
+        match self {
+            QuestionAnswer::SaveDownload => " Save",
+            QuestionAnswer::DeclineDownload => " Decline",
+            QuestionAnswer::Open => " Open",
+            QuestionAnswer::AlwaysOpen => " Always",
+            QuestionAnswer::DenyOpen => " Deny",
+        }
+    }
 
-/// The columns [`DOWNLOAD_DECLINE_CONTROL_TEXT`] takes.
-const DOWNLOAD_DECLINE_CONTROL_COLUMN_COUNT: u16 = 8;
+    /// The columns [`get_control_text`](Self::get_control_text) takes: `5`
+    /// for ` Save`.
+    #[must_use]
+    pub fn compute_control_column_count(self) -> u16 {
+        self.get_control_text().len() as u16
+    }
+}
 
-/// The narrowest card or toast whose top border draws the save and decline
-/// controls: 20 columns, which leave the corner and one `─` left of ` Save`.
-pub const MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT: u16 = 20;
+/// What a question's card or toast asks, which sets its answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionKind {
+    /// A download offer.
+    Download,
+    /// An open request.
+    Open,
+    /// An open request whose targets this viewer can open once it trusts
+    /// their one URL scheme.
+    OpenOrTrustScheme,
+}
+
+impl QuestionKind {
+    /// The answers, left to right: `SaveDownload` and `DeclineDownload` for
+    /// `Download`, `Open` and `DenyOpen` for `Open`, and `Open`,
+    /// `AlwaysOpen` and `DenyOpen` for `OpenOrTrustScheme`.
+    #[must_use]
+    pub fn list_answers(self) -> &'static [QuestionAnswer] {
+        match self {
+            QuestionKind::Download => &[
+                QuestionAnswer::SaveDownload,
+                QuestionAnswer::DeclineDownload,
+            ],
+            QuestionKind::Open => &[QuestionAnswer::Open, QuestionAnswer::DenyOpen],
+            QuestionKind::OpenOrTrustScheme => &[
+                QuestionAnswer::Open,
+                QuestionAnswer::AlwaysOpen,
+                QuestionAnswer::DenyOpen,
+            ],
+        }
+    }
+
+    /// Each answer with the column its control text starts at, left to
+    /// right, for controls that sit side by side and end right before
+    /// `controls_end_column` on the top border of a box whose left corner is
+    /// at `box_start_column`. No item when the first control would start
+    /// before the corner and one `─`. `Download` in a box at `57`, ending
+    /// before column `76`, gives `SaveDownload` at `63` and
+    /// `DeclineDownload` at `68`.
+    pub(crate) fn list_answer_start_columns(
+        self,
+        box_start_column: u16,
+        controls_end_column: u16,
+    ) -> impl Iterator<Item = (QuestionAnswer, u16)> {
+        let controls_column_count: u16 = self
+            .list_answers()
+            .iter()
+            .map(|question_answer| question_answer.compute_control_column_count())
+            .sum();
+        let first_start_column = controls_end_column.checked_sub(controls_column_count);
+        let fitting_answers: &[QuestionAnswer] = match first_start_column {
+            Some(first_start_column) if first_start_column >= box_start_column + 2 => {
+                self.list_answers()
+            }
+            _ => &[],
+        };
+        let mut next_start_column = first_start_column.unwrap_or(0);
+        fitting_answers.iter().map(move |question_answer| {
+            let start_column = next_start_column;
+            next_start_column += question_answer.compute_control_column_count();
+            (*question_answer, start_column)
+        })
+    }
+}
 
 /// The text on the top border of the card of an entry about a pane the
 /// session no longer holds, ending right before the dismiss button's blank
@@ -323,15 +413,13 @@ pub struct NotificationToastLayout {
     /// `None` for a toast whose control is not [`ToastControl::FocusPane`],
     /// and while any of its cells lies past the side edge.
     pub focus_pane_rect: Option<Rect>,
-    /// The save control ` Save` on the top border, where this frame draws
-    /// it. `None` for a toast whose control is not
-    /// [`ToastControl::DownloadAnswer`], for a box under
-    /// [`MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT`] columns, and while any of
-    /// its cells lies past the side edge.
-    pub save_download_rect: Option<Rect>,
-    /// The decline control ` Decline` on the top border, where this frame
-    /// draws it, under the same conditions as `save_download_rect`.
-    pub decline_download_rect: Option<Rect>,
+    /// The answer controls on the top border, left to right, each where this
+    /// frame draws it. Every item is `None` for a toast whose control is not
+    /// [`ToastControl::QuestionAnswers`] and for a box too narrow for every
+    /// control. One item is `None` while any cell of its control lies past
+    /// the side edge, and the items past the question's answer count are
+    /// `None`.
+    pub question_answer_rects: [Option<(QuestionAnswer, Rect)>; MAX_QUESTION_ANSWER_COUNT],
 }
 
 /// What the top border of a toast holds left of its close control.
@@ -340,9 +428,10 @@ pub enum ToastControl {
     /// The focus control ` ↗ `: the toast shows an entry about a pane the
     /// session holds.
     FocusPane,
-    /// The save control ` Save` and the decline control ` Decline`: the
-    /// toast shows a download offer this viewer has not answered.
-    DownloadAnswer,
+    /// The controls of the question's answers
+    /// ([`QuestionKind::list_answers`]): the toast shows a question this
+    /// viewer has not answered.
+    QuestionAnswers(QuestionKind),
 }
 
 /// Whether `frame_layout` has room for the box of the toast
@@ -390,7 +479,7 @@ pub fn has_notification_toast_room(frame_layout: FrameLayout<'_>) -> bool {
 /// toast about a pane, its focus control at `(72, 1)`. A toast about a
 /// download offer has its save control at `(62, 1)` and its decline control at
 /// `(67, 1)`. Half hidden, it draws
-/// its 12 left columns at `(68, 1)`, and both controls lie past the edge. A toast of 2 text rows
+/// its 12 left columns at `(68, 1)`, and both answer controls lie past the edge. A toast of 2 text rows
 /// over a pane area 4 rows tall keeps 1 text row.
 #[must_use]
 pub fn find_drawn_notification_toast_layout(
@@ -467,10 +556,15 @@ pub fn find_drawn_notification_toast_layout(
             )
         })
     };
-    let download_answer_rects = match notification_toast.toast_control {
-        Some(ToastControl::DownloadAnswer) => compute_toast_download_answer_rects(toast_rect),
-        Some(ToastControl::FocusPane) | None => None,
-    };
+    let mut question_answer_rects = [None; MAX_QUESTION_ANSWER_COUNT];
+    if let Some(ToastControl::QuestionAnswers(question_kind)) = notification_toast.toast_control {
+        for (answer_index, (question_answer, answer_rect)) in
+            list_toast_question_answer_rects(toast_rect, question_kind).enumerate()
+        {
+            question_answer_rects[answer_index] = find_drawn_control_rect(answer_rect)
+                .map(|drawn_answer_rect| (question_answer, drawn_answer_rect));
+        }
+    }
     Some(NotificationToastLayout {
         toast_rect,
         drawn_rect,
@@ -480,12 +574,9 @@ pub fn find_drawn_notification_toast_layout(
             Some(ToastControl::FocusPane) => {
                 find_drawn_control_rect(compute_toast_focus_pane_rect(toast_rect))
             }
-            Some(ToastControl::DownloadAnswer) | None => None,
+            Some(ToastControl::QuestionAnswers(_)) | None => None,
         },
-        save_download_rect: download_answer_rects
-            .and_then(|(save_rect, _)| find_drawn_control_rect(save_rect)),
-        decline_download_rect: download_answer_rects
-            .and_then(|(_, decline_rect)| find_drawn_control_rect(decline_rect)),
+        question_answer_rects,
     })
 }
 
@@ -781,9 +872,9 @@ pub enum CardControl {
     FocusPane(PaneId),
     /// The text `pane closed`: the session no longer holds the pane.
     PaneClosed,
-    /// The save button `Save` and the decline button `Decline` of a
-    /// download offer.
-    DownloadAnswer,
+    /// The buttons of a question's answers ([`QuestionKind::list_answers`]),
+    /// in place of the dismiss button.
+    QuestionAnswers(QuestionKind),
 }
 
 /// Two entries are equal when their entries and whether their panes are gone
@@ -826,16 +917,19 @@ impl NotificationCenterEntry {
 
     /// What the card's top border holds left of its dismiss button: the focus
     /// button for the pane the entry is about while the session holds it,
-    /// `pane closed` once it is gone, the save and decline buttons for a
-    /// download offer, and `None` for every other entry.
+    /// `pane closed` once it is gone, the answer buttons of a download offer
+    /// or an open request, and `None` for every other entry.
     #[must_use]
     pub fn find_card_control(&self) -> Option<CardControl> {
-        match self.notification_entry.subject? {
+        let notification_subject = self.notification_entry.subject?;
+        match notification_subject {
             NotificationSubject::Pane { .. } if self.is_subject_pane_closed => {
                 Some(CardControl::PaneClosed)
             }
             NotificationSubject::Pane { pane_id, .. } => Some(CardControl::FocusPane(pane_id)),
-            NotificationSubject::DownloadOffer { .. } => Some(CardControl::DownloadAnswer),
+            NotificationSubject::DownloadOffer { .. } | NotificationSubject::OpenRequest { .. } => {
+                find_question_kind(notification_subject).map(CardControl::QuestionAnswers)
+            }
             NotificationSubject::Client(_) => None,
         }
     }
@@ -848,7 +942,7 @@ impl NotificationCenterEntry {
     pub fn find_focus_pane_id(&self) -> Option<PaneId> {
         match self.find_card_control()? {
             CardControl::FocusPane(pane_id) => Some(pane_id),
-            CardControl::PaneClosed | CardControl::DownloadAnswer => None,
+            CardControl::PaneClosed | CardControl::QuestionAnswers(_) => None,
         }
     }
 
@@ -1380,8 +1474,8 @@ fn compute_status_text_column_count(body_column_count: u16) -> u16 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationCenterRow<'a> {
     /// The top border of an entry's card, which holds its dismiss button and,
-    /// for an entry about a pane, `↗` or `pane closed`, or for a download
-    /// offer, `Save` and `Decline`
+    /// for an entry about a pane, `↗` or `pane closed`, or for a question,
+    /// the buttons of its answers
     /// ([`NotificationCenterEntry::find_card_control`]).
     CardTopBorder(&'a NotificationCenterEntry),
     /// The header row of an entry's card ([`format_notification_header`]).
@@ -1542,10 +1636,8 @@ pub enum CardButton {
     Dismiss,
     /// The focus button `↗`, which names this pane.
     FocusPane(PaneId),
-    /// The save button `Save` of a download offer.
-    SaveDownload,
-    /// The decline button `Decline` of a download offer.
-    DeclineDownload,
+    /// The button of one answer of a question.
+    QuestionAnswer(QuestionAnswer),
 }
 
 /// The card one body row of the center draws.
@@ -1594,12 +1686,12 @@ pub struct NotificationCenterBodyRows {
 ///
 /// The dismiss button is the cell 4 columns in from the card's right edge on
 /// its top border: column `18` of a `22`-column card. The card of a
-/// download offer has no dismiss button. The focus button is
+/// question has no dismiss button. The focus button is
 /// the cell 2 columns left of it, column `16`, on a top border that names a
-/// focus pane. On the top border of a download offer at least
-/// [`MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT`] columns wide, the word
-/// `Decline` takes columns `10` to `16` and the word `Save` columns `5` to
-/// `8`.
+/// focus pane. On the top border of a question, the answer words sit one
+/// blank column apart and end before a blank column, the last `─` and the
+/// corner: on a download offer, `Save` takes columns `7` to `10` and
+/// `Decline` columns `12` to `18`.
 #[must_use]
 pub fn find_notification_card_at(
     card_rows: &[Option<NotificationCardRow>],
@@ -1616,7 +1708,7 @@ pub fn find_notification_card_at(
     let pressed_button = if !card_row.is_top_border {
         None
     } else if pressed_column == compute_card_dismiss_button_column(body_rect)
-        && card_row.card_control != Some(CardControl::DownloadAnswer)
+        && !matches!(card_row.card_control, Some(CardControl::QuestionAnswers(_)))
     {
         Some(CardButton::Dismiss)
     } else {
@@ -1626,16 +1718,11 @@ pub fn find_notification_card_at(
             {
                 Some(CardButton::FocusPane(pane_id))
             }
-            Some(CardControl::DownloadAnswer) => compute_card_download_answer_columns(body_rect)
-                .and_then(|(save_columns, decline_columns)| {
-                    if save_columns.contains(&pressed_column) {
-                        Some(CardButton::SaveDownload)
-                    } else if decline_columns.contains(&pressed_column) {
-                        Some(CardButton::DeclineDownload)
-                    } else {
-                        None
-                    }
-                }),
+            Some(CardControl::QuestionAnswers(question_kind)) => {
+                list_card_question_answer_columns(body_rect, question_kind)
+                    .find(|(_, answer_columns)| answer_columns.contains(&pressed_column))
+                    .map(|(question_answer, _)| CardButton::QuestionAnswer(question_answer))
+            }
             _ => None,
         }
     };
@@ -1692,57 +1779,80 @@ pub(crate) fn compute_card_focus_pane_button_column(body_rect: Rect) -> u16 {
         .saturating_sub(CARD_FOCUS_PANE_BUTTON_DISMISS_COLUMN_OFFSET)
 }
 
-/// The screen columns of the words `Save` and `Decline` on the top border of
-/// a download offer's card that spans `body_rect`'s columns: `Decline` ends 2
-/// columns left of the dismiss button, and `Save` ends 2 columns left of
-/// `Decline`. `None` for a card under
-/// [`MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT`] columns, whose top border
-/// draws neither word.
-///
-/// A body at `(57, 4)` `22x17` gives `62..66` and `67..74`, and the
-/// 22-column top border reads `┌─── Save Decline ───┐`.
-pub(crate) fn compute_card_download_answer_columns(
-    body_rect: Rect,
-) -> Option<(Range<u16>, Range<u16>)> {
-    if body_rect.size.column_count < MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT {
-        return None;
+/// The question an entry about `notification_subject` asks: `Download` for a
+/// download offer, `OpenOrTrustScheme` for an open request that can trust its
+/// URL scheme, `Open` for every other open request, and `None` for an entry
+/// that asks nothing.
+#[must_use]
+pub fn find_question_kind(notification_subject: NotificationSubject) -> Option<QuestionKind> {
+    match notification_subject {
+        NotificationSubject::DownloadOffer { .. } => Some(QuestionKind::Download),
+        NotificationSubject::OpenRequest {
+            can_trust_url_scheme: true,
+            ..
+        } => Some(QuestionKind::OpenOrTrustScheme),
+        NotificationSubject::OpenRequest {
+            can_trust_url_scheme: false,
+            ..
+        } => Some(QuestionKind::Open),
+        NotificationSubject::Client(_) | NotificationSubject::Pane { .. } => None,
     }
-    let decline_end_column = compute_card_dismiss_button_column(body_rect) - 1;
-    let decline_start_column = decline_end_column - (DOWNLOAD_DECLINE_CONTROL_COLUMN_COUNT - 1);
-    let save_end_column = decline_start_column - 1;
-    let save_start_column = save_end_column - (DOWNLOAD_SAVE_CONTROL_COLUMN_COUNT - 1);
-    Some((
-        save_start_column..save_end_column,
-        decline_start_column..decline_end_column,
-    ))
 }
 
-/// The save control ` Save` and the decline control ` Decline` on the top
-/// border of the toast whose box is `toast_rect`: the decline control ends
-/// where the close control starts ([`compute_toast_close_rect`]), and the save
-/// control ends where the decline control starts. `None` for a box under
-/// [`MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT`] columns. A `24`-column box at
-/// `(56, 1)` gives `(62, 1)` `5x1` and `(67, 1)` `8x1`, and its top border
-/// reads `┌───── Save Decline ✕ ─┐`.
-pub(crate) fn compute_toast_download_answer_rects(toast_rect: Rect) -> Option<(Rect, Rect)> {
-    if toast_rect.size.column_count < MINIMUM_DOWNLOAD_ANSWER_BOX_COLUMN_COUNT {
-        return None;
-    }
+/// Each answer of `question_kind` with the screen columns of its word on the
+/// top border of a question's card that spans `body_rect`'s columns, left
+/// to right: the words sit one blank column apart, and the last one ends
+/// before a blank column, the last `─` and the corner. No item for a card
+/// whose first word would start before the corner and one `─`
+/// ([`QuestionKind::list_answer_start_columns`]), whose top border draws no
+/// word.
+///
+/// A body at `(57, 4)` `22x17` gives `SaveDownload` at `64..68` and
+/// `DeclineDownload` at `69..76` for a download offer, and the top border
+/// reads `┌───── Save Decline ─┐`. An open request that offers `Always`
+/// reads `┌─ Open Always Deny ─┐`.
+pub(crate) fn list_card_question_answer_columns(
+    body_rect: Rect,
+    question_kind: QuestionKind,
+) -> impl Iterator<Item = (QuestionAnswer, Range<u16>)> {
+    let controls_end_column = (body_rect.origin.column + body_rect.size.column_count)
+        .saturating_sub(BORDER_END_COLUMN_COUNT + 1);
+    question_kind
+        .list_answer_start_columns(body_rect.origin.column, controls_end_column)
+        .map(|(question_answer, start_column)| {
+            (
+                question_answer,
+                start_column + 1..start_column + question_answer.compute_control_column_count(),
+            )
+        })
+}
+
+/// Each answer of `question_kind` with its control on the top border of the
+/// toast whose box is `toast_rect`, left to right: the controls sit side by
+/// side, and the last one ends where the close control starts
+/// ([`compute_toast_close_rect`]). No item for a box whose first control
+/// would start before the corner and one `─`
+/// ([`QuestionKind::list_answer_start_columns`]). A download offer's
+/// `24`-column box at `(56, 1)` gives `SaveDownload` at `(62, 1)` `5x1` and
+/// `DeclineDownload` at `(67, 1)` `8x1`, and its top border reads
+/// `┌───── Save Decline ✕ ─┐`.
+pub(crate) fn list_toast_question_answer_rects(
+    toast_rect: Rect,
+    question_kind: QuestionKind,
+) -> impl Iterator<Item = (QuestionAnswer, Rect)> {
     let close_rect = compute_toast_close_rect(toast_rect);
-    let decline_start_column = close_rect.origin.column - DOWNLOAD_DECLINE_CONTROL_COLUMN_COUNT;
-    let save_start_column = decline_start_column - DOWNLOAD_SAVE_CONTROL_COLUMN_COUNT;
-    Some((
-        build_row_rect(
-            save_start_column,
-            toast_rect.origin.row,
-            DOWNLOAD_SAVE_CONTROL_COLUMN_COUNT,
-        ),
-        build_row_rect(
-            decline_start_column,
-            toast_rect.origin.row,
-            DOWNLOAD_DECLINE_CONTROL_COLUMN_COUNT,
-        ),
-    ))
+    question_kind
+        .list_answer_start_columns(toast_rect.origin.column, close_rect.origin.column)
+        .map(move |(question_answer, start_column)| {
+            (
+                question_answer,
+                build_row_rect(
+                    start_column,
+                    toast_rect.origin.row,
+                    question_answer.compute_control_column_count(),
+                ),
+            )
+        })
 }
 
 /// A one-row rect at `(start_column, row)`, `column_count` columns wide.

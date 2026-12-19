@@ -8,15 +8,14 @@ use ratatui::style::Style;
 use koshi_core::geometry::Rect;
 
 use crate::notification::{
-    build_row_rect, compute_card_dismiss_button_column, compute_card_download_answer_columns,
-    compute_card_focus_pane_button_column, compute_card_text_column_count,
-    compute_toast_close_rect, compute_toast_download_answer_rects, compute_toast_focus_pane_rect,
-    format_notification_header, list_notification_center_rows, CardControl,
-    NotificationCenterLayout, NotificationCenterRow, NotificationToastLayout,
-    NotificationToastView, NotificationView, ToastControl, CARD_PANE_CLOSED_COLUMN_COUNT,
-    CARD_PANE_CLOSED_TEXT, DOWNLOAD_DECLINE_CONTROL_TEXT, DOWNLOAD_SAVE_CONTROL_TEXT,
-    NOTIFICATION_CENTER_TITLE_TEXT, NOTIFICATION_CLEAR_ALL_LABEL_TEXT,
-    NOTIFICATION_TOAST_CLOSE_CONTROL_TEXT, NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT,
+    build_row_rect, compute_card_dismiss_button_column, compute_card_focus_pane_button_column,
+    compute_card_text_column_count, compute_toast_close_rect, compute_toast_focus_pane_rect,
+    format_notification_header, list_card_question_answer_columns, list_notification_center_rows,
+    list_toast_question_answer_rects, CardControl, NotificationCenterLayout, NotificationCenterRow,
+    NotificationToastLayout, NotificationToastView, NotificationView, ToastControl,
+    CARD_PANE_CLOSED_COLUMN_COUNT, CARD_PANE_CLOSED_TEXT, NOTIFICATION_CENTER_TITLE_TEXT,
+    NOTIFICATION_CLEAR_ALL_LABEL_TEXT, NOTIFICATION_TOAST_CLOSE_CONTROL_TEXT,
+    NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT,
 };
 use crate::snapshot::NotificationCenter;
 use crate::theme::Theme;
@@ -164,9 +163,10 @@ fn draw_notification_center_box(
 ///   [`compute_card_focus_pane_button_column`]. The card of an entry about a
 ///   pane that is gone reads `┌ pane closed ✕ ─┐` when `pane closed` fits
 ///   after the corner and one `─`, and `┌──── ✕ ─┐` when it does not fit.
-///   The card of a download offer has no dismiss button: it reads
-///   `┌─── Save Decline ───┐` at [`compute_card_download_answer_columns`],
-///   and `┌────────┐` on a card too narrow for both words.
+///   The card of a question has no dismiss button: it draws the word of
+///   each answer at [`list_card_question_answer_columns`], such as
+///   `┌───── Save Decline ─┐` for a download offer, and `┌────────┐` on a
+///   card too narrow for every word.
 /// - A card's header and text rows read `│ <text> │`: the header
 ///   ([`format_notification_header`]) fitted to the card's text cells
 ///   ([`compute_card_text_column_count`]) in its severity's style
@@ -222,20 +222,18 @@ fn draw_notification_center_row(
                     NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT,
                     border_style,
                 ),
-                Some(CardControl::DownloadAnswer) => {
-                    if let Some((save_columns, decline_columns)) =
-                        compute_card_download_answer_columns(row_rect)
+                Some(CardControl::QuestionAnswers(question_kind)) => {
+                    for (question_answer, answer_columns) in
+                        list_card_question_answer_columns(row_rect, question_kind)
                     {
                         write_text_clipped(
                             screen_buffer,
                             build_row_rect(
-                                save_columns.start - 1,
+                                answer_columns.start - 1,
                                 row_rect.origin.row,
-                                decline_columns.end - save_columns.start + 2,
+                                answer_columns.end - answer_columns.start + 2,
                             ),
-                            &format!(
-                                "{DOWNLOAD_SAVE_CONTROL_TEXT}{DOWNLOAD_DECLINE_CONTROL_TEXT} "
-                            ),
+                            &format!("{} ", question_answer.get_control_text()),
                             border_style,
                         );
                     }
@@ -258,7 +256,7 @@ fn draw_notification_center_row(
                 }
                 None => {}
             }
-            if card_control != Some(CardControl::DownloadAnswer) {
+            if !matches!(card_control, Some(CardControl::QuestionAnswers(_))) {
                 write_text_clipped(
                     screen_buffer,
                     build_row_rect(dismiss_button_column - 1, row_rect.origin.row, 3),
@@ -381,9 +379,9 @@ fn copy_slid_box(
 /// The box has a border ring in the focused border style, and its top border
 /// holds ` ✕ ` in the close control's cells, ` ↗ ` in the focus control's
 /// cells ([`compute_toast_focus_pane_rect`]) for `toast_control`
-/// [`ToastControl::FocusPane`], and ` Save` and ` Decline` in the cells of
-/// [`compute_toast_download_answer_rects`] for
-/// [`ToastControl::DownloadAnswer`]. Its first body row holds the
+/// [`ToastControl::FocusPane`], and the text of each answer, such as ` Save`
+/// and ` Decline`, in the cells of [`list_toast_question_answer_rects`] for
+/// [`ToastControl::QuestionAnswers`]. Its first body row holds the
 /// header ([`NotificationToastContent::format_header`](crate::notification::NotificationToastContent::format_header)) in the header's
 /// severity style ([`compute_notification_severity_style`]), fitted to the
 /// body's columns ([`write_text_fitted`]). The rows under it hold the rows
@@ -430,18 +428,14 @@ pub(super) fn draw_notification_toast(
             NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT,
             border_style,
         ),
-        Some(ToastControl::DownloadAnswer) => {
-            if let Some((save_rect, decline_rect)) = compute_toast_download_answer_rects(box_rect) {
+        Some(ToastControl::QuestionAnswers(question_kind)) => {
+            for (question_answer, answer_rect) in
+                list_toast_question_answer_rects(box_rect, question_kind)
+            {
                 write_text_clipped(
                     &mut box_buffer,
-                    save_rect,
-                    DOWNLOAD_SAVE_CONTROL_TEXT,
-                    border_style,
-                );
-                write_text_clipped(
-                    &mut box_buffer,
-                    decline_rect,
-                    DOWNLOAD_DECLINE_CONTROL_TEXT,
+                    answer_rect,
+                    question_answer.get_control_text(),
                     border_style,
                 );
             }

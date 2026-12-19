@@ -47,6 +47,7 @@ use koshi_core::constant::{
 use koshi_core::geometry::Direction;
 use koshi_core::key::ExtendedKeysMode;
 use koshi_core::log::{LogFormat, LogLevel};
+use koshi_core::text::is_url_scheme;
 
 use crate::error::ConfigError;
 use crate::layer::{
@@ -99,6 +100,7 @@ const APP_CONFIG_SECTION_NAMES: &[&str] = &[
     "attention",
     "file-transfer",
     "remote-server",
+    "open-url-schemes",
 ];
 
 /// A parsed `koshi.kdl`.
@@ -343,6 +345,12 @@ pub(crate) fn parse_app_config_from_document(
                 &mut partial_koshi_config.remote_servers,
                 &mut parse_problems,
             ),
+            "open-url-schemes" => set_top_level_field(
+                &mut partial_koshi_config.open_url_schemes,
+                parse_open_url_schemes(config_node),
+                config_node,
+                &mut parse_problems,
+            ),
             unknown_section_name => parse_problems.record_warning(
                 config_node.span(),
                 format!(
@@ -363,6 +371,44 @@ pub(crate) fn parse_app_config_from_document(
         theme_name,
         parse_warnings,
     })
+}
+
+/// Reads `open-url-schemes "zoommtg" "vscode"`: the URL schemes that an open
+/// request from a pane opens with no question. Each argument is a string that
+/// is a URL scheme ([`is_url_scheme`]) other than `file`. The schemes are kept
+/// lower-case, in file order, each once. A line with no argument gives an empty
+/// list.
+///
+/// Example: `open-url-schemes "Zoommtg" "vscode" "zoommtg"` gives `zoommtg`
+/// and `vscode`.
+///
+/// # Errors
+/// `expected URL schemes as strings, such as "zoommtg"` for an argument that
+/// is not a string or a property, `` `zoom mtg` is not a URL scheme`` for a
+/// string that is not one, and `` `file` links never open from a pane`` for
+/// `file`.
+fn parse_open_url_schemes(config_node: &KdlNode) -> Result<Vec<String>, String> {
+    let mut open_url_schemes: Vec<String> = Vec::new();
+    for config_entry in config_node.entries() {
+        let Some(scheme_text) = config_entry
+            .value()
+            .as_string()
+            .filter(|_| config_entry.name().is_none())
+        else {
+            return Err("expected URL schemes as strings, such as \"zoommtg\"".to_string());
+        };
+        if !is_url_scheme(scheme_text) {
+            return Err(format!("`{scheme_text}` is not a URL scheme"));
+        }
+        let open_url_scheme = scheme_text.to_ascii_lowercase();
+        if open_url_scheme == "file" {
+            return Err("`file` links never open from a pane".to_string());
+        }
+        if !open_url_schemes.contains(&open_url_scheme) {
+            open_url_schemes.push(open_url_scheme);
+        }
+    }
+    Ok(open_url_schemes)
 }
 
 /// Stores a parsed top-level field in `field_value_slot`. On `Err`, leaves

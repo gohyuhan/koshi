@@ -109,11 +109,11 @@ pub(super) mod platform {
     use std::time::Instant;
 
     use koshi_core::text::sanitize_reported_text;
-    use koshi_host::clipboard_tool::find_real_clipboard_tool;
+    use koshi_host::viewer_tools::find_real_viewer_tool;
 
     use super::ClipboardReadError;
 
-    /// Run `tool_name`, found by [`find_real_clipboard_tool`] on this
+    /// Run `tool_name`, found by [`find_real_viewer_tool`] on this
     /// process's `PATH`, with `tool_arguments` ([`run_tool_by_deadline`]).
     ///
     /// # Errors
@@ -125,7 +125,7 @@ pub(super) mod platform {
         deadline: Instant,
     ) -> Result<Vec<u8>, ClipboardReadError> {
         let path_entries = std::env::var_os("PATH");
-        let tool_path = find_real_clipboard_tool(tool_name, path_entries.as_deref())
+        let tool_path = find_real_viewer_tool(tool_name, path_entries.as_deref())
             .ok_or(ClipboardReadError::NoReader)?;
         run_tool_by_deadline(&tool_path, tool_name, tool_arguments, deadline)
     }

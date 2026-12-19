@@ -1885,3 +1885,163 @@ fn the_viewer_file_list_names_a_theme_file_only_for_a_plain_name_other_than_defa
         ]
     );
 }
+
+#[test]
+fn a_scheme_is_added_after_the_last_argument_and_every_other_byte_stays() {
+    assert_eq!(
+        add_open_url_scheme_to_config_text(
+            "version 2\nopen-url-schemes \"vscode\" // apps\npane { gap 1 }\n",
+            "zoommtg"
+        ),
+        Ok(Some(
+            "version 2\nopen-url-schemes \"vscode\" \"zoommtg\" // apps\npane { gap 1 }\n"
+                .to_string()
+        ))
+    );
+    assert_eq!(
+        add_open_url_scheme_to_config_text("version 2\nopen-url-schemes\n", "zoommtg"),
+        Ok(Some(
+            "version 2\nopen-url-schemes \"zoommtg\"\n".to_string()
+        ))
+    );
+}
+
+#[test]
+fn a_file_with_no_scheme_line_gains_one_at_its_end() {
+    assert_eq!(
+        add_open_url_scheme_to_config_text("version 2\nreduced-motion #true\n", "zoommtg"),
+        Ok(Some(
+            "version 2\nreduced-motion #true\nopen-url-schemes \"zoommtg\"\n".to_string()
+        ))
+    );
+    assert_eq!(
+        add_open_url_scheme_to_config_text("version 2", "zoommtg"),
+        Ok(Some(
+            "version 2\nopen-url-schemes \"zoommtg\"\n".to_string()
+        ))
+    );
+}
+
+#[test]
+fn a_scheme_the_line_already_names_leaves_the_text_and_bad_kdl_is_refused() {
+    assert_eq!(
+        add_open_url_scheme_to_config_text("version 2\nopen-url-schemes \"ZoomMtg\"\n", "zoommtg"),
+        Ok(None)
+    );
+    assert_eq!(
+        add_open_url_scheme_to_config_text("version 2\npane {\n", "zoommtg"),
+        Err(())
+    );
+}
+
+#[test]
+fn adding_a_scheme_writes_a_missing_file_and_updates_an_existing_one() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let missing_directory = config_directory.path().join("koshi");
+
+    add_open_url_scheme_to_config(&missing_directory, "zoommtg").expect("the file is written");
+    let written_text =
+        fs::read_to_string(missing_directory.join(APP_CONFIG_FILE_NAME)).expect("the file reads");
+    assert_eq!(
+        written_text,
+        format!(
+            "version {}\nopen-url-schemes \"zoommtg\"\n",
+            koshi_config::types::SCHEMA_VERSION
+        )
+    );
+
+    add_open_url_scheme_to_config(&missing_directory, "vscode").expect("the file is updated");
+    add_open_url_scheme_to_config(&missing_directory, "vscode").expect("the file stays");
+    let updated_text =
+        fs::read_to_string(missing_directory.join(APP_CONFIG_FILE_NAME)).expect("the file reads");
+    assert_eq!(
+        updated_text,
+        format!(
+            "version {}\nopen-url-schemes \"zoommtg\" \"vscode\"\n",
+            koshi_config::types::SCHEMA_VERSION
+        )
+    );
+    let parsed_app_config =
+        koshi_config::app_config::parse_app_config(Path::new("koshi.kdl"), &updated_text)
+            .expect("the written file parses");
+    assert_eq!(
+        parsed_app_config.layer.open_url_schemes,
+        Some(vec!["zoommtg".to_string(), "vscode".to_string()])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn adding_a_scheme_writes_through_a_linked_config_file() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let target_path = config_directory.path().join("dotfiles-koshi.kdl");
+    fs::write(&target_path, "version 2\n").expect("the target is written");
+    std::os::unix::fs::symlink(
+        &target_path,
+        config_directory.path().join(APP_CONFIG_FILE_NAME),
+    )
+    .expect("the link is made");
+
+    add_open_url_scheme_to_config(config_directory.path(), "zoommtg").expect("the file is written");
+
+    assert!(
+        fs::symlink_metadata(config_directory.path().join(APP_CONFIG_FILE_NAME))
+            .expect("the link stays")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(&target_path).expect("the target reads"),
+        "version 2\nopen-url-schemes \"zoommtg\"\n"
+    );
+}
+
+#[test]
+fn adding_a_scheme_to_a_file_that_is_not_kdl_changes_nothing() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(&config_path, "version 2\npane {\n").expect("the file is written");
+
+    let add_error = add_open_url_scheme_to_config(config_directory.path(), "zoommtg")
+        .expect_err("the file is not KDL");
+
+    assert_eq!(
+        add_error.to_string(),
+        CliError::Config {
+            detail: format!(
+                "{} is not KDL; add open-url-schemes by hand",
+                config_path.display()
+            ),
+        }
+        .to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("the file reads"),
+        "version 2\npane {\n"
+    );
+}
+
+#[test]
+fn adding_a_scheme_checks_the_parsed_config_and_its_final_scheme_list() {
+    let invalid_config_directory = tempfile::tempdir().expect("a test directory");
+    let invalid_config_path = invalid_config_directory.path().join(APP_CONFIG_FILE_NAME);
+    let invalid_config_text = "version 999\nopen-url-schemes \"zoommtg\"\n";
+    fs::write(&invalid_config_path, invalid_config_text).expect("the file is written");
+
+    assert!(add_open_url_scheme_to_config(invalid_config_directory.path(), "zoommtg").is_err());
+    assert_eq!(
+        fs::read_to_string(&invalid_config_path).expect("the file reads"),
+        invalid_config_text
+    );
+
+    let ignored_scheme_directory = tempfile::tempdir().expect("a test directory");
+    let ignored_scheme_path = ignored_scheme_directory.path().join(APP_CONFIG_FILE_NAME);
+    let ignored_scheme_text = "version 2\nopen-url-schemes 123\n";
+    fs::write(&ignored_scheme_path, ignored_scheme_text).expect("the file is written");
+
+    assert!(add_open_url_scheme_to_config(ignored_scheme_directory.path(), "zoommtg").is_err());
+    assert_eq!(
+        fs::read_to_string(&ignored_scheme_path).expect("the file reads"),
+        ignored_scheme_text
+    );
+}

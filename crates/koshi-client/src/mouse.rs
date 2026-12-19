@@ -555,8 +555,7 @@ impl Client {
                 | HitRegion::NotificationCenter
                 | HitRegion::NotificationToastClose
                 | HitRegion::NotificationToastFocusPane
-                | HitRegion::NotificationToastSaveDownload
-                | HitRegion::NotificationToastDeclineDownload
+                | HitRegion::NotificationToastQuestionAnswer { .. }
                 | HitRegion::NotificationToast
                 | HitRegion::KeybindingHintPopupClose
                 | HitRegion::KeybindingHintPopup
@@ -1424,8 +1423,7 @@ impl Client {
             | HitRegion::NotificationCenter
             | HitRegion::NotificationToastClose
             | HitRegion::NotificationToastFocusPane
-            | HitRegion::NotificationToastSaveDownload
-            | HitRegion::NotificationToastDeclineDownload
+            | HitRegion::NotificationToastQuestionAnswer { .. }
             | HitRegion::NotificationToast
             | HitRegion::KeybindingHintPopupClose
             | HitRegion::KeybindingHintPopup

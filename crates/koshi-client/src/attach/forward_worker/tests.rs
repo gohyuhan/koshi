@@ -298,6 +298,34 @@ fn a_pane_forward_start_answers_the_session_with_its_failure() {
 }
 
 #[test]
+fn an_open_forward_job_with_an_invalid_access_ticket_reports_access_denied() {
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
+    let (mut forward_worker, incoming_receiver) = build_test_forward_worker(
+        build_unreachable_carrier(port_lock_directory.path()),
+        Some(ConnectionToken::generate()),
+    );
+    let connection_index = crate::attach::INITIAL_CONNECTION_INDEX;
+    run_test_jobs(
+        &mut forward_worker,
+        vec![ForwardWorkerJob::StartOpenForwards {
+            open_on_viewer_request_id: 7,
+            connection_index,
+            ports: vec![5173],
+            access_ticket: ViewerOpenAccessTicket::build_denied_for_test(connection_index),
+        }],
+    );
+    assert_eq!(
+        take_waiting_reports(&incoming_receiver),
+        vec![ForwardWorkerReport::OpenForwardsSettled {
+            open_on_viewer_request_id: 7,
+            connection_index,
+            forward_refusal_message: None,
+            is_access_denied: true,
+        }]
+    );
+}
+
+#[test]
 fn a_pane_forward_start_with_no_ticket_answers_that_no_ticket_stands() {
     let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
     let (mut forward_worker, incoming_receiver) =

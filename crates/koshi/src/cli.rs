@@ -919,6 +919,17 @@ pub enum CliCommand {
         #[arg(long)]
         should_close: bool,
     },
+    /// Open files, folders, and URLs on the receiving terminal of the pane's
+    /// session.
+    Open {
+        /// Files, folders, and URLs to open, in order.
+        #[arg(required = true, value_name = "TARGET")]
+        targets: Vec<String>,
+        /// Terminal that receives, by client id; defaults to the terminal that
+        /// last typed in the pane, else the only terminal that can receive.
+        #[arg(long = "client", value_parser = parse_client_id, value_name = "CLIENT_ID")]
+        client_id: Option<ClientId>,
+    },
     /// Copy files and folders. In a pane: offer files of this machine to a
     /// terminal attached to the pane's session, which saves them to its
     /// download folder. With `--remote`: copy files of that server into this
@@ -1588,6 +1599,7 @@ impl CliCommand {
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
             | CliCommand::Folder { .. }
+            | CliCommand::Open { .. }
             | CliCommand::Download { .. }
             | CliCommand::Upload { .. }
             | CliCommand::Debug { .. }
@@ -2004,6 +2016,7 @@ impl CliCommand {
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
             | CliCommand::Folder { .. }
+            | CliCommand::Open { .. }
             | CliCommand::Download { .. }
             | CliCommand::Upload { .. }
             | CliCommand::Debug { .. }
@@ -2242,6 +2255,7 @@ impl CliCommand {
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
             | CliCommand::Folder { .. }
+            | CliCommand::Open { .. }
             | CliCommand::Download { .. }
             | CliCommand::Upload { .. }
             | CliCommand::Debug { .. }

@@ -2070,9 +2070,70 @@ user. On Linux and macOS that directory is `/tmp/koshi-<your user id>`, built
 from your user id and nothing else. On Windows it is `run` under your
 application data directory.
 
-On Linux and macOS, a session whose `pane-clipboard-writes` allows writes also
-keeps its folder of stand-in clipboard tools there:
-`session-<uuid>.clipboard-tools`. The folder goes when the session ends.
+On Linux and macOS, each session keeps its folder of stand-in viewer tools
+there: `session-<uuid>.viewer-tools`. The folder holds links for `xdg-open`,
+`x-www-browser` and `www-browser`, and for `open` on macOS. On Linux it holds
+an `open` link when `PATH` has no real `open`, and, when
+`pane-clipboard-writes` allows writes, links for the clipboard tools. The
+folder goes when the session ends. A session that starts on a runtime
+directory from an older release renames its old
+`session-<uuid>.clipboard-tools` folder to the new name. A link named
+`session-<uuid>.clipboard-tools` points at the new folder until the session
+ends, so panes that started before the update keep their old `PATH` entry.
+
+### Opening files and links
+
+`koshi open <path or url>...` in a pane opens each target on the terminal
+attached to that session, in order. It exits 0 when that terminal opened every
+target. Otherwise it exits 1 and prints the reason of the first failure.
+
+1. `--client <id>` names the terminal that receives. Without it, the terminal
+   that last typed in the pane receives, else the only terminal that can
+   receive. A terminal of the account that runs the session opens the targets
+   on that machine.
+2. A file or folder is checked before the request: a path that is not a file
+   or a folder fails with `/run/app.sock is not a file or a folder`. A
+   `file://` link opens as its path, such as
+   `file:///home/user/my%20notes.md` as `/home/user/my notes.md`. Its host
+   is empty, `localhost` or the name of the session machine. Another host
+   fails with `file://desk/notes.md names the machine desk; koshi open opens
+   files of this machine`. Every other URL is sent as written.
+3. The receiving terminal checks each target before it opens any of them
+   ([koshi.md](koshi.md#open-url-schemes)). An `http` or `https` link, and
+   a link whose scheme `open-url-schemes` names, open at once. Every other
+   link, every file and folder, a request that names an app, and a request
+   that forwards a loopback port ask the person at that terminal first.
+4. A refusal prints one line, such as `no attached terminal can open the
+   target`, `several terminals can open the target: client-<id>, client-<id>;
+   name one with --client <id>`, `the receiving terminal does not allow
+   koshi to open on it; allow-remote-actions`, `the person at the receiving
+   terminal denied the open`, or `the receiving terminal opens no such link;
+   a file:// link opens with its path`.
+
+On Linux and macOS, the stand-ins in the session's viewer tools folder cover
+programs that look up `xdg-open`, `x-www-browser`, `www-browser` or `open` on
+`PATH`. Each pane also gets `BROWSER` naming the `xdg-open` stand-in when the
+pane's environment and the session's environment set no `BROWSER`. Example:
+`xdg-open https://example.com` in a pane opens the page on the terminal
+attached to the pane's session, not on the session machine.
+
+A stand-in passes an option it does not read to the real tool when one is
+installed, such as `xdg-open --version`. Without a real tool it prints
+`open: -x is not a flag koshi can send to the laptop` and exits 1. A socket, a
+FIFO and a device are refused, for example `koshi: xdg-open: /run/app.sock is
+not a file or a folder`. When the pane has no receiving terminal, the stand-in
+runs the real tool with its arguments unchanged. After `Deny` at the
+receiving terminal, the stand-in prints the refusal and exits 1, and the real
+tool does not run.
+
+The open flow is partly supported. A program that calls the desktop of the
+session machine directly, such as `firefox https://example.com` or a call to
+the system's desktop API, opens a program of the session machine, not of the
+terminal on the other machine. A Windows session machine has no stand-ins:
+only `koshi open` sends a target to the terminal on the other machine. On a
+Windows viewer, an open of a file or folder answers `the receiving terminal
+cannot open a file or a folder; run koshi download to bring a copy`; URLs still
+open there.
 
 On Linux and macOS, while the router and each session server run, each one
 holds a shared `flock` on the directory, and every hour sets the access time of
