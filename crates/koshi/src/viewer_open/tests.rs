@@ -226,12 +226,12 @@ fn a_file_url_target_names_the_file_it_points_at() {
     assert_eq!(
         build_viewer_open_target(&file_url),
         Ok(ViewerOpenTarget::File {
-            path_names: expected_viewer_path_names(&canonical_file_path),
+            path_names: build_expected_viewer_path_names(&canonical_file_path),
         })
     );
 }
 
-fn expected_viewer_path_names(path: &std::path::Path) -> Vec<String> {
+fn build_expected_viewer_path_names(path: &std::path::Path) -> Vec<String> {
     let mut path_names = Vec::new();
     for component in path.components() {
         match component {
@@ -269,14 +269,14 @@ fn a_file_a_folder_and_a_url_become_viewer_open_targets() {
     assert_eq!(
         build_viewer_open_target(file_path.to_str().expect("the path is UTF-8")),
         Ok(ViewerOpenTarget::File {
-            path_names: expected_viewer_path_names(&canonical_file_path),
+            path_names: build_expected_viewer_path_names(&canonical_file_path),
         })
     );
     let canonical_folder_path = std::fs::canonicalize(&folder_path).expect("canonical folder path");
     assert_eq!(
         build_viewer_open_target(folder_path.to_str().expect("the path is UTF-8")),
         Ok(ViewerOpenTarget::Folder {
-            path_names: expected_viewer_path_names(&canonical_folder_path),
+            path_names: build_expected_viewer_path_names(&canonical_folder_path),
         })
     );
 }

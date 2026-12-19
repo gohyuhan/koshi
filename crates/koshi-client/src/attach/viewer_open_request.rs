@@ -265,7 +265,7 @@ impl ViewerOpenRequests {
             send_viewer_open_refusal(
                 uplink,
                 open_on_viewer_request_id,
-                first_target_of(&waiting_open.viewer_open_job),
+                get_first_viewer_open_target(&waiting_open.viewer_open_job),
                 ViewerOpenRefusal::Denied,
             );
         }
@@ -414,7 +414,7 @@ impl ViewerOpenRequests {
                 send_viewer_open_refusal(
                     uplink,
                     open_on_viewer_request_id,
-                    first_target_of(&waiting_open.viewer_open_job),
+                    get_first_viewer_open_target(&waiting_open.viewer_open_job),
                     ViewerOpenRefusal::DeclinedByViewer,
                 );
                 continue;
@@ -423,7 +423,7 @@ impl ViewerOpenRequests {
                 send_viewer_open_refusal(
                     uplink,
                     open_on_viewer_request_id,
-                    first_target_of(&waiting_open.viewer_open_job),
+                    get_first_viewer_open_target(&waiting_open.viewer_open_job),
                     ViewerOpenRefusal::Denied,
                 );
                 continue;
@@ -473,7 +473,7 @@ impl ViewerOpenRequests {
             send_viewer_open_refusal(
                 uplink,
                 open_on_viewer_request_id,
-                first_target_of(&waiting_open.viewer_open_job),
+                get_first_viewer_open_target(&waiting_open.viewer_open_job),
                 ViewerOpenRefusal::Denied,
             );
             return;
@@ -488,7 +488,7 @@ impl ViewerOpenRequests {
             send_viewer_open_refusal(
                 uplink,
                 open_on_viewer_request_id,
-                first_target_of(&waiting_open.viewer_open_job),
+                get_first_viewer_open_target(&waiting_open.viewer_open_job),
                 ViewerOpenRefusal::ForwardUnavailable,
             );
             return;
@@ -530,7 +530,7 @@ impl ViewerOpenRequests {
             send_viewer_open_refusal(
                 uplink,
                 viewer_open_job.open_on_viewer_request_id,
-                first_target_of(&viewer_open_job),
+                get_first_viewer_open_target(&viewer_open_job),
                 ViewerOpenRefusal::Denied,
             );
             return;
@@ -548,7 +548,7 @@ impl ViewerOpenRequests {
             send_viewer_open_refusal(
                 uplink,
                 open_on_viewer_request_id,
-                first_target_of(&viewer_open_job),
+                get_first_viewer_open_target(&viewer_open_job),
                 ViewerOpenRefusal::ForwardUnavailable,
             );
             return;
@@ -575,7 +575,7 @@ impl ViewerOpenRequests {
     /// longer valid is refused with [`ViewerOpenRefusal::Denied`].
     fn queue_viewer_open_job(&mut self, uplink: &mut Uplink, viewer_open_job: ViewerOpenJob) {
         let open_on_viewer_request_id = viewer_open_job.open_on_viewer_request_id;
-        let first_target = first_target_of(&viewer_open_job);
+        let first_target = get_first_viewer_open_target(&viewer_open_job);
         if !viewer_open_job.access_ticket.is_valid() {
             send_viewer_open_refusal(
                 uplink,
@@ -708,14 +708,14 @@ fn find_server_address(home: &Home) -> Option<&str> {
 }
 
 /// The first target of `viewer_open_job`, which an open request always has.
-fn first_target_of(viewer_open_job: &ViewerOpenJob) -> ViewerOpenTarget {
+fn get_first_viewer_open_target(viewer_open_job: &ViewerOpenJob) -> ViewerOpenTarget {
     viewer_open_job.targets[0].clone()
 }
 
 /// The refusal of `viewer_open_job` for an invalid access ticket.
 fn denied_viewer_open_outcome(viewer_open_job: &ViewerOpenJob) -> ViewerOpenOutcome {
     ViewerOpenOutcome::Refused {
-        failed_target: first_target_of(viewer_open_job),
+        failed_target: get_first_viewer_open_target(viewer_open_job),
         refusal: ViewerOpenRefusal::Denied,
     }
 }

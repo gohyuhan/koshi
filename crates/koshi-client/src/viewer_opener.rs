@@ -88,12 +88,18 @@ pub fn build_viewer_open_plan(
         match target {
             ViewerOpenTarget::Url { url } => {
                 let Some(url_scheme) = find_url_scheme(url) else {
-                    return Err(refusal_outcome(target, ViewerOpenRefusal::InvalidUrl));
+                    return Err(build_viewer_open_refusal_outcome(
+                        target,
+                        ViewerOpenRefusal::InvalidUrl,
+                    ));
                 };
                 let url_scheme = url_scheme.to_ascii_lowercase();
                 match url_scheme.as_str() {
                     "file" => {
-                        return Err(refusal_outcome(target, ViewerOpenRefusal::InvalidUrl));
+                        return Err(build_viewer_open_refusal_outcome(
+                            target,
+                            ViewerOpenRefusal::InvalidUrl,
+                        ));
                     }
                     "http" | "https" => loopback_ports.extend(list_loopback_url_ports(url)),
                     _ if open_url_schemes.contains(&url_scheme) => {}
@@ -107,7 +113,10 @@ pub fn build_viewer_open_plan(
             }
             ViewerOpenTarget::File { .. } | ViewerOpenTarget::Folder { .. } => {
                 if cfg!(windows) {
-                    return Err(refusal_outcome(target, ViewerOpenRefusal::WrongTargetKind));
+                    return Err(build_viewer_open_refusal_outcome(
+                        target,
+                        ViewerOpenRefusal::WrongTargetKind,
+                    ));
                 }
                 has_asking_target = true;
                 has_asking_path = true;
@@ -130,7 +139,7 @@ pub fn build_viewer_open_plan(
         is_in_background: options.is_in_background,
     };
     if let Some(option_name) = find_unsupported_viewer_open_option(&system_options) {
-        return Err(refusal_outcome(
+        return Err(build_viewer_open_refusal_outcome(
             &targets[0],
             ViewerOpenRefusal::UnsupportedOption {
                 option_name: option_name.to_string(),
@@ -272,7 +281,7 @@ fn open_on_viewer_with_path(
     };
     if let Some(first_target) = targets.first() {
         if let Some(option_name) = find_unsupported_viewer_open_option(&system_options) {
-            return refusal_outcome(
+            return build_viewer_open_refusal_outcome(
                 first_target,
                 ViewerOpenRefusal::UnsupportedOption {
                     option_name: option_name.to_string(),
@@ -289,7 +298,7 @@ fn open_on_viewer_with_path(
                     mount_path.clone()
                 } else {
                     let Some(server_address) = server_address else {
-                        return refusal_outcome(
+                        return build_viewer_open_refusal_outcome(
                             target,
                             ViewerOpenRefusal::SessionFolderUnavailable,
                         );
@@ -299,7 +308,7 @@ fn open_on_viewer_with_path(
                             resolved_mount_path = Some(mount_path.clone());
                             mount_path
                         }
-                        Err(refusal) => return refusal_outcome(target, refusal),
+                        Err(refusal) => return build_viewer_open_refusal_outcome(target, refusal),
                     }
                 };
                 SystemViewerTarget::Path(build_viewer_path(&mount_path, path_names))
@@ -315,13 +324,16 @@ fn open_on_viewer_with_path(
                     ViewerOpenRefusal::OpenFailed
                 }
             };
-            return refusal_outcome(target, refusal);
+            return build_viewer_open_refusal_outcome(target, refusal);
         }
     }
     ViewerOpenOutcome::Opened
 }
 
-fn refusal_outcome(target: &ViewerOpenTarget, refusal: ViewerOpenRefusal) -> ViewerOpenOutcome {
+fn build_viewer_open_refusal_outcome(
+    target: &ViewerOpenTarget,
+    refusal: ViewerOpenRefusal,
+) -> ViewerOpenOutcome {
     ViewerOpenOutcome::Refused {
         failed_target: target.clone(),
         refusal,
