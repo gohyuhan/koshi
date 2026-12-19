@@ -131,7 +131,7 @@ fn a_post_merges_into_the_newest_entry_only_when_it_reports_on_the_same_subject(
         .map(|queued_entry| {
             (
                 queued_entry.notification_id.sequence,
-                queued_entry.subject,
+                queued_entry.subject.clone(),
                 queued_entry.repeat_count,
             )
         })

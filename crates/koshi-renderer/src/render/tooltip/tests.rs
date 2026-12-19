@@ -87,12 +87,12 @@ fn find_frame_tooltip_hover(pointer_position: Point) -> Option<TooltipHover> {
     let client_chip_groups = solve_painted_client_chip_groups(
         &render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         build_viewport_area(&render_snapshot),
         &Theme::default(),
     );
     find_tooltip_hover(
-        frame_layout,
+        frame_layout.clone(),
         &client_chip_groups,
         resolve_hit_region(frame_layout, pointer_position),
         pointer_position,
@@ -330,7 +330,7 @@ fn the_tooltip_draws_over_the_open_keybinding_hint_popup() {
         &build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            viewer_chrome,
+            &viewer_chrome,
             FORTY_BY_TWELVE_AREA,
             &Theme::default(),
             &keymap_hints,

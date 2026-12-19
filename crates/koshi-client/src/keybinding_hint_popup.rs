@@ -408,7 +408,8 @@ impl Client {
             return Some(Vec::new());
         };
         let mut frame_layout = mouse_frame.build_frame_layout();
-        frame_layout.viewer_chrome.keybinding_hint_popup = Some(shown_keybinding_hint_popup);
+        std::sync::Arc::make_mut(&mut frame_layout.viewer_chrome).keybinding_hint_popup =
+            Some(shown_keybinding_hint_popup);
         let hit_region = resolve_hit_region(frame_layout, mouse_input.position);
         let is_on_popup = matches!(
             hit_region,

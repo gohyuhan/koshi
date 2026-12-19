@@ -136,6 +136,7 @@ pub fn build_new_pane_args() -> NewPaneArgs {
 #[must_use]
 pub fn build_spawn_spec() -> SpawnSpec {
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("/bin/zsh"),
         arguments: Vec::new(),
         working_directory: None,

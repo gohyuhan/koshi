@@ -101,6 +101,7 @@ const APP_CONFIG_SECTION_NAMES: &[&str] = &[
     "file-transfer",
     "remote-server",
     "open-url-schemes",
+    "viewer-socket-variables",
 ];
 
 /// A parsed `koshi.kdl`.
@@ -351,6 +352,12 @@ pub(crate) fn parse_app_config_from_document(
                 config_node,
                 &mut parse_problems,
             ),
+            "viewer-socket-variables" => set_top_level_field(
+                &mut partial_koshi_config.viewer_socket_variables,
+                parse_viewer_socket_variables(config_node),
+                config_node,
+                &mut parse_problems,
+            ),
             unknown_section_name => parse_problems.record_warning(
                 config_node.span(),
                 format!(
@@ -409,6 +416,48 @@ fn parse_open_url_schemes(config_node: &KdlNode) -> Result<Vec<String>, String> 
         }
     }
     Ok(open_url_schemes)
+}
+
+/// Reads environment variable names for a viewer socket key, such as
+/// `"SSH_AUTH_SOCK"`. Each argument is a string accepted by
+/// [`koshi_config::types::is_viewer_socket_variable_name`], each once, in file
+/// order.
+///
+/// # Errors
+/// The [`parse_string_arguments`] error, or `` `<name>` is not an environment
+/// variable name `` for a string that does not name an environment variable.
+fn parse_viewer_socket_variables(config_node: &KdlNode) -> Result<Vec<String>, String> {
+    let variable_names = parse_string_arguments(config_node)?;
+    for variable_name in &variable_names {
+        if !crate::types::is_viewer_socket_variable_name(variable_name) {
+            return Err(format!(
+                "`{variable_name}` is not an environment variable name"
+            ));
+        }
+    }
+    Ok(variable_names)
+}
+
+/// Reads string arguments, each once, in order. Every argument is a non-empty
+/// string.
+fn parse_string_arguments(config_node: &KdlNode) -> Result<Vec<String>, String> {
+    let mut values: Vec<String> = Vec::new();
+    for config_entry in config_node.entries() {
+        let Some(text) = config_entry
+            .value()
+            .as_string()
+            .filter(|_| config_entry.name().is_none())
+        else {
+            return Err("expected strings as arguments".to_string());
+        };
+        if text.is_empty() {
+            return Err("must not be empty".to_string());
+        }
+        if !values.iter().any(|value| value == text) {
+            values.push(text.to_string());
+        }
+    }
+    Ok(values)
 }
 
 /// Stores a parsed top-level field in `field_value_slot`. On `Err`, leaves
@@ -1100,6 +1149,7 @@ fn parse_remote_server_config(
     let mut can_server_act_on_viewer: Option<bool> = None;
     let mut should_auto_forward_ports: Option<bool> = None;
     let mut session_folder_idle_minutes: Option<u32> = None;
+    let mut share_sockets: Option<Vec<String>> = None;
     if let Some(section_children) = config_node.children() {
         for field_node in section_children.nodes() {
             let field_name = field_node.name().value();
@@ -1128,6 +1178,13 @@ fn parse_remote_server_config(
                     field_node,
                     parse_problems,
                 ),
+                "share-sockets" => set_parsed_field(
+                    &mut share_sockets,
+                    parse_viewer_socket_variables(field_node),
+                    "remote-server",
+                    field_node,
+                    parse_problems,
+                ),
                 unknown_field_name => parse_problems.record_warning(
                     field_node.span(),
                     format!(
@@ -1138,6 +1195,7 @@ fn parse_remote_server_config(
                                 "remote-server.allow-remote-actions",
                                 "remote-server.auto-forward-ports",
                                 "remote-server.session-folder-idle-minutes",
+                                "remote-server.share-sockets",
                             ],
                         )
                     ),
@@ -1153,6 +1211,7 @@ fn parse_remote_server_config(
             should_auto_forward_ports: should_auto_forward_ports.unwrap_or(false),
             session_folder_idle_minutes: session_folder_idle_minutes
                 .unwrap_or(DEFAULT_SESSION_FOLDER_IDLE_MINUTES),
+            share_sockets: share_sockets.unwrap_or_default(),
         });
 }
 

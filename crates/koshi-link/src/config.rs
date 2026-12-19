@@ -1170,3 +1170,197 @@ fn add_open_url_scheme_to_config_text(
     updated_config_text.insert_str(insert_offset, &added_argument_text);
     Ok(Some(updated_config_text))
 }
+
+/// Add `variable_name` to the `share-sockets` line of the `remote-server`
+/// block for `server_reference` in the `koshi.kdl` in `config_directory`:
+///
+/// 1. A missing block gains one at the end of the file.
+/// 2. A block with no `share-sockets` line gains that line.
+/// 3. A `share-sockets` line that lacks `variable_name` gains
+///    ` "<variable_name>"` after its last entry.
+/// 4. A line that holds `variable_name` leaves the file as it is.
+///
+/// The file is replaced atomically.
+///
+/// # Errors
+/// [`CliError::Config`] with a lock, read, parse, list, or write failure.
+pub fn add_share_socket_to_config(
+    config_directory: &Path,
+    server_reference: &str,
+    variable_name: &str,
+) -> Result<(), CliError> {
+    if !koshi_config::types::is_viewer_socket_variable_name(variable_name) {
+        return Err(CliError::InvalidArgs {
+            detail: format!("`{variable_name}` is not an environment variable name"),
+        });
+    }
+    fs::create_dir_all(config_directory).map_err(|create_error| CliError::Config {
+        detail: format!("create {}: {create_error}", config_directory.display()),
+    })?;
+    let Some(_config_write_lock) = take_config_write_lock(config_directory)? else {
+        return Err(CliError::Config {
+            detail: format!("create {}: the folder is gone", config_directory.display()),
+        });
+    };
+    let config_path = config_directory.join(APP_CONFIG_FILE_NAME);
+    let config_write_path =
+        resolve_config_write_path(&config_path).map_err(|detail| CliError::Config { detail })?;
+    let escaped_variable_name = escape_kdl_string(variable_name);
+    let escaped_server_reference = escape_kdl_string(server_reference);
+    let (config_write_path, updated_config_text, is_changed) = match config_write_path {
+        None => (
+            config_path,
+            format!(
+                "version {}\nremote-server \"{escaped_server_reference}\" {{\n    share-sockets \"{escaped_variable_name}\"\n}}\n",
+                koshi_config::types::SCHEMA_VERSION
+            ),
+            true,
+        ),
+        Some(config_write_path) => {
+            let config_text =
+                fs::read_to_string(&config_write_path).map_err(|read_error| CliError::Config {
+                    detail: format!("read {}: {read_error}", config_write_path.display()),
+                })?;
+            match add_share_socket_to_config_text(&config_text, server_reference, variable_name) {
+                Ok(Some(updated_config_text)) => (config_write_path, updated_config_text, true),
+                Ok(None) => (config_write_path, config_text, false),
+                Err(()) => {
+                    return Err(CliError::Config {
+                        detail: format!(
+                            "{} is not KDL; add share-sockets by hand",
+                            config_write_path.display()
+                        ),
+                    })
+                }
+            }
+        }
+    };
+    let app_config_file =
+        parse_app_config(&config_write_path, &updated_config_text).map_err(|parse_error| {
+            CliError::Config {
+                detail: format!("{} is invalid: {parse_error}", config_write_path.display()),
+            }
+        })?;
+    let listed_variable_name =
+        app_config_file
+            .layer
+            .remote_servers
+            .as_deref()
+            .is_some_and(|remote_servers| {
+                remote_servers.iter().any(|remote_server_config| {
+                    remote_server_config.server_reference == server_reference
+                        && remote_server_config
+                            .share_sockets
+                            .iter()
+                            .any(|listed_name| listed_name == variable_name)
+                })
+            });
+    if !listed_variable_name {
+        return Err(CliError::Config {
+            detail: format!(
+                "{} does not list remote-server {server_reference} share-sockets {variable_name}",
+                config_write_path.display()
+            ),
+        });
+    }
+    if !is_changed {
+        return Ok(());
+    }
+    koshi_storage::atomic::write_atomic(&config_write_path, updated_config_text.as_bytes()).map_err(
+        |write_error| CliError::Config {
+            detail: format!("write {}: {write_error}", config_write_path.display()),
+        },
+    )
+}
+
+/// `config_text` with `variable_name` added to the `share-sockets` child of
+/// the `remote-server` block whose reference is `server_reference`, or with
+/// a new block at the end when none matches. `Ok(None)` when the matching
+/// block already names `variable_name`. Every other byte stays.
+fn add_share_socket_to_config_text(
+    config_text: &str,
+    server_reference: &str,
+    variable_name: &str,
+) -> Result<Option<String>, ()> {
+    let config_document: kdl::KdlDocument = config_text.parse().map_err(|_| ())?;
+    let matching_block = config_document.nodes().iter().find(|config_node| {
+        config_node.name().value() == "remote-server"
+            && config_node
+                .entries()
+                .first()
+                .and_then(|reference_entry| reference_entry.value().as_string())
+                == Some(server_reference)
+    });
+    let Some(matching_block) = matching_block else {
+        let line_break = if config_text.is_empty() || config_text.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        return Ok(Some(format!(
+            "{config_text}{line_break}remote-server \"{}\" {{\n    share-sockets \"{}\"\n}}\n",
+            escape_kdl_string(server_reference),
+            escape_kdl_string(variable_name)
+        )));
+    };
+    let block_span = matching_block.span();
+    let block_start = block_span.offset();
+    let block_text = config_text
+        .get(block_start..block_start + block_span.len())
+        .ok_or(())?;
+    let share_sockets_node = matching_block.children().and_then(|block_children| {
+        block_children
+            .nodes()
+            .iter()
+            .find(|child_node| child_node.name().value() == "share-sockets")
+    });
+    let added_argument_text = format!("\"{}\"", escape_kdl_string(variable_name));
+    let Some(share_sockets_node) = share_sockets_node else {
+        let block_end_offset = block_text.rfind('}').ok_or(())?;
+        let insert_offset = block_start + block_end_offset;
+        let line_break = if block_text[..block_end_offset].ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let mut updated_config_text = config_text.to_string();
+        updated_config_text.insert_str(
+            insert_offset,
+            &format!(
+                "{line_break}    share-sockets \"{}\"\n",
+                escape_kdl_string(variable_name)
+            ),
+        );
+        return Ok(Some(updated_config_text));
+    };
+    let has_variable_name = share_sockets_node.entries().iter().any(|socket_entry| {
+        socket_entry.name().is_none() && socket_entry.value().as_string() == Some(variable_name)
+    });
+    if has_variable_name {
+        return Ok(None);
+    }
+    let last_span = share_sockets_node.entries().last().map_or_else(
+        || share_sockets_node.name().span(),
+        |socket_entry| socket_entry.span(),
+    );
+    let insert_offset = last_span.offset() + last_span.len();
+    let mut updated_config_text = config_text.to_string();
+    updated_config_text.insert_str(insert_offset, &format!(" {added_argument_text}"));
+    Ok(Some(updated_config_text))
+}
+
+/// `value` quoted for a KDL string.
+fn escape_kdl_string(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other_character => escaped.push(other_character),
+        }
+    }
+    escaped
+}

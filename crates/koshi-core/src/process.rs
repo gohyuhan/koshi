@@ -5,7 +5,7 @@
 //! the PTY layer's concern.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -111,6 +111,9 @@ pub struct SpawnSpec {
     pub working_directory: Option<PathBuf>,
     /// Environment overrides, sorted for deterministic serialization.
     pub environment_variables: BTreeMap<String, String>,
+    /// Inherited environment variables the child must not receive.
+    #[serde(skip)]
+    pub environment_variable_removals: BTreeSet<String>,
     /// Which shell this spawn targets.
     pub shell_kind: ShellKind,
 }
@@ -147,6 +150,7 @@ impl SpawnSpec {
     ) -> SpawnSpec {
         let shell_kind = ShellKind::from_program(&program);
         SpawnSpec {
+            environment_variable_removals: Default::default(),
             program,
             arguments: Vec::new(),
             working_directory,

@@ -134,7 +134,7 @@ fn list_core_pane_chip_groups(
     build_frame_geometry(
         render_snapshot,
         &committed_regions,
-        viewer_chrome,
+        &viewer_chrome,
         build_viewport_area(),
         &frame_theme,
         &KeymapHints::default(),
@@ -152,7 +152,7 @@ fn list_core_active_tab_markers(render_snapshot: &RenderSnapshot) -> Vec<PeerCur
     build_frame_geometry(
         render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         build_viewport_area(),
         &frame_theme,
         &KeymapHints::default(),
@@ -172,10 +172,11 @@ fn list_core_changed_screen_rows(
     let committed_regions = build_core_regions();
     let frame_theme = Theme::default();
     let default_keymap_hints = KeymapHints::default();
+    let viewer_chrome_for_geometry = ViewerChrome::default();
     let previous_frame_geometry = build_frame_geometry(
         previous_render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &viewer_chrome_for_geometry,
         build_viewport_area(),
         &frame_theme,
         &default_keymap_hints,
@@ -188,7 +189,7 @@ fn list_core_changed_screen_rows(
         &build_frame_geometry(
             next_render_snapshot,
             &committed_regions,
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_viewport_area(),
             &frame_theme,
             &KeymapHints::default(),
@@ -1131,7 +1132,7 @@ fn a_chip_paints_over_the_handle_of_a_narrow_pane_and_the_press_still_hits_the_h
 
     assert_eq!(
         format_rendered_cells(
-            &render_core_frame(&render_snapshot, hovering_viewer_chrome),
+            &render_core_frame(&render_snapshot, hovering_viewer_chrome.clone()),
             1,
             0..7
         ),
@@ -1139,7 +1140,7 @@ fn a_chip_paints_over_the_handle_of_a_narrow_pane_and_the_press_still_hits_the_h
     );
     assert_eq!(
         format_rendered_cells(
-            &render_core_frame(&idle_render_snapshot, hovering_viewer_chrome),
+            &render_core_frame(&idle_render_snapshot, hovering_viewer_chrome.clone()),
             1,
             0..7
         ),
@@ -1218,7 +1219,7 @@ fn a_placement_preview_keeps_the_number_of_the_moving_panes_chip_in_its_outline_
         &build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_viewport_area(),
             &frame_theme,
             &KeymapHints::default(),
@@ -1314,10 +1315,11 @@ fn a_frame_lists_the_groups_of_each_layer_apart() {
     let committed_regions = build_core_regions();
     let frame_theme = Theme::default();
     let default_keymap_hints = KeymapHints::default();
+    let viewer_chrome_for_geometry = ViewerChrome::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &viewer_chrome_for_geometry,
         build_viewport_area(),
         &frame_theme,
         &default_keymap_hints,
@@ -1463,13 +1465,13 @@ fn a_stack_header_chip_is_hoverable_and_names_its_peer() {
     let committed_regions = build_core_regions();
     let viewer_chrome = ViewerChrome::default();
     let frame_layout =
-        render_snapshot.build_painted_frame_layout(viewer_chrome, &committed_regions);
+        render_snapshot.build_painted_frame_layout(viewer_chrome.clone(), &committed_regions);
     let frame_theme = Theme::default();
     let default_keymap_hints = KeymapHints::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        viewer_chrome,
+        &viewer_chrome,
         build_viewport_area(),
         &frame_theme,
         &default_keymap_hints,
@@ -1483,7 +1485,7 @@ fn a_stack_header_chip_is_hoverable_and_names_its_peer() {
         column: client_chip_span.start_column + 1,
         row: pane_chip_group.row_index,
     };
-    let hit_region = resolve_hit_region(frame_layout, pointer_position);
+    let hit_region = resolve_hit_region(frame_layout.clone(), pointer_position);
 
     assert_eq!(
         hit_region,
@@ -1530,12 +1532,13 @@ fn a_recent_input_chip_that_expires_under_the_pointer_opens_no_tooltip() {
     let frame_theme = Theme::default();
     let frame_layout =
         render_snapshot.build_painted_frame_layout(ViewerChrome::default(), &committed_regions);
-    let hit_region = resolve_hit_region(frame_layout, pointer_position);
+    let hit_region = resolve_hit_region(frame_layout.clone(), pointer_position);
     let default_keymap_hints = KeymapHints::default();
+    let viewer_chrome_for_geometry = ViewerChrome::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &viewer_chrome_for_geometry,
         build_viewport_area(),
         &frame_theme,
         &default_keymap_hints,
@@ -1553,12 +1556,13 @@ fn a_recent_input_chip_that_expires_under_the_pointer_opens_no_tooltip() {
         .clear();
     let expired_frame_layout = expired_render_snapshot
         .build_painted_frame_layout(ViewerChrome::default(), &committed_regions);
-    let expired_hit_region = resolve_hit_region(expired_frame_layout, pointer_position);
+    let expired_hit_region = resolve_hit_region(expired_frame_layout.clone(), pointer_position);
     let default_keymap_hints = KeymapHints::default();
+    let viewer_chrome_for_geometry = ViewerChrome::default();
     let expired_frame_geometry = build_frame_geometry(
         &expired_render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &viewer_chrome_for_geometry,
         build_viewport_area(),
         &frame_theme,
         &default_keymap_hints,
@@ -1600,13 +1604,14 @@ fn a_floating_pane_over_a_chip_makes_that_chip_not_hoverable() {
     let committed_regions = build_core_regions();
     let frame_layout = covered_render_snapshot
         .build_painted_frame_layout(ViewerChrome::default(), &committed_regions);
-    let hit_region = resolve_hit_region(frame_layout, pointer_position);
+    let hit_region = resolve_hit_region(frame_layout.clone(), pointer_position);
     let theme = Theme::default();
     let default_keymap_hints = KeymapHints::default();
+    let viewer_chrome_for_geometry = ViewerChrome::default();
     let frame_geometry = build_frame_geometry(
         &covered_render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &viewer_chrome_for_geometry,
         build_viewport_area(),
         &theme,
         &default_keymap_hints,

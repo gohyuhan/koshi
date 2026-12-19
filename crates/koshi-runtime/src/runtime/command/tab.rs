@@ -85,6 +85,7 @@ impl Server {
                 });
         }
 
+        let viewer_socket_bindings = self.viewer_socket_environment_bindings();
         let session = self
             .session_by_id
             .get_mut(&tab_target.session_id)
@@ -113,13 +114,21 @@ impl Server {
         let tab_name = generate_tab_name(session);
 
         let launch_working_directory = spawn_spec.working_directory.clone();
+        let runtime_directory_path = koshi_paths::resolve_runtime_directory();
         add_koshi_environment(
             &mut spawn_spec.environment_variables,
             tab_target.session_id,
             Some(tab_target.client_id),
             new_pane_id,
-            koshi_paths::resolve_runtime_directory().as_deref(),
+            runtime_directory_path.as_deref(),
             std::env::var_os("BROWSER").as_deref(),
+        );
+        add_viewer_socket_environment(
+            &mut spawn_spec.environment_variables,
+            &mut spawn_spec.environment_variable_removals,
+            tab_target.session_id,
+            runtime_directory_path.as_deref(),
+            &viewer_socket_bindings,
         );
 
         // Launch the child BEFORE committing any state. A failure returns

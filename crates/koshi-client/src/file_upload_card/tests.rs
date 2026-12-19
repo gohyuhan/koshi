@@ -40,7 +40,7 @@ fn find_card_button_cell(
     (0..24)
         .flat_map(|row| (0..80).map(move |column| Point { column, row }))
         .find(|screen_point| {
-            resolve_hit_region(frame_layout, *screen_point)
+            resolve_hit_region(frame_layout.clone(), *screen_point)
                 == HitRegion::FileUploadCardButton { card_button }
         })
         .expect("the card draws the button")

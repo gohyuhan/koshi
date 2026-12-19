@@ -1042,8 +1042,15 @@ impl Server {
         viewer_consent: ViewerConsent,
     ) {
         let was_port_detection_eligible = self.is_client_eligible_for_port_detection(client_id);
+        let previous_can_act_on_viewer = self
+            .viewer_consent_by_client_id
+            .get(&client_id)
+            .map(|previous_consent| previous_consent.can_server_act_on_viewer);
         if let Some(consent_slot) = self.viewer_consent_by_client_id.get_mut(&client_id) {
             *consent_slot = viewer_consent;
+        }
+        if previous_can_act_on_viewer == Some(true) && !viewer_consent.can_server_act_on_viewer {
+            self.close_viewer_socket_streams_for_client(client_id);
         }
         self.note_client_port_detection_eligibility_change(client_id, was_port_detection_eligible);
     }

@@ -51,13 +51,14 @@ use koshi_session::session::state::{FloatingPane, Session, SessionViewChanges, T
 use koshi_session::session::tab_ops;
 use koshi_test_support::fake_pty::FakePtyBackend;
 
+use crate::runtime::delivery_queue::DeliveryReceiver;
 use crate::runtime::event::RuntimeEvent;
 use crate::runtime::render_schedule::tests::{
     mark_changed_views_then_compute_frame_wait, subscribe_and_push_first_frame,
     DEFAULT_FRAME_INTERVAL_DURATION,
 };
 use koshi_ipc::placement::PanePlacementPreviewTarget;
-use koshi_ipc::protocol::FiredAction;
+use koshi_ipc::protocol::{FiredAction, ViewerConsent};
 use koshi_renderer::snapshot::{Delivery, PlacementSnapshot};
 
 use super::*;
@@ -341,6 +342,65 @@ pub(crate) fn create_session_with_attached_client(
         viewport_size,
         attached_at,
     ))
+}
+
+/// Seed a session with a local viewer and a remote viewer, record the remote
+/// viewer as the pane's last typist, and subscribe it for deliveries.
+pub(crate) fn build_remote_viewer_runtime(
+    has_whole_machine_grant: bool,
+    can_server_act_on_viewer: bool,
+) -> (Server, ClientId, PaneId, DeliveryReceiver) {
+    let (mut runtime, _fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
+    let session_id = SessionId::new();
+    let viewport_size = Size {
+        column_count: 80,
+        row_count: 24,
+    };
+    create_session_with_attached_client(
+        &mut runtime,
+        session_id,
+        viewport_size,
+        SystemTime::UNIX_EPOCH,
+    )
+    .expect("bootstrap the session");
+    let session = &runtime.session_by_id[&session_id];
+    let tab_id = *session.tabs.keys().next().expect("the session holds a tab");
+    let pane_id = session
+        .panes
+        .list_pane_records()
+        .next()
+        .expect("the session holds a pane")
+        .get_pane_id();
+    let client_id = ClientId::new();
+    let _ = runtime.handle_client_attach(
+        session_id,
+        client_id,
+        viewport_size,
+        None,
+        tab_id,
+        None,
+        true,
+        SystemTime::UNIX_EPOCH,
+        ClientOrigin::Remote {
+            has_whole_machine_grant,
+        },
+        None,
+        None,
+    );
+    runtime.viewer_consent_by_client_id.insert(
+        client_id,
+        ViewerConsent {
+            can_server_act_on_viewer,
+            should_auto_forward_ports: false,
+            should_show_system_notifications: false,
+        },
+    );
+    runtime
+        .last_typist_client_id_by_pane_id
+        .insert(pane_id, client_id);
+    let (delivery_receiver, _) = runtime.subscribe(client_id, 60, None);
+    runtime.handle_attach_answer_received(client_id);
+    (runtime, client_id, pane_id, delivery_receiver)
 }
 
 /// Attach a fresh local client to the one tab of `session_id` through
@@ -6690,6 +6750,13 @@ fn new_pane_without_command_spawns_the_default_shell() {
         koshi_paths::resolve_runtime_directory().as_deref(),
         std::env::var_os("BROWSER").as_deref(),
     );
+    add_viewer_socket_environment(
+        &mut expected_spawn_spec.environment_variables,
+        &mut expected_spawn_spec.environment_variable_removals,
+        session_id,
+        koshi_paths::resolve_runtime_directory().as_deref(),
+        &runtime.viewer_socket_environment_bindings(),
+    );
     assert_eq!(
         fake_pty_backend.get_spawn_spec(new_pane_id).unwrap(),
         expected_spawn_spec
@@ -6732,6 +6799,13 @@ fn new_pane_with_command_spawns_that_command() {
         new_pane_id,
         koshi_paths::resolve_runtime_directory().as_deref(),
         std::env::var_os("BROWSER").as_deref(),
+    );
+    add_viewer_socket_environment(
+        &mut launched_spawn_spec.environment_variables,
+        &mut launched_spawn_spec.environment_variable_removals,
+        session_id,
+        koshi_paths::resolve_runtime_directory().as_deref(),
+        &runtime.viewer_socket_environment_bindings(),
     );
     assert_eq!(
         fake_pty_backend.get_spawn_spec(new_pane_id).unwrap(),
@@ -13269,6 +13343,13 @@ fn new_tab_root_pane_carries_the_in_session_identity_env() {
         new_pane_id,
         koshi_paths::resolve_runtime_directory().as_deref(),
         std::env::var_os("BROWSER").as_deref(),
+    );
+    add_viewer_socket_environment(
+        &mut expected_spawn_spec.environment_variables,
+        &mut expected_spawn_spec.environment_variable_removals,
+        session_id,
+        koshi_paths::resolve_runtime_directory().as_deref(),
+        &runtime.viewer_socket_environment_bindings(),
     );
     assert_eq!(
         fake_pty_backend.get_spawn_spec(new_pane_id).unwrap(),

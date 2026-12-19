@@ -89,7 +89,7 @@ impl<'a> PlacedFloatingPane<'a> {
     /// `viewer_chrome.placement_handle_hover` is
     /// [`FloatingHandle`](PlacementHandleHover::FloatingHandle) of its
     /// floating pane id and pin state.
-    pub(crate) fn is_grab_handle_hovered(&self, viewer_chrome: ViewerChrome) -> bool {
+    pub(crate) fn is_grab_handle_hovered(&self, viewer_chrome: &ViewerChrome) -> bool {
         let floating_pane_slot = self.drawn_floating_pane_slot.floating_pane_slot;
         viewer_chrome.placement_handle_hover
             == Some(PlacementHandleHover::FloatingHandle {

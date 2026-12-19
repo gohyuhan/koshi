@@ -330,6 +330,8 @@ pub struct PartialKoshiConfig {
     /// `open-url-schemes` override: the list replaces the viewer's list
     /// whole.
     pub open_url_schemes: Option<Vec<String>>,
+    /// Viewer socket variables override.
+    pub viewer_socket_variables: Option<Vec<String>>,
 }
 
 impl PartialKoshiConfig {
@@ -380,6 +382,9 @@ impl PartialKoshiConfig {
                 &mut server_config.upload_cleanup_days,
                 file_transfer.upload_cleanup_days,
             );
+        }
+        if let Some(viewer_socket_variables) = self.viewer_socket_variables {
+            server_config.viewer_socket_variables = viewer_socket_variables;
         }
     }
 

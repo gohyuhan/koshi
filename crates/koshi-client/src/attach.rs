@@ -217,7 +217,7 @@ use koshi_ipc::remote_wire::RemoteSessionRow;
 use koshi_ipc::router::{
     resolve_router_endpoint_path, RouterRequestKind, RouterResult, SessionAddress, SessionSelector,
 };
-use koshi_ipc::transport::{FrameReader, FrameWriter, MAX_FRAME_BYTE_COUNT};
+use koshi_ipc::transport::{Connection, FrameReader, FrameWriter, MAX_FRAME_BYTE_COUNT};
 use koshi_ipc::wire::{MaybeKnown, WireName};
 use koshi_observability::cleanup::{install_panic_hook, TerminalCleanupGuard};
 use koshi_renderer::keybinding_hint_popup::KeybindingHintPopupContent;
@@ -271,6 +271,7 @@ mod pane_download;
 mod paste_upload;
 mod viewer_config_watch;
 mod viewer_open_request;
+mod viewer_socket_request;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -614,8 +615,8 @@ fn update_painted_pointer_hover(
     displayed_active_tab_id: TabId,
     viewer_paint: &mut ViewerPaint,
 ) -> PointerHoverClientChipGroups {
-    let frame_layout =
-        mouse_frame_snapshot.build_painted_frame_layout(viewer_paint.chrome, committed_regions);
+    let frame_layout = mouse_frame_snapshot
+        .build_painted_frame_layout(viewer_paint.chrome.clone(), committed_regions);
     let viewport_size = client.get_viewport_size();
     let viewport_area = RatatuiRect {
         x: 0,
@@ -626,7 +627,7 @@ fn update_painted_pointer_hover(
     let mouse_client_chip_groups = solve_painted_client_chip_groups(
         mouse_frame_snapshot,
         committed_regions,
-        viewer_paint.chrome,
+        &viewer_paint.chrome,
         viewport_area,
         client.get_theme(),
     );
@@ -642,7 +643,7 @@ fn update_painted_pointer_hover(
     let painted_client_chip_groups = solve_painted_client_chip_groups(
         displayed_frame_snapshot,
         committed_regions,
-        viewer_paint.chrome,
+        &viewer_paint.chrome,
         viewport_area,
         client.get_theme(),
     );
@@ -1255,7 +1256,7 @@ impl<B: Backend> Screen<B> {
             .expect("the committed snapshot is pending");
         let displayed_snapshot = displayed_render_snapshot.as_ref().unwrap_or(&snapshot);
         self.committed_regions = committed_regions.clone();
-        let painted_viewer_chrome = frame_paint.chrome;
+        let painted_viewer_chrome = frame_paint.chrome.clone();
         self.shown_viewer_paint = Some(frame_paint);
         self.shown_placement_display = placement_display;
         self.shown_animated_floating_pane_slots = animated_floating_pane_slots;
@@ -1272,12 +1273,12 @@ impl<B: Backend> Screen<B> {
         };
         let drawn_notifications = client.build_drawn_notifications(
             mouse_frame_snapshot
-                .build_painted_frame_layout(painted_viewer_chrome, &committed_regions),
+                .build_painted_frame_layout(painted_viewer_chrome.clone(), &committed_regions),
         );
         let mouse_frame = MouseFrame::from_snapshot(
             mouse_frame_snapshot,
             committed_regions,
-            painted_viewer_chrome,
+            painted_viewer_chrome.clone(),
             drawn_notifications,
             pointer_hover_chip_groups.mouse_frame_client_chip_groups,
         );
@@ -1454,7 +1455,7 @@ impl<B: Backend> Screen<B> {
             client.pointer_hover = shown_pointer_hover;
             return None;
         }
-        let painted_viewer_chrome = viewer_paint.chrome;
+        let painted_viewer_chrome = viewer_paint.chrome.clone();
         self.shown_viewer_paint = Some(viewer_paint);
         self.shown_placement_display = placement_display;
         self.shown_animated_floating_pane_slots = animated_floating_pane_slots;
@@ -1466,12 +1467,12 @@ impl<B: Backend> Screen<B> {
         );
         let drawn_notifications = client.build_drawn_notifications(
             mouse_frame_snapshot
-                .build_painted_frame_layout(painted_viewer_chrome, &self.committed_regions),
+                .build_painted_frame_layout(painted_viewer_chrome.clone(), &self.committed_regions),
         );
         Some(MouseFrame::from_snapshot(
             mouse_frame_snapshot,
             self.committed_regions.clone(),
-            painted_viewer_chrome,
+            painted_viewer_chrome.clone(),
             drawn_notifications,
             pointer_hover_chip_groups.mouse_frame_client_chip_groups,
         ))
@@ -1807,7 +1808,7 @@ impl<B: Backend> Screen<B> {
             return;
         };
         let last_frame_layout = last_snapshot
-            .build_painted_frame_layout(shown_viewer_paint.chrome, &self.committed_regions);
+            .build_painted_frame_layout(shown_viewer_paint.chrome.clone(), &self.committed_regions);
         for drawn_floating_pane_slot in last_frame_layout.list_drawn_floating_pane_slots() {
             let floating_pane_id = drawn_floating_pane_slot.floating_pane_slot.floating_pane_id;
             let is_minimized = pending_snapshot
@@ -2311,6 +2312,40 @@ enum Incoming {
         /// The chunk.
         image_chunk_frame: ImageChunkFrame,
     },
+    /// One viewer socket stream frame the session wrote.
+    ViewerSocketFrame {
+        /// Which connection the reader that sent this was reading, as
+        /// [`Incoming::Frame`] numbers it.
+        connection_index: u64,
+        /// The stream frame.
+        viewer_socket_frame: koshi_ipc::viewer_socket_stream::ViewerSocketFrame,
+    },
+    /// Bytes read from one local viewer agent socket.
+    ViewerSocketLocalBytes {
+        /// Which connection owns the stream.
+        connection_index: u64,
+        /// Which viewer socket request owns the stream.
+        viewer_socket_request_id: u64,
+        /// The bytes the agent wrote.
+        bytes: Vec<u8>,
+    },
+    /// The end of the local agent socket of one viewer socket stream.
+    ViewerSocketLocalEnded {
+        /// Which connection owns the stream.
+        connection_index: u64,
+        /// Which viewer socket request owns the stream.
+        viewer_socket_request_id: u64,
+    },
+    /// The result of opening the local agent socket of one viewer socket
+    /// request.
+    ViewerSocketLocalConnectFinished {
+        /// Which connection owns the request.
+        connection_index: u64,
+        /// Which viewer socket request owns the local socket.
+        viewer_socket_request_id: u64,
+        /// The opened local socket connection, or why it did not open.
+        local_connection_result: Result<Connection, IpcError>,
+    },
     /// The events of one read of this terminal and the instant it was read,
     /// or this terminal hanging up as a termination signal or a console close
     /// reports it, boxed.
@@ -2463,15 +2498,43 @@ struct Uplink {
     is_automatic_forwarding_on: bool,
 }
 
+/// One item the writer thread writes: a numbered JSON request, or one viewer
+/// socket stream frame.
+enum UplinkFrame {
+    Request(IpcRequest),
+    ViewerSocketBinary {
+        frame_head: [u8; koshi_ipc::viewer_socket_stream::VIEWER_SOCKET_FRAME_HEAD_BYTE_COUNT],
+        frame_body: Vec<u8>,
+    },
+}
+
 /// One writer thread [`spawn_uplink_writer`] started: the queue it writes from,
 /// and the signal of its end.
 struct UplinkWriter {
     /// The queue the thread writes from. Dropping it closes the queue, and the
-    /// thread ends once it has written every request already on it.
-    request_sender: mpsc::Sender<IpcRequest>,
+    /// thread ends once it has written every frame already on it.
+    request_sender: mpsc::Sender<UplinkFrame>,
+    /// Receives each request directly in tests that read sent requests
+    /// without waiting for a writer thread.
+    #[cfg(test)]
+    direct_request_sender: Option<mpsc::Sender<IpcRequest>>,
     /// Reports [`mpsc::RecvTimeoutError::Disconnected`] once the thread has
     /// ended. Nothing is ever sent on it.
     writer_end_receiver: mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl UplinkWriter {
+    /// A writer whose requests reach `request_sender` directly and owns no
+    /// thread.
+    fn from_request_sender(request_sender: mpsc::Sender<IpcRequest>) -> Self {
+        let (frame_sender, _frame_receiver) = mpsc::channel::<UplinkFrame>();
+        UplinkWriter {
+            request_sender: frame_sender,
+            direct_request_sender: Some(request_sender),
+            writer_end_receiver: mpsc::channel().1,
+        }
+    }
 }
 
 impl Uplink {
@@ -2492,9 +2555,48 @@ impl Uplink {
         };
         self.next_request_id += 1;
         if let Some(uplink_writer) = &self.uplink_writer {
-            let _ = uplink_writer.request_sender.send(ipc_request);
+            #[cfg(test)]
+            if let Some(direct_request_sender) = &uplink_writer.direct_request_sender {
+                let _ = direct_request_sender.send(ipc_request);
+                return request_id;
+            }
+            let _ = uplink_writer
+                .request_sender
+                .send(UplinkFrame::Request(ipc_request));
         }
         request_id
+    }
+
+    /// Queue one viewer socket stream frame for the writer thread.
+    fn send_viewer_socket_frame(
+        &mut self,
+        viewer_socket_frame: koshi_ipc::viewer_socket_stream::ViewerSocketFrame,
+    ) {
+        let Some(uplink_writer) = &self.uplink_writer else {
+            return;
+        };
+        use koshi_ipc::viewer_socket_stream::{build_viewer_socket_frame_head, ViewerSocketFrame};
+        let (frame_head, frame_body) = match viewer_socket_frame {
+            ViewerSocketFrame::Data {
+                viewer_socket_request_id,
+                bytes,
+            } => (
+                build_viewer_socket_frame_head(viewer_socket_request_id, false),
+                bytes,
+            ),
+            ViewerSocketFrame::End {
+                viewer_socket_request_id,
+            } => (
+                build_viewer_socket_frame_head(viewer_socket_request_id, true),
+                Vec::new(),
+            ),
+        };
+        let _ = uplink_writer
+            .request_sender
+            .send(UplinkFrame::ViewerSocketBinary {
+                frame_head,
+                frame_body,
+            });
     }
 
     /// Close the request queue and wait until its writer thread has written
@@ -2509,6 +2611,7 @@ impl Uplink {
         let Some(UplinkWriter {
             request_sender,
             writer_end_receiver,
+            ..
         }) = self.uplink_writer.take()
         else {
             return true;
@@ -4220,6 +4323,12 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
         incoming_sender.clone(),
         config_directory.map(Path::to_path_buf),
     );
+    let local_runtime_directory = ipc_client::resolve_runtime_directory().ok();
+    let mut viewer_socket_requests = viewer_socket_request::ViewerSocketRequests::new(
+        config_directory.map(Path::to_path_buf),
+        local_runtime_directory,
+        incoming_sender.clone(),
+    );
     let mut last_mouse_frame: Option<MouseFrame> = None;
     let mut image_cache = paint::ImageCache::new();
     let mut deferred_incoming_event = None;
@@ -4264,7 +4373,11 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                         uplink.pane_download.compute_next_wakeup(current_time),
                     ),
                 ),
-                next_ping_at.map(|ping_due_at| ping_due_at.saturating_duration_since(current_time)),
+                select_earliest_duration(
+                    viewer_socket_requests.compute_next_wakeup(current_time),
+                    next_ping_at
+                        .map(|ping_due_at| ping_due_at.saturating_duration_since(current_time)),
+                ),
             ),
             select_earliest_duration(
                 select_earliest_duration(
@@ -4319,6 +4432,18 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                     connection_index, ..
                 }
                 | Incoming::ImageChunk {
+                    connection_index, ..
+                }
+                | Incoming::ViewerSocketFrame {
+                    connection_index, ..
+                }
+                | Incoming::ViewerSocketLocalBytes {
+                    connection_index, ..
+                }
+                | Incoming::ViewerSocketLocalEnded {
+                    connection_index, ..
+                }
+                | Incoming::ViewerSocketLocalConnectFinished {
                     connection_index, ..
                 } if connection_index != current_connection_index => {}
                 Incoming::Painted {
@@ -4377,6 +4502,50 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                         break;
                     }
                 },
+                Incoming::ViewerSocketFrame {
+                    connection_index,
+                    viewer_socket_frame,
+                } => {
+                    viewer_socket_requests.handle_session_socket_frame(
+                        uplink,
+                        connection_index,
+                        viewer_socket_frame,
+                    );
+                }
+                Incoming::ViewerSocketLocalBytes {
+                    connection_index,
+                    viewer_socket_request_id,
+                    bytes,
+                } => {
+                    viewer_socket_requests.handle_local_socket_bytes(
+                        uplink,
+                        connection_index,
+                        viewer_socket_request_id,
+                        bytes,
+                    );
+                }
+                Incoming::ViewerSocketLocalEnded {
+                    connection_index,
+                    viewer_socket_request_id,
+                } => {
+                    viewer_socket_requests.handle_local_socket_ended(
+                        uplink,
+                        connection_index,
+                        viewer_socket_request_id,
+                    );
+                }
+                Incoming::ViewerSocketLocalConnectFinished {
+                    connection_index,
+                    viewer_socket_request_id,
+                    local_connection_result,
+                } => {
+                    viewer_socket_requests.handle_local_socket_connect_finished(
+                        uplink,
+                        connection_index,
+                        viewer_socket_request_id,
+                        local_connection_result,
+                    );
+                }
                 Incoming::Frame {
                     session_event_result,
                     ..
@@ -4498,6 +4667,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                                 &held_panes,
                                 &|pane_id| screen.is_pane_content_drawn(pane_id),
                             );
+                            viewer_socket_requests.reset_viewer_sockets(uplink, client);
                             if let Err(take_error) = client.take_held_command_rejections(
                                 &held_command_rejections,
                                 dropped_command_rejection_count,
@@ -4587,6 +4757,23 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                         // entries' cards show `pane closed`.
                         Ok(SessionEvent::PaneRemoved { pane_id }) => {
                             client.apply_notification_pane_removal(pane_id);
+                        }
+                        // A pane asked this terminal to share one of its
+                        // environment's sockets (`viewer_socket_request`).
+                        Ok(SessionEvent::ViewerSocketRequested {
+                            viewer_socket_request_id,
+                            pane_id,
+                            variable_name,
+                        }) => {
+                            viewer_socket_requests.take_viewer_socket_request(
+                                uplink,
+                                client,
+                                home,
+                                current_connection_index,
+                                viewer_socket_request_id,
+                                pane_id,
+                                variable_name,
+                            );
                         }
                         // A pane asked this terminal to open targets
                         // (`viewer_open_request`).
@@ -4689,6 +4876,12 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                         current_connection_index,
                         viewer_consent.can_server_act_on_viewer,
                     );
+                    viewer_socket_requests.update_viewer_access(
+                        uplink,
+                        client,
+                        current_connection_index,
+                        viewer_consent.can_server_act_on_viewer,
+                    );
                 }
                 Incoming::ViewerOpenFinished {
                     connection_index,
@@ -4720,6 +4913,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
             // The session refused every open request of this connection when
             // its client record went.
             viewer_open_requests.drop_waiting_opens(client);
+            viewer_socket_requests.drop_viewer_sockets(client);
             let placement_preview_target = client.find_placement_preview_target();
             let painted_input_view = client.get_painted_input_view();
             let is_viewer_local_input_mode_on = client.find_viewer_local_input_mode().is_some();
@@ -4889,6 +5083,12 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                 current_connection_index,
                 viewer_consent.can_server_act_on_viewer,
             );
+            viewer_socket_requests.update_viewer_access(
+                uplink,
+                client,
+                current_connection_index,
+                viewer_consent.can_server_act_on_viewer,
+            );
             let locally_measured_cell_size = terminal::read_local_cell_size();
             report_terminal_size_with_cell_size(
                 client,
@@ -4914,6 +5114,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
             continue;
         }
         let current_time = Instant::now();
+        viewer_socket_requests.expire_viewer_socket_questions(uplink, client, current_time);
         if next_ping_at.is_some_and(|ping_due_at| current_time >= ping_due_at) {
             uplink.send_request(IpcRequestKind::Ping);
             next_ping_at = Some(current_time + ping_interval);
@@ -4951,6 +5152,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
         uplink.note_session_name(last_mouse_frame.as_ref());
         uplink.apply_download_answers(client);
         viewer_open_requests.apply_viewer_open_answers(uplink, client);
+        viewer_socket_requests.apply_viewer_socket_answers(uplink, client);
         // The placement target and the local input mode are read after the
         // refresh. A waiting frame that the refresh paints can end a local
         // input mode.
@@ -5039,7 +5241,11 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::ForwardWorkerReport(_)
         | Incoming::ConfigFilesRead(_)
         | Incoming::ImageOutputReady
-        | Incoming::ViewerOpenFinished { .. } => 0,
+        | Incoming::ViewerOpenFinished { .. }
+        | Incoming::ViewerSocketFrame { .. }
+        | Incoming::ViewerSocketLocalBytes { .. }
+        | Incoming::ViewerSocketLocalEnded { .. }
+        | Incoming::ViewerSocketLocalConnectFinished { .. } => 0,
     }
 }
 
@@ -6167,7 +6373,13 @@ fn run_without_link<B: Backend, W: Write>(
         };
         match incoming_event {
             // A frame read from the connection that ended.
-            Incoming::Frame { .. } | Incoming::Painted { .. } | Incoming::ImageChunk { .. } => {}
+            Incoming::Frame { .. }
+            | Incoming::Painted { .. }
+            | Incoming::ImageChunk { .. }
+            | Incoming::ViewerSocketFrame { .. }
+            | Incoming::ViewerSocketLocalBytes { .. }
+            | Incoming::ViewerSocketLocalEnded { .. }
+            | Incoming::ViewerSocketLocalConnectFinished { .. } => {}
             // The next iteration starts with the refresh that paints the result.
             Incoming::ImageOutputReady => {}
             // No link stands to carry an answer to the session; a scheme
@@ -7250,6 +7462,12 @@ fn spawn_frame_reader(
                         connection_index,
                         image_chunk_frame,
                     },
+                    Ok(Some(SessionFrame::ViewerSocket(viewer_socket_frame))) => {
+                        Incoming::ViewerSocketFrame {
+                            connection_index,
+                            viewer_socket_frame,
+                        }
+                    }
                     Err(read_error) => Incoming::Frame {
                         connection_index,
                         session_event_result: Err(read_error),
@@ -7288,7 +7506,7 @@ fn spawn_frame_reader(
 /// one goes out. Any other failed write ends the thread, a write past the idle
 /// timeout of `writer` included.
 fn spawn_uplink_writer(mut writer: FrameWriter) -> UplinkWriter {
-    let (request_sender, request_receiver) = mpsc::channel::<IpcRequest>();
+    let (request_sender, request_receiver) = mpsc::channel::<UplinkFrame>();
     let (writer_end_sender, writer_end_receiver) = mpsc::channel::<()>();
     let _ = thread::Builder::new()
         .name("koshi-attach-writer".to_string())
@@ -7296,30 +7514,44 @@ fn spawn_uplink_writer(mut writer: FrameWriter) -> UplinkWriter {
             // Dropped when the thread ends, which disconnects
             // `writer_end_receiver`.
             let _writer_end_sender = writer_end_sender;
-            for ipc_request in request_receiver {
-                match writer.send(&ipc_request) {
-                    Ok(()) => {}
-                    Err(IpcError::FrameTooLarge {
-                        frame_byte_count,
-                        maximum_frame_byte_count,
-                    }) => {
-                        tracing::warn!(
+            for uplink_frame in request_receiver {
+                match uplink_frame {
+                    UplinkFrame::Request(ipc_request) => match writer.send(&ipc_request) {
+                        Ok(()) => {}
+                        Err(IpcError::FrameTooLarge {
                             frame_byte_count,
                             maximum_frame_byte_count,
-                            kind = ipc_request.request_kind.get_request_kind_name(),
-                            "request over the cap was not sent"
-                        );
-                    }
-                    Err(write_error) => {
-                        tracing::warn!(%write_error, "could not send to the session");
-                        break;
-                    }
+                        }) => {
+                            tracing::warn!(
+                                frame_byte_count,
+                                maximum_frame_byte_count,
+                                kind = ipc_request.request_kind.get_request_kind_name(),
+                                "request over the cap was not sent"
+                            );
+                        }
+                        Err(write_error) => {
+                            tracing::warn!(%write_error, "could not send to the session");
+                            break;
+                        }
+                    },
+                    UplinkFrame::ViewerSocketBinary {
+                        frame_head,
+                        frame_body,
+                    } => match writer.send_binary_with_head(&frame_head, &frame_body) {
+                        Ok(()) => {}
+                        Err(write_error) => {
+                            tracing::warn!(%write_error, "could not send a viewer socket frame");
+                            break;
+                        }
+                    },
                 }
             }
         })
         .expect("spawn attach writer thread");
     UplinkWriter {
         request_sender,
+        #[cfg(test)]
+        direct_request_sender: None,
         writer_end_receiver,
     }
 }

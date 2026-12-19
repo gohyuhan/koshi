@@ -1305,6 +1305,7 @@ fn spawn_attach_client_on_pty(
         std::env::remove_var(variable_name);
     }
     let spawn_spec = SpawnSpec {
+        environment_variable_removals: Default::default(),
         shell_kind: ShellKind::Other("koshi".to_string()),
         program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_koshi")),
         arguments: vec![

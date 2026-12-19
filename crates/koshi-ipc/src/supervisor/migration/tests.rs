@@ -41,6 +41,7 @@ fn serialize_previous_hello_uses_version_one_and_previous_field_names() {
 fn serialize_previous_spawn_write_resize_and_kill_preserves_payloads() {
     let pane_id = PaneId::new();
     let spawn_spec = SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("cmd.exe"),
         arguments: vec!["/C".to_string(), "echo".to_string()],
         working_directory: Some(PathBuf::from("C:\\work")),

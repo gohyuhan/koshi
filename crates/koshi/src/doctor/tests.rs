@@ -53,6 +53,7 @@ fn build_doctor_context(root_directory: &Path) -> DoctorContext {
         })),
         upload_cleanup_days: Some(30),
         attached_clients: None,
+        viewer_socket_variables: Vec::new(),
     }
 }
 
@@ -2519,6 +2520,48 @@ fn doctor_terminal_focus_says_no_router_runs_when_none_answered() {
 #[test]
 fn the_waiting_line_shows_after_half_a_second() {
     assert_eq!(WAITING_LINE_DELAY_DURATION, Duration::from_millis(500));
+}
+
+#[test]
+fn viewer_socket_check_shows_the_fixed_path_when_it_fits() {
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let mut doctor_context = build_doctor_context(root_directory.path());
+    let runtime_directory = PathBuf::from("/run/koshi");
+    doctor_context.runtime_directory = Some(runtime_directory.clone());
+    doctor_context.viewer_socket_variables = vec!["SSH_AUTH_SOCK".to_string()];
+    let socket_address = koshi_ipc::endpoint::compute_viewer_socket_address_for_placeholder_session(
+        &runtime_directory,
+        "SSH_AUTH_SOCK",
+    );
+
+    assert_eq!(
+        check_viewer_socket_paths(&doctor_context),
+        vec![DoctorOutcome::build_success_outcome(format!(
+            "SSH_AUTH_SOCK fixed socket path fits: {socket_address}"
+        ))]
+    );
+}
+
+#[test]
+fn viewer_socket_check_warns_with_the_variable_and_too_long_path() {
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let mut doctor_context = build_doctor_context(root_directory.path());
+    let variable_name = "A".repeat(220);
+    doctor_context.viewer_socket_variables = vec![variable_name.clone()];
+    let socket_address = koshi_ipc::endpoint::compute_viewer_socket_address_for_placeholder_session(
+        &root_directory.path().join("runtime"),
+        &variable_name,
+    );
+
+    assert_eq!(
+        check_viewer_socket_paths(&doctor_context),
+        vec![DoctorOutcome::build_warning_outcome(
+            format!(
+                "{variable_name} fixed socket path is too long for this system: {socket_address}"
+            ),
+            "shorten the runtime directory so panes receive the variable",
+        )]
+    );
 }
 
 #[test]

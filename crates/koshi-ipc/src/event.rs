@@ -373,6 +373,18 @@ pub enum SessionEvent {
         /// The pane whose receiving terminal reads the clipboard.
         pane_id: PaneId,
     },
+    /// Relay one connection to this viewer's socket named `variable_name`,
+    /// then send one
+    /// [`ViewerSocketAnswer`](crate::protocol::IpcRequestKind::ViewerSocketAnswer)
+    /// carrying `viewer_socket_request_id`. Sent to that client alone.
+    ViewerSocketRequested {
+        /// The number the answer and stream frames carry.
+        viewer_socket_request_id: u64,
+        /// The pane whose receiving terminal receives the stream.
+        pane_id: PaneId,
+        /// The environment variable whose value names the socket on each machine.
+        variable_name: String,
+    },
     /// The whole set of TCP ports pane programs listen on, in port order.
     /// Sent to a client alone, only while it may receive automatic
     /// forwards. The client forwards each port by itself where its
@@ -423,6 +435,7 @@ impl SessionEvent {
             SessionEvent::ForwardStartRequested { .. } => "ForwardStartRequested",
             SessionEvent::OpenOnViewerRequested { .. } => "OpenOnViewerRequested",
             SessionEvent::ClipboardReadRequested { .. } => "ClipboardReadRequested",
+            SessionEvent::ViewerSocketRequested { .. } => "ViewerSocketRequested",
             SessionEvent::PaneListeningPortsChanged { .. } => "PaneListeningPortsChanged",
         }
     }
@@ -456,6 +469,7 @@ impl WireVariants for SessionEvent {
         "ForwardStartRequested",
         "OpenOnViewerRequested",
         "ClipboardReadRequested",
+        "ViewerSocketRequested",
         "PaneListeningPortsChanged",
     ];
 }

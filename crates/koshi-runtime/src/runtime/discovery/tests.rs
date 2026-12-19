@@ -119,6 +119,7 @@ fn a_command_pane_reports_its_argv_program_first() {
         .list_leaf_pane_ids()[0];
 
     let spawn_spec = SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: "/bin/echo".into(),
         arguments: vec!["hello".to_string(), "world".to_string()],
         working_directory: None,

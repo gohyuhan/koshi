@@ -914,6 +914,13 @@ pub enum IpcRequestKind {
         /// The clipboard text, or the typed refusal.
         outcome: ClipboardReadOutcome,
     },
+    /// The receiving terminal accepts or refuses one viewer socket stream.
+    ViewerSocketAnswer {
+        /// The number the request carried.
+        viewer_socket_request_id: u64,
+        /// Whether the terminal opened its local socket for this stream.
+        accepted: bool,
+    },
     /// Find the link at one cell of `pane_id`'s visible content.
     FindPaneLink {
         /// The pane to inspect.
@@ -1275,6 +1282,7 @@ impl IpcRequestKind {
             IpcRequestKind::ForwardStartAnswer { .. } => "ForwardStartAnswer",
             IpcRequestKind::OpenOnViewer { .. } => "OpenOnViewer",
             IpcRequestKind::OpenOnViewerAnswer { .. } => "OpenOnViewerAnswer",
+            IpcRequestKind::ViewerSocketAnswer { .. } => "ViewerSocketAnswer",
             IpcRequestKind::ClipboardRead { .. } => "ClipboardRead",
             IpcRequestKind::ClipboardReadAnswer { .. } => "ClipboardReadAnswer",
             IpcRequestKind::FindPaneLink { .. } => "FindPaneLink",
@@ -1890,6 +1898,7 @@ impl WireVariants for IpcRequestKind {
         "ForwardStartAnswer",
         "OpenOnViewer",
         "OpenOnViewerAnswer",
+        "ViewerSocketAnswer",
         "ClipboardRead",
         "ClipboardReadAnswer",
         "FindPaneLink",

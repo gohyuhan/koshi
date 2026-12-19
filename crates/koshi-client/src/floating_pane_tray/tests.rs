@@ -1098,7 +1098,8 @@ fn a_tray_opened_before_its_frame_repaints_leaves_the_cells_beside_it_to_the_pan
     // tray takes (7, 1) 58x11. (68, 3) is a content cell of the top pane.
     let beside_tray_cell = Point { column: 68, row: 3 };
     let mut painted_tray_frame_layout = mouse_frame.build_frame_layout();
-    painted_tray_frame_layout.viewer_chrome.floating_pane_tray = client.floating_pane_tray;
+    std::sync::Arc::make_mut(&mut painted_tray_frame_layout.viewer_chrome).floating_pane_tray =
+        client.floating_pane_tray;
     assert_eq!(
         resolve_hit_region(painted_tray_frame_layout, beside_tray_cell),
         HitRegion::FloatingPaneTray

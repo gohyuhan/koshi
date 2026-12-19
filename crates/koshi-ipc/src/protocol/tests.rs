@@ -74,6 +74,7 @@ fn build_populated_test_command_envelope() -> CommandEnvelope {
         },
         working_directory: Some(PathBuf::from("/home/user")),
         spawn_spec: Some(SpawnSpec {
+            environment_variable_removals: Default::default(),
             program: PathBuf::from("/bin/zsh"),
             arguments: vec!["-l".to_string()],
             working_directory: Some(PathBuf::from("/home/user")),
@@ -443,6 +444,10 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
                 },
                 refusal: ViewerOpenRefusal::MissingOpener,
             },
+        },
+        IpcRequestKind::ViewerSocketAnswer {
+            viewer_socket_request_id: 7,
+            accepted: true,
         },
         IpcRequestKind::ClipboardRead {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),

@@ -16,7 +16,7 @@
 //! `RuntimeEvent` is not `Serialize`.
 
 use std::num::NonZeroU64;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime};
 
@@ -685,6 +685,49 @@ pub enum RuntimeEvent {
     /// then counts the marks of other clients' input that the taken frame
     /// named first as taken, and their expiry starts.
     QueuedFrameTaken,
+    /// A program connected to one pane viewer socket.
+    ViewerSocketAccepted {
+        /// The environment variable naming the socket.
+        variable_name: String,
+        /// The process id of the connecting peer, when the OS reports it.
+        peer_process_id: Option<u32>,
+        /// The accepted stream, held until the dispatcher takes it.
+        connection: Arc<Mutex<Option<koshi_ipc::transport::Connection>>>,
+        /// Signals that the dispatcher took the event.
+        acknowledgement_sender: SyncSender<()>,
+        /// Identifies the listener that accepted the connection.
+        listener_generation: u64,
+    },
+    /// A client answered a viewer socket request.
+    ViewerSocketAnswer {
+        /// The client whose connection carried the answer.
+        client_id: ClientId,
+        /// The request number the answer carries.
+        viewer_socket_request_id: u64,
+        /// Whether the client will carry the socket.
+        accepted: bool,
+    },
+    /// Bytes read from a program connected to a viewer socket.
+    ViewerSocketProgramBytes {
+        /// The stream's request id.
+        viewer_socket_request_id: u64,
+        /// Bytes to forward to the receiving client.
+        bytes: Vec<u8>,
+        /// Signals that the dispatcher took the event.
+        acknowledgement_sender: SyncSender<()>,
+    },
+    /// The program side of a viewer socket closed its writing direction.
+    ViewerSocketProgramEnded {
+        /// The stream's request id.
+        viewer_socket_request_id: u64,
+    },
+    /// A client sent a viewer socket frame or end marker.
+    ViewerSocketClientFrame {
+        /// The client whose connection carried the frame.
+        client_id: ClientId,
+        /// The frame.
+        frame: koshi_ipc::viewer_socket_stream::ViewerSocketFrame,
+    },
 }
 
 impl RuntimeEvent {
@@ -722,7 +765,9 @@ impl RuntimeEvent {
             | RuntimeEvent::SetPanePlacementPreview { client_id, .. }
             | RuntimeEvent::SetViewerLocalInputMode { client_id, .. }
             | RuntimeEvent::SetViewerConsent { client_id, .. }
-            | RuntimeEvent::ConfirmPanePlacement { client_id, .. } => Some(*client_id),
+            | RuntimeEvent::ConfirmPanePlacement { client_id, .. }
+            | RuntimeEvent::ViewerSocketAnswer { client_id, .. }
+            | RuntimeEvent::ViewerSocketClientFrame { client_id, .. } => Some(*client_id),
             RuntimeEvent::Ipc {
                 command_envelope, ..
             } => match command_envelope.command_source {
@@ -757,7 +802,10 @@ impl RuntimeEvent {
             | RuntimeEvent::DropUnclaimedClients { .. }
             | RuntimeEvent::ListeningPortScanFinished { .. }
             | RuntimeEvent::QueueRoomFreed
-            | RuntimeEvent::QueuedFrameTaken => None,
+            | RuntimeEvent::QueuedFrameTaken
+            | RuntimeEvent::ViewerSocketAccepted { .. }
+            | RuntimeEvent::ViewerSocketProgramBytes { .. }
+            | RuntimeEvent::ViewerSocketProgramEnded { .. } => None,
         }
     }
 }

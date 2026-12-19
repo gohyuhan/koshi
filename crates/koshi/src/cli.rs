@@ -1282,6 +1282,10 @@ pub enum ForwardCommand {
         #[arg(value_name = "FORWARD_ID")]
         forward_id: Option<u64>,
     },
+    /// Share this viewer's ssh agent with panes on one saved server while
+    /// this command runs.
+    #[command(name = "ssh-agent")]
+    SshAgent,
     /// Forward a named port, the port of a loopback URL, or the one port
     /// a pane listens on.
     Open {
@@ -2638,6 +2642,7 @@ fn build_spawn_spec_from_arguments(command_arguments: &[String]) -> SpawnSpec {
     let program = PathBuf::from(&command_arguments[0]);
     let shell_kind = ShellKind::from_program(&program);
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         program,
         arguments: command_arguments[1..].to_vec(),
         working_directory: None,

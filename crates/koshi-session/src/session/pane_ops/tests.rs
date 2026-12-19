@@ -485,6 +485,7 @@ fn commit_records_working_directory_and_spawn_spec_on_the_new_pane() {
         prepare_split_candidate(&session, tab_id, source_pane_id, Direction::Right);
     let working_directory = PathBuf::from("/work");
     let spawn_spec = SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("/usr/bin/htop"),
         arguments: Vec::new(),
         working_directory: None,

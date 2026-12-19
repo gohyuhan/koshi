@@ -235,7 +235,7 @@ pub enum HitRegion {
 /// letterbox margin that hits nothing.
 #[must_use]
 pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) -> HitRegion {
-    let viewport_area = compute_viewport_area(frame_layout);
+    let viewport_area = compute_viewport_area(frame_layout.clone());
     if viewport_area.width == 0 || viewport_area.height == 0 {
         return HitRegion::None;
     }
@@ -273,11 +273,11 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
 
     // The chrome rows are painted last, over the pane area beneath them: a cell
     // on those rows is chrome, whatever the layout put there.
-    let tabline_rect = compute_tabline_area(frame_layout, viewport_area);
+    let tabline_rect = compute_tabline_area(frame_layout.clone(), viewport_area);
     if is_screen_point_inside(tabline_rect, screen_point) {
-        return classify_tabline_region(frame_layout, tabline_rect, screen_point.column);
+        return classify_tabline_region(frame_layout.clone(), tabline_rect, screen_point.column);
     }
-    if let Some(statusline_rect) = compute_statusline_area(frame_layout, viewport_area) {
+    if let Some(statusline_rect) = compute_statusline_area(frame_layout.clone(), viewport_area) {
         if is_screen_point_inside(statusline_rect, screen_point) {
             let is_on_button = find_keybinding_hint_popup_button_column(statusline_rect)
                 .is_some_and(|button_column| screen_point.column >= button_column);
@@ -290,7 +290,7 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
 
     // The file upload card draws over the toast and the panes.
     if let Some(file_upload_card) = frame_layout.viewer_chrome.file_upload_card {
-        let frame_pane_area = compute_frame_pane_area(frame_layout, viewport_area);
+        let frame_pane_area = compute_frame_pane_area(frame_layout.clone(), viewport_area);
         if let Some(card_layout) = find_file_upload_card_layout(file_upload_card, frame_pane_area) {
             if let Some(card_button) = card_layout.find_button_at(screen_point) {
                 return HitRegion::FileUploadCardButton { card_button };
@@ -303,7 +303,7 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
 
     // The toast draws over every other part of the pane area: its close,
     // focus and answer controls, then every other cell it draws.
-    if let Some(toast_layout) = find_drawn_notification_toast_layout(frame_layout) {
+    if let Some(toast_layout) = find_drawn_notification_toast_layout(frame_layout.clone()) {
         if toast_layout
             .close_rect
             .is_some_and(|close_rect| close_rect.is_point_inside(screen_point))
@@ -330,22 +330,26 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
     }
 
     // The open tray draws over the notification center and the floating panes.
-    if let Some(tray_layout) = find_drawn_floating_pane_tray_layout(frame_layout) {
+    if let Some(tray_layout) = find_drawn_floating_pane_tray_layout(frame_layout.clone()) {
         if tray_layout.tray_rect.is_point_inside(screen_point) {
-            return classify_floating_pane_tray_region(frame_layout, &tray_layout, screen_point);
+            return classify_floating_pane_tray_region(
+                frame_layout.clone(),
+                &tray_layout,
+                screen_point,
+            );
         }
     }
 
     // The notification center draws over the floating panes, on the cells
     // its slide draws.
-    if let Some(center_layout) = find_drawn_notification_center_layout(frame_layout) {
+    if let Some(center_layout) = find_drawn_notification_center_layout(frame_layout.clone()) {
         if let Some(resting_point) = center_layout.find_resting_point(screen_point) {
             return classify_notification_center_region(&center_layout, resting_point);
         }
     }
 
     // Floating panes draw over the tiled layer and its letterbox margin.
-    let frame_pane_area = compute_frame_pane_area(frame_layout, viewport_area);
+    let frame_pane_area = compute_frame_pane_area(frame_layout.clone(), viewport_area);
     if let Some(pane_area_point) = compute_pane_area_point(frame_pane_area, screen_point) {
         for drawn_floating_pane_slot in frame_layout.list_drawn_floating_pane_slots().rev() {
             if drawn_floating_pane_slot
@@ -370,7 +374,7 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
         row: screen_point.row - effective_layout_rect.y,
     };
     classify_layout_area_point(active_layout_area, layout_point, |pane_id| {
-        is_placement_handle_shown(pane_id, frame_layout.viewer_chrome)
+        is_placement_handle_shown(pane_id, frame_layout.viewer_chrome.as_ref())
     })
 }
 
@@ -769,7 +773,7 @@ fn classify_tabline_region(
 /// letterbox margin around it.
 #[must_use]
 pub fn find_pane_content_rect(frame_layout: FrameLayout<'_>, pane_id: PaneId) -> Option<Rect> {
-    let viewport_area = compute_viewport_area(frame_layout);
+    let viewport_area = compute_viewport_area(frame_layout.clone());
     if viewport_area.width == 0 || viewport_area.height == 0 {
         return None;
     }
@@ -780,7 +784,7 @@ pub fn find_pane_content_rect(frame_layout: FrameLayout<'_>, pane_id: PaneId) ->
     if active_layout_area.is_every_pane_suppressed {
         return None;
     }
-    let frame_pane_area = compute_frame_pane_area(frame_layout, viewport_area);
+    let frame_pane_area = compute_frame_pane_area(frame_layout.clone(), viewport_area);
     let floating_content_rect =
         frame_layout
             .list_drawn_floating_pane_slots()
@@ -867,7 +871,7 @@ pub fn compute_clamped_pane_cell_to_grid(
 /// It resolves the same window the renderer draws and [`resolve_hit_region`] classifies.
 #[must_use]
 pub fn find_first_visible_tab_index(frame_layout: FrameLayout<'_>) -> Option<usize> {
-    let viewport_area = compute_viewport_area(frame_layout);
+    let viewport_area = compute_viewport_area(frame_layout.clone());
     if viewport_area.width == 0 || viewport_area.height == 0 {
         return None;
     }
@@ -879,12 +883,12 @@ pub fn find_first_visible_tab_index(frame_layout: FrameLayout<'_>) -> Option<usi
     {
         return None;
     }
-    let tabline_rect = compute_tabline_area(frame_layout, viewport_area);
+    let tabline_rect = compute_tabline_area(frame_layout.clone(), viewport_area);
     if tabline_rect.width == 0 || tabline_rect.height == 0 {
         return None;
     }
     Some(
-        solve_tabline_layout(frame_layout.get_tabline_inputs(), tabline_rect)
+        solve_tabline_layout(frame_layout.clone().get_tabline_inputs(), tabline_rect)
             .first_visible_tab_index,
     )
 }
@@ -967,7 +971,7 @@ fn compute_statusline_area(
 /// statusline: a viewport shorter than two rows, or a region solve with no
 /// statusline region.
 pub(crate) fn find_statusline_area(frame_layout: FrameLayout<'_>) -> Option<RatatuiRect> {
-    compute_statusline_area(frame_layout, compute_viewport_area(frame_layout))
+    compute_statusline_area(frame_layout.clone(), compute_viewport_area(frame_layout))
 }
 
 /// Whether `screen_point` is inside the half-open ratatui rectangle `screen_rect`.

@@ -138,6 +138,7 @@ fn spawn_spec_roundtrips() {
     environment_variables.insert("TERM".to_string(), "xterm-256color".to_string());
     environment_variables.insert("LANG".to_string(), "en_US.UTF-8".to_string());
     let spawn_spec = SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("/bin/zsh"),
         arguments: vec!["-l".to_string()],
         working_directory: Some(PathBuf::from("/home/u")),
@@ -404,6 +405,7 @@ fn spawn_spec_serializes_with_its_field_names_and_sorted_env() {
     environment_variables.insert("TERM".to_string(), "xterm-256color".to_string());
     environment_variables.insert("LANG".to_string(), "en_US.UTF-8".to_string());
     let spawn_spec = SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("/bin/zsh"),
         arguments: vec!["-l".to_string()],
         working_directory: Some(PathBuf::from("/home/u")),
@@ -440,6 +442,7 @@ fn spawn_spec_shell_derives_the_kind_from_the_program_and_takes_no_arguments() {
     assert_eq!(
         spawn_spec,
         SpawnSpec {
+            environment_variable_removals: Default::default(),
             program: PathBuf::from("/usr/bin/fish"),
             arguments: Vec::new(),
             working_directory: Some(working_directory),

@@ -6,6 +6,7 @@
 
 use std::time::SystemTime;
 
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -1149,4 +1150,123 @@ fn writing_a_program_file_into_a_missing_directory_is_program_file_write() {
         }
         unexpected_result => panic!("expected ProgramFileWrite, got {unexpected_result:?}"),
     }
+}
+
+/// The viewer socket address uses the session id, the variable and the
+/// platform's socket spelling. The placeholder holds the nil session id.
+#[test]
+fn viewer_socket_address_names_the_session_and_variable() {
+    let session_id = SessionId::from_uuid(
+        Uuid::parse_str("0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b").expect("valid uuid"),
+    );
+    let runtime_directory = Path::new("/run/koshi");
+    let socket_address =
+        compute_viewer_socket_address(runtime_directory, session_id, "SSH_AUTH_SOCK");
+    #[cfg(unix)]
+    assert_eq!(
+        socket_address,
+        "/run/koshi/session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.SSH_AUTH_SOCK.sock"
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        socket_address,
+        "koshi-session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b-SSH_AUTH_SOCK"
+    );
+    let placeholder_address =
+        compute_viewer_socket_address_for_placeholder_session(runtime_directory, "SSH_AUTH_SOCK");
+    #[cfg(unix)]
+    assert_eq!(
+        placeholder_address,
+        "/run/koshi/session-00000000-0000-0000-0000-000000000000.SSH_AUTH_SOCK.sock"
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        placeholder_address,
+        "koshi-session-00000000-0000-0000-0000-000000000000-SSH_AUTH_SOCK"
+    );
+}
+
+/// A path one byte under the platform's socket limit fits; one at the limit
+/// does not. A Windows pipe path of 256 code units fits, including `\\.\pipe\`.
+#[test]
+fn viewer_socket_path_limit_matches_the_platform_socket_address() {
+    #[cfg(target_os = "macos")]
+    {
+        assert!(does_viewer_socket_path_fit(&"a".repeat(103)));
+        assert!(!does_viewer_socket_path_fit(&"a".repeat(104)));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        assert!(does_viewer_socket_path_fit(&"a".repeat(107)));
+        assert!(!does_viewer_socket_path_fit(&"a".repeat(108)));
+    }
+    #[cfg(windows)]
+    {
+        assert!(does_viewer_socket_path_fit(&"a".repeat(247)));
+        assert!(!does_viewer_socket_path_fit(&"a".repeat(248)));
+    }
+}
+
+/// A fixed path that does not fit gives no environment value. A fitting path
+/// gives the Unix socket path, and on Windows the pipe spelling.
+#[test]
+fn viewer_socket_environment_value_refuses_a_path_over_the_limit() {
+    let session_id = SessionId::from_uuid(
+        Uuid::parse_str("0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b").expect("valid uuid"),
+    );
+    let long_directory = "a".repeat(112);
+    #[cfg(unix)]
+    assert_eq!(
+        compute_viewer_socket_environment_value(
+            Path::new(&long_directory),
+            session_id,
+            "SSH_AUTH_SOCK"
+        ),
+        None
+    );
+    #[cfg(windows)]
+    assert!(compute_viewer_socket_environment_value(
+        Path::new(&long_directory),
+        session_id,
+        "SSH_AUTH_SOCK"
+    )
+    .is_some());
+    let short_directory = Path::new("/run/koshi");
+    let environment_value =
+        compute_viewer_socket_environment_value(short_directory, session_id, "SSH_AUTH_SOCK")
+            .expect("the short path fits");
+    #[cfg(unix)]
+    assert_eq!(
+        environment_value,
+        "/run/koshi/session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.SSH_AUTH_SOCK.sock"
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        environment_value,
+        r"\\.\pipe\koshi-session-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b-SSH_AUTH_SOCK"
+    );
+}
+
+/// The ssh agent share marker is stable for one server reference, and a
+/// running `koshi forward ssh-agent` shares it.
+#[test]
+fn forward_ssh_agent_marker_reports_its_shared_lock() {
+    let test_directory = TempDir::new().expect("create test directory");
+    let runtime_directory = test_directory.path();
+    let marker_path = resolve_forward_ssh_agent_lock_path(runtime_directory, "desk");
+    let marker_hash = crate::bytes::format_hex(&Sha256::digest(b"desk"));
+    assert!(marker_path.ends_with(format!("forward-ssh-agent-{marker_hash}.lock")));
+    assert!(!is_forward_ssh_agent_running(runtime_directory, "desk"));
+    let marker_file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&marker_path)
+        .expect("create the marker file");
+    assert!(!is_forward_ssh_agent_running(runtime_directory, "desk"));
+    marker_file.lock_shared().expect("hold the shared lock");
+    assert!(is_forward_ssh_agent_running(runtime_directory, "desk"));
+    drop(marker_file);
+    assert!(!is_forward_ssh_agent_running(runtime_directory, "desk"));
 }

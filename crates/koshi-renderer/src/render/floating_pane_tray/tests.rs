@@ -56,7 +56,7 @@ fn render_tray_frame_rows(
         &build_frame_geometry(
             render_snapshot,
             &CommittedRegions::build_core(render_snapshot.client_snapshot.viewport_size, 0),
-            viewer_chrome,
+            &viewer_chrome,
             build_viewport_area(render_snapshot),
             &Theme::default(),
             &KeymapHints::default(),
@@ -416,7 +416,7 @@ fn the_cursor_under_the_open_tray_is_hidden_and_shows_once_the_tray_closes() {
         get_cursor_position(&build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            build_open_tray_viewer_chrome(0),
+            &build_open_tray_viewer_chrome(0),
             viewport_area,
             &Theme::default(),
             &KeymapHints::default()
@@ -427,7 +427,7 @@ fn the_cursor_under_the_open_tray_is_hidden_and_shows_once_the_tray_closes() {
         get_cursor_position(&build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             viewport_area,
             &Theme::default(),
             &KeymapHints::default()
@@ -440,7 +440,7 @@ fn the_cursor_under_the_open_tray_is_hidden_and_shows_once_the_tray_closes() {
 fn each_listed_row_draws_the_open_tray_as_a_frame_of_every_row_and_other_rows_keep_their_cells() {
     let render_snapshot = build_htop_and_logs_render_snapshot();
     let viewer_chrome = build_open_tray_viewer_chrome(0);
-    let every_row_buffer = render_tray_frame(&render_snapshot, viewer_chrome);
+    let every_row_buffer = render_tray_frame(&render_snapshot, viewer_chrome.clone());
     let viewport_area = build_viewport_area(&render_snapshot);
     let row_width = usize::from(viewport_area.width);
     let list_row_cells = |render_buffer: &Buffer, row_index: u16| {
@@ -459,7 +459,7 @@ fn each_listed_row_draws_the_open_tray_as_a_frame_of_every_row_and_other_rows_ke
 
         render_tray_frame_rows(
             &render_snapshot,
-            viewer_chrome,
+            viewer_chrome.clone(),
             DrawnRows::Listed(&listed_rows),
             &mut listed_row_buffer,
         );

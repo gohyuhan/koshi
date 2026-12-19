@@ -1055,7 +1055,7 @@ impl NotificationHistory {
         let toast_entry = self
             .list_merged_entries()
             .find(|merged_entry| merged_entry.notification_id == toast_notification_id)?;
-        find_question_kind(toast_entry.subject?)
+        find_question_kind(toast_entry.subject.as_ref()?)
     }
 
     /// Whether the history can take one more entry that asks a question:
@@ -1111,6 +1111,64 @@ impl NotificationHistory {
         self.list_merged_entries()
             .find(|merged_entry| merged_entry.notification_id == notification_id)
             .and_then(find_subject_open_request_id)
+    }
+
+    /// The viewer socket request the entry `notification_id` asks about, or
+    /// `None` for an entry the history does not hold and an entry about
+    /// anything else.
+    #[must_use]
+    pub(crate) fn find_entry_viewer_socket_request_id(
+        &self,
+        notification_id: NotificationId,
+    ) -> Option<u64> {
+        self.list_merged_entries()
+            .find(|merged_entry| merged_entry.notification_id == notification_id)
+            .and_then(find_subject_viewer_socket_request_id)
+    }
+
+    /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
+    /// the viewer's own queue as the question about the viewer socket request
+    /// `viewer_socket_request_id`, naming `server_reference`. With
+    /// `should_show_toasts`, the arrival queues a toast preview while the
+    /// center is closed.
+    pub(crate) fn post_viewer_socket_request_entry(
+        &mut self,
+        text: &str,
+        viewer_socket_request_id: u64,
+        server_reference: &str,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) {
+        let posted_entry = self
+            .client_queue
+            .post_core_entry(
+                NotificationSeverity::Info,
+                text,
+                Some(NotificationSubject::ViewerSocketRequest {
+                    viewer_socket_request_id,
+                    server_reference: server_reference.to_owned(),
+                }),
+                NonZeroU32::MIN,
+                created_at,
+            )
+            .clone();
+        let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
+        self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
+    }
+
+    /// Remove the entry that asks about the viewer socket request
+    /// `viewer_socket_request_id`. Does nothing when no entry asks about it.
+    pub(crate) fn remove_viewer_socket_request_entry(&mut self, viewer_socket_request_id: u64) {
+        let request_notification_id = self
+            .list_merged_entries()
+            .find(|merged_entry| {
+                find_subject_viewer_socket_request_id(merged_entry)
+                    == Some(viewer_socket_request_id)
+            })
+            .map(|merged_entry| merged_entry.notification_id);
+        if let Some(request_notification_id) = request_notification_id {
+            self.dismiss_merged_entry(request_notification_id);
+        }
     }
 
     /// Remove the entry that asks about the open request
@@ -1440,27 +1498,44 @@ impl NotificationHistory {
 /// The download offer `notification_entry` asks about, or `None` for an
 /// entry about anything else.
 fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<TransferId> {
-    match notification_entry.subject? {
+    match notification_entry.subject.as_ref()? {
         NotificationSubject::DownloadOffer { download_id_bytes } => {
-            Some(TransferId::from_bytes(download_id_bytes))
+            Some(TransferId::from_bytes(*download_id_bytes))
         }
         NotificationSubject::Client(_)
         | NotificationSubject::Pane { .. }
-        | NotificationSubject::OpenRequest { .. } => None,
+        | NotificationSubject::OpenRequest { .. }
+        | NotificationSubject::ViewerSocketRequest { .. } => None,
     }
 }
 
 /// The open request `notification_entry` asks about, or `None` for an entry
 /// about anything else.
 fn find_subject_open_request_id(notification_entry: &NotificationEntry) -> Option<u64> {
-    match notification_entry.subject? {
+    match notification_entry.subject.as_ref()? {
         NotificationSubject::OpenRequest {
             open_on_viewer_request_id,
             ..
-        } => Some(open_on_viewer_request_id),
+        } => Some(*open_on_viewer_request_id),
         NotificationSubject::Client(_)
         | NotificationSubject::Pane { .. }
-        | NotificationSubject::DownloadOffer { .. } => None,
+        | NotificationSubject::DownloadOffer { .. }
+        | NotificationSubject::ViewerSocketRequest { .. } => None,
+    }
+}
+
+/// The viewer socket request `notification_entry` asks about, or `None` for
+/// an entry about anything else.
+fn find_subject_viewer_socket_request_id(notification_entry: &NotificationEntry) -> Option<u64> {
+    match notification_entry.subject.as_ref()? {
+        NotificationSubject::ViewerSocketRequest {
+            viewer_socket_request_id,
+            ..
+        } => Some(*viewer_socket_request_id),
+        NotificationSubject::Client(_)
+        | NotificationSubject::Pane { .. }
+        | NotificationSubject::DownloadOffer { .. }
+        | NotificationSubject::OpenRequest { .. } => None,
     }
 }
 
@@ -1469,6 +1544,7 @@ fn find_subject_open_request_id(notification_entry: &NotificationEntry) -> Optio
 fn is_question_entry(notification_entry: &NotificationEntry) -> bool {
     notification_entry
         .subject
+        .as_ref()
         .is_some_and(|notification_subject| find_question_kind(notification_subject).is_some())
 }
 

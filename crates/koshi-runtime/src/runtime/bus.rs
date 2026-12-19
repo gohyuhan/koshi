@@ -923,6 +923,64 @@ impl EventBus {
         }
     }
 
+    /// Put one viewer socket request numbered `viewer_socket_request_id` on a
+    /// live subscriber's queue. Returns `true` when queued.
+    pub(crate) fn try_send_viewer_socket_request(
+        &mut self,
+        subscriber_id: SubscriberId,
+        viewer_socket_request_id: u64,
+        pane_id: PaneId,
+        variable_name: String,
+    ) -> bool {
+        match self.try_send_delivery(
+            subscriber_id,
+            Delivery::ViewerSocketRequested {
+                viewer_socket_request_id,
+                pane_id,
+                variable_name,
+            },
+        ) {
+            QueueDeliveryStatus::Sent => true,
+            QueueDeliveryStatus::Dropped => {
+                tracing::warn!(
+                    subscriber_id = %subscriber_id,
+                    viewer_socket_request_id,
+                    "viewer socket request dropped; subscriber desynced, awaiting snapshot"
+                );
+                false
+            }
+            QueueDeliveryStatus::Skipped => false,
+        }
+    }
+
+    /// Put one viewer socket frame on a live subscriber's queue. Returns
+    /// `true` when queued.
+    pub(crate) fn try_send_viewer_socket_frame(
+        &mut self,
+        subscriber_id: SubscriberId,
+        viewer_socket_request_id: u64,
+        frame: koshi_ipc::viewer_socket_stream::ViewerSocketFrame,
+    ) -> bool {
+        match self.try_send_delivery(
+            subscriber_id,
+            Delivery::ViewerSocketFrame {
+                viewer_socket_request_id,
+                frame,
+            },
+        ) {
+            QueueDeliveryStatus::Sent => true,
+            QueueDeliveryStatus::Dropped => {
+                tracing::warn!(
+                    subscriber_id = %subscriber_id,
+                    viewer_socket_request_id,
+                    "viewer socket frame dropped; subscriber desynced, awaiting snapshot"
+                );
+                false
+            }
+            QueueDeliveryStatus::Skipped => false,
+        }
+    }
+
     /// Put one viewer open request numbered `open_on_viewer_request_id` on a
     /// live subscriber's queue.
     ///
@@ -1500,6 +1558,16 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
             clipboard_read_request_id: *clipboard_read_request_id,
             pane_id: *pane_id,
         }),
+        Delivery::ViewerSocketRequested {
+            viewer_socket_request_id,
+            pane_id,
+            variable_name,
+        } => Some(SessionEvent::ViewerSocketRequested {
+            viewer_socket_request_id: *viewer_socket_request_id,
+            pane_id: *pane_id,
+            variable_name: variable_name.clone(),
+        }),
+        Delivery::ViewerSocketFrame { .. } => None,
     }
 }
 

@@ -526,12 +526,12 @@ fn a_toast_room_needs_a_10_column_box_for_the_header_and_the_first_text_row_and_
     let two_text_row_toast = build_toast_viewer_chrome(ToastPosition::TopRight, 2, 0);
 
     assert!(has_room_at(80, 5, ViewerChrome::default()));
-    assert!(has_room_at(80, 5, no_text_toast));
-    assert!(!has_room_at(80, 5, two_text_row_toast));
-    assert!(has_room_at(80, 6, two_text_row_toast));
+    assert!(has_room_at(80, 5, no_text_toast.clone()));
+    assert!(!has_room_at(80, 5, two_text_row_toast.clone()));
+    assert!(has_room_at(80, 6, two_text_row_toast.clone()));
     assert!(!has_room_at(80, 4, no_text_toast));
-    assert!(has_room_at(10, 24, two_text_row_toast));
-    assert!(!has_room_at(9, 24, two_text_row_toast));
+    assert!(has_room_at(10, 24, two_text_row_toast.clone()));
+    assert!(!has_room_at(9, 24, two_text_row_toast.clone()));
     assert!(!has_room_at(0, 0, two_text_row_toast));
 }
 
@@ -1663,7 +1663,9 @@ fn list_test_toast_answer_rects(
     toast_rect: Rect,
     question_kind: QuestionKind,
 ) -> Vec<(QuestionAnswer, Rect)> {
-    list_toast_question_answer_rects(toast_rect, question_kind).collect()
+    list_toast_question_answer_rects(toast_rect, &question_kind)
+        .map(|(question_answer, rect, _)| (question_answer, rect))
+        .collect()
 }
 
 /// Each answer word of `question_kind` on the top border of a card that
@@ -1672,7 +1674,9 @@ fn list_test_card_answer_columns(
     body_rect: Rect,
     question_kind: QuestionKind,
 ) -> Vec<(QuestionAnswer, std::ops::Range<u16>)> {
-    list_card_question_answer_columns(body_rect, question_kind).collect()
+    list_card_question_answer_columns(body_rect, &question_kind)
+        .map(|(question_answer, columns, _)| (question_answer, columns))
+        .collect()
 }
 
 #[test]
@@ -1884,7 +1888,7 @@ fn a_card_about_a_held_pane_names_its_pane_on_its_top_border_until_the_pane_is_m
         .iter()
         .flatten()
         .filter(|card_row| card_row.is_top_border)
-        .map(|card_row| card_row.card_control)
+        .map(|card_row| card_row.card_control.clone())
         .collect::<Vec<_>>()
     };
 
@@ -1978,5 +1982,124 @@ fn the_drawn_card_under_its_focus_button_names_its_pane() {
             pressed_button: None,
         }),
         "the header row under `↗` is the card, not the button"
+    );
+}
+
+/// Each card answer of `question_kind` with its label and columns for a body
+/// at `body_rect`.
+fn list_test_card_answer_labels(
+    body_rect: Rect,
+    question_kind: QuestionKind,
+) -> Vec<(QuestionAnswer, std::ops::Range<u16>, String)> {
+    list_card_question_answer_columns(body_rect, &question_kind)
+        .map(|(question_answer, columns, label)| (question_answer, columns, label.into_owned()))
+        .collect()
+}
+
+#[test]
+fn viewer_socket_answers_use_short_labels_when_the_card_lacks_room() {
+    let question_kind = QuestionKind::ViewerSocket {
+        server_reference: String::from("desk"),
+    };
+    let narrow_body = build_test_rect(57, 4, 22, 17);
+    assert_eq!(
+        list_test_card_answer_labels(narrow_body, question_kind.clone()),
+        vec![
+            (QuestionAnswer::AllowOnce, 61..64, String::from(" Yes")),
+            (
+                QuestionAnswer::AlwaysShareSocket,
+                65..71,
+                String::from(" Always")
+            ),
+            (
+                QuestionAnswer::DenyShareSocket,
+                72..76,
+                String::from(" Deny")
+            ),
+        ]
+    );
+    assert_eq!(
+        list_test_card_answer_columns(narrow_body, question_kind.clone()),
+        vec![
+            (QuestionAnswer::AllowOnce, 61..64),
+            (QuestionAnswer::AlwaysShareSocket, 65..71),
+            (QuestionAnswer::DenyShareSocket, 72..76),
+        ]
+    );
+    let wide_body = build_test_rect(0, 4, 38, 17);
+    assert_eq!(
+        list_test_card_answer_labels(wide_body, question_kind),
+        vec![
+            (
+                QuestionAnswer::AllowOnce,
+                4..14,
+                String::from(" Allow once")
+            ),
+            (
+                QuestionAnswer::AlwaysShareSocket,
+                15..30,
+                String::from(" Always for desk")
+            ),
+            (
+                QuestionAnswer::DenyShareSocket,
+                31..35,
+                String::from(" Deny")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn viewer_socket_toast_answers_use_short_labels_in_a_24_column_box() {
+    let question_kind = QuestionKind::ViewerSocket {
+        server_reference: String::from("desk"),
+    };
+    let labels: Vec<_> =
+        list_toast_question_answer_rects(build_test_rect(56, 1, 24, 4), &question_kind)
+            .map(|(question_answer, rect, label)| (question_answer, rect, label.into_owned()))
+            .collect();
+    assert_eq!(
+        labels,
+        vec![
+            (
+                QuestionAnswer::AllowOnce,
+                build_test_row_rect(59, 1, 4),
+                String::from(" Yes")
+            ),
+            (
+                QuestionAnswer::AlwaysShareSocket,
+                build_test_row_rect(63, 1, 7),
+                String::from(" Always")
+            ),
+            (
+                QuestionAnswer::DenyShareSocket,
+                build_test_row_rect(70, 1, 5),
+                String::from(" Deny")
+            ),
+        ]
+    );
+    let full_labels: Vec<_> =
+        list_toast_question_answer_rects(build_test_rect(0, 1, 48, 4), &question_kind)
+            .map(|(question_answer, rect, label)| (question_answer, rect, label.into_owned()))
+            .collect();
+    assert_eq!(
+        full_labels,
+        vec![
+            (
+                QuestionAnswer::AllowOnce,
+                build_test_row_rect(11, 1, 11),
+                String::from(" Allow once")
+            ),
+            (
+                QuestionAnswer::AlwaysShareSocket,
+                build_test_row_rect(22, 1, 16),
+                String::from(" Always for desk")
+            ),
+            (
+                QuestionAnswer::DenyShareSocket,
+                build_test_row_rect(38, 1, 5),
+                String::from(" Deny")
+            ),
+        ]
     );
 }

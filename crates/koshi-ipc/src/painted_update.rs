@@ -125,6 +125,8 @@ pub enum SessionBinaryFrame {
     PaintedUpdatePart(PaintedUpdatePart),
     /// One chunk of an image record.
     ImageChunk(ImageChunkFrame),
+    /// One viewer socket stream frame.
+    ViewerSocket(crate::viewer_socket_stream::ViewerSocketFrame),
     /// A frame of a kind this build does not know. The reader skips it.
     Unknown {
         /// The frame's kind byte.
@@ -342,6 +344,12 @@ pub enum SessionBinaryFrameDecodeError {
     TrailingBytes {
         /// The count of bytes after the last section.
         trailing_byte_count: usize,
+    },
+    /// A viewer socket stream frame does not decode.
+    #[error("the viewer socket frame does not decode: {detail}")]
+    MalformedViewerSocketFrame {
+        /// The decode failure text.
+        detail: String,
     },
     /// The JSON of the [`PaintedFrame`] or of the [`PanePlacementPreview`]
     /// does not decode.
@@ -639,6 +647,15 @@ pub fn decode_session_binary_frame(
     };
     if frame_kind == IMAGE_CHUNK_FRAME_KIND {
         return decode_image_chunk_frame(frame_payload).map(SessionBinaryFrame::ImageChunk);
+    }
+    if frame_kind == crate::viewer_socket_stream::VIEWER_SOCKET_FRAME_KIND {
+        return crate::viewer_socket_stream::decode_viewer_socket_frame(&frame_payload)
+            .map(SessionBinaryFrame::ViewerSocket)
+            .map_err(
+                |decode_error| SessionBinaryFrameDecodeError::MalformedViewerSocketFrame {
+                    detail: decode_error.to_string(),
+                },
+            );
     }
     if frame_kind != PAINTED_UPDATE_FRAME_KIND {
         return Ok(SessionBinaryFrame::Unknown { frame_kind });

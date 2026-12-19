@@ -73,7 +73,7 @@ pub enum NotificationQueueOwner {
 }
 
 /// What one entry reports on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NotificationSubject {
     /// A join or leave notice about this client.
     Client(ClientId),
@@ -99,6 +99,14 @@ pub enum NotificationSubject {
         /// Whether the question offers `Always`: every target of the request
         /// that asks is a URL of one scheme the viewer does not trust.
         can_trust_url_scheme: bool,
+    },
+    /// A viewer socket request sent to this viewer that it has not answered.
+    /// Only a viewer's own queue holds it.
+    ViewerSocketRequest {
+        /// The number the session gave the request.
+        viewer_socket_request_id: u64,
+        /// The server name shown in the question.
+        server_reference: String,
     },
 }
 
@@ -175,7 +183,8 @@ impl NotificationEntry {
             Some(
                 NotificationSubject::Client(_)
                 | NotificationSubject::DownloadOffer { .. }
-                | NotificationSubject::OpenRequest { .. },
+                | NotificationSubject::OpenRequest { .. }
+                | NotificationSubject::ViewerSocketRequest { .. },
             )
             | None => None,
         }

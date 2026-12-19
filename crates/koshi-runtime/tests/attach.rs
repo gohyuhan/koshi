@@ -213,7 +213,9 @@ fn the_frame_that_shows_a_viewers_lock_names_the_lock_command_it_sent() {
                         SessionFrame::Painted(received_painted_frame) => {
                             Some(received_painted_frame.painted_frame.client_snapshot.clone())
                         }
-                        SessionFrame::Event(_) | SessionFrame::ImageChunk(_) => None,
+                        SessionFrame::Event(_)
+                        | SessionFrame::ImageChunk(_)
+                        | SessionFrame::ViewerSocket(_) => None,
                     })
                     .collect();
                 (
@@ -1750,7 +1752,10 @@ fn list_mouse_answers(
                 request_id,
                 mouse_answers,
             }) => Some((*request_id, mouse_answers.clone())),
-            SessionFrame::Event(_) | SessionFrame::Painted(_) | SessionFrame::ImageChunk(_) => None,
+            SessionFrame::Event(_)
+            | SessionFrame::Painted(_)
+            | SessionFrame::ImageChunk(_)
+            | SessionFrame::ViewerSocket(_) => None,
         })
         .collect()
 }

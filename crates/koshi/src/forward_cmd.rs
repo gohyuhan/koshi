@@ -375,14 +375,27 @@ pub fn run_forward_command(
 ) -> Result<(), CliError> {
     if command.is_some() && (!local_specs.is_empty() || !remote_specs.is_empty()) {
         return Err(CliError::InvalidArgs {
-            detail: "koshi forward takes -L/-R specs or a verb (list, close, open), not both"
-                .to_string(),
+            detail:
+                "koshi forward takes -L/-R specs or a verb (list, close, open, ssh-agent), not both"
+                    .to_string(),
         });
     }
     if command.is_none() && local_specs.is_empty() && remote_specs.is_empty() {
         return Err(CliError::InvalidArgs {
-            detail: "koshi forward needs -L/-R specs, or a list, close or open verb".to_string(),
+            detail: "koshi forward needs -L/-R specs, or a list, close, open or ssh-agent verb"
+                .to_string(),
         });
+    }
+    if matches!(command, Some(ForwardCommand::SshAgent)) {
+        let Some(server_reference_text) = server_reference else {
+            return Err(CliError::InvalidArgs {
+                detail: "koshi forward ssh-agent runs on the viewer with --remote <server>"
+                    .to_string(),
+            });
+        };
+        let saved_server = resolve_saved_server_for_forward(server_reference_text)?;
+        let server_label = remote_client::format_saved_server_label(&saved_server);
+        return run_viewer_ssh_agent(&saved_server, &server_label);
     }
     if let Some(ForwardCommand::Close {
         should_close_all,
@@ -598,6 +611,7 @@ fn run_pane_forward_command(
                 unexpected_result => Err(unexpected_router_result(unexpected_result)),
             }
         }
+        Some(ForwardCommand::SshAgent) => unreachable!(),
         Some(ForwardCommand::Open { target }) => run_pane_forward_open(in_session_context, target),
         None => {
             let mut specs: Vec<ForwardSpec> = Vec::new();
@@ -735,36 +749,59 @@ fn list_pane_ports_in_pane(
     }
 }
 
-/// The saved server `server_reference_text` names, for a viewer-shell
-/// forward.
-///
-/// # Errors
-/// [`CliError::InvalidArgs`] when the server is not saved or holds no
+/// The saved server `server_reference_text` names, without requiring a
 /// certificate fingerprint.
 fn resolve_saved_server_for_forward(
     server_reference_text: &str,
 ) -> Result<koshi_ipc::remote_servers::SavedServer, CliError> {
     match remote_client::resolve_server(server_reference_text, None)? {
-        ServerReference::Saved(saved_server) => {
-            if saved_server.certificate_fingerprint.is_none() {
-                return Err(CliError::InvalidArgs {
-                    detail: format!(
-                        "{} holds no certificate fingerprint, so it is not dialled; \
-                         run `koshi remote edit {}` and give it one",
-                        koshi_link::remote_client::format_saved_server_label(&saved_server),
-                        server_reference_text
-                    ),
-                });
-            }
-            Ok(saved_server)
-        }
+        ServerReference::Saved(saved_server) => Ok(saved_server),
         ServerReference::New { .. } => Err(CliError::InvalidArgs {
             detail: format!(
-                "koshi forward needs the grant secret of a saved server; save \
-                 {server_reference_text} with koshi remote new first"
+                "koshi forward needs a saved server; save {server_reference_text} with \
+                 koshi remote new first"
             ),
         }),
     }
+}
+
+/// Hold the ssh agent share marker of `saved_server` open until Ctrl+C.
+fn run_viewer_ssh_agent(
+    saved_server: &koshi_ipc::remote_servers::SavedServer,
+    server_label: &str,
+) -> Result<(), CliError> {
+    let server_reference = saved_server
+        .server_name
+        .as_deref()
+        .unwrap_or(&saved_server.server_address);
+    let runtime_directory = ipc_client::resolve_runtime_directory()?;
+    let lock_path = koshi_ipc::endpoint::resolve_forward_ssh_agent_lock_path(
+        &runtime_directory,
+        server_reference,
+    );
+    let marker_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|io_error| CliError::IpcUnavailable {
+            detail: format!(
+                "cannot open the ssh agent share marker {}: {io_error}",
+                lock_path.display()
+            ),
+        })?;
+    marker_file
+        .lock_shared()
+        .map_err(|io_error| CliError::IpcUnavailable {
+            detail: format!("cannot hold the ssh agent share marker: {io_error}"),
+        })?;
+    println!("this machine's ssh agent is shared with {server_label} while this command runs");
+    let sigint_wait = Arc::new(SigintWait::new());
+    watch_for_sigint(&sigint_wait)?;
+    sigint_wait.wait();
+    drop(marker_file);
+    Ok(())
 }
 
 /// Run the viewer door: this process carries the forwards under the
@@ -778,10 +815,15 @@ fn run_viewer_forward_command(
 ) -> Result<(), CliError> {
     let saved_server = resolve_saved_server_for_forward(server_reference_text)?;
     let server_label = remote_client::format_saved_server_label(&saved_server);
-    let certificate_fingerprint = saved_server
-        .certificate_fingerprint
-        .clone()
-        .expect("checked by resolve_saved_server_for_forward");
+    let Some(certificate_fingerprint) = saved_server.certificate_fingerprint.clone() else {
+        return Err(CliError::InvalidArgs {
+            detail: format!(
+                "{} holds no certificate fingerprint, so it is not dialled; \
+                 run `koshi remote edit {}` and give it one",
+                server_label, server_reference_text
+            ),
+        });
+    };
     let port_lock_directory =
         koshi_link::forward_client::port_lock::resolve_forward_port_lock_directory().ok_or_else(
             || CliError::InvalidArgs {
@@ -821,6 +863,7 @@ fn run_viewer_forward_command(
             print_closed_forward_ids(&closed_forward_ids);
             Ok(())
         }
+        Some(ForwardCommand::SshAgent) => unreachable!(),
         Some(ForwardCommand::Open { target }) => run_viewer_forward_open(
             &mut forward_carrier,
             grant_credential,

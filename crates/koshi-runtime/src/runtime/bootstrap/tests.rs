@@ -404,6 +404,13 @@ fn bootstrap_session_injects_the_in_session_identity_env() {
         koshi_paths::resolve_runtime_directory().as_deref(),
         std::env::var_os("BROWSER").as_deref(),
     );
+    add_viewer_socket_environment(
+        &mut expected_shell_spec.environment_variables,
+        &mut expected_shell_spec.environment_variable_removals,
+        session_id,
+        koshi_paths::resolve_runtime_directory().as_deref(),
+        &server.viewer_socket_environment_bindings(),
+    );
     assert_eq!(
         fake_pty_backend.get_spawn_spec(pane_id).unwrap(),
         expected_shell_spec
@@ -483,6 +490,13 @@ fn profile_panes_carry_the_in_session_identity_env() {
             pane_id,
             koshi_paths::resolve_runtime_directory().as_deref(),
             std::env::var_os("BROWSER").as_deref(),
+        );
+        add_viewer_socket_environment(
+            &mut expected_pane_shell_spec.environment_variables,
+            &mut expected_pane_shell_spec.environment_variable_removals,
+            session_id,
+            koshi_paths::resolve_runtime_directory().as_deref(),
+            &server.viewer_socket_environment_bindings(),
         );
         assert_eq!(
             fake_pty_backend.get_spawn_spec(pane_id).unwrap(),

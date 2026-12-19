@@ -333,7 +333,7 @@ pub(crate) fn render_frame_to_buffer(
         &build_frame_geometry(
             render_snapshot,
             committed_regions,
-            viewer_chrome,
+            &viewer_chrome,
             viewport_area,
             theme,
             keymap_hints,
@@ -402,7 +402,7 @@ fn render_placement_preview(
         &build_frame_geometry(
             render_snapshot,
             &build_whole_viewport_regions(viewport_area.width, viewport_area.height),
-            viewer_chrome,
+            &viewer_chrome,
             viewport_area,
             &Theme::default(),
             &KeymapHints::default(),
@@ -569,7 +569,7 @@ fn committed_regions_keep_panes_and_cursor_inside_a_side_region() {
         get_cursor_position(&build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_viewport_area(&render_snapshot),
             &Theme::default(),
             &KeymapHints::default()
@@ -783,7 +783,7 @@ fn get_whole_viewport_cursor_position(render_snapshot: &RenderSnapshot) -> Optio
     get_cursor_position(&build_frame_geometry(
         render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         viewport_area,
         &Theme::default(),
         &KeymapHints::default(),
@@ -2214,7 +2214,7 @@ fn reused_buffer_is_blanked_before_painting() {
         &build_frame_geometry(
             &render_snapshot,
             &build_whole_viewport_regions(viewport_area.width, viewport_area.height),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             viewport_area,
             &Theme::default(),
             &KeymapHints::default(),
@@ -3667,7 +3667,7 @@ fn letterbox_clips_to_a_buffer_smaller_than_the_area() {
         &build_frame_geometry(
             &render_snapshot,
             &build_core_regions(60, 12),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             RatatuiRect::new(0, 0, 60, 12),
             &Theme::default(),
             &KeymapHints::default(),
@@ -3712,7 +3712,7 @@ fn an_area_smaller_than_the_committed_regions_letterboxes_nothing_below_it() {
         &build_frame_geometry(
             &render_snapshot,
             &build_core_regions(60, 12),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             viewport_area,
             &Theme::default(),
             &KeymapHints::default(),
@@ -5027,7 +5027,7 @@ fn get_core_cursor_position(
     get_cursor_position(&build_frame_geometry(
         render_snapshot,
         &build_core_regions(viewport_area.width, viewport_area.height),
-        viewer_chrome,
+        &viewer_chrome,
         viewport_area,
         &Theme::default(),
         &KeymapHints::default(),
@@ -5518,7 +5518,7 @@ fn render_core_frame_rows(
         &build_frame_geometry(
             render_snapshot,
             &CommittedRegions::build_core(render_snapshot.client_snapshot.viewport_size, 0),
-            viewer_chrome,
+            &viewer_chrome,
             build_viewport_area(render_snapshot),
             &Theme::default(),
             &KeymapHints::default(),
@@ -5552,7 +5552,7 @@ fn each_listed_row_ends_as_a_frame_that_draws_every_row_leaves_it_and_no_cell_re
         let mut every_row_buffer = Buffer::empty(viewport_area);
         render_core_frame_rows(
             &render_snapshot,
-            viewer_chrome,
+            viewer_chrome.clone(),
             image_render_mode,
             DrawnRows::Every,
             &mut every_row_buffer,
@@ -5574,7 +5574,7 @@ fn each_listed_row_ends_as_a_frame_that_draws_every_row_leaves_it_and_no_cell_re
             let mut listed_row_buffer = build_stale_buffer(&mut seeded_sequence, viewport_area);
             render_core_frame_rows(
                 &render_snapshot,
-                viewer_chrome,
+                viewer_chrome.clone(),
                 image_render_mode,
                 DrawnRows::Listed(&listed_rows),
                 &mut listed_row_buffer,
@@ -5642,10 +5642,11 @@ fn list_core_changed_screen_rows(
         CommittedRegions::build_core(previous_render_snapshot.client_snapshot.viewport_size, 0);
     let frame_theme = Theme::default();
     let default_keymap_hints = KeymapHints::default();
+    let viewer_chrome_for_geometry = ViewerChrome::default();
     let previous_frame_geometry = build_frame_geometry(
         previous_render_snapshot,
         &previous_committed_regions,
-        ViewerChrome::default(),
+        &viewer_chrome_for_geometry,
         build_viewport_area(previous_render_snapshot),
         &frame_theme,
         &default_keymap_hints,
@@ -5658,7 +5659,7 @@ fn list_core_changed_screen_rows(
         &build_frame_geometry(
             next_render_snapshot,
             &CommittedRegions::build_core(next_render_snapshot.client_snapshot.viewport_size, 0),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_viewport_area(next_render_snapshot),
             &Theme::default(),
             &KeymapHints::default(),
@@ -6204,7 +6205,7 @@ fn a_waiting_pane_border_takes_the_attention_style_over_focus_and_hover() {
 
     render_snapshot.pane_snapshots[0].is_waiting = true;
     let render_buffer =
-        render_snapshot_with_viewer_chrome(&render_snapshot, hover_viewer_chrome, 40, 8);
+        render_snapshot_with_viewer_chrome(&render_snapshot, hover_viewer_chrome.clone(), 40, 8);
     assert_eq!(
         (render_buffer[(0, 1)].fg, render_buffer[(0, 1)].modifier),
         attention_color_and_modifier

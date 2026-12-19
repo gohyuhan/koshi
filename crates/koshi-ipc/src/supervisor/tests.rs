@@ -55,6 +55,7 @@ fn build_test_pty_size() -> PtySize {
 /// A spawn spec at fixed values, so its encoding is byte-stable.
 fn build_test_spawn_spec() -> SpawnSpec {
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("/bin/sh"),
         arguments: vec!["-c".to_string(), "echo hi".to_string()],
         working_directory: None,

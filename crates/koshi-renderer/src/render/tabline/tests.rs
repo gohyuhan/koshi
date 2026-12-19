@@ -144,7 +144,7 @@ fn build_tabline_area(column_count: u16) -> RatatuiRect {
 fn build_tabline_inputs(tabline_test_frame: &TablineTestFrame) -> TablineInputs<'_> {
     tabline_test_frame
         .render_snapshot
-        .build_frame_layout(tabline_test_frame.viewer_chrome)
+        .build_frame_layout(tabline_test_frame.viewer_chrome.clone())
         .get_tabline_inputs()
 }
 
@@ -763,7 +763,7 @@ fn the_active_pane_placement_mode_is_shown_in_the_right_block() {
         format_right_block_text(
             tabline_test_frame
                 .render_snapshot
-                .build_frame_layout(tabline_test_frame.viewer_chrome)
+                .build_frame_layout(tabline_test_frame.viewer_chrome.clone())
                 .get_tabline_inputs()
         ),
         " PLACE PANE "
@@ -780,7 +780,7 @@ fn a_composed_mode_tag_pushes_the_right_block_further_left() {
         format_right_block_text(
             tabline_test_frame
                 .render_snapshot
-                .build_frame_layout(tabline_test_frame.viewer_chrome)
+                .build_frame_layout(tabline_test_frame.viewer_chrome.clone())
                 .get_tabline_inputs()
         ),
         right_block_text
@@ -1283,7 +1283,7 @@ fn draw_paints_the_reconnecting_tag_while_the_viewer_has_no_link() {
         format_right_block_text(
             tabline_test_frame
                 .render_snapshot
-                .build_frame_layout(tabline_test_frame.viewer_chrome)
+                .build_frame_layout(tabline_test_frame.viewer_chrome.clone())
                 .get_tabline_inputs()
         ),
         reconnecting_tag_text
@@ -1415,7 +1415,7 @@ fn the_version_badge_text_is_kept_at_exactly_enough_room_and_dropped_one_cell_sh
         build_tabline_frame("s", &[("one", true)], None, LockMode::Normal, false);
     let tabline_layout = tabline_test_frame
         .render_snapshot
-        .build_frame_layout(tabline_test_frame.viewer_chrome);
+        .build_frame_layout(tabline_test_frame.viewer_chrome.clone());
     let tabline_inputs = tabline_layout.get_tabline_inputs();
 
     let full_session_block = build_session_block(tabline_inputs.session_name, u16::MAX);

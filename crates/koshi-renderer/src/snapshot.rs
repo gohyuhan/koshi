@@ -257,7 +257,7 @@ impl RenderSnapshot {
         FrameLayout {
             session_snapshot: &self.session_snapshot,
             client_snapshot: &self.client_snapshot,
-            viewer_chrome,
+            viewer_chrome: Arc::new(viewer_chrome),
             committed_regions: None,
         }
     }
@@ -485,6 +485,23 @@ pub enum Delivery {
         /// The pane the request came from.
         pane_id: koshi_core::ids::PaneId,
     },
+    /// Ask the subscriber's client to carry its local socket named
+    /// `variable_name` for the pane's program.
+    ViewerSocketRequested {
+        /// The number the client's answer carries.
+        viewer_socket_request_id: u64,
+        /// The pane whose process opened the socket.
+        pane_id: koshi_core::ids::PaneId,
+        /// The environment variable naming the socket.
+        variable_name: String,
+    },
+    /// One frame of a viewer socket stream.
+    ViewerSocketFrame {
+        /// The viewer socket request the frame belongs to.
+        viewer_socket_request_id: u64,
+        /// The frame payload.
+        frame: koshi_ipc::viewer_socket_stream::ViewerSocketFrame,
+    },
 }
 
 /// One pane download offered to a subscriber's client.
@@ -509,7 +526,7 @@ pub struct DownloadOfferDelivery {
 /// These values belong to one viewer. None is stored on the session or carried
 /// in a snapshot; the viewer hands them in when it hit-tests a frame and again
 /// when it paints one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ViewerChrome {
     /// The pane the viewer's pointer is over, or `None` over koshi's own chrome.
     /// The renderer draws an unfocused pane under the pointer in the hover color
@@ -648,7 +665,7 @@ pub struct NotificationButton {
 
 /// One viewer's toast as one frame draws it: its corner, its height and how
 /// far it has slid in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationToast {
     /// The corner of the pane area the toast sits in.
     pub toast_position: ToastPosition,
@@ -845,7 +862,7 @@ pub struct Reconnecting {
 /// solve unset, and hit-testing then works from the built-in geometry. A [`MouseFrame`]
 /// fills the solve in with the one that placed the pane area when the frame was
 /// painted, and the viewer chrome with the one painted with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameLayout<'a> {
     /// The session being viewed, including its solved active tab.
     pub session_snapshot: &'a SessionSnapshot,
@@ -855,7 +872,7 @@ pub struct FrameLayout<'a> {
     /// the input mode, the pane placement preview, the tab strip's scroll, the
     /// reconnect state, the floating pane move draft, and the floating pane
     /// tray.
-    pub viewer_chrome: ViewerChrome,
+    pub viewer_chrome: Arc<ViewerChrome>,
     /// The region solve committed with the painted frame. `None` leaves
     /// hit-testing on the built-in geometry: the pane area is the whole area,
     /// the tabline its top row, the statusline its bottom row.
@@ -915,30 +932,33 @@ impl<'a> FrameLayout<'a> {
     pub fn list_drawn_floating_pane_slots(
         &self,
     ) -> impl DoubleEndedIterator<Item = DrawnFloatingPaneSlot<'a>> + 'a {
-        let frame_layout = *self;
-        let active_tab_layout_area = &frame_layout
+        let frame_layout = self.clone();
+        let active_tab_layout_area = frame_layout
             .session_snapshot
             .active_tab_snapshot
-            .layout_area;
+            .layout_area
+            .clone();
+        let filter_frame_layout = frame_layout.clone();
         frame_layout
             .session_snapshot
             .floating_pane_slots
             .iter()
             .filter(move |floating_pane_slot| {
-                frame_layout
+                filter_frame_layout
                     .viewer_chrome
-                    .is_floating_pane_slot_drawn(active_tab_layout_area, floating_pane_slot)
+                    .is_floating_pane_slot_drawn(&active_tab_layout_area, floating_pane_slot)
             })
             .map(move |floating_pane_slot| {
-                let outer_rect = match frame_layout.viewer_chrome.floating_pane_move_draft {
+                let outer_rect = match frame_layout.viewer_chrome.floating_pane_move_draft.as_ref()
+                {
                     Some(floating_pane_move_draft)
                         if floating_pane_move_draft.floating_pane_id
                             == floating_pane_slot.floating_pane_id
                             && !floating_pane_slot.is_pinned =>
                     {
                         let frame_pane_area = compute_frame_pane_area(
-                            frame_layout,
-                            compute_viewport_area(frame_layout),
+                            frame_layout.clone(),
+                            compute_viewport_area(frame_layout.clone()),
                         );
                         Rect::from_origin_and_size(
                             floating_pane_move_draft.top_left_cell,
@@ -1047,7 +1067,7 @@ impl MouseFrame {
         FrameLayout {
             session_snapshot: &self.session_snapshot,
             client_snapshot: &self.client_snapshot,
-            viewer_chrome: self.viewer_chrome,
+            viewer_chrome: Arc::new(self.viewer_chrome.clone()),
             committed_regions: Some(&self.committed_regions),
         }
     }

@@ -3208,6 +3208,7 @@ fn run_takes_an_optional_source_pane() {
             },
             working_directory: None,
             spawn_spec: Some(SpawnSpec {
+                environment_variable_removals: Default::default(),
                 program: PathBuf::from("htop"),
                 arguments: vec![],
                 working_directory: None,
@@ -3487,6 +3488,7 @@ fn build_spawn_spec_from_arguments_takes_the_first_token_as_the_program() {
     assert_eq!(
         build_spawn_spec_from_arguments(&["htop".to_string(), "-d".to_string(), "5".to_string()]),
         SpawnSpec {
+            environment_variable_removals: Default::default(),
             program: PathBuf::from("htop"),
             arguments: vec!["-d".to_string(), "5".to_string()],
             working_directory: None,
@@ -3770,6 +3772,7 @@ fn action_subcommands_map_to_their_exact_commands() {
                 },
                 working_directory: None,
                 spawn_spec: Some(SpawnSpec {
+                    environment_variable_removals: Default::default(),
                     program: PathBuf::from("htop"),
                     arguments: vec!["-d".to_string(), "5".to_string()],
                     working_directory: None,
@@ -4675,6 +4678,7 @@ fn run_accepts_an_empty_program_token() {
             },
             working_directory: None,
             spawn_spec: Some(SpawnSpec {
+                environment_variable_removals: Default::default(),
                 program: PathBuf::new(),
                 arguments: vec![],
                 working_directory: None,

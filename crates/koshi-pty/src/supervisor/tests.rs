@@ -390,6 +390,7 @@ fn build_opening_supervisor_results(
 /// supervisor answers the request instead of spawning anything.
 fn build_shell_spawn_spec(shell_script: &str) -> SpawnSpec {
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("/bin/sh"),
         arguments: vec!["-c".to_string(), shell_script.to_string()],
         working_directory: None,

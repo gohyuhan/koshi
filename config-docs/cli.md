@@ -1162,6 +1162,7 @@ exits 0.
 | `koshi remote list [--format table\|json]` | List the servers this machine has saved |
 | `koshi remote forget <SERVER>` | Drop one saved server |
 | `koshi remote set-secret <SERVER>` | Replace the secret of one saved server |
+| `koshi forward ssh-agent --remote <SERVER>` | Share this terminal's ssh agent with panes on the saved server while the command runs |
 
 The four `share` verbs run on the machine holding the sessions. The rest run
 on the machine connecting to it.
@@ -1776,6 +1777,31 @@ them first.
 
 Tokens are granted only from the machine holding the sessions.
 
+### Sharing your ssh agent
+
+Run `koshi forward ssh-agent --remote desk` on the terminal that holds the ssh
+agent. The viewer's `remote-server "desk"` block must have
+`allow-remote-actions #true`. While the command runs, each connection to a
+pane's `SSH_AUTH_SOCK` on `desk` connects to the agent of this terminal. A pane
+on `desk` uses this terminal's agent with no question while the command runs.
+The command prints `this machine's ssh agent is shared with desk while this
+command runs` and stays running until Ctrl+C.
+
+The viewer config of `desk` can share the agent without the command. Put
+`share-sockets "SSH_AUTH_SOCK"` in the `remote-server "desk"` block of
+[`koshi.kdl`](koshi.md#remote-server), with `allow-remote-actions #true`. With
+neither the command nor the setting, the session asks `pane …a1b2 on desk asks
+to use your ssh agent (SSH_AUTH_SOCK)` on the receiving terminal. The first
+connection waits for `Allow once`, `Always for desk` or `Deny`. `Always for
+desk` writes the variable into `share-sockets` for that server.
+[`koshi.kdl`](koshi.md#viewer-socket-variables)
+describes the fixed path that panes see and the refusal a denied connection
+gets. No key bytes leave this terminal, and the agent answers only while the
+person at this terminal is the last typist of the pane.
+
+The command needs a saved server. It fails with `koshi forward needs a saved
+server; save desk with koshi remote new first` when the server is not saved.
+
 ### Copies made in a pane
 
 With `pane-clipboard-writes { allow #true }` in the `koshi.kdl` of the machine
@@ -2007,6 +2033,7 @@ The checks run in this order:
 | `remote connections` | How many open connections the running router holds from another machine |
 | `uploads` | How many finished and unfinished uploads the uploads folder of this machine holds, their sizes, and `koshi.kdl`'s `file-transfer.upload-cleanup-days` |
 | `terminal focus` | The terminal focus each attached client last reported, and whether a client sends no focus reports |
+| `viewer socket path` | The fixed socket path each `viewer-socket-variables` name gives to a new pane, and whether it fits the operating system limit |
 
 The `router log file` and `session directory` rows report facts and rate
 nothing. The `uploads` row reads `warn` when the uploads folder could not be
@@ -2016,7 +2043,12 @@ deleted 1 day after it started, unless an upload is sending to it, whatever
 `warn` once for each attached client whose terminal sends no focus report, and
 names that client and its session. It reads `warn` once more when a session
 did not answer, and names how many. It reads `ok` when every attached client
-reports its focus, when no client is attached, and when no router runs. The `remote connections` row reads `warn` when the running router
+reports its focus, when no client is attached, and when no router runs. The
+`viewer socket path` rows report one row for each variable in
+`viewer-socket-variables`. Each row names the fixed socket path that a new pane
+receives the variable for. It reads `warn` when the path is longer than the
+system limit and the variable is left unset in new panes; its help reads
+`shorten the runtime directory so panes receive the variable`. The `remote connections` row reads `warn` when the running router
 did not answer, and rates nothing else. The `session log file` row reads
 `warn` when `KOSHI` is set and the rest of the pane identity is missing or
 malformed. The `remote access` row rates one thing: it reads `warn` when the

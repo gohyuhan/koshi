@@ -27,7 +27,7 @@ use crate::resume::{LAYOUT_NOT_RESTORED_NOTICE_BYTES, LAYOUT_NOT_RESTORED_NOTIFI
 use crate::runtime::command::{
     compute_pane_spawn_sizes, compute_root_pane_pty_size, generate_tab_name,
 };
-use crate::runtime::spawn_env::add_koshi_environment;
+use crate::runtime::spawn_env::{add_koshi_environment, add_viewer_socket_environment};
 use crate::server::Server;
 
 #[cfg(test)]
@@ -61,13 +61,21 @@ impl Server {
         // Launch the shell first: on failure nothing is registered. The spawn spec
         // carries the pane's in-session identity vars in its env overlay.
         let mut spawn_spec = self.build_default_shell_spec(None, BTreeMap::new());
+        let runtime_directory_path = koshi_paths::resolve_runtime_directory();
         add_koshi_environment(
             &mut spawn_spec.environment_variables,
             session_id,
             None,
             pane_id,
-            koshi_paths::resolve_runtime_directory().as_deref(),
+            runtime_directory_path.as_deref(),
             std::env::var_os("BROWSER").as_deref(),
+        );
+        add_viewer_socket_environment(
+            &mut spawn_spec.environment_variables,
+            &mut spawn_spec.environment_variable_removals,
+            session_id,
+            runtime_directory_path.as_deref(),
+            &self.viewer_socket_environment_bindings(),
         );
         pty_backend.spawn_pane(pane_id, spawn_spec, root_pane_pty_size)?;
 
@@ -244,6 +252,13 @@ impl Server {
                     runtime_directory_path.as_deref(),
                     std::env::var_os("BROWSER").as_deref(),
                 );
+                add_viewer_socket_environment(
+                    &mut pane_spawn_spec.environment_variables,
+                    &mut pane_spawn_spec.environment_variable_removals,
+                    session_id,
+                    runtime_directory_path.as_deref(),
+                    &self.viewer_socket_environment_bindings(),
+                );
                 match pty_backend.spawn_pane(*pane_id, pane_spawn_spec, pane_pty_size) {
                     Ok(()) => spawned_pane_pty_sizes.push((*pane_id, pane_pty_size)),
                     Err(spawn_error) => {
@@ -328,6 +343,7 @@ impl Server {
         match &terminal_template.command {
             Some(command_template) => {
                 let spawn_spec = SpawnSpec {
+                    environment_variable_removals: Default::default(),
                     program: command_template.program.clone(),
                     arguments: command_template.arguments.clone(),
                     working_directory: working_directory.clone(),

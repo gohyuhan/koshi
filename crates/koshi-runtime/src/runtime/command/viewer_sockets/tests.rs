@@ -1,0 +1,456 @@
+//! Tests for viewer socket relay acknowledgement and listener teardown.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+
+use koshi_core::client::ClientOrigin;
+use koshi_core::ids::{ClientId, SessionId, SubscriberId};
+use koshi_ipc::endpoint::compute_viewer_socket_address;
+#[cfg(unix)]
+use koshi_ipc::endpoint::compute_viewer_socket_environment_value;
+use koshi_ipc::protocol::ViewerConsent;
+use koshi_ipc::transport::Listener;
+use koshi_pty::backend::state::PtyBackend;
+use koshi_renderer::snapshot::Delivery;
+use koshi_test_support::fake_pty::FakePtyBackend;
+use koshi_test_support::fixtures::connect_test_socket_pair;
+
+use super::*;
+use crate::runtime::command::tests::build_remote_viewer_runtime;
+use crate::runtime::pty_inbox::InboxSink;
+
+fn build_runtime() -> Server {
+    let (runtime_event_sender, runtime_event_receiver) = mpsc::channel();
+    let pty_backend: Arc<dyn PtyBackend> = Arc::new(FakePtyBackend::with_pty_sink(Arc::new(
+        InboxSink::from_event_sender(runtime_event_sender),
+    )));
+    Server::from_runtime_parts(pty_backend, runtime_event_receiver, Arc::default())
+}
+
+fn create_runtime_directory() -> tempfile::TempDir {
+    #[cfg(unix)]
+    {
+        tempfile::Builder::new()
+            .tempdir_in("/tmp")
+            .expect("create the runtime directory")
+    }
+    #[cfg(windows)]
+    {
+        tempfile::tempdir().expect("create the runtime directory")
+    }
+}
+
+fn insert_active_viewer_socket(
+    runtime: &mut Server,
+    client_id: ClientId,
+    viewer_socket_request_id: u64,
+) -> mpsc::Receiver<Vec<u8>> {
+    let (server_connection, _peer_connection) = connect_test_socket_pair();
+    let connection_closer = Arc::new(
+        server_connection
+            .create_connection_closer()
+            .expect("duplicate the socket"),
+    );
+    let (writer_sender, writer_receiver) = mpsc::sync_channel(1);
+    runtime.viewer_sockets.active_by_request_id.insert(
+        viewer_socket_request_id,
+        ActiveViewerSocket {
+            client_id,
+            subscriber_id: SubscriberId::new(),
+            writer_sender,
+            connection_closer,
+        },
+    );
+    writer_receiver
+}
+
+#[test]
+fn acknowledgement_wait_returns_after_the_dispatcher_takes_the_event() {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    sender.send(()).expect("send acknowledgement");
+    assert!(wait_for_viewer_socket_acknowledgement(
+        &receiver,
+        &AtomicBool::new(false)
+    ));
+}
+
+#[test]
+fn acknowledgement_wait_returns_when_the_listener_stops_without_an_answer() {
+    let (_sender, receiver) = mpsc::sync_channel(1);
+    assert!(!wait_for_viewer_socket_acknowledgement(
+        &receiver,
+        &AtomicBool::new(true)
+    ));
+}
+
+#[test]
+fn stopping_listeners_closes_active_viewer_socket_streams() {
+    let mut runtime = build_runtime();
+    let client_id = ClientId::new();
+    let writer_receiver = insert_active_viewer_socket(&mut runtime, client_id, 1);
+
+    runtime.stop_viewer_socket_listeners();
+
+    assert!(runtime.viewer_sockets.active_by_request_id.is_empty());
+    assert_eq!(
+        writer_receiver.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn stopping_listeners_refuses_waiting_viewer_socket_connections() {
+    let (server_connection, program_connection) = connect_test_socket_pair();
+    let mut runtime = build_runtime();
+    runtime.viewer_sockets.waiting_by_request_id.insert(
+        1,
+        WaitingViewerSocket {
+            client_id: ClientId::new(),
+            subscriber_id: SubscriberId::new(),
+            pane_id: PaneId::new(),
+            variable_name: "SSH_AUTH_SOCK".to_string(),
+            connection: server_connection,
+            deadline: Instant::now() + Duration::from_secs(30),
+        },
+    );
+
+    runtime.stop_viewer_socket_listeners();
+
+    assert!(runtime.viewer_sockets.waiting_by_request_id.is_empty());
+    let (mut program_reader, _program_writer) = program_connection.split_raw();
+    let mut failure = [0u8; 5];
+    program_reader
+        .read_exact(&mut failure)
+        .expect("read the agent failure");
+    assert_eq!(failure, [0, 0, 0, 1, 5]);
+}
+
+#[test]
+fn a_missing_original_socket_refuses_with_ssh_agent_failure() {
+    let (server_connection, program_connection) = connect_test_socket_pair();
+    let mut runtime = build_runtime();
+    runtime
+        .viewer_sockets
+        .original_socket_by_variable
+        .insert("SSH_AUTH_SOCK".to_string(), None);
+
+    runtime.proxy_viewer_socket_connection(server_connection, "SSH_AUTH_SOCK");
+
+    let (mut program_reader, _program_writer) = program_connection.split_raw();
+    let mut failure = [0u8; 5];
+    program_reader
+        .read_exact(&mut failure)
+        .expect("read the agent failure");
+    assert_eq!(failure, [0, 0, 0, 1, 5]);
+}
+
+#[test]
+fn a_missing_original_socket_for_another_variable_closes_without_bytes() {
+    let (server_connection, program_connection) = connect_test_socket_pair();
+    let mut runtime = build_runtime();
+    runtime
+        .viewer_sockets
+        .original_socket_by_variable
+        .insert("CUSTOM_SOCK".to_string(), None);
+
+    runtime.proxy_viewer_socket_connection(server_connection, "CUSTOM_SOCK");
+
+    let (mut program_reader, _program_writer) = program_connection.split_raw();
+    let mut bytes = Vec::new();
+    program_reader
+        .read_to_end(&mut bytes)
+        .expect("read the closed connection");
+    assert!(bytes.is_empty());
+}
+
+#[test]
+fn an_original_socket_relays_bytes_in_both_directions() {
+    let runtime_directory = PathBuf::from("/tmp");
+    let socket_address =
+        compute_viewer_socket_address(&runtime_directory, SessionId::new(), "SSH_AUTH_SOCK");
+    let listener = Listener::bind(&socket_address).expect("bind the original socket");
+    let listener_address = socket_address.clone();
+    let accept_thread = std::thread::spawn(move || listener.accept().expect("accept"));
+    let (server_connection, program_connection) = connect_test_socket_pair();
+    let mut runtime = build_runtime();
+    runtime
+        .viewer_sockets
+        .original_socket_by_variable
+        .insert("SSH_AUTH_SOCK".to_string(), Some(listener_address));
+
+    runtime.proxy_viewer_socket_connection(server_connection, "SSH_AUTH_SOCK");
+
+    let target_connection = accept_thread.join().expect("accept the target");
+    let (mut program_reader, mut program_writer) = program_connection.split_raw();
+    let (mut target_reader, mut target_writer) = target_connection.split_raw();
+    program_writer
+        .write_all(b"agent request")
+        .expect("write the agent request");
+    let mut agent_request = [0u8; 13];
+    target_reader
+        .read_exact(&mut agent_request)
+        .expect("read the agent request");
+    assert_eq!(&agent_request, b"agent request");
+    target_writer
+        .write_all(b"agent answer")
+        .expect("write the agent answer");
+    let mut agent_answer = [0u8; 12];
+    program_reader
+        .read_exact(&mut agent_answer)
+        .expect("read the agent answer");
+    assert_eq!(&agent_answer, b"agent answer");
+}
+
+#[test]
+fn starting_listeners_binds_a_private_socket_and_stopping_removes_it() {
+    let runtime_directory = create_runtime_directory();
+    let session_id = SessionId::new();
+    #[cfg(unix)]
+    let socket_address =
+        compute_viewer_socket_address(runtime_directory.path(), session_id, "SSH_AUTH_SOCK");
+    let mut runtime = build_runtime();
+    runtime.config.viewer_socket_variables = vec!["SSH_AUTH_SOCK".to_string()];
+    let (inbox_sender, _inbox_receiver) = mpsc::channel();
+
+    runtime.start_viewer_socket_listeners(runtime_directory.path(), session_id, inbox_sender);
+
+    #[cfg(unix)]
+    assert!(PathBuf::from(&socket_address).exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&socket_address)
+            .expect("read the socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert_eq!(
+        runtime.viewer_socket_environment_bindings(),
+        vec![("SSH_AUTH_SOCK".to_string(), true)]
+    );
+
+    runtime.stop_viewer_socket_listeners();
+
+    #[cfg(unix)]
+    assert!(!PathBuf::from(&socket_address).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_too_long_socket_path_leaves_the_variable_unbound() {
+    let runtime_directory = PathBuf::from("/tmp/koshi-viewer-socket-long-path");
+    std::fs::create_dir_all(&runtime_directory).expect("create the runtime directory");
+    let session_id = SessionId::new();
+    let variable_name = "LONG_VIEWER_SOCKET_VARIABLE_NAME".repeat(3);
+    let socket_address =
+        compute_viewer_socket_address(&runtime_directory, session_id, &variable_name);
+    assert!(compute_viewer_socket_environment_value(
+        &runtime_directory,
+        session_id,
+        &variable_name
+    )
+    .is_none());
+    let mut runtime = build_runtime();
+    runtime.config.viewer_socket_variables = vec![variable_name.clone()];
+    let (inbox_sender, _inbox_receiver) = mpsc::channel();
+
+    runtime.start_viewer_socket_listeners(&runtime_directory, session_id, inbox_sender);
+
+    assert!(!PathBuf::from(&socket_address).exists());
+    assert_eq!(
+        runtime.viewer_socket_environment_bindings(),
+        vec![(variable_name, false)]
+    );
+
+    runtime.stop_viewer_socket_listeners();
+    let _ = std::fs::remove_dir(&runtime_directory);
+}
+
+#[test]
+fn changing_viewer_socket_variables_binds_added_variables_and_keeps_existing_paths() {
+    let runtime_directory = create_runtime_directory();
+    let session_id = SessionId::new();
+    let mut runtime = build_runtime();
+    runtime.config.viewer_socket_variables = vec!["SSH_AUTH_SOCK".to_string()];
+    let (inbox_sender, _inbox_receiver) = mpsc::channel();
+    runtime.start_viewer_socket_listeners(runtime_directory.path(), session_id, inbox_sender);
+
+    #[cfg(unix)]
+    let ssh_auth_socket_address =
+        compute_viewer_socket_address(runtime_directory.path(), session_id, "SSH_AUTH_SOCK");
+    let added_variable_name = "KOSHI_TEST_VIEWER_AGENT";
+    #[cfg(unix)]
+    let added_socket_address =
+        compute_viewer_socket_address(runtime_directory.path(), session_id, added_variable_name);
+    runtime.config.viewer_socket_variables =
+        vec!["SSH_AUTH_SOCK".to_string(), added_variable_name.to_string()];
+    runtime.update_viewer_socket_variables();
+
+    assert_eq!(
+        runtime.viewer_socket_environment_bindings(),
+        vec![
+            ("SSH_AUTH_SOCK".to_string(), true),
+            (added_variable_name.to_string(), true)
+        ]
+    );
+    #[cfg(unix)]
+    {
+        assert!(PathBuf::from(&ssh_auth_socket_address).exists());
+        assert!(PathBuf::from(&added_socket_address).exists());
+    }
+
+    runtime.config.viewer_socket_variables = vec![added_variable_name.to_string()];
+    runtime.update_viewer_socket_variables();
+    assert_eq!(
+        runtime.viewer_socket_environment_bindings(),
+        vec![(added_variable_name.to_string(), true)]
+    );
+
+    runtime.stop_viewer_socket_listeners();
+    #[cfg(unix)]
+    {
+        assert!(!PathBuf::from(&ssh_auth_socket_address).exists());
+        assert!(!PathBuf::from(&added_socket_address).exists());
+    }
+}
+
+#[test]
+fn a_connection_routes_to_the_last_typist_at_connection_time() {
+    let (mut runtime, remote_client_id, pane_id, delivery_receiver) =
+        build_remote_viewer_runtime(true, true);
+    let local_client_id = runtime
+        .get_session_for_pane(pane_id)
+        .expect("the pane belongs to a session")
+        .clients
+        .list_attached_clients()
+        .find(|client| matches!(client.get_origin(), ClientOrigin::Local { .. }))
+        .expect("the session holds a local client")
+        .get_client_id();
+    let (first_server_connection, _first_program_connection) = connect_test_socket_pair();
+
+    runtime.route_viewer_socket_for_pane(pane_id, first_server_connection, "SSH_AUTH_SOCK");
+
+    let delivery = delivery_receiver
+        .try_recv()
+        .expect("the remote typist receives the question");
+    let Delivery::ViewerSocketRequested {
+        viewer_socket_request_id,
+        pane_id: requested_pane_id,
+        variable_name,
+    } = delivery
+    else {
+        panic!("the remote viewer received a different delivery: {delivery:?}");
+    };
+    assert_eq!(requested_pane_id, pane_id);
+    assert_eq!(variable_name, "SSH_AUTH_SOCK");
+    let waiting = runtime
+        .viewer_sockets
+        .waiting_by_request_id
+        .get(&viewer_socket_request_id)
+        .expect("the request waits for the remote viewer's answer");
+    assert_eq!(waiting.client_id, remote_client_id);
+
+    runtime
+        .last_typist_client_id_by_pane_id
+        .insert(pane_id, local_client_id);
+    let (second_server_connection, second_program_connection) = connect_test_socket_pair();
+    runtime.route_viewer_socket_for_pane(pane_id, second_server_connection, "SSH_AUTH_SOCK");
+
+    let (mut second_program_reader, _second_program_writer) = second_program_connection.split_raw();
+    let mut failure = [0u8; 5];
+    second_program_reader
+        .read_exact(&mut failure)
+        .expect("the local typist's connection falls back to the missing original socket");
+    assert_eq!(failure, [0, 0, 0, 1, 5]);
+    assert!(runtime
+        .viewer_sockets
+        .waiting_by_request_id
+        .contains_key(&viewer_socket_request_id));
+}
+
+#[test]
+fn revoking_viewer_consent_closes_active_viewer_socket_streams() {
+    let mut runtime = build_runtime();
+    let client_id = ClientId::new();
+    runtime.viewer_consent_by_client_id.insert(
+        client_id,
+        ViewerConsent {
+            can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
+            should_show_system_notifications: false,
+        },
+    );
+    let writer_receiver = insert_active_viewer_socket(&mut runtime, client_id, 1);
+
+    runtime.set_viewer_consent(
+        client_id,
+        ViewerConsent {
+            can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
+            should_show_system_notifications: false,
+        },
+    );
+
+    assert!(runtime.viewer_sockets.active_by_request_id.is_empty());
+    assert_eq!(
+        writer_receiver.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn a_stale_accepted_connection_is_left_untaken_after_a_listener_restart() {
+    use std::sync::Mutex;
+
+    let runtime_directory = create_runtime_directory();
+    let variable_name = "KOSHI_STALE_LISTENER_SOCKET";
+    let mut runtime = build_runtime();
+    runtime.config.viewer_socket_variables = vec![variable_name.to_string()];
+    let (inbox_sender, _inbox_receiver) = mpsc::channel();
+    let session_id = SessionId::new();
+    runtime.start_viewer_socket_listeners(
+        runtime_directory.path(),
+        session_id,
+        inbox_sender.clone(),
+    );
+    let stale_generation = runtime.viewer_sockets.listener_generation;
+    runtime.stop_viewer_socket_listeners();
+    runtime.start_viewer_socket_listeners(runtime_directory.path(), session_id, inbox_sender);
+    assert_ne!(runtime.viewer_sockets.listener_generation, stale_generation);
+    let (server_connection, peer_connection) = connect_test_socket_pair();
+    let connection_slot = Arc::new(Mutex::new(Some(server_connection)));
+
+    runtime.handle_viewer_socket_accepted(
+        stale_generation,
+        variable_name.to_string(),
+        None,
+        Arc::clone(&connection_slot),
+    );
+
+    assert!(connection_slot
+        .lock()
+        .expect("the connection slot lock is not poisoned")
+        .is_some());
+    drop(connection_slot);
+    let (mut peer_reader, _peer_writer) = peer_connection.split_raw();
+    let mut peer_bytes = Vec::new();
+    peer_reader
+        .read_to_end(&mut peer_bytes)
+        .expect("the dropped stale connection reaches the peer as an end");
+    assert!(peer_bytes.is_empty());
+    runtime.stop_viewer_socket_listeners();
+}
+
+#[test]
+fn viewer_socket_request_ids_are_distinct_across_servers() {
+    let _first_runtime = build_runtime();
+    let first_request_id = Server::allocate_viewer_socket_request_id();
+    let _second_runtime = build_runtime();
+    let second_request_id = Server::allocate_viewer_socket_request_id();
+    assert_ne!(first_request_id, second_request_id);
+}

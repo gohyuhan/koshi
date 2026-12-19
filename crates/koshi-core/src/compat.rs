@@ -76,6 +76,9 @@ pub struct Surface {
 /// - The `PaneListeningPortsChanged` event carries the session's set of
 ///   pane listening ports to each client that may receive automatic
 ///   forwards. 6 has no such event.
+/// - The `ViewerSocketAnswer` request answers a `ViewerSocketRequested`
+///   event, and the viewer socket binary frame kind carries agent bytes
+///   and stream ends. 6 has no such request or frame kind.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A

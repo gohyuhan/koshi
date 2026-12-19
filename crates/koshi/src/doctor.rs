@@ -184,6 +184,10 @@ const DOCTOR_CHECKS: &[DoctorCheck] = &[
         check_name: "terminal focus",
         run_check: DoctorCheckRun::OnePerItem(check_terminal_focus),
     },
+    DoctorCheck {
+        check_name: "viewer socket path",
+        run_check: DoctorCheckRun::OnePerItem(check_viewer_socket_paths),
+    },
 ];
 
 /// The environment variable naming the program a new pane runs: `"SHELL"` on
@@ -277,6 +281,8 @@ pub struct DoctorContext {
     /// router serves, with their terminal focus, as one discovery request read
     /// them. `None` when no router answered.
     pub attached_clients: Option<AttachedClientCensus>,
+    /// Variable names every session gives a fixed viewer socket path.
+    pub viewer_socket_variables: Vec<String>,
 }
 
 /// The clients one discovery request found attached to the sessions of this
@@ -430,6 +436,7 @@ impl DoctorContext {
             }),
             upload_cleanup_days,
             attached_clients,
+            viewer_socket_variables: server_config.viewer_socket_variables,
         }
     }
 }
@@ -747,6 +754,35 @@ fn check_runtime_directory(doctor_context: &DoctorContext) -> DoctorOutcome {
         format_runtime_directory_rule(runtime_directory_rule)
     ));
     check_outcome
+}
+
+fn check_viewer_socket_paths(doctor_context: &DoctorContext) -> Vec<DoctorOutcome> {
+    let Some(runtime_directory) = doctor_context.runtime_directory.as_deref() else {
+        return vec![build_no_home_directory_outcome("viewer socket")];
+    };
+    doctor_context
+        .viewer_socket_variables
+        .iter()
+        .map(|variable_name| {
+            let socket_address =
+                koshi_ipc::endpoint::compute_viewer_socket_address_for_placeholder_session(
+                    runtime_directory,
+                    variable_name,
+                );
+            if koshi_ipc::endpoint::does_viewer_socket_path_fit(&socket_address) {
+                DoctorOutcome::build_success_outcome(format!(
+                    "{variable_name} fixed socket path fits: {socket_address}"
+                ))
+            } else {
+                DoctorOutcome::build_warning_outcome(
+                    format!(
+                        "{variable_name} fixed socket path is too long for this system: {socket_address}"
+                    ),
+                    "shorten the runtime directory so panes receive the variable",
+                )
+            }
+        })
+        .collect()
 }
 
 fn check_router(doctor_context: &DoctorContext) -> DoctorOutcome {

@@ -174,7 +174,7 @@ pub struct FrameGeometry<'a> {
     /// a chrome button's tooltip names the keys that act like it.
     pub(crate) keymap_hints: &'a KeymapHints,
     /// The viewer's own chrome, painted with the frame.
-    pub(crate) viewer_chrome: ViewerChrome,
+    pub(crate) viewer_chrome: &'a ViewerChrome,
     /// The buffer area the frame is painted over.
     pub(crate) viewport_area: RatatuiRect,
     /// The active tab's pane area ([`compute_content_rect`]): the cells the
@@ -360,7 +360,7 @@ impl<'a> FrameGeometry<'a> {
 pub fn build_frame_geometry<'a>(
     render_snapshot: &'a RenderSnapshot,
     committed_regions: &'a CommittedRegions,
-    viewer_chrome: ViewerChrome,
+    viewer_chrome: &'a ViewerChrome,
     viewport_area: RatatuiRect,
     theme: &'a Theme,
     keymap_hints: &'a KeymapHints,
@@ -388,7 +388,7 @@ pub fn build_frame_geometry<'a>(
 pub fn build_frame_geometry_with_client_chip_groups<'a>(
     render_snapshot: &'a RenderSnapshot,
     committed_regions: &'a CommittedRegions,
-    viewer_chrome: ViewerChrome,
+    viewer_chrome: &'a ViewerChrome,
     viewport_area: RatatuiRect,
     theme: &'a Theme,
     keymap_hints: &'a KeymapHints,
@@ -403,8 +403,9 @@ pub fn build_frame_geometry_with_client_chip_groups<'a>(
             .solved_size,
     );
     let painted_frame_layout =
-        render_snapshot.build_painted_frame_layout(viewer_chrome, committed_regions);
-    let placed_floating_panes = list_placed_floating_panes(painted_frame_layout, viewport_area);
+        render_snapshot.build_painted_frame_layout(viewer_chrome.clone(), committed_regions);
+    let placed_floating_panes =
+        list_placed_floating_panes(painted_frame_layout.clone(), viewport_area);
     let layout_origin = get_area_origin(effective_layout_rect);
     let client_colors = list_client_colors(
         &render_snapshot.session_snapshot,
@@ -445,9 +446,15 @@ pub fn build_frame_geometry_with_client_chip_groups<'a>(
         viewport_area,
         effective_layout_rect,
         placed_floating_panes,
-        floating_pane_tray_layout: find_drawn_floating_pane_tray_layout(painted_frame_layout),
-        notification_center_layout: find_drawn_notification_center_layout(painted_frame_layout),
-        notification_toast_layout: find_drawn_notification_toast_layout(painted_frame_layout),
+        floating_pane_tray_layout: find_drawn_floating_pane_tray_layout(
+            painted_frame_layout.clone(),
+        ),
+        notification_center_layout: find_drawn_notification_center_layout(
+            painted_frame_layout.clone(),
+        ),
+        notification_toast_layout: find_drawn_notification_toast_layout(
+            painted_frame_layout.clone(),
+        ),
         file_upload_card_layout: viewer_chrome.file_upload_card.and_then(|file_upload_card| {
             find_file_upload_card_layout(
                 file_upload_card,
@@ -479,13 +486,14 @@ pub fn build_frame_geometry_with_client_chip_groups<'a>(
 pub fn solve_painted_client_chip_groups(
     render_snapshot: &RenderSnapshot,
     committed_regions: &CommittedRegions,
-    viewer_chrome: ViewerChrome,
+    viewer_chrome: &ViewerChrome,
     viewport_area: RatatuiRect,
     theme: &Theme,
 ) -> PaintedClientChipGroups {
     let painted_frame_layout =
-        render_snapshot.build_painted_frame_layout(viewer_chrome, committed_regions);
-    let placed_floating_panes = list_placed_floating_panes(painted_frame_layout, viewport_area);
+        render_snapshot.build_painted_frame_layout(viewer_chrome.clone(), committed_regions);
+    let placed_floating_panes =
+        list_placed_floating_panes(painted_frame_layout.clone(), viewport_area);
     let effective_layout_rect = compute_content_rect(
         compute_pane_area(committed_regions, viewport_area),
         render_snapshot
@@ -499,9 +507,11 @@ pub fn solve_painted_client_chip_groups(
         render_snapshot.client_snapshot.color_index,
         theme,
     );
-    let tabline_area = compute_tabline_area(painted_frame_layout, viewport_area);
-    let tabline_layout =
-        solve_tabline_layout(painted_frame_layout.get_tabline_inputs(), tabline_area);
+    let tabline_area = compute_tabline_area(painted_frame_layout.clone(), viewport_area);
+    let tabline_layout = solve_tabline_layout(
+        painted_frame_layout.clone().get_tabline_inputs(),
+        tabline_area,
+    );
     let pane_chip_groups = list_frame_pane_chip_groups(
         &render_snapshot.session_snapshot,
         &client_colors,
@@ -550,7 +560,7 @@ pub(crate) fn list_client_colors(
 /// `None` in every other case.
 fn find_placement_hover_tint(
     render_snapshot: &RenderSnapshot,
-    viewer_chrome: ViewerChrome,
+    viewer_chrome: &ViewerChrome,
     layout_origin: Point,
     viewport_area: RatatuiRect,
     placed_floating_panes: &[PlacedFloatingPane<'_>],
@@ -902,7 +912,8 @@ pub fn render_frame(
     ) {
         let toast_control = viewer_chrome
             .notification_toast
-            .and_then(|notification_toast| notification_toast.toast_control);
+            .as_ref()
+            .and_then(|notification_toast| notification_toast.toast_control.as_ref());
         draw_notification_toast(
             toast_layout,
             shown_toast,
@@ -934,7 +945,7 @@ pub fn render_frame(
         .filter(|tabline_rect| drawn_rows.is_area_drawn(*tabline_rect))
     {
         let tabline_inputs = render_snapshot
-            .build_frame_layout(viewer_chrome)
+            .build_frame_layout(viewer_chrome.clone())
             .get_tabline_inputs();
         draw_tabline(
             tabline_inputs,
@@ -1439,7 +1450,7 @@ impl LayoutAreaSurface {
     /// on the active tab, while `viewer_chrome.placement_handle_hover` is
     /// [`TiledHandle`](PlacementHandleHover::TiledHandle) of `pane_id`; in a
     /// floating pane, while it rests on the grab handle.
-    fn is_placement_handle_hovered(self, pane_id: PaneId, viewer_chrome: ViewerChrome) -> bool {
+    fn is_placement_handle_hovered(self, pane_id: PaneId, viewer_chrome: &ViewerChrome) -> bool {
         match self {
             LayoutAreaSurface::ActiveTab => {
                 viewer_chrome.placement_handle_hover
@@ -1494,7 +1505,7 @@ pub(super) struct PlacedLayoutArea<'a> {
 fn draw_panes(
     render_snapshot: &RenderSnapshot,
     placed_layout_area: PlacedLayoutArea<'_>,
-    viewer_chrome: ViewerChrome,
+    viewer_chrome: &ViewerChrome,
     placement_target: Option<&TiledPlacementTarget>,
     theme: &Theme,
     drawn_rows: DrawnRows<'_>,
@@ -1697,7 +1708,7 @@ fn compute_pane_border_style(
     pane_id: PaneId,
     is_waiting: bool,
     is_placement_hovered: bool,
-    viewer_chrome: ViewerChrome,
+    viewer_chrome: &ViewerChrome,
     theme: &Theme,
 ) -> Style {
     let focused_pane_id = viewer_chrome
@@ -1722,7 +1733,7 @@ fn compute_pane_border_style(
 /// `viewer_chrome.placement_handle_hover` is
 /// [`TiledTopBorder`](PlacementHandleHover::TiledTopBorder) or
 /// [`TiledHandle`](PlacementHandleHover::TiledHandle) of `pane_id`.
-pub(crate) fn is_placement_handle_shown(pane_id: PaneId, viewer_chrome: ViewerChrome) -> bool {
+pub(crate) fn is_placement_handle_shown(pane_id: PaneId, viewer_chrome: &ViewerChrome) -> bool {
     viewer_chrome.placement_handle_hover == Some(PlacementHandleHover::TiledTopBorder { pane_id })
         || viewer_chrome.placement_handle_hover
             == Some(PlacementHandleHover::TiledHandle { pane_id })
@@ -2159,7 +2170,7 @@ fn get_cell_color(cell_color: CellColor) -> Color {
 fn draw_stack_headers(
     render_snapshot: &RenderSnapshot,
     placed_layout_area: PlacedLayoutArea<'_>,
-    viewer_chrome: ViewerChrome,
+    viewer_chrome: &ViewerChrome,
     placement_target: Option<&TiledPlacementTarget>,
     theme: &Theme,
     drawn_rows: DrawnRows<'_>,

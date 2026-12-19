@@ -103,6 +103,7 @@ pub fn build_pty_backend() -> (Arc<PortablePtyBackend>, Arc<PaneOutputRecorder>)
 /// directory and environment variables.
 pub fn build_spawn_spec(program: &str, command_arguments: &[&str]) -> SpawnSpec {
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from(program),
         arguments: command_arguments
             .iter()

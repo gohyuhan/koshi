@@ -3359,7 +3359,7 @@ mod bridge_round_trip {
                         break;
                     }
                 }
-                Some(SessionFrame::Event(_)) | None => {}
+                Some(SessionFrame::Event(_) | SessionFrame::ViewerSocket(_)) | None => {}
             }
         }
 
@@ -3471,7 +3471,12 @@ mod bridge_round_trip {
                             break;
                         }
                     }
-                    Some(SessionFrame::Event(_) | SessionFrame::ImageChunk(_)) | None => {}
+                    Some(
+                        SessionFrame::Event(_)
+                        | SessionFrame::ImageChunk(_)
+                        | SessionFrame::ViewerSocket(_),
+                    )
+                    | None => {}
                 }
             }
             focus_round_count += 1;
@@ -3559,7 +3564,12 @@ mod bridge_round_trip {
                         ))
                         .expect("the paint report is written");
                 }
-                Some(SessionFrame::Event(_) | SessionFrame::ImageChunk(_)) | None => {}
+                Some(
+                    SessionFrame::Event(_)
+                    | SessionFrame::ImageChunk(_)
+                    | SessionFrame::ViewerSocket(_),
+                )
+                | None => {}
             }
         };
         writer

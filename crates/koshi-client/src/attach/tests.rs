@@ -1733,12 +1733,14 @@ fn a_remote_server_block_matches_its_saved_server_by_name_or_unnamed_address() {
         can_server_act_on_viewer: true,
         should_auto_forward_ports: false,
         session_folder_idle_minutes: 10,
+        share_sockets: Vec::new(),
     };
     let address_block = RemoteServerConfig {
         server_reference: "laptop.local:7654".to_string(),
         can_server_act_on_viewer: true,
         should_auto_forward_ports: false,
         session_folder_idle_minutes: 10,
+        share_sockets: Vec::new(),
     };
     let remote_servers = vec![desk_block.clone(), address_block.clone()];
     let named_server = SavedServer {
@@ -3674,10 +3676,7 @@ struct TestControlSocket {
 /// request on `request_sender`, and whose writer thread reads as ended at once.
 pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Uplink {
     Uplink {
-        uplink_writer: Some(UplinkWriter {
-            request_sender,
-            writer_end_receiver: mpsc::channel().1,
-        }),
+        uplink_writer: Some(UplinkWriter::from_request_sender(request_sender)),
         registry: ActionRegistry::new(),
         next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
         sent_placement_preview_target: None,
@@ -3757,10 +3756,7 @@ fn a_new_connection_starts_from_what_its_attach_named() {
     let (request_sender, request_receiver) = mpsc::channel();
 
     uplink.start_connection(
-        UplinkWriter {
-            request_sender,
-            writer_end_receiver: mpsc::channel().1,
-        },
+        UplinkWriter::from_request_sender(request_sender),
         None,
         false,
         ViewerConsent {
@@ -3850,10 +3846,7 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
     let mut uplink = build_test_uplink(initial_request_sender);
     let (request_sender, request_receiver) = mpsc::channel();
     uplink.start_connection(
-        UplinkWriter {
-            request_sender,
-            writer_end_receiver: mpsc::channel().1,
-        },
+        UplinkWriter::from_request_sender(request_sender),
         None,
         false,
         ViewerConsent {
@@ -3940,10 +3933,7 @@ fn a_new_connection_reports_the_terminal_focus_again() {
     let (request_sender, request_receiver) = mpsc::channel();
 
     uplink.start_connection(
-        UplinkWriter {
-            request_sender,
-            writer_end_receiver: mpsc::channel().1,
-        },
+        UplinkWriter::from_request_sender(request_sender),
         None,
         false,
         ViewerConsent {
@@ -9686,11 +9676,11 @@ fn each_painted_mouse_frame_carries_the_viewer_chrome_it_was_painted_with() {
         .expect("paint");
     let active_tab_id = drawn_mouse_frame.client_snapshot.active_tab_id;
     assert_eq!(
-        Some(drawn_mouse_frame.viewer_chrome),
+        Some(drawn_mouse_frame.viewer_chrome.clone()),
         screen
             .shown_viewer_paint
             .as_ref()
-            .map(|viewer_paint| viewer_paint.chrome)
+            .map(|viewer_paint| viewer_paint.chrome.clone())
     );
     assert_eq!(
         drawn_mouse_frame.viewer_chrome.active_input_mode,
@@ -9708,11 +9698,11 @@ fn each_painted_mouse_frame_carries_the_viewer_chrome_it_was_painted_with() {
         .expect("the hover repaints");
 
     assert_eq!(
-        Some(refreshed_mouse_frame.viewer_chrome),
+        Some(refreshed_mouse_frame.viewer_chrome.clone()),
         screen
             .shown_viewer_paint
             .as_ref()
-            .map(|viewer_paint| viewer_paint.chrome)
+            .map(|viewer_paint| viewer_paint.chrome.clone())
     );
     assert_eq!(
         refreshed_mouse_frame.viewer_chrome.hovered_pane_id,
@@ -12990,7 +12980,8 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
     let (_writer_end_sender, writer_end_receiver) = mpsc::channel::<()>();
     let mut uplink = Uplink {
         uplink_writer: Some(UplinkWriter {
-            request_sender,
+            request_sender: mpsc::channel().0,
+            direct_request_sender: Some(request_sender),
             writer_end_receiver,
         }),
         registry: ActionRegistry::new(),
@@ -18449,7 +18440,7 @@ fn find_shown_toast_paint(
 ) -> Option<(Option<NotificationToast>, u64)> {
     screen.shown_viewer_paint.as_ref().map(|viewer_paint| {
         (
-            viewer_paint.chrome.notification_toast,
+            viewer_paint.chrome.notification_toast.clone(),
             viewer_paint.notification_revision,
         )
     })
@@ -19139,7 +19130,7 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
     let final_groups = solve_painted_client_chip_groups(
         &final_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         viewport_area,
         &theme,
     );
@@ -19190,11 +19181,11 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
         active_tab_id,
         &mut viewer_paint,
     );
-    let displayed_layout =
-        displayed_snapshot.build_painted_frame_layout(viewer_paint.chrome, &committed_regions);
+    let displayed_layout = displayed_snapshot
+        .build_painted_frame_layout(viewer_paint.chrome.clone(), &committed_regions);
     let displayed_chip = |column| {
         find_tooltip_hover(
-            displayed_layout,
+            displayed_layout.clone(),
             &pointer_hover_chip_groups.painted_client_chip_groups,
             HitRegion::PaneBorder {
                 pane_id,
@@ -19271,7 +19262,7 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
         build_frame_geometry_with_client_chip_groups(
             &displayed_snapshot,
             &committed_regions,
-            viewer_paint.chrome,
+            &viewer_paint.chrome,
             viewport_area,
             &theme,
             &koshi_renderer::snapshot::KeymapHints::default(),
@@ -19284,9 +19275,10 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
     let painted_mouse_frame = MouseFrame::from_snapshot(
         &final_snapshot,
         committed_regions.clone(),
-        viewer_paint.chrome,
+        viewer_paint.chrome.clone(),
         client.build_drawn_notifications(
-            final_snapshot.build_painted_frame_layout(viewer_paint.chrome, &committed_regions),
+            final_snapshot
+                .build_painted_frame_layout(viewer_paint.chrome.clone(), &committed_regions),
         ),
         pointer_hover_chip_groups.mouse_frame_client_chip_groups,
     );
@@ -19324,7 +19316,7 @@ fn one_frame_with_no_animation_solves_the_chip_groups_once_and_keeps_the_tooltip
     let expected_groups = solve_painted_client_chip_groups(
         &render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         viewport_area,
         &theme,
     );

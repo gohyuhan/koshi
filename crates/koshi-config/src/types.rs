@@ -131,6 +131,10 @@ pub struct ServerConfig {
     /// [`HIGHEST_UPLOAD_CLEANUP_DAYS`]: the `file-transfer.upload-cleanup-days`
     /// key. `None` keeps every upload: `upload-cleanup-days #false`.
     pub upload_cleanup_days: Option<u32>,
+    /// The environment variables whose values name viewer sockets on the
+    /// session machine: the `viewer-socket-variables` key. `["SSH_AUTH_SOCK"]`
+    /// by default.
+    pub viewer_socket_variables: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -149,6 +153,7 @@ impl Default for ServerConfig {
             pane_clipboard_writes: PaneClipboardWriteConfig::default(),
             attention: AttentionConfig::default(),
             upload_cleanup_days: Some(DEFAULT_UPLOAD_CLEANUP_DAYS),
+            viewer_socket_variables: vec!["SSH_AUTH_SOCK".to_string()],
         }
     }
 }
@@ -357,6 +362,19 @@ impl Default for ClientConfig {
     }
 }
 
+/// Whether `name` names an environment variable that can carry a viewer
+/// socket. The name starts with an ASCII letter or `_` and continues with
+/// ASCII letters, digits, or `_`.
+#[must_use]
+pub fn is_viewer_socket_variable_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first_character) = characters.next() else {
+        return false;
+    };
+    (first_character.is_ascii_alphabetic() || first_character == '_')
+        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
 /// The viewer's keys of one `remote-server "<server>"` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteServerConfig {
@@ -375,6 +393,24 @@ pub struct RemoteServerConfig {
     /// [`HIGHEST_SESSION_FOLDER_IDLE_MINUTES`].
     /// [`DEFAULT_SESSION_FOLDER_IDLE_MINUTES`] by default.
     pub session_folder_idle_minutes: u32,
+    /// The environment variables this server may share a viewer socket for:
+    /// the `share-sockets` key. Empty by default.
+    pub share_sockets: Vec<String>,
+}
+
+impl RemoteServerConfig {
+    /// A server configuration with the reference `server_reference` and
+    /// default values for every other key.
+    #[must_use]
+    pub fn default_for_reference(server_reference: &str) -> Self {
+        Self {
+            server_reference: server_reference.to_string(),
+            can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
+            session_folder_idle_minutes: DEFAULT_SESSION_FOLDER_IDLE_MINUTES,
+            share_sockets: Vec::new(),
+        }
+    }
 }
 
 /// The viewer's keys of the `file-transfer` block.

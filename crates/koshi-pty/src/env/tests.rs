@@ -17,6 +17,7 @@ fn build_spawn_spec(
     environment_variables: BTreeMap<String, String>,
 ) -> SpawnSpec {
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("/bin/sh"),
         arguments: Vec::new(),
         working_directory: None,

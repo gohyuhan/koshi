@@ -25,7 +25,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::SystemTime;
 
-use crate::runtime::{spawn_env::add_koshi_environment, transaction::TransactionScope};
+use crate::runtime::{
+    spawn_env::{add_koshi_environment, add_viewer_socket_environment},
+    transaction::TransactionScope,
+};
 use crate::server::Server;
 use koshi_core::notification::NotificationSeverity;
 use koshi_core::{
@@ -1468,6 +1471,7 @@ pub mod port_detection;
 mod resolve;
 mod tab;
 pub(crate) mod viewer_requests;
+pub(crate) mod viewer_sockets;
 mod visual;
 
 #[cfg(test)]

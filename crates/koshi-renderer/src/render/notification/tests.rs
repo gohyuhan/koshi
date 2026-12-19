@@ -49,7 +49,7 @@ fn render_notification_frame(
         &build_frame_geometry(
             render_snapshot,
             &CommittedRegions::build_core(render_snapshot.client_snapshot.viewport_size, 0),
-            viewer_chrome,
+            &viewer_chrome,
             viewport_area,
             &Theme::default(),
             &KeymapHints::default(),
@@ -710,7 +710,7 @@ fn the_cursor_under_the_open_center_or_the_drawn_toast_is_hidden() {
         get_cursor_position(&build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            viewer_chrome,
+            &viewer_chrome,
             viewport_area,
             &Theme::default(),
             &KeymapHints::default(),
