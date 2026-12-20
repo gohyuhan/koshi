@@ -231,10 +231,13 @@ impl QuestionKind {
         let QuestionKind::ViewerSocket { server_reference } = self else {
             return false;
         };
-        let full_column_count = get_text_width(QuestionAnswer::AllowOnce.get_control_text())
-            + get_text_width(&format!(" Always for {server_reference}"))
-            + get_text_width(QuestionAnswer::DenyShareSocket.get_control_text());
-        full_column_count > available_column_count
+        let full_column_count =
+            usize::from(get_text_width(QuestionAnswer::AllowOnce.get_control_text()))
+                + usize::from(get_text_width(&format!(" Always for {server_reference}")))
+                + usize::from(get_text_width(
+                    QuestionAnswer::DenyShareSocket.get_control_text(),
+                ));
+        full_column_count > usize::from(available_column_count)
     }
 
     /// The answers, left to right: `SaveDownload` and `DeclineDownload` for

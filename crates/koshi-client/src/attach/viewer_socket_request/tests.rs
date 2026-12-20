@@ -8,6 +8,7 @@ use std::process;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const TEST_REMOTE_ADDRESS: &str = "viewer-socket-test.invalid:7654";
 
 static NEXT_TEST_ENVIRONMENT_INDEX: AtomicU32 = AtomicU32::new(0);
+static SSH_AUTH_SOCK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// A local viewer socket listener and the environment variable that names it.
 struct TestLocalViewerSocket {
@@ -830,6 +832,9 @@ fn a_duplicate_viewer_socket_request_id_keeps_the_waiting_question() {
 
 #[test]
 fn a_running_forward_ssh_agent_shares_ssh_auth_sock_without_a_question() {
+    let _ssh_auth_sock_test_guard = SSH_AUTH_SOCK_TEST_LOCK
+        .lock()
+        .expect("the SSH_AUTH_SOCK test lock is not poisoned");
     let mut local_viewer_socket = TestLocalViewerSocket::bind_with_variable_name(
         NEXT_TEST_ENVIRONMENT_INDEX.fetch_add(1, Ordering::Relaxed),
         "SSH_AUTH_SOCK".to_string(),
@@ -881,6 +886,62 @@ fn a_running_forward_ssh_agent_shares_ssh_auth_sock_without_a_question() {
             viewer_socket_request_id: 111,
         }
     );
+}
+
+#[test]
+fn listed_ssh_auth_sock_sharing_stays_open_when_the_forward_ssh_agent_marker_stops() {
+    let _ssh_auth_sock_test_guard = SSH_AUTH_SOCK_TEST_LOCK
+        .lock()
+        .expect("the SSH_AUTH_SOCK test lock is not poisoned");
+    let mut local_viewer_socket = TestLocalViewerSocket::bind_with_variable_name(
+        NEXT_TEST_ENVIRONMENT_INDEX.fetch_add(1, Ordering::Relaxed),
+        "SSH_AUTH_SOCK".to_string(),
+    );
+    let runtime_directory = tempfile::tempdir().expect("create the runtime folder");
+    let marker_path =
+        resolve_forward_ssh_agent_lock_path(runtime_directory.path(), TEST_REMOTE_ADDRESS);
+    let marker_file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&marker_path)
+        .expect("create the marker file");
+    marker_file.lock_shared().expect("hold the shared lock");
+    let (mut uplink, frame_receiver) = build_capturing_uplink();
+    uplink.sent_viewer_consent.can_server_act_on_viewer = true;
+    let mut client = crate::tests::build_test_client();
+    client.record_shared_viewer_socket(TEST_REMOTE_ADDRESS, "SSH_AUTH_SOCK");
+    let (incoming_sender, incoming_receiver) = mpsc::sync_channel(16);
+    let mut viewer_socket_requests = ViewerSocketRequests::new(
+        None,
+        Some(runtime_directory.path().to_path_buf()),
+        incoming_sender,
+    );
+
+    viewer_socket_requests.take_viewer_socket_request(
+        &mut uplink,
+        &mut client,
+        &build_remote_home(),
+        0,
+        121,
+        PaneId::new(),
+        local_viewer_socket.variable_name.clone(),
+    );
+
+    assert!(viewer_socket_requests.waiting_by_request_id.is_empty());
+    deliver_local_connect_finished(&mut viewer_socket_requests, &mut uplink, &incoming_receiver);
+    assert!(receive_viewer_socket_answer(&frame_receiver, 121));
+    let _local_connection = local_viewer_socket.receive_accepted_connection();
+    drop(marker_file);
+    viewer_socket_requests.expire_ended_forward_ssh_agent_streams(
+        &mut uplink,
+        Instant::now() + VIEWER_SOCKET_MARKER_CHECK_INTERVAL,
+    );
+    assert!(viewer_socket_requests
+        .active_by_request_id
+        .contains_key(&121));
+    assert!(frame_receiver.try_recv().is_err());
 }
 
 #[test]

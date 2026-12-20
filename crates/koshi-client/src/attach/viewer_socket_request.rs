@@ -305,8 +305,9 @@ impl ViewerSocketRequests {
                 }
             };
         if is_listed_for_sharing || is_forward_ssh_agent_running {
-            let forward_ssh_agent_server_reference =
-                is_forward_ssh_agent_running.then(|| server_reference.clone());
+            let forward_ssh_agent_server_reference = (is_forward_ssh_agent_running
+                && !is_listed_for_sharing)
+                .then(|| server_reference.clone());
             self.spawn_local_socket_connect(
                 uplink,
                 connection_index,
@@ -426,7 +427,7 @@ impl ViewerSocketRequests {
             return;
         }
         let mut ended_server_references: BTreeSet<String> = BTreeSet::new();
-        let mut marker_server_references: Vec<&String> = Vec::new();
+        let mut marker_server_references: BTreeSet<&String> = BTreeSet::new();
         marker_server_references.extend(
             self.pending_connect_by_request_id
                 .values()

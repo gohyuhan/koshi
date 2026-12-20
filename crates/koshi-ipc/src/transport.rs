@@ -1163,7 +1163,15 @@ impl Connection {
         {
             let socket_stream = self.socket_stream.socket_stream.as_ref()?;
             let peer_credentials = socket_stream.peer_creds().ok()?;
-            u32::try_from(peer_credentials.pid()?).ok()
+            let peer_pid = peer_credentials.pid()?;
+            #[cfg(unix)]
+            {
+                u32::try_from(peer_pid).ok()
+            }
+            #[cfg(windows)]
+            {
+                Some(peer_pid)
+            }
         }
     }
 

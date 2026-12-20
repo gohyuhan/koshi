@@ -169,7 +169,7 @@ pub fn compute_viewer_socket_environment_value(
     }
     #[cfg(windows)]
     {
-        return Some(format!(r"\\.\pipe\{socket_address}"));
+        Some(format!(r"\\.\pipe\{socket_address}"))
     }
     #[cfg(not(windows))]
     {

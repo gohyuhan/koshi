@@ -2050,6 +2050,36 @@ fn viewer_socket_answers_use_short_labels_when_the_card_lacks_room() {
 }
 
 #[test]
+fn an_oversized_server_name_uses_compact_viewer_socket_answers() {
+    let question_kind = QuestionKind::ViewerSocket {
+        server_reference: "界".repeat(32_760),
+    };
+    let narrow_body = build_test_rect(57, 4, 22, 17);
+    assert_eq!(
+        list_test_card_answer_labels(narrow_body, question_kind.clone()),
+        vec![
+            (QuestionAnswer::AllowOnce, 61..64, String::from(" Yes")),
+            (
+                QuestionAnswer::AlwaysShareSocket,
+                65..71,
+                String::from(" Always")
+            ),
+            (
+                QuestionAnswer::DenyShareSocket,
+                72..76,
+                String::from(" Deny")
+            ),
+        ]
+    );
+    assert_eq!(
+        question_kind
+            .get_answer_control_text_for_column_count(QuestionAnswer::AlwaysShareSocket, u16::MAX,)
+            .as_ref(),
+        " Always"
+    );
+}
+
+#[test]
 fn viewer_socket_toast_answers_use_short_labels_in_a_24_column_box() {
     let question_kind = QuestionKind::ViewerSocket {
         server_reference: String::from("desk"),
