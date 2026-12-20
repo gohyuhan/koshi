@@ -506,7 +506,7 @@ fn a_click_on_stop_with_no_link_stops_the_upload() {
     let stop_cell = (0..viewport_size.row_count)
         .flat_map(|row| (0..viewport_size.column_count).map(move |column| Point { column, row }))
         .find(|screen_point| {
-            resolve_hit_region(frame_layout, *screen_point)
+            resolve_hit_region(frame_layout.clone(), *screen_point)
                 == HitRegion::FileUploadCardButton {
                     card_button: FileUploadCardButton::Stop,
                 }

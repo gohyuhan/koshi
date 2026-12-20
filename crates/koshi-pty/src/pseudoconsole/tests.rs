@@ -115,6 +115,7 @@ fn the_user_path_follows_the_system_path_and_the_system_username_is_left_out() {
         ]),
         build_variable_list(&[("Path", r"C:\system"), ("UserName", "SYSTEM")]),
         build_variable_list(&[("PATH", r"C:\user")]),
+        &BTreeSet::new(),
         &BTreeMap::new(),
     );
 
@@ -134,6 +135,7 @@ fn a_user_path_with_no_earlier_path_is_the_user_value_alone() {
         Vec::new(),
         Vec::new(),
         build_variable_list(&[("Path", r"C:\user")]),
+        &BTreeSet::new(),
         &BTreeMap::new(),
     );
 
@@ -149,6 +151,7 @@ fn a_user_variable_other_than_path_replaces_the_system_value() {
         Vec::new(),
         build_variable_list(&[("TEMP", r"C:\Windows\Temp")]),
         build_variable_list(&[("Temp", r"C:\user\Temp")]),
+        &BTreeSet::new(),
         &BTreeMap::new(),
     );
 
@@ -164,6 +167,7 @@ fn the_overlay_replaces_a_variable_whose_name_differs_only_in_case() {
         build_variable_list(&[("Term", "dumb")]),
         Vec::new(),
         Vec::new(),
+        &BTreeSet::new(),
         &BTreeMap::from([("TERM".to_string(), "xterm-256color".to_string())]),
     );
 
@@ -179,6 +183,7 @@ fn the_environment_block_lists_each_variable_in_windows_name_order_and_ends_with
         build_variable_list(&[("TERM", "xterm"), ("Path", r"C:\s"), ("=C:", r"C:\work")]),
         Vec::new(),
         Vec::new(),
+        &BTreeSet::new(),
         &BTreeMap::new(),
     );
 
@@ -201,6 +206,7 @@ fn names_sort_by_their_uppercase_units_so_an_underscore_follows_every_letter() {
         ]),
         Vec::new(),
         Vec::new(),
+        &BTreeSet::new(),
         &BTreeMap::new(),
     );
 
@@ -215,11 +221,25 @@ fn names_sort_by_their_uppercase_units_so_an_underscore_follows_every_letter() {
 }
 
 #[test]
+fn a_removed_environment_variable_is_left_out() {
+    let environment_variables = merge_environment_variables(
+        vec![("SSH_AUTH_SOCK".into(), "/home/user/agent.sock".into())],
+        Vec::new(),
+        Vec::new(),
+        &BTreeSet::from(["SSH_AUTH_SOCK".to_string()]),
+        &BTreeMap::new(),
+    );
+
+    assert_eq!(list_names_and_values(&environment_variables), Vec::new());
+}
+
+#[test]
 fn an_environment_value_that_holds_a_nul_character_is_refused() {
     let environment_variables = merge_environment_variables(
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        &BTreeSet::new(),
         &BTreeMap::from([("KOSHI_TEST".to_string(), "a\0b".to_string())]),
     );
 
@@ -376,6 +396,7 @@ fn a_size_past_32767_cells_on_a_side_is_refused() {
 fn a_pane_program_starts_inside_the_shared_job_and_its_pane_job() {
     let pane_job = PaneJob::create().expect("create the pane's jobs");
     let spawn_spec = SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("cmd.exe"),
         arguments: vec!["/C".to_string(), "ping -n 30 127.0.0.1 >NUL".to_string()],
         working_directory: None,

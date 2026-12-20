@@ -1555,6 +1555,7 @@ static PTY_GATE: Mutex<()> = Mutex::new(());
 #[cfg(unix)]
 fn build_shell_spawn_spec(shell_script: &str) -> SpawnSpec {
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("/bin/sh"),
         arguments: vec!["-c".to_string(), shell_script.to_string()],
         working_directory: None,

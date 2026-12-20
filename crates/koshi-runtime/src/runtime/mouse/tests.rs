@@ -240,7 +240,7 @@ fn find_tabline_pointer_column(
     (minimum_column..render_snapshot.client_snapshot.viewport_size.column_count)
         .find(|&pointer_column| {
             region_predicate(resolve_hit_region(
-                render_snapshot.build_frame_layout(viewer_chrome),
+                render_snapshot.build_frame_layout(viewer_chrome.clone()),
                 Point {
                     column: pointer_column,
                     row: 0,

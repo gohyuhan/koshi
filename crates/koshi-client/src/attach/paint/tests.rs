@@ -2099,10 +2099,11 @@ fn a_typed_character_lists_only_its_row_after_the_painted_updates_travel() {
         ratatui::layout::Rect::new(0, 0, viewport_size.column_count, viewport_size.row_count);
     let frame_theme = koshi_renderer::theme::Theme::default();
     let default_keymap_hints = koshi_renderer::snapshot::KeymapHints::default();
+    let default_viewer_chrome = koshi_renderer::snapshot::ViewerChrome::default();
     let first_frame_geometry = koshi_renderer::build_frame_geometry(
         &first_received_render_snapshot,
         &committed_regions,
-        koshi_renderer::snapshot::ViewerChrome::default(),
+        &default_viewer_chrome,
         viewport_area,
         &frame_theme,
         &default_keymap_hints,
@@ -2119,7 +2120,7 @@ fn a_typed_character_lists_only_its_row_after_the_painted_updates_travel() {
             &koshi_renderer::build_frame_geometry(
                 &second_received_render_snapshot,
                 &committed_regions,
-                koshi_renderer::snapshot::ViewerChrome::default(),
+                &koshi_renderer::snapshot::ViewerChrome::default(),
                 viewport_area,
                 &koshi_renderer::theme::Theme::default(),
                 &koshi_renderer::snapshot::KeymapHints::default(),
@@ -2284,10 +2285,11 @@ fn two_panes_of_different_tabs_draw_their_own_uri() {
                     let notification_center_entries = NotificationCenterEntries::default();
                     let theme = Theme::default();
                     let keymap_hints = KeymapHints::default();
+                    let default_viewer_chrome = ViewerChrome::default();
                     let frame_geometry = koshi_renderer::build_frame_geometry(
                         &read_snapshot,
                         &committed_regions,
-                        ViewerChrome::default(),
+                        &default_viewer_chrome,
                         frame_buffer.area,
                         &theme,
                         &keymap_hints,

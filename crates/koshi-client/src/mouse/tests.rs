@@ -6562,7 +6562,7 @@ fn solve_mouse_frame_client_chip_groups(
     koshi_renderer::solve_painted_client_chip_groups(
         &render_snapshot,
         &mouse_frame.committed_regions,
-        mouse_frame.viewer_chrome,
+        &mouse_frame.viewer_chrome,
         ratatui::layout::Rect::new(
             0,
             0,

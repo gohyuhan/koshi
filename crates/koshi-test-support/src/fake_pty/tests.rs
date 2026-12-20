@@ -958,6 +958,7 @@ fn each_pane_keeps_its_own_spawn_spec() {
     let zsh_pane_id = PaneId::new();
     let bash_pane_id = PaneId::new();
     let bash_spec = SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("/bin/bash"),
         arguments: vec!["-l".to_string()],
         working_directory: Some(PathBuf::from("/home/dev")),

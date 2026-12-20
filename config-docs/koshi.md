@@ -21,8 +21,8 @@ launch.
 Settings use blocks. `theme`, `image-support`, `reduced-motion`,
 `stay-in-pane-placement-mode-after-placement`, `allow-beta-features`, `allow-other-users`,
 `remote-listen`, `remote-reconnect`, `remote-link-timeout-ms`,
-`max-frames-per-second`, `shared-sessions-dir`, `auto-close-session` and
-`open-url-schemes` are top-level.
+`max-frames-per-second`, `shared-sessions-dir`, `auto-close-session`,
+`open-url-schemes` and `viewer-socket-variables` are top-level.
 
 **Changes apply while koshi runs:** each terminal reads its own `koshi.kdl`,
 the theme it names, and `keybinding.kdl` again each time one of them changes,
@@ -422,20 +422,27 @@ saved server by its name, or by its address when the saved server has no name.
 `allow-remote-actions` says whether a program in a pane of that server may act
 on the machine of this terminal. `auto-forward-ports` says whether a port a
 program in a pane of that server listens on is forwarded to this machine by
-itself. It acts only with `allow-remote-actions #true`. If another koshi terminal on
-this machine already forwards the same port, this terminal shows a notice, then
-forwards the port once that terminal lets go of it. A terminal on another machine shows a
-program's notification only when `allow-remote-actions #true` for that server
-and `system-notifications #true` ([`notifications`](#notifications)) are both
-set. A terminal on the session machine needs `system-notifications #true`
-alone. `session-folder-idle-minutes` is an integer from `1` to `10080`. It
-sets the minutes without an attached terminal before the session folder
-unmounts. The default is `10`.
+itself. It acts only with `allow-remote-actions #true`. `share-sockets` lists
+the environment variables whose local sockets this terminal shares with that
+server, such as `SSH_AUTH_SOCK`
+([`viewer-socket-variables`](#viewer-socket-variables)). This terminal shares
+them only with `allow-remote-actions #true` for that server. The question for a
+viewer socket adds a variable to this list when you choose `Always for desk`.
+When another koshi terminal on this machine already forwards the same port,
+this terminal shows a notice. It forwards the port once that terminal lets go
+of it. A terminal on another machine shows a program's notification only when
+`allow-remote-actions #true` for that server and `system-notifications #true`
+([`notifications`](#notifications)) are both set. A terminal on the session
+machine needs `system-notifications #true` alone.
+`session-folder-idle-minutes` is an integer from `1` to `10080`. It sets the
+minutes without an attached terminal before the session folder unmounts. The
+default is `10`.
 
 ```kdl
 remote-server "desk" {
     allow-remote-actions #true
     session-folder-idle-minutes 30
+    share-sockets "SSH_AUTH_SOCK"
 }
 ```
 
@@ -458,6 +465,7 @@ connects to next, and to each connection this terminal already holds.
 |---|---|---|---|
 | `allow-remote-actions` | boolean — let a program in a pane of this server act on this machine | `#false` | ≥ 0.8.0 |
 | `auto-forward-ports` | boolean — forward a port a pane program of this server listens on to this machine | `#false` | ≥ 0.8.0 |
+| `share-sockets` | strings — environment variables whose local sockets this terminal shares with the server, such as `SSH_AUTH_SOCK` | none | ≥ 0.8.0 |
 | `session-folder-idle-minutes` | integer, `1` to `10080` — minutes without an attached terminal before the session folder unmounts | `10` | ≥ 0.8.0 |
 
 ## `open-url-schemes`
@@ -518,6 +526,79 @@ pane``.
 | Key | Value / type | Default | Since |
 |---|---|---|---|
 | `open-url-schemes` | strings — URL schemes that open on this terminal with no question | none | ≥ 0.8.0 |
+
+## `viewer-socket-variables`
+
+The session reads this. It lists the environment variables that name the viewer
+socket of each pane. Example: `SSH_AUTH_SOCK` lets an `ssh-add`, `git` or
+`ssh` program in a pane on the session machine use the ssh agent of the person
+sitting at that pane. The default is `SSH_AUTH_SOCK`.
+
+```kdl
+viewer-socket-variables "SSH_AUTH_SOCK"
+```
+
+Each name contains ASCII letters, digits and `_`, and does not start with a
+digit. A bad name ignores the key with a warning. A repeated name is kept once.
+With no arguments, new panes receive no viewer socket variable.
+
+For each listed variable, the session creates one socket path at
+`<runtime directory>/session-<uuid>.<variable>.sock` on Linux and macOS. On
+Windows the path is the named pipe `\\.\pipe\koshi-<session id>-<variable>`.
+The fixed path stays the same while the session runs, through reconnects and
+terminal detaches. On Linux and macOS only the session user can read or write
+the socket file. Its mode is `0600`. A connection from another user is
+refused.
+
+If the path is too long for the operating system, the session leaves that
+variable unset in every new pane. `koshi doctor` shows a warning with the
+variable name and the path. On Windows the limit is 256 UTF-16 code units for
+the full pipe path. Linux limits a Unix socket path to 107 bytes, and macOS to
+103 bytes. Example: a session under a long runtime directory leaves only the
+variable with the long path unset.
+
+The session accepts a connection on the fixed path and sends it to the terminal
+that receives the pane of the connecting program at that moment:
+
+1. If the pane has no receiving terminal on another machine, the connection
+goes to the session machine's own socket. Example: a terminal on the session
+machine types in the pane, and the session machine's `ssh-agent` answers.
+2. If the receiving terminal is on another machine, the session sends that
+terminal a viewer socket question. The question names the pane, the server
+and the variable, such as `pane …a1b2 on desk asks to use your ssh agent
+(SSH_AUTH_SOCK)`. Its buttons are `Allow once`, `Always for desk` and `Deny`.
+When the card or toast is too narrow for the full buttons, they read `Yes`,
+`Always` and `Deny`.
+3. `Allow once` connects the receiving terminal's own local socket for this
+connection only. The next connection asks again.
+4. `Always for desk` adds the variable to `share-sockets` in this terminal's
+`koshi.kdl` for that server, then connects the local socket. Later connections
+use the local socket with no question.
+5. `Deny` gives the program the refusal bytes below. A question with no answer
+in 30 seconds gets the same refusal.
+
+The connection goes to the local socket only when the receiving terminal is a
+remote terminal with `allow-remote-actions #true` for that server and is
+sharing the variable: through `share-sockets`, a running
+`koshi forward ssh-agent`, or an answer to the viewer socket question.
+Otherwise the connection goes to the session's own socket. The viewer sends no
+key bytes and uses no signing operation itself. Every agent protocol byte
+travels unchanged between the program and the receiving terminal's own agent.
+
+A listed variable in `share-sockets` of that `remote-server` block skips the
+question. Example: `share-sockets "SSH_AUTH_SOCK"` makes every later
+connection use this terminal's agent. While `koshi forward ssh-agent` runs on
+this terminal for that server, every connection also uses this terminal's agent
+with no question. `koshi forward ssh-agent` keeps running until Ctrl+C.
+
+A program that asks for `SSH_AUTH_SOCK` and gets no agent answer receives the
+agent protocol failure message `0x00 0x00 0x00 0x01 0x05`, which is
+`SSH_AGENT_FAILURE`. For another variable, the session closes the connection
+with no bytes.
+
+| Key | Value / type | Default | Since |
+|---|---|---|---|
+| `viewer-socket-variables` | strings — environment variables that name the viewer socket of each pane | `SSH_AUTH_SOCK` | ≥ 0.8.0 |
 
 ## `pane-clipboard-writes`
 
@@ -1420,7 +1501,10 @@ file-transfer {
 
 // remote-server "desk" {
 //     allow-remote-actions #false
+//     share-sockets "SSH_AUTH_SOCK"
 // }
+
+viewer-socket-variables "SSH_AUTH_SOCK"
 
 // open-url-schemes "zoommtg"
 

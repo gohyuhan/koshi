@@ -72,7 +72,7 @@ fn paint_frame_with_solved_chips<B: Backend, W: Write>(
     let client_chip_groups = koshi_renderer::solve_painted_client_chip_groups(
         displayed_snapshot,
         committed_regions,
-        frame_paint.chrome,
+        &frame_paint.chrome,
         ratatui::layout::Rect::new(0, 0, viewport_size.column_count, viewport_size.row_count),
         client.get_theme(),
     );
@@ -570,7 +570,7 @@ fn build_source_image_pixel_map(
     for image_paint in build_image_paints(&build_frame_geometry(
         render_snapshot,
         &build_committed_regions(viewport_size),
-        viewer_chrome,
+        &viewer_chrome,
         Rect::new(0, 0, viewport_size.column_count, viewport_size.row_count),
         &koshi_renderer::theme::Theme::default(),
         &koshi_renderer::snapshot::KeymapHints::default(),
@@ -1182,7 +1182,7 @@ fn two_images_survive_partial_full_and_reverse_scrolling_for_every_protocol_pair
             build_image_paints(&build_frame_geometry(
                 &render_snapshots[0],
                 &build_committed_regions(TEST_VIEWPORT_SIZE),
-                ViewerChrome::default(),
+                &ViewerChrome::default(),
                 Rect::new(0, 0, 80, 24),
                 &koshi_renderer::theme::Theme::default(),
                 &koshi_renderer::snapshot::KeymapHints::default()
@@ -1237,7 +1237,7 @@ fn a_native_paint_snapshots_only_the_cells_under_its_images() {
     let image_target_areas = build_image_paints(&build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        frame_paint.chrome,
+        &frame_paint.chrome,
         Rect::new(
             0,
             0,
@@ -1574,7 +1574,7 @@ fn assert_partial_native_frame_write_recovers(
     let image_paint_commands = build_image_paints(&build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         render_area,
         &koshi_renderer::theme::Theme::default(),
         &koshi_renderer::snapshot::KeymapHints::default(),
@@ -1583,7 +1583,7 @@ fn assert_partial_native_frame_write_recovers(
         &build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             render_area,
             &koshi_renderer::theme::Theme::default(),
             &koshi_renderer::snapshot::KeymapHints::default(),
@@ -4269,15 +4269,16 @@ fn pane_insertion_preview_shows_both_messages_and_terminal_contents() {
         }),
     };
 
+    let placement_viewer_chrome = ViewerChrome {
+        is_pane_placement_visible: true,
+        placement_source_pane_id: Some(source_pane_id),
+        ..ViewerChrome::default()
+    };
     koshi_renderer::render_frame(
         &build_frame_geometry(
             &displayed_render_snapshot,
             &committed_regions,
-            ViewerChrome {
-                is_pane_placement_visible: true,
-                placement_source_pane_id: Some(source_pane_id),
-                ..ViewerChrome::default()
-            },
+            &placement_viewer_chrome,
             viewport_area,
             &theme,
             &koshi_renderer::snapshot::KeymapHints::default(),
@@ -5091,7 +5092,7 @@ fn build_frame_inputs_geometry(frame_inputs: &FrameInputs) -> FrameGeometry<'_> 
     build_frame_geometry(
         &frame_inputs.render_snapshot,
         &frame_inputs.committed_regions,
-        frame_inputs.viewer_chrome,
+        &frame_inputs.viewer_chrome,
         Rect::new(
             0,
             0,
@@ -5597,7 +5598,7 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
     let client_chip_groups = koshi_renderer::solve_painted_client_chip_groups(
         &frame_inputs.render_snapshot,
         &frame_inputs.committed_regions,
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         ratatui::layout::Rect::new(
             0,
             0,

@@ -335,7 +335,7 @@ pub fn read_next_session_event(
                 let update_sequence = received_painted_frame.update_sequence;
                 client_frame_writer.send(&build_paint_report_request(update_sequence))?;
             }
-            Some(SessionFrame::ImageChunk(_)) | None => {}
+            Some(SessionFrame::ImageChunk(_)) | Some(SessionFrame::ViewerSocket(_)) | None => {}
         }
     }
 }

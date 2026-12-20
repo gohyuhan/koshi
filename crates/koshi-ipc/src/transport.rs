@@ -1130,6 +1130,51 @@ impl Connection {
         }
     }
 
+    /// The process id of the peer process, when the platform reports it.
+    ///
+    /// Returns `None` when the OS cannot read the peer credentials or reports
+    /// no process id for the peer.
+    pub fn get_peer_process_id(&self) -> Option<u32> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let socket_stream = self.socket_stream.socket_stream.as_deref()?;
+            let duplicated_socket = duplicate_unix_socket(socket_stream).ok()?;
+            let mut peer_pid: libc::pid_t = 0;
+            let mut peer_pid_size = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+            // SAFETY: The call writes one `pid_t` to `peer_pid` and sets
+            // `peer_pid_size` to the bytes written. `duplicated_socket` is a
+            // live Unix socket descriptor for the duration of the call.
+            let peer_pid_query_result = unsafe {
+                libc::getsockopt(
+                    duplicated_socket.as_raw_fd(),
+                    libc::SOL_LOCAL,
+                    libc::LOCAL_PEERPID,
+                    (&mut peer_pid as *mut libc::pid_t).cast(),
+                    &mut peer_pid_size,
+                )
+            };
+            if peer_pid_query_result != 0 || peer_pid <= 0 {
+                return None;
+            }
+            u32::try_from(peer_pid).ok()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let socket_stream = self.socket_stream.socket_stream.as_ref()?;
+            let peer_credentials = socket_stream.peer_creds().ok()?;
+            let peer_pid = peer_credentials.pid()?;
+            #[cfg(unix)]
+            {
+                u32::try_from(peer_pid).ok()
+            }
+            #[cfg(windows)]
+            {
+                Some(peer_pid)
+            }
+        }
+    }
+
     /// The account of the peer process as text that names it on this machine:
     /// `uid:<effective user id>` on Unix, such as `uid:1000`, and the user's
     /// SID on Windows, such as `S-1-5-21-1-2-3-1001`. Two connections of one

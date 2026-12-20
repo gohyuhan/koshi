@@ -357,6 +357,7 @@ impl PtySink for RefusingSink {
 /// inheriting the working directory and environment variables.
 fn build_shell_spawn_spec(shell_script: &str) -> SpawnSpec {
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from(TEST_SHELL_PROGRAM),
         arguments: vec![TEST_SHELL_SCRIPT_FLAG.to_string(), shell_script.to_string()],
         working_directory: None,

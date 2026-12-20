@@ -2384,9 +2384,12 @@ impl PtyBackend for PortablePtyBackend {
             //    `OsString`, and non-UTF-8 vars survive intact.
             //    `build_environment_overlay` returns only koshi's overlay
             //    (terminal identity + shell bootstrap + the spawn
-            //    specification's environment variables), and applying each key
-            //    with `command_builder.env` replaces the value that the child
-            //    gets without it.
+            //    specification's environment variables). A variable in the
+            //    spawn specification's removals is taken out of the inherited
+            //    environment; each overlay key replaces any remaining value.
+            for removed_environment_variable_name in &spawn_spec.environment_variable_removals {
+                command_builder.env_remove(removed_environment_variable_name);
+            }
             for (environment_variable_name, environment_variable_value) in
                 build_environment_overlay(&spawn_spec)
             {

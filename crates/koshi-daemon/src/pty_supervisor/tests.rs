@@ -394,6 +394,7 @@ fn wait_until_condition(condition_description: &str, is_condition_met: impl Fn()
 #[cfg(unix)]
 fn build_shell_spawn_spec(shell_script: &str) -> koshi_core::process::SpawnSpec {
     koshi_core::process::SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: std::path::PathBuf::from("/bin/sh"),
         arguments: vec!["-c".to_string(), shell_script.to_string()],
         working_directory: None,
@@ -449,6 +450,7 @@ fn build_printing_spawn_spec(output_marker: &str) -> koshi_core::process::SpawnS
     let (program, shell_flag, shell_script) = ("cmd.exe", "/K", format!("echo {output_marker}"));
     let program = std::path::PathBuf::from(program);
     koshi_core::process::SpawnSpec {
+        environment_variable_removals: Default::default(),
         shell_kind: koshi_core::process::ShellKind::from_program(&program),
         program,
         arguments: vec![shell_flag.to_string(), shell_script],

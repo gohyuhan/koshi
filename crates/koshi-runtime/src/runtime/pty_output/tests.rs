@@ -65,6 +65,7 @@ fn insert_test_terminal_engine(server: &mut Server) -> PaneId {
 /// Register `pane_id` with the fake backend so its writes are recorded.
 fn spawn_test_pane(fake_pty_backend: &FakePtyBackend, pane_id: PaneId) {
     let spawn_spec = SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("/bin/zsh"),
         arguments: Vec::new(),
         working_directory: None,

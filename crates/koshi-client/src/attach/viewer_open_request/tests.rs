@@ -259,7 +259,7 @@ impl TestViewerOpen {
                 (
                     merged_entry.severity,
                     merged_entry.text.clone(),
-                    merged_entry.subject,
+                    merged_entry.subject.clone(),
                 )
             })
             .collect()

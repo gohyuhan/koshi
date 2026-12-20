@@ -211,7 +211,7 @@ fn draw_notification_center_row(
             );
             let dismiss_button_column = compute_card_dismiss_button_column(row_rect);
             let card_control = center_entry.find_card_control();
-            match card_control {
+            match card_control.as_ref() {
                 Some(CardControl::FocusPane(_)) => write_text_clipped(
                     screen_buffer,
                     build_row_rect(
@@ -223,7 +223,7 @@ fn draw_notification_center_row(
                     border_style,
                 ),
                 Some(CardControl::QuestionAnswers(question_kind)) => {
-                    for (question_answer, answer_columns) in
+                    for (_, answer_columns, answer_control_text) in
                         list_card_question_answer_columns(row_rect, question_kind)
                     {
                         write_text_clipped(
@@ -233,7 +233,7 @@ fn draw_notification_center_row(
                                 row_rect.origin.row,
                                 answer_columns.end - answer_columns.start + 2,
                             ),
-                            &format!("{} ", question_answer.get_control_text()),
+                            &format!("{answer_control_text} "),
                             border_style,
                         );
                     }
@@ -256,7 +256,7 @@ fn draw_notification_center_row(
                 }
                 None => {}
             }
-            if !matches!(card_control, Some(CardControl::QuestionAnswers(_))) {
+            if !matches!(card_control.as_ref(), Some(CardControl::QuestionAnswers(_))) {
                 write_text_clipped(
                     screen_buffer,
                     build_row_rect(dismiss_button_column - 1, row_rect.origin.row, 3),
@@ -400,7 +400,7 @@ fn copy_slid_box(
 pub(super) fn draw_notification_toast(
     toast_layout: &NotificationToastLayout,
     shown_toast: NotificationToastView<'_>,
-    toast_control: Option<ToastControl>,
+    toast_control: Option<&ToastControl>,
     theme: &Theme,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
@@ -429,13 +429,13 @@ pub(super) fn draw_notification_toast(
             border_style,
         ),
         Some(ToastControl::QuestionAnswers(question_kind)) => {
-            for (question_answer, answer_rect) in
+            for (_, answer_rect, answer_control_text) in
                 list_toast_question_answer_rects(box_rect, question_kind)
             {
                 write_text_clipped(
                     &mut box_buffer,
                     answer_rect,
-                    question_answer.get_control_text(),
+                    &answer_control_text,
                     border_style,
                 );
             }

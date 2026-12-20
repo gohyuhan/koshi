@@ -187,6 +187,7 @@ fn a_pane_record_survives_a_serde_round_trip() {
 
     let mut pane_record = PaneRecord::from_terminal_pane(PaneId::new());
     pane_record.spawn_spec = Some(SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("/bin/bash"),
         arguments: vec!["-l".to_owned()],
         working_directory: Some(PathBuf::from("/home/u")),

@@ -6,74 +6,15 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi_ipc::protocol::{
-    ClipboardReadOutcome, ClipboardReadRefusal, PaneLink, ViewerConsent, ViewerOpenOptions,
-    ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
+    ClipboardReadOutcome, ClipboardReadRefusal, PaneLink, ViewerOpenOptions, ViewerOpenOutcome,
+    ViewerOpenRefusal, ViewerOpenTarget,
 };
 use koshi_renderer::snapshot::Delivery;
 
 use crate::runtime::command::tests::{
-    build_runtime_with_fake, create_session_with_attached_client,
+    build_remote_viewer_runtime, build_runtime_with_fake, create_session_with_attached_client,
 };
 use crate::runtime::delivery_queue::DeliveryReceiver;
-
-fn build_remote_viewer_runtime(
-    has_whole_machine_grant: bool,
-    can_server_act_on_viewer: bool,
-) -> (Server, ClientId, PaneId, DeliveryReceiver) {
-    let (mut runtime, _fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
-    let session_id = SessionId::new();
-    create_session_with_attached_client(
-        &mut runtime,
-        session_id,
-        koshi_core::geometry::Size {
-            column_count: 80,
-            row_count: 24,
-        },
-        SystemTime::UNIX_EPOCH,
-    )
-    .expect("bootstrap the session");
-    let session = &runtime.session_by_id[&session_id];
-    let tab_id = *session.tabs.keys().next().expect("the session holds a tab");
-    let pane_id = session
-        .panes
-        .list_pane_records()
-        .next()
-        .expect("the session holds a pane")
-        .get_pane_id();
-    let client_id = ClientId::new();
-    let _ = runtime.handle_client_attach(
-        session_id,
-        client_id,
-        koshi_core::geometry::Size {
-            column_count: 80,
-            row_count: 24,
-        },
-        None,
-        tab_id,
-        None,
-        true,
-        SystemTime::UNIX_EPOCH,
-        ClientOrigin::Remote {
-            has_whole_machine_grant,
-        },
-        None,
-        None,
-    );
-    runtime.viewer_consent_by_client_id.insert(
-        client_id,
-        ViewerConsent {
-            can_server_act_on_viewer,
-            should_auto_forward_ports: false,
-            should_show_system_notifications: false,
-        },
-    );
-    runtime
-        .last_typist_client_id_by_pane_id
-        .insert(pane_id, client_id);
-    let (delivery_receiver, _) = runtime.subscribe(client_id, 60, None);
-    runtime.handle_attach_answer_received(client_id);
-    (runtime, client_id, pane_id, delivery_receiver)
-}
 
 fn target_url(url: &str) -> ViewerOpenTarget {
     ViewerOpenTarget::Url {

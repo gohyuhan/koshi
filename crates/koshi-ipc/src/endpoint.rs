@@ -31,6 +31,7 @@
 //! and [`is_update_restarting_servers`](crate::endpoint::is_update_restarting_servers) reads
 //! whether that lock is held.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -40,6 +41,7 @@ use koshi_host::viewer_tools::{
     LEGACY_CLIPBOARD_TOOL_DIRECTORY_SUFFIX, VIEWER_TOOL_DIRECTORY_SUFFIX,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::IpcError;
 use crate::protocol::ConnectionToken;
@@ -89,6 +91,89 @@ pub fn compute_socket_address(runtime_directory: &Path, session_id: SessionId) -
     {
         let _ = runtime_directory;
         format!("koshi-{session_id}")
+    }
+}
+
+/// The socket address for one variable of `session_id`: the path a pane
+/// holds while the session serves, and the address the window names for
+/// the session's viewer socket listener.
+#[must_use]
+pub fn compute_viewer_socket_address(
+    runtime_directory: &Path,
+    session_id: SessionId,
+    variable_name: &str,
+) -> String {
+    #[cfg(unix)]
+    {
+        runtime_directory
+            .join(format!("{session_id}.{variable_name}.sock"))
+            .display()
+            .to_string()
+    }
+    #[cfg(windows)]
+    {
+        let _ = runtime_directory;
+        format!("koshi-{session_id}-{variable_name}")
+    }
+}
+
+/// The fixed viewer socket address for `variable_name` with the placeholder
+/// session id `00000000-0000-0000-0000-000000000000`.
+#[must_use]
+pub fn compute_viewer_socket_address_for_placeholder_session(
+    runtime_directory: &Path,
+    variable_name: &str,
+) -> String {
+    compute_viewer_socket_address(
+        runtime_directory,
+        SessionId::from_uuid(uuid::Uuid::nil()),
+        variable_name,
+    )
+}
+
+/// Whether `socket_address` fits the platform's local socket address limit.
+/// A Unix socket path holds at most 104 bytes on macOS and 108 bytes on Linux.
+/// On Windows the full pipe path, including `\\.\pipe\`, holds at most 256
+/// UTF-16 code units.
+#[must_use]
+pub fn does_viewer_socket_path_fit(socket_address: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        socket_address.len() < 104
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        socket_address.len() < 108
+    }
+    #[cfg(windows)]
+    {
+        format!(r"\\.\pipe\{socket_address}").encode_utf16().count() <= 256
+    }
+}
+
+/// The value of one viewer socket variable for a pane: the fixed socket
+/// path, or `None` when the path is longer than the platform allows.
+///
+/// On Windows the value carries the `\\.\pipe\` prefix; transport calls
+/// take the name without it.
+#[must_use]
+pub fn compute_viewer_socket_environment_value(
+    runtime_directory: &Path,
+    session_id: SessionId,
+    variable_name: &str,
+) -> Option<String> {
+    let socket_address =
+        compute_viewer_socket_address(runtime_directory, session_id, variable_name);
+    if !does_viewer_socket_path_fit(&socket_address) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        Some(format!(r"\\.\pipe\{socket_address}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(socket_address)
     }
 }
 
@@ -586,6 +671,57 @@ impl ServerProgramFile {
             .map_err(|deserialization_error| {
                 build_program_file_unreadable_error(deserialization_error.to_string())
             })
+    }
+}
+
+/// The local socket address this terminal's environment names for
+/// `variable_name`, or the Windows OpenSSH agent pipe when `SSH_AUTH_SOCK`
+/// is absent.
+#[must_use]
+pub fn find_local_viewer_socket_address(variable_name: &str) -> Option<String> {
+    let environment_value = std::env::var(variable_name)
+        .ok()
+        .filter(|environment_value| !environment_value.is_empty());
+    match environment_value {
+        Some(environment_value) => Some(environment_value),
+        #[cfg(windows)]
+        None if variable_name == "SSH_AUTH_SOCK" => Some(r"\\.\pipe\openssh-ssh-agent".to_string()),
+        None => None,
+    }
+}
+
+/// The marker file `koshi forward ssh-agent` holds a shared lock on for
+/// `server_reference` under `runtime_directory`.
+#[must_use]
+pub fn resolve_forward_ssh_agent_lock_path(
+    runtime_directory: &Path,
+    server_reference: &str,
+) -> PathBuf {
+    runtime_directory.join(format!(
+        "forward-ssh-agent-{}.lock",
+        crate::bytes::format_hex(&Sha256::digest(server_reference.as_bytes()))
+    ))
+}
+
+/// Whether a `koshi forward ssh-agent` process holds the marker lock for
+/// `server_reference` under `runtime_directory`.
+///
+/// Returns `false` when the marker is missing, cannot be opened, or the lock
+/// cannot be tested.
+#[must_use]
+pub fn is_forward_ssh_agent_running(runtime_directory: &Path, server_reference: &str) -> bool {
+    let lock_path = resolve_forward_ssh_agent_lock_path(runtime_directory, server_reference);
+    let marker_file = match fs::File::options().read(true).write(true).open(&lock_path) {
+        Ok(marker_file) => marker_file,
+        Err(_) => return false,
+    };
+    match marker_file.try_lock() {
+        Ok(()) => {
+            let _ = marker_file.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(_)) => false,
     }
 }
 

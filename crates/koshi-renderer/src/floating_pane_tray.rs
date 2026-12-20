@@ -97,7 +97,7 @@ pub struct FloatingPaneTrayLayout {
 /// `(71, 0)` `3x1`.
 #[must_use]
 pub fn find_floating_pane_tray_button_rect(frame_layout: FrameLayout<'_>) -> Option<Rect> {
-    let viewport_area = compute_viewport_area(frame_layout);
+    let viewport_area = compute_viewport_area(frame_layout.clone());
     if viewport_area.width == 0
         || viewport_area.height == 0
         || frame_layout
@@ -108,7 +108,7 @@ pub fn find_floating_pane_tray_button_rect(frame_layout: FrameLayout<'_>) -> Opt
     {
         return None;
     }
-    let tabline_area = compute_tabline_area(frame_layout, viewport_area);
+    let tabline_area = compute_tabline_area(frame_layout.clone(), viewport_area);
     if tabline_area.width == 0 || tabline_area.height == 0 {
         return None;
     }
@@ -170,8 +170,11 @@ pub fn find_floating_pane_tray_glyph_cell(frame_layout: FrameLayout<'_>) -> Opti
 pub fn compute_floating_pane_tray_layout(
     frame_layout: FrameLayout<'_>,
 ) -> Option<FloatingPaneTrayLayout> {
-    let button_rect = find_floating_pane_tray_button_rect(frame_layout)?;
-    let pane_area = compute_frame_pane_area(frame_layout, compute_viewport_area(frame_layout));
+    let button_rect = find_floating_pane_tray_button_rect(frame_layout.clone())?;
+    let pane_area = compute_frame_pane_area(
+        frame_layout.clone(),
+        compute_viewport_area(frame_layout.clone()),
+    );
     let tray_end_column = button_rect.origin.column + button_rect.size.column_count;
     if tray_end_column > pane_area.right() {
         return None;

@@ -665,7 +665,9 @@ pub fn read_session_frames_until_painted_frame_reporting_no_paint(
             SessionFrame::Painted(received_painted_frame) => {
                 accepts_painted_frame(received_painted_frame)
             }
-            SessionFrame::Event(_) | SessionFrame::ImageChunk(_) => false,
+            SessionFrame::Event(_)
+            | SessionFrame::ImageChunk(_)
+            | SessionFrame::ViewerSocket(_) => false,
         },
         false,
     )
@@ -754,7 +756,9 @@ pub fn read_session_frames_until_painted_frame(
             SessionFrame::Painted(received_painted_frame) => {
                 accepts_painted_frame(received_painted_frame)
             }
-            SessionFrame::Event(_) | SessionFrame::ImageChunk(_) => false,
+            SessionFrame::Event(_)
+            | SessionFrame::ImageChunk(_)
+            | SessionFrame::ViewerSocket(_) => false,
         },
     )
 }
@@ -780,9 +784,10 @@ pub fn read_session_frames_to_mouse_answer(
                 request_id: answered_request_id,
                 mouse_answers: _,
             }) => *answered_request_id == request_id,
-            SessionFrame::Event(_) | SessionFrame::Painted(_) | SessionFrame::ImageChunk(_) => {
-                false
-            }
+            SessionFrame::Event(_)
+            | SessionFrame::Painted(_)
+            | SessionFrame::ImageChunk(_)
+            | SessionFrame::ViewerSocket(_) => false,
         },
     )
 }

@@ -190,7 +190,7 @@ fn the_button_sits_three_cells_left_of_the_mode_tag_with_its_glyph_in_the_middle
         render_snapshot.build_painted_frame_layout(ViewerChrome::default(), &committed_regions);
 
     assert_eq!(
-        find_floating_pane_tray_button_rect(frame_layout),
+        find_floating_pane_tray_button_rect(frame_layout.clone()),
         Some(build_cell_rect(71, 0, 3, 1))
     );
     assert_eq!(

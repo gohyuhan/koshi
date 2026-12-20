@@ -1282,6 +1282,10 @@ pub enum ForwardCommand {
         #[arg(value_name = "FORWARD_ID")]
         forward_id: Option<u64>,
     },
+    /// Share this viewer's ssh agent with panes on one saved server while
+    /// this command runs.
+    #[command(name = "ssh-agent")]
+    SshAgent,
     /// Forward a named port, the port of a loopback URL, or the one port
     /// a pane listens on.
     Open {
@@ -1535,7 +1539,7 @@ pub enum ActionsCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionRequest {
     /// A command the session runs.
-    Command(Command),
+    Command(Box<Command>),
     /// A viewer-local action, such as `core:toggle-notification-center`, that
     /// the session asks one of its clients to run.
     ClientAction(ActionReference),
@@ -2061,7 +2065,7 @@ impl CliCommand {
         let (_, action_command) = self
             .build_action_command(resolved_targets, new_pane_direction)
             .expect("only an action verb is sent to a session");
-        SessionRequest::Command(action_command)
+        SessionRequest::Command(Box::new(action_command))
     }
 
     /// The `--session` flag of this invocation, for the verbs that take one.
@@ -2507,7 +2511,7 @@ pub fn build_actions_run_request(
         }
     };
     let Some(target_client_id) = client_id else {
-        return Ok(SessionRequest::Command(action_command));
+        return Ok(SessionRequest::Command(Box::new(action_command)));
     };
     let command_client_id = match &mut action_command {
         Command::NewPane(NewPaneArgs { client_id, .. })
@@ -2541,10 +2545,10 @@ pub fn build_actions_run_request(
         | Command::SetAllFloatingPanesMinimized(_)
         | Command::ToggleAllFloatingPanesMinimized
         | Command::KillSession
-        | Command::DetachAll => return Ok(SessionRequest::Command(action_command)),
+        | Command::DetachAll => return Ok(SessionRequest::Command(Box::new(action_command))),
     };
     *command_client_id = Some(target_client_id);
-    Ok(SessionRequest::Command(action_command))
+    Ok(SessionRequest::Command(Box::new(action_command)))
 }
 
 /// The `koshi` verb that supplies the arguments `action_reference` takes:
@@ -2638,6 +2642,7 @@ fn build_spawn_spec_from_arguments(command_arguments: &[String]) -> SpawnSpec {
     let program = PathBuf::from(&command_arguments[0]);
     let shell_kind = ShellKind::from_program(&program);
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         program,
         arguments: command_arguments[1..].to_vec(),
         working_directory: None,

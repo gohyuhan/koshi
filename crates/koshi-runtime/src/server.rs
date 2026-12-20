@@ -356,6 +356,8 @@ pub struct Server {
     pub(crate) waiting_forward_starts: WaitingForwardStarts,
     /// Viewer open and clipboard requests waiting for a client answer.
     pub(crate) waiting_viewer_requests: WaitingViewerRequests,
+    /// Fixed viewer socket listeners and their relay state.
+    pub(crate) viewer_sockets: crate::runtime::command::viewer_sockets::ViewerSockets,
     /// The id [`get_grace_window_id`](Self::get_grace_window_id) returns.
     pub(crate) grace_window_id: u64,
     /// The view each dropped client left behind
@@ -468,6 +470,7 @@ impl Server {
             waiting_client_actions: WaitingClientActions::default(),
             waiting_forward_starts: WaitingForwardStarts::default(),
             waiting_viewer_requests: WaitingViewerRequests::default(),
+            viewer_sockets: crate::runtime::command::viewer_sockets::ViewerSockets::default(),
             grace_window_id: NEXT_GRACE_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
             saved_view_store: SavedViewStore::default(),
             device_reply_failure_warning: WarningRateLimiter::new(),

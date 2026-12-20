@@ -916,7 +916,7 @@ fn scroll_arrows_hit_test_to_their_arrows() {
     };
     let tabline_layout = solve_tabline_layout(
         render_snapshot
-            .build_frame_layout(viewer_chrome)
+            .build_frame_layout(viewer_chrome.clone())
             .get_tabline_inputs(),
         tabline_area,
     );
@@ -929,7 +929,7 @@ fn scroll_arrows_hit_test_to_their_arrows() {
 
     assert_eq!(
         resolve_hit_region(
-            render_snapshot.build_frame_layout(viewer_chrome),
+            render_snapshot.build_frame_layout(viewer_chrome.clone()),
             build_screen_point(left_scroll_arrow_column, 0),
         ),
         HitRegion::TablineScrollLeft
@@ -1168,7 +1168,7 @@ fn a_shown_tiled_handle_hits_its_three_cells_and_the_title_cells_hit_the_top_bor
     let top_row_hit_regions: Vec<HitRegion> = (2..22)
         .map(|screen_column| {
             resolve_hit_region(
-                render_snapshot.build_frame_layout(viewer_chrome),
+                render_snapshot.build_frame_layout(viewer_chrome.clone()),
                 build_screen_point(screen_column, 2),
             )
         })
@@ -1243,7 +1243,7 @@ fn a_tiled_pane_too_narrow_for_the_handle_has_no_handle_cell() {
     let top_row_hit_regions: Vec<HitRegion> = (2..6)
         .map(|screen_column| {
             resolve_hit_region(
-                render_snapshot.build_frame_layout(viewer_chrome),
+                render_snapshot.build_frame_layout(viewer_chrome.clone()),
                 build_screen_point(screen_column, 2),
             )
         })
@@ -1805,7 +1805,8 @@ fn no_floating_pane_is_hit_while_placement_shows_or_every_pane_is_suppressed() {
 
     assert_eq!(
         resolve_hit_region(
-            build_core_mouse_frame(&render_snapshot, placement_viewer_chrome).build_frame_layout(),
+            build_core_mouse_frame(&render_snapshot, placement_viewer_chrome.clone())
+                .build_frame_layout(),
             build_screen_point(15, 16)
         ),
         HitRegion::PaneContent {
@@ -2174,7 +2175,8 @@ fn a_move_draft_moves_the_floating_pane_it_names() {
 
     assert_eq!(
         resolve_hit_region(
-            build_core_mouse_frame(&render_snapshot, draft_viewer_chrome).build_frame_layout(),
+            build_core_mouse_frame(&render_snapshot, draft_viewer_chrome.clone())
+                .build_frame_layout(),
             build_screen_point(15, 16)
         ),
         HitRegion::PaneContent {
@@ -2183,7 +2185,8 @@ fn a_move_draft_moves_the_floating_pane_it_names() {
     );
     assert_eq!(
         resolve_hit_region(
-            build_core_mouse_frame(&render_snapshot, draft_viewer_chrome).build_frame_layout(),
+            build_core_mouse_frame(&render_snapshot, draft_viewer_chrome.clone())
+                .build_frame_layout(),
             build_screen_point(65, 31)
         ),
         HitRegion::PaneContent {
@@ -2260,7 +2263,7 @@ fn an_open_tray_hits_its_tiles_its_label_its_close_button_and_its_body_over_the_
         ),
     ] {
         assert_eq!(
-            resolve_hit_region(open_frame_layout, screen_point),
+            resolve_hit_region(open_frame_layout.clone(), screen_point),
             expected_hit_region,
             "{screen_point:?}"
         );
@@ -2306,7 +2309,7 @@ fn a_closed_tray_leaves_its_cells_to_the_panes_and_keeps_its_button() {
         (build_screen_point(74, 0), HitRegion::Tabline),
     ] {
         assert_eq!(
-            resolve_hit_region(closed_frame_layout, screen_point),
+            resolve_hit_region(closed_frame_layout.clone(), screen_point),
             expected_hit_region,
             "{screen_point:?}"
         );
@@ -2403,7 +2406,7 @@ fn an_open_notification_center_hits_its_close_button_its_clear_all_label_and_its
         (build_screen_point(66, 0), HitRegion::Tabline),
     ] {
         assert_eq!(
-            resolve_hit_region(frame_layout, screen_point),
+            resolve_hit_region(frame_layout.clone(), screen_point),
             expected_hit_region,
             "{screen_point:?}"
         );
@@ -2458,7 +2461,7 @@ fn a_sliding_notification_center_hits_the_cells_it_draws_as_the_cells_of_the_cen
         ),
     ] {
         assert_eq!(
-            resolve_hit_region(frame_layout, screen_point),
+            resolve_hit_region(frame_layout.clone(), screen_point),
             expected_hit_region,
             "{screen_point:?}"
         );
@@ -2488,15 +2491,15 @@ fn an_open_tray_hits_over_a_notification_center_that_slides_out() {
         render_snapshot.build_painted_frame_layout(viewer_chrome, &committed_regions);
 
     assert_eq!(
-        resolve_hit_region(frame_layout, build_screen_point(70, 2)),
+        resolve_hit_region(frame_layout.clone(), build_screen_point(70, 2)),
         HitRegion::FloatingPaneTrayClose
     );
     assert_eq!(
-        resolve_hit_region(frame_layout, build_screen_point(73, 6)),
+        resolve_hit_region(frame_layout.clone(), build_screen_point(73, 6)),
         HitRegion::FloatingPaneTray
     );
     assert_eq!(
-        resolve_hit_region(frame_layout, build_screen_point(76, 2)),
+        resolve_hit_region(frame_layout.clone(), build_screen_point(76, 2)),
         HitRegion::NotificationCenter
     );
     assert_eq!(
@@ -2546,7 +2549,7 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
         ),
     ] {
         assert_eq!(
-            resolve_hit_region(in_place_frame_layout, screen_point),
+            resolve_hit_region(in_place_frame_layout.clone(), screen_point),
             expected_hit_region,
             "{screen_point:?}"
         );
@@ -2577,7 +2580,7 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
         (build_screen_point(71, 1), HitRegion::NotificationToast),
     ] {
         assert_eq!(
-            resolve_hit_region(focus_toast_frame_layout, screen_point),
+            resolve_hit_region(focus_toast_frame_layout.clone(), screen_point),
             expected_hit_region,
             "{screen_point:?}"
         );
@@ -2626,7 +2629,7 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
         (build_screen_point(61, 1), HitRegion::NotificationToast),
     ] {
         assert_eq!(
-            resolve_hit_region(download_toast_frame_layout, screen_point),
+            resolve_hit_region(download_toast_frame_layout.clone(), screen_point),
             expected_hit_region,
             "{screen_point:?}"
         );
@@ -2651,11 +2654,17 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
     let toast_over_center_frame_layout = render_snapshot
         .build_painted_frame_layout(toast_over_center_viewer_chrome, &committed_regions);
     assert_eq!(
-        resolve_hit_region(toast_over_center_frame_layout, build_screen_point(76, 1)),
+        resolve_hit_region(
+            toast_over_center_frame_layout.clone(),
+            build_screen_point(76, 1)
+        ),
         HitRegion::NotificationToastClose
     );
     assert_eq!(
-        resolve_hit_region(toast_over_center_frame_layout, build_screen_point(60, 3)),
+        resolve_hit_region(
+            toast_over_center_frame_layout.clone(),
+            build_screen_point(60, 3)
+        ),
         HitRegion::NotificationToast
     );
     assert_eq!(
@@ -2689,7 +2698,7 @@ fn the_notification_button_sits_left_of_the_tray_button_with_no_floating_pane() 
         (build_screen_point(71, 0), HitRegion::FloatingPaneTrayButton),
     ] {
         assert_eq!(
-            resolve_hit_region(frame_layout, screen_point),
+            resolve_hit_region(frame_layout.clone(), screen_point),
             expected_hit_region,
             "{screen_point:?}"
         );
@@ -2729,7 +2738,7 @@ fn an_open_keybinding_hint_popup_wins_every_cell_it_covers() {
     let resolve_hit_regions = |render_snapshot: &RenderSnapshot, screen_point: Point| {
         (
             resolve_hit_region(
-                render_snapshot.build_frame_layout(open_popup_viewer_chrome),
+                render_snapshot.build_frame_layout(open_popup_viewer_chrome.clone()),
                 screen_point,
             ),
             resolve_hit_region(

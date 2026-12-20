@@ -151,6 +151,7 @@ impl Server {
             );
         }
 
+        let viewer_socket_bindings = self.viewer_socket_environment_bindings();
         let session = self
             .session_by_id
             .get_mut(&new_pane_target.session_id)
@@ -254,6 +255,7 @@ impl Server {
             new_pane_target.session_id,
             designated_client_id,
             new_pane_pty_size,
+            &viewer_socket_bindings,
         )?;
 
         // The child is live — commit all session state through the pure op: it
@@ -373,6 +375,7 @@ impl Server {
         session_id: SessionId,
         designated_client_id: Option<ClientId>,
         pty_size: PtySize,
+        viewer_socket_bindings: &[(String, bool)],
     ) -> Result<NewPaneSpec, Rejection> {
         let new_pane_spec = NewPaneSpec {
             working_directory: spawn_spec.working_directory.clone(),
@@ -381,13 +384,21 @@ impl Server {
                 .is_some()
                 .then(|| spawn_spec.clone()),
         };
+        let runtime_directory_path = koshi_paths::resolve_runtime_directory();
         add_koshi_environment(
             &mut spawn_spec.environment_variables,
             session_id,
             designated_client_id,
             new_pane_id,
-            koshi_paths::resolve_runtime_directory().as_deref(),
+            runtime_directory_path.as_deref(),
             std::env::var_os("BROWSER").as_deref(),
+        );
+        add_viewer_socket_environment(
+            &mut spawn_spec.environment_variables,
+            &mut spawn_spec.environment_variable_removals,
+            session_id,
+            runtime_directory_path.as_deref(),
+            viewer_socket_bindings,
         );
         Self::spawn_child(pty_backend, new_pane_id, spawn_spec, pty_size)?;
         Ok(new_pane_spec)
@@ -443,6 +454,7 @@ impl Server {
             .designated_client_id
             .map(|client_id| (client_id, new_floating_pane_target.designated_position));
 
+        let viewer_socket_bindings = self.viewer_socket_environment_bindings();
         let session = self
             .session_by_id
             .get_mut(&session_id)
@@ -457,6 +469,7 @@ impl Server {
             session_id,
             new_floating_pane_target.designated_client_id,
             new_floating_pane_target.pty_size,
+            &viewer_socket_bindings,
         )?;
 
         let mut emitted_events = match pane_ops::commit_new_floating_pane(

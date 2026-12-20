@@ -292,6 +292,7 @@ update {
         app_config_file,
         AppConfigFile {
             layer: PartialKoshiConfig {
+                viewer_socket_variables: None,
                 pane: Some(PartialPaneConfig {
                     minimum_column_count: Some(3),
                     minimum_row_count: Some(2),

@@ -2428,6 +2428,7 @@ fn a_remote_server_section_records_its_server_and_key() {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
+            share_sockets: Vec::new(),
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
@@ -2446,12 +2447,14 @@ fn two_remote_server_sections_record_in_file_order_with_the_default_off() {
                 can_server_act_on_viewer: true,
                 should_auto_forward_ports: false,
                 session_folder_idle_minutes: 10,
+                share_sockets: Vec::new(),
             },
             RemoteServerConfig {
                 server_reference: "laptop".to_string(),
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
                 session_folder_idle_minutes: 10,
+                share_sockets: Vec::new(),
             },
         ])
     );
@@ -2469,6 +2472,7 @@ fn an_unknown_remote_server_key_warns_with_a_suggestion_and_the_block_records_of
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
+            share_sockets: Vec::new(),
         }])
     );
     assert_eq!(
@@ -2492,6 +2496,7 @@ fn a_non_boolean_allow_remote_actions_warns_and_the_block_records_off() {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
+            share_sockets: Vec::new(),
         }])
     );
     assert_eq!(
@@ -2515,6 +2520,7 @@ fn an_auto_forward_ports_true_records_on() {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: true,
             session_folder_idle_minutes: 10,
+            share_sockets: Vec::new(),
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
@@ -2531,6 +2537,7 @@ fn a_non_boolean_auto_forward_ports_warns_and_the_block_records_off() {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
+            share_sockets: Vec::new(),
         }])
     );
     assert_eq!(
@@ -2554,6 +2561,7 @@ fn an_absent_auto_forward_ports_records_off() {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
+            share_sockets: Vec::new(),
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
@@ -2570,6 +2578,7 @@ fn a_session_folder_idle_minutes_in_range_records_its_value() {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 30,
+            share_sockets: Vec::new(),
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
@@ -2586,6 +2595,7 @@ fn a_session_folder_idle_minutes_out_of_range_warns_and_records_the_default() {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
+            share_sockets: Vec::new(),
         }])
     );
     assert_eq!(
@@ -2640,6 +2650,7 @@ fn a_second_remote_server_naming_the_same_server_warns_and_is_ignored() {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
+            share_sockets: Vec::new(),
         }])
     );
     assert_eq!(
@@ -2795,4 +2806,94 @@ fn open_url_schemes_reaches_the_client_config() {
         vec![parse_config(r#"open-url-schemes "zoommtg""#)],
     );
     assert_eq!(client_config.open_url_schemes, vec!["zoommtg".to_string()]);
+}
+
+#[test]
+fn viewer_socket_variables_keep_each_name_once_in_file_order() {
+    assert_eq!(
+        parse_config(r#"viewer-socket-variables "SSH_AUTH_SOCK" "_agent" "SSH_AUTH_SOCK""#)
+            .viewer_socket_variables,
+        Some(vec!["SSH_AUTH_SOCK".to_string(), "_agent".to_string()])
+    );
+    assert_eq!(
+        parse_config("viewer-socket-variables").viewer_socket_variables,
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn viewer_socket_variables_with_a_bad_argument_are_ignored_with_a_warning() {
+    for (config_source_text, expected_warning) in [
+        (
+            r#"viewer-socket-variables "SSH-AUTH-SOCK""#,
+            "line 2, column 1: ignored `viewer-socket-variables`: `SSH-AUTH-SOCK` is not an \
+             environment variable name",
+        ),
+        (
+            "viewer-socket-variables 7",
+            "line 2, column 1: ignored `viewer-socket-variables`: expected strings as arguments",
+        ),
+        (
+            r#"viewer-socket-variables name="SSH_AUTH_SOCK""#,
+            "line 2, column 1: ignored `viewer-socket-variables`: expected strings as arguments",
+        ),
+    ] {
+        let (partial_koshi_config, parse_warnings) = parse_with_warnings(config_source_text);
+        assert_eq!(
+            partial_koshi_config.viewer_socket_variables, None,
+            "{config_source_text}"
+        );
+        assert_eq!(parse_warnings, vec![expected_warning.to_string()]);
+    }
+}
+
+#[test]
+fn viewer_socket_variables_reach_the_server_config() {
+    assert_eq!(
+        crate::types::ServerConfig::default().viewer_socket_variables,
+        vec!["SSH_AUTH_SOCK".to_string()]
+    );
+    let server_config = crate::layer::merge_server(
+        crate::types::ServerConfig::default(),
+        vec![parse_config(r#"viewer-socket-variables "MY_AGENT""#)],
+    );
+    assert_eq!(
+        server_config.viewer_socket_variables,
+        vec!["MY_AGENT".to_string()]
+    );
+}
+
+#[test]
+fn a_remote_server_share_sockets_keeps_each_name_once() {
+    let (app_config_layer, parse_warnings) = parse_with_warnings(
+        "remote-server \"desk\" {\n    share-sockets \"SSH_AUTH_SOCK\" \"MY_AGENT\" \"SSH_AUTH_SOCK\"\n}",
+    );
+    let remote_server_config = app_config_layer
+        .remote_servers
+        .and_then(|remote_server_configs| remote_server_configs.into_iter().next())
+        .expect("one remote-server block");
+    assert_eq!(
+        remote_server_config.share_sockets,
+        vec!["SSH_AUTH_SOCK".to_string(), "MY_AGENT".to_string()]
+    );
+    assert_eq!(parse_warnings, Vec::<String>::new());
+}
+
+#[test]
+fn a_remote_server_share_sockets_with_a_bad_name_warns() {
+    let (app_config_layer, parse_warnings) =
+        parse_with_warnings("remote-server \"desk\" {\n    share-sockets \"SSH-AUTH-SOCK\"\n}");
+    let remote_server_config = app_config_layer
+        .remote_servers
+        .and_then(|remote_server_configs| remote_server_configs.into_iter().next())
+        .expect("one remote-server block");
+    assert_eq!(remote_server_config.share_sockets, Vec::<String>::new());
+    assert_eq!(
+        parse_warnings,
+        vec![
+            "line 3, column 5: ignored `remote-server.share-sockets`: `SSH-AUTH-SOCK` is not \
+             an environment variable name"
+                .to_string()
+        ]
+    );
 }

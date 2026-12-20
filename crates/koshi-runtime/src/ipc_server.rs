@@ -1638,6 +1638,7 @@ fn serve_connection(
             | IpcRequestKind::ClientActionAnswer { .. }
             | IpcRequestKind::ForwardStartAnswer { .. }
             | IpcRequestKind::OpenOnViewerAnswer { .. }
+            | IpcRequestKind::ViewerSocketAnswer { .. }
             | IpcRequestKind::ClipboardReadAnswer { .. }
             | IpcRequestKind::DeclineDownload { .. } => return,
             IpcRequestKind::OfferDownload {
@@ -2446,6 +2447,25 @@ fn stream_events(
                     writer_handoff.clear_queued_wake();
                     continue;
                 }
+                Delivery::ViewerSocketFrame {
+                    viewer_socket_request_id,
+                    frame,
+                } => {
+                    let (is_end, body): (bool, &[u8]) = match frame {
+                        koshi_ipc::viewer_socket_stream::ViewerSocketFrame::Data {
+                            bytes, ..
+                        } => (false, bytes),
+                        koshi_ipc::viewer_socket_stream::ViewerSocketFrame::End { .. } => {
+                            (true, &[])
+                        }
+                    };
+                    let frame_head =
+                        koshi_ipc::viewer_socket_stream::build_viewer_socket_frame_head(
+                            *viewer_socket_request_id,
+                            is_end,
+                        );
+                    frame_writer.send_binary_with_head(&frame_head, body)
+                }
                 _ => Ok(()),
             };
             if send_result.is_err() {
@@ -2528,7 +2548,7 @@ fn stream_events(
     let mut has_sent_leaving = false;
     let mut has_attach_answer_arrived = false;
     loop {
-        let incoming_request_result = frame_reader.recv::<IncomingRequest>();
+        let incoming_frame_result = frame_reader.recv_message_or_binary::<IncomingRequest>();
         // The setting is read again after each read on this connection,
         // whether or not the frame decoded. A client whose access was
         // withdrawn reads no further frame of this session.
@@ -2538,13 +2558,40 @@ fn stream_events(
         {
             break;
         }
-        let incoming_request = match incoming_request_result {
-            Ok(incoming_request) => incoming_request,
+        let incoming_request = match incoming_frame_result {
+            Ok(koshi_ipc::transport::ReceivedFrame::Message(incoming_request)) => incoming_request,
+            Ok(koshi_ipc::transport::ReceivedFrame::Binary(payload)) => {
+                if payload.is_empty() {
+                    continue;
+                }
+                if !has_attach_answer_arrived {
+                    tracing::debug!(%client_id, "a binary frame before the attach answer arrived");
+                    continue;
+                }
+                match koshi_ipc::viewer_socket_stream::decode_viewer_socket_frame(&payload) {
+                    Ok(frame) => {
+                        if served_connection
+                            .intake
+                            .hand_over_event(
+                                inbox_sender,
+                                RuntimeEvent::ViewerSocketClientFrame { client_id, frame },
+                            )
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(decode_error) => {
+                        tracing::debug!(%client_id, %decode_error, "binary frame this build cannot read");
+                    }
+                }
+                continue;
+            }
             // The frame arrived whole and its bytes did not decode.
-            // `read_message` consumed exactly that frame, and the next read
-            // starts on a frame boundary. This one request is dropped, the
-            // loop reads the next frame, and the client keeps its stream. The
-            // line carries the client id and none of the peer's bytes.
+            // The next read starts on a frame boundary. This one request is
+            // dropped, the loop reads the next frame, and the client keeps its
+            // stream. The line carries the client id and none of the peer's
+            // bytes.
             Err(IpcError::MalformedFrame { .. }) => {
                 tracing::debug!(%client_id, "frame this build cannot read");
                 continue;
@@ -2733,6 +2780,14 @@ fn stream_events(
                 receive_failure,
             },
             IpcRequestKind::Ping => continue,
+            IpcRequestKind::ViewerSocketAnswer {
+                viewer_socket_request_id,
+                is_accepted,
+            } => RuntimeEvent::ViewerSocketAnswer {
+                client_id,
+                viewer_socket_request_id,
+                is_accepted,
+            },
             IpcRequestKind::AttachAnswerReceived => {
                 has_attach_answer_arrived = true;
                 RuntimeEvent::ClientAttachAnswerReceived { client_id }

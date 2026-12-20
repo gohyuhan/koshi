@@ -125,7 +125,7 @@ fn render_popup_frame_rows(
         &build_frame_geometry(
             render_snapshot,
             &CommittedRegions::build_core(render_snapshot.client_snapshot.viewport_size, 0),
-            viewer_chrome,
+            &viewer_chrome,
             build_viewport_area(render_snapshot),
             &Theme::default(),
             &KeymapHints::default(),
@@ -502,7 +502,7 @@ fn each_listed_row_draws_the_open_popup_as_a_frame_of_every_row_and_other_rows_k
     let mut every_row_buffer = Buffer::empty(viewport_area);
     render_popup_frame_rows(
         &render_snapshot,
-        viewer_chrome,
+        viewer_chrome.clone(),
         Some(&popup_content),
         DrawnRows::Every,
         &mut every_row_buffer,
@@ -524,7 +524,7 @@ fn each_listed_row_draws_the_open_popup_as_a_frame_of_every_row_and_other_rows_k
 
         render_popup_frame_rows(
             &render_snapshot,
-            viewer_chrome,
+            viewer_chrome.clone(),
             Some(&popup_content),
             DrawnRows::Listed(&listed_rows),
             &mut listed_row_buffer,

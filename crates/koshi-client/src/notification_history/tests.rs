@@ -1489,8 +1489,11 @@ fn a_session_entry_about_this_viewer_or_its_previous_client_shows_no_toast_and_c
                 .expect("take the attach queue");
             notification_history.set_client_id(client_id);
 
-            let (revision, posted_entry) =
-                post_to_session_about_subject(&mut session_queue, "bob (2) reconnected", subject);
+            let (revision, posted_entry) = post_to_session_about_subject(
+                &mut session_queue,
+                "bob (2) reconnected",
+                subject.clone(),
+            );
             if is_taken_as_post {
                 notification_history
                     .take_session_post(revision, posted_entry, &|_| false, true)
@@ -2583,7 +2586,7 @@ fn a_toast_about_no_blocked_program_or_with_the_bell_off_rings_none() {
             &mut notification_history,
             &mut session_queue,
             "agents › pane …a1b2 · codex: done",
-            subject,
+            subject.clone(),
         );
 
         assert!(

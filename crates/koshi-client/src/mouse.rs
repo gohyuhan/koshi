@@ -487,7 +487,7 @@ impl Client {
                 return None;
             }
             let HitRegion::PlacementHandle { pane_id } =
-                resolve_hit_region(frame_layout, mouse_input.position)
+                resolve_hit_region(frame_layout.clone(), mouse_input.position)
             else {
                 return None;
             };
@@ -504,7 +504,7 @@ impl Client {
             self.begin_placement_drag(mouse_input.position, false);
             return Some(PlacementInputAction::FocusPane { pane_id });
         }
-        let hit_region = resolve_hit_region(frame_layout, mouse_input.position);
+        let hit_region = resolve_hit_region(frame_layout.clone(), mouse_input.position);
         let hovered_tab_id = match hit_region {
             HitRegion::Tab { tab_id } => Some(tab_id),
             _ => None,
@@ -897,7 +897,7 @@ impl Client {
         mouse_frame: &MouseFrame,
     ) -> Vec<MouseAction> {
         let frame_layout = self.build_frame_layout_with_current_chrome(mouse_frame);
-        let hit_region = resolve_hit_region(frame_layout, mouse_input.position);
+        let hit_region = resolve_hit_region(frame_layout.clone(), mouse_input.position);
         match mouse_input.mouse_kind {
             MouseKind::Press(MouseButton::Left) => {
                 let (HitRegion::PaneContent { pane_id } | HitRegion::PlacementHandle { pane_id }) =
@@ -1213,13 +1213,13 @@ impl Client {
             return None;
         };
         let frame_layout = build_frame_layout_without_overlays(mouse_frame);
-        let hit_region = resolve_hit_region(frame_layout, mouse_input.position);
+        let hit_region = resolve_hit_region(frame_layout.clone(), mouse_input.position);
         if is_tab_strip_region(hit_region) {
             self.step_tabline_peek(mouse_frame, scroll_direction);
             return None;
         }
-        find_wheel_target_pane(frame_layout, hit_region)
-            .or_else(|| find_focused_pane(frame_layout))
+        find_wheel_target_pane(frame_layout.clone(), hit_region)
+            .or_else(|| find_focused_pane(frame_layout.clone()))
             .and_then(|pane_id| {
                 self.handle_wheel_on_pane(mouse_input, scroll_direction, mouse_frame, pane_id)
             })
@@ -1278,7 +1278,7 @@ impl Client {
         current_time: Instant,
     ) -> Vec<MouseAction> {
         let frame_layout = build_frame_layout_without_overlays(mouse_frame);
-        match resolve_hit_region(frame_layout, mouse_input.position) {
+        match resolve_hit_region(frame_layout.clone(), mouse_input.position) {
             HitRegion::Tab { tab_id } => {
                 // The click reveals the tab it names, so any peek is over.
                 self.tabline_peek = None;
@@ -1876,17 +1876,19 @@ impl Client {
             }];
         }
         let (pane_id, mouse_kind) = match mouse_input.mouse_kind {
-            MouseKind::Press(_) | MouseKind::Motion => match find_focused_pane(frame_layout) {
-                Some(focused_pane_id)
-                    if resolve_hit_region(frame_layout, mouse_input.position)
-                        == (HitRegion::PaneContent {
-                            pane_id: focused_pane_id,
-                        }) =>
-                {
-                    (focused_pane_id, mouse_input.mouse_kind)
+            MouseKind::Press(_) | MouseKind::Motion => {
+                match find_focused_pane(frame_layout.clone()) {
+                    Some(focused_pane_id)
+                        if resolve_hit_region(frame_layout.clone(), mouse_input.position)
+                            == (HitRegion::PaneContent {
+                                pane_id: focused_pane_id,
+                            }) =>
+                    {
+                        (focused_pane_id, mouse_input.mouse_kind)
+                    }
+                    _ => return Vec::new(),
                 }
-                _ => return Vec::new(),
-            },
+            }
             // A captured drag is re-stamped with the button its press named.
             MouseKind::Drag(_) => match self.mouse_capture {
                 Some(mouse_capture) => {
@@ -1903,7 +1905,7 @@ impl Client {
             return Vec::new();
         }
         let Some(pane_local_cell) = compute_clamped_pane_cell_to_grid(
-            frame_layout,
+            frame_layout.clone(),
             pane_id,
             mouse_input.position,
             mouse_pane.grid_size,
@@ -2436,10 +2438,10 @@ impl Client {
         mouse_frame: &'a MouseFrame,
     ) -> FrameLayout<'a> {
         let mut frame_layout = mouse_frame.build_frame_layout();
-        frame_layout.viewer_chrome = self.build_viewer_chrome(
+        frame_layout.viewer_chrome = std::sync::Arc::new(self.build_viewer_chrome(
             mouse_frame.client_snapshot.active_tab_id,
             &mouse_frame.committed_regions,
-        );
+        ));
         frame_layout
     }
 }
@@ -2450,10 +2452,11 @@ impl Client {
 /// before a paint, place the press on the pane under that cell.
 pub(crate) fn build_frame_layout_without_overlays(mouse_frame: &MouseFrame) -> FrameLayout<'_> {
     let mut frame_layout = build_frame_layout_without_keybinding_hint_popup(mouse_frame);
-    frame_layout.viewer_chrome.floating_pane_tray = None;
-    frame_layout.viewer_chrome.notification_center = None;
-    frame_layout.viewer_chrome.notification_toast = None;
-    frame_layout.viewer_chrome.file_upload_card = None;
+    let viewer_chrome = std::sync::Arc::make_mut(&mut frame_layout.viewer_chrome);
+    viewer_chrome.floating_pane_tray = None;
+    viewer_chrome.notification_center = None;
+    viewer_chrome.notification_toast = None;
+    viewer_chrome.file_upload_card = None;
     frame_layout
 }
 
@@ -2465,7 +2468,7 @@ pub(crate) fn build_frame_layout_without_keybinding_hint_popup(
     mouse_frame: &MouseFrame,
 ) -> FrameLayout<'_> {
     let mut frame_layout = mouse_frame.build_frame_layout();
-    frame_layout.viewer_chrome.keybinding_hint_popup = None;
+    std::sync::Arc::make_mut(&mut frame_layout.viewer_chrome).keybinding_hint_popup = None;
     frame_layout
 }
 
@@ -2577,9 +2580,9 @@ fn find_pointer_hover(
     client_chip_groups: &PaintedClientChipGroups,
     pointer_position: Point,
 ) -> PointerHover {
-    let hit_region = resolve_hit_region(frame_layout, pointer_position);
+    let hit_region = resolve_hit_region(frame_layout.clone(), pointer_position);
     let tooltip_hover = find_tooltip_hover(
-        frame_layout,
+        frame_layout.clone(),
         client_chip_groups,
         hit_region,
         pointer_position,
@@ -2587,15 +2590,18 @@ fn find_pointer_hover(
     let (hovered_pane_id, placement_handle_hover) = match hit_region {
         HitRegion::PaneContent { pane_id } => (Some(pane_id), None),
         HitRegion::PlacementHandle { pane_id } => {
-            let placement_handle_hover = match frame_layout
-                .find_drawn_floating_pane_slot_by_pane_id(pane_id)
-            {
-                Some(floating_pane_slot) => Some(PlacementHandleHover::FloatingHandle {
-                    floating_pane_id: floating_pane_slot.floating_pane_slot.floating_pane_id,
-                    is_pinned: floating_pane_slot.floating_pane_slot.is_pinned,
-                }),
-                None => find_tiled_placement_handle_hover(frame_layout, pane_id, pointer_position),
-            };
+            let placement_handle_hover =
+                match frame_layout.find_drawn_floating_pane_slot_by_pane_id(pane_id) {
+                    Some(floating_pane_slot) => Some(PlacementHandleHover::FloatingHandle {
+                        floating_pane_id: floating_pane_slot.floating_pane_slot.floating_pane_id,
+                        is_pinned: floating_pane_slot.floating_pane_slot.is_pinned,
+                    }),
+                    None => find_tiled_placement_handle_hover(
+                        frame_layout.clone(),
+                        pane_id,
+                        pointer_position,
+                    ),
+                };
             (Some(pane_id), placement_handle_hover)
         }
         HitRegion::PaneBorder {
@@ -2604,7 +2610,7 @@ fn find_pointer_hover(
             ..
         } => (
             Some(pane_id),
-            find_tiled_placement_handle_hover(frame_layout, pane_id, pointer_position),
+            find_tiled_placement_handle_hover(frame_layout.clone(), pane_id, pointer_position),
         ),
         _ => (None, None),
     };

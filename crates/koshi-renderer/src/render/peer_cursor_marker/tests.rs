@@ -112,7 +112,7 @@ fn list_core_peer_cursor_markers(
     build_frame_geometry(
         render_snapshot,
         &committed_regions,
-        viewer_chrome,
+        &viewer_chrome,
         build_viewport_area(),
         &Theme::default(),
         &KeymapHints::default(),
@@ -143,10 +143,11 @@ fn list_core_changed_screen_rows(
     let committed_regions = build_core_regions();
     let frame_theme = Theme::default();
     let default_keymap_hints = KeymapHints::default();
+    let viewer_chrome_for_geometry = ViewerChrome::default();
     let previous_frame_geometry = build_frame_geometry(
         previous_render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &viewer_chrome_for_geometry,
         build_viewport_area(),
         &frame_theme,
         &default_keymap_hints,
@@ -159,7 +160,7 @@ fn list_core_changed_screen_rows(
         &build_frame_geometry(
             next_render_snapshot,
             &committed_regions,
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_viewport_area(),
             &Theme::default(),
             &KeymapHints::default(),
@@ -278,7 +279,7 @@ fn at_scroll_offset_zero_the_marker_is_the_cell_the_hardware_cursor_takes_in_tha
     let hardware_cursor_position = get_cursor_position(&build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         build_viewport_area(),
         &Theme::default(),
         &KeymapHints::default(),
@@ -443,10 +444,11 @@ fn a_marker_paints_only_on_a_row_the_frame_draws() {
     let committed_regions = build_core_regions();
     let frame_theme = Theme::default();
     let default_keymap_hints = KeymapHints::default();
+    let viewer_chrome_for_geometry = ViewerChrome::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &viewer_chrome_for_geometry,
         build_viewport_area(),
         &frame_theme,
         &default_keymap_hints,
@@ -521,10 +523,11 @@ fn each_layer_lists_only_the_markers_on_its_own_panes() {
     let committed_regions = build_core_regions();
     let frame_theme = Theme::default();
     let default_keymap_hints = KeymapHints::default();
+    let viewer_chrome_for_geometry = ViewerChrome::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &viewer_chrome_for_geometry,
         build_viewport_area(),
         &frame_theme,
         &default_keymap_hints,
@@ -622,7 +625,7 @@ fn a_marker_on_the_pane_a_placement_preview_moves_takes_the_tint_and_another_kee
             &build_frame_geometry(
                 &render_snapshot,
                 &committed_regions,
-                ViewerChrome::default(),
+                &ViewerChrome::default(),
                 build_viewport_area(),
                 &Theme::default(),
                 &KeymapHints::default(),

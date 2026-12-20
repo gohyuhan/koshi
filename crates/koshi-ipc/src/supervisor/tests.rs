@@ -55,6 +55,7 @@ fn build_test_pty_size() -> PtySize {
 /// A spawn spec at fixed values, so its encoding is byte-stable.
 fn build_test_spawn_spec() -> SpawnSpec {
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         program: PathBuf::from("/bin/sh"),
         arguments: vec!["-c".to_string(), "echo hi".to_string()],
         working_directory: None,
@@ -96,7 +97,7 @@ fn the_supervisor_link_wire_shape_belongs_to_this_protocol_version() {
                 pty_size: build_test_pty_size(),
             },
         }),
-        r#"{"request_id":2,"request_kind":{"Spawn":{"pane_id":"00000000-0000-0000-0000-000000000001","spawn_spec":{"program":"/bin/sh","arguments":["-c","echo hi"],"working_directory":null,"environment_variables":{},"shell_kind":{"Other":"sh"}},"pty_size":{"column_count":80,"row_count":24}}}}"#
+        r#"{"request_id":2,"request_kind":{"Spawn":{"pane_id":"00000000-0000-0000-0000-000000000001","spawn_spec":{"program":"/bin/sh","arguments":["-c","echo hi"],"working_directory":null,"environment_variables":{},"environment_variable_removals":[],"shell_kind":{"Other":"sh"}},"pty_size":{"column_count":80,"row_count":24}}}}"#
     );
     assert_eq!(
         serialize_test_wire_message(&SupervisorRequest {

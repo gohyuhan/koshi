@@ -55,11 +55,11 @@ impl Server {
     ///    does. A pane whose queue still holds output goes back to the end of
     ///    the rotation, behind every pane whose wake arrived during its turn. A
     ///    pass that handled a [`RuntimeEvent::Quit`] in step 2 gives no turn.
-    /// 4. Answer each viewer action request whose answer deadline has passed,
-    ///    withdraw each pane download a restart kept whose rebind deadline has
-    ///    passed, end each pane download whose terminal left no view that
-    ///    still stands (`end_unreturned_client_offers`), then push the frames that are due
-    ///    ([`push_due_frames`](Self::push_due_frames)).
+    /// 4. Answer each viewer action and viewer socket request whose deadline
+    ///    has passed, withdraw each pane download a restart kept whose rebind
+    ///    deadline has passed, end each pane download whose terminal left no
+    ///    view that still stands (`end_unreturned_client_offers`), then push
+    ///    the frames that are due ([`push_due_frames`](Self::push_due_frames)).
     ///
     /// Example — pane `A` holds 1 MiB, and the wake of pane `B`, which holds
     /// 10 bytes, arrives during `A`'s turn: the next pass gives `B` its turn.
@@ -94,6 +94,11 @@ impl Server {
                     .map(|clipboard_read_deadline| {
                         clipboard_read_deadline.saturating_duration_since(wait_start_time)
                     });
+            let viewer_socket_wakeup =
+                self.find_earliest_viewer_socket_deadline()
+                    .map(|viewer_socket_deadline| {
+                        viewer_socket_deadline.saturating_duration_since(wait_start_time)
+                    });
             let next_wakeup = [
                 self.compute_next_render_wakeup(wait_start_time),
                 client_action_answer_wakeup,
@@ -101,6 +106,7 @@ impl Server {
                 download_offer_return_wakeup,
                 port_scan_wakeup,
                 clipboard_read_wakeup,
+                viewer_socket_wakeup,
             ]
             .into_iter()
             .flatten()
@@ -133,6 +139,7 @@ impl Server {
         self.run_due_port_detection_scan(pass_end_time);
         self.answer_overdue_client_actions(pass_end_time);
         self.answer_overdue_clipboard_reads(pass_end_time);
+        self.answer_overdue_viewer_sockets(pass_end_time);
         self.withdraw_unbound_download_offers(pass_end_time);
         self.end_unreturned_client_offers(SystemTime::now());
         self.push_due_frames(pass_end_time);
@@ -414,6 +421,7 @@ impl Server {
                 // The view is filed before the detach, which removes the record
                 // it is read from. A client whose attach reply was never
                 // written files it under the token its attach presented alone.
+                self.close_viewer_socket_streams_for_client(client_id);
                 if !is_streamed {
                     self.saved_view_store.forget_minted_resume_token(client_id);
                 }
@@ -696,6 +704,58 @@ impl Server {
             // The marks of other clients' input that the taken frame named
             // count as taken in this pass's `push_due_frames`.
             RuntimeEvent::QueuedFrameTaken => {}
+            RuntimeEvent::ViewerSocketAccepted {
+                variable_name,
+                peer_process_id,
+                connection,
+                acknowledgement_sender,
+                listener_generation,
+            } => {
+                self.handle_viewer_socket_accepted(
+                    listener_generation,
+                    variable_name,
+                    peer_process_id,
+                    connection,
+                );
+                let _ = acknowledgement_sender.try_send(());
+            }
+            RuntimeEvent::ViewerSocketAnswer {
+                client_id,
+                viewer_socket_request_id,
+                is_accepted,
+            } => {
+                self.handle_viewer_socket_answer(client_id, viewer_socket_request_id, is_accepted);
+            }
+            RuntimeEvent::ViewerSocketProgramBytes {
+                viewer_socket_request_id,
+                bytes,
+                acknowledgement_sender,
+            } => {
+                self.handle_viewer_socket_program_bytes(viewer_socket_request_id, bytes);
+                let _ = acknowledgement_sender.try_send(());
+            }
+            RuntimeEvent::ViewerSocketProgramEnded {
+                viewer_socket_request_id,
+            } => {
+                self.handle_viewer_socket_program_ended(viewer_socket_request_id);
+            }
+            RuntimeEvent::ViewerSocketRelayWriterFinished {
+                viewer_socket_request_id,
+            } => {
+                self.handle_viewer_socket_relay_writer_finished(viewer_socket_request_id);
+            }
+            RuntimeEvent::ViewerSocketClientFrame { client_id, frame } => {
+                let viewer_socket_request_id = match &frame {
+                    koshi_ipc::viewer_socket_stream::ViewerSocketFrame::Data {
+                        viewer_socket_request_id,
+                        ..
+                    }
+                    | koshi_ipc::viewer_socket_stream::ViewerSocketFrame::End {
+                        viewer_socket_request_id,
+                    } => *viewer_socket_request_id,
+                };
+                self.handle_viewer_socket_client_frame(client_id, viewer_socket_request_id, frame);
+            }
         }
         self.record_view_changes(sending_client_id);
         ControlFlow::Continue(())

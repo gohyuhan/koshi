@@ -272,7 +272,7 @@ fn render_core_frame(
         &build_frame_geometry(
             render_snapshot,
             &CommittedRegions::build_core(viewport_size, 0),
-            viewer_chrome,
+            &viewer_chrome,
             viewport_area,
             &Theme::default(),
             &KeymapHints::default(),
@@ -566,7 +566,7 @@ fn only_the_placement_source_floating_pane_is_placed_while_pane_placement_shows(
         list_core_placed_floating_panes(
             render_snapshot,
             &committed_regions,
-            placement_viewer_chrome,
+            placement_viewer_chrome.clone(),
         )
         .iter()
         .map(|placed_floating_pane| {
@@ -1154,7 +1154,7 @@ fn no_floating_pane_draws_while_pane_placement_shows() {
     };
     let render_buffer_without_floating_pane = render_core_frame(
         &render_snapshot,
-        placement_viewer_chrome,
+        placement_viewer_chrome.clone(),
         ImageRenderMode::Placeholder,
     );
     push_floating_pane(&mut render_snapshot, build_cell_rect(6, 2, 26, 6), "htop");
@@ -1455,7 +1455,7 @@ fn a_waiting_floating_pane_takes_the_attention_style_over_its_focus_and_the_poin
     ] {
         let render_buffer = render_core_frame(
             &render_snapshot,
-            viewer_chrome,
+            viewer_chrome.clone(),
             ImageRenderMode::Placeholder,
         );
         // `(7, 3)` is the grab handle and `(6, 4)` the top-left corner of the

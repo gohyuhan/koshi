@@ -283,6 +283,7 @@ fn pane_command_variants_round_trip_through_json() {
         },
         working_directory: None,
         spawn_spec: Some(SpawnSpec {
+            environment_variable_removals: Default::default(),
             program: std::path::PathBuf::from("htop"),
             arguments: vec!["-d".to_string()],
             working_directory: None,

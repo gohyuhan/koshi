@@ -5065,7 +5065,7 @@ fn list_queued_notices(
 ) -> Vec<(String, Option<NotificationSubject>)> {
     notification_queue
         .list_queued_entries()
-        .map(|queued_entry| (queued_entry.text.clone(), queued_entry.subject))
+        .map(|queued_entry| (queued_entry.text.clone(), queued_entry.subject.clone()))
         .collect()
 }
 

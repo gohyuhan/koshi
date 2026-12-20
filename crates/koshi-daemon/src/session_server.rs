@@ -498,18 +498,26 @@ pub fn run_session_server(
             app_config_layer.clone(),
             Arc::clone(&pty_sink),
             runtime_event_receiver,
+            &runtime_event_sender,
         ),
     };
-    let started_session = built_session.and_then(|(session_server, pty_owner)| {
-        let ipc_server = start_serving_session(
+    let started_session = built_session.and_then(|(mut session_server, pty_owner)| {
+        let recent_event_ring = session_server.get_recent_event_ring();
+        let ipc_server = match start_serving_session(
             &pty_owner,
             &session_start,
             app_config_layer.as_ref(),
             resume_file_path.is_some(),
             &runtime_event_sender,
-            session_server.get_recent_event_ring(),
+            recent_event_ring,
             &mut std::io::stdout(),
-        )?;
+        ) {
+            Ok(ipc_server) => ipc_server,
+            Err(start_error) => {
+                session_server.remove_viewer_socket_paths();
+                return Err(start_error);
+            }
+        };
         Ok((session_server, pty_owner, ipc_server))
     });
     // The resume file is deleted on every way out of the start above.
@@ -524,6 +532,11 @@ pub fn run_session_server(
         }
     };
     session_server.attach_runtime_inbox_sender(runtime_event_sender.clone());
+    session_server.start_viewer_socket_listeners(
+        runtime_directory,
+        session_id,
+        runtime_event_sender.clone(),
+    );
     post_config_warnings(&mut session_server, session_id, &config_warnings);
     let _config_file_watch = match start_session_config_watch(
         &session_start,
@@ -562,6 +575,11 @@ pub fn run_session_server(
                     let mut restored_session_server = restored_session_server;
                     restored_session_server
                         .attach_runtime_inbox_sender(runtime_event_sender.clone());
+                    restored_session_server.start_viewer_socket_listeners(
+                        runtime_directory,
+                        session_id,
+                        runtime_event_sender.clone(),
+                    );
                     session_server = restored_session_server;
                     ipc_server = restored_ipc_server;
                     #[cfg(unix)]
@@ -588,6 +606,7 @@ pub fn run_session_server(
     // down. The call waits until each one holds that frame, for 1 second at
     // most.
     session_server.announce_quit();
+    session_server.remove_viewer_socket_paths();
 
     // The socket stops before the panes are killed.
     #[cfg(unix)]
@@ -798,9 +817,15 @@ fn seed_initial_session(
     app_config: Option<PartialKoshiConfig>,
     pty_sink: Arc<dyn PtySink>,
     runtime_event_receiver: Receiver<RuntimeEvent>,
+    runtime_event_sender: &Sender<RuntimeEvent>,
 ) -> Result<(Server, Arc<PtyOwner>), Box<dyn std::error::Error>> {
-    let (mut session_server, pty_owner) =
-        build_server_over_new_panes(session_start, app_config, pty_sink, runtime_event_receiver)?;
+    let (mut session_server, pty_owner) = build_server_over_new_panes(
+        session_start,
+        app_config,
+        pty_sink,
+        runtime_event_receiver,
+        runtime_event_sender,
+    )?;
 
     let session_start_time = SystemTime::now();
     let profile_template_document =
@@ -833,6 +858,7 @@ fn seed_initial_session(
             STARTING_VIEWPORT,
             session_start_time,
         ) {
+            session_server.remove_viewer_socket_paths();
             end_every_pane(&pty_owner);
             return Err(bootstrap_error.into());
         }
@@ -897,6 +923,7 @@ fn resume_from_file(
                 app_config,
                 pty_sink,
                 runtime_event_receiver,
+                runtime_event_sender,
             )
         }
     }
@@ -956,6 +983,7 @@ fn build_from_carried_state(
                 app_config,
                 pty_sink,
                 runtime_event_receiver,
+                runtime_event_sender,
             )?
         }
         Ok((pty_owner, pty_size_by_pane_id, exit_status_by_pane_id)) => {
@@ -1013,18 +1041,30 @@ fn build_from_carried_state(
             };
             if !session_server.has_active_panes() {
                 tracing::error!("no carried pane came back; the session comes back with one shell");
-                if !has_carried_quit {
-                    let recent_event_ring = Arc::clone(session_server.get_recent_event_ring());
-                    let runtime_event_receiver = session_server.into_inbox_receiver();
-                    let pty_backend: Arc<dyn PtyBackend> = pty_owner.clone();
-                    session_server = Server::from_runtime_parts(
-                        pty_backend,
-                        runtime_event_receiver,
-                        recent_event_ring,
-                    );
-                    session_server.load_startup_config(recovery_app_config);
+            }
+            if !session_server.has_active_panes() && !has_carried_quit {
+                let recent_event_ring = Arc::clone(session_server.get_recent_event_ring());
+                let runtime_event_receiver = session_server.into_inbox_receiver();
+                let pty_backend: Arc<dyn PtyBackend> = pty_owner.clone();
+                session_server = Server::from_runtime_parts(
+                    pty_backend,
+                    runtime_event_receiver,
+                    recent_event_ring,
+                );
+                session_server.load_startup_config(recovery_app_config);
+            }
+            session_server.start_viewer_socket_listeners(
+                &session_start.runtime_directory,
+                session_start.session_id,
+                runtime_event_sender.clone(),
+            );
+            if !session_server.has_active_panes() {
+                if let Err(seed_error) =
+                    seed_shell_after_failed_restore(&mut session_server, &pty_owner, session_start)
+                {
+                    session_server.remove_viewer_socket_paths();
+                    return Err(seed_error);
                 }
-                seed_shell_after_failed_restore(&mut session_server, &pty_owner, session_start)?;
             }
             (session_server, pty_owner)
         }
@@ -1097,12 +1137,18 @@ fn build_server_over_new_panes(
     app_config: Option<PartialKoshiConfig>,
     pty_sink: Arc<dyn PtySink>,
     runtime_event_receiver: Receiver<RuntimeEvent>,
+    runtime_event_sender: &Sender<RuntimeEvent>,
 ) -> Result<(Server, Arc<PtyOwner>), Box<dyn std::error::Error>> {
     let pty_owner = open_session_panes(session_start, pty_sink)?;
     let pty_backend: Arc<dyn PtyBackend> = pty_owner.clone();
     let mut session_server =
         Server::from_runtime_parts(pty_backend, runtime_event_receiver, Arc::default());
     session_server.load_startup_config(app_config);
+    session_server.start_viewer_socket_listeners(
+        &session_start.runtime_directory,
+        session_start.session_id,
+        runtime_event_sender.clone(),
+    );
     Ok((session_server, pty_owner))
 }
 
@@ -1118,10 +1164,21 @@ fn seed_session_after_failed_restore(
     app_config: Option<PartialKoshiConfig>,
     pty_sink: Arc<dyn PtySink>,
     runtime_event_receiver: Receiver<RuntimeEvent>,
+    runtime_event_sender: &Sender<RuntimeEvent>,
 ) -> Result<(Server, Arc<PtyOwner>), Box<dyn std::error::Error>> {
-    let (mut session_server, pty_owner) =
-        build_server_over_new_panes(session_start, app_config, pty_sink, runtime_event_receiver)?;
-    seed_shell_after_failed_restore(&mut session_server, &pty_owner, session_start)?;
+    let (mut session_server, pty_owner) = build_server_over_new_panes(
+        session_start,
+        app_config,
+        pty_sink,
+        runtime_event_receiver,
+        runtime_event_sender,
+    )?;
+    if let Err(seed_error) =
+        seed_shell_after_failed_restore(&mut session_server, &pty_owner, session_start)
+    {
+        session_server.remove_viewer_socket_paths();
+        return Err(seed_error);
+    }
     Ok((session_server, pty_owner))
 }
 
@@ -2241,8 +2298,10 @@ fn swap_session_image(
         .map(Some);
     }
 
-    // The socket name and the endpoint file are released before the new image
-    // binds them, and before the rebuild below binds them again.
+    // The socket name, viewer socket paths and the endpoint file are released
+    // before the new image binds them, and before the rebuild below binds them
+    // again.
+    session_server.remove_viewer_socket_paths();
     ipc_server.shutdown();
 
     if start_replacement_image(session_start, &resume_header, &resume_file_path) {
@@ -2472,6 +2531,11 @@ fn resume_readers_and_rebuild(
             return Err(bind_error.into());
         }
     };
+    rebuilt_session.start_viewer_socket_listeners(
+        &session_start.runtime_directory,
+        session_start.session_id,
+        runtime_event_sender.clone(),
+    );
     finish_session_resume(
         &mut rebuilt_session,
         &session_start.runtime_directory,
@@ -2526,6 +2590,11 @@ fn resume_readers_and_keep_socket(
         end_every_pane(pty_owner);
         return Err(token_rotation_error.into());
     }
+    rebuilt_session.start_viewer_socket_listeners(
+        &session_start.runtime_directory,
+        session_start.session_id,
+        runtime_event_sender.clone(),
+    );
     finish_session_resume(
         &mut rebuilt_session,
         &session_start.runtime_directory,
@@ -2572,12 +2641,13 @@ fn end_every_pane(pty_owner: &PtyOwner) {
 /// Resume every pane's reader and build the session back from `resume_body`, on the
 /// `koshi.kdl` layer `app_config_layer`. Touches no control socket.
 fn resume_session_readers(
-    session_server: Server,
+    mut session_server: Server,
     pty_owner: &Arc<PtyOwner>,
     resume_header: &ResumeHeader,
     resume_body: ResumeBody,
     app_config_layer: Option<PartialKoshiConfig>,
 ) -> Server {
+    session_server.stop_viewer_socket_listeners();
     pty_owner.resume_readers();
 
     let pty_backend: Arc<dyn PtyBackend> = pty_owner.clone();

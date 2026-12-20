@@ -2045,3 +2045,111 @@ fn adding_a_scheme_checks_the_parsed_config_and_its_final_scheme_list() {
         ignored_scheme_text
     );
 }
+
+#[test]
+fn adding_a_share_socket_writes_missing_blocks_and_sockets() {
+    let missing_block_directory = tempfile::tempdir().expect("a test directory");
+    let missing_block_path = missing_block_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(&missing_block_path, "version 2\n").expect("the file is written");
+
+    add_share_socket_to_config(missing_block_directory.path(), "desk", "SSH_AUTH_SOCK")
+        .expect("the block is added");
+    assert_eq!(
+        fs::read_to_string(&missing_block_path).expect("the file reads"),
+        "version 2\nremote-server \"desk\" {\n    share-sockets \"SSH_AUTH_SOCK\"\n}\n"
+    );
+
+    let inline_block_directory = tempfile::tempdir().expect("a test directory");
+    let inline_block_path = inline_block_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(
+        &inline_block_path,
+        "version 2\nremote-server \"desk\" { allow-remote-actions #true }\n",
+    )
+    .expect("the file is written");
+
+    add_share_socket_to_config(inline_block_directory.path(), "desk", "SSH_AUTH_SOCK")
+        .expect("the socket line is added");
+    assert_eq!(
+        fs::read_to_string(&inline_block_path).expect("the file reads"),
+        "version 2\nremote-server \"desk\" { allow-remote-actions #true \n    share-sockets \"SSH_AUTH_SOCK\"\n}\n"
+    );
+
+    let missing_line_directory = tempfile::tempdir().expect("a test directory");
+    let missing_line_path = missing_line_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(
+        &missing_line_path,
+        "version 2\nremote-server \"desk\" {\n    allow-remote-actions #true\n}\n",
+    )
+    .expect("the file is written");
+
+    add_share_socket_to_config(missing_line_directory.path(), "desk", "SSH_AUTH_SOCK")
+        .expect("the socket line is added");
+    assert_eq!(
+        fs::read_to_string(&missing_line_path).expect("the file reads"),
+        "version 2\nremote-server \"desk\" {\n    allow-remote-actions #true\n    share-sockets \"SSH_AUTH_SOCK\"\n}\n"
+    );
+
+    let existing_list_directory = tempfile::tempdir().expect("a test directory");
+    let existing_list_path = existing_list_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(
+        &existing_list_path,
+        "version 2\nremote-server \"desk\" {\n    share-sockets \"DISPLAY\"\n}\n",
+    )
+    .expect("the file is written");
+
+    add_share_socket_to_config(existing_list_directory.path(), "desk", "SSH_AUTH_SOCK")
+        .expect("the socket is added");
+    assert_eq!(
+        fs::read_to_string(&existing_list_path).expect("the file reads"),
+        "version 2\nremote-server \"desk\" {\n    share-sockets \"DISPLAY\" \"SSH_AUTH_SOCK\"\n}\n"
+    );
+}
+
+#[test]
+fn adding_a_listed_share_socket_leaves_the_file_as_it_is() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    let config_text =
+        "version 2\nremote-server \"desk\" {\n    share-sockets \"SSH_AUTH_SOCK\"\n}\n";
+    fs::write(&config_path, config_text).expect("the file is written");
+
+    add_share_socket_to_config(config_directory.path(), "desk", "SSH_AUTH_SOCK")
+        .expect("the listed socket needs no write");
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("the file reads"),
+        config_text
+    );
+}
+
+#[test]
+fn adding_a_share_socket_refuses_a_bad_variable_and_bad_kdl() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(&config_path, "version 2\n").expect("the file is written");
+
+    assert!(add_share_socket_to_config(config_directory.path(), "desk", "not-a-variable").is_err());
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("the file reads"),
+        "version 2\n"
+    );
+
+    let invalid_text = "version 2\nremote-server \"desk\" {\n";
+    fs::write(&config_path, invalid_text).expect("the file is written");
+    let add_error = add_share_socket_to_config(config_directory.path(), "desk", "SSH_AUTH_SOCK")
+        .expect_err("the file is not KDL");
+
+    assert_eq!(
+        add_error.to_string(),
+        CliError::Config {
+            detail: format!(
+                "{} is not KDL; add share-sockets by hand",
+                config_path.display()
+            )
+        }
+        .to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("the file reads"),
+        invalid_text
+    );
+}

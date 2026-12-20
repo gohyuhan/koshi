@@ -437,7 +437,11 @@ impl AttachedClientStream {
                 Ok(SessionFrame::Painted(received_painted_frame)) => {
                     return *received_painted_frame
                 }
-                Ok(SessionFrame::Event(_) | SessionFrame::ImageChunk(_)) => {}
+                Ok(
+                    SessionFrame::Event(_)
+                    | SessionFrame::ImageChunk(_)
+                    | SessionFrame::ViewerSocket(_),
+                ) => {}
                 Err(stream_error) => {
                     panic!("the event stream ended before a frame: {stream_error}")
                 }
@@ -463,7 +467,11 @@ impl AttachedClientStream {
                     }
                     last_painted_frame = Some(*received_painted_frame);
                 }
-                Ok(Ok(SessionFrame::Event(_) | SessionFrame::ImageChunk(_))) => {}
+                Ok(Ok(
+                    SessionFrame::Event(_)
+                    | SessionFrame::ImageChunk(_)
+                    | SessionFrame::ViewerSocket(_),
+                )) => {}
                 Ok(Err(stream_error)) => {
                     panic!("the event stream ended before a frame: {stream_error}")
                 }
@@ -504,7 +512,9 @@ impl AttachedClientStream {
             .into_iter()
             .filter_map(|session_frame| match session_frame {
                 SessionFrame::Painted(received_painted_frame) => Some(*received_painted_frame),
-                SessionFrame::Event(_) | SessionFrame::ImageChunk(_) => None,
+                SessionFrame::Event(_)
+                | SessionFrame::ImageChunk(_)
+                | SessionFrame::ViewerSocket(_) => None,
             })
             .next_back()
     }

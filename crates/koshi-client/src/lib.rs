@@ -54,7 +54,7 @@ use koshi_config::hints::KeymapHintCatalog;
 use koshi_config::layer::{
     ConfigFileReading, ConfigLayers, PartialKeybindingsConfig, ViewerConfigReading,
 };
-use koshi_config::types::ClientConfig;
+use koshi_config::types::{ClientConfig, RemoteServerConfig};
 use koshi_core::action::ActionReference;
 use koshi_core::command::{Command, TiledPlacementTarget};
 use koshi_core::event::{HeldCommandRejection, RejectReason};
@@ -395,6 +395,17 @@ pub(crate) enum ViewerOpenAnswer {
     Deny,
 }
 
+/// How this viewer answers a viewer socket request's question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewerSocketAnswer {
+    /// Relay the socket for this request.
+    AllowOnce,
+    /// Relay the socket, and share it for every request to this server.
+    AlwaysShareSocket,
+    /// Refuse the request.
+    DenyShareSocket,
+}
+
 /// One attached terminal's view side: its id, its own terminal size, its event
 /// feed from the session, the settings it read from its own config, the chrome
 /// colors and keymap resolved from them, and the outer-terminal restore guard.
@@ -570,6 +581,9 @@ pub struct Client {
     /// The answers to open request questions queued since the attach loop
     /// last took them, oldest first: the request number and the answer.
     queued_viewer_open_answers: Vec<(u64, ViewerOpenAnswer)>,
+    /// The answers to viewer socket questions queued since the attach loop
+    /// last took them, oldest first: the request number and the answer.
+    queued_viewer_socket_answers: Vec<(u64, ViewerSocketAnswer)>,
     /// The keyboard focus the outer terminal last reported: `Some(true)` after
     /// `CSI I`, `Some(false)` after `CSI O`, and `None` before its first
     /// report.
@@ -643,6 +657,7 @@ impl Client {
             notification_history: NotificationHistory::from_client_id(client_id),
             queued_download_answers: Vec::new(),
             queued_viewer_open_answers: Vec::new(),
+            queued_viewer_socket_answers: Vec::new(),
             reported_is_terminal_focused: None,
             is_output_terminal: false,
             _terminal_cleanup_guard: terminal_cleanup_guard,
@@ -1863,6 +1878,34 @@ impl Client {
     #[must_use]
     pub fn get_client_config(&self) -> &ClientConfig {
         &self.client_config
+    }
+
+    /// Record that the viewer shares `variable_name` with the remote server
+    /// named `server_reference`: add it to that server's `share_sockets` when
+    /// missing, and add a server block with default actions when absent.
+    pub(crate) fn record_shared_viewer_socket(
+        &mut self,
+        server_reference: &str,
+        variable_name: &str,
+    ) {
+        if let Some(remote_server) = self
+            .client_config
+            .remote_servers
+            .iter_mut()
+            .find(|remote_server| remote_server.server_reference == server_reference)
+        {
+            if !remote_server
+                .share_sockets
+                .iter()
+                .any(|shared| shared == variable_name)
+            {
+                remote_server.share_sockets.push(variable_name.to_string());
+            }
+            return;
+        }
+        let mut remote_server = RemoteServerConfig::default_for_reference(server_reference);
+        remote_server.share_sockets.push(variable_name.to_string());
+        self.client_config.remote_servers.push(remote_server);
     }
 
     /// The chrome colors every koshi-owned surface in this client's frames is

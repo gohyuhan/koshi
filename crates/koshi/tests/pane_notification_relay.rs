@@ -140,7 +140,11 @@ impl AttachedTestClient {
                         return client_snapshot.input_pane_moved_by_others_count;
                     }
                 }
-                Ok(Ok(SessionFrame::Event(_) | SessionFrame::ImageChunk(_))) => {}
+                Ok(Ok(
+                    SessionFrame::Event(_)
+                    | SessionFrame::ImageChunk(_)
+                    | SessionFrame::ViewerSocket(_),
+                )) => {}
                 Ok(Err(stream_error)) => {
                     panic!(
                         "the event stream ended before a frame typed into the pane: {stream_error}"

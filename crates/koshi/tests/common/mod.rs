@@ -377,6 +377,7 @@ pub fn build_shell_spawn_spec(shell_script: &str) -> SpawnSpec {
     #[cfg(windows)]
     let (shell_program_path, shell_command_flag) = (PathBuf::from("cmd.exe"), "/C");
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         shell_kind: ShellKind::from_program(&shell_program_path),
         program: shell_program_path,
         arguments: vec![shell_command_flag.to_string(), shell_script.to_string()],

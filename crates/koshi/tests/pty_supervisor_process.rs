@@ -181,6 +181,7 @@ fn build_line_then_exit_spawn_spec() -> SpawnSpec {
         ("cmd.exe", "/C", "set /p x= & exit 0".to_string());
     let program = PathBuf::from(program);
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         shell_kind: ShellKind::from_program(&program),
         program,
         arguments: vec![shell_command_flag.to_string(), shell_script],
@@ -203,6 +204,7 @@ fn build_printing_spawn_spec() -> SpawnSpec {
         ("cmd.exe", "/K", format!("echo {OUTPUT_MARKER}"));
     let program = PathBuf::from(program);
     SpawnSpec {
+        environment_variable_removals: Default::default(),
         shell_kind: ShellKind::from_program(&program),
         program,
         arguments: vec![shell_command_flag.to_string(), shell_script],

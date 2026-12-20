@@ -91,7 +91,7 @@ fn build_client_chip_groups(
     solve_painted_client_chip_groups(
         render_snapshot,
         committed_regions,
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         viewport_area,
         &Theme::default(),
     )
@@ -100,8 +100,8 @@ fn build_client_chip_groups(
 fn build_tab_strip_chip_group(render_snapshot: &RenderSnapshot) -> ClientChipGroup {
     let committed_regions = build_core_regions(VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     let frame_layout = build_frame_layout(render_snapshot, &committed_regions);
-    let viewport_area = compute_viewport_area(frame_layout);
-    let tabline_area = compute_tabline_area(frame_layout, viewport_area);
+    let viewport_area = compute_viewport_area(frame_layout.clone());
+    let tabline_area = compute_tabline_area(frame_layout.clone(), viewport_area);
     solve_tabline_layout(frame_layout.get_tabline_inputs(), tabline_area)
         .client_chip_group
         .expect("the frame draws a client chip group")
@@ -110,7 +110,7 @@ fn build_tab_strip_chip_group(render_snapshot: &RenderSnapshot) -> ClientChipGro
 fn build_tab_strip_hover(render_snapshot: &RenderSnapshot, span_index: usize) -> ClientChipHover {
     let committed_regions = build_core_regions(VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     let frame_layout = build_frame_layout(render_snapshot, &committed_regions);
-    let viewport_area = compute_viewport_area(frame_layout);
+    let viewport_area = compute_viewport_area(frame_layout.clone());
     let tabline_area = compute_tabline_area(frame_layout, viewport_area);
     let client_chip_group = build_tab_strip_chip_group(render_snapshot);
     let client_chip_span = client_chip_group.client_chip_spans[span_index];
@@ -137,7 +137,7 @@ fn build_tab_strip_hover(render_snapshot: &RenderSnapshot, span_index: usize) ->
 fn build_tab_strip_mark_hover(render_snapshot: &RenderSnapshot) -> ClientChipHover {
     let committed_regions = build_core_regions(VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     let frame_layout = build_frame_layout(render_snapshot, &committed_regions);
-    let viewport_area = compute_viewport_area(frame_layout);
+    let viewport_area = compute_viewport_area(frame_layout.clone());
     let tabline_area = compute_tabline_area(frame_layout, viewport_area);
     let client_chip_group = build_tab_strip_chip_group(render_snapshot);
     let hidden_client_mark = client_chip_group
@@ -210,7 +210,7 @@ fn find_hovered_target(
 ) -> Option<ClientChipHoverTarget> {
     let committed_regions = build_core_regions(VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     let frame_layout = build_frame_layout(render_snapshot, &committed_regions);
-    let viewport_area = compute_viewport_area(frame_layout);
+    let viewport_area = compute_viewport_area(frame_layout.clone());
     let client_chip_groups =
         build_client_chip_groups(render_snapshot, &committed_regions, viewport_area);
     find_client_chip_hover(
@@ -231,8 +231,8 @@ fn a_viewer_alone_draws_no_chip_group() {
     let (render_snapshot, committed_regions, _) =
         build_tooltip_frame(0, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     let frame_layout = build_frame_layout(&render_snapshot, &committed_regions);
-    let viewport_area = compute_viewport_area(frame_layout);
-    let tabline_area = compute_tabline_area(frame_layout, viewport_area);
+    let viewport_area = compute_viewport_area(frame_layout.clone());
+    let tabline_area = compute_tabline_area(frame_layout.clone(), viewport_area);
 
     assert_eq!(
         solve_tabline_layout(frame_layout.get_tabline_inputs(), tabline_area).client_chip_group,
@@ -445,12 +445,12 @@ fn a_pane_chip_under_the_open_tray_opens_no_tooltip() {
     let viewer_chrome = build_open_tray_viewer_chrome(0);
     let theme = Theme::default();
     let frame_layout =
-        render_snapshot.build_painted_frame_layout(viewer_chrome, &committed_regions);
+        render_snapshot.build_painted_frame_layout(viewer_chrome.clone(), &committed_regions);
     let default_keymap_hints = KeymapHints::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        viewer_chrome,
+        &viewer_chrome,
         RatatuiRect::new(
             0,
             0,
@@ -469,7 +469,7 @@ fn a_pane_chip_under_the_open_tray_opens_no_tooltip() {
         column: client_chip_span.start_column,
         row: pane_chip_group.row_index,
     };
-    let hit_region = resolve_hit_region(frame_layout, pointer_position);
+    let hit_region = resolve_hit_region(frame_layout.clone(), pointer_position);
 
     assert_ne!(
         hit_region,
@@ -510,13 +510,13 @@ fn a_pane_chip_under_a_toast_opens_no_tooltip() {
         ..ViewerChrome::default()
     };
     let frame_layout =
-        render_snapshot.build_painted_frame_layout(viewer_chrome, &committed_regions);
+        render_snapshot.build_painted_frame_layout(viewer_chrome.clone(), &committed_regions);
     let theme = Theme::default();
     let default_keymap_hints = KeymapHints::default();
     let frame_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        viewer_chrome,
+        &viewer_chrome,
         RatatuiRect::new(0, 0, 80, 24),
         &theme,
         &default_keymap_hints,
@@ -525,8 +525,8 @@ fn a_pane_chip_under_a_toast_opens_no_tooltip() {
         .get_pane_chip_groups()
         .find_pane_chip_group(pane_id, false)
         .expect("the pane draws a client chip group");
-    let toast_layout =
-        find_drawn_notification_toast_layout(frame_layout).expect("the toast has a drawn layout");
+    let toast_layout = find_drawn_notification_toast_layout(frame_layout.clone())
+        .expect("the toast has a drawn layout");
     let covered_chip_column = pane_chip_group
         .client_chip_group
         .client_chip_spans
@@ -623,7 +623,7 @@ fn a_floating_handle_over_a_chip_mark_opens_no_tooltip() {
     let client_chip_groups = solve_painted_client_chip_groups(
         &render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         viewport_area,
         &theme,
     );
@@ -631,7 +631,7 @@ fn a_floating_handle_over_a_chip_mark_opens_no_tooltip() {
         render_snapshot.build_painted_frame_layout(ViewerChrome::default(), &committed_regions);
 
     let handle_position = Point { column: 2, row: 1 };
-    let handle_region = resolve_hit_region(frame_layout, handle_position);
+    let handle_region = resolve_hit_region(frame_layout.clone(), handle_position);
     assert_eq!(
         handle_region,
         HitRegion::PlacementHandle {
@@ -640,7 +640,7 @@ fn a_floating_handle_over_a_chip_mark_opens_no_tooltip() {
     );
     assert_eq!(
         find_client_chip_hover(
-            frame_layout,
+            frame_layout.clone(),
             &client_chip_groups,
             handle_region,
             handle_position
@@ -1137,10 +1137,11 @@ fn opening_the_box_lists_the_rows_it_covers() {
     let viewport_area = RatatuiRect::new(0, 0, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     let theme = Theme::default();
     let default_keymap_hints = KeymapHints::default();
+    let viewer_chrome_for_geometry = ViewerChrome::default();
     let previous_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &viewer_chrome_for_geometry,
         viewport_area,
         &theme,
         &default_keymap_hints,
@@ -1149,7 +1150,7 @@ fn opening_the_box_lists_the_rows_it_covers() {
     let next_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        viewer_chrome,
+        &viewer_chrome,
         viewport_area,
         &theme,
         &default_keymap_hints,
@@ -1199,7 +1200,7 @@ fn a_tooltip_change_lists_the_rows_of_the_old_and_the_new_box() {
     let previous_geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        viewer_chrome,
+        &viewer_chrome,
         viewport_area,
         &theme,
         &default_keymap_hints,
@@ -1214,7 +1215,7 @@ fn a_tooltip_change_lists_the_rows_of_the_old_and_the_new_box() {
     let next_geometry = build_frame_geometry(
         &next_render_snapshot,
         &committed_regions,
-        viewer_chrome,
+        &viewer_chrome,
         viewport_area,
         &theme,
         &default_keymap_hints,
@@ -1266,10 +1267,11 @@ fn a_whole_frame_draws_the_open_box_over_the_tab_strip() {
     let viewport_area = RatatuiRect::new(0, 0, VIEWPORT_COLUMN_COUNT, VIEWPORT_ROW_COUNT);
     let theme = Theme::default();
     let default_keymap_hints = KeymapHints::default();
+    let geometry_viewer_chrome = viewer_chrome.clone();
     let geometry = build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        viewer_chrome,
+        &geometry_viewer_chrome,
         viewport_area,
         &theme,
         &default_keymap_hints,

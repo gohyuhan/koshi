@@ -39,7 +39,7 @@ use crate::mouse::{
 };
 use crate::notification_history::NotificationTakeError;
 use crate::notification_toast::ToastTiming;
-use crate::{Client, DownloadAnswer, ViewerOpenAnswer};
+use crate::{Client, DownloadAnswer, ViewerOpenAnswer, ViewerSocketAnswer};
 
 impl Client {
     /// Post `text` from koshi at `severity` `post_count` times in a row to
@@ -324,6 +324,53 @@ impl Client {
         std::mem::take(&mut self.queued_viewer_open_answers)
     }
 
+    /// Post the question about the viewer socket request
+    /// `viewer_socket_request_id` from `server_reference` for `variable_name`
+    /// on `pane_id`.
+    pub(crate) fn post_viewer_socket_request_notification(
+        &mut self,
+        pane_id: koshi_core::ids::PaneId,
+        variable_name: &str,
+        server_reference: &str,
+        viewer_socket_request_id: u64,
+        created_at: SystemTime,
+    ) {
+        let pane_label = pane_id.format_short_label();
+        let text = if variable_name == "SSH_AUTH_SOCK" {
+            format!(
+                "{pane_label} on {server_reference} asks to use your ssh agent ({variable_name})"
+            )
+        } else {
+            format!(
+                "{pane_label} on {server_reference} asks to use your local socket ({variable_name})"
+            )
+        };
+        let should_show_toasts = self.client_config.notifications.should_show_toasts;
+        self.notification_history.post_viewer_socket_request_entry(
+            &text,
+            viewer_socket_request_id,
+            server_reference,
+            created_at,
+            should_show_toasts,
+        );
+    }
+
+    /// Remove the entry that asks about the viewer socket request
+    /// `viewer_socket_request_id`.
+    pub(crate) fn remove_viewer_socket_request_notification(
+        &mut self,
+        viewer_socket_request_id: u64,
+    ) {
+        self.notification_history
+            .remove_viewer_socket_request_entry(viewer_socket_request_id);
+    }
+
+    /// Take the viewer socket answers queued since the last take, oldest
+    /// first.
+    pub(crate) fn take_viewer_socket_answers(&mut self) -> Vec<(u64, ViewerSocketAnswer)> {
+        std::mem::take(&mut self.queued_viewer_socket_answers)
+    }
+
     /// Give `question_answer` to the question the entry `notification_id`
     /// asks, and remove the entry: `SaveDownload` and `DeclineDownload`
     /// queue a download answer ([`answer_download_entry`](Self::answer_download_entry)),
@@ -346,6 +393,24 @@ impl Client {
             QuestionAnswer::Open => ViewerOpenAnswer::Open,
             QuestionAnswer::AlwaysOpen => ViewerOpenAnswer::AlwaysOpen,
             QuestionAnswer::DenyOpen => ViewerOpenAnswer::Deny,
+            QuestionAnswer::AllowOnce => {
+                self.answer_viewer_socket_entry(notification_id, ViewerSocketAnswer::AllowOnce);
+                return;
+            }
+            QuestionAnswer::AlwaysShareSocket => {
+                self.answer_viewer_socket_entry(
+                    notification_id,
+                    ViewerSocketAnswer::AlwaysShareSocket,
+                );
+                return;
+            }
+            QuestionAnswer::DenyShareSocket => {
+                self.answer_viewer_socket_entry(
+                    notification_id,
+                    ViewerSocketAnswer::DenyShareSocket,
+                );
+                return;
+            }
         };
         let Some(open_on_viewer_request_id) = self
             .notification_history
@@ -355,6 +420,23 @@ impl Client {
         };
         self.queued_viewer_open_answers
             .push((open_on_viewer_request_id, viewer_open_answer));
+        self.notification_history
+            .dismiss_merged_entry(notification_id);
+    }
+
+    fn answer_viewer_socket_entry(
+        &mut self,
+        notification_id: NotificationId,
+        viewer_socket_answer: ViewerSocketAnswer,
+    ) {
+        let Some(viewer_socket_request_id) = self
+            .notification_history
+            .find_entry_viewer_socket_request_id(notification_id)
+        else {
+            return;
+        };
+        self.queued_viewer_socket_answers
+            .push((viewer_socket_request_id, viewer_socket_answer));
         self.notification_history
             .dismiss_merged_entry(notification_id);
     }
@@ -862,8 +944,8 @@ impl Client {
         frame_layout: FrameLayout<'_>,
     ) -> DrawnNotifications {
         let center_card_rows = match (
-            frame_layout.viewer_chrome.notification_center,
-            find_drawn_notification_center_layout(frame_layout),
+            frame_layout.viewer_chrome.notification_center.as_ref(),
+            find_drawn_notification_center_layout(frame_layout.clone()),
         ) {
             (Some(notification_center), Some(center_layout)) => {
                 self.notification_history
@@ -881,6 +963,7 @@ impl Client {
             toast_number: frame_layout
                 .viewer_chrome
                 .notification_toast
+                .as_ref()
                 .and(self.notification_history.find_shown_toast_number()),
         }
     }
@@ -964,7 +1047,8 @@ fn build_center_frame_layout(
     notification_center: NotificationCenter,
 ) -> FrameLayout<'_> {
     let mut frame_layout = build_frame_layout_without_overlays(mouse_frame);
-    frame_layout.viewer_chrome.notification_center = Some(notification_center);
+    std::sync::Arc::make_mut(&mut frame_layout.viewer_chrome).notification_center =
+        Some(notification_center);
     frame_layout
 }
 

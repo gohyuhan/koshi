@@ -9,14 +9,14 @@
 //! of stand-in viewer tools first on the pane's `PATH`, and sets `BROWSER` to
 //! the folder's `xdg-open` when the overlay and this process set no `BROWSER`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::Path;
 
 use koshi_core::ids::{ClientId, PaneId, SessionId};
-use koshi_ipc::endpoint::compute_socket_address;
 #[cfg(unix)]
 use koshi_ipc::endpoint::resolve_viewer_tool_directory_path;
+use koshi_ipc::endpoint::{compute_socket_address, compute_viewer_socket_environment_value};
 
 /// Add the `KOSHI_*` identity variables for one pane spawn to
 /// `environment_variables`, the spawn spec's environment overlay.
@@ -74,6 +74,42 @@ pub(crate) fn add_koshi_environment(
                     "BROWSER".to_string(),
                     format!("{viewer_tool_directory}/xdg-open"),
                 );
+            }
+        }
+    }
+}
+
+/// Put the fixed viewer socket path of each bound variable into
+/// `environment_variables`. A variable whose fixed path is not bound or is
+/// too long is removed, so the pane holds no value for it.
+pub(crate) fn add_viewer_socket_environment(
+    environment_variables: &mut BTreeMap<String, String>,
+    environment_variable_removals: &mut BTreeSet<String>,
+    session_id: SessionId,
+    runtime_directory_path: Option<&Path>,
+    viewer_socket_bindings: &[(String, bool)],
+) {
+    for (variable_name, is_bound) in viewer_socket_bindings {
+        if !is_bound {
+            environment_variables.remove(variable_name);
+            environment_variable_removals.insert(variable_name.clone());
+            continue;
+        }
+        let socket_value = runtime_directory_path.and_then(|runtime_directory_path| {
+            compute_viewer_socket_environment_value(
+                runtime_directory_path,
+                session_id,
+                variable_name,
+            )
+        });
+        match socket_value {
+            Some(socket_value) => {
+                environment_variable_removals.remove(variable_name);
+                environment_variables.insert(variable_name.clone(), socket_value);
+            }
+            None => {
+                environment_variables.remove(variable_name);
+                environment_variable_removals.insert(variable_name.clone());
             }
         }
     }

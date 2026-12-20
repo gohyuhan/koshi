@@ -45,14 +45,14 @@ struct WaitingClipboardRead {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReceivingRefusal {
+pub(crate) enum ReceivingRefusal {
     NoReceivingTerminal,
     Ambiguous,
     Denied,
     MissingAccess,
 }
 
-enum ReceivingChoice {
+pub(crate) enum ReceivingChoice {
     Client(ClientId),
     Refused(ReceivingRefusal, Vec<ClientId>),
 }
@@ -277,7 +277,7 @@ impl Server {
         }
     }
 
-    fn select_receiving_client(
+    pub(crate) fn select_receiving_client(
         &self,
         pane_id: PaneId,
         receiving_client_id: Option<ClientId>,

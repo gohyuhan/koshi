@@ -355,6 +355,8 @@ pub enum SessionFrame<Message> {
     Painted(Box<ReceivedPaintedFrame>),
     /// One chunk of an image record, holding the frame it arrived in.
     ImageChunk(ImageChunkFrame),
+    /// One viewer socket frame.
+    ViewerSocket(koshi_ipc::viewer_socket_stream::ViewerSocketFrame),
 }
 
 /// One painted update, applied: the JSON part, the placement preview and
@@ -598,6 +600,9 @@ impl PaintedUpdateReceiver {
             Ok(SessionBinaryFrame::PaintedUpdatePart(painted_update_part)) => painted_update_part,
             Ok(SessionBinaryFrame::ImageChunk(image_chunk_frame)) => {
                 return Ok(Some(SessionFrame::ImageChunk(image_chunk_frame)))
+            }
+            Ok(SessionBinaryFrame::ViewerSocket(viewer_socket_frame)) => {
+                return Ok(Some(SessionFrame::ViewerSocket(viewer_socket_frame)))
             }
             Ok(SessionBinaryFrame::Unknown { frame_kind }) => {
                 tracing::debug!(frame_kind, "binary session frame this build does not have");

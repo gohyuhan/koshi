@@ -197,7 +197,7 @@ impl AttentionFixture {
                 (
                     queued_entry.severity,
                     queued_entry.text.clone(),
-                    queued_entry.subject,
+                    queued_entry.subject.clone(),
                     queued_entry.repeat_count,
                 )
             })

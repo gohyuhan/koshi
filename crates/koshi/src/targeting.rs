@@ -261,7 +261,7 @@ pub fn submit_remote(
             &saved_server_record,
             target_session_id,
             command.get_source_client_id(),
-            action_command,
+            *action_command,
         ),
         SessionRequest::ClientAction(action_reference) => {
             remote_client::submit_remote_client_action(

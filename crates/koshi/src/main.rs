@@ -708,7 +708,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
                     actions_run_request,
                 ) {
                     SessionRequest::Command(action_command) => {
-                        ipc_client::submit_in_session_command(&in_session_context, action_command)?
+                        ipc_client::submit_in_session_command(&in_session_context, *action_command)?
                     }
                     SessionRequest::ClientAction(action_reference) => {
                         ipc_client::submit_in_session_client_action(
@@ -732,7 +732,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
                     session_id,
                     owner_user_id,
                     cli_command.get_source_client_id(),
-                    action_command,
+                    *action_command,
                 )?,
                 SessionRequest::ClientAction(action_reference) => {
                     ipc_client::submit_external_client_action(

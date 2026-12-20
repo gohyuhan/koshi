@@ -1930,8 +1930,8 @@ impl FrameInputs {
             pane_chip_groups: _,
             tooltip: _,
         } = next_frame_inputs;
-        let mut previous_viewer_chrome = self.viewer_chrome;
-        let mut next_viewer_chrome = *viewer_chrome;
+        let mut previous_viewer_chrome = self.viewer_chrome.clone();
+        let mut next_viewer_chrome = viewer_chrome.clone();
         previous_viewer_chrome.tooltip_hover = None;
         next_viewer_chrome.tooltip_hover = None;
         if self.has_placement_state
@@ -2052,7 +2052,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
     let frame_geometry = build_frame_geometry_with_client_chip_groups(
         displayed_snapshot,
         committed_regions,
-        frame_paint.chrome,
+        &frame_paint.chrome,
         render_area,
         client.get_theme(),
         &keymap_hints,
@@ -2119,7 +2119,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
         theme: *client.get_theme(),
         keymap_hints: keymap_hints.clone(),
         pending_key_sequence: frame_paint.pending_key_sequence.clone(),
-        viewer_chrome: frame_paint.chrome,
+        viewer_chrome: frame_paint.chrome.clone(),
         image_mode,
         unavailable_image_placement_keys: image_output_state
             .list_unavailable_placement_keys()

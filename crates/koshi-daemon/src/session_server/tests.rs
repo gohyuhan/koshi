@@ -2902,6 +2902,7 @@ fn a_first_run_that_cannot_bind_its_socket_ends_every_pane() {
         Some(build_plain_shell_config()),
         Arc::new(InboxSink::from_event_sender(runtime_event_sender.clone())),
         runtime_event_receiver,
+        &runtime_event_sender,
     )
     .expect("the first run seeds one shell");
     let pane_child_process_id = get_only_pane_child_process_id(&pty_owner);
@@ -2951,6 +2952,7 @@ fn a_resume_run_with_a_fresh_shell_that_cannot_bind_its_socket_ends_every_pane()
         Some(build_plain_shell_config()),
         Arc::new(InboxSink::from_event_sender(runtime_event_sender.clone())),
         runtime_event_receiver,
+        &runtime_event_sender,
     )
     .expect("the resume run seeds one fresh shell");
     let pane_child_process_id = get_only_pane_child_process_id(&pty_owner);
@@ -3075,6 +3077,7 @@ fn a_first_run_that_cannot_print_its_ready_line_ends_every_pane() {
         Some(build_plain_shell_config()),
         Arc::new(InboxSink::from_event_sender(runtime_event_sender.clone())),
         runtime_event_receiver,
+        &runtime_event_sender,
     )
     .expect("the first run seeds one shell");
     let pane_child_process_id = get_only_pane_child_process_id(&pty_owner);
@@ -4086,6 +4089,7 @@ fn a_swap_pause_over_a_full_output_queue_loses_no_byte_and_parses_none_twice() {
         .spawn_pane(
             pane_id,
             koshi_core::process::SpawnSpec {
+                environment_variable_removals: Default::default(),
                 program: PathBuf::from("/bin/sh"),
                 arguments: vec![
                     "-c".to_string(),

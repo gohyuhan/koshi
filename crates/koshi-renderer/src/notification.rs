@@ -155,6 +155,13 @@ pub enum QuestionAnswer {
     AlwaysOpen,
     /// ` Deny`: refuse the open request.
     DenyOpen,
+    /// ` Allow once`: allow one viewer socket stream.
+    AllowOnce,
+    /// ` Always for <server>`: allow every viewer socket stream for this
+    /// variable from the server.
+    AlwaysShareSocket,
+    /// ` Deny`: refuse the viewer socket request.
+    DenyShareSocket,
 }
 
 impl QuestionAnswer {
@@ -168,19 +175,15 @@ impl QuestionAnswer {
             QuestionAnswer::Open => " Open",
             QuestionAnswer::AlwaysOpen => " Always",
             QuestionAnswer::DenyOpen => " Deny",
+            QuestionAnswer::AllowOnce => " Allow once",
+            QuestionAnswer::AlwaysShareSocket => " Always",
+            QuestionAnswer::DenyShareSocket => " Deny",
         }
-    }
-
-    /// The columns [`get_control_text`](Self::get_control_text) takes: `5`
-    /// for ` Save`.
-    #[must_use]
-    pub fn compute_control_column_count(self) -> u16 {
-        self.get_control_text().len() as u16
     }
 }
 
 /// What a question's card or toast asks, which sets its answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuestionKind {
     /// A download offer.
     Download,
@@ -189,14 +192,60 @@ pub enum QuestionKind {
     /// An open request whose targets this viewer can open once it trusts
     /// their one URL scheme.
     OpenOrTrustScheme,
+    /// A viewer socket request from `server_reference`.
+    ViewerSocket {
+        /// The server name the question shows.
+        server_reference: String,
+    },
 }
 
 impl QuestionKind {
+    /// The text of `question_answer`'s control for this question.
+    ///
+    /// A viewer socket request uses the full ` Always for <server>` label
+    /// when every answer fits in `available_column_count`. Otherwise it uses
+    /// ` Yes`, ` Always` and ` Deny`.
+    #[must_use]
+    pub fn get_answer_control_text_for_column_count(
+        &self,
+        question_answer: QuestionAnswer,
+        available_column_count: u16,
+    ) -> std::borrow::Cow<'static, str> {
+        match (self, question_answer) {
+            (
+                QuestionKind::ViewerSocket { server_reference },
+                QuestionAnswer::AlwaysShareSocket,
+            ) if !self.uses_compact_viewer_socket_answers(available_column_count) => {
+                std::borrow::Cow::Owned(format!(" Always for {server_reference}"))
+            }
+            (QuestionKind::ViewerSocket { .. }, QuestionAnswer::AllowOnce)
+                if self.uses_compact_viewer_socket_answers(available_column_count) =>
+            {
+                std::borrow::Cow::Borrowed(" Yes")
+            }
+            _ => std::borrow::Cow::Borrowed(question_answer.get_control_text()),
+        }
+    }
+
+    fn uses_compact_viewer_socket_answers(&self, available_column_count: u16) -> bool {
+        let QuestionKind::ViewerSocket { server_reference } = self else {
+            return false;
+        };
+        let full_column_count =
+            usize::from(get_text_width(QuestionAnswer::AllowOnce.get_control_text()))
+                + usize::from(get_text_width(&format!(" Always for {server_reference}")))
+                + usize::from(get_text_width(
+                    QuestionAnswer::DenyShareSocket.get_control_text(),
+                ));
+        full_column_count > usize::from(available_column_count)
+    }
+
     /// The answers, left to right: `SaveDownload` and `DeclineDownload` for
     /// `Download`, `Open` and `DenyOpen` for `Open`, and `Open`,
-    /// `AlwaysOpen` and `DenyOpen` for `OpenOrTrustScheme`.
+    /// `AlwaysOpen` and `DenyOpen` for `OpenOrTrustScheme`. A viewer socket
+    /// request offers `AllowOnce`, `AlwaysShareSocket` and `DenyShareSocket`.
     #[must_use]
-    pub fn list_answers(self) -> &'static [QuestionAnswer] {
+    pub fn list_answers(&self) -> &'static [QuestionAnswer] {
         match self {
             QuestionKind::Download => &[
                 QuestionAnswer::SaveDownload,
@@ -208,39 +257,60 @@ impl QuestionKind {
                 QuestionAnswer::AlwaysOpen,
                 QuestionAnswer::DenyOpen,
             ],
+            QuestionKind::ViewerSocket { .. } => &[
+                QuestionAnswer::AllowOnce,
+                QuestionAnswer::AlwaysShareSocket,
+                QuestionAnswer::DenyShareSocket,
+            ],
         }
     }
 
-    /// Each answer with the column its control text starts at, left to
-    /// right, for controls that sit side by side and end right before
-    /// `controls_end_column` on the top border of a box whose left corner is
-    /// at `box_start_column`. No item when the first control would start
-    /// before the corner and one `─`. `Download` in a box at `57`, ending
-    /// before column `76`, gives `SaveDownload` at `63` and
-    /// `DeclineDownload` at `68`.
-    pub(crate) fn list_answer_start_columns(
-        self,
+    /// Each answer of `question_kind` with the column its control text
+    /// starts at and the text, left to right, for controls that sit side by
+    /// side and end right before `controls_end_column` on the top border of
+    /// a box whose left corner is at `box_start_column`. No item when the
+    /// first control would start before the corner and one `─`. A `Download`
+    /// in a box at `57`, ending before column `76`, gives `SaveDownload` at
+    /// `63` and `DeclineDownload` at `68`.
+    pub(crate) fn list_answer_controls(
+        &self,
         box_start_column: u16,
         controls_end_column: u16,
-    ) -> impl Iterator<Item = (QuestionAnswer, u16)> {
-        let controls_column_count: u16 = self
+    ) -> Vec<(QuestionAnswer, u16, std::borrow::Cow<'static, str>)> {
+        let available_column_count =
+            controls_end_column.saturating_sub(box_start_column.saturating_add(2));
+        let labels: Vec<_> = self
             .list_answers()
             .iter()
-            .map(|question_answer| question_answer.compute_control_column_count())
-            .sum();
+            .map(|question_answer| {
+                (
+                    *question_answer,
+                    self.get_answer_control_text_for_column_count(
+                        *question_answer,
+                        available_column_count,
+                    ),
+                )
+            })
+            .collect();
+        let controls_column_count: u16 =
+            labels.iter().map(|(_, label)| get_text_width(label)).sum();
         let first_start_column = controls_end_column.checked_sub(controls_column_count);
-        let fitting_answers: &[QuestionAnswer] = match first_start_column {
-            Some(first_start_column) if first_start_column >= box_start_column + 2 => {
-                self.list_answers()
-            }
-            _ => &[],
-        };
+        let is_visible = matches!(
+            first_start_column,
+            Some(first_start_column) if first_start_column >= box_start_column + 2
+        );
+        if !is_visible {
+            return Vec::new();
+        }
         let mut next_start_column = first_start_column.unwrap_or(0);
-        fitting_answers.iter().map(move |question_answer| {
-            let start_column = next_start_column;
-            next_start_column += question_answer.compute_control_column_count();
-            (*question_answer, start_column)
-        })
+        labels
+            .into_iter()
+            .map(|(question_answer, label)| {
+                let start_column = next_start_column;
+                next_start_column += get_text_width(&label);
+                (question_answer, start_column, label)
+            })
+            .collect()
     }
 }
 
@@ -339,7 +409,7 @@ pub fn find_drawn_notification_center_layout(
     frame_layout: FrameLayout<'_>,
 ) -> Option<NotificationCenterLayout> {
     let notification_center = frame_layout.viewer_chrome.notification_center?;
-    let pane_area = find_notification_pane_area(frame_layout)?;
+    let pane_area = find_notification_pane_area(frame_layout.clone())?;
     let center_column_count = compute_notification_panel_column_count(pane_area.width);
     if center_column_count < MINIMUM_NOTIFICATION_CENTER_SIZE.column_count
         || pane_area.height < MINIMUM_NOTIFICATION_CENTER_SIZE.row_count
@@ -423,7 +493,7 @@ pub struct NotificationToastLayout {
 }
 
 /// What the top border of a toast holds left of its close control.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToastControl {
     /// The focus control ` ↗ `: the toast shows an entry about a pane the
     /// session holds.
@@ -450,10 +520,11 @@ pub fn has_notification_toast_room(frame_layout: FrameLayout<'_>) -> bool {
     let first_text_row_count = frame_layout
         .viewer_chrome
         .notification_toast
+        .as_ref()
         .map_or(0, |notification_toast| {
             notification_toast.text_row_count.min(1)
         });
-    find_notification_pane_area(frame_layout).is_some_and(|pane_area| {
+    find_notification_pane_area(frame_layout.clone()).is_some_and(|pane_area| {
         compute_notification_panel_column_count(pane_area.width)
             >= MINIMUM_NOTIFICATION_TOAST_COLUMN_COUNT
             && pane_area.height >= TOAST_FRAME_ROW_COUNT + first_text_row_count
@@ -485,11 +556,15 @@ pub fn has_notification_toast_room(frame_layout: FrameLayout<'_>) -> bool {
 pub fn find_drawn_notification_toast_layout(
     frame_layout: FrameLayout<'_>,
 ) -> Option<NotificationToastLayout> {
-    let notification_toast = frame_layout.viewer_chrome.notification_toast?;
-    if !has_notification_toast_room(frame_layout) {
+    let notification_toast = frame_layout
+        .viewer_chrome
+        .notification_toast
+        .as_ref()
+        .cloned()?;
+    if !has_notification_toast_room(frame_layout.clone()) {
         return None;
     }
-    let pane_area = find_notification_pane_area(frame_layout)?;
+    let pane_area = find_notification_pane_area(frame_layout.clone())?;
     let toast_column_count = compute_notification_panel_column_count(pane_area.width);
     let toast_row_count = notification_toast
         .text_row_count
@@ -557,8 +632,10 @@ pub fn find_drawn_notification_toast_layout(
         })
     };
     let mut question_answer_rects = [None; MAX_QUESTION_ANSWER_COUNT];
-    if let Some(ToastControl::QuestionAnswers(question_kind)) = notification_toast.toast_control {
-        for (answer_index, (question_answer, answer_rect)) in
+    if let Some(ToastControl::QuestionAnswers(question_kind)) =
+        notification_toast.toast_control.as_ref()
+    {
+        for (answer_index, (question_answer, answer_rect, _)) in
             list_toast_question_answer_rects(toast_rect, question_kind).enumerate()
         {
             question_answer_rects[answer_index] = find_drawn_control_rect(answer_rect)
@@ -570,7 +647,7 @@ pub fn find_drawn_notification_toast_layout(
         drawn_rect,
         first_drawn_box_column,
         close_rect: find_drawn_control_rect(compute_toast_close_rect(toast_rect)),
-        focus_pane_rect: match notification_toast.toast_control {
+        focus_pane_rect: match notification_toast.toast_control.as_ref() {
             Some(ToastControl::FocusPane) => {
                 find_drawn_control_rect(compute_toast_focus_pane_rect(toast_rect))
             }
@@ -866,7 +943,7 @@ pub struct NotificationCenterEntry {
 }
 
 /// What the top border of an entry's card holds left of its dismiss button.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CardControl {
     /// The focus button `↗`, which focuses this pane.
     FocusPane(PaneId),
@@ -921,13 +998,15 @@ impl NotificationCenterEntry {
     /// or an open request, and `None` for every other entry.
     #[must_use]
     pub fn find_card_control(&self) -> Option<CardControl> {
-        let notification_subject = self.notification_entry.subject?;
+        let notification_subject = self.notification_entry.subject.as_ref()?;
         match notification_subject {
             NotificationSubject::Pane { .. } if self.is_subject_pane_closed => {
                 Some(CardControl::PaneClosed)
             }
-            NotificationSubject::Pane { pane_id, .. } => Some(CardControl::FocusPane(pane_id)),
-            NotificationSubject::DownloadOffer { .. } | NotificationSubject::OpenRequest { .. } => {
+            NotificationSubject::Pane { pane_id, .. } => Some(CardControl::FocusPane(*pane_id)),
+            NotificationSubject::DownloadOffer { .. }
+            | NotificationSubject::OpenRequest { .. }
+            | NotificationSubject::ViewerSocketRequest { .. } => {
                 find_question_kind(notification_subject).map(CardControl::QuestionAnswers)
             }
             NotificationSubject::Client(_) => None,
@@ -1641,7 +1720,7 @@ pub enum CardButton {
 }
 
 /// The card one body row of the center draws.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationCardRow {
     /// The entry whose card the row is part of.
     pub notification_id: NotificationId,
@@ -1703,7 +1782,7 @@ pub fn find_notification_card_at(
         return None;
     }
     let body_row_index = usize::from(resting_point.row - body_rect.origin.row);
-    let card_row = card_rows.get(body_row_index).copied().flatten()?;
+    let card_row = card_rows.get(body_row_index).cloned().flatten()?;
     let pressed_column = resting_point.column;
     let pressed_button = if !card_row.is_top_border {
         None
@@ -1712,16 +1791,16 @@ pub fn find_notification_card_at(
     {
         Some(CardButton::Dismiss)
     } else {
-        match card_row.card_control {
+        match card_row.card_control.as_ref() {
             Some(CardControl::FocusPane(pane_id))
                 if pressed_column == compute_card_focus_pane_button_column(body_rect) =>
             {
-                Some(CardButton::FocusPane(pane_id))
+                Some(CardButton::FocusPane(*pane_id))
             }
             Some(CardControl::QuestionAnswers(question_kind)) => {
                 list_card_question_answer_columns(body_rect, question_kind)
-                    .find(|(_, answer_columns)| answer_columns.contains(&pressed_column))
-                    .map(|(question_answer, _)| CardButton::QuestionAnswer(question_answer))
+                    .find(|(_, answer_columns, _)| answer_columns.contains(&pressed_column))
+                    .map(|(question_answer, _, _)| CardButton::QuestionAnswer(question_answer))
             }
             _ => None,
         }
@@ -1784,7 +1863,7 @@ pub(crate) fn compute_card_focus_pane_button_column(body_rect: Rect) -> u16 {
 /// URL scheme, `Open` for every other open request, and `None` for an entry
 /// that asks nothing.
 #[must_use]
-pub fn find_question_kind(notification_subject: NotificationSubject) -> Option<QuestionKind> {
+pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<QuestionKind> {
     match notification_subject {
         NotificationSubject::DownloadOffer { .. } => Some(QuestionKind::Download),
         NotificationSubject::OpenRequest {
@@ -1795,6 +1874,11 @@ pub fn find_question_kind(notification_subject: NotificationSubject) -> Option<Q
             can_trust_url_scheme: false,
             ..
         } => Some(QuestionKind::Open),
+        NotificationSubject::ViewerSocketRequest {
+            server_reference, ..
+        } => Some(QuestionKind::ViewerSocket {
+            server_reference: server_reference.clone(),
+        }),
         NotificationSubject::Client(_) | NotificationSubject::Pane { .. } => None,
     }
 }
@@ -1804,7 +1888,7 @@ pub fn find_question_kind(notification_subject: NotificationSubject) -> Option<Q
 /// to right: the words sit one blank column apart, and the last one ends
 /// before a blank column, the last `─` and the corner. No item for a card
 /// whose first word would start before the corner and one `─`
-/// ([`QuestionKind::list_answer_start_columns`]), whose top border draws no
+/// ([`QuestionKind::list_answer_controls`]), whose top border draws no
 /// word.
 ///
 /// A body at `(57, 4)` `22x17` gives `SaveDownload` at `64..68` and
@@ -1813,16 +1897,19 @@ pub fn find_question_kind(notification_subject: NotificationSubject) -> Option<Q
 /// reads `┌─ Open Always Deny ─┐`.
 pub(crate) fn list_card_question_answer_columns(
     body_rect: Rect,
-    question_kind: QuestionKind,
-) -> impl Iterator<Item = (QuestionAnswer, Range<u16>)> {
+    question_kind: &QuestionKind,
+) -> impl Iterator<Item = (QuestionAnswer, Range<u16>, std::borrow::Cow<'static, str>)> + '_ {
     let controls_end_column = (body_rect.origin.column + body_rect.size.column_count)
         .saturating_sub(BORDER_END_COLUMN_COUNT + 1);
     question_kind
-        .list_answer_start_columns(body_rect.origin.column, controls_end_column)
-        .map(|(question_answer, start_column)| {
+        .list_answer_controls(body_rect.origin.column, controls_end_column)
+        .into_iter()
+        .map(move |(question_answer, start_column, label)| {
+            let column_count = get_text_width(&label);
             (
                 question_answer,
-                start_column + 1..start_column + question_answer.compute_control_column_count(),
+                start_column + 1..start_column + column_count,
+                label,
             )
         })
 }
@@ -1832,25 +1919,24 @@ pub(crate) fn list_card_question_answer_columns(
 /// side, and the last one ends where the close control starts
 /// ([`compute_toast_close_rect`]). No item for a box whose first control
 /// would start before the corner and one `─`
-/// ([`QuestionKind::list_answer_start_columns`]). A download offer's
+/// ([`QuestionKind::list_answer_controls`]). A download offer's
 /// `24`-column box at `(56, 1)` gives `SaveDownload` at `(62, 1)` `5x1` and
 /// `DeclineDownload` at `(67, 1)` `8x1`, and its top border reads
 /// `┌───── Save Decline ✕ ─┐`.
 pub(crate) fn list_toast_question_answer_rects(
     toast_rect: Rect,
-    question_kind: QuestionKind,
-) -> impl Iterator<Item = (QuestionAnswer, Rect)> {
+    question_kind: &QuestionKind,
+) -> impl Iterator<Item = (QuestionAnswer, Rect, std::borrow::Cow<'static, str>)> + '_ {
     let close_rect = compute_toast_close_rect(toast_rect);
     question_kind
-        .list_answer_start_columns(toast_rect.origin.column, close_rect.origin.column)
-        .map(move |(question_answer, start_column)| {
+        .list_answer_controls(toast_rect.origin.column, close_rect.origin.column)
+        .into_iter()
+        .map(move |(question_answer, start_column, label)| {
+            let column_count = get_text_width(&label);
             (
                 question_answer,
-                build_row_rect(
-                    start_column,
-                    toast_rect.origin.row,
-                    question_answer.compute_control_column_count(),
-                ),
+                build_row_rect(start_column, toast_rect.origin.row, column_count),
+                label,
             )
         })
 }
@@ -1872,7 +1958,7 @@ pub(crate) fn build_row_rect(start_column: u16, row: u16, column_count: u16) -> 
 /// The pane area of `frame_layout`, or `None` when the viewport has no cell
 /// or every pane is suppressed.
 fn find_notification_pane_area(frame_layout: FrameLayout<'_>) -> Option<RatatuiRect> {
-    let viewport_area = compute_viewport_area(frame_layout);
+    let viewport_area = compute_viewport_area(frame_layout.clone());
     if viewport_area.width == 0
         || viewport_area.height == 0
         || frame_layout

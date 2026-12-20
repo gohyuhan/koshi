@@ -1652,7 +1652,7 @@ fn describe_presence_notice(
         notice_entry.source.clone(),
         notice_entry.severity,
         notice_entry.text.as_str(),
-        notice_entry.subject,
+        notice_entry.subject.clone(),
         notice_entry.repeat_count,
     )
 }

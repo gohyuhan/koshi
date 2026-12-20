@@ -169,7 +169,7 @@ pub fn find_client_chip_hover(
     hit_region: HitRegion,
     pointer_position: Point,
 ) -> Option<ClientChipHover> {
-    if is_pointer_over_toast(frame_layout, pointer_position) {
+    if is_pointer_over_toast(frame_layout.clone(), pointer_position) {
         return None;
     }
     match hit_region {

@@ -640,6 +640,7 @@ fn sample_supervisor_kinds() -> Vec<SupervisorRequestKind> {
         SupervisorRequestKind::Spawn {
             pane_id: PaneId::new(),
             spawn_spec: SpawnSpec {
+                environment_variable_removals: Default::default(),
                 program: std::path::PathBuf::from("/bin/sh"),
                 arguments: Vec::new(),
                 working_directory: None,
@@ -837,6 +838,11 @@ fn sample_events() -> Vec<SessionEvent> {
                 url: "https://example.com".to_string(),
             }],
             options: crate::protocol::ViewerOpenOptions::default(),
+        },
+        SessionEvent::ViewerSocketRequested {
+            viewer_socket_request_id: 7,
+            pane_id: target_pane_id,
+            variable_name: "SSH_AUTH_SOCK".to_string(),
         },
         SessionEvent::ClipboardReadRequested {
             clipboard_read_request_id: 7,

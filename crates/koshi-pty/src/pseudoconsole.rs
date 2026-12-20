@@ -23,8 +23,9 @@
 //!
 //! The program's environment is this process's environment, then the system
 //! environment in the registry without `USERNAME`, then the user environment in
-//! the registry, then koshi's overlay. Names match and sort as Windows compares
-//! them ([`EnvironmentVariableKey`]). A user `Path` is appended to the `Path`
+//! the registry, with each variable in the spawn specification's removals
+//! removed, then koshi's overlay. Names match and sort as Windows compares them
+//! ([`EnvironmentVariableKey`]). A user `Path` is appended to the `Path`
 //! before it, after a `;`. The program is found in that environment's `PATH`:
 //! in each folder, the name as given, then the name with each `PATHEXT`
 //! extension appended. Example: `nu` with `PATH=C:\tools` and
@@ -32,7 +33,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::File,
     io,
@@ -319,6 +320,7 @@ pub(crate) fn spawn_pane_program(
         std::env::vars_os(),
         list_registry_environment_variables(HKEY_LOCAL_MACHINE, SYSTEM_ENVIRONMENT_KEY_PATH),
         list_registry_environment_variables(HKEY_CURRENT_USER, USER_ENVIRONMENT_KEY_PATH),
+        &spawn_spec.environment_variable_removals,
         &build_environment_overlay(spawn_spec),
     );
     let mut environment_block = build_environment_block(&environment_variables)?;
@@ -696,7 +698,8 @@ fn find_environment_variable<'variables>(
 /// Merge the environment a pane program starts with.
 ///
 /// Sets `process_variables`, then each of `system_variables` except
-/// `USERNAME`, then each of `user_variables`, then each entry of
+/// `USERNAME`, then each of `user_variables`, removes each name in
+/// `environment_variable_removals`, then sets each entry of
 /// `environment_overlay`, each replacing the variable whose name it equals and
 /// keeping its own casing. A user variable named `PATH` in any casing takes the
 /// value set before it, `;`, then its own value.
@@ -707,6 +710,7 @@ fn merge_environment_variables(
     process_variables: impl IntoIterator<Item = (OsString, OsString)>,
     system_variables: Vec<(OsString, OsString)>,
     user_variables: Vec<(OsString, OsString)>,
+    environment_variable_removals: &BTreeSet<String>,
     environment_overlay: &BTreeMap<String, String>,
 ) -> EnvironmentVariableByKey {
     let username_key = EnvironmentVariableKey::from_name(OsStr::new("USERNAME"));
@@ -752,6 +756,9 @@ fn merge_environment_variables(
                 variable_value,
             },
         );
+    }
+    for removed_name in environment_variable_removals {
+        environment_variables.remove(&EnvironmentVariableKey::from_name(OsStr::new(removed_name)));
     }
     for (name, variable_value) in environment_overlay {
         environment_variables.insert(

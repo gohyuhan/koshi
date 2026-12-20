@@ -49,6 +49,7 @@ impl Server {
         self.app_layer = reloaded_app_config;
         self.config = merge_app_layer_into_server_config(&self.app_layer);
         self.client_config = merge_app_layer_into_client_config(&self.app_layer);
+        self.update_viewer_socket_variables();
         if self.config.pane_clipboard_writes != previous_pane_clipboard_writes {
             let maximum_pane_copy_byte_count = self.find_maximum_pane_copy_byte_count();
             for terminal_engine in self.terminal_engine_by_pane_id.values_mut() {

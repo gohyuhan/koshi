@@ -3208,6 +3208,7 @@ fn run_takes_an_optional_source_pane() {
             },
             working_directory: None,
             spawn_spec: Some(SpawnSpec {
+                environment_variable_removals: Default::default(),
                 program: PathBuf::from("htop"),
                 arguments: vec![],
                 working_directory: None,
@@ -3487,6 +3488,7 @@ fn build_spawn_spec_from_arguments_takes_the_first_token_as_the_program() {
     assert_eq!(
         build_spawn_spec_from_arguments(&["htop".to_string(), "-d".to_string(), "5".to_string()]),
         SpawnSpec {
+            environment_variable_removals: Default::default(),
             program: PathBuf::from("htop"),
             arguments: vec!["-d".to_string(), "5".to_string()],
             working_directory: None,
@@ -3770,6 +3772,7 @@ fn action_subcommands_map_to_their_exact_commands() {
                 },
                 working_directory: None,
                 spawn_spec: Some(SpawnSpec {
+                    environment_variable_removals: Default::default(),
                     program: PathBuf::from("htop"),
                     arguments: vec!["-d".to_string(), "5".to_string()],
                     working_directory: None,
@@ -4675,6 +4678,7 @@ fn run_accepts_an_empty_program_token() {
             },
             working_directory: None,
             spawn_spec: Some(SpawnSpec {
+                environment_variable_removals: Default::default(),
                 program: PathBuf::new(),
                 arguments: vec![],
                 working_directory: None,
@@ -5242,7 +5246,7 @@ fn every_registered_action_runs_as_its_key_does_or_names_the_verb_that_takes_its
         let actions_run_request = build_actions_run_request_for(&action_reference.to_string());
         match (key_dispatch_plan, actions_run_request) {
             (Ok(DispatchPlan::Command(key_command)), Ok(SessionRequest::Command(run_command))) => {
-                assert_eq!(run_command, *key_command, "{action_reference}");
+                assert_eq!(*run_command, *key_command, "{action_reference}");
             }
             (
                 Ok(DispatchPlan::ClientAction(client_action_kind)),
@@ -5314,22 +5318,22 @@ fn actions_run_puts_its_client_in_a_command_that_has_a_client_argument() {
     assert_eq!(
         build_actions_run_request("lock", Some(client_id), Direction::Right, 3)
             .expect("registered"),
-        SessionRequest::Command(Command::SetLockMode(LockModeArgs {
+        SessionRequest::Command(Box::new(Command::SetLockMode(LockModeArgs {
             is_locked: true,
             client_id: Some(client_id),
-        }))
+        })))
     );
     assert_eq!(
         build_actions_run_request("quit", Some(client_id), Direction::Right, 3)
             .expect("registered"),
-        SessionRequest::Command(Command::Quit(QuitArgs {
+        SessionRequest::Command(Box::new(Command::Quit(QuitArgs {
             client_id: Some(client_id),
-        }))
+        })))
     );
     assert_eq!(
         build_actions_run_request("close-pane", Some(client_id), Direction::Right, 3)
             .expect("registered"),
-        SessionRequest::Command(Command::ClosePane(ClosePaneArgs::default()))
+        SessionRequest::Command(Box::new(Command::ClosePane(ClosePaneArgs::default())))
     );
 }
 
@@ -5337,7 +5341,7 @@ fn actions_run_puts_its_client_in_a_command_that_has_a_client_argument() {
 fn actions_run_builds_with_this_clis_direction_and_scroll_line_count() {
     assert_eq!(
         build_actions_run_request("new-pane", None, Direction::Down, 3).expect("registered"),
-        SessionRequest::Command(Command::NewPane(NewPaneArgs {
+        SessionRequest::Command(Box::new(Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
                 tab_id: None,
@@ -5346,15 +5350,15 @@ fn actions_run_builds_with_this_clis_direction_and_scroll_line_count() {
             working_directory: None,
             spawn_spec: None,
             client_id: None,
-        }))
+        })))
     );
     assert_eq!(
         build_actions_run_request("scroll-pane-down", None, Direction::Right, 7)
             .expect("registered"),
-        SessionRequest::Command(Command::ScrollPane(ScrollPaneArgs {
+        SessionRequest::Command(Box::new(Command::ScrollPane(ScrollPaneArgs {
             pane_id: None,
             scroll_line_count: -7,
-        }))
+        })))
     );
 }
 
@@ -5395,7 +5399,7 @@ fn the_session_request_of_a_verb_is_its_command_and_of_actions_run_is_its_reques
     let new_tab_command = parse_cli_command(&["koshi", "new-tab"]);
     assert_eq!(
         new_tab_command.build_session_request(&ResolvedTargets::default(), Direction::Right, None),
-        SessionRequest::Command(Command::NewTab(NewTabArgs::default()))
+        SessionRequest::Command(Box::new(Command::NewTab(NewTabArgs::default())))
     );
 
     let actions_run_command = parse_cli_command(&["koshi", "actions", "run", "new-tab"]);

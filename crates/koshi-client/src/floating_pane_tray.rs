@@ -442,11 +442,11 @@ fn build_tray_frame_layout(
     floating_pane_tray: FloatingPaneTray,
 ) -> FrameLayout<'_> {
     let mut frame_layout = build_frame_layout_without_keybinding_hint_popup(mouse_frame);
-    frame_layout.viewer_chrome = ViewerChrome {
+    frame_layout.viewer_chrome = std::sync::Arc::new(ViewerChrome {
         active_input_mode: Some(LockMode::FloatingPaneTray),
         floating_pane_tray: Some(floating_pane_tray),
-        ..frame_layout.viewer_chrome
-    };
+        ..(*frame_layout.viewer_chrome).clone()
+    });
     frame_layout
 }
 

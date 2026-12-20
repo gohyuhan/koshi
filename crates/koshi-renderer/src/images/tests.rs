@@ -231,7 +231,7 @@ fn image_cell_snapshot_keeps_exact_combining_characters() {
         &build_frame_geometry(
             &snapshot,
             &build_regions(),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_screen_area(),
             &Theme::default(),
             &KeymapHints::default(),
@@ -287,7 +287,7 @@ fn a_snapshot_of_part_of_the_viewport_holds_the_cells_of_the_whole_viewport_ther
         &build_frame_geometry(
             &snapshot,
             &build_regions(),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_screen_area(),
             &Theme::default(),
             &KeymapHints::default(),
@@ -301,7 +301,7 @@ fn a_snapshot_of_part_of_the_viewport_holds_the_cells_of_the_whole_viewport_ther
         &build_frame_geometry(
             &snapshot,
             &build_regions(),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_screen_area(),
             &Theme::default(),
             &KeymapHints::default(),
@@ -335,7 +335,7 @@ fn a_snapshot_of_part_of_the_viewport_holds_the_cells_of_the_whole_viewport_ther
             &build_frame_geometry(
                 &snapshot,
                 &build_regions(),
-                ViewerChrome::default(),
+                &ViewerChrome::default(),
                 build_screen_area(),
                 &Theme::default(),
                 &KeymapHints::default()
@@ -384,7 +384,7 @@ fn image_cell_snapshot_matches_screen_reverse_and_selection() {
         &build_frame_geometry(
             &snapshot,
             &build_regions(),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_screen_area(),
             &Theme::default(),
             &KeymapHints::default(),
@@ -462,7 +462,7 @@ fn image_order_is_one_global_sequence_across_panes() {
     let image_paints = build_image_paints(&build_frame_geometry(
         &snapshot,
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         build_screen_area(),
         &Theme::default(),
         &KeymapHints::default(),
@@ -510,7 +510,7 @@ fn a_scrolled_crop_keeps_the_full_image_scale() {
     let image_paints = build_image_paints(&build_frame_geometry(
         &snapshot,
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         build_screen_area(),
         &Theme::default(),
         &KeymapHints::default(),
@@ -555,7 +555,7 @@ fn image_paint_keeps_geometry_and_rgba_record() {
     let image_paints = build_image_paints(&build_frame_geometry(
         &snapshot,
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         RatatuiRect {
             x: 0,
             y: 0,
@@ -613,7 +613,7 @@ fn image_paint_crops_right_and_bottom_edges_to_the_pane() {
     let image_paints = build_image_paints(&build_frame_geometry(
         &snapshot,
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         RatatuiRect {
             x: 0,
             y: 0,
@@ -701,7 +701,7 @@ fn image_paint_applies_kitty_source_and_first_cell_offsets() {
     let image_paints = build_image_paints(&build_frame_geometry(
         &snapshot,
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         RatatuiRect {
             x: 0,
             y: 0,
@@ -767,7 +767,7 @@ fn image_paint_ignores_kitty_offsets_on_other_protocols() {
     let image_paints = build_image_paints(&build_frame_geometry(
         &snapshot,
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         RatatuiRect {
             x: 0,
             y: 0,
@@ -933,7 +933,7 @@ fn image_paints_skip_hidden_suppressed_and_gridless_panes() {
             false,
         ),
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         viewport_area,
         &Theme::default(),
         &KeymapHints::default()
@@ -949,7 +949,7 @@ fn image_paints_skip_hidden_suppressed_and_gridless_panes() {
             false,
         ),
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         viewport_area,
         &Theme::default(),
         &KeymapHints::default()
@@ -965,7 +965,7 @@ fn image_paints_skip_hidden_suppressed_and_gridless_panes() {
             true,
         ),
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         viewport_area,
         &Theme::default(),
         &KeymapHints::default()
@@ -998,7 +998,7 @@ fn image_paints_sort_overlaps_by_z_index() {
             false,
         ),
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         RatatuiRect {
             x: 0,
             y: 0,
@@ -1048,7 +1048,7 @@ fn unsupported_image_text_fills_the_visible_coverage() {
     let image_paints = build_image_paints(&build_frame_geometry(
         &snapshot,
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         RatatuiRect {
             x: 0,
             y: 0,
@@ -1118,7 +1118,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         &build_frame_geometry(
             &snapshot,
             &build_regions(),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             viewport_area,
             &render_theme,
             &keymap_hints,
@@ -1152,7 +1152,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         &build_frame_geometry(
             &snapshot,
             &build_regions(),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             viewport_area,
             &render_theme,
             &keymap_hints,
@@ -1179,7 +1179,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         &build_frame_geometry(
             &snapshot,
             &build_regions(),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             viewport_area,
             &render_theme,
             &keymap_hints,
@@ -1207,7 +1207,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         &build_frame_geometry(
             &snapshot,
             &build_regions(),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             viewport_area,
             &render_theme,
             &keymap_hints,
@@ -1231,7 +1231,7 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         &build_frame_geometry(
             &snapshot,
             &build_regions(),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             viewport_area,
             &render_theme,
             &keymap_hints,
@@ -1364,7 +1364,7 @@ fn a_floating_panes_image_paint_targets_its_content_cells_from_the_pane_area_ori
     let image_paints = build_image_paints(&build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         build_screen_area(),
         &Theme::default(),
         &KeymapHints::default(),
@@ -1398,7 +1398,7 @@ fn an_image_a_floating_pane_meets_is_left_out_and_an_image_it_misses_is_painted(
     let image_paints = build_image_paints(&build_frame_geometry(
         &render_snapshot,
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         build_screen_area(),
         &Theme::default(),
         &KeymapHints::default(),
@@ -1433,7 +1433,7 @@ fn a_later_floating_pane_hides_an_earlier_ones_image_and_an_earlier_one_hides_no
     let image_paints = build_image_paints(&build_frame_geometry(
         &render_snapshot,
         &build_regions(),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         build_screen_area(),
         &Theme::default(),
         &KeymapHints::default(),
@@ -1465,13 +1465,14 @@ fn while_pane_placement_shows_no_floating_image_is_painted_and_no_tiled_image_is
         vec![build_image_placement(1, 4, 2, (0, 0), 2, 1)],
     );
 
+    let placement_viewer_chrome = ViewerChrome {
+        is_pane_placement_visible: true,
+        ..ViewerChrome::default()
+    };
     let image_paints = build_image_paints(&build_frame_geometry(
         &render_snapshot,
         &build_regions(),
-        ViewerChrome {
-            is_pane_placement_visible: true,
-            ..ViewerChrome::default()
-        },
+        &placement_viewer_chrome,
         build_screen_area(),
         &Theme::default(),
         &KeymapHints::default(),
@@ -1506,7 +1507,7 @@ fn a_floating_panes_image_is_cut_where_its_content_passes_the_pane_area() {
     let image_paints = build_image_paints(&build_frame_geometry(
         &render_snapshot,
         &build_core_regions(40, 8),
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         build_screen_area(),
         &Theme::default(),
         &KeymapHints::default(),
@@ -1548,7 +1549,7 @@ fn the_image_cell_snapshot_writes_no_floating_pane_cell_past_the_pane_area() {
         &build_frame_geometry(
             &render_snapshot,
             &build_core_regions(40, 8),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_screen_area(),
             &Theme::default(),
             &KeymapHints::default(),
@@ -1587,7 +1588,7 @@ fn a_snapshot_of_part_of_the_viewport_places_each_floating_pane_as_the_whole_vie
         &build_frame_geometry(
             &render_snapshot,
             &build_core_regions(40, 8),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_screen_area(),
             &Theme::default(),
             &KeymapHints::default(),
@@ -1601,7 +1602,7 @@ fn a_snapshot_of_part_of_the_viewport_places_each_floating_pane_as_the_whole_vie
         &build_frame_geometry(
             &render_snapshot,
             &build_core_regions(40, 8),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_screen_area(),
             &Theme::default(),
             &KeymapHints::default(),
@@ -1655,7 +1656,7 @@ fn the_image_cell_snapshot_writes_each_floating_pane_over_the_tiled_cells() {
             &build_frame_geometry(
                 &render_snapshot,
                 &build_regions(),
-                viewer_chrome,
+                &viewer_chrome,
                 build_screen_area(),
                 &Theme::default(),
                 &KeymapHints::default(),
@@ -1677,7 +1678,7 @@ fn the_image_cell_snapshot_writes_each_floating_pane_over_the_tiled_cells() {
         is_pane_placement_visible: true,
         ..ViewerChrome::default()
     };
-    assert_eq!(read_character(placement_viewer_chrome, 4, 1), 'x');
+    assert_eq!(read_character(placement_viewer_chrome.clone(), 4, 1), 'x');
     assert_eq!(read_character(placement_viewer_chrome, 5, 2), 'x');
 }
 
@@ -1698,7 +1699,7 @@ fn a_tiled_image_a_floating_pane_meets_shows_no_unavailable_text_in_native_mode(
                 &build_frame_geometry(
                     render_snapshot,
                     &build_regions(),
-                    ViewerChrome::default(),
+                    &ViewerChrome::default(),
                     build_screen_area(),
                     &Theme::default(),
                     &KeymapHints::default(),
@@ -1802,7 +1803,7 @@ fn an_image_the_open_tray_meets_is_left_out_and_paints_again_once_the_tray_close
         let mut paint_targets = list_paint_targets(&build_image_paints(&build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            viewer_chrome,
+            &viewer_chrome,
             screen_area,
             &Theme::default(),
             &KeymapHints::default(),
@@ -1869,8 +1870,8 @@ fn an_image_the_open_client_chip_tooltip_meets_is_left_out_and_paints_again_once
     let theme = Theme::default();
     let frame_layout =
         render_snapshot.build_painted_frame_layout(ViewerChrome::default(), &committed_regions);
-    let viewport_area = compute_viewport_area(frame_layout);
-    let tabline_area = compute_tabline_area(frame_layout, viewport_area);
+    let viewport_area = compute_viewport_area(frame_layout.clone());
+    let tabline_area = compute_tabline_area(frame_layout.clone(), viewport_area);
     let client_chip_group = solve_tabline_layout(frame_layout.get_tabline_inputs(), tabline_area)
         .client_chip_group
         .expect("the tab strip draws a client chip group");
@@ -1882,13 +1883,14 @@ fn an_image_the_open_client_chip_tooltip_meets_is_left_out_and_paints_again_once
     };
     let tooltip_rect = {
         let default_keymap_hints = KeymapHints::default();
+        let tooltip_viewer_chrome = ViewerChrome {
+            tooltip_hover: Some(TooltipHover::ClientChip(hover)),
+            ..ViewerChrome::default()
+        };
         let frame_geometry = build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            ViewerChrome {
-                tooltip_hover: Some(TooltipHover::ClientChip(hover)),
-                ..ViewerChrome::default()
-            },
+            &tooltip_viewer_chrome,
             screen_area,
             &theme,
             &default_keymap_hints,
@@ -1909,7 +1911,7 @@ fn an_image_the_open_client_chip_tooltip_meets_is_left_out_and_paints_again_once
         let mut paint_targets = list_paint_targets(&build_image_paints(&build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            viewer_chrome,
+            &viewer_chrome,
             screen_area,
             &theme,
             &KeymapHints::default(),
@@ -1972,7 +1974,7 @@ fn an_image_the_open_notification_center_or_the_drawn_toast_meets_is_left_out() 
         let mut paint_targets = list_paint_targets(&build_image_paints(&build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            viewer_chrome,
+            &viewer_chrome,
             screen_area,
             &Theme::default(),
             &KeymapHints::default(),
@@ -2057,7 +2059,7 @@ fn build_whole_frame_cell_snapshot(
         &build_frame_geometry(
             render_snapshot,
             &build_regions(),
-            viewer_chrome,
+            &viewer_chrome,
             build_screen_area(),
             &Theme::default(),
             &KeymapHints::default(),
@@ -2261,7 +2263,7 @@ fn a_peer_cursor_marker_outside_the_snapshot_area_changes_no_cell_of_it() {
         &build_frame_geometry(
             &render_snapshot,
             &build_regions(),
-            ViewerChrome::default(),
+            &ViewerChrome::default(),
             build_screen_area(),
             &Theme::default(),
             &KeymapHints::default(),

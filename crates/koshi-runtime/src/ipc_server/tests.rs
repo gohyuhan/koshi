@@ -1908,7 +1908,7 @@ fn read_frames_checking_image_releases(
                     })
                     .expect("the paint report is written");
             }
-            SessionFrame::ImageChunk(_) => {}
+            SessionFrame::ImageChunk(_) | SessionFrame::ViewerSocket(_) => {}
             SessionFrame::Event(session_event) if session_event == *end_event => {
                 return released_image_content_ids;
             }

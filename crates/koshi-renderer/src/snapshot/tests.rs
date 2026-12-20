@@ -23,7 +23,7 @@ fn build_client_chip_groups(
     crate::render::build_frame_geometry(
         render_snapshot,
         committed_regions,
-        viewer_chrome,
+        &viewer_chrome,
         ratatui::layout::Rect::new(0, 0, viewport_size.column_count, viewport_size.row_count),
         &crate::theme::Theme::default(),
         &KeymapHints::default(),
@@ -449,11 +449,11 @@ fn mouse_frame_from_snapshot_keeps_the_supplied_region_solve_and_viewer_chrome()
     };
 
     let client_chip_groups =
-        build_client_chip_groups(&render_snapshot, &committed_regions, viewer_chrome);
+        build_client_chip_groups(&render_snapshot, &committed_regions, viewer_chrome.clone());
     let mouse_frame = MouseFrame::from_snapshot(
         &render_snapshot,
         committed_regions.clone(),
-        viewer_chrome,
+        viewer_chrome.clone(),
         DrawnNotifications::default(),
         client_chip_groups,
     );
@@ -724,7 +724,7 @@ fn render_snapshot_frame_layout_borrows_the_frame_without_committed_regions() {
         ..ViewerChrome::default()
     };
 
-    let frame_layout = render_snapshot.build_frame_layout(viewer_chrome);
+    let frame_layout = render_snapshot.build_frame_layout(viewer_chrome.clone());
 
     assert_eq!(
         *frame_layout.session_snapshot,
@@ -734,7 +734,7 @@ fn render_snapshot_frame_layout_borrows_the_frame_without_committed_regions() {
         *frame_layout.client_snapshot,
         render_snapshot.client_snapshot
     );
-    assert_eq!(frame_layout.viewer_chrome, viewer_chrome);
+    assert_eq!(frame_layout.viewer_chrome.as_ref(), &viewer_chrome);
     assert_eq!(frame_layout.committed_regions, None);
 }
 
@@ -771,11 +771,11 @@ fn a_mouse_frame_layout_carries_the_regions_and_viewer_chrome_that_were_painted(
         ..ViewerChrome::default()
     };
     let client_chip_groups =
-        build_client_chip_groups(&render_snapshot, &committed_regions, viewer_chrome);
+        build_client_chip_groups(&render_snapshot, &committed_regions, viewer_chrome.clone());
     let mouse_frame = MouseFrame::from_snapshot(
         &render_snapshot,
         committed_regions.clone(),
-        viewer_chrome,
+        viewer_chrome.clone(),
         DrawnNotifications::default(),
         client_chip_groups,
     );
@@ -783,7 +783,7 @@ fn a_mouse_frame_layout_carries_the_regions_and_viewer_chrome_that_were_painted(
     let frame_layout = mouse_frame.build_frame_layout();
 
     assert_eq!(frame_layout.committed_regions, Some(&committed_regions));
-    assert_eq!(frame_layout.viewer_chrome, viewer_chrome);
+    assert_eq!(frame_layout.viewer_chrome.as_ref(), &viewer_chrome);
 }
 
 #[test]
@@ -804,7 +804,7 @@ fn tabline_inputs_borrow_session_client_and_viewer_fields() {
         ..ViewerChrome::default()
     };
 
-    let frame_layout = render_snapshot.build_frame_layout(viewer_chrome);
+    let frame_layout = render_snapshot.build_frame_layout(viewer_chrome.clone());
     let tabline_inputs = frame_layout.get_tabline_inputs();
 
     assert_eq!(tabline_inputs.session_name, "sess");

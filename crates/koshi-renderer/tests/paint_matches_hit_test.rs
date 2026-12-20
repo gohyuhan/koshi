@@ -312,7 +312,7 @@ fn paint_render_snapshot_with_notifications(
         &build_frame_geometry(
             render_snapshot,
             committed_regions,
-            viewer_chrome,
+            &viewer_chrome,
             viewport_area,
             &Theme::default(),
             &KeymapHints::default(),
@@ -379,7 +379,7 @@ fn every_cell_classifies_as_what_was_painted() {
                 row: row_index,
             };
             let painted_cell = &screen_buffer[(column_index, row_index)];
-            match resolve_hit_region(frame_layout, screen_point) {
+            match resolve_hit_region(frame_layout.clone(), screen_point) {
                 HitRegion::Tabline
                 | HitRegion::Tab { .. }
                 | HitRegion::TablineScrollLeft
@@ -401,7 +401,7 @@ fn every_cell_classifies_as_what_was_painted() {
                     );
                 }
                 HitRegion::PaneContent { pane_id } => {
-                    let content_rect = find_pane_content_rect(frame_layout, pane_id)
+                    let content_rect = find_pane_content_rect(frame_layout.clone(), pane_id)
                         .unwrap_or_else(|| panic!("pane {pane_id:?} has no content rect"));
                     assert!(
                         content_rect.is_point_inside(screen_point),
@@ -422,7 +422,7 @@ fn every_cell_classifies_as_what_was_painted() {
                     content_cell_count += 1;
                 }
                 HitRegion::PaneBorder { pane_id, .. } => {
-                    let content_rect = find_pane_content_rect(frame_layout, pane_id)
+                    let content_rect = find_pane_content_rect(frame_layout.clone(), pane_id)
                         .unwrap_or_else(|| panic!("pane {pane_id:?} has no content rect"));
                     assert!(
                         !content_rect.is_point_inside(screen_point),
@@ -436,7 +436,7 @@ fn every_cell_classifies_as_what_was_painted() {
                     border_cell_count += 1;
                 }
                 HitRegion::PlacementHandle { pane_id } => {
-                    let content_rect = find_pane_content_rect(frame_layout, pane_id)
+                    let content_rect = find_pane_content_rect(frame_layout.clone(), pane_id)
                         .unwrap_or_else(|| panic!("pane {pane_id:?} has no content rect"));
                     assert!(
                         !content_rect.is_point_inside(screen_point),
@@ -574,7 +574,7 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
         &build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            viewer_chrome,
+            &viewer_chrome,
             viewport_area,
             &Theme::default(),
             &KeymapHints::default(),
@@ -616,7 +616,7 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
                 column: column_index,
                 row: row_index,
             };
-            let hit_region = resolve_hit_region(frame_layout, screen_point);
+            let hit_region = resolve_hit_region(frame_layout.clone(), screen_point);
             if close_button_rect.is_point_inside(screen_point) {
                 assert_eq!(hit_region, HitRegion::KeybindingHintPopupClose);
                 assert_eq!(screen_buffer[(column_index, row_index)].symbol(), "✕");
@@ -668,7 +668,7 @@ fn every_file_upload_card_cell_classifies_as_what_was_painted() {
         &build_frame_geometry(
             &render_snapshot,
             &committed_regions,
-            viewer_chrome,
+            &viewer_chrome,
             viewport_area,
             &Theme::default(),
             &KeymapHints::default(),
@@ -712,7 +712,7 @@ fn every_file_upload_card_cell_classifies_as_what_was_painted() {
                 column: column_index,
                 row: row_index,
             };
-            let hit_region = resolve_hit_region(frame_layout, screen_point);
+            let hit_region = resolve_hit_region(frame_layout.clone(), screen_point);
             if let Some((card_button, button_rect)) = card_layout
                 .button_rects
                 .iter()
@@ -768,7 +768,8 @@ fn a_shown_tiled_handle_paints_and_hits_the_three_cells_before_the_title() {
         ..ViewerChrome::default()
     };
     let committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0);
-    let screen_buffer = paint_render_snapshot(&render_snapshot, &committed_regions, viewer_chrome);
+    let screen_buffer =
+        paint_render_snapshot(&render_snapshot, &committed_regions, viewer_chrome.clone());
     let mouse_frame = MouseFrame::from_snapshot(
         &render_snapshot,
         committed_regions,
@@ -779,14 +780,14 @@ fn a_shown_tiled_handle_paints_and_hits_the_three_cells_before_the_title() {
     let frame_layout = mouse_frame.build_frame_layout();
     // The left pane's 25x10 box starts at screen (5, 2).
     assert_eq!(
-        find_pane_content_rect(frame_layout, left_pane_id),
+        find_pane_content_rect(frame_layout.clone(), left_pane_id),
         Some(build_cell_rect(6, 3, 23, 8))
     );
 
     let top_row_hit_regions: Vec<HitRegion> = (5..30)
         .map(|column_index| {
             resolve_hit_region(
-                frame_layout,
+                frame_layout.clone(),
                 Point {
                     column: column_index,
                     row: 2,
@@ -860,7 +861,7 @@ fn every_floating_pane_cell_classifies_as_what_was_painted() {
         koshi_renderer::PaintedClientChipGroups::default(),
     );
     let frame_layout = mouse_frame.build_frame_layout();
-    let floating_content_rect = find_pane_content_rect(frame_layout, floating_slot_pane_id)
+    let floating_content_rect = find_pane_content_rect(frame_layout.clone(), floating_slot_pane_id)
         .unwrap_or_else(|| panic!("the floating pane has no content rect"));
     assert_eq!(floating_content_rect, build_cell_rect(2, 3, 22, 5));
 
@@ -873,7 +874,7 @@ fn every_floating_pane_cell_classifies_as_what_was_painted() {
             };
             let painted_symbol = screen_buffer[(column_index, row_index)].symbol();
             let (region_index, pane_id, painted_symbols): (usize, PaneId, &[&str]) =
-                match resolve_hit_region(frame_layout, screen_point) {
+                match resolve_hit_region(frame_layout.clone(), screen_point) {
                     HitRegion::PaneContent { pane_id } => {
                         assert!(
                             floating_content_rect.is_point_inside(screen_point),
@@ -969,7 +970,8 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
     };
     render_snapshot.client_snapshot.viewport_size = tray_viewport_size;
     let committed_regions = CommittedRegions::build_core(tray_viewport_size, 0);
-    let screen_buffer = paint_render_snapshot(&render_snapshot, &committed_regions, viewer_chrome);
+    let screen_buffer =
+        paint_render_snapshot(&render_snapshot, &committed_regions, viewer_chrome.clone());
     let mouse_frame = MouseFrame::from_snapshot(
         &render_snapshot,
         committed_regions,
@@ -986,7 +988,7 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
     for column_index in 51..54 {
         assert_eq!(
             resolve_hit_region(
-                frame_layout,
+                frame_layout.clone(),
                 Point {
                     column: column_index,
                     row: 0
@@ -1054,7 +1056,7 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
                 HitRegion::FloatingPaneTray
             };
             assert_eq!(
-                resolve_hit_region(frame_layout, screen_point),
+                resolve_hit_region(frame_layout.clone(), screen_point),
                 expected_hit_region,
                 "({column_index}, {row_index})"
             );
@@ -1106,7 +1108,7 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
     let screen_buffer = paint_render_snapshot_with_notifications(
         &render_snapshot,
         &committed_regions,
-        viewer_chrome,
+        viewer_chrome.clone(),
         NotificationView {
             center_entries: &center_entries,
             dropped_entry_count: 0,
@@ -1134,7 +1136,7 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
     for column_index in 38..42 {
         assert_eq!(
             resolve_hit_region(
-                frame_layout,
+                frame_layout.clone(),
                 Point {
                     column: column_index,
                     row: 0
@@ -1184,7 +1186,7 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
                 HitRegion::NotificationCenter
             };
             assert_eq!(
-                resolve_hit_region(frame_layout, screen_point),
+                resolve_hit_region(frame_layout.clone(), screen_point),
                 expected_hit_region,
                 "({column_index}, {row_index})"
             );
@@ -1212,7 +1214,7 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
                 column: column_index,
                 row: row_index,
             };
-            let hit_region = resolve_hit_region(frame_layout, screen_point);
+            let hit_region = resolve_hit_region(frame_layout.clone(), screen_point);
             if toast_close_rect.is_point_inside(screen_point) {
                 assert_eq!(
                     hit_region,
@@ -1262,7 +1264,8 @@ fn a_move_draft_past_the_pane_area_paints_and_hits_inside_the_pane_area() {
         ..ViewerChrome::default()
     };
     let committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0);
-    let screen_buffer = paint_render_snapshot(&render_snapshot, &committed_regions, viewer_chrome);
+    let screen_buffer =
+        paint_render_snapshot(&render_snapshot, &committed_regions, viewer_chrome.clone());
     let mouse_frame = MouseFrame::from_snapshot(
         &render_snapshot,
         committed_regions,
@@ -1275,7 +1278,7 @@ fn a_move_draft_past_the_pane_area_paints_and_hits_inside_the_pane_area() {
     // The 24x8 pane in the 60x12 pane area, which starts at screen row 1,
     // draws with its top-left cell at pane-area (36, 4), its strip on screen
     // row 5 and its pane box below it.
-    let floating_content_rect = find_pane_content_rect(frame_layout, floating_slot_pane_id)
+    let floating_content_rect = find_pane_content_rect(frame_layout.clone(), floating_slot_pane_id)
         .unwrap_or_else(|| panic!("the floating pane has no content rect"));
     assert_eq!(floating_content_rect, build_cell_rect(37, 7, 22, 5));
     for row_index in 7..12 {
@@ -1285,7 +1288,7 @@ fn a_move_draft_past_the_pane_area_paints_and_hits_inside_the_pane_area() {
                 row: row_index,
             };
             assert_eq!(
-                resolve_hit_region(frame_layout, screen_point),
+                resolve_hit_region(frame_layout.clone(), screen_point),
                 HitRegion::PaneContent {
                     pane_id: floating_slot_pane_id
                 },
@@ -1323,7 +1326,7 @@ fn a_tab_ribbon_spells_the_tab_it_hits() {
         let tab_column_indexes: Vec<u16> = (0..TEST_VIEWPORT_SIZE.column_count)
             .filter(|&column_index| {
                 resolve_hit_region(
-                    frame_layout,
+                    frame_layout.clone(),
                     Point {
                         column: column_index,
                         row: 0,
@@ -1398,7 +1401,7 @@ fn every_client_chip_cell_hits_the_tabline_and_a_click_on_tab_3_hits_tab_3() {
     for column_index in chip_column_indexes {
         assert_eq!(
             resolve_hit_region(
-                frame_layout,
+                frame_layout.clone(),
                 Point {
                     column: column_index,
                     row: 0,
@@ -1414,8 +1417,11 @@ fn every_client_chip_cell_hits_the_tabline_and_a_click_on_tab_3_hits_tab_3() {
         ..ViewerChrome::default()
     };
     let committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0);
-    let peeking_screen_buffer =
-        paint_render_snapshot(&render_snapshot, &committed_regions, peeking_viewer_chrome);
+    let peeking_screen_buffer = paint_render_snapshot(
+        &render_snapshot,
+        &committed_regions,
+        peeking_viewer_chrome.clone(),
+    );
     let peeking_mouse_frame = MouseFrame::from_snapshot(
         &render_snapshot,
         committed_regions,
@@ -1466,7 +1472,7 @@ fn the_cursor_lands_in_the_focused_pane_content() {
     let cursor_position = get_cursor_position(&build_frame_geometry(
         &render_snapshot,
         &committed_regions,
-        ViewerChrome::default(),
+        &ViewerChrome::default(),
         build_viewport_area(TEST_VIEWPORT_SIZE),
         &Theme::default(),
         &KeymapHints::default(),
@@ -1481,8 +1487,8 @@ fn the_cursor_lands_in_the_focused_pane_content() {
     );
     let frame_layout = mouse_frame.build_frame_layout();
 
-    let content_rect =
-        find_pane_content_rect(frame_layout, left_pane_id).expect("the focused pane is drawn");
+    let content_rect = find_pane_content_rect(frame_layout.clone(), left_pane_id)
+        .expect("the focused pane is drawn");
     let cursor_point = Point {
         column: cursor_position.x,
         row: cursor_position.y,
