@@ -1821,9 +1821,10 @@ fn a_client_that_takes_back_a_view_showing_a_floating_pane_sizes_its_panes_again
         })
     );
 
+    runtime.record_pane_operator(bob_attachment.client_id, zsh_pane_id);
     // bob dials again with his token: his record goes, and the new client
     // takes back his view.
-    let _ = runtime
+    let taken_over_attachment = runtime
         .handle_ipc_attach(
             None,
             Some(bob_attachment.resume_token),
@@ -1843,6 +1844,11 @@ fn a_client_that_takes_back_a_view_showing_a_floating_pane_sizes_its_panes_again
             false,
         )
         .expect("the session takes bob back");
+    assert_eq!(
+        runtime.last_operator_client_id_by_pane_id.get(&zsh_pane_id),
+        Some(&taken_over_attachment.client_id),
+        "the new client takes bob's operator entry with his view"
+    );
 
     assert_eq!(
         get_last_pty_size(&fake_pty_backend, zsh_pane_id),
@@ -10067,6 +10073,13 @@ fn close_pane_clears_only_the_gone_panes_view_state() {
         );
     }
 
+    runtime
+        .last_operator_client_id_by_pane_id
+        .insert(split_pane_id, client_id);
+    runtime
+        .last_operator_client_id_by_pane_id
+        .insert(root_pane_id, client_id);
+
     // Close the focused (split) pane.
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
@@ -10093,6 +10106,18 @@ fn close_pane_clears_only_the_gone_panes_view_state() {
     assert!(!client_after_close.is_view_held(split_pane_id));
     assert_eq!(client_after_close.get_scroll_offset(root_pane_id), 3);
     assert!(client_after_close.is_view_held(root_pane_id));
+    assert_eq!(
+        runtime
+            .last_operator_client_id_by_pane_id
+            .get(&split_pane_id),
+        None
+    );
+    assert_eq!(
+        runtime
+            .last_operator_client_id_by_pane_id
+            .get(&root_pane_id),
+        Some(&client_id)
+    );
 }
 
 #[test]

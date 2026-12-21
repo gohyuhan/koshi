@@ -684,9 +684,9 @@ impl Server {
                 copied_bytes,
                 response_sender,
             } => {
-                let is_routed =
+                let is_copy_taken_by_terminal =
                     self.route_clipboard_tool_copy(pane_id, &clipboard_targets, &copied_bytes);
-                let _ = response_sender.send(!is_routed);
+                let _ = response_sender.send(is_copy_taken_by_terminal);
             }
             RuntimeEvent::DropUnclaimedClients {
                 grace_window_id,

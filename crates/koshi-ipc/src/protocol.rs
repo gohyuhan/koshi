@@ -761,8 +761,8 @@ pub enum IpcRequestKind {
     /// [`IpcResult::ClipboardCopyPartTaken`] while every byte it holds stays
     /// within `max-copy-bytes`. A part that takes the held bytes past
     /// `max-copy-bytes`, or a session with `pane-clipboard-writes` off, gets
-    /// [`IpcResult::ClipboardCopyRouted`] with `should_run_clipboard_tool`
-    /// set to `true`, and the session drops every byte it held.
+    /// [`IpcResult::ClipboardCopyRouted`] with `is_copy_taken_by_terminal`
+    /// `false`, and the session drops every byte it held.
     ///
     /// The session refuses it with [`IpcErrorCode::RequestFailed`] on a
     /// connection from another machine or from another user of this machine.
@@ -780,17 +780,22 @@ pub enum IpcRequestKind {
     ///
     /// It travels inside a [`Prepare`](Self::Prepare), and the
     /// [`Commit`](Self::Commit) that runs it is answered with
-    /// [`IpcResult::ClipboardCopyRouted`]. Each client on
-    /// another machine that focuses `pane_id` takes the copy as an `OSC 52`
-    /// host write. `should_run_clipboard_tool` is `false` when only such
-    /// clients focus the pane and each one took the copy, and `true` in every
-    /// other case: no client focuses the pane, a client on this machine
-    /// focuses it, a client on another machine did not take the copy, such as
-    /// one whose connection's writing thread has ended,
-    /// `pane-clipboard-writes` is off, the session holds no such pane, or the
-    /// copy passes `max-copy-bytes`. A client whose link dropped takes the
-    /// copy until the session notices the drop, and its terminal does not get
-    /// the copy.
+    /// [`IpcResult::ClipboardCopyRouted`]. The copy goes to the pane's
+    /// operator, or, with no operator, to the one client attached to the
+    /// pane's session when the session holds exactly one. A recipient on
+    /// another machine takes the copy as an `OSC 52` host write. A recipient
+    /// on this machine takes the copy through the real clipboard tool that
+    /// the stand-in runs. The operator is the client whose key, pasted text,
+    /// mouse button press, or key-binding write last reached the pane.
+    /// `is_copy_taken_by_terminal` is `true` when a recipient on another
+    /// machine took the host write, and `false` in every other case:
+    /// `pane-clipboard-writes` is off, the copy passes `max-copy-bytes`, the
+    /// session holds no such pane, the operator is no longer a client of the
+    /// session, the pane has no operator and zero or several attached
+    /// clients, the recipient is on this machine, or the recipient has no
+    /// subscriber or its waiting host writes refuse the copy. A client whose
+    /// link dropped takes the copy until the session notices the drop, and
+    /// its terminal does not get the copy.
     ///
     /// The session refuses it with [`IpcErrorCode::RequestFailed`] on a
     /// connection from another machine or from another user of this machine.
@@ -953,14 +958,14 @@ pub enum IpcRequestKind {
     /// nothing is held.
     ///
     /// The session answers [`IpcResult::Prepared`] once its dispatcher has
-    /// answered for the request. A `ClipboardCopy` that no client on another
-    /// machine would take is answered at once with
+    /// answered for the request. A `ClipboardCopy` whose host write no
+    /// terminal takes is answered at once with
     /// [`IpcResult::ClipboardCopyRouted`] carrying
-    /// `should_run_clipboard_tool` `true`, and nothing is held: copies are not
-    /// allowed, the copy passes `max-copy-bytes`, or no client on another
-    /// machine focuses the pane. A `ClipboardCopy` from another machine or
-    /// from another user of this machine is refused as it is without
-    /// `Prepare`.
+    /// `is_copy_taken_by_terminal` `false`, and nothing is held: copies are
+    /// not allowed, the copy passes `max-copy-bytes`, the recipient is on this
+    /// machine, or the pane has no client that takes the copy. A
+    /// `ClipboardCopy` from another machine or from another user of this
+    /// machine is refused as it is without `Prepare`.
     ///
     /// The session drops the held request, and every clipboard part the
     /// connection holds, when the connection ends and when the next request
@@ -1450,10 +1455,11 @@ pub enum IpcResult {
     /// [`IpcRequestKind::ClipboardCopyPart`] the session does not take: the
     /// copy is over, and the session holds none of its bytes.
     ClipboardCopyRouted {
-        /// `true` tells the caller to run the real clipboard tool with every
-        /// byte of the copy. `false` means every client that focuses the pane
-        /// is on another machine, and each one took the copy.
-        should_run_clipboard_tool: bool,
+        /// `true` when the recipient on another machine took the copy as an
+        /// `OSC 52` host write. `false` in every other case, including a
+        /// recipient on this machine, writes that are off and a copy past
+        /// `max-copy-bytes`.
+        is_copy_taken_by_terminal: bool,
     },
     /// Answers [`IpcRequestKind::Prepare`]: the session holds the request, and
     /// runs it when [`IpcRequestKind::Commit`] arrives.

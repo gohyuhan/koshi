@@ -1022,7 +1022,7 @@ fn run_accept_loop(
 ///    and [`RuntimeEvent::IpcPrepare`] for the others. The connection then
 ///    holds the request and answers `Prepared`. A `ClipboardCopy` that the
 ///    dispatcher says no client would take is answered `ClipboardCopyRouted`
-///    with `should_run_clipboard_tool` set to `true`, the connection drops
+///    with `is_copy_taken_by_terminal` `false`, the connection drops
 ///    every byte it holds, and nothing is held.
 /// 2. A `Commit` runs the held request as this function runs that kind below,
 ///    and its answer goes out under the `Commit`'s request id.
@@ -1051,8 +1051,8 @@ fn run_accept_loop(
 ///    ([`Server::can_take_clipboard_tool_copy`](crate::server::Server::can_take_clipboard_tool_copy)).
 ///    If yes, the connection holds the part and answers
 ///    `ClipboardCopyPartTaken`. If no, the connection drops every byte it
-///    holds and answers `ClipboardCopyRouted` with `should_run_clipboard_tool`
-///    set to `true`.
+///    holds and answers `ClipboardCopyRouted` with
+///    `is_copy_taken_by_terminal` `false`.
 /// 2. A committed `ClipboardCopy` hands the dispatcher the held bytes, then
 ///    its own bytes, as one copy
 ///    ([`Server::route_clipboard_tool_copy`](crate::server::Server::route_clipboard_tool_copy)),
@@ -1272,7 +1272,7 @@ fn serve_connection(
                     } else {
                         held_copy_bytes = Vec::new();
                         IpcResult::ClipboardCopyRouted {
-                            should_run_clipboard_tool: true,
+                            is_copy_taken_by_terminal: false,
                         }
                     };
                     IpcResponse {
@@ -1992,7 +1992,7 @@ fn serve_connection(
                 } else {
                     held_copy_bytes = Vec::new();
                     IpcResult::ClipboardCopyRouted {
-                        should_run_clipboard_tool: true,
+                        is_copy_taken_by_terminal: false,
                     }
                 };
                 IpcResponse {
@@ -2101,13 +2101,13 @@ fn serve_connection(
                 );
                 // No dispatcher left, or a refusal while the session restarts:
                 // the connection ends.
-                let Some(should_run_clipboard_tool) = dispatch_response else {
+                let Some(is_copy_taken_by_terminal) = dispatch_response else {
                     return;
                 };
                 IpcResponse {
                     request_id,
                     answer_result: IpcResult::ClipboardCopyRouted {
-                        should_run_clipboard_tool,
+                        is_copy_taken_by_terminal,
                     },
                 }
             }

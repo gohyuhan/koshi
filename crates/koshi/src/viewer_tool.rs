@@ -19,26 +19,35 @@
 //! - A copy of text goes to the pane's session part by part, as standard
 //!   input is read
 //!   ([`open_clipboard_copy_exchange`](koshi_link::ipc_client::open_clipboard_copy_exchange)).
-//!   Each client on another machine that focuses the pane takes the copy as an
-//!   `OSC 52` host write. When the session answers that the real tool runs,
-//!   the real tool runs with the same arguments and the same input, and the
-//!   stand-in exits with the real tool's exit code. The stand-in holds every
-//!   byte it read for the real tool: at most `max-copy-bytes` plus one part
-//!   and one byte while the session takes the parts. The bytes of a copy pick
-//!   no type: `pbcopy` input that starts with `{\rtf`, which the real `pbcopy`
-//!   keeps as rich text, goes to the session as its RTF source.
+//!   The copy goes to the pane's operator, or, with no operator, to the one
+//!   client attached to its session when the session holds exactly one. A
+//!   recipient on another machine gets the copy as an `OSC 52` host write. A
+//!   recipient on this machine gets it through the real tool. The stand-in
+//!   runs the real tool with the same arguments and the same input whenever
+//!   one exists. When a terminal on another machine took the copy, the
+//!   stand-in hides the real tool's error text and exits with code 0.
+//!   Otherwise the stand-in exits with the real tool's exit code. The stand-in
+//!   holds every byte it read for the real tool: at
+//!   most `max-copy-bytes` plus one part and one byte while the session takes
+//!   the parts. The bytes of a copy pick no type: `pbcopy` input that starts
+//!   with `{\rtf`, which the real `pbcopy` keeps as rich text, goes to the
+//!   session as its RTF source.
 //! - Every other call runs the real tool in place of the stand-in, with
 //!   standard input untouched: a read such as `xclip -o`, a clear, a copy
 //!   whose arguments name another type than plain text, such as
 //!   `xclip -target image/png`, and every argument the stand-in does not
 //!   read.
 //!
-//! The real tool is the one [`find_real_viewer_tool`](koshi_host::viewer_tools::find_real_viewer_tool) finds on `PATH`. A
-//! stand-in that finds none exits with code 127.
+//! The real tool of a copy runs whenever one exists. When a terminal on
+//! another machine took the copy, the stand-in hides the real tool's error
+//! text and exits with code 0. Otherwise the stand-in exits with the real
+//! tool's exit code. When no real tool exists and a terminal on another
+//! machine took the copy, the stand-in exits with code 0.
 //!
-//! Example: `printf hi | xclip -selection clipboard` in a pane that only a
-//! client on another machine focuses puts `hi` on that client's clipboard,
-//! and the real `xclip` does not run.
+//! Example: `printf hi | xclip -selection clipboard` in a pane whose operator
+//! is a terminal on another machine puts `hi` on that terminal's clipboard
+//! and runs the real `xclip`. The stand-in exits with code 0 and hides the
+//! real `xclip`'s error text.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Read, StdinLock, Write};
@@ -169,25 +178,27 @@ pub fn run_viewer_tool(tool_name: &str) -> ExitCode {
 ///    standard input untouched.
 /// 3. A copy goes to the session that the pane's `KOSHI_*` variables name,
 ///    part by part: standard input as it is read, in parts of up to
-///    [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`] bytes, or the argument text. The
-///    real tool runs with the copy when the copy is not UTF-8, when the
-///    variables are missing or broken, when the runtime directory is unknown,
-///    when asking the session fails, and when the session answers so. When
-///    the session took the whole copy and gave no answer, the stand-in prints
-///    that failure and exits with code 1, and the real tool does not run.
-///    Otherwise the stand-in exits with code 0.
+///    [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`] bytes, or the argument text.
+///    When the session did not take the whole copy, the stand-in runs the
+///    real tool when one exists and exits with its exit code. When a terminal
+///    on another machine took the whole copy, the stand-in runs the real tool
+///    when one exists, hides its error text, and exits with code 0. When the
+///    session took the whole copy and gave no answer, the stand-in prints that
+///    failure and exits with code 1, and the real tool does not run.
 /// 4. The real tool of a copy of standard input reads every byte the stand-in
 ///    read, before any newline was trimmed, then the rest of standard input.
 ///    The stand-in exits with the real tool's exit code, or with 128 plus the
 ///    number of the signal that ended it. The real tool of a copy of argument
-///    text runs in place of this process.
+///    text runs in place of this process unless a terminal on another machine
+///    took the copy; then the stand-in waits for it and exits with code 0.
 /// 5. A failed read of standard input prints the failure and exits with
 ///    code 1, also after the real tool ran.
 ///
 /// The real tool is the first `tool_name` that [`find_real_viewer_tool`]
-/// finds on this process's `PATH`. When it finds none, the stand-in prints a
-/// message and exits with code 127. A real tool that does not start prints
-/// the failure, and the stand-in exits with code 126.
+/// finds on this process's `PATH`. When it finds none and no terminal on
+/// another machine took the copy, the stand-in prints a message and exits with
+/// code 127. A real tool that does not start prints the failure, and the
+/// stand-in exits with code 126.
 #[must_use]
 pub fn run_clipboard_tool(tool_name: &str) -> ExitCode {
     let mut invocation_arguments = std::env::args_os();
@@ -213,24 +224,21 @@ pub fn run_clipboard_tool(tool_name: &str) -> ExitCode {
         copy_source,
     } = clipboard_tool_call
     else {
-        return run_real_clipboard_tool(tool_name, &invoked_name, &tool_arguments, None);
+        return run_real_clipboard_tool(tool_name, &invoked_name, &tool_arguments, None, false);
     };
     match copy_source {
         CopySource::ArgumentText(argument_text) => {
             let mut copy_input = CopyInput::from_input_reader(argument_text.as_bytes(), false);
             match route_copy_input(&mut copy_input, clipboard_targets) {
-                Ok(CopyRouting::Routed) => {}
+                Ok(CopyRouting::TookByTerminal) => {
+                    run_real_clipboard_tool(tool_name, &invoked_name, &tool_arguments, None, true)
+                }
+                Ok(CopyRouting::NotTakenByTerminal) | Err(_) => {
+                    run_real_clipboard_tool(tool_name, &invoked_name, &tool_arguments, None, false)
+                }
                 Ok(CopyRouting::Unanswered(unanswered_error)) => {
                     eprintln!("koshi: {tool_name}: {unanswered_error}");
-                    return ExitCode::FAILURE;
-                }
-                Ok(CopyRouting::RunsRealTool) | Err(_) => {
-                    return run_real_clipboard_tool(
-                        tool_name,
-                        &invoked_name,
-                        &tool_arguments,
-                        None,
-                    );
+                    ExitCode::FAILURE
                 }
             }
         }
@@ -239,28 +247,35 @@ pub fn run_clipboard_tool(tool_name: &str) -> ExitCode {
         } => {
             let mut copy_input =
                 CopyInput::from_input_reader(std::io::stdin().lock(), should_trim_last_newline);
-            match route_copy_input(&mut copy_input, clipboard_targets) {
-                Ok(CopyRouting::Routed) => {}
-                Ok(CopyRouting::RunsRealTool) => {
-                    return run_real_clipboard_tool(
-                        tool_name,
-                        &invoked_name,
-                        &tool_arguments,
-                        Some(copy_input),
-                    );
-                }
-                Ok(CopyRouting::Unanswered(unanswered_error)) => {
-                    eprintln!("koshi: {tool_name}: {unanswered_error}");
-                    return ExitCode::FAILURE;
-                }
+            let copy_routing = match route_copy_input(&mut copy_input, clipboard_targets) {
+                Ok(copy_routing) => copy_routing,
                 Err(read_error) => {
                     eprintln!("koshi: {tool_name}: reading standard input failed: {read_error}");
                     return ExitCode::FAILURE;
                 }
+            };
+            match copy_routing {
+                CopyRouting::TookByTerminal => run_real_clipboard_tool(
+                    tool_name,
+                    &invoked_name,
+                    &tool_arguments,
+                    Some(copy_input),
+                    true,
+                ),
+                CopyRouting::NotTakenByTerminal => run_real_clipboard_tool(
+                    tool_name,
+                    &invoked_name,
+                    &tool_arguments,
+                    Some(copy_input),
+                    false,
+                ),
+                CopyRouting::Unanswered(unanswered_error) => {
+                    eprintln!("koshi: {tool_name}: {unanswered_error}");
+                    ExitCode::FAILURE
+                }
             }
         }
     }
-    ExitCode::SUCCESS
 }
 
 /// The bytes of a copy, read from `input_reader` part by part
@@ -697,14 +712,15 @@ fn is_plain_text_type(content_type: &str) -> bool {
 /// What became of a copy that [`route_copy_input`] handed to the session.
 #[derive(Debug)]
 enum CopyRouting {
-    /// Each client that focuses the pane is on another machine and took the
-    /// copy. The real tool does not run.
-    Routed,
-    /// The session holds no part of the copy. The real tool runs.
-    RunsRealTool,
+    /// A terminal on another machine took the copy. The stand-in runs the real
+    /// tool when one exists, hides its error text, and exits with code 0.
+    TookByTerminal,
+    /// No terminal on another machine took the copy. The stand-in runs the
+    /// real tool and exits with its exit code and error text.
+    NotTakenByTerminal,
     /// The session took the whole copy and gave no answer:
     /// [`CliError::CommittedRequestUnanswered`]. The copy may reach the
-    /// clients. The real tool does not run.
+    /// terminal. The real tool does not run.
     Unanswered(CliError),
 }
 
@@ -712,7 +728,7 @@ enum CopyRouting {
 /// session of the pane that the `KOSHI_*` variables name, and hand back what
 /// became of it ([`CopyRouting`]).
 ///
-/// [`CopyRouting::RunsRealTool`] at once when the `KOSHI_*` variables of a
+/// [`CopyRouting::NotTakenByTerminal`] at once when the `KOSHI_*` variables of a
 /// pane are missing or broken ([`InSessionContext::from_env`]), or the runtime
 /// directory is unknown. Nothing is read. Otherwise the copy goes as
 /// [`route_copy_input_to_session`] states.
@@ -724,10 +740,10 @@ fn route_copy_input(
     clipboard_targets: &str,
 ) -> std::io::Result<CopyRouting> {
     let Ok(Some(in_session_context)) = InSessionContext::from_env() else {
-        return Ok(CopyRouting::RunsRealTool);
+        return Ok(CopyRouting::NotTakenByTerminal);
     };
     let Some(runtime_directory) = koshi_paths::resolve_runtime_directory() else {
-        return Ok(CopyRouting::RunsRealTool);
+        return Ok(CopyRouting::NotTakenByTerminal);
     };
     route_copy_input_to_session(
         copy_input,
@@ -754,10 +770,10 @@ fn route_copy_input(
 ///    Once per copy, the parts go out again from the first one
 ///    ([`CopyInput::rewind_copy_parts`]), over an exchange opened again as
 ///    step 1 opens it.
-/// 3. [`CopyRouting::RunsRealTool`] when the bytes read are not UTF-8, when
-///    asking the session fails before it took the whole copy, and when the
-///    session answers that the real tool runs. The exchange closes, and the
-///    session drops every part it holds.
+/// 3. [`CopyRouting::NotTakenByTerminal`] when the bytes read are not UTF-8,
+///    when asking the session fails before it took the whole copy, and when
+///    the session answers that no terminal on another machine took the copy.
+///    The exchange closes, and the session drops every part it holds.
 /// 4. [`CopyRouting::Unanswered`] when the session took the whole copy and
 ///    its answer did not come ([`classify_copy_failure`]).
 ///
@@ -773,7 +789,7 @@ fn route_copy_input_to_session(
     let mut has_reopened_after_restart = false;
     'copy_exchange: loop {
         let Some((first_copy_part, is_last_part)) = copy_input.read_next_copy_part()? else {
-            return Ok(CopyRouting::RunsRealTool);
+            return Ok(CopyRouting::NotTakenByTerminal);
         };
         let (mut copy_exchange, mut copy_answer) = match open_clipboard_copy_exchange(
             runtime_directory,
@@ -788,7 +804,7 @@ fn route_copy_input_to_session(
         };
         while copy_answer == ClipboardCopyAnswer::PartTaken {
             let Some((copy_part, is_last_part)) = copy_input.read_next_copy_part()? else {
-                return Ok(CopyRouting::RunsRealTool);
+                return Ok(CopyRouting::NotTakenByTerminal);
             };
             copy_answer = match copy_exchange.send_copy_part(copy_part, is_last_part) {
                 Ok(next_copy_answer) => next_copy_answer,
@@ -807,24 +823,27 @@ fn route_copy_input_to_session(
                 Err(copy_error) => return Ok(classify_copy_failure(copy_error)),
             };
         }
-        if copy_answer
-            == (ClipboardCopyAnswer::Routed {
-                should_run_clipboard_tool: false,
-            })
-        {
-            return Ok(CopyRouting::Routed);
-        }
-        return Ok(CopyRouting::RunsRealTool);
+        return Ok(match copy_answer {
+            ClipboardCopyAnswer::Routed {
+                is_copy_taken_by_terminal: true,
+            } => CopyRouting::TookByTerminal,
+            ClipboardCopyAnswer::Routed {
+                is_copy_taken_by_terminal: false,
+            } => CopyRouting::NotTakenByTerminal,
+            ClipboardCopyAnswer::PartTaken => {
+                unreachable!("the part loop ends on a routed answer")
+            }
+        });
     }
 }
 
 /// What a failed clipboard copy exchange leaves: [`CopyRouting::Unanswered`]
 /// for [`CliError::CommittedRequestUnanswered`], and
-/// [`CopyRouting::RunsRealTool`] for every other failure.
+/// [`CopyRouting::NotTakenByTerminal`] for every other failure.
 fn classify_copy_failure(copy_error: CliError) -> CopyRouting {
     match copy_error {
         CliError::CommittedRequestUnanswered { .. } => CopyRouting::Unanswered(copy_error),
-        _ => CopyRouting::RunsRealTool,
+        _ => CopyRouting::NotTakenByTerminal,
     }
 }
 
@@ -839,25 +858,52 @@ fn classify_copy_failure(copy_error: CliError) -> CopyRouting {
 ///   the failure and gives 1 once the real tool ended.
 /// - With `None`, the real tool replaces this process, with standard input
 ///   untouched.
+/// - With `is_copy_taken_by_terminal`, the real tool runs with its error text
+///   hidden, and the stand-in waits for it and gives 0. When no real tool is
+///   found, the stand-in gives 0 without printing a message.
 ///
 /// No real tool found prints a message and gives
-/// [`MISSING_CLIPBOARD_TOOL_EXIT_CODE`]. A real tool that does not start
-/// prints the failure and gives [`UNSTARTABLE_CLIPBOARD_TOOL_EXIT_CODE`]. A
-/// failed wait prints the failure and gives 1.
+/// [`MISSING_CLIPBOARD_TOOL_EXIT_CODE`] unless `is_copy_taken_by_terminal`. A
+/// real tool that does not start prints the failure and gives
+/// [`UNSTARTABLE_CLIPBOARD_TOOL_EXIT_CODE`], unless `is_copy_taken_by_terminal`.
+/// A failed wait prints the failure and gives 1, unless
+/// `is_copy_taken_by_terminal`.
 fn run_real_clipboard_tool(
     tool_name: &str,
     invoked_name: &OsStr,
     tool_arguments: &[OsString],
     copy_input: Option<CopyInput<StdinLock<'static>>>,
+    is_copy_taken_by_terminal: bool,
 ) -> ExitCode {
     let Some(real_tool_path) =
         find_real_viewer_tool(tool_name, std::env::var_os("PATH").as_deref())
     else {
+        if is_copy_taken_by_terminal {
+            return ExitCode::SUCCESS;
+        }
         eprintln!("koshi: no {tool_name} found on PATH outside koshi's stand-in folder");
         return ExitCode::from(MISSING_CLIPBOARD_TOOL_EXIT_CODE);
     };
     let mut real_tool_command = Command::new(&real_tool_path);
     real_tool_command.arg0(invoked_name).args(tool_arguments);
+    if is_copy_taken_by_terminal {
+        real_tool_command.stderr(Stdio::null());
+        if copy_input.is_none() {
+            let _ = real_tool_command
+                .spawn()
+                .and_then(|mut real_tool| real_tool.wait());
+            return ExitCode::SUCCESS;
+        }
+        let Ok(mut real_tool) = real_tool_command.stdin(Stdio::piped()).spawn() else {
+            return ExitCode::SUCCESS;
+        };
+        if let (Some(copy_input), Some(mut real_tool_input)) = (copy_input, real_tool.stdin.take())
+        {
+            let _ = copy_input.write_whole_input(&mut real_tool_input);
+        }
+        let _ = real_tool.wait();
+        return ExitCode::SUCCESS;
+    }
     let Some(copy_input) = copy_input else {
         let exec_error = exec_and_keep_ignoring_sigpipe(&mut real_tool_command);
         eprintln!("koshi: {}: {exec_error}", real_tool_path.display());

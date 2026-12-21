@@ -8,14 +8,24 @@
 //!
 //! - koshi's own copy of a highlight goes to the client that made it
 //!   (`Server::copy_to_clipboard`);
-//! - an `OSC 52` copy that a program in a pane writes goes to every client whose
-//!   focused pane is that pane (`Server::copy_pane_clipboard_to_clients`);
+//! - an `OSC 52` copy that a program in a pane writes goes to the client the
+//!   session records as the pane's operator (`Server::copy_pane_clipboard_to_clients`);
 //! - a copy that a stand-in clipboard tool, such as `pbcopy`, hands the session
-//!   goes to every client on another machine whose focused pane is the tool's
-//!   pane (`Server::route_clipboard_tool_copy`).
+//!   goes to the pane's operator when that client is on another machine
+//!   (`Server::route_clipboard_tool_copy`). A client on this machine takes the
+//!   copy through the real clipboard tool.
 //!
-//! The last two reach a client only while `pane-clipboard-writes` allows
-//! writes.
+//! The operator of a pane is the client whose keys, paste, mouse button press,
+//! or key-binding write last reached it. When the pane has no operator, a copy
+//! goes to the one client attached to the pane's session. A pane whose session
+//! holds no operator and no attached client, or holds several attached clients,
+//! sends the copy to no terminal. The last two copies reach a client only while
+//! `pane-clipboard-writes` allows writes.
+//!
+//! Example: a client on this machine types in pane 3, and a client on another
+//! machine presses a mouse button in a program that reports mouse clicks in
+//! pane 3. A `pbcopy` in pane 3 puts its text on the other machine's clipboard,
+//! and the local clipboard keeps its text.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -61,68 +71,69 @@ impl Server {
     }
 
     /// Queue each of `clipboard_copies`, the `OSC 52` copies the program in
-    /// `pane_id` wrote, in order, for every client whose focused pane is
-    /// `pane_id`, on this machine and on other machines alike, as
-    /// [`queue_host_write`](Self::queue_host_write) states. A pane that no
-    /// client focuses queues nothing. A copy that a client's waiting host
-    /// writes refuse is skipped for that client, and each other client still
-    /// takes it.
+    /// `pane_id` wrote, in order, for the client that takes a copy for that
+    /// pane, as [`queue_host_write`](Self::queue_host_write) states. The copy
+    /// goes to the pane's operator, or, with no operator, to the one client
+    /// attached to the pane's session. It goes to no client when the pane's
+    /// session has several attached clients and no operator, when the pane is
+    /// gone, or when the client that would take it has no subscriber or its
+    /// waiting host writes refuse the copy. Each other copy in
+    /// `clipboard_copies` still goes to that client. A copy that
+    /// `pane-clipboard-writes` does not allow, or that is longer than its
+    /// `max-copy-bytes`, goes to no client ([`can_take_clipboard_tool_copy`]).
+    ///
+    /// Example: a client on this machine sets the pane's operator, then a
+    /// client on another machine focuses the pane and the program copies
+    /// `hi`: only the local client receives `ESC ] 52 ; c ; aGk= BEL`.
     pub(crate) fn copy_pane_clipboard_to_clients(
         &mut self,
         pane_id: PaneId,
         clipboard_copies: &[ClipboardCopy],
     ) {
-        let focusing_clients = self.list_clients_focusing_pane(pane_id);
-        if focusing_clients.is_empty() {
+        let Some((client_id, _)) = self.find_clipboard_copy_recipient(pane_id) else {
             return;
-        }
+        };
         for clipboard_copy in clipboard_copies {
+            if !self.can_take_clipboard_tool_copy(clipboard_copy.copied_bytes.len()) {
+                continue;
+            }
             let host_write = HostWrite::from_clipboard_copy(
                 &clipboard_copy.clipboard_targets,
                 &clipboard_copy.copied_bytes,
             );
-            for &(client_id, _) in &focusing_clients {
-                self.queue_host_write(client_id, &host_write);
-            }
+            self.queue_host_write(client_id, &host_write);
         }
     }
 
     /// Route `copied_bytes`, a copy for `clipboard_targets` that a stand-in
-    /// clipboard tool in `pane_id` hands the session, to the clients on other
-    /// machines whose focused pane is `pane_id`, and return whether the copy
-    /// was routed: at least one client focuses `pane_id`, every one of them is
-    /// on another machine, and each one took the copy. The tool runs the real
-    /// clipboard tool with a copy that was not routed.
+    /// clipboard tool in `pane_id` hands the session, to the client that takes
+    /// a copy for that pane when that client is on another machine, and return
+    /// whether that terminal took the copy. A client on this machine takes a
+    /// stand-in copy through the real clipboard tool. The tool runs the real
+    /// clipboard tool with a copy that was not taken.
     ///
-    /// `clipboard_targets` passes through [`filter_clipboard_targets`]. Each
-    /// client that takes the copy gets it as an OSC 52 host write
-    /// ([`queue_host_write`](Self::queue_host_write)).
+    /// `clipboard_targets` passes through [`filter_clipboard_targets`]. The
+    /// client on another machine that takes the copy gets it as an OSC 52
+    /// host write ([`queue_host_write`](Self::queue_host_write)).
     ///
-    /// The copy is not routed when:
+    /// The terminal does not take the copy when:
     ///
     /// - `pane-clipboard-writes` does not allow writes, or the copy is longer
     ///   than its `max-copy-bytes`
-    ///   ([`can_take_clipboard_tool_copy`](Self::can_take_clipboard_tool_copy)).
-    ///   No client takes it.
-    /// - no client focuses `pane_id`, which a pane this session does not hold
-    ///   matches too. No client takes it.
-    /// - a client on this machine focuses `pane_id`. Each client on another
-    ///   machine that focuses `pane_id` still takes it.
-    /// - a client on another machine that focuses `pane_id` has no subscriber,
-    ///   its waiting host writes refuse the copy, or the wake finds its
-    ///   receiver gone, which a client whose connection's writing thread has
-    ///   ended matches ([`queue_host_write`](Self::queue_host_write)). Each
-    ///   other client on another machine that focuses `pane_id` still takes
-    ///   it.
+    ///   ([`can_take_clipboard_tool_copy`](Self::can_take_clipboard_tool_copy));
+    /// - the pane is gone, or its session has no client that takes a copy for
+    ///   it ([`find_clipboard_copy_recipient`](Self::find_clipboard_copy_recipient));
+    /// - the client that would take the copy is on this machine, has no
+    ///   subscriber, its waiting host writes refuse the copy, or the wake
+    ///   finds its receiver gone, which a client whose connection's writing
+    ///   thread has ended matches.
     ///
-    /// Example: two clients on other machines focus `pane_id`, and one of them
-    /// has no subscriber. The other one takes the copy, and the copy is not
-    /// routed.
-    ///
-    /// A client on another machine whose link dropped takes the copy while its
-    /// connection's writing thread still runs, and its terminal does not get
-    /// the copy. Example: when that client is the only one that focuses
-    /// `pane_id`, the copy is routed and reaches no clipboard.
+    /// Example: two clients focus `pane_id`, one on this machine and one on
+    /// another machine, and neither is its operator: the copy is not taken,
+    /// and the real tool runs. When the client on the other machine typed in
+    /// the pane before, only its terminal takes the copy, and the copy is not
+    /// also sent to the local client. When the local client typed in the pane,
+    /// the copy is not taken and the real tool runs.
     pub(crate) fn route_clipboard_tool_copy(
         &mut self,
         pane_id: PaneId,
@@ -132,46 +143,40 @@ impl Server {
         if !self.can_take_clipboard_tool_copy(copied_bytes.len()) {
             return false;
         }
-        let focusing_clients = self.list_clients_focusing_pane(pane_id);
-        let mut is_routed = !focusing_clients.is_empty();
-        let mut host_write: Option<HostWrite> = None;
-        for (client_id, client_origin) in focusing_clients {
-            if !matches!(client_origin, ClientOrigin::Remote { .. }) {
-                is_routed = false;
-                continue;
-            }
-            let host_write = host_write.get_or_insert_with(|| {
-                HostWrite::from_clipboard_copy(
-                    &filter_clipboard_targets(clipboard_targets.as_bytes()),
-                    copied_bytes,
-                )
-            });
-            if !self.queue_host_write(client_id, host_write) {
-                is_routed = false;
-            }
+        let Some((client_id, client_origin)) = self.find_clipboard_copy_recipient(pane_id) else {
+            return false;
+        };
+        if !matches!(client_origin, ClientOrigin::Remote { .. }) {
+            return false;
         }
-        is_routed
+        let host_write = HostWrite::from_clipboard_copy(
+            &filter_clipboard_targets(clipboard_targets.as_bytes()),
+            copied_bytes,
+        );
+        self.queue_host_write(client_id, &host_write)
     }
 
-    /// Whether a client takes a stand-in clipboard tool copy of
-    /// `copied_byte_count` bytes from `pane_id` when
+    /// Whether the terminal that takes a copy for `pane_id` takes a stand-in
+    /// clipboard tool copy of `copied_byte_count` bytes when
     /// [`route_clipboard_tool_copy`](Self::route_clipboard_tool_copy) routes
     /// it: the session takes the copy
     /// ([`can_take_clipboard_tool_copy`](Self::can_take_clipboard_tool_copy)),
-    /// and a client on another machine focuses `pane_id`.
+    /// and the pane has a client on another machine that takes a copy for it
+    /// ([`find_clipboard_copy_recipient`](Self::find_clipboard_copy_recipient)).
     ///
     /// Example: one client on this machine and one on another machine focus
-    /// `pane_id`, and the copy fits `max-copy-bytes`: `true`.
+    /// `pane_id`, and the remote client typed in it: `true`. When the local
+    /// client typed in it: `false`.
     pub(crate) fn can_route_clipboard_tool_copy(
         &self,
         pane_id: PaneId,
         copied_byte_count: usize,
     ) -> bool {
         self.can_take_clipboard_tool_copy(copied_byte_count)
-            && self
-                .list_clients_focusing_pane(pane_id)
-                .iter()
-                .any(|&(_, client_origin)| matches!(client_origin, ClientOrigin::Remote { .. }))
+            && matches!(
+                self.find_clipboard_copy_recipient(pane_id),
+                Some((_, ClientOrigin::Remote { .. }))
+            )
     }
 
     /// Whether the session takes a stand-in clipboard tool copy of
@@ -194,15 +199,31 @@ impl Server {
         Some(pane_clipboard_writes.maximum_copy_byte_count)
     }
 
-    /// Every attached client whose focused pane is `pane_id`, with where it
-    /// connected from. The clients of one session come in client-id order.
-    fn list_clients_focusing_pane(&self, pane_id: PaneId) -> Vec<(ClientId, ClientOrigin)> {
-        self.session_by_id
-            .values()
-            .flat_map(|session| session.clients.list_attached_clients())
-            .filter(|client| client.get_active_focused_pane_id() == Some(pane_id))
-            .map(|client| (client.get_client_id(), client.get_origin()))
-            .collect()
+    /// The client that takes a copy for `pane_id`, with its origin: its
+    /// session's recorded operator of the pane, whether or not that client is
+    /// still attached; or, with no operator recorded, the one client attached
+    /// to the pane's session. `None` when the pane's session is gone, when the
+    /// recorded operator is no longer a client of its session, or when the
+    /// session holds no operator and zero or several attached clients.
+    ///
+    /// Example: a client typed in pane 3, then detached; pane 3's next copy
+    /// has no recipient, so its terminal takes nothing. A pane that no client
+    /// has written to in a session with two attached clients sends no copy.
+    fn find_clipboard_copy_recipient(&self, pane_id: PaneId) -> Option<(ClientId, ClientOrigin)> {
+        let session = self.get_session_for_pane(pane_id)?;
+        if let Some(&operator_client_id) = self.last_operator_client_id_by_pane_id.get(&pane_id) {
+            let operator_client = session.clients.get_client_by_id(operator_client_id)?;
+            return Some((operator_client_id, operator_client.get_origin()));
+        }
+        let mut attached_clients = session.clients.list_attached_clients();
+        let attached_client = attached_clients.next()?;
+        if attached_clients.next().is_some() {
+            return None;
+        }
+        Some((
+            attached_client.get_client_id(),
+            attached_client.get_origin(),
+        ))
     }
 }
 

@@ -186,6 +186,12 @@ pub struct ResumeBody {
     /// `koshi download` binds to it again. Empty in a body converted from
     /// format 5 or older.
     pub download_offers: Vec<CarriedDownloadOffer>,
+    /// Each pane's last operator, by pane id: the client whose keys, paste,
+    /// mouse button press, or key-binding write last reached the pane. The
+    /// next image drops an entry whose pane the resumed session does not
+    /// hold; an entry for a client that left stays. Empty in a body converted
+    /// from format 6 or older.
+    pub last_operator_client_id_by_pane_id: HashMap<PaneId, ClientId>,
     /// Each pane's last typist, by pane id. The next image drops an entry
     /// whose pane or client the resumed session does not hold. Empty in a
     /// body converted from format 6 or older.
@@ -290,6 +296,7 @@ struct EncodedResumeBody {
     saved_view_store: SavedViewStore,
     left_running_child_process_ids: Vec<u32>,
     download_offers: Vec<CarriedDownloadOffer>,
+    last_operator_client_id_by_pane_id: HashMap<PaneId, ClientId>,
     last_typist_client_id_by_pane_id: HashMap<PaneId, ClientId>,
 }
 
@@ -508,6 +515,7 @@ pub fn read_resume_body(
         saved_view_store: encoded_resume_body.saved_view_store,
         left_running_child_process_ids: encoded_resume_body.left_running_child_process_ids,
         download_offers: encoded_resume_body.download_offers,
+        last_operator_client_id_by_pane_id: encoded_resume_body.last_operator_client_id_by_pane_id,
         last_typist_client_id_by_pane_id: encoded_resume_body.last_typist_client_id_by_pane_id,
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),

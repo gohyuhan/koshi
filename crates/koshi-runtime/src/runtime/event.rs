@@ -627,7 +627,8 @@ pub enum RuntimeEvent {
     /// `copied_byte_count` bytes to hold until its `Commit`. The dispatcher
     /// answers whether a client would take the copy: `true` when
     /// `pane-clipboard-writes` allows writes, `copied_byte_count` is at most
-    /// `max-copy-bytes`, and a client on another machine focuses `pane_id`.
+    /// `max-copy-bytes`, and the client that takes the pane's copies is on
+    /// another machine.
     IpcClipboardCopyPrepare {
         /// The pane the tool runs in.
         pane_id: PaneId,
@@ -637,11 +638,16 @@ pub enum RuntimeEvent {
         response_sender: Sender<bool>,
     },
     /// A stand-in clipboard tool in `pane_id` hands the session a whole copy.
-    /// Each client on another machine whose focused pane is `pane_id` takes the
-    /// copy as an `OSC 52` host write. The dispatcher answers whether the tool
-    /// runs the real clipboard tool: `false` when at least one client focuses
-    /// `pane_id`, every one of them is on another machine, and each one took
-    /// the host write, and `true` in every other case.
+    /// When `pane-clipboard-writes` allows it and the copy is within
+    /// `max-copy-bytes`, the client that takes the pane's copies gets it: the
+    /// operator, or, with no operator, the one client attached to the pane's
+    /// session. A recipient on another machine takes the copy as an `OSC 52`
+    /// host write. A recipient on this machine takes the copy through the
+    /// real clipboard tool. The dispatcher answers whether a recipient on
+    /// another machine took the host write: `true` when the host write was
+    /// accepted, and `false` in every other case, including a recipient on
+    /// this machine, a gone pane, no client that takes its copies, and writes
+    /// the session does not allow.
     IpcClipboardCopy {
         /// The pane the tool runs in.
         pane_id: PaneId,
@@ -649,7 +655,7 @@ pub enum RuntimeEvent {
         clipboard_targets: String,
         /// Every byte of the copy.
         copied_bytes: Vec<u8>,
-        /// Where the dispatcher sends `should_run_clipboard_tool`.
+        /// Where the dispatcher sends `is_copy_taken_by_terminal`.
         response_sender: Sender<bool>,
     },
     /// The grace window for the clients whose records came across an image

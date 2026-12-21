@@ -227,7 +227,7 @@ pub struct PaneClipboardWriteConfig {
     /// Whether the session reads the `OSC 52` copies of every pane, and whether
     /// a pane started while it is `true` finds the stand-in clipboard tools
     /// first on its `PATH`. `false` makes a pane's copy reach no clipboard
-    /// through koshi.
+    /// through koshi. `true` by default.
     pub should_allow_writes: bool,
     /// The most decoded bytes one copy may carry, at least `1`. An `OSC 52`
     /// copy past it makes no copy. A clipboard tool copy past it goes to the
@@ -238,7 +238,7 @@ pub struct PaneClipboardWriteConfig {
 impl Default for PaneClipboardWriteConfig {
     fn default() -> Self {
         Self {
-            should_allow_writes: false,
+            should_allow_writes: true,
             maximum_copy_byte_count: 8 * 1024 * 1024,
         }
     }
