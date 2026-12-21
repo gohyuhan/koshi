@@ -65,13 +65,15 @@ use tempfile::TempDir;
 
 #[cfg(unix)]
 use common::in_process_session::{attach_test_client, forward_session_events, RunningSession};
+#[cfg(unix)]
+use common::resolve_config_directory_under_home;
 use common::session_connection::{
     attach_client_on_connection, create_pane, open_session_connection,
 };
 use common::{
     build_koshi_command_under_home, build_shell_spawn_spec, build_short_test_directory,
-    resolve_config_directory_under_home, resolve_runtime_directory_under_home, write_test_config,
-    SessionProcess, POLL_INTERVAL_DURATION, SESSION_SERVER_NAME, WAIT_DURATION,
+    resolve_runtime_directory_under_home, write_test_config, SessionProcess,
+    POLL_INTERVAL_DURATION, SESSION_SERVER_NAME, WAIT_DURATION,
 };
 
 /// The folder of stand-ins, named as a session names its own.
