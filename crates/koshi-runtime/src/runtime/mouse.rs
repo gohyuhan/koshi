@@ -324,6 +324,9 @@ impl Server {
         if let Some(input_sequence) = input_sequence {
             self.record_numbered_inputs_taken(client_id, pane_id, [input_sequence], taken_at);
         }
+        if matches!(mouse_kind, MouseKind::Press(_)) {
+            self.record_pane_operator(client_id, pane_id);
+        }
         match (mouse_kind, held_mouse_button_index) {
             (MouseKind::Press(pressed_button), None) => {
                 self.held_mouse_buttons.push(HeldMouseButton {

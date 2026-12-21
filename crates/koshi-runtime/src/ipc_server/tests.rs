@@ -7232,14 +7232,14 @@ enum ClipboardRequestReport {
 
 /// A stand-in dispatcher that takes, and routes, a copy of at most
 /// `maximum_copy_byte_count` bytes, answers every whole copy with
-/// `should_run_clipboard_tool`, and reports each clipboard request on the
+/// `is_copy_taken_by_terminal`, and reports each clipboard request on the
 /// returned receiver. It answers each `IpcPrepare` probe
 /// ([`answer_prepare_probe`]). Every other event it drains is dropped. Exits
 /// when every inbox sender is gone.
 fn spawn_clipboard_dispatcher(
     inbox_receiver: Receiver<RuntimeEvent>,
     maximum_copy_byte_count: usize,
-    should_run_clipboard_tool: bool,
+    is_copy_taken_by_terminal: bool,
 ) -> (JoinHandle<()>, Receiver<ClipboardRequestReport>) {
     let (request_report_sender, request_report_receiver) = mpsc::channel();
     let dispatcher_thread = std::thread::spawn(move || {
@@ -7271,7 +7271,7 @@ fn spawn_clipboard_dispatcher(
                     copied_bytes,
                     response_sender,
                 } => {
-                    let _ = response_sender.send(should_run_clipboard_tool);
+                    let _ = response_sender.send(is_copy_taken_by_terminal);
                     ClipboardRequestReport::Copy {
                         pane_id,
                         clipboard_targets,
@@ -7290,11 +7290,11 @@ fn spawn_clipboard_dispatcher(
 
 /// A served socket in a fresh runtime directory whose stand-in dispatcher is
 /// [`spawn_clipboard_dispatcher`] with `maximum_copy_byte_count` and
-/// `should_run_clipboard_tool`.
+/// `is_copy_taken_by_terminal`.
 fn start_clipboard_test_server(
     directory_tag: &str,
     maximum_copy_byte_count: usize,
-    should_run_clipboard_tool: bool,
+    is_copy_taken_by_terminal: bool,
 ) -> (
     IpcServer,
     SessionId,
@@ -7308,7 +7308,7 @@ fn start_clipboard_test_server(
     let (dispatcher_thread, request_reports) = spawn_clipboard_dispatcher(
         inbox_receiver,
         maximum_copy_byte_count,
-        should_run_clipboard_tool,
+        is_copy_taken_by_terminal,
     );
     let ipc_server = IpcServer::start(
         &runtime_directory,
@@ -7378,11 +7378,11 @@ fn build_prepared_response(request_id: u64) -> IpcResponse {
 
 /// The answer to request `request_id` that routes a copy and tells the caller
 /// whether to run the real clipboard tool.
-fn build_copy_routed_response(request_id: u64, should_run_clipboard_tool: bool) -> IpcResponse {
+fn build_copy_routed_response(request_id: u64, is_copy_taken_by_terminal: bool) -> IpcResponse {
     IpcResponse {
         request_id: Some(request_id),
         answer_result: IpcResult::ClipboardCopyRouted {
-            should_run_clipboard_tool,
+            is_copy_taken_by_terminal,
         },
     }
 }
@@ -7541,7 +7541,7 @@ fn a_copy_part_the_session_does_not_take_drops_every_held_byte_and_says_run_the_
     );
     assert_eq!(
         exchange_request(&mut connection, 3, build_copy_part_request(b"cd")),
-        build_copy_routed_response(3, true)
+        build_copy_routed_response(3, false)
     );
     assert_eq!(
         exchange_request(
@@ -9055,7 +9055,7 @@ fn a_clipboard_copy_the_session_would_not_route_says_run_the_real_tool_and_drops
             3,
             build_copy_prepare_request(pane_id, b"cd")
         ),
-        build_copy_routed_response(3, true)
+        build_copy_routed_response(3, false)
     );
     assert_eq!(
         exchange_request(&mut connection, 4, IpcRequestKind::Commit),

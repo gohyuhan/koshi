@@ -1,10 +1,10 @@
 //! OSC 52 encoding tests: exact bytes, base64 roundtrip and padding, the empty
 //! and non-ASCII payloads, an escape inside the payload, the targets, paste
 //! byte translation, and the runtime copy paths: koshi's own copy for one
-//! client, a pane's `OSC 52` copy for every client that focuses the pane, and a
-//! stand-in clipboard tool's copy for the clients on other machines. Each path
-//! is also run against a client whose waiting host writes replace or refuse
-//! the copy.
+//! client, a pane's `OSC 52` copy for the pane's operator or one attached
+//! client, and a stand-in clipboard tool's copy routed only to a recipient on
+//! another machine. Each path is also run against a client whose waiting host
+//! writes replace or refuse the copy.
 
 use std::sync::{mpsc, Arc};
 use std::time::{Instant, SystemTime};
@@ -259,7 +259,7 @@ struct ClipboardRoutingFixture {
     remote_client_id: ClientId,
     /// The subscription of the client on this machine.
     local_receiver: DeliveryReceiver,
-    /// The subscription of the client on another machine.
+    /// The subscription of a client on another machine.
     remote_receiver: DeliveryReceiver,
 }
 
@@ -324,37 +324,40 @@ const ALLOWED_PANE_CLIPBOARD_WRITES: PaneClipboardWriteConfig = PaneClipboardWri
     maximum_copy_byte_count: 8,
 };
 
-#[test]
-fn both_clients_of_the_fixture_focus_its_pane_from_where_they_connected() {
-    let fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+/// Writes disallowed, with a copy limit of 8 bytes.
+const DISALLOWED_PANE_CLIPBOARD_WRITES: PaneClipboardWriteConfig = PaneClipboardWriteConfig {
+    should_allow_writes: false,
+    maximum_copy_byte_count: 8,
+};
 
-    let mut focusing_clients = fixture.server.list_clients_focusing_pane(fixture.pane_id);
-    focusing_clients.sort_by_key(|(_, client_origin)| {
-        *client_origin
-            == ClientOrigin::Remote {
-                has_whole_machine_grant: false,
-            }
-    });
-    assert_eq!(
-        focusing_clients,
-        vec![
-            (
-                fixture.local_client_id,
-                ClientOrigin::Local { is_same_user: true }
-            ),
-            (
-                fixture.remote_client_id,
-                ClientOrigin::Remote {
-                    has_whole_machine_grant: false
-                }
-            ),
-        ]
-    );
+impl ClipboardRoutingFixture {
+    /// Record the client on this machine as the operator of the fixture's pane.
+    fn record_local_operator(&mut self) {
+        self.server
+            .record_pane_operator(self.local_client_id, self.pane_id);
+    }
+
+    /// Record the client on another machine as the operator of the fixture's pane.
+    fn record_remote_operator(&mut self) {
+        self.server
+            .record_pane_operator(self.remote_client_id, self.pane_id);
+    }
+
+    /// Detach the client on this machine from the server.
+    fn detach_local_client(&mut self) {
+        let _ = self.server.handle_client_detach(self.local_client_id);
+    }
+
+    /// Detach the client on another machine from the server.
+    fn detach_remote_client(&mut self) {
+        let _ = self.server.handle_client_detach(self.remote_client_id);
+    }
 }
 
 #[test]
-fn a_pane_copy_reaches_every_client_that_focuses_the_pane_in_order() {
+fn a_pane_copy_reaches_only_the_operator_in_order() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_local_operator();
     let clipboard_copies = [
         ClipboardCopy {
             clipboard_targets: String::from("p"),
@@ -376,13 +379,13 @@ fn a_pane_copy_reaches_every_client_that_focuses_the_pane_in_order() {
         fixture
             .server
             .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
-        Some(expected_host_writes.clone())
+        Some(expected_host_writes)
     );
     assert_eq!(
         fixture
             .server
             .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
-        Some(expected_host_writes)
+        None
     );
 }
 
@@ -413,8 +416,36 @@ fn a_pane_copy_for_a_pane_no_client_focuses_reaches_no_client() {
 }
 
 #[test]
-fn a_pane_copy_that_one_clients_waiting_host_writes_refuse_still_reaches_the_other() {
+fn a_pane_copy_to_an_operator_becomes_nothing_while_writes_are_off() {
+    let mut fixture = build_clipboard_routing_fixture(DISALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_local_operator();
+
+    fixture.server.copy_pane_clipboard_to_clients(
+        fixture.pane_id,
+        &[ClipboardCopy {
+            clipboard_targets: String::from("c"),
+            copied_bytes: b"one".to_vec(),
+        }],
+    );
+
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
+        None
+    );
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        None
+    );
+}
+
+#[test]
+fn a_pane_copy_that_its_operators_waiting_host_writes_refuse_reaches_no_client() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_remote_operator();
     let waiting_copied_bytes = vec![b'a'; MAX_HOST_WRITE_BYTE_COUNT];
     assert!(fixture.server.queue_host_write(
         fixture.remote_client_id,
@@ -433,7 +464,7 @@ fn a_pane_copy_that_one_clients_waiting_host_writes_refuse_still_reaches_the_oth
         fixture
             .server
             .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
-        Some(encode_osc52_copy("c", b"one"))
+        None
     );
     assert_eq!(
         fixture
@@ -444,8 +475,9 @@ fn a_pane_copy_that_one_clients_waiting_host_writes_refuse_still_reaches_the_oth
 }
 
 #[test]
-fn pane_output_with_an_osc_52_copy_reaches_each_focusing_client_while_writes_are_allowed() {
+fn pane_output_with_an_osc_52_copy_reaches_only_the_operator_while_writes_are_allowed() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_local_operator();
 
     fixture.server.handle_pty_output(
         fixture.pane_id,
@@ -464,7 +496,54 @@ fn pane_output_with_an_osc_52_copy_reaches_each_focusing_client_while_writes_are
         fixture
             .server
             .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
-        Some(encode_osc52_copy("c", b"hi"))
+        None
+    );
+}
+
+#[test]
+fn a_pane_copy_with_no_operator_reaches_the_one_attached_client() {
+    let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.detach_local_client();
+
+    fixture.server.copy_pane_clipboard_to_clients(
+        fixture.pane_id,
+        &[ClipboardCopy {
+            clipboard_targets: String::from("c"),
+            copied_bytes: b"one".to_vec(),
+        }],
+    );
+
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        Some(encode_osc52_copy("c", b"one"))
+    );
+}
+
+#[test]
+fn a_pane_copy_with_no_operator_and_two_attached_clients_reaches_no_client() {
+    let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+
+    fixture.server.copy_pane_clipboard_to_clients(
+        fixture.pane_id,
+        &[ClipboardCopy {
+            clipboard_targets: String::from("c"),
+            copied_bytes: b"one".to_vec(),
+        }],
+    );
+
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
+        None
+    );
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        None
     );
 }
 
@@ -481,8 +560,9 @@ fn build_pane_clipboard_writes_layer(should_allow_writes: bool) -> PartialKoshiC
 }
 
 #[test]
-fn a_reload_that_allows_writes_makes_a_running_panes_osc_52_copy_reach_the_focusing_clients() {
-    let mut fixture = build_clipboard_routing_fixture(PaneClipboardWriteConfig::default());
+fn a_reload_that_allows_writes_makes_a_running_panes_osc_52_copy_reach_its_operator() {
+    let mut fixture = build_clipboard_routing_fixture(DISALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_local_operator();
 
     let _ = fixture
         .server
@@ -504,13 +584,14 @@ fn a_reload_that_allows_writes_makes_a_running_panes_osc_52_copy_reach_the_focus
         fixture
             .server
             .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
-        Some(encode_osc52_copy("c", b"hi"))
+        None
     );
 }
 
 #[test]
 fn a_reload_that_turns_writes_off_stops_a_running_panes_osc_52_copy() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_local_operator();
 
     let _ = fixture
         .server
@@ -542,6 +623,7 @@ fn a_reload_that_lowers_the_copy_limit_drops_a_running_panes_copy_past_it() {
         should_allow_writes: true,
         maximum_copy_byte_count: 64,
     });
+    fixture.record_local_operator();
 
     let _ = fixture
         .server
@@ -564,7 +646,8 @@ fn a_reload_that_lowers_the_copy_limit_drops_a_running_panes_copy_past_it() {
 
 #[test]
 fn pane_output_with_an_osc_52_copy_reaches_no_client_while_writes_are_off() {
-    let mut fixture = build_clipboard_routing_fixture(PaneClipboardWriteConfig::default());
+    let mut fixture = build_clipboard_routing_fixture(DISALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_local_operator();
 
     fixture.server.handle_pty_output(
         fixture.pane_id,
@@ -579,18 +662,12 @@ fn pane_output_with_an_osc_52_copy_reaches_no_client_while_writes_are_off() {
             .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
         None
     );
-    assert_eq!(
-        fixture
-            .server
-            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
-        None
-    );
 }
 
 #[test]
-fn a_tool_copy_with_only_a_client_on_another_machine_focusing_reaches_it_and_is_routed() {
+fn a_tool_copy_with_only_a_client_on_another_machine_attached_is_routed_to_it() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
-    let _ = fixture.server.handle_client_detach(fixture.local_client_id);
+    fixture.detach_local_client();
 
     let is_routed = fixture
         .server
@@ -606,14 +683,39 @@ fn a_tool_copy_with_only_a_client_on_another_machine_focusing_reaches_it_and_is_
 }
 
 #[test]
-fn a_tool_copy_with_a_client_on_this_machine_focusing_is_not_routed_and_still_reaches_the_other() {
+fn a_tool_copy_with_an_operator_on_this_machine_is_not_routed_and_reaches_no_client() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_local_operator();
 
     let is_routed = fixture
         .server
         .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello");
 
     assert!(!is_routed);
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
+        None
+    );
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        None
+    );
+}
+
+#[test]
+fn a_tool_copy_with_an_operator_on_another_machine_is_routed_to_it_and_not_the_local_client() {
+    let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_remote_operator();
+
+    let is_routed = fixture
+        .server
+        .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello");
+
+    assert!(is_routed);
     assert_eq!(
         fixture
             .server
@@ -629,9 +731,57 @@ fn a_tool_copy_with_a_client_on_this_machine_focusing_is_not_routed_and_still_re
 }
 
 #[test]
+fn a_tool_copy_for_a_pane_whose_operator_detached_is_not_routed() {
+    let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_remote_operator();
+    fixture.detach_remote_client();
+
+    let is_routed = fixture
+        .server
+        .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello");
+
+    assert!(!is_routed);
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        None
+    );
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
+        None
+    );
+}
+
+#[test]
+fn a_tool_copy_with_no_operator_and_two_attached_clients_is_not_routed() {
+    let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+
+    let is_routed = fixture
+        .server
+        .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello");
+
+    assert!(!is_routed);
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
+        None
+    );
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        None
+    );
+}
+
+#[test]
 fn a_tool_copy_keeps_only_the_clipboard_targets_once_each() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
-    let _ = fixture.server.handle_client_detach(fixture.local_client_id);
+    fixture.detach_local_client();
 
     assert!(fixture
         .server
@@ -648,7 +798,7 @@ fn a_tool_copy_keeps_only_the_clipboard_targets_once_each() {
 #[test]
 fn a_tool_copy_of_exactly_the_copy_limit_is_taken() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
-    let _ = fixture.server.handle_client_detach(fixture.local_client_id);
+    fixture.detach_local_client();
 
     assert!(fixture
         .server
@@ -665,7 +815,7 @@ fn a_tool_copy_of_exactly_the_copy_limit_is_taken() {
 #[test]
 fn a_tool_copy_past_the_copy_limit_is_not_routed_and_reaches_no_client() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
-    let _ = fixture.server.handle_client_detach(fixture.local_client_id);
+    fixture.detach_local_client();
 
     assert!(!fixture
         .server
@@ -681,8 +831,8 @@ fn a_tool_copy_past_the_copy_limit_is_not_routed_and_reaches_no_client() {
 
 #[test]
 fn a_tool_copy_while_writes_are_off_is_not_routed_and_reaches_no_client() {
-    let mut fixture = build_clipboard_routing_fixture(PaneClipboardWriteConfig::default());
-    let _ = fixture.server.handle_client_detach(fixture.local_client_id);
+    let mut fixture = build_clipboard_routing_fixture(DISALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.detach_local_client();
 
     assert!(!fixture
         .server
@@ -713,9 +863,9 @@ fn a_tool_copy_for_a_pane_no_client_focuses_is_not_routed() {
 }
 
 #[test]
-fn a_tool_copy_whose_client_on_another_machine_lost_its_receiver_is_not_routed() {
+fn a_tool_copy_whose_operator_lost_its_receiver_is_not_routed() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
-    let _ = fixture.server.handle_client_detach(fixture.local_client_id);
+    fixture.record_remote_operator();
     drop(fixture.remote_receiver);
 
     assert!(!fixture
@@ -724,9 +874,8 @@ fn a_tool_copy_whose_client_on_another_machine_lost_its_receiver_is_not_routed()
 }
 
 #[test]
-fn a_tool_copy_that_one_client_on_another_machine_cannot_take_still_reaches_the_other() {
+fn a_tool_copy_whose_operator_has_no_subscriber_is_not_routed_and_does_not_reach_the_other() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
-    let _ = fixture.server.handle_client_detach(fixture.local_client_id);
     let session_id = *fixture
         .server
         .session_by_id
@@ -735,13 +884,13 @@ fn a_tool_copy_that_one_client_on_another_machine_cannot_take_still_reaches_the_
         .expect("one session");
     let active_tab_id = fixture.server.session_by_id[&session_id]
         .clients
-        .get_client_by_id(fixture.remote_client_id)
-        .expect("the client on another machine")
+        .get_client_by_id(fixture.local_client_id)
+        .expect("the client on this machine")
         .get_active_tab_id();
-    let unsubscribed_client_id = ClientId::new();
+    let unsubscribed_operator_id = ClientId::new();
     let _ = fixture.server.handle_client_attach(
         session_id,
-        unsubscribed_client_id,
+        unsubscribed_operator_id,
         Size {
             column_count: 80,
             row_count: 24,
@@ -757,6 +906,9 @@ fn a_tool_copy_that_one_client_on_another_machine_cannot_take_still_reaches_the_
         None,
         None,
     );
+    fixture
+        .server
+        .record_pane_operator(unsubscribed_operator_id, fixture.pane_id);
 
     assert!(!fixture
         .server
@@ -765,15 +917,21 @@ fn a_tool_copy_that_one_client_on_another_machine_cannot_take_still_reaches_the_
     assert_eq!(
         fixture
             .server
+            .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
+        None
+    );
+    assert_eq!(
+        fixture
+            .server
             .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
-        Some(encode_osc52_copy("c", b"hello"))
+        None
     );
 }
 
 #[test]
-fn a_tool_copy_that_the_waiting_host_writes_refuse_is_not_routed_and_they_stay_whole() {
+fn a_tool_copy_that_the_operators_waiting_host_writes_refuse_is_not_routed_and_they_stay_whole() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
-    let _ = fixture.server.handle_client_detach(fixture.local_client_id);
+    fixture.record_remote_operator();
     let waiting_copied_bytes = vec![b'a'; MAX_HOST_WRITE_BYTE_COUNT];
     assert!(fixture.server.queue_host_write(
         fixture.remote_client_id,
@@ -795,7 +953,7 @@ fn a_tool_copy_that_the_waiting_host_writes_refuse_is_not_routed_and_they_stay_w
 #[test]
 fn a_tool_copy_replaces_the_waiting_copy_for_its_clipboard_targets_kept_once_each() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
-    let _ = fixture.server.handle_client_detach(fixture.local_client_id);
+    fixture.record_remote_operator();
     let waiting_copied_bytes = vec![b'a'; MAX_HOST_WRITE_BYTE_COUNT];
     assert!(fixture.server.queue_host_write(
         fixture.remote_client_id,
@@ -821,6 +979,44 @@ fn the_session_takes_a_tool_copy_up_to_the_copy_limit_while_writes_are_allowed()
     assert!(allowed_fixture.server.can_take_clipboard_tool_copy(8));
     assert!(!allowed_fixture.server.can_take_clipboard_tool_copy(9));
 
-    let off_fixture = build_clipboard_routing_fixture(PaneClipboardWriteConfig::default());
+    let off_fixture = build_clipboard_routing_fixture(DISALLOWED_PANE_CLIPBOARD_WRITES);
     assert!(!off_fixture.server.can_take_clipboard_tool_copy(0));
+}
+
+#[test]
+fn can_route_clipboard_tool_copy_is_true_only_for_a_recipient_on_another_machine() {
+    let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    assert!(!fixture
+        .server
+        .can_route_clipboard_tool_copy(fixture.pane_id, 5));
+
+    fixture.record_local_operator();
+    assert!(!fixture
+        .server
+        .can_route_clipboard_tool_copy(fixture.pane_id, 5));
+
+    fixture.record_remote_operator();
+    assert!(fixture
+        .server
+        .can_route_clipboard_tool_copy(fixture.pane_id, 5));
+    assert!(!fixture
+        .server
+        .can_route_clipboard_tool_copy(fixture.pane_id, 9));
+}
+
+#[test]
+fn a_tool_copy_is_routed_by_a_fresh_session_because_the_default_allows_writes() {
+    let mut fixture = build_clipboard_routing_fixture(PaneClipboardWriteConfig::default());
+    fixture.record_remote_operator();
+
+    assert!(fixture
+        .server
+        .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello"));
+
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        Some(encode_osc52_copy("c", b"hello"))
+    );
 }

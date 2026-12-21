@@ -1804,20 +1804,27 @@ server; save desk with koshi remote new first` when the server is not saved.
 
 ### Copies made in a pane
 
-With `pane-clipboard-writes { allow #true }` in the `koshi.kdl` of the machine
-holding the session, a copy that a program in a pane makes reaches the
-clipboard of a terminal attached from another machine:
+With `pane-clipboard-writes { allow #true }`, the default, in the `koshi.kdl`
+of the machine holding the session, a copy that a program in a pane makes
+reaches the clipboard of the terminal that made it:
 
-- an `OSC 52` copy goes to the terminal of every client whose focused pane is
-  that pane;
+- an `OSC 52` copy goes to the terminal of the pane's operator. The operator
+  is the terminal whose key, pasted text, mouse button press or key-binding
+  write last reached the pane. A wheel turn and a pointer move do not count.
+  With no operator, the copy goes to the only terminal attached to the
+  session. With several attached terminals and no operator, no terminal gets
+  it;
 - on Linux and macOS, a copy made with `pbcopy`, `xclip`, `xsel` or `wl-copy`
-  goes to the terminal of each client on another machine whose focused pane is
-  that pane.
+  goes to that same terminal, on this machine or on another one. The real tool
+  also runs with the same arguments and input, so a program in the pane gets
+  the text it just wrote.
 
-Example: `printf hi | xclip -selection clipboard` in a pane that you focus
-from your laptop with `koshi attach --remote` puts `hi` on your laptop's
-clipboard. The setting is off by default. [`koshi.kdl`](koshi.md#pane-clipboard-writes)
-lists every copy it covers and every copy it does not.
+Example: `printf hi | xclip -selection clipboard` in a pane where you typed
+last puts `hi` on your laptop's clipboard. Another terminal that watches the
+pane keeps its clipboard. `allow #false` turns copies off, and a clipboard tool
+then changes only the clipboard of the session's machine.
+[`koshi.kdl`](koshi.md#pane-clipboard-writes) lists every copy it covers and
+every copy it does not.
 
 ### Moving files
 

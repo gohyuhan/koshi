@@ -226,14 +226,13 @@ pub enum ClipboardCopyAnswer {
     PartTaken,
     /// The copy is over, and the session holds none of its bytes.
     Routed {
-        /// `true` tells the tool to run the real clipboard tool with every
-        /// byte of the copy: no client focuses the pane, a client on this
-        /// machine focuses it, a client on another machine did not take the
-        /// copy, `pane-clipboard-writes` is off, the session holds no such
-        /// pane, or the copy passes `max-copy-bytes`. `false` means each
-        /// client that focuses the pane is on another machine, and each one
-        /// took the copy.
-        should_run_clipboard_tool: bool,
+        /// `true` when the recipient on another machine took the copy as an
+        /// `OSC 52` host write. `false` in every other case:
+        /// `pane-clipboard-writes` is off, the copy passes `max-copy-bytes`,
+        /// the session holds no such pane, the pane has no client that takes
+        /// the copy, the recipient is on this machine, or the recipient has
+        /// no subscriber or its waiting host writes refuse the copy.
+        is_copy_taken_by_terminal: bool,
     },
 }
 
@@ -276,9 +275,13 @@ pub struct ClipboardCopyExchange {
 /// followed by the `Commit` numbered `3`, whose answer has `answer_timeout`
 /// from the moment it is written.
 ///
-/// Example: the copy `hi` in one part opens with one `Prepare`. A pane that a
-/// client on another machine focuses alone gets `Prepared`, then the `Commit`
-/// gives `Routed { should_run_clipboard_tool: false }`.
+/// Example: the copy `hi` in one part opens with one `Prepare`. A pane whose
+/// operator is on another machine gets `Prepared`, then the `Commit` gives
+/// `Routed { is_copy_taken_by_terminal: true }` when that terminal took the
+/// copy, and `Routed { is_copy_taken_by_terminal: false }` when its waiting
+/// host writes were refused. A pane whose operator is on this machine gets
+/// `Routed { is_copy_taken_by_terminal: false }`, and the stand-in runs the
+/// real clipboard tool.
 ///
 /// # Errors
 /// - What [`run_session_exchange_across_restart`] gives: a session that is
@@ -3138,9 +3141,9 @@ fn parse_clipboard_copy_answer(
     match copy_result {
         IpcResult::ClipboardCopyPartTaken if !is_last_part => Ok(ClipboardCopyAnswer::PartTaken),
         IpcResult::ClipboardCopyRouted {
-            should_run_clipboard_tool,
+            is_copy_taken_by_terminal,
         } => Ok(ClipboardCopyAnswer::Routed {
-            should_run_clipboard_tool,
+            is_copy_taken_by_terminal,
         }),
         IpcResult::Error(refusal) => Err(build_peer_refusal_error(&refusal)),
         unexpected_result => {

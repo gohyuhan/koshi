@@ -630,7 +630,7 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
         }),
         IpcResult::ClipboardCopyPartTaken,
         IpcResult::ClipboardCopyRouted {
-            should_run_clipboard_tool: false,
+            is_copy_taken_by_terminal: false,
         },
         IpcResult::Prepared,
         IpcResult::UploadOpened {
@@ -3695,10 +3695,10 @@ fn a_prepare_carries_its_request_and_a_commit_and_a_prepared_answer_carry_nothin
 fn a_clipboard_copy_answer_names_whether_the_tool_runs() {
     assert_eq!(
         serde_json::to_value(IpcResult::ClipboardCopyRouted {
-            should_run_clipboard_tool: true,
+            is_copy_taken_by_terminal: true,
         })
         .expect("result encodes"),
-        json!({ "ClipboardCopyRouted": { "should_run_clipboard_tool": true } })
+        json!({ "ClipboardCopyRouted": { "is_copy_taken_by_terminal": true } })
     );
     assert_eq!(
         serde_json::to_value(IpcResult::ClipboardCopyPartTaken).expect("result encodes"),

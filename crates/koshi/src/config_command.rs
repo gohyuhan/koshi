@@ -157,14 +157,14 @@ const CONFIG_FIELD_HELP: &[ConfigFieldHelp] = &[
     build_config_field_help(
         "koshi.pane-clipboard-writes.allow",
         "koshi.kdl",
-        "#false",
-        "Let a program in a pane write the clipboard of the clients that focus that pane.",
+        "#true",
+        "Let a program in a pane write the clipboard of the pane's operator terminal.",
     ),
     build_config_field_help(
         "koshi.pane-clipboard-writes.max-copy-bytes",
         "koshi.kdl",
         "8388608",
-        "Largest copy a pane may write, in bytes. A bigger OSC 52 copy makes no copy.",
+        "Largest copy a pane may pass on, in bytes. A bigger copy makes no copy.",
     ),
     build_config_field_help(
         "koshi.attention.bell",

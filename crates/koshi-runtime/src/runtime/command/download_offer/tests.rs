@@ -486,7 +486,7 @@ fn with_no_typist_and_several_terminals_that_can_receive_the_offer_names_them_in
 }
 
 #[test]
-fn a_typist_whose_record_left_with_its_pane_no_longer_picks_the_terminal() {
+fn a_typist_and_operator_whose_records_left_with_their_pane_are_dropped() {
     let (mut runtime, host_client_id, pane_id) = build_runtime_with_host_client();
     let (laptop_client_id, _laptop_queue) = attach_test_client(
         &mut runtime,
@@ -496,6 +496,7 @@ fn a_typist_whose_record_left_with_its_pane_no_longer_picks_the_terminal() {
     );
     runtime.record_client_input_in_pane(laptop_client_id, pane_id);
     runtime.record_pane_typist(laptop_client_id, pane_id);
+    runtime.record_pane_operator(laptop_client_id, pane_id);
     let session_id = runtime
         .get_session_for_pane(pane_id)
         .map(|session| session.session_id)
@@ -504,6 +505,10 @@ fn a_typist_whose_record_left_with_its_pane_no_longer_picks_the_terminal() {
     runtime.release_pane_bookkeeping(session_id, pane_id);
 
     assert_eq!(runtime.last_typist_client_id_by_pane_id.get(&pane_id), None);
+    assert_eq!(
+        runtime.last_operator_client_id_by_pane_id.get(&pane_id),
+        None
+    );
 }
 
 #[test]
@@ -1665,7 +1670,7 @@ fn a_transfer_connection_that_takes_over_closes_the_replaced_one_in_both_directi
 }
 
 #[test]
-fn a_write_to_pane_from_a_key_binding_sets_the_last_typist() {
+fn a_write_to_pane_from_a_key_binding_sets_the_last_typist_and_operator() {
     let (mut runtime, host_client_id, pane_id) = build_runtime_with_host_client();
     let (laptop_client_id, _laptop_queue) = attach_test_client(
         &mut runtime,
@@ -1674,6 +1679,7 @@ fn a_write_to_pane_from_a_key_binding_sets_the_last_typist() {
         "alice (laptop)",
     );
     runtime.record_pane_typist(host_client_id, pane_id);
+    runtime.record_pane_operator(host_client_id, pane_id);
 
     let write_result = runtime.handle_write_to_pane(
         koshi_core::ids::CommandId::new(),
@@ -1692,10 +1698,14 @@ fn a_write_to_pane_from_a_key_binding_sets_the_last_typist() {
         runtime.last_typist_client_id_by_pane_id.get(&pane_id),
         Some(&laptop_client_id)
     );
+    assert_eq!(
+        runtime.last_operator_client_id_by_pane_id.get(&pane_id),
+        Some(&laptop_client_id)
+    );
 }
 
 #[test]
-fn a_view_takeover_by_resume_token_moves_the_last_typist_to_the_new_client_id() {
+fn a_view_takeover_by_resume_token_moves_the_last_typist_and_operator_to_the_new_client_id() {
     let (mut runtime, host_client_id, pane_id) = build_runtime_with_host_client();
     let (laptop_client_id, _laptop_queue) = attach_test_client(
         &mut runtime,
@@ -1704,6 +1714,7 @@ fn a_view_takeover_by_resume_token_moves_the_last_typist_to_the_new_client_id() 
         "alice (laptop)",
     );
     runtime.record_pane_typist(laptop_client_id, pane_id);
+    runtime.record_pane_operator(laptop_client_id, pane_id);
     let resume_token = runtime.saved_view_store.mint_resume_token(laptop_client_id);
 
     let new_client_id = attach_laptop_again(&mut runtime, resume_token, SystemTime::UNIX_EPOCH);
@@ -1711,6 +1722,10 @@ fn a_view_takeover_by_resume_token_moves_the_last_typist_to_the_new_client_id() 
     assert_ne!(new_client_id, laptop_client_id);
     assert_eq!(
         runtime.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&new_client_id)
+    );
+    assert_eq!(
+        runtime.last_operator_client_id_by_pane_id.get(&pane_id),
         Some(&new_client_id)
     );
 }

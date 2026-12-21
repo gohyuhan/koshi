@@ -307,6 +307,21 @@ impl Server {
             .insert(pane_id, client_id);
     }
 
+    /// Record `client_id` as the last operator of `pane_id`, the client whose
+    /// keys, paste, mouse button press, or key-binding write last reached the
+    /// pane. A client no session holds records nothing.
+    ///
+    /// Example: Alice types in pane 3, then Bob presses a mouse button in the
+    /// program in pane 3: Bob becomes the pane's operator. Bob clicking the
+    /// pane border leaves Alice as operator.
+    pub(crate) fn record_pane_operator(&mut self, client_id: ClientId, pane_id: PaneId) {
+        if self.get_session_for_client(client_id).is_none() {
+            return;
+        }
+        self.last_operator_client_id_by_pane_id
+            .insert(pane_id, client_id);
+    }
+
     /// Bring each subscriber's marks of other clients' input up to date at
     /// `current_time`:
     ///

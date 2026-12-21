@@ -65,6 +65,8 @@ use tempfile::TempDir;
 
 #[cfg(unix)]
 use common::in_process_session::{attach_test_client, forward_session_events, RunningSession};
+#[cfg(unix)]
+use common::resolve_config_directory_under_home;
 use common::session_connection::{
     attach_client_on_connection, create_pane, open_session_connection,
 };
@@ -481,10 +483,103 @@ fn a_copy_in_a_pane_only_a_client_on_another_machine_focuses_reaches_that_client
     );
 
     assert_eq!(stand_in_output.status.code(), Some(0));
-    assert_eq!(stand_in_fixture.read_recorded_file("arguments.txt"), None);
+    assert_eq!(
+        stand_in_fixture.read_recorded_file("arguments.txt"),
+        Some(b"-selection\nclipboard\n-rmlastnl\n".to_vec())
+    );
+    assert_eq!(
+        stand_in_fixture.read_recorded_file("input.bin"),
+        Some(b"hi\n".to_vec())
+    );
     assert_eq!(
         wait_for_next_host_write(&remote_session_events),
         b"\x1b]52;c;aGk=\x07"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_a_terminal_takes_runs_the_real_tool_hides_its_error_text_and_exits_zero() {
+    let session = start_session_allowing_pane_clipboard_writes();
+    let remote_session_events = attach_client_from_another_machine(&session);
+    let stand_in_fixture =
+        build_stand_in_fixture("xclip", Some("printf 'tool failed\\n' >&2; exit 3"));
+
+    let stand_in_output = run_stand_in(
+        &stand_in_fixture,
+        &["-selection", "clipboard", "-rmlastnl"],
+        b"hi\n",
+        &stand_in_fixture.build_path_entries(),
+        &build_root_pane_variables(&session),
+    );
+
+    assert_eq!(stand_in_output.status.code(), Some(0));
+    assert_eq!(stand_in_output.stderr, b"");
+    assert_eq!(
+        stand_in_fixture.read_recorded_file("arguments.txt"),
+        Some(b"-selection\nclipboard\n-rmlastnl\n".to_vec())
+    );
+    assert_eq!(
+        stand_in_fixture.read_recorded_file("input.bin"),
+        Some(b"hi\n".to_vec())
+    );
+    assert_eq!(
+        wait_for_next_host_write(&remote_session_events),
+        b"\x1b]52;c;aGk=\x07"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_a_terminal_takes_runs_with_no_real_tool_and_exits_zero() {
+    let session = start_session_allowing_pane_clipboard_writes();
+    let remote_session_events = attach_client_from_another_machine(&session);
+    let stand_in_fixture = build_stand_in_fixture("xclip", None);
+
+    let stand_in_output = run_stand_in(
+        &stand_in_fixture,
+        &["-selection", "clipboard", "-rmlastnl"],
+        b"hi\n",
+        &stand_in_fixture.build_path_entries(),
+        &build_root_pane_variables(&session),
+    );
+
+    assert_eq!(stand_in_output.status.code(), Some(0));
+    assert_eq!(stand_in_output.stderr, b"");
+    assert_eq!(
+        wait_for_next_host_write(&remote_session_events),
+        b"\x1b]52;c;aGk=\x07"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_of_argument_text_a_terminal_takes_runs_the_real_tool_and_exits_zero() {
+    let session = start_session_allowing_pane_clipboard_writes();
+    let remote_session_events = attach_client_from_another_machine(&session);
+    let stand_in_fixture = build_stand_in_fixture("wl-copy", Some("exit 3"));
+
+    let stand_in_output = run_stand_in(
+        &stand_in_fixture,
+        &["hi", "there"],
+        b"",
+        &stand_in_fixture.build_path_entries(),
+        &build_root_pane_variables(&session),
+    );
+
+    assert_eq!(stand_in_output.status.code(), Some(0));
+    assert_eq!(stand_in_output.stderr, b"");
+    assert_eq!(
+        stand_in_fixture.read_recorded_file("arguments.txt"),
+        Some(b"hi\nthere\n".to_vec())
+    );
+    assert_eq!(
+        stand_in_fixture.read_recorded_file("input.bin"),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        wait_for_next_host_write(&remote_session_events),
+        b"\x1b]52;c;aGkgdGhlcmU=\x07"
     );
 }
 
@@ -550,7 +645,7 @@ fn a_copy_past_max_copy_bytes_runs_the_real_tool_with_every_byte_read_then_the_r
 
 #[cfg(unix)]
 #[test]
-fn a_copy_in_a_pane_a_client_on_this_machine_focuses_runs_the_real_tool_with_every_byte() {
+fn a_copy_in_a_pane_only_a_client_on_this_machine_attached_runs_the_real_tool_with_its_code() {
     let session = start_session_allowing_pane_clipboard_writes();
     let _local_client = attach_test_client(&session);
     let stand_in_fixture = build_stand_in_fixture("xclip", Some(EXIT_WITH_CODE_3_COMMAND));
@@ -564,6 +659,10 @@ fn a_copy_in_a_pane_a_client_on_this_machine_focuses_runs_the_real_tool_with_eve
     );
 
     assert_eq!(stand_in_output.status.code(), Some(3));
+    assert_eq!(
+        stand_in_fixture.read_recorded_file("arguments.txt"),
+        Some(b"-selection\nclipboard\n-rmlastnl\n".to_vec())
+    );
     assert_eq!(
         stand_in_fixture.read_recorded_file("input.bin"),
         Some(b"hi\n".to_vec())
@@ -848,7 +947,8 @@ fn a_session_allowing_writes_puts_its_stand_ins_first_on_a_new_panes_path_until_
 #[cfg(unix)]
 #[test]
 fn a_session_with_writes_off_keeps_viewer_stand_ins_and_leaves_out_clipboard_stand_ins() {
-    let mut session = start_session_with_fake_tool("version 2\n");
+    let mut session =
+        start_session_with_fake_tool("version 2\npane-clipboard-writes {\n    allow #false\n}\n");
     let viewer_tool_directory =
         resolve_viewer_tool_directory_path(&session.runtime_directory, session.session_id);
 
@@ -873,6 +973,31 @@ fn a_session_with_writes_off_keeps_viewer_stand_ins_and_leaves_out_clipboard_sta
     kill_session(&mut session);
 
     assert!(!viewer_tool_directory.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_the_koshi_kdl_restores_the_clipboard_stand_ins() {
+    let mut session =
+        start_session_with_fake_tool("version 2\npane-clipboard-writes {\n    allow #false\n}\n");
+    let viewer_tool_directory =
+        resolve_viewer_tool_directory_path(&session.runtime_directory, session.session_id);
+    assert!(!viewer_tool_directory.join("xclip").exists());
+
+    let app_config_path =
+        resolve_config_directory_under_home(session.home_directory.path()).join("koshi.kdl");
+    std::fs::remove_file(&app_config_path).expect("the config file is removed");
+
+    let wait_deadline = Instant::now() + WAIT_DURATION;
+    while !viewer_tool_directory.join("xclip").exists() {
+        assert!(
+            Instant::now() < wait_deadline,
+            "removing koshi.kdl never restored the clipboard stand-ins"
+        );
+        std::thread::sleep(POLL_INTERVAL_DURATION);
+    }
+
+    kill_session(&mut session);
 }
 
 #[cfg(windows)]

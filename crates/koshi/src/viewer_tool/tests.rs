@@ -967,7 +967,7 @@ fn a_copy_whose_second_part_meets_the_session_replacing_its_image_goes_again_fro
             IpcRequestKind::ClipboardCopy { copied_bytes, .. } => {
                 let _ = new_image_part_sender.send(copied_bytes.len());
                 IpcResult::ClipboardCopyRouted {
-                    should_run_clipboard_tool: false,
+                    is_copy_taken_by_terminal: true,
                 }
             }
             unexpected_request_kind => panic!("unexpected {unexpected_request_kind:?}"),
@@ -986,8 +986,8 @@ fn a_copy_whose_second_part_meets_the_session_replacing_its_image_goes_again_fro
 
     session_thread.join().expect("the stand-in session exits");
     assert!(
-        matches!(copy_routing, CopyRouting::Routed),
-        "expected Routed, got {copy_routing:?}"
+        matches!(copy_routing, CopyRouting::TookByTerminal),
+        "expected TookByTerminal, got {copy_routing:?}"
     );
     assert_eq!(
         new_image_part_receiver.try_iter().collect::<Vec<usize>>(),

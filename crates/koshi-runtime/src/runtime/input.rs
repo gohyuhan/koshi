@@ -146,6 +146,7 @@ impl Server {
                 self.record_numbered_inputs_taken(client_id, pane_id, [input_sequence], taken_at);
             }
             self.record_pane_typist(client_id, pane_id);
+            self.record_pane_operator(client_id, pane_id);
             self.handle_input_reached_pane(client_id, pane_id);
         }
     }
@@ -290,6 +291,7 @@ impl Server {
                 );
             }
             self.record_pane_typist(client_id, pane_id);
+            self.record_pane_operator(client_id, pane_id);
             self.handle_input_reached_pane(client_id, pane_id);
         }
     }

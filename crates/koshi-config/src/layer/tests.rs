@@ -129,12 +129,12 @@ fn a_higher_precedence_layer_can_shut_other_users_back_out() {
 }
 
 #[test]
-fn pane_clipboard_writes_are_off_with_an_eight_mebibyte_limit_unless_the_file_changes_them() {
+fn pane_clipboard_writes_are_on_with_an_eight_mebibyte_limit_unless_the_file_changes_them() {
     assert_eq!(
         merge_server(ServerConfig::default(), vec![PartialKoshiConfig::default()])
             .pane_clipboard_writes,
         PaneClipboardWriteConfig {
-            should_allow_writes: false,
+            should_allow_writes: true,
             maximum_copy_byte_count: 8_388_608,
         }
     );

@@ -30,7 +30,7 @@ use koshi_core::key::{
     KeyModifierFlags, KeySequence, NamedKey,
 };
 use koshi_core::lock::LockMode;
-use koshi_core::mouse::{MouseButton, MouseKind};
+use koshi_core::mouse::{MouseButton, MouseKind, ScrollDirection};
 use koshi_layout::edit::split_leaf;
 use koshi_layout::tree::{LayoutNode, SplitNode};
 use koshi_test_support::fake_pty::FakePtyBackend;
@@ -3146,10 +3146,11 @@ fn a_keyboard_event_with_no_keys_writes_nothing() {
 }
 
 #[test]
-fn keys_and_paste_set_the_last_typist_and_mouse_input_does_not() {
+fn keys_and_paste_set_the_last_typist_and_pane_operator_and_mouse_input_sets_only_the_operator() {
     let (mut server, _fake_pty_backend, alice_client_id, _viewer) = build_test_server();
     let pane_id = get_only_pane_id(&server);
     let bob_client_id = attach_second_client(&mut server, alice_client_id, Some(pane_id));
+    let carol_client_id = attach_second_client(&mut server, alice_client_id, Some(pane_id));
 
     server.handle_key_inputs(
         alice_client_id,
@@ -3162,10 +3163,18 @@ fn keys_and_paste_set_the_last_typist_and_mouse_input_does_not() {
         server.last_typist_client_id_by_pane_id.get(&pane_id),
         Some(&alice_client_id)
     );
+    assert_eq!(
+        server.last_operator_client_id_by_pane_id.get(&pane_id),
+        Some(&alice_client_id)
+    );
 
     server.handle_host_paste_with_input_sequence(bob_client_id, "ls\n", None);
     assert_eq!(
         server.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&bob_client_id)
+    );
+    assert_eq!(
+        server.last_operator_client_id_by_pane_id.get(&pane_id),
         Some(&bob_client_id)
     );
 
@@ -3187,6 +3196,42 @@ fn keys_and_paste_set_the_last_typist_and_mouse_input_does_not() {
         server.last_typist_client_id_by_pane_id.get(&pane_id),
         Some(&bob_client_id)
     );
+    assert_eq!(
+        server.last_operator_client_id_by_pane_id.get(&pane_id),
+        Some(&alice_client_id)
+    );
+
+    server.handle_pty_output(
+        pane_id,
+        b"\x1b[?1003h",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+    server.forward_mouse_to_pane_with_input_sequence(
+        bob_client_id,
+        pane_id,
+        MouseKind::Scroll(ScrollDirection::Up),
+        BindingModifierFlags::NONE,
+        Point { column: 0, row: 0 },
+        None,
+    );
+    server.forward_mouse_to_pane_with_input_sequence(
+        bob_client_id,
+        pane_id,
+        MouseKind::Motion,
+        BindingModifierFlags::NONE,
+        Point { column: 0, row: 0 },
+        None,
+    );
+    assert_eq!(
+        server.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&bob_client_id)
+    );
+    assert_eq!(
+        server.last_operator_client_id_by_pane_id.get(&pane_id),
+        Some(&alice_client_id),
+        "a wheel tick or pointer motion leaves the operator unchanged"
+    );
 
     server.handle_pty_output(
         pane_id,
@@ -3195,7 +3240,7 @@ fn keys_and_paste_set_the_last_typist_and_mouse_input_does_not() {
         Instant::now(),
     );
     server.write_alternate_scroll_arrows_with_input_sequence(
-        alice_client_id,
+        carol_client_id,
         pane_id,
         true,
         1,
@@ -3204,5 +3249,21 @@ fn keys_and_paste_set_the_last_typist_and_mouse_input_does_not() {
     assert_eq!(
         server.last_typist_client_id_by_pane_id.get(&pane_id),
         Some(&bob_client_id)
+    );
+    assert_eq!(
+        server.last_operator_client_id_by_pane_id.get(&pane_id),
+        Some(&alice_client_id),
+        "alternate-screen scroll leaves the operator unchanged"
+    );
+}
+
+#[test]
+fn recording_an_operator_for_a_client_with_no_session_inserts_nothing() {
+    let (mut server, _fake_pty_backend, _alice_client_id, _viewer) = build_test_server();
+    let pane_id = get_only_pane_id(&server);
+    server.record_pane_operator(ClientId::new(), pane_id);
+    assert_eq!(
+        server.last_operator_client_id_by_pane_id.get(&pane_id),
+        None
     );
 }

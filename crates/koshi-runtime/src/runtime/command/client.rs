@@ -256,6 +256,7 @@ impl Server {
         let mut is_taking_over_waiting_record = false;
         let mut is_taking_over_attached_record = false;
         let mut taken_over_typist_pane_ids: Vec<PaneId> = Vec::new();
+        let mut taken_over_operator_pane_ids: Vec<PaneId> = Vec::new();
         if let (None, Some(resume_token)) = (claimed_client_view, resume_token.as_ref()) {
             if let Some(previous_client_id) = self
                 .saved_view_store
@@ -270,6 +271,12 @@ impl Server {
                     .last_typist_client_id_by_pane_id
                     .iter()
                     .filter(|(_, typist_client_id)| **typist_client_id == previous_client_id)
+                    .map(|(pane_id, _)| *pane_id)
+                    .collect();
+                taken_over_operator_pane_ids = self
+                    .last_operator_client_id_by_pane_id
+                    .iter()
+                    .filter(|(_, operator_client_id)| **operator_client_id == previous_client_id)
                     .map(|(pane_id, _)| *pane_id)
                     .collect();
                 self.save_client_view(previous_client_id, attached_at);
@@ -346,6 +353,10 @@ impl Server {
         }
         for taken_over_pane_id in taken_over_typist_pane_ids {
             self.last_typist_client_id_by_pane_id
+                .insert(taken_over_pane_id, client_id);
+        }
+        for taken_over_pane_id in taken_over_operator_pane_ids {
+            self.last_operator_client_id_by_pane_id
                 .insert(taken_over_pane_id, client_id);
         }
         if claimed_client_view.is_none() {

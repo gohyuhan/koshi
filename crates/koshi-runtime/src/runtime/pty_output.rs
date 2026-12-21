@@ -100,9 +100,11 @@ impl Server {
     /// time.
     ///
     /// Each `OSC 52` copy the engine read
-    /// ([`TerminalEngine::take_clipboard_copies`]) goes, in order, to every
-    /// client whose focused pane is `pane_id`, on this machine and on other
-    /// machines alike, as an `OSC 52` host write.
+    /// ([`TerminalEngine::take_clipboard_copies`]) goes, in order, to the
+    /// client that takes a copy for `pane_id` (the pane's operator, or, with
+    /// no operator, its session's one attached client) as an `OSC 52` host
+    /// write. A pane with several attached clients and no operator sends the
+    /// copy to none of them.
     ///
     /// A chunk that changes an input of a floating pane's display title
     /// (`is_pane_title_input_changed`) also marks the view changed of every

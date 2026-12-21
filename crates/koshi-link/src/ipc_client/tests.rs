@@ -5234,7 +5234,7 @@ fn a_copy_in_one_part_is_prepared_then_committed_and_returns_the_routing() {
         vec![build_accepting_copy_script(vec![
             IpcResult::Prepared,
             IpcResult::ClipboardCopyRouted {
-                should_run_clipboard_tool: false,
+                is_copy_taken_by_terminal: false,
             },
         ])],
     );
@@ -5254,7 +5254,7 @@ fn a_copy_in_one_part_is_prepared_then_committed_and_returns_the_routing() {
     assert_eq!(
         copy_answer,
         ClipboardCopyAnswer::Routed {
-            should_run_clipboard_tool: false
+            is_copy_taken_by_terminal: false
         }
     );
     assert_eq!(
@@ -5287,7 +5287,7 @@ fn an_empty_copy_goes_as_one_prepared_clipboard_copy_with_no_bytes() {
         vec![build_accepting_copy_script(vec![
             IpcResult::Prepared,
             IpcResult::ClipboardCopyRouted {
-                should_run_clipboard_tool: true,
+                is_copy_taken_by_terminal: true,
             },
         ])],
     );
@@ -5307,7 +5307,7 @@ fn an_empty_copy_goes_as_one_prepared_clipboard_copy_with_no_bytes() {
     assert_eq!(
         copy_answer,
         ClipboardCopyAnswer::Routed {
-            should_run_clipboard_tool: true
+            is_copy_taken_by_terminal: true
         }
     );
     assert_eq!(
@@ -5341,7 +5341,7 @@ fn a_part_the_session_takes_is_followed_by_the_last_part_under_the_next_request_
             IpcResult::ClipboardCopyPartTaken,
             IpcResult::Prepared,
             IpcResult::ClipboardCopyRouted {
-                should_run_clipboard_tool: false,
+                is_copy_taken_by_terminal: false,
             },
         ])],
     );
@@ -5365,7 +5365,7 @@ fn a_part_the_session_takes_is_followed_by_the_last_part_under_the_next_request_
     assert_eq!(
         last_copy_answer,
         ClipboardCopyAnswer::Routed {
-            should_run_clipboard_tool: false
+            is_copy_taken_by_terminal: false
         }
     );
     assert_eq!(
@@ -5404,7 +5404,7 @@ fn a_part_the_session_does_not_take_is_answered_as_routed_and_the_caller_hangs_u
         session_id,
         vec![build_accepting_copy_script(vec![
             IpcResult::ClipboardCopyRouted {
-                should_run_clipboard_tool: true,
+                is_copy_taken_by_terminal: false,
             },
         ])],
     );
@@ -5424,7 +5424,7 @@ fn a_part_the_session_does_not_take_is_answered_as_routed_and_the_caller_hangs_u
     assert_eq!(
         copy_answer,
         ClipboardCopyAnswer::Routed {
-            should_run_clipboard_tool: true
+            is_copy_taken_by_terminal: false
         }
     );
     assert_eq!(
@@ -5449,7 +5449,7 @@ fn a_later_part_has_its_own_answer_timeout_counted_from_its_send() {
             IpcResult::ClipboardCopyPartTaken,
             IpcResult::Prepared,
             IpcResult::ClipboardCopyRouted {
-                should_run_clipboard_tool: false,
+                is_copy_taken_by_terminal: false,
             },
         ])],
     );
@@ -5474,7 +5474,7 @@ fn a_later_part_has_its_own_answer_timeout_counted_from_its_send() {
     assert_eq!(
         last_copy_answer,
         ClipboardCopyAnswer::Routed {
-            should_run_clipboard_tool: false
+            is_copy_taken_by_terminal: false
         }
     );
 }
@@ -5671,7 +5671,7 @@ fn a_copy_refused_for_its_token_goes_again_once_the_session_advertises_another()
             build_accepting_copy_script(vec![
                 IpcResult::Prepared,
                 IpcResult::ClipboardCopyRouted {
-                    should_run_clipboard_tool: false,
+                    is_copy_taken_by_terminal: false,
                 },
             ]),
         ],
@@ -5692,7 +5692,7 @@ fn a_copy_refused_for_its_token_goes_again_once_the_session_advertises_another()
     assert_eq!(
         copy_answer,
         ClipboardCopyAnswer::Routed {
-            should_run_clipboard_tool: false
+            is_copy_taken_by_terminal: false
         }
     );
     let expected_copy_request = IpcRequest {

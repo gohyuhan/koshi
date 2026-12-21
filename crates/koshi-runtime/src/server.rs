@@ -392,6 +392,11 @@ pub struct Server {
     /// ([`offer_download`](Self::offer_download)). An image swap carries each
     /// one ([`carry_out`](Self::carry_out), [`resume`](Self::resume)).
     pub(crate) download_offers: DownloadOffers,
+    /// The client that wrote to each pane last, by pane. A client no
+    /// session holds records nothing. An entry goes with its pane. An image
+    /// swap carries the map ([`carry_out`](Self::carry_out),
+    /// [`resume`](Self::resume)); a client that leaves keeps its entries.
+    pub(crate) last_operator_client_id_by_pane_id: HashMap<PaneId, ClientId>,
     /// The client whose keys, paste, or binding write last reached each pane
     /// ([`record_pane_typist`](Self::record_pane_typist)), by pane. An entry
     /// goes with its pane, and with its client's record. An image swap
@@ -478,6 +483,7 @@ impl Server {
             remote_attachment_by_client_id: HashMap::new(),
             viewer_consent_by_client_id: HashMap::new(),
             download_offers: DownloadOffers::default(),
+            last_operator_client_id_by_pane_id: HashMap::new(),
             last_typist_client_id_by_pane_id: HashMap::new(),
             notification_relay_windows_by_pane_id: HashMap::new(),
             port_scan_sender: None,
@@ -575,6 +581,11 @@ impl Server {
             .collect();
         server.saved_view_store = body.saved_view_store;
         server.session_by_id = body.session_by_id;
+        server.last_operator_client_id_by_pane_id = body
+            .last_operator_client_id_by_pane_id
+            .into_iter()
+            .filter(|(pane_id, _)| server.get_session_for_pane(*pane_id).is_some())
+            .collect();
         server.last_typist_client_id_by_pane_id = body
             .last_typist_client_id_by_pane_id
             .into_iter()
@@ -791,6 +802,9 @@ impl Server {
             saved_view_store: std::mem::take(&mut self.saved_view_store),
             left_running_child_process_ids: Vec::new(),
             download_offers: self.list_carried_download_offers(),
+            last_operator_client_id_by_pane_id: std::mem::take(
+                &mut self.last_operator_client_id_by_pane_id,
+            ),
             last_typist_client_id_by_pane_id: std::mem::take(
                 &mut self.last_typist_client_id_by_pane_id,
             ),

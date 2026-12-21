@@ -608,53 +608,63 @@ A program in a pane can copy text to the clipboard in two ways:
   terminal it runs in. Example: `printf '\033]52;c;aGk=\a'` copies `hi`.
 - It runs a clipboard tool: `pbcopy`, `xclip`, `xsel` or `wl-copy`.
 
-This block decides whether koshi passes those copies on to your terminal. The
+This block decides whether koshi passes those copies on to a terminal. The
 session reads it: the session server takes it from the `koshi.kdl` it read when
 the session started, reads it again each time `koshi.kdl` changes, and reads it
 again when the session restarts into a new build, such as the one `koshi update`
 starts.
 
-With `allow #false`, the default, an `OSC 52` copy reaches no clipboard, and a
-clipboard tool runs as it does outside koshi.
+A copy goes to the pane's operator. The operator is the terminal whose key,
+pasted text, mouse button press or key-binding write last reached the pane. A
+wheel turn and a pointer move do not count. A view takeover moves the operator
+entry to the terminal that takes the view. The entry stays when its terminal
+leaves, so the next copy does not reach another terminal. A closed pane drops
+the entry. With no operator, a copy goes to the only terminal attached to the
+session. With no operator and several attached terminals, no terminal gets the
+copy.
 
-With `allow #true`, an `OSC 52` copy goes to the terminal of every client whose
-focused pane is the pane that wrote it. That terminal sets its own clipboard
-when it reads `OSC 52`. The copy keeps the clipboards it names: `c` for the
-clipboard, `p` for the primary selection, `q` for the secondary selection, `s`
-for the selection, and `0` to `7` for the cut buffers. A copy that names none,
-such as `ESC ] 52 ; ; aGk= BEL`, lets that terminal choose. The copy keeps the
-decoded bytes unchanged, UTF-8 text or not: `ESC ] 52 ; c ; /w== BEL` copies
-the one byte `0xff`. A copy longer than `max-copy-bytes` reaches no terminal.
-An `OSC 52` request to read the clipboard gets no answer.
+With `allow #false`, an `OSC 52` copy reaches no clipboard, and a clipboard tool
+runs as it does outside koshi.
+
+With `allow #true`, the default, an `OSC 52` copy goes to the pane's operator
+terminal. That terminal sets its own clipboard when it reads `OSC 52`. The copy
+keeps the clipboards it names: `c` for the clipboard, `p` for the primary
+selection, `q` for the secondary selection, `s` for the selection, and `0` to
+`7` for the cut buffers. A copy that names none, such as
+`ESC ] 52 ; ; aGk= BEL`, lets that terminal choose. The copy keeps the decoded
+bytes unchanged, UTF-8 text or not: `ESC ] 52 ; c ; /w== BEL` copies the one
+byte `0xff`. A copy longer than `max-copy-bytes` reaches no terminal. An
+`OSC 52` request to read the clipboard gets no answer.
 
 On Linux and macOS, every pane has the session's viewer tools folder first on
 `PATH`: `session-<uuid>.viewer-tools`. The folder holds stand-ins for
 `xdg-open`, `x-www-browser` and `www-browser`, and for `open` on macOS. On
-Linux it holds an `open` stand-in when the session's `PATH` has no real
-`open` ([cli.md](cli.md#opening-files-and-links)).
-With `allow #true`, the folder also holds a stand-in for each of `pbcopy`,
-`xclip`, `xsel` and `wl-copy` that the session finds on its own `PATH` when it
-starts. A copy made through a stand-in
-goes to the terminal of each client on another machine, a terminal that joined
-with `koshi attach --remote`, whose focused pane is that pane. The real tool
-runs too, with the same arguments and the same input, unless every client that
-focuses the pane is on another machine and each one's link took the copy. A
-link that dropped still takes copies until koshi notices the drop, as
-[`remote-link-timeout-ms`](#remote-link-timeout-ms) describes, but its terminal
-does not get them. Example: when the only client that focuses the pane is a
-laptop whose network dropped, the laptop's link takes the copy, the real tool
-does not run, and the copy reaches no clipboard.
+Linux it holds an `open` stand-in when the session's `PATH` has no real `open`
+([cli.md](cli.md#opening-files-and-links)). With `allow #true`, the folder also
+holds a stand-in for each of `pbcopy`, `xclip`, `xsel` and `wl-copy` that the
+session finds on its own `PATH` when it starts. A copy made through a stand-in
+goes to the pane's operator terminal, on this machine or on another one. The
+real tool runs too, with the same arguments and the same input, when one
+exists. If a terminal took the copy, the stand-in exits with code 0 and hides
+the real tool's error text. If no terminal took the copy, the real tool's exit
+code and its error text pass through. A link that dropped still lets its
+terminal take copies until koshi notices the drop, as
+[`remote-link-timeout-ms`](#remote-link-timeout-ms) describes, but that
+terminal does not get them. Example: when the operator's laptop loses its
+network, the laptop's link still takes the copy and the copy reaches no remote
+clipboard; the real tool still runs on the session machine, so the local
+clipboard changes when that tool succeeds.
 
-Example: `printf hi | xclip -selection clipboard` in a pane that only a
-terminal on another machine focuses puts `hi` on that terminal's clipboard, and
-the real `xclip` does not run. In a pane that your terminal on the session's
-machine focuses, the real `xclip` runs as it does outside koshi.
+Example: `printf hi | xclip -selection clipboard` in a pane that Bob typed in
+last puts `hi` on Bob's terminal clipboard, and Alice's clipboard does not
+change. The real `xclip` also runs on the session machine.
 
 A terminal on another machine gets every copy as text. Example: `pbcopy` input
 that begins with an RTF header, which the real `pbcopy` keeps as rich text,
 arrives there as its RTF source.
 
-The real tool runs alone, as it does outside koshi, for these calls:
+The real tool runs as it does outside koshi, with the same arguments and
+input, for these calls:
 
 - a read, a clear, or a copy of another type than plain text, such as
   `xclip -o`, `wl-copy --clear` or `xclip -target image/png`;
@@ -671,8 +681,9 @@ The stand-in keeps every byte of input it read until the copy ends, at most
 `max-copy-bytes` plus 12582775 bytes. When the real tool runs, it reads those
 bytes, then the rest of the input.
 
-No stand-in sees these copies:
+On a Linux or macOS session machine, no stand-in sees these copies:
 
+- a program that calls the system clipboard with no clipboard tool;
 - a tool started by its full path, such as `/usr/bin/xclip`;
 - a tool started through `sudo`, or inside a container;
 - a tool in a folder that a shell startup file puts in front of the stand-ins
@@ -685,12 +696,16 @@ that file runs `path_helper`. `path_helper` puts the folders that `/etc/paths`
 lists, `/usr/bin` among them, in front of the stand-ins, and `pbcopy` then runs
 from `/usr/bin`. The shell that koshi starts in a new pane is not a login shell.
 
-On Windows, no stand-in replaces a clipboard tool: `clip.exe` copies on the
-session's machine only.
+On a Linux session machine with no display and no clipboard tool, Neovim with
+`clipboard=unnamedplus` finds no provider and copies nothing.
+
+On Windows, no stand-in replaces a clipboard tool: `clip.exe`, `Set-Clipboard`
+and a program that calls the Windows clipboard copy on the session's machine
+only. An `OSC 52` copy follows the rule above.
 
 | Key | Value / type | Default | Since |
 |---|---|---|---|
-| `allow` | boolean — pass the clipboard copies that programs in panes make on to your terminal | `#false` | ≥ 0.6.0 |
+| `allow` | boolean — pass the clipboard copies that programs in panes make on to your terminal | `#true` | ≥ 0.6.0 |
 | `max-copy-bytes` | integer, at least `1` — the longest copy in decoded bytes | `8388608` (8 MiB) | ≥ 0.6.0 |
 
 ## `terminal`
@@ -1488,7 +1503,7 @@ attention {
 }
 
 pane-clipboard-writes {
-    allow #false
+    allow #true
     max-copy-bytes 8388608   // 8 MiB
 }
 

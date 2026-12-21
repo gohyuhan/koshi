@@ -365,8 +365,9 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// in the style of every cell that a program linked. A pane state of format 6
 /// or older comes back with an empty table, and every cell of it comes back in
 /// no link. Format 7 also holds each pane's last typist on the body, as
-/// `last_typist_client_id_by_pane_id`; a body of format 6 or older takes an
-/// empty map.
+/// `last_typist_client_id_by_pane_id`, and each pane's last operator, as
+/// `last_operator_client_id_by_pane_id`; a body of format 6 or older takes
+/// empty maps.
 pub const RESUME_FORMAT: Surface = Surface {
     surface_name: "resume file format",
     minimum_version: 1,
