@@ -651,8 +651,9 @@ code and its error text pass through. A link that dropped still lets its
 terminal take copies until koshi notices the drop, as
 [`remote-link-timeout-ms`](#remote-link-timeout-ms) describes, but that
 terminal does not get them. Example: when the operator's laptop loses its
-network, the laptop's link still takes the copy, the real tool runs, and the
-copy reaches no clipboard.
+network, the laptop's link still takes the copy and the copy reaches no remote
+clipboard; the real tool still runs on the session machine, so the local
+clipboard changes when that tool succeeds.
 
 Example: `printf hi | xclip -selection clipboard` in a pane that Bob typed in
 last puts `hi` on Bob's terminal clipboard, and Alice's clipboard does not

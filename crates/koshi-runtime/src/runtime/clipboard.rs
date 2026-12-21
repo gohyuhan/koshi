@@ -25,7 +25,8 @@
 //! Example: a client on this machine types in pane 3, and a client on another
 //! machine presses a mouse button in a program that reports mouse clicks in
 //! pane 3. A `pbcopy` in pane 3 puts its text on the other machine's clipboard,
-//! and the local clipboard keeps its text.
+//! and the real local `pbcopy` also runs with the same input, so the local
+//! clipboard changes when that tool succeeds.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;

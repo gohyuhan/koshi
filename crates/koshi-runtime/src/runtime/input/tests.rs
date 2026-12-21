@@ -3150,6 +3150,7 @@ fn keys_and_paste_set_the_last_typist_and_pane_operator_and_mouse_input_sets_onl
     let (mut server, _fake_pty_backend, alice_client_id, _viewer) = build_test_server();
     let pane_id = get_only_pane_id(&server);
     let bob_client_id = attach_second_client(&mut server, alice_client_id, Some(pane_id));
+    let carol_client_id = attach_second_client(&mut server, alice_client_id, Some(pane_id));
 
     server.handle_key_inputs(
         alice_client_id,
@@ -3239,7 +3240,7 @@ fn keys_and_paste_set_the_last_typist_and_pane_operator_and_mouse_input_sets_onl
         Instant::now(),
     );
     server.write_alternate_scroll_arrows_with_input_sequence(
-        alice_client_id,
+        carol_client_id,
         pane_id,
         true,
         1,

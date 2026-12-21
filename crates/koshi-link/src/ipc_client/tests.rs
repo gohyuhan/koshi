@@ -5404,7 +5404,7 @@ fn a_part_the_session_does_not_take_is_answered_as_routed_and_the_caller_hangs_u
         session_id,
         vec![build_accepting_copy_script(vec![
             IpcResult::ClipboardCopyRouted {
-                is_copy_taken_by_terminal: true,
+                is_copy_taken_by_terminal: false,
             },
         ])],
     );
@@ -5424,7 +5424,7 @@ fn a_part_the_session_does_not_take_is_answered_as_routed_and_the_caller_hangs_u
     assert_eq!(
         copy_answer,
         ClipboardCopyAnswer::Routed {
-            is_copy_taken_by_terminal: true
+            is_copy_taken_by_terminal: false
         }
     );
     assert_eq!(

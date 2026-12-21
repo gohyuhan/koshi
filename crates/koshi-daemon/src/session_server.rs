@@ -696,9 +696,10 @@ impl WatchedConfigFiles for SessionConfigFiles {
     /// Read `koshi.kdl` again. A read that differs from the last one, its
     /// warnings and `watch_failure_texts` included, goes to the event loop
     /// as one [`RuntimeEvent::AppConfigFileRead`] that carries the warnings
-    /// the last read did not give. On Unix, a file that parsed first
-    /// refreshes the stand-in viewer tools
-    /// ([`refresh_session_viewer_tools`]).
+    /// the last read did not give. On Unix, a file that parsed refreshes the
+    /// stand-in viewer tools with its settings, a file that is absent
+    /// refreshes them with the built-in defaults, and a refused file keeps
+    /// the tools it has ([`refresh_session_viewer_tools`]).
     fn reload_config_files(&mut self, watch_failure_texts: Vec<String>) -> bool {
         let (app_config_reading, _, mut config_warnings) =
             load_app_config_file(Some(&self.config_directory)).into_app_config_reading();
@@ -711,12 +712,16 @@ impl WatchedConfigFiles for SessionConfigFiles {
         let new_config_warnings =
             list_new_config_warnings(&self.last_config_warnings, &config_warnings);
         #[cfg(unix)]
-        if let ConfigFileReading::Parsed(app_config_layer) = &app_config_reading {
-            refresh_session_viewer_tools(
+        match &app_config_reading {
+            ConfigFileReading::Parsed(app_config_layer) => refresh_session_viewer_tools(
                 &self.viewer_tool_directory,
                 &self.program_path,
                 Some(app_config_layer),
-            );
+            ),
+            ConfigFileReading::Absent => {
+                refresh_session_viewer_tools(&self.viewer_tool_directory, &self.program_path, None)
+            }
+            ConfigFileReading::Refused => {}
         }
         self.last_app_config_reading = app_config_reading.clone();
         self.last_config_warnings = config_warnings;

@@ -70,8 +70,8 @@ use common::session_connection::{
 };
 use common::{
     build_koshi_command_under_home, build_shell_spawn_spec, build_short_test_directory,
-    resolve_runtime_directory_under_home, write_test_config, SessionProcess,
-    POLL_INTERVAL_DURATION, SESSION_SERVER_NAME, WAIT_DURATION,
+    resolve_config_directory_under_home, resolve_runtime_directory_under_home, write_test_config,
+    SessionProcess, POLL_INTERVAL_DURATION, SESSION_SERVER_NAME, WAIT_DURATION,
 };
 
 /// The folder of stand-ins, named as a session names its own.
@@ -971,6 +971,31 @@ fn a_session_with_writes_off_keeps_viewer_stand_ins_and_leaves_out_clipboard_sta
     kill_session(&mut session);
 
     assert!(!viewer_tool_directory.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_the_koshi_kdl_restores_the_clipboard_stand_ins() {
+    let mut session =
+        start_session_with_fake_tool("version 2\npane-clipboard-writes {\n    allow #false\n}\n");
+    let viewer_tool_directory =
+        resolve_viewer_tool_directory_path(&session.runtime_directory, session.session_id);
+    assert!(!viewer_tool_directory.join("xclip").exists());
+
+    let app_config_path =
+        resolve_config_directory_under_home(session.home_directory.path()).join("koshi.kdl");
+    std::fs::remove_file(&app_config_path).expect("the config file is removed");
+
+    let wait_deadline = Instant::now() + WAIT_DURATION;
+    while !viewer_tool_directory.join("xclip").exists() {
+        assert!(
+            Instant::now() < wait_deadline,
+            "removing koshi.kdl never restored the clipboard stand-ins"
+        );
+        std::thread::sleep(POLL_INTERVAL_DURATION);
+    }
+
+    kill_session(&mut session);
 }
 
 #[cfg(windows)]

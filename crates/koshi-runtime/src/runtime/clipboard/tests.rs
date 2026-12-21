@@ -865,8 +865,8 @@ fn a_tool_copy_for_a_pane_no_client_focuses_is_not_routed() {
 #[test]
 fn a_tool_copy_whose_operator_lost_its_receiver_is_not_routed() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
-    fixture.record_local_operator();
-    drop(fixture.local_receiver);
+    fixture.record_remote_operator();
+    drop(fixture.remote_receiver);
 
     assert!(!fixture
         .server
