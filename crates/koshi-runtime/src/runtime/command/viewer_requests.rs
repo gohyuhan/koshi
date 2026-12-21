@@ -185,7 +185,7 @@ impl Server {
         clipboard_targets: String,
         response_sender: Sender<IpcResult>,
     ) {
-        self.request_clipboard_read(
+        let _ = self.request_clipboard_read(
             caller_origin,
             pane_id,
             receiving_client_id,
@@ -199,7 +199,7 @@ impl Server {
         &mut self,
         pane_id: PaneId,
         clipboard_targets: String,
-    ) {
+    ) -> Option<Vec<u8>> {
         self.request_clipboard_read(
             ClientOrigin::Local { is_same_user: true },
             pane_id,
@@ -207,7 +207,7 @@ impl Server {
             None,
             Some(pane_id),
             clipboard_targets,
-        );
+        )
     }
 
     fn request_clipboard_read(
@@ -218,14 +218,14 @@ impl Server {
         response_sender: Option<Sender<IpcResult>>,
         osc52_pane_id: Option<PaneId>,
         clipboard_targets: String,
-    ) {
-        let refuse = |server: &mut Self, refusal: ClipboardReadRefusal| {
-            server.settle_clipboard_read(
+    ) -> Option<Vec<u8>> {
+        let refuse = |refusal: ClipboardReadRefusal| -> Option<Vec<u8>> {
+            refuse_immediate_clipboard_read(
                 response_sender.as_ref(),
                 osc52_pane_id,
                 &clipboard_targets,
-                ClipboardReadOutcome::Refused { refusal },
-            );
+                refusal,
+            )
         };
         if self.event_bus.get_ending_notice().get_session_ending()
             == Some(SessionEnding::Restarting)
@@ -236,43 +236,34 @@ impl Server {
                     message: SESSION_RESTARTING_MESSAGE.to_owned(),
                 }));
             }
-            if let Some(pane_id) = osc52_pane_id {
-                self.settle_clipboard_read(
-                    None,
-                    Some(pane_id),
+            return osc52_pane_id.map(|_| {
+                encode_osc52_read_reply(
                     &clipboard_targets,
-                    ClipboardReadOutcome::Refused {
+                    &ClipboardReadOutcome::Refused {
                         refusal: ClipboardReadRefusal::TimedOut,
                     },
-                );
-            }
-            return;
+                )
+            });
         }
         if self.get_session_for_pane(pane_id).is_none() {
-            refuse(self, ClipboardReadRefusal::NoReceivingTerminal);
-            return;
+            return refuse(ClipboardReadRefusal::NoReceivingTerminal);
         }
         if !can_pane_command_use_viewer(caller_origin) {
-            refuse(self, ClipboardReadRefusal::MissingAccess);
-            return;
+            return refuse(ClipboardReadRefusal::MissingAccess);
         }
         if !clipboard_targets.is_empty() && clipboard_targets != "c" {
-            refuse(self, ClipboardReadRefusal::UnsupportedSelection);
-            return;
+            return refuse(ClipboardReadRefusal::UnsupportedSelection);
         }
         let receiving_client_id = match self.select_receiving_client(pane_id, receiving_client_id) {
             ReceivingChoice::Client(client_id) => client_id,
             ReceivingChoice::Refused(ReceivingRefusal::Denied, _) => {
-                refuse(self, ClipboardReadRefusal::Denied);
-                return;
+                return refuse(ClipboardReadRefusal::Denied);
             }
             ReceivingChoice::Refused(ReceivingRefusal::MissingAccess, _) => {
-                refuse(self, ClipboardReadRefusal::MissingAccess);
-                return;
+                return refuse(ClipboardReadRefusal::MissingAccess);
             }
             ReceivingChoice::Refused(_, _) => {
-                refuse(self, ClipboardReadRefusal::NoReceivingTerminal);
-                return;
+                return refuse(ClipboardReadRefusal::NoReceivingTerminal);
             }
         };
         if self
@@ -281,12 +272,10 @@ impl Server {
             .values()
             .any(|waiting| waiting.client_id == receiving_client_id)
         {
-            refuse(self, ClipboardReadRefusal::ReadingInProgress);
-            return;
+            return refuse(ClipboardReadRefusal::ReadingInProgress);
         }
         let Some(subscriber_id) = self.find_subscriber_id_by_client_id(receiving_client_id) else {
-            refuse(self, ClipboardReadRefusal::NoReceivingTerminal);
-            return;
+            return refuse(ClipboardReadRefusal::NoReceivingTerminal);
         };
         let clipboard_read_request_id = self.waiting_viewer_requests.next_clipboard_read_request_id;
         self.waiting_viewer_requests.next_clipboard_read_request_id += 1;
@@ -295,8 +284,7 @@ impl Server {
             clipboard_read_request_id,
             pane_id,
         ) {
-            refuse(self, ClipboardReadRefusal::NoReceivingTerminal);
-            return;
+            return refuse(ClipboardReadRefusal::NoReceivingTerminal);
         }
         self.waiting_viewer_requests
             .clipboard_read_by_request_id
@@ -310,6 +298,7 @@ impl Server {
                     deadline: Instant::now() + REMOTE_CLIPBOARD_READ_TIMEOUT,
                 },
             );
+        None
     }
 
     fn settle_clipboard_read(
@@ -327,34 +316,20 @@ impl Server {
         }
     }
 
-    fn write_osc52_read_reply(
+    pub(crate) fn write_osc52_read_reply(
         &mut self,
         pane_id: PaneId,
         clipboard_targets: &str,
         outcome: &ClipboardReadOutcome,
     ) {
-        let (reply_targets, clipboard_text) = match outcome {
-            ClipboardReadOutcome::Text { clipboard_text } => ("c", clipboard_text.as_str()),
-            ClipboardReadOutcome::Refused { .. } => (
-                clipboard_targets
-                    .chars()
-                    .next()
-                    .map(|first_target| &clipboard_targets[..first_target.len_utf8()])
-                    .unwrap_or("c"),
-                "",
-            ),
-        };
-        let mut reply_bytes = Vec::with_capacity(
-            "\x1b]52;".len() + reply_targets.len() + 2 + clipboard_text.len().div_ceil(3) * 4,
-        );
-        reply_bytes.extend_from_slice(b"\x1b]52;");
-        reply_bytes.extend_from_slice(reply_targets.as_bytes());
-        reply_bytes.push(b';');
-        reply_bytes.extend_from_slice(STANDARD.encode(clipboard_text.as_bytes()).as_bytes());
-        reply_bytes.extend_from_slice(b"\x1b\\");
+        let reply_bytes = encode_osc52_read_reply(clipboard_targets, outcome);
+        self.write_osc52_read_reply_bytes(pane_id, &reply_bytes);
+    }
+
+    pub(crate) fn write_osc52_read_reply_bytes(&mut self, pane_id: PaneId, reply_bytes: &[u8]) {
         if let Err(write_error) = self
             .get_pty_backend()
-            .write_pane_input(pane_id, &reply_bytes)
+            .write_pane_input(pane_id, reply_bytes)
         {
             tracing::warn!(
                 %pane_id,
@@ -644,3 +619,42 @@ impl Server {
 
 #[cfg(test)]
 mod tests;
+
+/// The next OSC 52 read reply for `pane_id` when `request_clipboard_read`
+/// refuses the request before it reaches a receiving terminal.
+fn refuse_immediate_clipboard_read(
+    response_sender: Option<&Sender<IpcResult>>,
+    osc52_pane_id: Option<PaneId>,
+    clipboard_targets: &str,
+    refusal: ClipboardReadRefusal,
+) -> Option<Vec<u8>> {
+    let outcome = ClipboardReadOutcome::Refused { refusal };
+    if let Some(response_sender) = response_sender {
+        let _ = response_sender.send(IpcResult::ClipboardRead(outcome.clone()));
+    }
+    osc52_pane_id.map(|_| encode_osc52_read_reply(clipboard_targets, &outcome))
+}
+
+/// The OSC 52 reply bytes for `outcome`.
+fn encode_osc52_read_reply(clipboard_targets: &str, outcome: &ClipboardReadOutcome) -> Vec<u8> {
+    let (reply_targets, clipboard_text) = match outcome {
+        ClipboardReadOutcome::Text { clipboard_text } => ("c", clipboard_text.as_str()),
+        ClipboardReadOutcome::Refused { .. } => (
+            clipboard_targets
+                .chars()
+                .next()
+                .map(|first_target| &clipboard_targets[..first_target.len_utf8()])
+                .unwrap_or("c"),
+            "",
+        ),
+    };
+    let mut reply_bytes = Vec::with_capacity(
+        "\x1b]52;".len() + reply_targets.len() + 2 + clipboard_text.len().div_ceil(3) * 4,
+    );
+    reply_bytes.extend_from_slice(b"\x1b]52;");
+    reply_bytes.extend_from_slice(reply_targets.as_bytes());
+    reply_bytes.push(b';');
+    reply_bytes.extend_from_slice(STANDARD.encode(clipboard_text.as_bytes()).as_bytes());
+    reply_bytes.extend_from_slice(b"\x1b\\");
+    reply_bytes
+}

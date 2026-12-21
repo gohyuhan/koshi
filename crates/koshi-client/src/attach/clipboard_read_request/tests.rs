@@ -1,7 +1,10 @@
 //! Tests for clipboard read request tracking and session clipboard copies.
 
-use super::super::tests::build_test_uplink;
+use super::super::tests::{
+    build_counted_attempt, build_quit_chord, build_test_uplink, TestViewerWithoutLink,
+};
 use super::*;
+use crate::attach::{AttachmentEnding, LinkRecovery, RedialSchedule};
 use crate::tests::build_test_client;
 use crate::ClipboardReadAnswer;
 use koshi_ipc::protocol::IpcRequest;
@@ -281,6 +284,128 @@ fn allow_reads_the_clipboard_and_answers_the_outcome() {
         )
     );
     assert_eq!(clipboard_read_requests.active_reader_count, 0);
+}
+
+#[test]
+fn stale_connection_finish_releases_the_worker_and_discards_the_old_text() {
+    let now = Instant::now();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let mut client = build_test_client();
+    let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
+    insert_pending_request(
+        &mut clipboard_read_requests,
+        1,
+        21,
+        now,
+        ClipboardReadStage::ReadingAllowed,
+    );
+    clipboard_read_requests.active_reader_count = 1;
+    clipboard_read_requests.connection_index = Some(2);
+    clipboard_read_requests.pending_by_request_id.clear();
+
+    clipboard_read_requests.handle_clipboard_read_finished(
+        &mut uplink,
+        &mut client,
+        1,
+        21,
+        ClipboardReadOutcome::Text {
+            clipboard_text: "old".to_owned(),
+        },
+        now,
+    );
+
+    assert_eq!(clipboard_read_requests.active_reader_count, 0);
+    assert!(clipboard_read_requests.pending_by_request_id.is_empty());
+    assert!(matches!(
+        request_receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+}
+
+#[test]
+fn stale_connection_finish_keeps_a_new_connection_request_with_the_same_id() {
+    let now = Instant::now();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let mut client = build_test_client();
+    let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
+    insert_pending_request(
+        &mut clipboard_read_requests,
+        2,
+        21,
+        now,
+        ClipboardReadStage::WaitingAnswer {
+            question_deadline: now + CLIPBOARD_READ_STEP_TIMEOUT,
+        },
+    );
+    clipboard_read_requests.active_reader_count = 2;
+
+    clipboard_read_requests.handle_clipboard_read_finished(
+        &mut uplink,
+        &mut client,
+        1,
+        21,
+        ClipboardReadOutcome::Text {
+            clipboard_text: "old".to_owned(),
+        },
+        now,
+    );
+
+    assert_eq!(clipboard_read_requests.active_reader_count, 1);
+    assert_eq!(
+        clipboard_read_requests
+            .pending_by_request_id
+            .get(&21)
+            .map(|pending| pending.connection_index),
+        Some(2)
+    );
+    assert!(matches!(
+        request_receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+}
+
+#[test]
+fn run_without_link_releases_a_clipboard_reader_from_the_previous_connection() {
+    let mut viewer = TestViewerWithoutLink::new();
+    let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
+    insert_pending_request(
+        &mut clipboard_read_requests,
+        1,
+        22,
+        Instant::now(),
+        ClipboardReadStage::ReadingAllowed,
+    );
+    clipboard_read_requests.active_reader_count = 1;
+    clipboard_read_requests.connection_index = Some(2);
+    clipboard_read_requests.pending_by_request_id.clear();
+    let finished_event = Incoming::ClipboardReadFinished {
+        connection_index: 1,
+        clipboard_read_request_id: 22,
+        outcome: ClipboardReadOutcome::Text {
+            clipboard_text: "old".to_owned(),
+        },
+    };
+    let quit_event = viewer.build_key_press_event(build_quit_chord());
+    let (attempt_rejoin, _attempt_count) = build_counted_attempt();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+
+    let result = viewer.run_without_link_on_uplink_with_clipboard_reads(
+        LinkRecovery::Redial(RedialSchedule::from_link_drop_at(Instant::now())),
+        vec![finished_event, quit_event],
+        attempt_rejoin,
+        &mut uplink,
+        &mut clipboard_read_requests,
+    );
+
+    assert_eq!(result.err(), Some(AttachmentEnding::LeftWhileReconnecting));
+    assert_eq!(clipboard_read_requests.active_reader_count, 0);
+    assert!(matches!(
+        request_receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
 }
 
 #[test]

@@ -385,7 +385,9 @@ fn second_clipboard_read_for_the_same_receiving_client_is_refused() {
 fn clipboard_read_refuses_a_pane_output_read_until_the_receiving_terminal_allows_it() {
     let (mut runtime, _client_id, pane_id, delivery_receiver) =
         build_remote_viewer_runtime(true, true);
-    runtime.read_clipboard_from_pane_output(pane_id, "c".to_owned());
+    assert!(runtime
+        .read_clipboard_from_pane_output(pane_id, "c".to_owned())
+        .is_none());
     assert!(matches!(
         expect_delivery(&delivery_receiver),
         Delivery::ClipboardReadRequested {
@@ -422,7 +424,9 @@ fn local_pane_output_read_waits_for_its_copy_and_the_receiving_terminal() {
     let (delivery_receiver, _writer_handoff) = runtime.subscribe(client_id, 60, None);
     runtime.handle_attach_answer_received(client_id);
     runtime.copy_to_clipboard(client_id, "hi");
-    runtime.read_clipboard_from_pane_output(pane_id, "c".to_owned());
+    assert!(runtime
+        .read_clipboard_from_pane_output(pane_id, "c".to_owned())
+        .is_none());
     assert!(matches!(
         expect_delivery(&delivery_receiver),
         Delivery::HostWrite

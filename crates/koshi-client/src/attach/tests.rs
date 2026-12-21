@@ -10827,6 +10827,27 @@ impl TestViewerWithoutLink {
         attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
         uplink: &mut Uplink,
     ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
+        let mut clipboard_read_requests =
+            clipboard_read_request::ClipboardReadRequests::new(self.incoming_sender.clone());
+        self.run_without_link_on_uplink_with_clipboard_reads(
+            link_recovery,
+            leftover_events,
+            attempt_rejoin,
+            uplink,
+            &mut clipboard_read_requests,
+        )
+    }
+
+    /// [`Self::run_without_link_on_uplink`] with the caller's clipboard-read
+    /// request manager.
+    pub(super) fn run_without_link_on_uplink_with_clipboard_reads(
+        &mut self,
+        link_recovery: LinkRecovery,
+        leftover_events: Vec<Incoming>,
+        attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
+        uplink: &mut Uplink,
+        clipboard_read_requests: &mut clipboard_read_request::ClipboardReadRequests,
+    ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
         run_without_link(
             link_recovery,
             leftover_events,
@@ -10837,6 +10858,7 @@ impl TestViewerWithoutLink {
             uplink,
             &mut std::io::sink(),
             &mut self.cell_size_query,
+            clipboard_read_requests,
             &self.incoming_sender,
             &self.incoming_receiver,
         )

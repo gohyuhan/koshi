@@ -4570,9 +4570,6 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                 }
                 | Incoming::ViewerSocketLocalConnectFinished {
                     connection_index, ..
-                }
-                | Incoming::ClipboardReadFinished {
-                    connection_index, ..
                 } if connection_index != current_connection_index => {}
                 Incoming::Painted {
                     received_painted_frame,
@@ -5203,6 +5200,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                 uplink,
                 terminal_writer,
                 cell_size_query,
+                &mut clipboard_read_requests,
                 &incoming_sender,
                 &incoming_receiver,
             ) {
@@ -6487,6 +6485,7 @@ fn run_without_link<B: Backend, W: Write>(
     uplink: &mut Uplink,
     terminal_writer: &mut W,
     cell_size_query: &mut terminal::CellSizeQuery,
+    clipboard_read_requests: &mut clipboard_read_request::ClipboardReadRequests,
     incoming_sender: &mpsc::SyncSender<Incoming>,
     incoming_receiver: &mpsc::Receiver<Incoming>,
 ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
@@ -6574,8 +6573,21 @@ fn run_without_link<B: Backend, W: Write>(
             | Incoming::ViewerSocketLocalBytes { .. }
             | Incoming::ViewerSocketLocalEnded { .. }
             | Incoming::ViewerSocketLocalWriterFinished { .. }
-            | Incoming::ViewerSocketLocalConnectFinished { .. }
-            | Incoming::ClipboardReadFinished { .. } => {}
+            | Incoming::ViewerSocketLocalConnectFinished { .. } => {}
+            Incoming::ClipboardReadFinished {
+                connection_index,
+                clipboard_read_request_id,
+                outcome,
+            } => {
+                clipboard_read_requests.handle_clipboard_read_finished(
+                    uplink,
+                    client,
+                    connection_index,
+                    clipboard_read_request_id,
+                    outcome,
+                    Instant::now(),
+                );
+            }
             Incoming::ViewerSocketShareSaveFinished {
                 share_socket_save_failure_detail,
                 ..

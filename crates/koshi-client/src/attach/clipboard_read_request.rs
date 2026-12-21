@@ -248,9 +248,10 @@ impl ClipboardReadRequests {
         let Some(pending) = self.pending_by_request_id.get(&clipboard_read_request_id) else {
             return;
         };
-        if pending.connection_index != connection_index
-            || self.connection_index != Some(connection_index)
-        {
+        if pending.connection_index != connection_index {
+            return;
+        }
+        if self.connection_index != Some(connection_index) {
             self.pending_by_request_id
                 .remove(&clipboard_read_request_id);
             return;
