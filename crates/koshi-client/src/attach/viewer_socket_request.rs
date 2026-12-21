@@ -5,15 +5,23 @@
 //! 1. A request is refused while this terminal does not allow the server to
 //!    act on it, or the terminal is not remote.
 //! 2. The request uses this terminal's own socket without asking when the
-//!    server's `share-sockets` lists the variable or `koshi forward ssh-agent`
-//!    runs for the server.
+//!    server's `share-sockets` lists the variable. It also uses that socket
+//!    for `SSH_AUTH_SOCK` while `koshi forward ssh-agent` runs for the server.
+//!    A stream that uses the running command alone ends when the command
+//!    stops. A stream whose variable `share-sockets` lists stays open. The
+//!    viewer checks the command every 250 ms.
 //! 3. Otherwise the terminal asks `Allow once`, `Always for desk` or `Deny`.
-//!    `Always` adds the variable to `share-sockets` of the server and allows
-//!    the request.
+//!    `Always` adds the variable to this attachment's shared list, queues a
+//!    write to `share-sockets` of the server, and allows the request. A
+//!    failed write posts `share-sockets was not saved: <detail>` and leaves
+//!    the config file unchanged.
 //! 4. A local socket is opened before the allow answer leaves. A missing,
 //!    failed or unreadable local socket answers refuse.
 //! 5. Bytes cross between the request's session socket and the local socket
-//!    in both directions. An end from either side ends the stream.
+//!    in both directions. An end from either side ends the stream. The viewer
+//!    allows at most 1 MiB of queued bytes across all viewer socket streams of
+//!    one attachment. A late accepted answer after the question timeout ends
+//!    its stream.
 //!
 //! A request that waits belongs to the connection it arrived on and removes
 //! its question after 30 seconds.

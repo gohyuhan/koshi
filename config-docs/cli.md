@@ -1784,8 +1784,10 @@ agent. The viewer's `remote-server "desk"` block must have
 `allow-remote-actions #true`. While the command runs, each connection to a
 pane's `SSH_AUTH_SOCK` on `desk` connects to the agent of this terminal. A pane
 on `desk` uses this terminal's agent with no question while the command runs.
-The command prints `this machine's ssh agent is shared with desk while this
-command runs` and stays running until Ctrl+C.
+A connection that uses the running command alone ends when the command stops.
+A connection whose variable `share-sockets` lists stays open. The viewer checks
+the command every 250 ms. The command prints `this machine's ssh agent is
+shared with desk while this command runs` and stays running until Ctrl+C.
 
 The viewer config of `desk` can share the agent without the command. Put
 `share-sockets "SSH_AUTH_SOCK"` in the `remote-server "desk"` block of
@@ -1793,7 +1795,8 @@ The viewer config of `desk` can share the agent without the command. Put
 neither the command nor the setting, the session asks `pane …a1b2 on desk asks
 to use your ssh agent (SSH_AUTH_SOCK)` on the receiving terminal. The first
 connection waits for `Allow once`, `Always for desk` or `Deny`. `Always for
-desk` writes the variable into `share-sockets` for that server.
+desk` writes the variable into `share-sockets` for that server; a failed write
+posts `share-sockets was not saved: <detail>` and leaves the config unchanged.
 [`koshi.kdl`](koshi.md#viewer-socket-variables)
 describes the fixed path that panes see and the refusal a denied connection
 gets. No key bytes leave this terminal. Each new connection selects the agent

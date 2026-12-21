@@ -566,30 +566,40 @@ machine types in the pane, and the session machine's `ssh-agent` answers.
 2. If the receiving terminal is on another machine, the session sends that
 terminal a viewer socket question. The question names the pane, the server
 and the variable, such as `pane …a1b2 on desk asks to use your ssh agent
-(SSH_AUTH_SOCK)`. Its buttons are `Allow once`, `Always for desk` and `Deny`.
-When the card or toast is too narrow for the full buttons, they read `Yes`,
-`Always` and `Deny`.
+(SSH_AUTH_SOCK)`. For another variable it reads `pane …a1b2 on desk asks to
+use your local socket (VAR)`. Its buttons are `Allow once`, `Always for
+desk` and `Deny`. When the card or toast is too narrow for the full buttons,
+they read `Yes`, `Always` and `Deny`, chosen by display width.
 3. `Allow once` connects the receiving terminal's own local socket for this
 connection only. The next connection asks again.
-4. `Always for desk` adds the variable to `share-sockets` in this terminal's
-`koshi.kdl` for that server, then connects the local socket. Later connections
-use the local socket with no question.
+4. `Always for desk` connects the local socket and adds the variable to this
+attachment's shared list. It queues a write that adds the variable to
+`share-sockets` in this terminal's `koshi.kdl` for that server; later
+connections from this attachment use the local socket with no question. A
+failed write posts `share-sockets was not saved: <detail>` and the config
+file keeps its old list.
 5. `Deny` gives the program the refusal bytes below. A question with no answer
-in 30 seconds gets the same refusal.
+in 30 seconds gets the same refusal. A late accepted answer ends its stream.
 
 The connection goes to the local socket only when the receiving terminal is a
 remote terminal with `allow-remote-actions #true` for that server and is
 sharing the variable: through `share-sockets`, a running
-`koshi forward ssh-agent`, or an answer to the viewer socket question.
-Otherwise the connection goes to the session's own socket. The viewer sends no
-key bytes and uses no signing operation itself. Every agent protocol byte
-travels unchanged between the program and the receiving terminal's own agent.
+`koshi forward ssh-agent` for `SSH_AUTH_SOCK`, or an answer to the viewer
+socket question. Otherwise the connection goes to the session's own socket.
+The viewer sends no key bytes and uses no signing operation itself. Every
+protocol byte travels unchanged between the program and the receiving
+terminal's own socket.
 
 A listed variable in `share-sockets` of that `remote-server` block skips the
 question. Example: `share-sockets "SSH_AUTH_SOCK"` makes every later
 connection use this terminal's agent. While `koshi forward ssh-agent` runs on
-this terminal for that server, every connection also uses this terminal's agent
-with no question. `koshi forward ssh-agent` keeps running until Ctrl+C.
+this terminal for that server, every connection to `SSH_AUTH_SOCK` also uses
+this terminal's agent with no question. A connection that uses the running
+command alone ends when the command stops. A connection whose variable
+`share-sockets` lists stays open. `koshi forward ssh-agent` stays running
+until Ctrl+C. The viewer checks the command every 250 ms. The viewer allows
+at most 1 MiB of queued bytes across all viewer socket streams of one
+attachment.
 
 A program that asks for `SSH_AUTH_SOCK` and gets no agent answer receives the
 agent protocol failure message `0x00 0x00 0x00 0x01 0x05`, which is
