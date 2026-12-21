@@ -41,7 +41,8 @@ pub const VIEWER_TOOL_NAMES: &[&str] = &["xdg-open", "x-www-browser", "www-brows
 
 /// The clipboard tools koshi stands in for, each by the name it runs under.
 #[cfg(unix)]
-pub const CLIPBOARD_TOOL_NAMES: &[&str] = &["pbcopy", "xclip", "xsel", "wl-copy"];
+pub const CLIPBOARD_TOOL_NAMES: &[&str] =
+    &["pbcopy", "pbpaste", "xclip", "xsel", "wl-copy", "wl-paste"];
 
 /// The real `tool_name`: the first regular file named `tool_name` that this
 /// user may run, in the order of `path_entries`, a `PATH` value. The path

@@ -40,6 +40,18 @@ pub struct ClipboardCopy {
     pub copied_bytes: Vec<u8>,
 }
 
+/// One finished `OSC 52` clipboard read request: `ESC ] 52 ; <targets> ; ?`,
+/// ended by `BEL` or by `ESC \`.
+///
+/// `ESC ] 52 ; c ; ? BEL` gives the read for the target `c`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardRead {
+    /// The targets the read names, as
+    /// [`push_clipboard_target`](koshi_core::clipboard::push_clipboard_target)
+    /// keeps them. Empty when the targets field names none.
+    pub clipboard_targets: String,
+}
+
 /// The size limits of the copies an OSC reader keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClipboardCopyLimit {

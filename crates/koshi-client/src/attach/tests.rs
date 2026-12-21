@@ -70,8 +70,9 @@ use koshi_ipc::frame::{
     FrameSlot, FrameTab, PaintedFrame,
 };
 use koshi_ipc::protocol::{
-    ConnectionToken, FiredAction, IpcErrorCode, IpcErrorPayload, IpcResponse, IpcResult,
-    PaintedInputView, ProcessImageId, ViewerOpenOptions, ViewerOpenRefusal, ViewerOpenTarget,
+    ClipboardReadRefusal, ConnectionToken, FiredAction, IpcErrorCode, IpcErrorPayload, IpcResponse,
+    IpcResult, PaintedInputView, ProcessImageId, ViewerOpenOptions, ViewerOpenRefusal,
+    ViewerOpenTarget,
 };
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame};
 use koshi_ipc::router::{
@@ -10471,7 +10472,7 @@ fn a_viewer_open_answer_from_another_connection_is_discarded() {
                 pane_id: PaneId::new(),
             }),
         ],
-        true,
+        false,
         |_, _, _| ViewerOpenOutcome::Opened,
         is_clipboard_read_answer,
     );
@@ -10482,7 +10483,7 @@ fn a_viewer_open_answer_from_another_connection_is_discarded() {
         Ok(IpcRequestKind::ClipboardReadAnswer {
             clipboard_read_request_id: 19,
             outcome: ClipboardReadOutcome::Refused {
-                refusal: ClipboardReadRefusal::ReadFailed,
+                refusal: ClipboardReadRefusal::Denied,
             },
         })
     );
@@ -10505,7 +10506,7 @@ fn a_clipboard_read_request_is_refused_as_not_read() {
         Ok(IpcRequestKind::ClipboardReadAnswer {
             clipboard_read_request_id: 19,
             outcome: ClipboardReadOutcome::Refused {
-                refusal: ClipboardReadRefusal::ReadFailed,
+                refusal: ClipboardReadRefusal::Denied,
             },
         })
     );

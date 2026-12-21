@@ -10,6 +10,7 @@
 //! user may run a file. On Windows, `standard_handles` keeps the standard
 //! handles of this process from passing to a child process by inheritance.
 
+pub mod clipboard_reader;
 pub mod detached_process;
 #[cfg(unix)]
 pub mod execute_permission;

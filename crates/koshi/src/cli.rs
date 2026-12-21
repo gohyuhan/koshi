@@ -930,6 +930,8 @@ pub enum CliCommand {
         #[arg(long = "client", value_parser = parse_client_id, value_name = "CLIENT_ID")]
         client_id: Option<ClientId>,
     },
+    /// Ask the receiving terminal to read its clipboard, then print the text.
+    Paste,
     /// Copy files and folders. In a pane: offer files of this machine to a
     /// terminal attached to the pane's session, which saves them to its
     /// download folder. With `--remote`: copy files of that server into this
@@ -1619,6 +1621,7 @@ impl CliCommand {
             | CliCommand::ServeRouter { .. }
             | CliCommand::ServeSession { .. }
             | CliCommand::ServePtySupervisor { .. }
+            | CliCommand::Paste
             | CliCommand::ResumeSupport => false,
         }
     }
@@ -2037,6 +2040,7 @@ impl CliCommand {
             | CliCommand::ServeRouter { .. }
             | CliCommand::ServeSession { .. }
             | CliCommand::ServePtySupervisor { .. }
+            | CliCommand::Paste
             | CliCommand::ResumeSupport => return None,
         };
         let action_reference = ActionReference::from_core_action_name(action_name)
@@ -2275,6 +2279,7 @@ impl CliCommand {
             | CliCommand::ServeRouter { .. }
             | CliCommand::ServeSession { .. }
             | CliCommand::ServePtySupervisor { .. }
+            | CliCommand::Paste
             | CliCommand::ResumeSupport => &[],
         }
     }

@@ -256,6 +256,60 @@ fn a_viewer_request_waiting_when_the_session_tells_clients_it_restarts_keeps_wai
 }
 
 #[test]
+fn osc52_read_replies_echo_a_target_and_use_c_for_empty_or_refused() {
+    let (mut runtime, fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
+    let session_id = SessionId::new();
+    create_session_with_attached_client(
+        &mut runtime,
+        session_id,
+        koshi_core::geometry::Size {
+            column_count: 80,
+            row_count: 24,
+        },
+        SystemTime::UNIX_EPOCH,
+    )
+    .expect("bootstrap the session");
+    let pane_id = runtime.session_by_id[&session_id]
+        .panes
+        .list_pane_records()
+        .next()
+        .expect("the session holds a pane")
+        .get_pane_id();
+    runtime.finish_local_clipboard_read(
+        None,
+        Some(pane_id),
+        "p",
+        ClipboardReadOutcome::Refused {
+            refusal: ClipboardReadRefusal::Denied,
+        },
+    );
+    runtime.finish_local_clipboard_read(
+        None,
+        Some(pane_id),
+        "p",
+        ClipboardReadOutcome::Text {
+            clipboard_text: "hi".to_owned(),
+        },
+    );
+    runtime.finish_local_clipboard_read(
+        None,
+        Some(pane_id),
+        "",
+        ClipboardReadOutcome::Text {
+            clipboard_text: "hi".to_owned(),
+        },
+    );
+    assert_eq!(
+        fake_pty_backend.list_pane_write_bytes(pane_id).unwrap(),
+        vec![
+            b"\x1b]52;c;\x1b\\".to_vec(),
+            b"\x1b]52;p;aGk=\x1b\\".to_vec(),
+            b"\x1b]52;c;aGk=\x1b\\".to_vec(),
+        ]
+    );
+}
+
+#[test]
 fn find_pane_link_for_a_missing_pane_is_no_link() {
     let (runtime, _fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
     assert_eq!(
@@ -283,6 +337,7 @@ fn clipboard_read_deadline_answers_timed_out_when_overdue() {
     let deadline = runtime
         .find_earliest_clipboard_read_deadline()
         .expect("a waiting clipboard read has a deadline");
+    assert!(deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(30));
     runtime.answer_overdue_clipboard_reads(deadline - Duration::from_millis(1));
     assert!(response_receiver.try_recv().is_err());
     runtime.answer_overdue_clipboard_reads(deadline);

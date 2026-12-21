@@ -24,6 +24,7 @@ koshi-sixel.workspace = true
 koshi-terminal.workspace = true
 ratatui = { workspace = true, features = ["crossterm"] }
 serde_json.workspace = true
+sha2.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 

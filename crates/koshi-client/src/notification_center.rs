@@ -39,7 +39,7 @@ use crate::mouse::{
 };
 use crate::notification_history::NotificationTakeError;
 use crate::notification_toast::ToastTiming;
-use crate::{Client, DownloadAnswer, ViewerOpenAnswer, ViewerSocketAnswer};
+use crate::{Client, ClipboardReadAnswer, DownloadAnswer, ViewerOpenAnswer, ViewerSocketAnswer};
 
 impl Client {
     /// Post `text` from koshi at `severity` `post_count` times in a row to
@@ -371,11 +371,51 @@ impl Client {
         std::mem::take(&mut self.queued_viewer_socket_answers)
     }
 
+    /// Post the question about the clipboard read request
+    /// `clipboard_read_request_id` for `pane_id` on `server_reference`.
+    pub(crate) fn post_clipboard_read_request_notification(
+        &mut self,
+        pane_id: koshi_core::ids::PaneId,
+        server_reference: &str,
+        clipboard_read_request_id: u64,
+        created_at: SystemTime,
+    ) {
+        let pane_label = pane_id.format_short_label();
+        let text = format!("{pane_label} on {server_reference} asks to read your clipboard");
+        let should_show_toasts = self.client_config.notifications.should_show_toasts;
+        self.notification_history.post_clipboard_read_request_entry(
+            &text,
+            clipboard_read_request_id,
+            created_at,
+            should_show_toasts,
+        );
+    }
+
+    /// Remove the entry that asks about the clipboard read request
+    /// `clipboard_read_request_id`.
+    pub(crate) fn remove_clipboard_read_request_notification(
+        &mut self,
+        clipboard_read_request_id: u64,
+    ) {
+        self.notification_history
+            .remove_clipboard_read_request_entry(clipboard_read_request_id);
+    }
+
+    /// Take the clipboard read answers queued since the last take, oldest
+    /// first.
+    pub(crate) fn take_clipboard_read_answers(&mut self) -> Vec<(u64, ClipboardReadAnswer)> {
+        std::mem::take(&mut self.queued_clipboard_read_answers)
+    }
+
     /// Give `question_answer` to the question the entry `notification_id`
     /// asks, and remove the entry: `SaveDownload` and `DeclineDownload`
     /// queue a download answer ([`answer_download_entry`](Self::answer_download_entry)),
-    /// and `Open`, `AlwaysOpen` and `DenyOpen` queue an open request answer.
-    /// An answer that the entry's question does not offer does nothing.
+    /// `Open`, `AlwaysOpen` and `DenyOpen` queue an open request answer, and
+    /// `AlwaysShareSocket` and `DenyShareSocket` queue a viewer socket
+    /// answer. `AllowOnce` queues a clipboard read answer for a clipboard read
+    /// entry, and a viewer socket answer otherwise. `DenyClipboardRead` queues
+    /// a clipboard read answer. An answer that the entry's question does not
+    /// offer does nothing.
     fn answer_question_entry(
         &mut self,
         notification_id: NotificationId,
@@ -394,7 +434,18 @@ impl Client {
             QuestionAnswer::AlwaysOpen => ViewerOpenAnswer::AlwaysOpen,
             QuestionAnswer::DenyOpen => ViewerOpenAnswer::Deny,
             QuestionAnswer::AllowOnce => {
-                self.answer_viewer_socket_entry(notification_id, ViewerSocketAnswer::AllowOnce);
+                if self
+                    .notification_history
+                    .find_entry_clipboard_read_request_id(notification_id)
+                    .is_some()
+                {
+                    self.answer_clipboard_read_entry(
+                        notification_id,
+                        ClipboardReadAnswer::AllowOnce,
+                    );
+                } else {
+                    self.answer_viewer_socket_entry(notification_id, ViewerSocketAnswer::AllowOnce);
+                }
                 return;
             }
             QuestionAnswer::AlwaysShareSocket => {
@@ -411,6 +462,10 @@ impl Client {
                 );
                 return;
             }
+            QuestionAnswer::DenyClipboardRead => {
+                self.answer_clipboard_read_entry(notification_id, ClipboardReadAnswer::Deny);
+                return;
+            }
         };
         let Some(open_on_viewer_request_id) = self
             .notification_history
@@ -420,6 +475,23 @@ impl Client {
         };
         self.queued_viewer_open_answers
             .push((open_on_viewer_request_id, viewer_open_answer));
+        self.notification_history
+            .dismiss_merged_entry(notification_id);
+    }
+
+    fn answer_clipboard_read_entry(
+        &mut self,
+        notification_id: NotificationId,
+        clipboard_read_answer: ClipboardReadAnswer,
+    ) {
+        let Some(clipboard_read_request_id) = self
+            .notification_history
+            .find_entry_clipboard_read_request_id(notification_id)
+        else {
+            return;
+        };
+        self.queued_clipboard_read_answers
+            .push((clipboard_read_request_id, clipboard_read_answer));
         self.notification_history
             .dismiss_merged_entry(notification_id);
     }

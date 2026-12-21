@@ -322,6 +322,17 @@ impl Server {
                 clipboard_read_request_id,
                 outcome,
             } => self.answer_clipboard_read(client_id, clipboard_read_request_id, outcome),
+            RuntimeEvent::LocalClipboardReadFinished {
+                response_sender,
+                osc52_pane_id,
+                clipboard_targets,
+                outcome,
+            } => self.finish_local_clipboard_read(
+                response_sender,
+                osc52_pane_id,
+                &clipboard_targets,
+                outcome,
+            ),
             RuntimeEvent::IpcFindPaneLink {
                 caller_origin,
                 pane_id,

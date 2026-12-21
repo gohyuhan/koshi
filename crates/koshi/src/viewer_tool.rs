@@ -119,6 +119,8 @@ pub enum ClipboardToolCall {
         /// Where the text of the copy comes from.
         copy_source: CopySource,
     },
+    /// Read the clipboard of the receiving terminal through `koshi paste`.
+    Read,
     /// Run the real tool with the same arguments, and with standard input
     /// untouched.
     PassThrough,
@@ -219,6 +221,18 @@ pub fn run_clipboard_tool(tool_name: &str) -> ExitCode {
         ),
         None => ClipboardToolCall::PassThrough,
     };
+    if clipboard_tool_call == ClipboardToolCall::Read {
+        if let Ok(Some(_)) = InSessionContext::from_env() {
+            return match crate::paste::run_paste_command() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(paste_error) => {
+                    eprintln!("koshi: {tool_name}: {paste_error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        return run_real_clipboard_tool(tool_name, &invoked_name, &tool_arguments, None, false);
+    }
     let ClipboardToolCall::Copy {
         clipboard_targets,
         copy_source,
@@ -457,7 +471,7 @@ impl<InputReader: Read> CopyInput<InputReader> {
 ///   starts with `-` after the first word passes through.
 ///
 /// Example: `xclip` with `["-sel", "clip"]` and standard input from a pipe
-/// copies standard input to `c`, and `xclip` with `["-o"]` passes through.
+/// copies standard input to `c`, and `xclip` with `["-o"]` reads the clipboard.
 #[must_use]
 pub fn parse_clipboard_tool_call(
     tool_name: &str,
@@ -467,11 +481,64 @@ pub fn parse_clipboard_tool_call(
 ) -> ClipboardToolCall {
     match tool_name {
         "pbcopy" => parse_pbcopy_call(tool_arguments),
+        "pbpaste" => parse_pbpaste_call(tool_arguments),
         "xclip" => parse_xclip_call(tool_arguments, is_stdin_terminal),
         "xsel" => parse_xsel_call(tool_arguments, is_stdin_terminal, is_stdout_terminal),
         "wl-copy" => parse_wl_copy_call(tool_arguments),
+        "wl-paste" => parse_wl_paste_call(tool_arguments),
         _ => ClipboardToolCall::PassThrough,
     }
+}
+/// The `pbpaste` call `tool_arguments` makes, as [`parse_clipboard_tool_call`]
+/// states. A plain-text read of the general pasteboard passes: each option is
+/// `-Prefer txt` or `-pboard general`.
+fn parse_pbpaste_call(tool_arguments: &[&str]) -> ClipboardToolCall {
+    let mut argument_index = 0;
+    while let Some(&tool_argument) = tool_arguments.get(argument_index) {
+        argument_index += 1;
+        let expected_value = match tool_argument {
+            "-Prefer" => "txt",
+            "-pboard" => "general",
+            _ => return ClipboardToolCall::PassThrough,
+        };
+        if tool_arguments.get(argument_index) != Some(&expected_value) {
+            return ClipboardToolCall::PassThrough;
+        }
+        argument_index += 1;
+    }
+    ClipboardToolCall::Read
+}
+/// The `wl-paste` call `tool_arguments` makes, as
+/// [`parse_clipboard_tool_call`] states. A plain-text read with no words passes,
+/// with `-n`/`--no-newline`, `-p`/`--primary`, and a plain text `--type`.
+fn parse_wl_paste_call(tool_arguments: &[&str]) -> ClipboardToolCall {
+    let mut argument_index = 0;
+    while let Some(&tool_argument) = tool_arguments.get(argument_index) {
+        if !tool_argument.starts_with('-') || tool_argument == "-" {
+            return ClipboardToolCall::PassThrough;
+        }
+        argument_index += 1;
+        match tool_argument {
+            "-n" | "--no-newline" | "-p" | "--primary" | "-o" | "--paste-once" | "-f"
+            | "--foreground" => {}
+            "-s" | "--seat" => {
+                if tool_arguments.get(argument_index).is_none() {
+                    return ClipboardToolCall::PassThrough;
+                }
+                argument_index += 1;
+            }
+            "-t" | "--type" => match tool_arguments.get(argument_index) {
+                Some(content_type) if is_plain_text_type(content_type) => argument_index += 1,
+                _ => return ClipboardToolCall::PassThrough,
+            },
+            seat_option if seat_option.starts_with("--seat=") => {}
+            other_option => match other_option.strip_prefix("--type=") {
+                Some(content_type) if is_plain_text_type(content_type) => {}
+                _ => return ClipboardToolCall::PassThrough,
+            },
+        }
+    }
+    ClipboardToolCall::Read
 }
 
 /// The `pbcopy` call `tool_arguments` makes, as [`parse_clipboard_tool_call`]
@@ -492,13 +559,20 @@ fn parse_pbcopy_call(tool_arguments: &[&str]) -> ClipboardToolCall {
 /// states.
 fn parse_xclip_call(tool_arguments: &[&str], is_stdin_terminal: bool) -> ClipboardToolCall {
     let mut is_reading_input = !is_stdin_terminal;
+    let mut has_output_option = false;
     let mut selection_name = "";
     let mut should_trim_last_newline = false;
     let mut remaining_arguments = tool_arguments.iter();
     while let Some(tool_argument) = remaining_arguments.next() {
         match find_xclip_option(tool_argument) {
-            Some("-in") => is_reading_input = true,
-            Some("-out") => is_reading_input = false,
+            Some("-in") => {
+                is_reading_input = true;
+                has_output_option = false;
+            }
+            Some("-out") => {
+                is_reading_input = false;
+                has_output_option = true;
+            }
             Some("-rmlastnl") => should_trim_last_newline = true,
             Some("-silent" | "-quiet" | "-verbose" | "-debug" | "-noutf8") => {}
             Some("-selection") => match remaining_arguments.next() {
@@ -516,6 +590,9 @@ fn parse_xclip_call(tool_arguments: &[&str], is_stdin_terminal: bool) -> Clipboa
             },
             _ => return ClipboardToolCall::PassThrough,
         }
+    }
+    if has_output_option {
+        return ClipboardToolCall::Read;
     }
     if !is_reading_input {
         return ClipboardToolCall::PassThrough;
@@ -596,8 +673,11 @@ fn parse_xsel_call(
             _ => return ClipboardToolCall::PassThrough,
         }
     }
+    if has_output_option {
+        return ClipboardToolCall::Read;
+    }
     let is_copy_from_input = has_input_option || (!is_stdin_terminal && is_stdout_terminal);
-    if has_output_option || !is_copy_from_input {
+    if !is_copy_from_input {
         return ClipboardToolCall::PassThrough;
     }
     let clipboard_targets = if has_clipboard_option {

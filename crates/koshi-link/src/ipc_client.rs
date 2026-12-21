@@ -57,8 +57,9 @@ use koshi_ipc::previous_release::{
     PreviousReleaseRequest, PreviousReleaseRequestKind, PreviousReleaseResult,
 };
 use koshi_ipc::protocol::{
-    ConnectionToken, IncomingResponse, IpcErrorCode, IpcRequest, IpcRequestKind, IpcResult,
-    ProcessImageId, ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenTarget,
+    ClipboardReadOutcome, ConnectionToken, IncomingResponse, IpcErrorCode, IpcRequest,
+    IpcRequestKind, IpcResult, ProcessImageId, ViewerOpenOptions, ViewerOpenOutcome,
+    ViewerOpenTarget,
 };
 use koshi_ipc::transport::{
     compute_remaining_duration_until, Connection, FrameReader, FrameWriter, CONNECT_WAIT_DURATION,
@@ -597,6 +598,40 @@ pub fn submit_in_session_open_on_viewer(
     )
 }
 
+/// Ask the session `in_session_context`'s pane belongs to to read the
+/// clipboard of the terminal attached to that pane, and hand back the outcome.
+///
+/// The request rides a `Prepare` and a `Commit`, as
+/// [`submit_in_session_forward_start`] does. It waits until the session
+/// answers.
+pub fn read_in_session_clipboard(
+    in_session_context: &InSessionContext,
+    pane_id: PaneId,
+) -> Result<ClipboardReadOutcome, CliError> {
+    run_session_exchange_across_restart(
+        &resolve_runtime_directory()?,
+        None,
+        in_session_context.session_id,
+        None,
+        None,
+        |endpoint_file| {
+            let clipboard_read_request_kind = IpcRequestKind::ClipboardRead { pane_id };
+            let prepared_exchange = exchange_prepared_session_request(
+                endpoint_file,
+                in_session_context.session_id,
+                clipboard_read_request_kind,
+                None,
+            )?;
+            match prepared_exchange.request_result? {
+                IpcResult::Error(refusal) => Err(build_peer_refusal_error(&refusal)),
+                IpcResult::ClipboardRead(outcome) => Ok(outcome),
+                other_result => Err(CliError::Runtime {
+                    detail: format!("unexpected session answer: {other_result:?}"),
+                }),
+            }
+        },
+    )
+}
 /// Ask the session `in_session_context`'s pane belongs to which TCP
 /// ports the processes under `pane_id` listen on, and hand back the
 /// session's answer.

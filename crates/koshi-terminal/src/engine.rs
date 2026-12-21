@@ -39,8 +39,8 @@ use crate::graphics::{
 };
 use crate::scrollback::ScrollbackLimit;
 use crate::state::{ProgramFact, TerminalState};
-pub use clipboard_copy::ClipboardCopy;
 use clipboard_copy::ClipboardCopyLimit;
+pub use clipboard_copy::{ClipboardCopy, ClipboardRead};
 use osc_reader::{OscReader, ProgramStatusSequence};
 
 /// The byte every escape sequence starts with: `ESC`, `0x1b`.
@@ -1669,6 +1669,13 @@ impl TerminalEngine {
     /// order their sequences ended. Empty when the engine reads no copy.
     pub fn take_clipboard_copies(&mut self) -> Vec<ClipboardCopy> {
         self.osc_reader.take_clipboard_copies()
+    }
+
+    /// Hand back the clipboard reads finished since the last call, in the
+    /// order their sequences ended. Empty when no sequence asked to read the
+    /// clipboard.
+    pub fn take_clipboard_reads(&mut self) -> Vec<ClipboardRead> {
+        self.osc_reader.take_clipboard_reads()
     }
 
     /// The screen model, for reads (rendering, cursor and mode queries).

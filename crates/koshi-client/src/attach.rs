@@ -208,9 +208,9 @@ use koshi_ipc::event::{IncomingEvent, SessionEvent};
 use koshi_ipc::image_chunk::ImageChunkFrame;
 use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::{
-    ClientActionRefusal, ClipboardReadOutcome, ClipboardReadRefusal, ConnectionToken, FiredAction,
-    IncomingResponse, IpcRequest, IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent,
-    ViewerOpenOutcome, WireMouseAction,
+    ClientActionRefusal, ClipboardReadOutcome, ConnectionToken, FiredAction, IncomingResponse,
+    IpcRequest, IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent, ViewerOpenOutcome,
+    WireMouseAction,
 };
 use koshi_ipc::remote_servers::SavedServer;
 use koshi_ipc::remote_wire::RemoteSessionRow;
@@ -263,6 +263,7 @@ use pane_download::{EndedDownloadAttempt, PaneDownload};
 use paste_upload::{PasteUpload, PasteUploadEvent, RemoteSession, UploadDestination};
 
 mod automatic_forward;
+mod clipboard_read_request;
 mod forward_worker;
 /// Rebuilding the snapshot this terminal paints from the frame the session
 /// sent.
@@ -2381,6 +2382,15 @@ enum Incoming {
     /// A reading of this viewer's config files that differs from the one
     /// before it, boxed ([`viewer_config_watch`]).
     ConfigFilesRead(Box<viewer_config_watch::ConfigFilesRead>),
+    /// The result of one clipboard read worker.
+    ClipboardReadFinished {
+        /// Which connection owns the request.
+        connection_index: u64,
+        /// Which clipboard read request owns the read.
+        clipboard_read_request_id: u64,
+        /// The clipboard text or why the read failed.
+        outcome: ClipboardReadOutcome,
+    },
 }
 
 /// What one attempt to get the link back ended with, as its
@@ -4436,6 +4446,8 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
         local_runtime_directory,
         incoming_sender.clone(),
     );
+    let mut clipboard_read_requests =
+        clipboard_read_request::ClipboardReadRequests::new(incoming_sender.clone());
     let mut last_mouse_frame: Option<MouseFrame> = None;
     let mut image_cache = paint::ImageCache::new();
     let mut deferred_incoming_event = None;
@@ -4481,7 +4493,10 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                     ),
                 ),
                 select_earliest_duration(
-                    viewer_socket_requests.compute_next_wakeup(current_time),
+                    select_earliest_duration(
+                        viewer_socket_requests.compute_next_wakeup(current_time),
+                        clipboard_read_requests.compute_next_wakeup(current_time),
+                    ),
                     next_ping_at
                         .map(|ping_due_at| ping_due_at.saturating_duration_since(current_time)),
                 ),
@@ -4555,6 +4570,9 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                 }
                 | Incoming::ViewerSocketLocalConnectFinished {
                     connection_index, ..
+                }
+                | Incoming::ClipboardReadFinished {
+                    connection_index, ..
                 } if connection_index != current_connection_index => {}
                 Incoming::Painted {
                     received_painted_frame,
@@ -4620,6 +4638,20 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                         uplink,
                         connection_index,
                         viewer_socket_frame,
+                    );
+                }
+                Incoming::ClipboardReadFinished {
+                    connection_index,
+                    clipboard_read_request_id,
+                    outcome,
+                } => {
+                    clipboard_read_requests.handle_clipboard_read_finished(
+                        uplink,
+                        client,
+                        connection_index,
+                        clipboard_read_request_id,
+                        outcome,
+                        Instant::now(),
                     );
                 }
                 Incoming::ViewerSocketLocalBytes {
@@ -4799,6 +4831,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                                 &|pane_id| screen.is_pane_content_drawn(pane_id),
                             );
                             viewer_socket_requests.reset_viewer_sockets(uplink, client);
+                            clipboard_read_requests.reset_clipboard_reads(client);
                             if let Err(take_error) = client.take_held_command_rejections(
                                 &held_command_rejections,
                                 dropped_command_rejection_count,
@@ -4817,6 +4850,10 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                         // then these bytes, in one write.
                         Ok(SessionEvent::HostWrite { host_write_bytes }) => {
                             held_host_write_bytes.extend_from_slice(&host_write_bytes);
+                            clipboard_read_request::record_osc52_clipboard_copies(
+                                &held_host_write_bytes,
+                                &mut clipboard_read_requests,
+                            );
                             let _ = terminal_writer.write_all(&held_host_write_bytes);
                             let _ = terminal_writer.flush();
                             held_host_write_bytes = Vec::new();
@@ -4924,18 +4961,19 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                                 options,
                             );
                         }
-                        // A pane asked this terminal to read its clipboard. This
-                        // terminal runs no clipboard read, so it refuses the read.
+                        // A pane asked this terminal to read its clipboard.
                         Ok(SessionEvent::ClipboardReadRequested {
                             clipboard_read_request_id,
-                            ..
+                            pane_id,
                         }) => {
-                            uplink.send_request(IpcRequestKind::ClipboardReadAnswer {
+                            clipboard_read_requests.take_clipboard_read_request(
+                                uplink,
+                                client,
+                                home,
+                                current_connection_index,
                                 clipboard_read_request_id,
-                                outcome: ClipboardReadOutcome::Refused {
-                                    refusal: ClipboardReadRefusal::ReadFailed,
-                                },
-                            });
+                                pane_id,
+                            );
                         }
                         // A `PaneAttentionRaised` frame changes nothing in this
                         // client. Every other unhandled frame is a `Pong`, which
@@ -5013,6 +5051,12 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                         current_connection_index,
                         viewer_consent.can_server_act_on_viewer,
                     );
+                    clipboard_read_requests.update_viewer_access(
+                        uplink,
+                        client,
+                        current_connection_index,
+                        viewer_consent.can_server_act_on_viewer,
+                    );
                 }
                 Incoming::ViewerOpenFinished {
                     connection_index,
@@ -5045,6 +5089,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
             // its client record went.
             viewer_open_requests.drop_waiting_opens(client);
             viewer_socket_requests.drop_viewer_sockets(client);
+            clipboard_read_requests.drop_clipboard_reads(client);
             let placement_preview_target = client.find_placement_preview_target();
             let painted_input_view = client.get_painted_input_view();
             let is_viewer_local_input_mode_on = client.find_viewer_local_input_mode().is_some();
@@ -5220,6 +5265,12 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                 current_connection_index,
                 viewer_consent.can_server_act_on_viewer,
             );
+            clipboard_read_requests.update_viewer_access(
+                uplink,
+                client,
+                current_connection_index,
+                viewer_consent.can_server_act_on_viewer,
+            );
             let locally_measured_cell_size = terminal::read_local_cell_size();
             report_terminal_size_with_cell_size(
                 client,
@@ -5246,6 +5297,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
         }
         let current_time = Instant::now();
         viewer_socket_requests.expire_viewer_socket_questions(uplink, client, current_time);
+        clipboard_read_requests.expire_clipboard_read_questions(uplink, client, current_time);
         viewer_socket_requests.expire_ended_forward_ssh_agent_streams(uplink, current_time);
         if next_ping_at.is_some_and(|ping_due_at| current_time >= ping_due_at) {
             uplink.send_request(IpcRequestKind::Ping);
@@ -5285,6 +5337,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
         uplink.apply_download_answers(client);
         viewer_open_requests.apply_viewer_open_answers(uplink, client);
         viewer_socket_requests.apply_viewer_socket_answers(uplink, client);
+        clipboard_read_requests.apply_clipboard_read_answers(uplink, client);
         // The placement target and the local input mode are read after the
         // refresh. A waiting frame that the refresh paints can end a local
         // input mode.
@@ -5379,7 +5432,8 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::ViewerSocketLocalEnded { .. }
         | Incoming::ViewerSocketLocalWriterFinished { .. }
         | Incoming::ViewerSocketShareSaveFinished { .. }
-        | Incoming::ViewerSocketLocalConnectFinished { .. } => 0,
+        | Incoming::ViewerSocketLocalConnectFinished { .. }
+        | Incoming::ClipboardReadFinished { .. } => 0,
     }
 }
 
@@ -6514,7 +6568,8 @@ fn run_without_link<B: Backend, W: Write>(
             | Incoming::ViewerSocketLocalBytes { .. }
             | Incoming::ViewerSocketLocalEnded { .. }
             | Incoming::ViewerSocketLocalWriterFinished { .. }
-            | Incoming::ViewerSocketLocalConnectFinished { .. } => {}
+            | Incoming::ViewerSocketLocalConnectFinished { .. }
+            | Incoming::ClipboardReadFinished { .. } => {}
             Incoming::ViewerSocketShareSaveFinished {
                 share_socket_save_failure_detail,
                 ..

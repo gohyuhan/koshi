@@ -14,7 +14,7 @@ use std::time::Instant;
 
 /// Why the clipboard could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ClipboardReadError {
+pub enum ClipboardReadError {
     /// No clipboard reader runs here: the tool is not installed, or neither
     /// `WAYLAND_DISPLAY` nor `DISPLAY` is set on Linux.
     #[cfg(unix)]
@@ -57,7 +57,7 @@ impl fmt::Display for ClipboardReadError {
 /// # Errors
 /// [`ClipboardReadError`] when no reader runs, the reader does not finish by
 /// `deadline`, or it fails.
-pub(crate) fn read_clipboard_text(deadline: Instant) -> Result<String, ClipboardReadError> {
+pub fn read_clipboard_text(deadline: Instant) -> Result<String, ClipboardReadError> {
     platform::read_clipboard_text(deadline)
 }
 
@@ -67,7 +67,7 @@ pub(crate) fn read_clipboard_text(deadline: Instant) -> Result<String, Clipboard
 /// # Errors
 /// [`ClipboardReadError`] when no reader runs, the reader does not finish by
 /// `deadline`, or it fails.
-pub(crate) fn read_clipboard_png(deadline: Instant) -> Result<Option<Vec<u8>>, ClipboardReadError> {
+pub fn read_clipboard_png(deadline: Instant) -> Result<Option<Vec<u8>>, ClipboardReadError> {
     platform::read_clipboard_png(deadline)
 }
 
@@ -101,15 +101,15 @@ fn parse_osascript_png_data(osascript_output: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(unix)]
-pub(super) mod platform {
+mod platform {
     use std::io::Read;
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::time::Instant;
 
+    use crate::viewer_tools::find_real_viewer_tool;
     use koshi_core::text::sanitize_reported_text;
-    use koshi_host::viewer_tools::find_real_viewer_tool;
 
     use super::ClipboardReadError;
 

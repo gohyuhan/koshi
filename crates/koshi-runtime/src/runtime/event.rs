@@ -407,6 +407,19 @@ pub enum RuntimeEvent {
         /// What the viewer settled on.
         outcome: koshi_ipc::protocol::ClipboardReadOutcome,
     },
+    /// A clipboard read from this machine's host finished on a worker
+    /// thread. The dispatcher answers the waiting request and writes the
+    /// OSC 52 reply when the read came from a pane's output.
+    LocalClipboardReadFinished {
+        /// Where the dispatcher sends the answer, when a caller waits for one.
+        response_sender: Option<Sender<IpcResult>>,
+        /// The pane whose output asked for the read by OSC 52.
+        osc52_pane_id: Option<PaneId>,
+        /// The OSC 52 clipboard targets named by the pane.
+        clipboard_targets: String,
+        /// What the host clipboard reader returned.
+        outcome: koshi_ipc::protocol::ClipboardReadOutcome,
+    },
     /// A pane command asks what link is at one cell of a pane
     /// (`IpcRequestKind::FindPaneLink`). The dispatcher answers into the
     /// request's `response_sender`.
@@ -795,6 +808,7 @@ impl RuntimeEvent {
             | RuntimeEvent::IpcForwardStart { .. }
             | RuntimeEvent::IpcOpenOnViewer { .. }
             | RuntimeEvent::IpcClipboardRead { .. }
+            | RuntimeEvent::LocalClipboardReadFinished { .. }
             | RuntimeEvent::IpcFindPaneLink { .. }
             | RuntimeEvent::IpcListPaneListeningPorts { .. }
             | RuntimeEvent::IpcOfferDownload { .. }
